@@ -146,3 +146,26 @@ export const canvasEvents = pgTable(
   },
   (table) => [primaryKey({ columns: [table.runId, table.seq] })],
 );
+
+export const sandboxResults = pgTable(
+  'sandbox_results',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    /** A replayed callback carries the same key and must not apply twice. */
+    idempotencyKey: text('idempotency_key').notNull(),
+    status: text('status').notNull(),
+    artifacts: jsonb('artifacts').notNull().default([]),
+    usage: jsonb('usage'),
+    error: text('error'),
+    appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    // One delivery per (run, node, attempt): a node that timed out and was retried
+    // gets a fresh attempt number, so this never swallows a legitimate second result.
+    uniqueIndex('sandbox_results_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    uniqueIndex('sandbox_results_idempotency_idx').on(table.idempotencyKey),
+    index('sandbox_results_run_idx').on(table.runId),
+  ],
+);
