@@ -1,0 +1,148 @@
+import {
+  bigint,
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
+
+export const workspaces = pgTable('workspaces', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const runs = pgTable(
+  'runs',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    graphVersion: integer('graph_version').notNull(),
+    /** Frozen at triggerRun; in-flight runs never see later canvas edits. */
+    graphSnapshot: jsonb('graph_snapshot').notNull(),
+    blackboardSnapshot: jsonb('blackboard_snapshot').notNull(),
+    status: text('status').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('runs_workspace_idx').on(table.workspaceId)],
+);
+
+export const nodeExecutions = pgTable(
+  'node_executions',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    state: text('state').notNull(),
+    attempt: integer('attempt').notNull().default(0),
+    /** Extra CAS payload (e.g. last error, usage report). */
+    patch: jsonb('patch').notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId] }),
+    index('node_executions_state_idx').on(table.runId, table.state),
+  ],
+);
+
+export const artifacts = pgTable(
+  'artifacts',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    /** Cache lookup key: SHA256 over upstream hashes, skill identity, config, blackboard. */
+    inputHash: text('input_hash').notNull(),
+    type: text('type').notNull(),
+    summary: text('summary').notNull(),
+    storageUri: text('storage_uri').notNull(),
+    sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+    manifestUri: text('manifest_uri'),
+    previewMeta: jsonb('preview_meta'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('artifacts_cache_idx').on(table.workspaceId, table.inputHash),
+    index('artifacts_run_idx').on(table.runId, table.nodeId),
+  ],
+);
+
+export const activeJobs = pgTable(
+  'active_jobs',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    jobId: text('job_id').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+);
+
+export const approvals = pgTable(
+  'approvals',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    decision: text('decision').notNull(),
+    selectedBranchNodeId: text('selected_branch_node_id'),
+    annotations: text('annotations'),
+    revisionInstruction: text('revision_instruction'),
+    actorId: text('actor_id').notNull(),
+    /** Replaying the same key must not produce a second decision. */
+    idempotencyKey: text('idempotency_key').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId, table.attempt] }),
+    uniqueIndex('approvals_idempotency_idx').on(table.idempotencyKey),
+  ],
+);
+
+export const creditAccounts = pgTable('credit_accounts', {
+  userId: text('user_id').primaryKey(),
+  balance: bigint('balance', { mode: 'number' }).notNull().default(0),
+  reserved: bigint('reserved', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const creditReservations = pgTable(
+  'credit_reservations',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    amount: bigint('amount', { mode: 'number' }).notNull(),
+    /** Unique so a replayed reserve call cannot double-charge. */
+    idempotencyKey: text('idempotency_key').notNull(),
+    settled: boolean('settled').notNull().default(false),
+    releasedReason: text('released_reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('credit_reservations_idempotency_idx').on(table.idempotencyKey)],
+);
+
+export const canvasEvents = pgTable(
+  'canvas_events',
+  {
+    runId: text('run_id').notNull(),
+    seq: integer('seq').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    ts: bigint('ts', { mode: 'number' }).notNull(),
+    kind: text('kind').notNull(),
+    payload: jsonb('payload').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.seq] })],
+);
