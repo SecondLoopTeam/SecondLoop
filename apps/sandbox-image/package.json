@@ -1,0 +1,17 @@
+{
+  "name": "@secondloop/sandbox-image",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bundle": "esbuild ../../packages/skill-runner/src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/harness.js --packages=external"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-mcp": "1.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
