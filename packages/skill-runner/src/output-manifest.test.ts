@@ -1,0 +1,262 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { collectOutput, OutputManifestError, validateOutputManifest } from './output-manifest.js';
+
+/**
+ * Path-safety tests run against a real temporary directory and real symlinks — mocking the
+ * filesystem here would test the mock instead of `realpath`'s actual escape behaviour.
+ */
+
+let root: string;
+let outputDir: string;
+let outsideDir: string;
+
+const METRICS = {
+  promptTokens: 10,
+  completionTokens: 20,
+  sandboxSeconds: 3,
+  modelCalls: 1,
+  stepsUsed: 2,
+  durationMs: 1234,
+};
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'skill-runner-output-'));
+  outputDir = join(root, 'workspace', 'output');
+  outsideDir = join(root, 'outside');
+  await mkdir(outputDir, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+});
+
+afterEach(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+function manifestWith(artifacts: unknown[], overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    schemaVersion: 1,
+    summary: 'a storyboard',
+    artifacts,
+    metrics: METRICS,
+    ...overrides,
+  });
+}
+
+function artifact(relativePath: string, extra: Record<string, unknown> = {}) {
+  return { relativePath, type: 'markdown', mimeType: 'text/markdown', ...extra };
+}
+
+async function writeManifest(body: string): Promise<void> {
+  await writeFile(join(outputDir, 'manifest.json'), body, 'utf8');
+}
+
+describe('collectOutput — happy path', () => {
+  it('returns the declared files with their on-disk sizes', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await mkdir(join(outputDir, 'nested'), { recursive: true });
+    await writeFile(join(outputDir, 'nested', 'shot.json'), '{}', 'utf8');
+    await writeManifest(
+      manifestWith([
+        artifact('story.md', { sizeBytes: 5 }),
+        artifact('nested/shot.json', { type: 'json', mimeType: 'application/json' }),
+      ]),
+    );
+
+    const result = await collectOutput({ outputDir });
+
+    expect(result.manifest.schemaVersion).toBe(1);
+    expect(result.manifest.summary).toBe('a storyboard');
+    expect(result.artifacts.map((item) => item.relativePath)).toEqual([
+      'story.md',
+      'nested/shot.json',
+    ]);
+    expect(result.artifacts[0]?.sizeBytes).toBe(5);
+    expect(result.artifacts[1]?.mimeType).toBe('application/json');
+    expect(result.artifacts[0]?.absolutePath.startsWith(root)).toBe(true);
+  });
+
+  it('does not collect files the manifest never declared', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await writeFile(join(outputDir, 'scratch.tmp'), 'garbage', 'utf8');
+    await writeManifest(manifestWith([artifact('story.md')]));
+
+    const result = await collectOutput({ outputDir });
+
+    expect(result.artifacts).toHaveLength(1);
+    expect(result.artifacts[0]?.relativePath).toBe('story.md');
+  });
+});
+
+describe('collectOutput — path traversal', () => {
+  it('rejects a ".." segment that would climb out of the output directory', async () => {
+    await writeFile(join(outsideDir, 'secret.txt'), 'top secret', 'utf8');
+    await writeManifest(manifestWith([artifact('../outside/secret.txt')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /must not contain "\.\." path segments/,
+    );
+  });
+
+  it('rejects a nested ".." segment', async () => {
+    await writeManifest(manifestWith([artifact('nested/../../outside/secret.txt')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/must not contain "\.\."/);
+  });
+
+  it('rejects an absolute path', async () => {
+    await writeManifest(manifestWith([artifact('/etc/passwd')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/must be relative, not absolute/);
+  });
+
+  it('rejects a drive-letter path and a backslash path', async () => {
+    await writeManifest(manifestWith([artifact('C:\\Windows\\win.ini')]));
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/must not carry a drive letter/);
+
+    await writeManifest(manifestWith([artifact('nested\\story.md')]));
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/must use POSIX separators/);
+  });
+});
+
+describe('collectOutput — symlink escape', () => {
+  it('rejects a symlinked file that points outside the output directory', async () => {
+    const target = join(outsideDir, 'secret.txt');
+    await writeFile(target, 'top secret', 'utf8');
+    await symlink(target, join(outputDir, 'leak.md'));
+    await writeManifest(manifestWith([artifact('leak.md')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /resolves outside the output directory/,
+    );
+  });
+
+  it('rejects a symlinked directory whose real location is outside the output directory', async () => {
+    await writeFile(join(outsideDir, 'inside.txt'), 'top secret', 'utf8');
+    await symlink(outsideDir, join(outputDir, 'linked-dir'));
+    await writeManifest(manifestWith([artifact('linked-dir/inside.txt')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /resolves outside the output directory/,
+    );
+  });
+
+  it('accepts a symlink that stays inside the output directory', async () => {
+    await writeFile(join(outputDir, 'real.md'), 'hello', 'utf8');
+    await symlink(join(outputDir, 'real.md'), join(outputDir, 'alias.md'));
+    await writeManifest(manifestWith([artifact('alias.md')]));
+
+    const result = await collectOutput({ outputDir });
+
+    expect(result.artifacts).toHaveLength(1);
+    expect(result.artifacts[0]?.relativePath).toBe('alias.md');
+  });
+
+  it('rejects a dangling symlink instead of uploading nothing silently', async () => {
+    await symlink(join(outputDir, 'missing-target.md'), join(outputDir, 'dangling.md'));
+    await writeManifest(manifestWith([artifact('dangling.md')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/does not exist/);
+  });
+});
+
+describe('collectOutput — structural validation', () => {
+  it('rejects a directory declared as an artifact', async () => {
+    await mkdir(join(outputDir, 'a-directory'), { recursive: true });
+    await writeManifest(manifestWith([artifact('a-directory')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/is not a regular file/);
+  });
+
+  it('rejects the same relativePath declared twice', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await writeManifest(manifestWith([artifact('story.md'), artifact('story.md')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/duplicate relativePath/);
+  });
+
+  it('rejects a schemaVersion other than 1', async () => {
+    await writeManifest(manifestWith([], { schemaVersion: 2 }));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/schemaVersion must be 1/);
+  });
+
+  it('rejects an empty mimeType', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await writeManifest(manifestWith([artifact('story.md', { mimeType: '   ' })]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/mimeType must be a non-empty string/);
+  });
+
+  it('rejects a type outside the ArtifactType enum', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await writeManifest(manifestWith([artifact('story.md', { type: 'executable' })]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/type must be one of/);
+  });
+
+  it('rejects a declared sizeBytes that disagrees with the disk', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+    await writeManifest(manifestWith([artifact('story.md', { sizeBytes: 999 })]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /declares sizeBytes=999 but is 5 bytes on disk/,
+    );
+  });
+
+  it('rejects a file that does not exist', async () => {
+    await writeManifest(manifestWith([artifact('ghost.md')]));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/does not exist/);
+  });
+
+  it('rejects negative and fractional metrics', async () => {
+    await writeManifest(
+      manifestWith([], { metrics: { ...METRICS, promptTokens: -1 } }),
+    );
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /metrics\.promptTokens must be a non-negative integer/,
+    );
+
+    await writeManifest(
+      manifestWith([], { metrics: { ...METRICS, sandboxSeconds: 1.5 } }),
+    );
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /metrics\.sandboxSeconds must be a non-negative integer/,
+    );
+  });
+
+  it('rejects malformed JSON and a missing manifest file', async () => {
+    await writeManifest('{ not json');
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/invalid JSON/);
+
+    await rm(join(outputDir, 'manifest.json'));
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/cannot read output manifest/);
+  });
+});
+
+describe('validateOutputManifest', () => {
+  it('accepts the manifest text directly and reports the manifest path in errors', async () => {
+    await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
+
+    const ok = await validateOutputManifest(
+      manifestWith([artifact('story.md')]),
+      outputDir,
+      '/workspace/output/manifest.json',
+    );
+    expect(ok.artifacts).toHaveLength(1);
+
+    await expect(
+      validateOutputManifest(
+        manifestWith([artifact('../escape.md')]),
+        outputDir,
+        '/workspace/output/manifest.json',
+      ),
+    ).rejects.toThrowError(
+      new OutputManifestError(
+        '/workspace/output/manifest.json: artifacts[0]: "../escape.md" must not contain ".." path segments',
+      ),
+    );
+  });
+});

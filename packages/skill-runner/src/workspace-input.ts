@@ -1,0 +1,339 @@
+import { mkdir, open, readFile, rm } from 'node:fs/promises';
+import { basename, join, posix } from 'node:path';
+import type { ArtifactEnvelope, ArtifactType, BlackboardSnapshot } from '@secondloop/core';
+import type { SkillManifest } from './skill-manifest.js';
+
+/**
+ * `/workspace/input/` preparation (Workspace Contract).
+ *
+ * The contract is identical across OrbStack / E2B / Modal, so this module owns it:
+ * `blackboard.json` and `index.json` are read in place, and only upstream artifacts that
+ * are small enough or explicitly opted into via `SKILL.md`'s `prefetchInputs` are pulled
+ * to `upstream/<inputSlot>/`. Everything else keeps its short-lived download URL so the
+ * Skill can fetch it on demand, which is what keeps cold-start bandwidth bounded.
+ */
+
+export const BLACKBOARD_FILE_NAME = 'blackboard.json';
+export const INPUT_INDEX_FILE_NAME = 'index.json';
+export const UPSTREAM_DIR_NAME = 'upstream';
+export const DEFAULT_PREFETCH_THRESHOLD_BYTES = 10 * 1024 * 1024;
+
+/**
+ * One `index.json` entry: the upstream `ArtifactEnvelope` plus the short-lived read-only
+ * download URL the control plane minted for this job.
+ */
+export interface InputIndexEntry extends ArtifactEnvelope {
+  downloadUrl: string;
+  downloadHeaders?: Record<string, string>;
+}
+
+/** Keyed by `edge.inputSlot`. */
+export type InputIndex = Record<string, InputIndexEntry>;
+
+export interface PrefetchedInput {
+  inputSlot: string;
+  artifactId: string;
+  /** Path relative to `/workspace/input`. */
+  relativePath: string;
+  sizeBytes: number;
+}
+
+export interface DeferredInput {
+  inputSlot: string;
+  artifactId: string;
+  sizeBytes: number;
+  /** Kept for the Skill to pull on demand. */
+  downloadUrl: string;
+}
+
+export interface WorkspaceInputReport {
+  blackboard: BlackboardSnapshot;
+  index: InputIndex;
+  prefetched: PrefetchedInput[];
+  deferred: DeferredInput[];
+}
+
+export interface PrepareWorkspaceInputOptions {
+  /** The `/workspace/input` directory. Created when missing. */
+  inputDir: string;
+  manifest: Pick<SkillManifest, 'frontmatter'>;
+  prefetchThresholdBytes?: number;
+}
+
+export class WorkspaceInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceInputError';
+  }
+}
+
+const ARTIFACT_TYPES: readonly ArtifactType[] = [
+  'markdown',
+  'image',
+  'video',
+  'audio',
+  'json',
+  'bundle',
+];
+
+export async function prepareWorkspaceInput(
+  options: PrepareWorkspaceInputOptions,
+): Promise<WorkspaceInputReport> {
+  const { inputDir } = options;
+  const threshold = options.prefetchThresholdBytes ?? DEFAULT_PREFETCH_THRESHOLD_BYTES;
+  if (!Number.isInteger(threshold) || threshold < 0) {
+    throw new WorkspaceInputError(
+      `prefetchThresholdBytes must be a non-negative integer, got ${String(threshold)}`,
+    );
+  }
+
+  const blackboard = await readBlackboard(join(inputDir, BLACKBOARD_FILE_NAME));
+  const index = await readInputIndex(join(inputDir, INPUT_INDEX_FILE_NAME));
+
+  const prefetchAll = options.manifest.frontmatter.prefetchInputs;
+  const prefetched: PrefetchedInput[] = [];
+  const deferred: DeferredInput[] = [];
+
+  for (const [inputSlot, entry] of Object.entries(index)) {
+    assertSafeInputSlot(inputSlot);
+    const shouldPrefetch = prefetchAll || entry.sizeBytes <= threshold;
+    if (!shouldPrefetch) {
+      deferred.push({
+        inputSlot,
+        artifactId: entry.artifactId,
+        sizeBytes: entry.sizeBytes,
+        downloadUrl: entry.downloadUrl,
+      });
+      continue;
+    }
+
+    // The index is keyed by inputSlot, so each slot owns its own directory and the file
+    // name cannot collide with another slot's.
+    const fileName = deriveFileName(entry);
+    const targetDir = join(inputDir, UPSTREAM_DIR_NAME, inputSlot);
+    await mkdir(targetDir, { recursive: true });
+    const targetPath = join(targetDir, fileName);
+
+    const written = await downloadToFile(entry, targetPath);
+
+    prefetched.push({
+      inputSlot,
+      artifactId: entry.artifactId,
+      relativePath: posix.join(UPSTREAM_DIR_NAME, inputSlot, fileName),
+      sizeBytes: written,
+    });
+  }
+
+  return { blackboard, index, prefetched, deferred };
+}
+
+async function readBlackboard(filePath: string): Promise<BlackboardSnapshot> {
+  const parsed = await readJson(filePath, 'blackboard');
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new WorkspaceInputError(`${filePath}: blackboard must be a JSON object`);
+  }
+  const record = parsed as Record<string, unknown>;
+  const { version, contentHash, entries, assetUris } = record;
+  if (typeof version !== 'number') {
+    throw new WorkspaceInputError(`${filePath}: blackboard.version must be a number`);
+  }
+  if (typeof contentHash !== 'string' || contentHash === '') {
+    throw new WorkspaceInputError(`${filePath}: blackboard.contentHash must be a non-empty string`);
+  }
+  if (!isRecord(entries)) {
+    throw new WorkspaceInputError(`${filePath}: blackboard.entries must be a JSON object`);
+  }
+  if (!isRecord(assetUris)) {
+    throw new WorkspaceInputError(`${filePath}: blackboard.assetUris must be a JSON object`);
+  }
+  return {
+    version,
+    contentHash,
+    entries,
+    assetUris: assetUris as Record<string, string>,
+  };
+}
+
+async function readInputIndex(filePath: string): Promise<InputIndex> {
+  const parsed = await readJson(filePath, 'input index');
+  if (!isRecord(parsed)) {
+    throw new WorkspaceInputError(`${filePath}: input index must be a JSON object`);
+  }
+
+  const index: InputIndex = {};
+  for (const [inputSlot, value] of Object.entries(parsed)) {
+    index[inputSlot] = validateIndexEntry(filePath, inputSlot, value);
+  }
+  return index;
+}
+
+function validateIndexEntry(filePath: string, inputSlot: string, value: unknown): InputIndexEntry {
+  const where = `${filePath}: entry ${JSON.stringify(inputSlot)}`;
+  if (!isRecord(value)) {
+    throw new WorkspaceInputError(`${where} must be a JSON object`);
+  }
+  const { artifactId, runId, nodeId, attempt, inputHash, type, summary, storageUri, sizeBytes } =
+    value;
+  const { downloadUrl, downloadHeaders } = value;
+
+  if (typeof artifactId !== 'string' || artifactId === '') {
+    throw new WorkspaceInputError(`${where}: artifactId must be a non-empty string`);
+  }
+  if (typeof runId !== 'string' || runId === '') {
+    throw new WorkspaceInputError(`${where}: runId must be a non-empty string`);
+  }
+  if (typeof nodeId !== 'string' || nodeId === '') {
+    throw new WorkspaceInputError(`${where}: nodeId must be a non-empty string`);
+  }
+  if (typeof attempt !== 'number' || !Number.isInteger(attempt) || attempt < 0) {
+    throw new WorkspaceInputError(`${where}: attempt must be a non-negative integer`);
+  }
+  if (typeof inputHash !== 'string' || inputHash === '') {
+    throw new WorkspaceInputError(`${where}: inputHash must be a non-empty string`);
+  }
+  if (typeof type !== 'string' || !ARTIFACT_TYPES.includes(type as ArtifactType)) {
+    throw new WorkspaceInputError(
+      `${where}: type must be one of ${ARTIFACT_TYPES.join(', ')}, got ${JSON.stringify(type)}`,
+    );
+  }
+  if (typeof summary !== 'string') {
+    throw new WorkspaceInputError(`${where}: summary must be a string`);
+  }
+  if (typeof storageUri !== 'string' || storageUri === '') {
+    throw new WorkspaceInputError(`${where}: storageUri must be a non-empty string`);
+  }
+  if (typeof sizeBytes !== 'number' || !Number.isInteger(sizeBytes) || sizeBytes < 0) {
+    throw new WorkspaceInputError(`${where}: sizeBytes must be a non-negative integer`);
+  }
+  if (typeof downloadUrl !== 'string' || downloadUrl === '') {
+    throw new WorkspaceInputError(`${where}: downloadUrl must be a non-empty string`);
+  }
+  if (downloadHeaders !== undefined && !isRecord(downloadHeaders)) {
+    throw new WorkspaceInputError(`${where}: downloadHeaders must be a JSON object when present`);
+  }
+
+  const entry: InputIndexEntry = {
+    artifactId,
+    runId,
+    nodeId,
+    attempt,
+    inputHash,
+    type: type as ArtifactType,
+    summary,
+    storageUri,
+    sizeBytes,
+    downloadUrl,
+  };
+  if (downloadHeaders !== undefined) {
+    entry.downloadHeaders = downloadHeaders as Record<string, string>;
+  }
+  return entry;
+}
+
+/**
+ * `inputSlot` comes from user-authored `GraphIR` edges and becomes a directory name, so it
+ * is validated as a single safe path segment rather than trusted.
+ */
+function assertSafeInputSlot(inputSlot: string): void {
+  if (inputSlot === '' || inputSlot === '.' || inputSlot === '..') {
+    throw new WorkspaceInputError(`inputSlot ${JSON.stringify(inputSlot)} is not a usable path segment`);
+  }
+  if (/[/\\]/.test(inputSlot) || inputSlot.includes('\0')) {
+    throw new WorkspaceInputError(
+      `inputSlot ${JSON.stringify(inputSlot)} must not contain path separators`,
+    );
+  }
+}
+
+function deriveFileName(entry: InputIndexEntry): string {
+  const fromUri = safeBaseName(entry.storageUri);
+  if (fromUri !== null) return fromUri;
+  const fromArtifact = safeBaseName(entry.artifactId);
+  return fromArtifact ?? 'artifact';
+}
+
+function safeBaseName(value: string): string | null {
+  const withoutQuery = value.split(/[?#]/)[0] ?? '';
+  const candidate = basename(withoutQuery.replace(/\\/g, '/'));
+  if (candidate === '' || candidate === '.' || candidate === '..') return null;
+  if (candidate.includes('\0')) return null;
+  // Keep the name inert on disk: no separators, no leading dot tricks.
+  const sanitized = candidate.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+  return sanitized === '' ? null : sanitized;
+}
+
+/**
+ * Stream one artifact to disk, holding it to the size the index declared.
+ *
+ * `entry.sizeBytes` is what the prefetch decision was made on, so a body that exceeds it
+ * must abort rather than fill the sandbox disk, and a body that falls short means the
+ * Skill would read a truncated artifact as if it were complete.
+ */
+async function downloadToFile(entry: InputIndexEntry, targetPath: string): Promise<number> {
+  const expected = entry.sizeBytes;
+  const response = await fetch(entry.downloadUrl, {
+    headers: entry.downloadHeaders,
+  });
+  if (!response.ok) {
+    throw new WorkspaceInputError(
+      `failed to fetch artifact ${JSON.stringify(entry.artifactId)} (${entry.downloadUrl}): HTTP ${response.status}`,
+    );
+  }
+  if (response.body === null) {
+    throw new WorkspaceInputError(
+      `failed to fetch artifact ${JSON.stringify(entry.artifactId)} (${entry.downloadUrl}): empty body`,
+    );
+  }
+
+  const handle = await open(targetPath, 'w');
+  let written = 0;
+  try {
+    const reader = response.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      written += value.byteLength;
+      if (written > expected) {
+        await reader.cancel();
+        throw new WorkspaceInputError(
+          `artifact ${JSON.stringify(entry.artifactId)} exceeded its declared ${expected}-byte size`,
+        );
+      }
+      await handle.write(value);
+    }
+    if (written !== expected) {
+      throw new WorkspaceInputError(
+        `artifact ${JSON.stringify(entry.artifactId)} declared ${expected} bytes but delivered ${written}`,
+      );
+    }
+  } catch (error) {
+    await handle.close();
+    await rm(targetPath, { force: true });
+    throw error;
+  }
+  await handle.close();
+  return written;
+}
+
+async function readJson(filePath: string, label: string): Promise<unknown> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch (error) {
+    throw new WorkspaceInputError(
+      `cannot read ${label} at ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch (error) {
+    throw new WorkspaceInputError(
+      `invalid JSON in ${label} at ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

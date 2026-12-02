@@ -1,0 +1,277 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
+import type { McpClient, Tool as McpToolDefinition } from '@earendil-works/pi-mcp';
+import { SkillHarness, summarizeCollectedOutput } from './harness.js';
+import type { McpServerConnection } from './mcp-tools.js';
+import { SkillManifestError } from './skill-manifest.js';
+
+/**
+ * Smoke test for the `pi-agent-core` integration.
+ *
+ * `Agent` only requires a `streamFn`, so it can be constructed and driven without any
+ * network call. The fake below returns one fixed assistant message and is duck-typed to
+ * the parts of `AssistantMessageEventStream` the agent loop actually consumes (async
+ * iteration plus `result()`); importing pi-ai's real stream class would make it a direct
+ * dependency for test-only reasons.
+ */
+
+const SKILL_MD = [
+  '---',
+  'name: storyboard-writer',
+  'description: Turns a brief into a shot list',
+  'prefetchInputs: true',
+  'allowedTools:',
+  '  - read_file',
+  '---',
+  '',
+  '# Role',
+  '',
+  'You turn a creative brief into a numbered shot list.',
+  '',
+  '## Steps',
+  '',
+  '1. Read /workspace/input/index.json',
+  '',
+].join('\n');
+
+const BLACKBOARD = {
+  version: 1,
+  contentHash: 'sha256:abc',
+  entries: {},
+  assetUris: {},
+};
+
+let workspaceDir: string;
+let skillDir: string;
+
+beforeEach(async () => {
+  workspaceDir = await mkdtemp(join(tmpdir(), 'skill-runner-harness-'));
+  skillDir = join(workspaceDir, 'skill');
+  await mkdir(skillDir, { recursive: true });
+  await mkdir(join(workspaceDir, 'input'), { recursive: true });
+  await mkdir(join(workspaceDir, 'output'), { recursive: true });
+  await writeFile(join(skillDir, 'SKILL.md'), SKILL_MD, 'utf8');
+  await writeFile(
+    join(workspaceDir, 'input', 'blackboard.json'),
+    JSON.stringify(BLACKBOARD),
+    'utf8',
+  );
+  await writeFile(join(workspaceDir, 'input', 'index.json'), '{}', 'utf8');
+});
+
+afterEach(async () => {
+  await rm(workspaceDir, { recursive: true, force: true });
+});
+
+function assistantMessage(text: string) {
+  return {
+    role: 'assistant' as const,
+    content: [{ type: 'text' as const, text }],
+    api: 'faux',
+    provider: 'faux',
+    model: 'faux-1',
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'stop' as const,
+    timestamp: Date.now(),
+  };
+}
+
+/** Minimal stand-in for `AssistantMessageEventStream`, built on async iteration. */
+function fakeStream(message: ReturnType<typeof assistantMessage>) {
+  const events = [
+    { type: 'start' as const, partial: message },
+    { type: 'done' as const, reason: 'stop' as const, message },
+  ];
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const event of events) yield event;
+    },
+    async result() {
+      return message;
+    },
+  };
+}
+
+function fakeStreamFn(text = '1. Wide shot of a lighthouse at dusk.'): StreamFn {
+  const fn = () => fakeStream(assistantMessage(text));
+  return fn as unknown as StreamFn;
+}
+
+describe('SkillHarness.create', () => {
+  it('injects the SKILL.md body as the leading system message', async () => {
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+    });
+
+    expect(harness.systemMessage).toContain('# Role');
+    expect(harness.systemMessage).toContain('## Steps');
+    expect(harness.systemMessage).not.toContain('name: storyboard-writer');
+    expect(harness.agent.state.systemPrompt).toBe(harness.systemMessage);
+
+    const first = harness.agent.state.messages[0];
+    expect(first?.role).toBe('system');
+    expect(harness.skillManifest.frontmatter.allowedTools).toEqual(['read_file']);
+    expect(harness.skillManifest.frontmatter.prefetchInputs).toBe(true);
+  });
+
+  it('gives the agent only the MCP tools the SKILL.md allow-list names', async () => {
+    const client = { callTool: async () => ({ content: [] }), close: async () => {} };
+    const connection: McpServerConnection = {
+      server: 'files',
+      client: client as unknown as McpClient,
+      tools: [{ name: 'read_file', inputSchema: {} }, { name: 'delete_file', inputSchema: {} }] as
+        McpToolDefinition[],
+    };
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+      mcpConnections: [connection],
+    });
+
+    // SKILL.md allows only `read_file`, so `delete_file` must be absent from the agent
+    // itself — not merely missing from the prompt.
+    expect(harness.agent.state.tools.map((tool) => tool.name)).toEqual([
+      'mcp__files__read_file',
+    ]);
+    expect(harness.mcpContributed).toEqual({ files: ['mcp__files__read_file'] });
+
+    await harness.close();
+  });
+
+  it('prepares /workspace/input before the agent can be prompted', async () => {
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+    });
+
+    expect(harness.input.blackboard.contentHash).toBe('sha256:abc');
+    expect(harness.input.index).toEqual({});
+    expect(harness.input.prefetched).toEqual([]);
+    expect(harness.input.deferred).toEqual([]);
+  });
+
+  it('honours a skillDir override', async () => {
+    const custom = join(workspaceDir, 'custom-skill');
+    await mkdir(custom, { recursive: true });
+    await writeFile(
+      join(custom, 'SKILL.md'),
+      '---\nname: custom\ndescription: d\n---\n\n# Custom role\n',
+      'utf8',
+    );
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: custom,
+      streamFn: fakeStreamFn(),
+    });
+
+    expect(harness.systemMessage).toBe('# Custom role');
+  });
+
+  it('fails with the SKILL.md path when the manifest is invalid', async () => {
+    await writeFile(join(skillDir, 'SKILL.md'), '---\nname: a\n---\n\n# no description\n', 'utf8');
+
+    await expect(
+      SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() }),
+    ).rejects.toThrowError(SkillManifestError);
+    await expect(
+      SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() }),
+    ).rejects.toThrowError(/SKILL\.md:1: missing required frontmatter key "description"/);
+  });
+});
+
+describe('SkillHarness.run', () => {
+  it('runs one prompt through pi-agent-core without any real request', async () => {
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn('1. Wide shot\n2. Close-up'),
+    });
+
+    const result = await harness.run('Write a two-shot storyboard.');
+
+    expect(result.outputText).toBe('1. Wide shot\n2. Close-up');
+    const roles = harness.agent.state.messages.map((message) => message.role);
+    expect(roles[0]).toBe('system');
+    expect(roles).toContain('user');
+    expect(roles[roles.length - 1]).toBe('assistant');
+  });
+
+  it('exposes steer() as the soft-correction path without throwing while idle', async () => {
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+    });
+
+    harness.steer('Make shot 2 a close-up.');
+
+    expect(harness.agent.hasQueuedMessages()).toBe(true);
+    const queued = harness.agent.peekQueuedMessages();
+    expect(queued).toHaveLength(1);
+    const queuedMessage = queued[0] as { role: string; content: string };
+    expect(queuedMessage.content).toBe('Make shot 2 a close-up.');
+  });
+});
+
+describe('SkillHarness.collectOutput', () => {
+  it('validates the output manifest and returns the collectable inventory', async () => {
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+    });
+    await writeFile(join(workspaceDir, 'output', 'story.md'), '# Story\n', 'utf8');
+    await writeFile(
+      join(workspaceDir, 'output', 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        summary: 'two shots',
+        artifacts: [
+          { relativePath: 'story.md', type: 'markdown', mimeType: 'text/markdown' },
+        ],
+        metrics: {
+          promptTokens: 1,
+          completionTokens: 2,
+          sandboxSeconds: 3,
+          modelCalls: 1,
+          stepsUsed: 1,
+          durationMs: 10,
+        },
+      }),
+      'utf8',
+    );
+
+    const summary = summarizeCollectedOutput(await harness.collectOutput());
+
+    expect(summary.manifest.summary).toBe('two shots');
+    expect(summary.inventory).toEqual([
+      {
+        relativePath: 'story.md',
+        type: 'markdown',
+        mimeType: 'text/markdown',
+        sizeBytes: 8,
+      },
+    ]);
+  });
+});
+
+describe('type surface', () => {
+  it('keeps AgentMessage exported through pi-agent-core', () => {
+    const message: AgentMessage = {
+      role: 'user',
+      content: 'hi',
+      timestamp: 0,
+    };
+    expect(message.role).toBe('user');
+  });
+});
