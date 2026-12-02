@@ -13,7 +13,9 @@ async function* walk(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) yield* walk(path);
-    else if (entry.name.endsWith('.ts')) yield path;
+    // Test files are dev-only and never bundled into the package, so their vitest
+    // import is not a runtime dependency. The shipped sources stay restricted.
+    else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) yield path;
   }
 }
 

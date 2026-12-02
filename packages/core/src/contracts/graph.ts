@@ -50,6 +50,12 @@ export interface GraphEdge {
   id: string;
   source: string;
   target: string;
+  /**
+   * `data` carries an artifact downstream. `branch` is a data edge that additionally
+   * marks its target as one alternative a human may choose, so it runs from the fork
+   * point to the candidate. `loop` is a bounded back-edge. `prune` marks a subtree as
+   * conditional.
+   */
   kind: EdgeKind;
   /** Decides the fan-in landing point at /workspace/input/upstream/<inputSlot>. */
   inputSlot: string;
