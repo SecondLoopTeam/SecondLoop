@@ -1,0 +1,199 @@
+import type {
+  ApprovalPayload,
+  ArtifactEnvelope,
+  BlackboardSnapshot,
+  CanvasStreamEvent,
+  GraphIR,
+  LifecycleMode,
+  NodeBudget,
+  ReservationReleaseReason,
+  SandboxResultStatus,
+  UsageReport,
+} from '../contracts/graph.js';
+
+export interface TriggerRunParams {
+  runId: string;
+  graphSnapshot: GraphIR;
+  blackboardSnapshot: BlackboardSnapshot;
+  startNodeIds?: string[];
+}
+
+export interface SendSandboxResultParams {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  idempotencyKey: string;
+  status: SandboxResultStatus;
+  artifacts?: ArtifactEnvelope[];
+  usage?: UsageReport;
+  error?: string;
+}
+
+export interface DurableRunnerPort {
+  triggerRun(params: TriggerRunParams): Promise<void>;
+  sendHumanSignal(
+    runId: string,
+    nodeId: string,
+    attempt: number,
+    decision: ApprovalPayload,
+  ): Promise<void>;
+  sendSandboxResult(params: SendSandboxResultParams): Promise<void>;
+}
+
+export interface DispatchSkillJobParams {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  skillUri: string;
+  inputIndex: ArtifactEnvelope[];
+  blackboardSnapshot: BlackboardSnapshot;
+  budget: NodeBudget;
+  /** Short-lived job-scoped token replacing any real API key. */
+  llmProxyToken: string;
+  callbackUrl: string;
+  /** Single-use signing key for the HMAC-SHA256 callback. */
+  callbackSecret: string;
+  lifecycleMode: LifecycleMode;
+  sandboxSessionId?: string;
+}
+
+export interface DispatchSkillJobResult {
+  jobId: string;
+  sandboxSessionId?: string;
+}
+
+export interface SandboxPort {
+  dispatchSkillJob(params: DispatchSkillJobParams): Promise<DispatchSkillJobResult>;
+  /** Soft steer: injects after the current tool batch, effective next turn. */
+  steerRunningJob(jobId: string, instruction: string): Promise<void>;
+  /** Hard abort: cancels the current execution round. */
+  abortJob(jobId: string): Promise<void>;
+  /** Forcibly destroys the container or sandbox. */
+  killJob(jobId: string): Promise<void>;
+}
+
+export interface EventBusPort {
+  publish(runId: string, event: CanvasStreamEvent): Promise<void>;
+  replayAfterSeq(runId: string, afterSeq: number): Promise<CanvasStreamEvent[]>;
+  subscribe(runId: string, onEvent: (event: CanvasStreamEvent) => void): Promise<() => void>;
+}
+
+export interface CreateUploadTargetParams {
+  key: string;
+  maxBytes: number;
+  allowedMimeTypes: string[];
+  expiresInSec?: number;
+}
+
+export interface CreateUploadTargetResult {
+  uploadUrl: string;
+  headers?: Record<string, string>;
+  storageUri: string;
+}
+
+export interface StoragePort {
+  createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult>;
+  putObject(key: string, body: ArrayBuffer | ReadableStream, contentType: string): Promise<string>;
+  getDownloadUrl(key: string, expiresInSec?: number): Promise<string>;
+  deleteObject(key: string): Promise<void>;
+}
+
+export interface TransitionNodeStateCasParams {
+  runId: string;
+  nodeId: string;
+  expectedState: string;
+  nextState: string;
+  patch?: Record<string, unknown>;
+}
+
+export interface RepositoryPort {
+  /** Returns false when the CAS lost the race — never throws for a lost race. */
+  transitionNodeStateCas(params: TransitionNodeStateCasParams): Promise<boolean>;
+  saveRunSnapshot(runId: string, graph: GraphIR, blackboard: BlackboardSnapshot): Promise<void>;
+  findCachedArtifactByInputHash(
+    workspaceId: string,
+    inputHash: string,
+  ): Promise<ArtifactEnvelope | null>;
+  recordActiveJob(runId: string, nodeId: string, attempt: number, jobId: string): Promise<void>;
+  getActiveJobId(runId: string, nodeId: string): Promise<string | null>;
+}
+
+export interface InvokeFastNodeParams {
+  actorId: string;
+  modelRef: string;
+  messages: unknown[];
+  budget: NodeBudget;
+  onDelta: (delta: string) => Promise<void>;
+}
+
+export interface InvokeFastNodeResult {
+  outputText: string;
+  usage: UsageReport;
+}
+
+export interface IssueSandboxProxyTokenParams {
+  actorId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  budget: NodeBudget;
+}
+
+export interface LlmGatewayPort {
+  invokeFastNode(params: InvokeFastNodeParams): Promise<InvokeFastNodeResult>;
+  issueSandboxProxyToken(params: IssueSandboxProxyTokenParams): Promise<string>;
+}
+
+export interface RequestIdentity {
+  actorId: string;
+  workspaceId: string;
+  role: string;
+}
+
+export interface AuthPort {
+  verifyRequest(req: Request): Promise<RequestIdentity | null>;
+  assertRunAccess(actorId: string, runId: string): Promise<void>;
+}
+
+export interface ReserveQuotaParams {
+  userId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  idempotencyKey: string;
+  estimatedCredits: number;
+}
+
+export interface ReserveQuotaResult {
+  ok: boolean;
+  reservationId?: string;
+}
+
+export interface SettleReservationParams {
+  reservationId: string;
+  idempotencyKey: string;
+  actualUsage: UsageReport;
+}
+
+export interface ReleaseReservationParams {
+  reservationId: string;
+  idempotencyKey: string;
+  reason: ReservationReleaseReason;
+}
+
+export interface MeteringPort {
+  reserveQuota(params: ReserveQuotaParams): Promise<ReserveQuotaResult>;
+  settleReservation(params: SettleReservationParams): Promise<void>;
+  releaseReservation(params: ReleaseReservationParams): Promise<void>;
+}
+
+export interface PlatformAdapters {
+  durableRunner: DurableRunnerPort;
+  sandbox: SandboxPort;
+  eventBus: EventBusPort;
+  storage: StoragePort;
+  repository: RepositoryPort;
+  llmGateway: LlmGatewayPort;
+  auth: AuthPort;
+  metering: MeteringPort;
+}
