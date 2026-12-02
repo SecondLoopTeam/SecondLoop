@@ -1,0 +1,107 @@
+# Self-hosted M1 stack.
+#
+#   cp docker/.env.example docker/.env   # then fill in both secrets
+#   docker compose -f docker/docker-compose.yml up -d postgres inngest
+#
+# OrbStack is the only supported local runtime (see the repository AGENTS.md).
+#
+# Two services run today and one is a placeholder. `postgres` and `inngest` are
+# real and are what the adapter contract suites and the durable runner were
+# verified against. `app` is the control plane, which arrives with the workbench
+# in Week 3 — its block is written but sits behind a profile so that a plain `up`
+# never fails on a build context that does not exist yet.
+
+name: secondloop
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: secondloop
+      POSTGRES_PASSWORD: secondloop
+      POSTGRES_DB: secondloop
+    volumes:
+      # postgres:18 moved the data directory under /var/lib/postgresql/<major>.
+      # Mounting the old /var/lib/postgresql/data path leaves the image refusing to
+      # start ("there appears to be PostgreSQL data in /var/lib/postgresql/data").
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U secondloop']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      # Non-default host port so a local Postgres on 5432 does not collide.
+      - '55432:5432'
+
+  inngest:
+    image: inngest/inngest:v1.53.0
+    restart: unless-stopped
+    # `inngest start` in single-container form is a development and personal
+    # deployment shape. The server is SSPL v1, so it must never be wrapped as a
+    # multi-tenant hosted orchestration service.
+    command:
+      - inngest
+      - start
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8288'
+      # Postgres keeps configuration and run history across restarts. The queue
+      # is still an in-process Redis, so an in-flight waitForEvent pause does not
+      # survive a restart; approvals are persisted by the control plane and
+      # replayed on resume for exactly this reason (docs/research/week1-probes.md).
+      - --postgres-uri
+      - postgresql://secondloop:secondloop@postgres:5432/secondloop
+      - --signing-key
+      - ${SECONDLOOP_SIGNING_KEY:?set SECONDLOOP_SIGNING_KEY in docker/.env}
+      - --event-key
+      - ${SECONDLOOP_EVENT_KEY:?set SECONDLOOP_EVENT_KEY in docker/.env}
+      # The UI and GraphQL surface have no auth of their own; keep them closed.
+      - --no-ui
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - '8288:8288'
+
+  # Control plane: the Hono server integrating the static frontend, the API, the
+  # LLM proxy and the selfhost adapters. Ships with the workbench in Week 3.
+  app:
+    profiles: ['app']
+    build:
+      context: ..
+      dockerfile: apps/selfhost-server/Dockerfile
+    restart: unless-stopped
+    environment:
+      SECONDLOOP_DATABASE_URL: postgresql://secondloop:secondloop@postgres:5432/secondloop
+      SECONDLOOP_INNGEST_BASE_URL: http://inngest:8288
+      SECONDLOOP_INNGEST_SIGNING_KEY: ${SECONDLOOP_SIGNING_KEY:?}
+      SECONDLOOP_INNGEST_EVENT_KEY: ${SECONDLOOP_EVENT_KEY:?}
+      # Must be reachable from inside a sandbox container, not from the host.
+      SECONDLOOP_PUBLIC_BASE_URL: http://host.docker.internal:3080
+      # Identical absolute path on both sides of the mount, which is what keeps
+      # in-container and host paths from ever disagreeing.
+      SECONDLOOP_WORKDIR_ROOT: /var/lib/secondloop/workdirs
+      SECONDLOOP_STORAGE_ROOT: /var/lib/secondloop/storage
+      SECONDLOOP_SANDBOX_IMAGE: secondloop-sandbox:dev
+    volumes:
+      # The sandbox dispatcher needs the Docker socket. Production should front
+      # this with a restricted proxy; the local stack trusts the operator.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - workdirs:/var/lib/secondloop/workdirs
+      - storage:/var/lib/secondloop/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      inngest:
+        condition: service_started
+    ports:
+      - '3080:3080'
+
+volumes:
+  postgres-data:
+  # Shared with every sandbox container at the same absolute path.
+  workdirs:
+  storage:

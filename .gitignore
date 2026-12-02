@@ -5,3 +5,6 @@ dist/
 
 # Planning documents stay local; see docs/plans/main.md.
 docs/
+
+# Local secrets; see docker/.env.example.
+.env

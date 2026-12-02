@@ -36,31 +36,29 @@ export function testDatabaseUrl(): string {
   );
 }
 
+/**
+ * Arbitrary but stable advisory-lock key. Any constant works; it only has to be the
+ * same in every worker so they queue behind one another.
+ */
+const MIGRATION_LOCK_KEY = 4_912_027;
+
 export async function createTestDatabase(): Promise<TestDatabase> {
   const client = postgres(testDatabaseUrl(), { max: 10, onnotice: () => {} });
 
-  // Every migration is idempotent-by-inspection: `0000` only creates tables when
-  // `runs` is absent, and `0001` is skipped when `sandbox_results` already exists.
-  const existing = await client`
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'runs'
-  `;
-  if (existing.length === 0) {
-    const raw = await readFile(join(MIGRATIONS_DIR, MIGRATIONS[0] ?? ''), 'utf8');
-    for (const statement of splitStatements(raw)) {
-      await client.unsafe(statement);
+  // Vitest runs test files in parallel workers, and every one of them bootstraps
+  // against the same database. Without serialization they all read "table absent"
+  // at the same moment and race to create it, so the first run against a fresh
+  // volume fails with duplicate-object errors while every later run passes. A
+  // session-level advisory lock makes the check-then-create atomic across workers.
+  await client`select pg_advisory_lock(${MIGRATION_LOCK_KEY})`;
+  try {
+    for (const migration of MIGRATIONS) {
+      await applyIfNeeded(client, migration);
     }
-  }
-
-  const hasSandboxResults = await client`
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'sandbox_results'
-  `;
-  if (hasSandboxResults.length === 0) {
-    const raw = await readFile(join(MIGRATIONS_DIR, MIGRATIONS[1] ?? ''), 'utf8');
-    for (const statement of splitStatements(raw)) {
-      await client.unsafe(statement);
-    }
+  } finally {
+    // Released explicitly rather than by closing the session, because this client
+    // goes on to serve the suite's queries.
+    await client`select pg_advisory_unlock(${MIGRATION_LOCK_KEY})`;
   }
 
   return {
@@ -70,6 +68,33 @@ export async function createTestDatabase(): Promise<TestDatabase> {
       await client.end({ timeout: 5 });
     },
   };
+}
+
+/**
+ * Each migration is guarded by the table it is responsible for, so applying an
+ * already-applied file is a no-op rather than an error.
+ */
+const MIGRATION_GUARDS: Record<string, string> = {
+  '0000_lonely_umar.sql': 'runs',
+  '0001_sandbox_results.sql': 'sandbox_results',
+};
+
+async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
+  const guard = MIGRATION_GUARDS[fileName];
+  if (guard === undefined) {
+    throw new Error(`migration ${fileName} has no guard table; add it to MIGRATION_GUARDS`);
+  }
+
+  const existing = await client`
+    select 1 from information_schema.tables
+    where table_schema = 'public' and table_name = ${guard}
+  `;
+  if (existing.length > 0) return;
+
+  const raw = await readFile(join(MIGRATIONS_DIR, fileName), 'utf8');
+  for (const statement of splitStatements(raw)) {
+    await client.unsafe(statement);
+  }
 }
 
 function splitStatements(raw: string): string[] {
