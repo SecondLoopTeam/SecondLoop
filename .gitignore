@@ -1,1 +1,7 @@
+node_modules/
+dist/
+.turbo/
+*.log
+
+# Planning documents stay local; see docs/plans/main.md.
 docs/
