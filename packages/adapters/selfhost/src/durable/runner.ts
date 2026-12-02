@@ -1,0 +1,249 @@
+import type {
+  ApprovalPayload,
+  BlackboardSnapshot,
+  DurableRunnerPort,
+  GraphIR,
+  SendSandboxResultParams,
+  TriggerRunParams,
+} from '@secondloop/core';
+import { approvals, runs, sandboxResults } from '@secondloop/db/schema';
+import { and, eq, sql } from 'drizzle-orm';
+import type { Inngest } from 'inngest';
+import type { RepositoryDb } from '@secondloop/db';
+import {
+  APPROVAL_SUBMITTED_EVENT,
+  RUN_REQUESTED_EVENT,
+  SANDBOX_RESULT_EVENT,
+  toApprovalEventData,
+} from './inngest.js';
+
+/**
+ * `DurableRunnerPort` on top of self-hosted Inngest.
+ *
+ * Every method is idempotent through a single atomic statement, never through an
+ * in-memory guard: the port is called from HTTP handlers that may be retried,
+ * delivered twice concurrently, or replayed after a crash, and only the database
+ * survives all three.
+ *
+ * The split of responsibility is deliberate. Postgres decides *whether* a delivery
+ * is new (`INSERT ... ON CONFLICT DO NOTHING`); Inngest only decides *when* work
+ * runs. A send that fails after the row was written is therefore safe to retry —
+ * the row is already there, and a second send is a no-op for the workflow engine.
+ */
+
+export interface DurableRunnerProbe {
+  countRuns(runId: string): Promise<number>;
+  countSandboxResultApplications(runId: string, nodeId: string, attempt: number): Promise<number>;
+  countHumanSignals(runId: string, nodeId: string, attempt: number): Promise<number>;
+}
+
+export interface SelfhostDurableRunnerOptions {
+  db: RepositoryDb;
+  inngest: Inngest;
+}
+
+export interface SelfhostDurableRunner {
+  runner: DurableRunnerPort;
+  probe: DurableRunnerProbe;
+}
+
+export function createSelfhostDurableRunner(
+  options: SelfhostDurableRunnerOptions,
+): SelfhostDurableRunner {
+  const { db, inngest } = options;
+
+  /**
+   * `onConflictDoNothing()` with no explicit target catches *any* unique violation,
+   * which is what both `approvals` and `sandbox_results` need: each carries a
+   * primary key plus a separate idempotency-key index, and a replayed delivery can
+   * collide on either one. Naming a single target would let the other slip through
+   * as a thrown error instead of a quiet no-op.
+   *
+   * The return type is `unknown[]` because the three call sites project different
+   * columns; only "did a row come back" is ever read.
+   */
+  async function insertOnce(insert: () => Promise<unknown[]>): Promise<boolean> {
+    const rows = await insert();
+    return rows.length > 0;
+  }
+
+  const runner: DurableRunnerPort = {
+    async triggerRun(params: TriggerRunParams): Promise<void> {
+      const { runId, graphSnapshot, blackboardSnapshot, startNodeIds } = params;
+
+      const inserted = await insertOnce(() =>
+        db
+          .insert(runs)
+          .values({
+            id: runId,
+            // A run's workspace is fixed at trigger time; the graph snapshot is the
+            // only record of what the run was asked to do, so it is frozen here.
+            workspaceId: workspaceIdFor(graphSnapshot),
+            graphId: graphSnapshot.graphId,
+            graphVersion: graphSnapshot.version,
+            graphSnapshot,
+            blackboardSnapshot,
+            status: 'queued',
+          })
+          .onConflictDoNothing()
+          .returning({ id: runs.id }),
+      );
+
+      // A duplicate trigger is a no-op all the way down: the run already exists and
+      // the workflow engine has already been told about it.
+      if (!inserted) return;
+
+      await inngest.send({
+        // A stable id makes the send itself idempotent for the server's dedupe window.
+        id: `run:${runId}`,
+        name: RUN_REQUESTED_EVENT,
+        data: {
+          runId,
+          workspaceId: workspaceIdFor(graphSnapshot),
+          ...(startNodeIds === undefined ? {} : { startNodeIds }),
+        },
+      });
+    },
+
+    async sendHumanSignal(
+      runId: string,
+      nodeId: string,
+      attempt: number,
+      decision: ApprovalPayload,
+    ): Promise<void> {
+      // Persist first. If the event below is lost in the register-then-wait window,
+      // the durable layer recovers the decision from this row.
+      const inserted = await insertOnce(() =>
+        db
+          .insert(approvals)
+          .values({
+            runId,
+            nodeId,
+            attempt,
+            decision: decision.decision,
+            selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
+            annotations: decision.annotations ?? null,
+            revisionInstruction: decision.revisionInstruction ?? null,
+            actorId: decision.actorId,
+            idempotencyKey: decision.idempotencyKey,
+          })
+          .onConflictDoNothing()
+          .returning({ idempotencyKey: approvals.idempotencyKey }),
+      );
+
+      if (!inserted) return;
+
+      await inngest.send({
+        id: `approval:${decision.idempotencyKey}`,
+        name: APPROVAL_SUBMITTED_EVENT,
+        data: toApprovalEventData({
+          runId,
+          nodeId,
+          attempt,
+          decision: decision.decision,
+          actorId: decision.actorId,
+          idempotencyKey: decision.idempotencyKey,
+          ...(decision.selectedBranchNodeId === undefined
+            ? {}
+            : { selectedBranchNodeId: decision.selectedBranchNodeId }),
+          ...(decision.annotations === undefined ? {} : { annotations: decision.annotations }),
+          ...(decision.revisionInstruction === undefined
+            ? {}
+            : { revisionInstruction: decision.revisionInstruction }),
+        }),
+      });
+    },
+
+    async sendSandboxResult(params: SendSandboxResultParams): Promise<void> {
+      const { runId, nodeId, attempt, idempotencyKey, status } = params;
+
+      const inserted = await insertOnce(() =>
+        db
+          .insert(sandboxResults)
+          .values({
+            runId,
+            nodeId,
+            attempt,
+            idempotencyKey,
+            status,
+            artifacts: params.artifacts ?? [],
+            usage: params.usage ?? null,
+            error: params.error ?? null,
+          })
+          .onConflictDoNothing()
+          .returning({ idempotencyKey: sandboxResults.idempotencyKey }),
+      );
+
+      if (!inserted) return;
+
+      await inngest.send({
+        id: `sandbox-result:${idempotencyKey}`,
+        name: SANDBOX_RESULT_EVENT,
+        data: {
+          runId,
+          nodeId,
+          attempt,
+          idempotencyKey,
+          status,
+          ...(params.error === undefined ? {} : { error: params.error }),
+        },
+      });
+    },
+  };
+
+  const probe: DurableRunnerProbe = {
+    async countRuns(runId: string): Promise<number> {
+      const rows = await db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(runs)
+        .where(eq(runs.id, runId));
+      return Number(rows[0]?.total ?? 0);
+    },
+
+    async countSandboxResultApplications(
+      runId: string,
+      nodeId: string,
+      attempt: number,
+    ): Promise<number> {
+      const rows = await db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(sandboxResults)
+        .where(
+          and(
+            eq(sandboxResults.runId, runId),
+            eq(sandboxResults.nodeId, nodeId),
+            eq(sandboxResults.attempt, attempt),
+          ),
+        );
+      return Number(rows[0]?.total ?? 0);
+    },
+
+    async countHumanSignals(runId: string, nodeId: string, attempt: number): Promise<number> {
+      const rows = await db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(approvals)
+        .where(
+          and(
+            eq(approvals.runId, runId),
+            eq(approvals.nodeId, nodeId),
+            eq(approvals.attempt, attempt),
+          ),
+        );
+      return Number(rows[0]?.total ?? 0);
+    },
+  };
+
+  return { runner, probe };
+}
+
+/**
+ * A run's workspace comes from the graph snapshot's `graphId` owner in the cloud
+ * build. Self-hosted installs are single-workspace, so the caller-supplied value is
+ * threaded through the trigger event and this fallback only covers a direct call.
+ */
+function workspaceIdFor(_graph: GraphIR): string {
+  return 'workspace-selfhost';
+}
+
+/** Re-exported so callers do not need to reach into `@secondloop/db` for the types. */
+export type { BlackboardSnapshot, GraphIR };

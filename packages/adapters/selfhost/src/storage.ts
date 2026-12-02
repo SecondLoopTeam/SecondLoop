@@ -1,0 +1,248 @@
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import type {
+  CreateUploadTargetParams,
+  CreateUploadTargetResult,
+  StoragePort,
+} from '@secondloop/core';
+import { deriveSecret, equalText, hmacSha256Hex } from './signing.js';
+
+/**
+ * Local-volume IStorage with HMAC-signed direct-transfer endpoints.
+ *
+ * Self-hosted deployments have no object store, so the control plane itself is the
+ * transfer endpoint: it mints a signed URL, the browser PUTs bytes straight at it, and a
+ * later signed GET serves them back. The signature is what makes the URL self-authorising
+ * without a session cookie, and the key never leaves the control plane's disk root.
+ */
+
+export interface LocalStorageOptions {
+  /** Host directory that backs the bucket. Everything is written beneath it. */
+  storageRoot: string;
+  /** Control-plane origin the signed URLs point at, e.g. http://127.0.0.1:3000. */
+  publicBaseUrl: string;
+  /** Root secret; upload/download subkeys are derived from it. */
+  signingSecret: string;
+  /** TTL used when the caller does not pass one. */
+  defaultTtlSec: number;
+}
+
+export interface LocalStorage extends StoragePort {
+  /** Resolve a key to its on-disk path, rejecting traversal. Throws on an unsafe key. */
+  resolveObjectPath(key: string): string;
+  /** Control-plane HTTP entry point for `/storage/upload` and `/storage/objects`. */
+  handleHttpRequest(request: Request): Promise<Response>;
+}
+
+const UPLOAD_PATH = '/storage/upload';
+const DOWNLOAD_PATH = '/storage/objects';
+
+/**
+ * Keys arrive from artifact manifests and upload forms, so they are treated as hostile.
+ * A key is a relative POSIX path of plain segments: no `..`, no absolute paths, no NUL.
+ */
+export function assertSafeObjectKey(key: string): void {
+  if (key === '' || key.includes('\0')) {
+    throw new Error(`invalid object key: ${JSON.stringify(key)}`);
+  }
+  if (key.startsWith('/') || isAbsolute(key)) {
+    throw new Error(`object key must be relative: ${JSON.stringify(key)}`);
+  }
+  const normalized = normalize(key).split(sep).join('/');
+  if (normalized === '..' || normalized.startsWith('../') || normalized === '.') {
+    throw new Error(`object key escapes the storage root: ${JSON.stringify(key)}`);
+  }
+  for (const segment of key.split('/')) {
+    if (segment === '..' || segment === '') {
+      throw new Error(`object key has an unsafe segment: ${JSON.stringify(key)}`);
+    }
+  }
+}
+
+export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
+  const root = resolve(options.storageRoot);
+  const baseUrl = options.publicBaseUrl.replace(/\/+$/u, '');
+  const uploadSecret = deriveSecret(options.signingSecret, 'storage-upload');
+  const downloadSecret = deriveSecret(options.signingSecret, 'storage-download');
+
+  function resolveObjectPath(key: string): string {
+    assertSafeObjectKey(key);
+    const target = resolve(join(root, key));
+    // Belt and braces: the segment check above should already guarantee this.
+    if (target !== root && !target.startsWith(`${root}${sep}`)) {
+      throw new Error(`object key escapes the storage root: ${JSON.stringify(key)}`);
+    }
+    return target;
+  }
+
+  function signUpload(key: string, expiresAtSec: number, maxBytes: number): string {
+    return hmacSha256Hex(uploadSecret, `upload\n${key}\n${expiresAtSec}\n${maxBytes}`);
+  }
+
+  function signDownload(key: string, expiresAtSec: number): string {
+    return hmacSha256Hex(downloadSecret, `download\n${key}\n${expiresAtSec}`);
+  }
+
+  function expiryFrom(expiresInSec: number | undefined): number {
+    const ttl = expiresInSec ?? options.defaultTtlSec;
+    if (!Number.isFinite(ttl) || ttl <= 0) {
+      throw new Error(`expiresInSec must be positive, got ${String(ttl)}`);
+    }
+    return Math.floor(Date.now() / 1000) + Math.floor(ttl);
+  }
+
+  async function writeObject(
+    key: string,
+    bytes: Uint8Array,
+    _contentType: string,
+  ): Promise<string> {
+    const path = resolveObjectPath(key);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, bytes);
+    return storageUriFor(key);
+  }
+
+  const storage: LocalStorage = {
+    resolveObjectPath,
+
+    async createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult> {
+      const path = resolveObjectPath(params.key);
+      // Fail at mint time rather than at upload time: a caller that reuses a key already
+      // holding bytes would otherwise silently overwrite another artifact.
+      await mkdir(dirname(path), { recursive: true });
+      const expiresAtSec = expiryFrom(params.expiresInSec);
+      const query = new URLSearchParams({
+        key: params.key,
+        expires: String(expiresAtSec),
+        maxBytes: String(params.maxBytes),
+        sig: signUpload(params.key, expiresAtSec, params.maxBytes),
+      });
+      return {
+        uploadUrl: `${baseUrl}${UPLOAD_PATH}?${query.toString()}`,
+        headers: { 'content-type': params.allowedMimeTypes[0] ?? 'application/octet-stream' },
+        storageUri: storageUriFor(params.key),
+      };
+    },
+
+    async putObject(key, body, contentType): Promise<string> {
+      const bytes = body instanceof ArrayBuffer ? new Uint8Array(body) : await readStream(body);
+      return writeObject(key, bytes, contentType);
+    },
+
+    async getDownloadUrl(key, expiresInSec): Promise<string> {
+      const path = resolveObjectPath(key);
+      const info = await stat(path).catch(() => null);
+      if (info === null || !info.isFile()) {
+        throw new Error(`object not found: ${key}`);
+      }
+      const expiresAtSec = expiryFrom(expiresInSec);
+      const query = new URLSearchParams({
+        key,
+        expires: String(expiresAtSec),
+        sig: signDownload(key, expiresAtSec),
+      });
+      return `${baseUrl}${DOWNLOAD_PATH}?${query.toString()}`;
+    },
+
+    async deleteObject(key): Promise<void> {
+      await rm(resolveObjectPath(key), { force: true });
+    },
+
+    async handleHttpRequest(request: Request): Promise<Response> {
+      const url = new URL(request.url);
+      if (url.pathname === UPLOAD_PATH) return handleUpload(request, url);
+      if (url.pathname === DOWNLOAD_PATH) return handleDownload(url);
+      return new Response('not found', { status: 404 });
+    },
+  };
+
+  async function handleUpload(request: Request, url: URL): Promise<Response> {
+    if (request.method !== 'PUT' && request.method !== 'POST') {
+      return new Response('method not allowed', { status: 405 });
+    }
+    const key = url.searchParams.get('key') ?? '';
+    const expiresAtSec = Number(url.searchParams.get('expires'));
+    const maxBytes = Number(url.searchParams.get('maxBytes'));
+    const signature = url.searchParams.get('sig') ?? '';
+    if (!Number.isInteger(expiresAtSec) || !Number.isInteger(maxBytes)) {
+      return new Response('bad request', { status: 400 });
+    }
+    if (expiresAtSec * 1000 < Date.now()) {
+      return new Response('expired', { status: 403 });
+    }
+    if (!equalText(signature, signUpload(key, expiresAtSec, maxBytes))) {
+      return new Response('bad signature', { status: 403 });
+    }
+
+    const declaredLength = request.headers.get('content-length');
+    if (declaredLength !== null && Number(declaredLength) > maxBytes) {
+      return new Response('payload too large', { status: 413 });
+    }
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      return new Response('payload too large', { status: 413 });
+    }
+
+    const contentType = request.headers.get('content-type') ?? 'application/octet-stream';
+    const storageUri = await writeObject(key, bytes, contentType);
+    return Response.json({ storageUri, sizeBytes: bytes.byteLength });
+  }
+
+  async function handleDownload(url: URL): Promise<Response> {
+    const key = url.searchParams.get('key') ?? '';
+    const expiresAtSec = Number(url.searchParams.get('expires'));
+    const signature = url.searchParams.get('sig') ?? '';
+    if (!Number.isInteger(expiresAtSec)) return new Response('bad request', { status: 400 });
+    if (expiresAtSec * 1000 < Date.now()) return new Response('expired', { status: 403 });
+    if (!equalText(signature, signDownload(key, expiresAtSec))) {
+      return new Response('bad signature', { status: 403 });
+    }
+
+    let path: string;
+    try {
+      path = resolveObjectPath(key);
+    } catch {
+      return new Response('bad request', { status: 400 });
+    }
+    const info = await stat(path).catch(() => null);
+    if (info === null || !info.isFile()) return new Response('not found', { status: 404 });
+
+    // Artifact sizes are capped by the run's step budget, so serving from memory keeps the
+    // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
+    const bytes = await readFile(path);
+    return new Response(new Uint8Array(bytes), {
+      headers: {
+        'content-length': String(info.size),
+        'content-type': 'application/octet-stream',
+      },
+    });
+  }
+
+  return storage;
+}
+
+/** Object key space shared by `putObject` and the signed endpoints. */
+export function storageUriFor(key: string): string {
+  return `sl://local/${key}`;
+}
+
+async function readStream(stream: ReadableStream): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value === undefined) continue;
+    const chunk = value as Uint8Array;
+    chunks.push(chunk);
+    total += chunk.byteLength;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}

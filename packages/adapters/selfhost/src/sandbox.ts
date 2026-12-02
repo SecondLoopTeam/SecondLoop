@@ -1,0 +1,515 @@
+import { chmod, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import type {
+  ArtifactEnvelope,
+  ArtifactType,
+  DispatchSkillJobParams,
+  DispatchSkillJobResult,
+  SandboxPort,
+  SandboxResultStatus,
+  StoragePort,
+  UsageReport,
+} from '@secondloop/core';
+import type { SandboxLimits } from './config.js';
+import type { ContainerState, DockerEngine } from './docker.js';
+import { hmacSha256Hex } from './signing.js';
+
+/**
+ * OrbStack Docker sandbox.
+ *
+ * Path consistency is the whole trick. The control plane writes a job's files into a host
+ * directory and mounts that *same absolute path* into the container — source and target are
+ * one string, so no path can drift between the two sides. A named volume would be the
+ * plan's preferred shape, but a volume lives inside OrbStack's VM while the control plane is
+ * a host process, so it could neither write the skill in nor read the output back. Binding
+ * an absolute host path keeps the identical-path guarantee and is usable from both sides.
+ *
+ * The container never receives a credential: its environment holds only the job-scoped LLM
+ * proxy token and the single-use callback secret.
+ */
+
+/** The JSON the container entrypoint prints on stdout. */
+export interface SandboxContainerOutput {
+  ok: boolean;
+  outputText?: string;
+  manifest?: unknown;
+  artifacts?: unknown;
+  error?: string;
+}
+
+export interface SandboxJobCallbackBody {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  idempotencyKey: string;
+  status: SandboxResultStatus;
+  artifacts: ArtifactEnvelope[];
+  usage: UsageReport;
+  error?: string;
+}
+
+export const SANDBOX_SIGNATURE_HEADER = 'x-secondloop-signature';
+
+export interface SelfhostSandboxOptions {
+  docker: DockerEngine;
+  /** Host directory holding one subdirectory per job. Mounted at the same absolute path. */
+  workdirRoot: string;
+  /** Image holding the trusted harness. */
+  image: string;
+  limits: SandboxLimits;
+  /** Origin the container uses to reach the control plane, e.g. http://host.docker.internal:3000. */
+  publicBaseUrl: string;
+  /** Model ref handed to the container; the proxy decides what it resolves to. */
+  modelRef: string;
+  /** Container user; the image's unprivileged `skill` account. */
+  containerUser?: string;
+  /** Uploads collected output files. Without it a job reports no artifacts. */
+  storage?: StoragePort;
+  /** Mints a short-lived download URL for one upstream artifact. */
+  resolveArtifactDownloadUrl?: (artifact: ArtifactEnvelope) => Promise<string>;
+  /** Builds the instruction the Skill runs. Defaults to a deterministic per-node prompt. */
+  composeSkillPrompt?: (params: DispatchSkillJobParams) => string;
+  /** Directory holding checked-out skills, used to materialise `skill://<name>` URIs. */
+  skillsRoot?: string;
+  /** How often the watcher asks Docker whether the container exited. */
+  pollIntervalMs?: number;
+}
+
+export interface SelfhostSandbox extends SandboxPort {
+  /** Kill every tracked job and delete its workdir. Safe to call repeatedly. */
+  cleanup(): Promise<void>;
+  /** Verify a callback POST body against the signature the sandbox sent. */
+  verifyCallback(secret: string, rawBody: string, signatureHeader: string | null): boolean;
+}
+
+interface JobRecord {
+  jobId: string;
+  containerId: string;
+  workspaceDir: string;
+  params: DispatchSkillJobParams;
+  /** Set when the control plane asked to abort, so the callback reports `aborted`. */
+  abortRequested: boolean;
+  /** Set when the job was force-killed; such a job posts no callback. */
+  killed: boolean;
+  sandboxSessionId?: string;
+}
+
+const CONTAINER_NAME_PREFIX = 'secondloop-job';
+const DEFAULT_POLL_INTERVAL_MS = 500;
+/** Grace period between SIGTERM and SIGKILL when the control plane aborts a job. */
+const ABORT_GRACE_SEC = 5;
+
+export function createSelfhostSandbox(options: SelfhostSandboxOptions): SelfhostSandbox {
+  const jobs = new Map<string, JobRecord>();
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const containerUser = options.containerUser ?? '10001:10001';
+  const workdirRoot = resolve(options.workdirRoot);
+
+  function composePrompt(params: DispatchSkillJobParams): string {
+    if (options.composeSkillPrompt !== undefined) return options.composeSkillPrompt(params);
+    return [
+      `Run skill ${params.skillUri} for run ${params.runId}, node ${params.nodeId},`,
+      `attempt ${params.attempt}.`,
+      'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
+    ].join(' ');
+  }
+
+  function signatureFor(secret: string, rawBody: string): string {
+    return `sha256=${hmacSha256Hex(secret, rawBody)}`;
+  }
+
+  async function collectArtifacts(
+    record: JobRecord,
+    parsed: SandboxContainerOutput,
+  ): Promise<ArtifactEnvelope[]> {
+    const storage = options.storage;
+    if (storage === undefined) return [];
+
+    const files = Array.isArray(parsed.artifacts) ? parsed.artifacts : [];
+    const envelopes: ArtifactEnvelope[] = [];
+    for (const entry of files) {
+      if (typeof entry !== 'object' || entry === null) continue;
+      const file = entry as { relativePath?: unknown; type?: unknown };
+      const relativePath = typeof file.relativePath === 'string' ? file.relativePath : '';
+      // The harness already rejected traversal; this is the second gate, because the key
+      // below becomes a storage path.
+      if (relativePath === '' || relativePath.includes('..')) continue;
+
+      const absolutePath = join(record.workspaceDir, 'output', relativePath);
+      const info = await stat(absolutePath).catch(() => null);
+      if (info === null || !info.isFile()) continue;
+
+      const key = `artifacts/${record.params.runId}/${record.params.nodeId}/${record.params.attempt}/${relativePath}`;
+      const bytes = await readFile(absolutePath);
+      const storageUri = await storage.putObject(key, toArrayBuffer(bytes), guessMimeType(relativePath));
+
+      envelopes.push({
+        artifactId: `${record.jobId}:${relativePath}`,
+        runId: record.params.runId,
+        nodeId: record.params.nodeId,
+        attempt: record.params.attempt,
+        // The control plane owns the real input hash; this keeps the envelope well-formed
+        // until it re-derives it from the frozen blackboard.
+        inputHash: record.params.blackboardSnapshot.contentHash,
+        type: (typeof file.type === 'string' ? file.type : 'bundle') as ArtifactType,
+        summary: relativePath,
+        storageUri,
+        sizeBytes: info.size,
+      });
+    }
+    return envelopes;
+  }
+
+  async function finish(
+    record: JobRecord,
+    status: SandboxResultStatus,
+    error: string | undefined,
+  ): Promise<void> {
+    jobs.delete(record.jobId);
+
+    const logs = await options.docker.logs(record.containerId).catch(() => '');
+    const parsed = parseContainerOutput(logs);
+    const artifacts = status === 'succeeded' ? await collectArtifacts(record, parsed) : [];
+    const failureMessage = error ?? parsed.error;
+
+    const body: SandboxJobCallbackBody = {
+      runId: record.params.runId,
+      nodeId: record.params.nodeId,
+      attempt: record.params.attempt,
+      // Stable for the life of the job, so a duplicate POST is idempotent at the receiver.
+      idempotencyKey: `sandbox-result:${record.jobId}`,
+      status,
+      artifacts,
+      usage: { promptTokens: 0, completionTokens: 0, sandboxSeconds: 0, modelCalls: 0 },
+      ...(failureMessage === undefined ? {} : { error: failureMessage }),
+    };
+
+    // Read the logs before removing: AutoRemove would race the read.
+    await options.docker.removeContainer(record.containerId).catch(() => {});
+    await postCallback(record.params, body, signatureFor).catch(() => {
+      // The control plane also polls node state, so a lost callback delays a run rather
+      // than corrupting it. Swallowing keeps the watcher alive for the next job.
+    });
+  }
+
+  /**
+   * Poll until the container exits, then collect and report.
+   *
+   * Docker's HTTP API has no "wait" call that does not hijack the connection, and a
+   * hijacked socket is a far bigger surface than a poll loop for a job that runs for
+   * minutes. The poll also gives a natural place to enforce the node's wall-clock budget.
+   */
+  function watch(record: JobRecord): void {
+    const deadlineMs = Date.now() + record.params.budget.timeoutSec * 1000;
+    const timer = setInterval(() => {
+      void (async () => {
+        if (record.killed) {
+          clearInterval(timer);
+          return;
+        }
+        let state: ContainerState | null;
+        try {
+          state = await options.docker.inspectState(record.containerId);
+        } catch {
+          return;
+        }
+        if (state === null) {
+          clearInterval(timer);
+          await finish(record, 'failed', 'container disappeared before reporting');
+          return;
+        }
+        if (state.running) {
+          if (Date.now() > deadlineMs) {
+            clearInterval(timer);
+            await options.docker.killContainer(record.containerId).catch(() => {});
+            await finish(record, 'timed_out', `exceeded ${record.params.budget.timeoutSec}s budget`);
+          }
+          return;
+        }
+        clearInterval(timer);
+        const status: SandboxResultStatus = record.abortRequested
+          ? 'aborted'
+          : state.exitCode === 0
+            ? 'succeeded'
+            : 'failed';
+        await finish(
+          record,
+          status,
+          state.exitCode === 0 ? undefined : `exit code ${String(state.exitCode)}`,
+        );
+      })();
+    }, pollIntervalMs);
+    // The watcher must not hold the process open: a restarted control plane loses the job
+    // table anyway, which is already true of every in-memory field here.
+    timer.unref?.();
+  }
+
+  async function killJobById(jobId: string): Promise<void> {
+    const job = jobs.get(jobId);
+    if (job === undefined) return;
+    job.killed = true;
+    // SIGKILL, then remove the container and the workdir: a killed job leaves nothing
+    // behind, and it deliberately posts no callback — the kill is the authoritative
+    // outcome for the control plane.
+    await options.docker.killContainer(job.containerId);
+    await options.docker.removeContainer(job.containerId);
+    jobs.delete(jobId);
+    await rm(job.workspaceDir, { recursive: true, force: true });
+  }
+
+  return {
+    async dispatchSkillJob(params): Promise<DispatchSkillJobResult> {
+      const jobId = newJobId(params);
+      const workspaceDir = join(workdirRoot, jobId);
+      const prompt = composePrompt(params);
+
+      await prepareWorkspace(workspaceDir, params, options, prompt);
+
+      const containerId = await options.docker.createContainer(
+        `${CONTAINER_NAME_PREFIX}-${jobId}`,
+        {
+          image: options.image,
+          workspaceDir,
+          // Only what the harness reads, plus the job-scoped handle. No database URL, no
+          // storage root, no provider key.
+          env: {
+            SECONDLOOP_WORKSPACE_DIR: workspaceDir,
+            SECONDLOOP_SKILL_PROMPT: prompt,
+            SECONDLOOP_LLM_PROXY_URL: `${options.publicBaseUrl.replace(/\/+$/u, '')}/llm/proxy`,
+            SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
+            SECONDLOOP_MODEL_REF: options.modelRef,
+          },
+          user: containerUser,
+          memoryMb: options.limits.memoryMb,
+          cpus: options.limits.cpus,
+          pidsLimit: options.limits.pidsLimit,
+          // Source equals target on every entry: the identical-path contract. The nested
+          // skill/input mounts win over the parent one by path depth, which is how they
+          // stay read-only while output/ stays writable.
+          mounts: [
+            { source: workspaceDir, target: workspaceDir },
+            { source: join(workspaceDir, 'skill'), target: join(workspaceDir, 'skill'), readOnly: true },
+            { source: join(workspaceDir, 'input'), target: join(workspaceDir, 'input'), readOnly: true },
+          ],
+        },
+      );
+
+      const record: JobRecord = {
+        jobId,
+        containerId,
+        workspaceDir,
+        params,
+        abortRequested: false,
+        killed: false,
+        ...(params.sandboxSessionId === undefined
+          ? {}
+          : { sandboxSessionId: params.sandboxSessionId }),
+      };
+      jobs.set(jobId, record);
+
+      try {
+        await options.docker.startContainer(containerId);
+      } catch (error) {
+        jobs.delete(jobId);
+        await options.docker.removeContainer(containerId).catch(() => {});
+        throw error;
+      }
+      watch(record);
+
+      return {
+        jobId,
+        ...(record.sandboxSessionId === undefined
+          ? {}
+          : { sandboxSessionId: record.sandboxSessionId }),
+      };
+    },
+
+    async steerRunningJob(jobId, instruction): Promise<void> {
+      const job = jobs.get(jobId);
+      // A job that already ended cannot be steered. Treated as a no-op rather than an
+      // error, matching the declared unknown-job behaviour of this adapter.
+      if (job === undefined) return;
+
+      // The harness has no steering channel yet, so the instruction is dropped into the
+      // job's control directory. `packages/skill-runner` must poll it before the
+      // instruction actually reaches the agent; until then this records intent only.
+      const controlDir = join(job.workspaceDir, 'control');
+      await mkdir(controlDir, { recursive: true });
+      await writeFile(
+        join(controlDir, `steer-${Date.now().toString(36)}.json`),
+        JSON.stringify({ instruction, ts: Date.now(), nodeId: job.params.nodeId }),
+        'utf8',
+      );
+    },
+
+    async abortJob(jobId): Promise<void> {
+      const job = jobs.get(jobId);
+      if (job === undefined) return;
+      job.abortRequested = true;
+      // SIGTERM first: the container still flushes its output, and the watcher then reports
+      // `aborted` instead of guessing from an exit code.
+      await options.docker.stopContainer(job.containerId, ABORT_GRACE_SEC);
+    },
+
+    async killJob(jobId): Promise<void> {
+      await killJobById(jobId);
+    },
+
+    async cleanup(): Promise<void> {
+      for (const jobId of [...jobs.keys()]) {
+        await killJobById(jobId).catch(() => {
+          // Cleanup must not fail on a container that already vanished.
+        });
+      }
+    },
+
+    verifyCallback(secret, rawBody, signatureHeader): boolean {
+      if (signatureHeader === null) return false;
+      return signatureHeader === signatureFor(secret, rawBody);
+    },
+  };
+}
+
+async function postCallback(
+  params: DispatchSkillJobParams,
+  body: SandboxJobCallbackBody,
+  sign: (secret: string, rawBody: string) => string,
+): Promise<void> {
+  const rawBody = JSON.stringify(body);
+  await fetch(params.callbackUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      [SANDBOX_SIGNATURE_HEADER]: sign(params.callbackSecret, rawBody),
+    },
+    body: rawBody,
+    signal: AbortSignal.timeout(10_000),
+  });
+}
+
+async function prepareWorkspace(
+  workspaceDir: string,
+  params: DispatchSkillJobParams,
+  options: SelfhostSandboxOptions,
+  prompt: string,
+): Promise<void> {
+  await rm(workspaceDir, { recursive: true, force: true });
+  const skillDir = join(workspaceDir, 'skill');
+  const inputDir = join(workspaceDir, 'input');
+  const outputDir = join(workspaceDir, 'output');
+  await mkdir(skillDir, { recursive: true });
+  await mkdir(inputDir, { recursive: true });
+  await mkdir(outputDir, { recursive: true });
+  // The container runs as uid 10001 while the host user owns the directory. output/ is the
+  // one place the Skill writes, so it is opened up rather than chown'd (which needs root).
+  await chmod(outputDir, 0o777).catch(() => {});
+
+  const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
+  if (!materialized) {
+    // No SKILL.md on disk: the harness fails fast inside the container and reports it
+    // through the callback. Writing a stub keeps that failure diagnosable instead of
+    // turning it into a mount error.
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: missing-skill',
+        'description: placeholder written because the skill could not be materialised',
+        '---',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+  }
+
+  await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
+
+  const index: Record<string, unknown> = {};
+  for (const artifact of params.inputIndex) {
+    index[artifact.artifactId] = {
+      ...artifact,
+      downloadUrl:
+        options.resolveArtifactDownloadUrl === undefined
+          ? ''
+          : await options.resolveArtifactDownloadUrl(artifact),
+    };
+  }
+  await writeFile(join(inputDir, 'index.json'), JSON.stringify(index), 'utf8');
+  await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
+}
+
+/**
+ * Copy a skill into the job's skill dir. Supports `file:///abs/path`, an absolute path, and
+ * `skill://<name>` resolved under `skillsRoot`. Returns false when nothing was found.
+ */
+async function materializeSkill(
+  skillUri: string,
+  skillDir: string,
+  skillsRoot: string | undefined,
+): Promise<boolean> {
+  let source: string | null = null;
+  if (skillUri.startsWith('file://')) {
+    source = skillUri.slice('file://'.length);
+  } else if (skillUri.startsWith('skill://') && skillsRoot !== undefined) {
+    source = join(skillsRoot, skillUri.slice('skill://'.length));
+  } else if (skillUri.startsWith('/')) {
+    source = skillUri;
+  }
+  if (source === null) return false;
+
+  const info = await stat(source).catch(() => null);
+  if (info === null) return false;
+  if (info.isDirectory()) {
+    await cp(source, skillDir, { recursive: true });
+    return true;
+  }
+  if (info.isFile()) {
+    await cp(source, join(skillDir, 'SKILL.md'));
+    return true;
+  }
+  return false;
+}
+
+/** The container prints exactly one JSON result line; anything before it is harness noise. */
+export function parseContainerOutput(logs: string): SandboxContainerOutput {
+  const lines = logs
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? '';
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line) as SandboxContainerOutput;
+      if (typeof parsed.ok === 'boolean') return parsed;
+    } catch {
+      // Not the result line; keep looking upwards.
+    }
+  }
+  return { ok: false, error: 'container produced no result JSON' };
+}
+
+function newJobId(params: DispatchSkillJobParams): string {
+  const noise = Math.random().toString(36).slice(2, 8);
+  return `${params.runId}-${params.nodeId}-${params.attempt}-${Date.now().toString(36)}-${noise}`
+    .replace(/[^A-Za-z0-9_.-]/g, '-')
+    .slice(0, 120);
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  return buffer;
+}
+
+function guessMimeType(relativePath: string): string {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.md')) return 'text/markdown';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}

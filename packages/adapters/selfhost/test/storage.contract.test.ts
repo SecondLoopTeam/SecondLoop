@@ -1,0 +1,83 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { describeStoragePortContract } from '@secondloop/adapter-tests';
+import { createLocalStorage, type LocalStorage } from '../src/storage.js';
+
+/**
+ * Storage needs no external service: the adapter's whole substrate is a temp directory.
+ * The signed endpoints are exercised through `handleHttpRequest`, so the HMAC path is
+ * covered by the same test that covers the port.
+ */
+
+let storageRoot = '';
+let storage: LocalStorage;
+
+beforeAll(async () => {
+  storageRoot = await mkdtemp(join(tmpdir(), 'secondloop-storage-'));
+  storage = createLocalStorage({
+    storageRoot,
+    publicBaseUrl: 'http://127.0.0.1:3000',
+    signingSecret: 'test-signing-secret',
+    defaultTtlSec: 900,
+  });
+});
+
+afterAll(async () => {
+  await rm(storageRoot, { recursive: true, force: true });
+});
+
+describeStoragePortContract('selfhost local volume', () => storage);
+
+describe('LocalStorage signed endpoints', () => {
+  it('serves bytes back through a signed upload followed by a signed download', async () => {
+    const key = 'roundtrip/upload.bin';
+    const target = await storage.createUploadTarget({
+      key,
+      maxBytes: 64,
+      allowedMimeTypes: ['application/octet-stream'],
+    });
+
+    const upload = await storage.handleHttpRequest(
+      new Request(target.uploadUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: new TextEncoder().encode('signed body'),
+      }),
+    );
+    expect(upload.status).toBe(200);
+
+    const downloadUrl = await storage.getDownloadUrl(key);
+    const download = await storage.handleHttpRequest(new Request(downloadUrl));
+    expect(download.status).toBe(200);
+    expect(await download.text()).toBe('signed body');
+  });
+
+  it('rejects an upload whose signature was tampered with', async () => {
+    const target = await storage.createUploadTarget({
+      key: 'roundtrip/tampered.bin',
+      maxBytes: 64,
+      allowedMimeTypes: ['application/octet-stream'],
+    });
+    const tampered = new URL(target.uploadUrl);
+    tampered.searchParams.set('maxBytes', '999999');
+
+    const response = await storage.handleHttpRequest(
+      new Request(tampered, { method: 'PUT', body: new TextEncoder().encode('x') }),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('refuses a key that tries to escape the storage root', async () => {
+    await expect(storage.putObject('../escape.txt', new ArrayBuffer(1), 'text/plain')).rejects.toThrow();
+    await expect(storage.getDownloadUrl('a/../../escape.txt')).rejects.toThrow();
+  });
+
+  it('keeps bytes under storageRoot, not beside it', async () => {
+    const key = 'layout/nested/file.txt';
+    await storage.putObject(key, new TextEncoder().encode('nested').buffer as ArrayBuffer, 'text/plain');
+    const onDisk = await readFile(join(storageRoot, key), 'utf8');
+    expect(onDisk).toBe('nested');
+  });
+});

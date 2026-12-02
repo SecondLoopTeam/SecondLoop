@@ -1,0 +1,29 @@
+{
+  "name": "@secondloop/adapters-selfhost",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@secondloop/core": "workspace:*",
+    "@secondloop/db": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "inngest": "4.27.0",
+    "postgres": "4.2.0"
+  },
+  "devDependencies": {
+    "@secondloop/adapter-tests": "workspace:*",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
