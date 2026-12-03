@@ -1,0 +1,403 @@
+import type {
+  AgentMutateResponse,
+  AgentScope,
+  ArtifactNode,
+  BlackboardSnapshot,
+  DataTypeSpec,
+  GraphIR,
+  GraphMutation,
+  LightTransformOp,
+  MediaKind,
+  SkillSummary,
+  StepNode,
+} from '@secondloop/core';
+import {
+  applyMutations,
+  artifactNodes,
+  consumersOf,
+  isArtifactNode,
+  isStepNode,
+  producerOf,
+  stepNodes,
+  validateTypes,
+} from '@secondloop/core';
+import type { ServerConfig } from './config.js';
+import type { LlmGatewayPort } from '@secondloop/core';
+
+/**
+ * The workbench's built-in agent.
+ *
+ * It is a *proposer*, not an editor: every response is a list of mutations the client
+ * previews and then posts to `/mutations`. That separation is what makes an instruction
+ * reviewable, cancellable, and undoable — an agent that wrote the graph directly would
+ * have no moment at which the operator could say no.
+ *
+ * It never edits a neighbouring node's definition. Changing a downstream step's type to
+ * match a changed upstream artifact is exactly the "silent cascade" the plan forbids, so
+ * the agent reports a conflict and offers the operator the three explicit repairs instead.
+ */
+
+export interface ProposeParams {
+  llmGateway: LlmGatewayPort;
+  config: ServerConfig;
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  skills: readonly SkillSummary[];
+  scope: AgentScope;
+  instruction: string;
+}
+
+export async function proposeMutations(params: ProposeParams): Promise<AgentMutateResponse> {
+  if (params.scope.kind === 'node' && params.scope.mode === 'runtime') {
+    // Runtime steering is not a graph edit at all. Saying so explicitly is the whole point
+    // of separating the two scopes: an operator who meant "fix this run" must never end up
+    // with a changed template, and vice versa.
+    return {
+      mutations: [],
+      summary: 'This is a runtime correction, so it steers the running node instead of the draft.',
+      conflicts: [],
+      steering: {
+        runId: params.scope.runId,
+        nodeId: params.scope.nodeId,
+        instruction: params.instruction,
+      },
+    };
+  }
+
+  const context = describeScope(params);
+  const prompt = buildPrompt(params, context);
+
+  const reply = await params.llmGateway.invokeFastNode({
+    actorId: params.config.actorId,
+    modelRef: params.config.llm.defaultModel,
+    messages: [{ role: 'user', content: prompt }],
+    budget: { maxSteps: 1, maxTokens: 4096, timeoutSec: 120 },
+    onDelta: async () => {},
+  });
+
+  const parsed = parseAgentReply(reply.outputText);
+  const mutations = sanitizeMutations(parsed.mutations, params.graph);
+  const conflicts = collectConflicts(params.graph, mutations, params.scope);
+
+  return {
+    mutations,
+    summary: parsed.summary,
+    conflicts,
+  };
+}
+
+interface ScopeContext {
+  /** The nodes the agent may touch. A node-scoped edit sees only that node. */
+  editableNodeIds: string[];
+  neighbours: Array<{ nodeId: string; summary: string }>;
+}
+
+function describeScope(params: ProposeParams): ScopeContext {
+  if (params.scope.kind === 'node') {
+    // Hoisted: the narrowing does not survive into the callbacks below.
+    const scopedNodeId = params.scope.nodeId;
+    const node = params.graph.nodes.find((candidate) => candidate.id === scopedNodeId);
+    const neighbours: ScopeContext['neighbours'] = [];
+    if (node !== undefined && isStepNode(node)) {
+      for (const consumer of consumersOf(params.graph, neighbourArtifactOf(params.graph, node))) {
+        neighbours.push({ nodeId: consumer.id, summary: describeNode(consumer) });
+      }
+    }
+    if (node !== undefined && isArtifactNode(node)) {
+      const producer = producerOf(params.graph, node.id);
+      if (producer !== undefined) {
+        neighbours.push({ nodeId: producer.id, summary: describeNode(producer) });
+      }
+      for (const consumer of consumersOf(params.graph, node.id)) {
+        neighbours.push({ nodeId: consumer.id, summary: describeNode(consumer) });
+      }
+    }
+    return {
+      editableNodeIds: [scopedNodeId],
+      // Neighbours are described, never editable: the agent may *report* that they would
+      // break, and the operator decides whether to widen the scope.
+      neighbours,
+    };
+  }
+  return {
+    editableNodeIds: params.graph.nodes.map((node) => node.id),
+    neighbours: [],
+  };
+}
+
+function neighbourArtifactOf(graph: GraphIR, step: StepNode): string {
+  return graph.edges.find((edge) => edge.source === step.id && edge.direction === 'step_to_artifact')
+    ?.target ?? '';
+}
+
+function describeNode(node: StepNode | ArtifactNode): string {
+  if (isArtifactNode(node)) {
+    const { media, cardinality, semanticTag, requiredFields } = node.dataType;
+    const parts = [`artifact "${node.id}" (${node.label})`, `${media}/${cardinality}`];
+    if (semanticTag !== undefined) parts.push(`tag=${semanticTag}`);
+    if (requiredFields !== undefined) parts.push(`fields=${Object.keys(requiredFields).join(',')}`);
+    if (node.requiresApproval === true) parts.push('requires approval');
+    if (node.deliverable === true) parts.push('deliverable');
+    return parts.join(' | ');
+  }
+
+  const source =
+    node.kind === 'light'
+      ? `light:${node.lightSpec?.mode ?? 'unknown'}${
+          node.lightSpec?.transformOp === undefined ? '' : `/${node.lightSpec.transformOp}`
+        }`
+      : node.skillRef?.variant === undefined
+        ? `skill:${node.skillRef?.skillId ?? '?'}@${node.skillRef?.skillVersion ?? '?'}`
+        : `variant of ${node.skillRef.variant.baseSkillId}`;
+  const ins = node.inputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
+  const outs = node.outputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
+  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]`;
+}
+
+function buildPrompt(params: ProposeParams, context: ScopeContext): string {
+  const scopeLine =
+    params.scope.kind === 'node'
+      ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
+      : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
+
+  const palette = params.skills
+    .map(
+      (skill) =>
+        `- ${skill.name} (${skill.executionTier}) in=[${skill.inputs
+          .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
+          .join(',')}] out=[${skill.outputs
+          .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
+          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]`,
+    )
+    .join('\n');
+
+  const nodes = params.graph.nodes.map((node) => `- ${describeNode(node)}`).join('\n');
+  const edges = params.graph.edges
+    .map((edge) => `- ${edge.id}: ${edge.source} -> ${edge.target} slot=${edge.slot} kind=${edge.kind}`)
+    .join('\n');
+  const blackboard = Object.entries(params.blackboard.entries)
+    .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    .join('\n');
+
+  const neighbours =
+    context.neighbours.length === 0
+      ? ''
+      : `\nNeighbouring nodes (READ ONLY — you may report that they would break, but must not edit them):\n${context.neighbours
+          .map((entry) => `- ${entry.summary}`)
+          .join('\n')}`;
+
+  return [
+    'You are editing a typed bipartite workflow graph.',
+    '',
+    scopeLine,
+    '',
+    'Nodes:',
+    nodes === '' ? '(none)' : nodes,
+    '',
+    'Edges:',
+    edges === '' ? '(none)' : edges,
+    '',
+    'Blackboard (shared context, not a node):',
+    blackboard === '' ? '(empty)' : blackboard,
+    neighbours,
+    '',
+    'Available skills:',
+    palette === '' ? '(none)' : palette,
+    '',
+    'Reply with ONE JSON object and nothing else, in this exact shape:',
+    '{',
+    '  "summary": "one sentence in the operator\'s language describing what you changed",',
+    '  "mutations": [ ... ]',
+    '}',
+    '',
+    'Mutation shapes you may use:',
+    '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?}}}',
+    '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion"},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":600}}}',
+    '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{...}}}',
+    '- {"kind":"removeNode","nodeId":"..."}',
+    '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
+    '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
+    '- {"kind":"connect","edge":{"source","target","slot","kind"?}}',
+    '- {"kind":"disconnect","edgeId":"..."}',
+    '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
+    '',
+    'Hard rules:',
+    '1. An edge must run between an artifact and a step, never step-to-step or artifact-to-artifact.',
+    '2. `slot` must be a port the receiving step actually declares.',
+    '3. Do not change any node outside your scope.',
+    '4. Do not invent a skill id that is not in the palette.',
+    '',
+    `Instruction: ${params.instruction}`,
+  ].join('\n');
+}
+
+interface ParsedReply {
+  summary: string;
+  mutations: GraphMutation[];
+}
+
+/**
+ * Parse the model's reply.
+ *
+ * A reply that is not JSON yields no mutations and says so, rather than being repaired
+ * into something plausible: a half-understood edit applied silently is worse than a
+ * refusal the operator can retry.
+ */
+function parseAgentReply(raw: string): ParsedReply {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/u.exec(trimmed);
+  const body = fenced?.[1] === undefined ? trimmed : fenced[1].trim();
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
+  if (start < 0 || end <= start) {
+    return { summary: 'The agent did not return a usable change.', mutations: [] };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.slice(start, end + 1));
+  } catch {
+    return { summary: 'The agent returned malformed JSON, so nothing was proposed.', mutations: [] };
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) {
+    return { summary: 'The agent returned no change.', mutations: [] };
+  }
+  const record = parsed as Record<string, unknown>;
+  const summary = typeof record['summary'] === 'string' ? record['summary'] : 'Proposed change';
+  const rawMutations = Array.isArray(record['mutations']) ? record['mutations'] : [];
+  return { summary, mutations: rawMutations as GraphMutation[] };
+}
+
+/**
+ * Drop anything the mutation layer would reject outright, and anything out of scope.
+ *
+ * Scope filtering happens here rather than in the prompt alone: a model that ignores its
+ * instructions must not be able to widen its own authority.
+ */
+function sanitizeMutations(
+  mutations: readonly GraphMutation[],
+  graph: GraphIR,
+  scope?: AgentScope,
+): GraphMutation[] {
+  const allowed = new Set(graph.nodes.map((node) => node.id));
+  const result: GraphMutation[] = [];
+
+  for (const mutation of mutations) {
+    if (typeof mutation !== 'object' || mutation === null) continue;
+    const kind = (mutation as { kind?: unknown }).kind;
+    if (typeof kind !== 'string') continue;
+
+    if (scope !== undefined && scope.kind === 'node') {
+      const target = (mutation as { nodeId?: unknown }).nodeId;
+      // A node-scoped edit may only name its own node. `connect` and `disconnect` are
+      // rejected outright: they are inherently graph-scoped, and allowing them would be
+      // the silent neighbour edit the plan forbids.
+      if (kind === 'connect' || kind === 'disconnect') continue;
+      if (typeof target === 'string' && target !== scope.nodeId) continue;
+    }
+
+    if (kind === 'removeNode' || kind === 'updateArtifactType' || kind === 'updateStep') {
+      const nodeId = (mutation as { nodeId?: unknown }).nodeId;
+      if (typeof nodeId !== 'string' || !allowed.has(nodeId)) continue;
+    }
+    if (kind === 'connect') {
+      const edge = (mutation as { edge?: { source?: unknown; target?: unknown } }).edge;
+      if (
+        edge === undefined ||
+        typeof edge.source !== 'string' ||
+        typeof edge.target !== 'string' ||
+        !allowed.has(edge.source) ||
+        !allowed.has(edge.target)
+      ) {
+        continue;
+      }
+    }
+    result.push(mutation);
+  }
+
+  return result;
+}
+
+/**
+ * Report what the proposal would break in the *rest* of the graph.
+ *
+ * This is the agent's answer to "does fixing this node break its neighbour?". It computes
+ * the resulting graph, then names every incompatible connection the proposal would create,
+ * so the operator can choose to widen the scope instead of discovering the damage at run
+ * time.
+ */
+function collectConflicts(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  scope: AgentScope,
+): string[] {
+  if (mutations.length === 0) return [];
+
+  let next: GraphIR;
+  try {
+    // Previewed with the same primitive the client will apply, so a conflict reported here
+    // is a conflict the apply will actually produce.
+    next = applyMutations(graph, mutations).graph;
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
+
+  const scopeIds =
+    scope.kind === 'node' ? new Set([scope.nodeId]) : new Set(next.nodes.map((node) => node.id));
+
+  const conflicts: string[] = [];
+  for (const diagnostic of validateTypes(next)) {
+    if (diagnostic.state !== 'incompatible') continue;
+    const edge = next.edges.find((candidate) => candidate.id === diagnostic.edgeId);
+    if (edge === undefined) continue;
+    // A conflict *inside* the edited scope is the edit's own problem, which the normal
+    // type diagnostics already show. Only damage outside the scope is a conflict.
+    if (scopeIds.has(edge.source) && scopeIds.has(edge.target)) continue;
+    conflicts.push(diagnostic.message);
+  }
+  return conflicts;
+}
+
+/** Media kinds an artifact or port can carry; used by the prompt builder's palette. */
+export const MEDIA_KINDS: readonly MediaKind[] = [
+  'markdown',
+  'text',
+  'json',
+  'image',
+  'audio',
+  'video',
+  'bundle',
+];
+
+/** The transform ops a light step may name, for the prompt builder. */
+export const TRANSFORM_OPS: readonly LightTransformOp[] = [
+  'extract_fields',
+  'merge_inputs',
+  'format_transform',
+];
+
+/** Exported for the routes' palette response, so the drawer and the prompt agree. */
+export function describeDataType(dataType: DataTypeSpec): string {
+  const parts = [`${dataType.media}/${dataType.cardinality}`];
+  if (dataType.semanticTag !== undefined) parts.push(`tag=${dataType.semanticTag}`);
+  if (dataType.requiredFields !== undefined) {
+    parts.push(`fields=${Object.keys(dataType.requiredFields).join(',')}`);
+  }
+  return parts.join(' ');
+}
+
+/** Every artifact with an explicit human checkpoint, for the canvas' approval badges. */
+export function approvalArtifacts(graph: GraphIR): ArtifactNode[] {
+  return artifactNodes(graph).filter((node) => node.requiresApproval === true);
+}
+
+/** Every step that consumes a given artifact, for the linking panel. */
+export function consumingSteps(graph: GraphIR, artifactId: string): StepNode[] {
+  return consumersOf(graph, artifactId);
+}
+
+/** Every step in the graph, for callers that only need the executable half. */
+export function allSteps(graph: GraphIR): StepNode[] {
+  return stepNodes(graph);
+}

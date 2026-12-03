@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { runs } from '@secondloop/db/schema';
+import { approvals, runs, sandboxResults } from '@secondloop/db/schema';
 import {
   APPROVAL_SUBMITTED_EVENT,
   RUN_REQUESTED_EVENT,
@@ -12,23 +12,30 @@ import {
 import {
   GraphInterpreter,
   type ApprovalRequester,
+  type ArtifactEnvelope,
   type BlackboardSnapshot,
   type GraphIR,
   type NodeExecutionContext,
   type NodeOutcome,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { DEFAULT_BUDGET, executeFastNode, startSandboxNode } from './executors.js';
+import {
+  DEFAULT_BUDGET,
+  executeBuiltinTransform,
+  executeFastStep,
+  startSandboxStep,
+  stepPath,
+} from './executors.js';
 import { loadApprovalDecision } from './approvals.js';
 import { loadSandboxArtifact } from './sandbox-results.js';
 
 /**
  * One Inngest function per run.
  *
- * The whole graph walk happens inside a single durable function rather than one
- * function per node. That choice is what makes `branch_select` work: the decision
- * changes which nodes run *next*, and a per-node fan-out would have already enqueued
- * the losing branch before the human answered.
+ * The whole graph walk happens inside a single durable function rather than one function
+ * per node. That choice is what makes `branch_select` work: the decision changes which
+ * nodes run *next*, and a per-node fan-out would have already enqueued the losing branch
+ * before the human answered.
  *
  * Durability comes from wrapping the side-effecting units — sandbox dispatch and the
  * approval wait — in memoized steps. The pure planning around them is re-executed on
@@ -58,7 +65,9 @@ export function createRunFunction(deps: Dependencies) {
           graph: run.graphSnapshot,
           blackboard: run.blackboardSnapshot,
           workspaceId: run.workspaceId,
-          startNodeIds: data.startNodeIds,
+          // The frozen row is authoritative: a re-run started from the canvas records its
+          // start set on the run, and reading it from the event would lose it on replay.
+          startNodeIds: run.startNodeIds ?? data.startNodeIds,
         };
       });
 
@@ -67,6 +76,31 @@ export function createRunFunction(deps: Dependencies) {
         return published.reduce((max, item) => Math.max(max, item.seq), 0);
       });
 
+      /**
+       * Attempt numbers already used for each artifact node in this run.
+       *
+       * A rejection re-runs the producing step, and the `approvals` / `sandbox_results`
+       * primary keys include the attempt. Reusing one collides on insert, so the counter
+       * has to be read back from what was actually written rather than assumed to be 1.
+       */
+      const nextAttemptByNode = await step.run('load-attempts', async () => {
+        const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
+        const resultRows = await deps.db
+          .select()
+          .from(sandboxResults)
+          .where(eq(sandboxResults.runId, runId));
+        const highest = new Map<string, number>();
+        for (const entry of approvalRows) {
+          highest.set(entry.nodeId, Math.max(highest.get(entry.nodeId) ?? 0, entry.attempt));
+        }
+        for (const entry of resultRows) {
+          highest.set(entry.nodeId, Math.max(highest.get(entry.nodeId) ?? 0, entry.attempt));
+        }
+        return [...highest.entries()];
+      });
+
+      const graph = row.graph as GraphIR;
+
       const interpreter = new GraphInterpreter({
         sandbox: deps.sandbox,
         eventBus: deps.eventBus,
@@ -74,13 +108,25 @@ export function createRunFunction(deps: Dependencies) {
       });
 
       const executeNode = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
-        if (context.planned.node.executionTier === 'fast') {
-          const outcome = await executeFastNode(deps, context);
+        const path = stepPath(context.planned.node);
+
+        if (path === 'builtin_transform') {
+          const outcome = await executeBuiltinTransform(deps, context);
+          if (outcome.status === 'succeeded') {
+            await step.run(`record:${context.outputArtifact.id}`, async () => {
+              await deps.recordArtifact(outcome.artifact);
+            });
+          }
+          return outcome;
+        }
+
+        if (path === 'fast') {
+          const outcome = await executeFastStep(deps, context);
           // Record the row the cache lookup reads. Without it every run recomputes every
-          // fast node, and the "unchanged input is a 100% cache hit" criterion can never
+          // fast step, and the "unchanged input is a 100% cache hit" criterion can never
           // hold no matter how correct the input hash is.
           if (outcome.status === 'succeeded') {
-            await step.run(`record:${context.planned.node.id}`, async () => {
+            await step.run(`record:${context.outputArtifact.id}`, async () => {
               await deps.recordArtifact(outcome.artifact);
             });
           }
@@ -89,26 +135,30 @@ export function createRunFunction(deps: Dependencies) {
 
         // Dispatch is the expensive, non-idempotent unit, so it is memoized on
         // (run, node, attempt): a replay after a crash reuses the same job instead of
-        // starting a second container.
-        const job = await step.run(`dispatch:${context.planned.node.id}`, async () =>
-          startSandboxNode(deps, context),
+        // starting a second container. The attempt is part of the id because a rejection
+        // legitimately starts a new job for the same node.
+        const job = await step.run(`dispatch:${context.planned.node.id}:${context.attempt}`, async () =>
+          startSandboxStep(deps, context),
         );
 
-        // The container reports over the signed callback, which records the row and
-        // emits `secondloop/sandbox.result`. Waiting on the event rather than polling
-        // keeps the run durable across a control-plane restart.
-        const delivered = await step.waitForEvent(`await:${context.planned.node.id}`, {
-          event: SANDBOX_RESULT_EVENT,
-          // Same source as the executor's wall clock: a shorter wait here would abandon a
-          // node the executor still considers healthy, and the two must not drift.
-          timeout: `${context.planned.node.budget?.timeoutSec ?? DEFAULT_BUDGET.timeoutSec}s`,
-          if: `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}"`,
-        });
+        // The container reports over the signed callback, which records the row and emits
+        // `secondloop/sandbox.result`. Waiting on the event rather than polling keeps the
+        // run durable across a control-plane restart.
+        const delivered = await step.waitForEvent(
+          `await:${context.planned.node.id}:${context.attempt}`,
+          {
+            event: SANDBOX_RESULT_EVENT,
+            // Same source as the executor's wall clock: a shorter wait here would abandon a
+            // node the executor still considers healthy, and the two must not drift.
+            timeout: `${context.planned.node.budget?.timeoutSec ?? DEFAULT_BUDGET.timeoutSec}s`,
+            if: `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}`,
+          },
+        );
 
         if (delivered === null) {
-          // Nobody reported back in time. Kill the container so it cannot keep burning
-          // CPU or hold a session after the run has given up on it.
-          await step.run(`kill:${context.planned.node.id}`, async () => {
+          // Nobody reported back in time. Kill the container so it cannot keep burning CPU
+          // or hold a session after the run has given up on it.
+          await step.run(`kill:${context.planned.node.id}:${context.attempt}`, async () => {
             await deps.sandbox.killJob(job.jobId);
           });
           return { status: 'timed_out', error: `node ${context.planned.node.id} timed out` };
@@ -124,8 +174,10 @@ export function createRunFunction(deps: Dependencies) {
 
         // The callback only records the row; the artifacts are read back from it so a
         // replayed step sees the same envelope rather than a fresh one.
-        const artifact = await step.run(`collect:${context.planned.node.id}`, async () =>
-          loadSandboxArtifact(deps, context.runId, context.planned.node.id),
+        const artifact = await step.run(
+          `collect:${context.planned.node.id}:${context.attempt}`,
+          async () =>
+            loadSandboxArtifact(deps, context.runId, context.planned.node.id, context.attempt),
         );
         if (artifact === null) {
           return {
@@ -133,7 +185,20 @@ export function createRunFunction(deps: Dependencies) {
             error: `sandbox reported success but recorded no artifact for ${context.planned.node.id}`,
           };
         }
-        return { status: 'succeeded', artifact };
+
+        // A sandbox artifact is a first-class cache entry too. Without this row the next
+        // run of an unchanged agentic node re-dispatches a container, so the "parallel
+        // branch hits the cache 100%" criterion can only ever hold for fast steps.
+        const stamped: ArtifactEnvelope = {
+          ...artifact,
+          nodeId: context.outputArtifact.id,
+          attempt: context.attempt,
+          inputHash: context.planned.inputHash,
+        };
+        await step.run(`record:${context.outputArtifact.id}:${context.attempt}`, async () => {
+          await deps.recordArtifact(stamped);
+        });
+        return { status: 'succeeded', artifact: stamped };
       };
 
       const requestApproval: ApprovalRequester = async (request) =>
@@ -148,9 +213,9 @@ export function createRunFunction(deps: Dependencies) {
               const received = await step.waitForEvent(params.stepId, {
                 event: APPROVAL_SUBMITTED_EVENT,
                 timeout: params.timeout,
-                // Match on both keys: a run can have several checkpoints, and a decision
-                // for one node must never satisfy another's wait.
-                if: `async.data.runId == "${params.runId}" && async.data.nodeId == "${params.nodeId}"`,
+                // Match on all three keys: a run can have several checkpoints, and a
+                // decision for one node or one attempt must never satisfy another's wait.
+                if: `async.data.runId == "${params.runId}" && async.data.nodeId == "${params.nodeId}" && async.data.attempt == ${params.attempt}`,
               });
               return received === null ? null : (received.data as ApprovalSubmittedData);
             },
@@ -169,10 +234,12 @@ export function createRunFunction(deps: Dependencies) {
 
       const result = await interpreter.run({
         runId,
-        graph: row.graph as GraphIR,
+        graph,
         blackboard: row.blackboard as BlackboardSnapshot,
         workspaceId: row.workspaceId,
         startSeq: highestSeq,
+        nextAttemptByNode: new Map(nextAttemptByNode),
+        configDefaultsBySkill: await deps.skillConfigDefaults(),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         executeNode,
         requestApproval,

@@ -1,57 +1,95 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { loadSkillManifest, renderSystemMessage } from '@secondloop/skill-runner';
-import type { ArtifactEnvelope, ArtifactType, NodeBudget } from '@secondloop/core';
+import type {
+  ArtifactEnvelope,
+  ArtifactNode,
+  MediaKind,
+  NodeBudget,
+  StepNode,
+} from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
+import { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES, runBuiltinTransform } from '@secondloop/core';
+import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 
 /**
- * The two execution tiers.
+ * The three execution paths a step can take.
  *
  * `fast` runs in-process against the model gateway: no container, no filesystem, no
- * callback. It exists for nodes whose whole job is one model turn (pick a variant,
- * summarise, classify), where paying container startup would dominate the runtime.
- *
- * `agentic` dispatches a sandbox job and waits for the signed callback. The wait is the
- * caller's problem — the durable layer turns it into a `step.waitForEvent` — so this
- * module only starts the job and reports that it started.
+ * callback. `builtin_transform` runs entirely in this process and is deterministic. Both
+ * exist for steps whose whole job is one turn or one data reshape, where paying container
+ * startup would dominate the runtime. `agentic` dispatches a sandbox job and waits for the
+ * signed callback.
  */
 
-// Image generation is the slowest node the golden flow runs: one call takes 30-90s in the
+// Image generation is the slowest step the golden flow runs: one call takes 30-90s in the
 // common case and has been observed near 6 minutes when the provider queues it, on top of
-// the turns that write the manifest. 180s could not contain that, so a well-behaved image
-// node was reported as a timeout. The wall clock is not the only guard — steps and tokens
-// are capped too — so a generous timeout does not buy a runaway run.
+// the turns that write the manifest. The wall clock is not the only guard — steps and
+// tokens are capped too — so a generous timeout does not buy a runaway run.
 export const DEFAULT_BUDGET: NodeBudget = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
+
+export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
+
+/**
+ * Which path a step runs on.
+ *
+ * Derived, never stored as a choice: a light step's form decides it, and a skill step's
+ * declared `executionTier` does. The canvas shows the result read-only for the same reason.
+ */
+export function stepPath(step: StepNode): StepPath {
+  if (step.kind === 'light') {
+    return step.lightSpec?.mode === 'builtin_transform' ? 'builtin_transform' : 'fast';
+  }
+  return step.executionTier === 'fast' ? 'fast' : 'agentic';
+}
 
 function budgetFor(context: NodeExecutionContext): NodeBudget {
   return context.planned.node.budget ?? DEFAULT_BUDGET;
 }
 
 /**
- * Loads the node's SKILL.md and returns its body as a system message.
+ * The SKILL.md body to run, honouring a draft-private variant.
  *
- * A fast node used to be told only its skill's *name* (`Skill: brief-writer@1`), which the
- * model cannot act on — it wrote whatever the name suggested. The skill body is the
- * instruction set, so a node that declares one must actually receive it. A node pointing at
- * a skill that is not on disk keeps the old name-only behaviour rather than failing, because
- * `skills/` is optional for a bare graph.
+ * A variant's body wins over the public file: that is the whole point of copy-on-write —
+ * the operator's edited instructions must be what actually runs, while `skills/` stays
+ * untouched for every other draft.
  */
-async function loadSkillSystemMessage(
+async function resolveSkillBody(
   deps: Dependencies,
-  skillId: string,
+  step: StepNode,
 ): Promise<string | null> {
+  const variant = step.skillRef?.variant;
+  if (variant !== undefined) {
+    const body = stripFrontmatter(variant.skillMarkdown);
+    return body === '' ? null : body;
+  }
+
+  const skillId = step.skillRef?.skillId;
+  if (skillId === undefined) return null;
   const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId)).catch(() => null);
   if (manifest === null) return null;
   const body = renderSystemMessage(manifest);
   return body === '' ? null : body;
 }
 
-/** Builds the message the fast tier sends: blackboard, upstream summaries, steer. */
+/**
+ * A variant body may be the full SKILL.md (frontmatter included) or just the prose the
+ * operator edited in the drawer. The model must receive the instructions, not the YAML.
+ */
+function stripFrontmatter(markdown: string): string {
+  const trimmed = markdown.trim();
+  if (!trimmed.startsWith('---')) return trimmed;
+  const end = trimmed.indexOf('\n---', 3);
+  if (end < 0) return trimmed;
+  return trimmed.slice(end + 4).trim();
+}
+
+/** Builds the message a fast step sends: blackboard, upstream summaries, steer. */
 function buildMessages(context: NodeExecutionContext, skillBody: string | null): unknown[] {
-  const node = context.planned.node;
-  const lines: string[] = [`Node: ${node.id}`];
-  if (skillBody === null) lines.unshift(`Skill: ${node.skillId}@${node.skillVersion}`);
+  const step = context.planned.node;
+  const lines: string[] = [`Step: ${step.id} (${step.label})`];
+  if (skillBody === null) lines.unshift(`Skill: ${step.skillRef?.skillId ?? 'light'}`);
 
   const blackboardEntries = Object.entries(context.blackboard.entries);
   if (blackboardEntries.length > 0) {
@@ -68,10 +106,14 @@ function buildMessages(context: NodeExecutionContext, skillBody: string | null):
     }
   }
 
-  const config = node.config as Record<string, unknown>;
-  const instruction = config['instruction'];
-  if (typeof instruction === 'string' && instruction !== '') {
-    lines.push(`Instruction: ${instruction}`);
+  const config = context.planned.effectiveConfig;
+  for (const [key, value] of Object.entries(config)) {
+    if (value === undefined) continue;
+    lines.push(`${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+  }
+
+  if (step.kind === 'light' && step.lightSpec?.prompt !== undefined) {
+    lines.push(`Instruction: ${step.lightSpec.prompt}`);
   }
 
   if (context.revisionInstructions.length > 0) {
@@ -83,97 +125,100 @@ function buildMessages(context: NodeExecutionContext, skillBody: string | null):
 }
 
 /**
- * Persist a fast node's output.
+ * Decides the artifact's media kind for a fast step's raw output.
  *
- * The bytes must land in storage even though the producing node ran in-process: a
- * downstream sandbox node receives its inputs as downloadable URLs, and an in-memory
- * artifact would make it fail with "object not found" only once the *next* node starts.
- */
-/**
- * Decides the artifact type and extension for a fast node's raw output.
- *
- * A model asked for JSON frequently wraps it in a ```json fence. The fence is stripped
- * rather than stored, because the downstream node reads this file expecting JSON and a
- * fenced body fails to parse.
+ * The step's declared output port wins: it is a contract the canvas validated against, and
+ * a model that answered in prose for a `json` port must be recorded as `json` so the
+ * downstream step's declared type is not silently contradicted. Only when the step declares
+ * no output type at all does the body decide, which is the old sniffing behaviour.
  */
 function classifyFastOutput(
-  skillId: string,
+  declared: MediaKind | undefined,
   raw: string,
-): { text: string; type: ArtifactType; extension: string } {
+): { text: string; media: MediaKind } {
   const text = raw.trim();
   const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/u.exec(text);
   const body = fenced?.[1] === undefined ? text : fenced[1].trim();
+
+  if (declared !== undefined) return { text: body, media: declared };
+
   const looksJson = body.startsWith('{') || body.startsWith('[');
   if (looksJson) {
     try {
       JSON.parse(body);
-      return { text: body, type: 'json', extension: 'json' };
+      return { text: body, media: 'json' };
     } catch {
       // Not JSON after all; fall through and keep it as prose.
     }
   }
-  return { text: body, type: 'markdown', extension: 'md' };
+  return { text: body, media: 'markdown' };
 }
 
-async function persistFastArtifact(
+/**
+ * Persist a step's output.
+ *
+ * The bytes must land in storage even though the producing step ran in-process: a
+ * downstream sandbox step receives its inputs as downloadable URLs, and an in-memory
+ * artifact would make it fail with "object not found" only once the *next* step starts.
+ */
+async function persistArtifact(
   deps: Dependencies,
   context: NodeExecutionContext,
-  params: { text: string; type: ArtifactType; extension: string },
+  params: { text: string; media: MediaKind },
 ): Promise<ArtifactEnvelope> {
   const body = Buffer.from(params.text, 'utf8');
   const digest = createHash('sha256').update(body).digest('hex');
-  // The key carries the input hash: re-running the same node with different inputs must
-  // not overwrite the earlier bytes, or a downstream node that planned against the old
+  const extension = MEDIA_EXTENSIONS[params.media];
+  // The key carries the input hash: re-running the same step with different inputs must
+  // not overwrite the earlier bytes, or a downstream step that planned against the old
   // envelope downloads the new file and trips its declared-size check.
-  const key = `runs/${context.runId}/${context.planned.node.id}-${context.planned.inputHash.slice(0, 12)}.${params.extension}`;
+  const key = `runs/${context.runId}/${context.outputArtifact.id}-${context.planned.inputHash.slice(0, 12)}.${extension}`;
   // `putObject` takes an ArrayBuffer, not a Buffer view: passing the Buffer would send
   // whatever the view happens to point at rather than the bytes written.
   const bytes = new Uint8Array(body).buffer;
-  const storageUri = await deps.storage.putObject(key, bytes, 'text/markdown');
+  const storageUri = await deps.storage.putObject(key, bytes, MEDIA_MIME_TYPES[params.media]);
 
   return {
-    artifactId: `artifact-${context.runId}-${context.planned.node.id}-${digest.slice(0, 12)}`,
+    artifactId: `artifact-${context.runId}-${context.outputArtifact.id}-${digest.slice(0, 12)}`,
     runId: context.runId,
-    nodeId: context.planned.node.id,
-    attempt: 1,
+    nodeId: context.outputArtifact.id,
+    attempt: context.attempt,
     inputHash: context.planned.inputHash,
-    type: params.type,
+    type: params.media,
     // The summary is what downstream prompts and result cards read, so it must stand on
     // its own: a truncated first line beats an opaque storage key.
     summary: params.text.slice(0, 400),
     storageUri,
     sizeBytes: body.byteLength,
+    origin: 'run',
   };
 }
 
-export async function executeFastNode(
+export async function executeFastStep(
   deps: Dependencies,
   context: NodeExecutionContext,
 ): Promise<NodeOutcome> {
-  const node = context.planned.node;
-  const modelRef =
-    typeof (node.config as Record<string, unknown>)['model'] === 'string'
-      ? ((node.config as Record<string, unknown>)['model'] as string)
-      : deps.config.llm.defaultModel;
+  const step = context.planned.node;
+  const configured = context.planned.effectiveConfig['model'];
+  const modelRef = typeof configured === 'string' ? configured : deps.config.llm.defaultModel;
 
   try {
-    const skillBody = await loadSkillSystemMessage(deps, node.skillId);
+    const skillBody = await resolveSkillBody(deps, step);
     const messages = buildMessages(context, skillBody);
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
       modelRef,
-      messages: skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
+      messages:
+        skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
       onDelta: async () => {},
     });
 
-    // A fast node's deliverable is whatever its skill writes. Only the generic writer
-    // produces prose; a structured skill (a note, a plan) emits JSON, and recording it as
-    // markdown would hand the next node a file whose declared type contradicts its body.
-    const output = classifyFastOutput(node.skillId, result.outputText);
+    const declared = context.outputArtifact.dataType.media;
+    const output = classifyFastOutput(declared, result.outputText);
     return {
       status: 'succeeded',
-      artifact: await persistFastArtifact(deps, context, output),
+      artifact: await persistArtifact(deps, context, output),
       usage: result.usage,
     };
   } catch (error) {
@@ -182,42 +227,121 @@ export async function executeFastNode(
 }
 
 /**
- * Start a sandbox job. Returns the job id so the caller can memoize it; the artifact
- * itself arrives later over the callback and is read back from `sandbox_results`.
+ * Run one of the three deterministic data actions.
+ *
+ * The inputs are the upstream artifacts' *content*, which for a text-like artifact is the
+ * stored body and for a binary one is its envelope. A binary input to a text transform is
+ * a graph-authoring mistake the type layer already warned about, so it is reported rather
+ * than stringified into nonsense.
  */
-export async function startSandboxNode(
+export async function executeBuiltinTransform(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+): Promise<NodeOutcome> {
+  const step = context.planned.node;
+  const spec = step.lightSpec;
+  if (spec === undefined || spec.mode !== 'builtin_transform' || spec.transformOp === undefined) {
+    return { status: 'failed', error: `light step ${step.id} declares no transform to run` };
+  }
+
+  try {
+    const inputs: TransformInput[] = [];
+    for (const [slot, artifacts] of context.planned.upstreamBySlot) {
+      for (const artifact of artifacts) {
+        inputs.push({ slot, value: await readArtifactValue(deps, artifact) });
+      }
+    }
+
+    const result = runBuiltinTransform(spec.transformOp, inputs, {
+      config: { ...(spec.transformConfig ?? {}), ...context.planned.effectiveConfig },
+      blackboard: context.blackboard.entries,
+    });
+
+    const text = typeof result.value === 'string' ? result.value : JSON.stringify(result.value, null, 2);
+    return {
+      status: 'succeeded',
+      artifact: await persistArtifact(deps, context, { text, media: result.media }),
+    };
+  } catch (error) {
+    return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Read an artifact's body as JSON when it is JSON, as text otherwise. */
+async function readArtifactValue(
+  deps: Dependencies,
+  artifact: ArtifactEnvelope,
+): Promise<unknown> {
+  if (artifact.type === 'image' || artifact.type === 'video' || artifact.type === 'audio') {
+    return {
+      artifactId: artifact.artifactId,
+      type: artifact.type,
+      storageUri: artifact.storageUri,
+      sizeBytes: artifact.sizeBytes,
+      summary: artifact.summary,
+    };
+  }
+  const bytes = await deps.storage.readObject(artifact.storageUri.slice('sl://local/'.length));
+  const text = Buffer.from(bytes).toString('utf8');
+  if (artifact.type === 'json') {
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      // A `json`-typed artifact whose body does not parse is still readable as text; the
+      // transform will then treat it as a string, which is the honest interpretation.
+      return text;
+    }
+  }
+  return text;
+}
+
+/**
+ * Start a sandbox job. Returns the job id so the caller can memoize it; the artifact itself
+ * arrives later over the callback and is read back from `sandbox_results`.
+ */
+export async function startSandboxStep(
   deps: Dependencies,
   context: NodeExecutionContext,
 ): Promise<{ jobId: string; sandboxSessionId?: string }> {
-  const node = context.planned.node;
-  const attempt = 1;
+  const step = context.planned.node;
+  const attempt = context.attempt;
   const budget = budgetFor(context);
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
     actorId: deps.config.actorId,
     runId: context.runId,
-    nodeId: node.id,
+    nodeId: step.id,
     attempt,
     budget,
   });
 
+  // A private variant has no directory on disk, so its body is materialised into the job's
+  // skill folder by the adapter from this markdown rather than from `skills/<id>`.
+  const variant = step.skillRef?.variant;
+
   const dispatched = await deps.sandbox.dispatchSkillJob({
     runId: context.runId,
-    nodeId: node.id,
+    nodeId: step.id,
     attempt,
-    skillUri: `skill://${node.skillId}`,
-    inputIndex: context.planned.upstreamArtifacts,
+    skillUri: `skill://${step.skillRef?.skillId ?? step.id}`,
+    ...(variant === undefined ? {} : { skillMarkdown: variant.skillMarkdown }),
+    // Keyed by the *input slot*: the workspace contract reads
+    // `/workspace/input/upstream/<slot>/`, and keying by artifact id made every prefetch
+    // land in a directory the Skill was told to read from but nothing wrote to.
+    upstream: [...context.planned.upstreamBySlot].flatMap(([slot, artifacts]) =>
+      artifacts.map((artifact) => ({ slot, artifact })),
+    ),
     blackboardSnapshot: context.blackboard,
     budget,
     llmProxyToken,
     callbackUrl: `${deps.config.publicBaseUrl}/api/internal/sandbox-callback`,
     // Derived, not random: a replayed dispatch of the same attempt must present the same
     // secret, or the callback from the first container would fail verification.
-    callbackSecret: `${deps.config.signingSecret}:${context.runId}:${node.id}:${attempt}`,
+    callbackSecret: `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`,
     lifecycleMode: 'ephemeral',
   });
 
-  await deps.repository.recordActiveJob(context.runId, node.id, attempt, dispatched.jobId);
+  await deps.repository.recordActiveJob(context.runId, step.id, attempt, dispatched.jobId);
 
   return {
     jobId: dispatched.jobId,
@@ -225,4 +349,26 @@ export async function startSandboxNode(
       ? {}
       : { sandboxSessionId: dispatched.sandboxSessionId }),
   };
+}
+
+/** Route a step to the path its form or declared tier selects. */
+export async function executeStep(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+): Promise<NodeOutcome> {
+  switch (stepPath(context.planned.node)) {
+    case 'builtin_transform':
+      return executeBuiltinTransform(deps, context);
+    case 'fast':
+      return executeFastStep(deps, context);
+    case 'agentic':
+      // Dispatch is not the whole story: the caller owns the durable wait, so this path is
+      // reached only by the run function, never by `executeStep`.
+      return { status: 'failed', error: 'agentic steps are dispatched by the run function' };
+  }
+}
+
+/** The artifact node a step fills. Every step has exactly one output edge. */
+export function outputArtifactOf(step: StepNode, artifact: ArtifactNode): ArtifactNode {
+  return artifact;
 }

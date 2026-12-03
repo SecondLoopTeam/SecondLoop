@@ -16,13 +16,20 @@ export async function loadSandboxArtifact(
   deps: Dependencies,
   runId: string,
   nodeId: string,
+  attempt: number,
 ): Promise<ArtifactEnvelope | null> {
   const rows = await deps.db
     .select()
     .from(sandboxResults)
-    .where(and(eq(sandboxResults.runId, runId), eq(sandboxResults.nodeId, nodeId)))
-    // The newest attempt wins: an earlier timed-out attempt may also have a row.
-    .orderBy(sandboxResults.attempt)
+    // Pinned to one attempt: an earlier timed-out attempt for the same node also has a
+    // row, and reading it would hand the run an artifact the operator already rejected.
+    .where(
+      and(
+        eq(sandboxResults.runId, runId),
+        eq(sandboxResults.nodeId, nodeId),
+        eq(sandboxResults.attempt, attempt),
+      ),
+    )
     .limit(1);
 
   const row = rows[0];

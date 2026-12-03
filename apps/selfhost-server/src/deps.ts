@@ -19,10 +19,15 @@ import { createWorkbenchStore, type RepositoryDb, type WorkbenchStore } from '@s
 import type {
   ArtifactEnvelope,
   EventBusPort,
+  GraphIR,
   LlmGatewayPort,
   RepositoryPort,
 } from '@secondloop/core';
+import { eq } from 'drizzle-orm';
+import { artifacts } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
+import { listSkills } from './skills.js';
+import { writeSkillPackageFromNode } from './skill-package.js';
 
 /**
  * One wiring point, created once at startup.
@@ -52,6 +57,24 @@ export interface Dependencies {
   drainSteering: (runId: string, nodeId: string) => string[];
   /** Queue an instruction for the container to pick up on its next poll. */
   queueSteering: (runId: string, nodeId: string, instruction: string) => void;
+  /**
+   * Skill-declared config defaults, keyed by skill id.
+   *
+   * The planner folds these under each step's overrides to compute its `inputHash`, so a
+   * skill that changes its default must invalidate the steps that relied on it. Parsing
+   * `SKILL.md` is Node-only, which is why the map is supplied rather than imported by
+   * `packages/core`.
+   */
+  skillConfigDefaults: () => Promise<Map<string, Record<string, unknown>>>;
+  /** One artifact row by id, for the card preview. */
+  artifactById: (artifactId: string) => Promise<ArtifactEnvelope | null>;
+  /**
+   * Write a public skill package from a draft-private variant or a light step.
+   *
+   * This is the only place `skills/` is ever written, and it happens on an explicit
+   * "publish" act — never as a side effect of editing a node.
+   */
+  writeSkillPackage: (nodeId: string, targetSkillId: string, graph: GraphIR) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -123,6 +146,52 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const steeringKey = (runId: string, nodeId: string): string => `${runId}:${nodeId}`;
 
   return {
+    artifactById: async (artifactId: string) => {
+      const rows = await db
+        .select()
+        .from(artifacts)
+        .where(eq(artifacts.id, artifactId))
+        .limit(1);
+      const row = rows[0];
+      if (row === undefined) return null;
+      return {
+        artifactId: row.id,
+        runId: row.runId,
+        nodeId: row.nodeId,
+        attempt: row.attempt,
+        inputHash: row.inputHash,
+        type: row.type as ArtifactEnvelope['type'],
+        summary: row.summary,
+        storageUri: row.storageUri,
+        sizeBytes: row.sizeBytes,
+        origin: row.origin as ArtifactEnvelope['origin'],
+        ...(row.manifestUri === null ? {} : { manifestUri: row.manifestUri }),
+        ...(row.previewMeta === null ? {} : { previewMeta: row.previewMeta as Record<string, unknown> }),
+      };
+    },
+    writeSkillPackage: async (nodeId: string, targetSkillId: string, graph: GraphIR) => {
+      const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (node === undefined || node.nodeType !== 'step') {
+        throw new Error(`node ${nodeId} is not a step`);
+      }
+      await writeSkillPackageFromNode({
+        skillsRoot: config.skillsRoot,
+        targetSkillId,
+        node,
+      });
+    },
+    skillConfigDefaults: async () => {
+      const summaries = await listSkills(config.skillsRoot);
+      const defaults = new Map<string, Record<string, unknown>>();
+      for (const summary of summaries) {
+        const declared: Record<string, unknown> = {};
+        for (const field of summary.configSchema) {
+          if (field.default !== undefined) declared[field.key] = field.default;
+        }
+        defaults.set(summary.name, declared);
+      }
+      return defaults;
+    },
     verifyProxyToken: (token: string) => llmGateway.verifySandboxProxyToken(token),
     drainSteering: (runId: string, nodeId: string) => {
       const key = steeringKey(runId, nodeId);

@@ -15,20 +15,37 @@ import {
   parseContainerOutput,
 } from '@secondloop/adapters-selfhost';
 import type {
+  AgentMutateRequest,
+  AgentMutateResponse,
   ApprovalPayload,
   ArtifactEnvelope,
   CanvasStreamEvent,
   GraphIR,
+  MutateWorkbenchRequest,
+  MutateWorkbenchResponse,
   RunNodeState,
   RunNodeView,
   RunSummary,
   RunView,
+  StartRunRequest,
   StartRunResponse,
   SubmitApprovalRequest,
+  UndoWorkbenchRequest,
+  UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
+import { canRun, validateGraph, validateTypes } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
+import {
+  DraftMissing,
+  RevisionConflict,
+  agentMutate,
+  artifactPreview,
+  loadDraft,
+  mutateDraft,
+  undoDraft,
+} from './workbench-routes.js';
 
 /**
  * The control-plane HTTP surface.
@@ -56,16 +73,101 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const draft = await deps.workbench.load(deps.config.workspaceId);
-    if (draft === null) return c.json({ error: 'no draft' }, 404);
+    try {
+      return c.json(await loadDraft(deps));
+    } catch (error) {
+      // A fresh workspace legitimately has no draft yet. The client's job is to offer a
+      // starting graph, so this is a 404 with a stable body rather than an error page.
+      if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
+      throw error;
+    }
+  });
 
-    const state: WorkbenchState = {
-      graph: draft.graph,
-      blackboard: draft.blackboard,
-      positions: draft.positions,
-      revision: draft.revision,
-    };
-    return c.json(state);
+  /**
+   * A batch of graph changes, applied atomically or previewed.
+   *
+   * `dryRun` returns the diff and the type diagnostics the batch *would* produce without
+   * writing. It is the same code path as a real apply, so a preview can never promise
+   * something the apply would refuse.
+   */
+  api.post('/workbench/mutations', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json()) as MutateWorkbenchRequest;
+    if (!Array.isArray(body.mutations)) return c.json({ error: 'mutations required' }, 400);
+
+    try {
+      const result: MutateWorkbenchResponse = await mutateDraft(deps, {
+        mutations: body.mutations,
+        baseRevision: body.baseRevision,
+        ...(body.dryRun === undefined ? {} : { dryRun: body.dryRun }),
+        ...(body.label === undefined ? {} : { label: body.label }),
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
+      if (error instanceof RevisionConflict) {
+        return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+      }
+      // A structurally invalid batch is the operator's mistake, not a server fault: 400
+      // with the reason, so the drawer can show it against the field they just changed.
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+
+  api.post('/workbench/undo', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json()) as UndoWorkbenchRequest;
+    try {
+      const result: UndoWorkbenchResponse = await undoDraft(deps, body.baseRevision);
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
+      if (error instanceof RevisionConflict) {
+        return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+      }
+      throw error;
+    }
+  });
+
+  /**
+   * The workbench's own agent, scoped to one node or the whole graph.
+   *
+   * It returns mutations, never a saved graph: the client previews them and posts back to
+   * `/workbench/mutations`. A runtime-scoped request carries no mutations at all — it
+   * carries the steering text, which belongs to the run, not the draft.
+   */
+  api.post('/workbench/agent', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json()) as AgentMutateRequest;
+    if (typeof body.instruction !== 'string' || body.instruction.trim() === '') {
+      return c.json({ error: 'instruction required' }, 400);
+    }
+
+    try {
+      const result: AgentMutateResponse = await agentMutate(deps, {
+        scope: body.scope,
+        instruction: body.instruction,
+        baseRevision: body.baseRevision,
+      });
+      // A runtime-scope reply is a steering instruction. Deliver it to the live container
+      // here so the browser does not have to make a second call it could forget.
+      if (result.steering !== undefined) {
+        deps.queueSteering(result.steering.runId, result.steering.nodeId, result.steering.instruction);
+      }
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
+      if (error instanceof RevisionConflict) {
+        return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+      }
+      throw error;
+    }
   });
 
   api.put('/workbench', async (c) => {
@@ -85,6 +187,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       blackboard: body.blackboard,
       positions: body.positions,
       ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
+      // Saving a whole draft from the client is an edit like any other, so it belongs on
+      // the undo stack; otherwise "undo" would silently skip the biggest change of all.
+      pushUndo: true,
+      undoLabel: 'save draft',
     });
 
     if (!saved.ok) {
@@ -99,13 +205,24 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const body = (await c.req.json().catch(() => ({}))) as {
-      startNodeIds?: string[];
-      fromNodeId?: string;
-    };
+    const body = (await c.req.json().catch(() => ({}))) as StartRunRequest;
 
     const draft = await deps.workbench.load(deps.config.workspaceId);
     if (draft === null) return c.json({ error: 'no draft' }, 404);
+
+    // The gate the canvas mirrors: a red connection blocks, a yellow one needs an explicit
+    // acknowledgement. Letting a red graph through would start a run that is guaranteed to
+    // feed a step an input it cannot read, and the failure would surface minutes later.
+    const gate = canRun(draft.graph);
+    if (!gate.ok) {
+      const blocking = gate.reasons.filter((reason) => !isWarningOnly(draft.graph, reason));
+      if (blocking.length > 0) {
+        return c.json({ error: 'graph is not runnable', reasons: blocking }, 400);
+      }
+      if (body.acknowledgeWarnings !== true) {
+        return c.json({ error: 'warnings not acknowledged', reasons: gate.reasons }, 409);
+      }
+    }
 
     const runId = randomUUID();
 
@@ -167,7 +284,18 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const nodeId = (body as SubmitApprovalRequest & { nodeId?: string }).nodeId;
     if (typeof nodeId !== 'string') return c.json({ error: 'nodeId required' }, 400);
 
-    const attempt = (body as { attempt?: number }).attempt ?? 1;
+    // A decision for a run that does not exist must not reach the durable layer: the
+    // approvals table has no foreign key back to `runs`, so an unguarded signal inserts an
+    // orphan row and answers 200 for a run nobody can see.
+    if ((await buildRunView(deps, runId)) === null) {
+      return c.json({ error: 'not found' }, 404);
+    }
+
+    // The attempt must come from the client: the panel knows which checkpoint it is
+    // answering, and defaulting to 1 would let a decision for attempt 1 satisfy a wait for
+    // attempt 2 after a rejection.
+    const attempt = (body as { attempt?: number }).attempt;
+    if (typeof attempt !== 'number') return c.json({ error: 'attempt required' }, 400);
     const decision: ApprovalPayload = {
       decision: body.decision,
       ...(body.selectedBranchNodeId === undefined
@@ -226,16 +354,57 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
 
+    const graph = row.graphSnapshot as GraphIR;
+    if (!graph.nodes.some((node) => node.id === nodeId)) {
+      return c.json({ error: 'unknown node' }, 404);
+    }
+
+    // Re-running a card is re-running *its producer*: the operator points at the artifact
+    // they are unhappy with, and the work to redo is the step that wrote it. Seeding at the
+    // artifact itself would skip that step and re-emit the same bytes.
+    const producer = graph.edges.find(
+      (edge) => edge.target === nodeId && edge.direction === 'step_to_artifact',
+    )?.source;
+    const seedId = producer ?? nodeId;
+
     const nextRunId = randomUUID();
 
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
-      graphSnapshot: row.graphSnapshot as GraphIR,
+      graphSnapshot: graph,
       blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
-      startNodeIds: [nodeId],
+      startNodeIds: [seedId],
     });
 
     return c.json({ runId: nextRunId, status: 'queued' }, 201);
+  });
+
+  /**
+   * Hard abort of one node's live container.
+   *
+   * Separate from `steer`: steering keeps the job and nudges it, aborting kills the work
+   * and lets the run re-enter the node. The two are different operator intents and must
+   * not be reachable only by a `mode` string a caller can mistype.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/abort', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+
+    // A missing run is a 404, not a 409: "there is no such run" and "this node is not
+    // running" are different answers, and only the second one is worth retrying.
+    if ((await buildRunView(deps, runId)) === null) {
+      return c.json({ error: 'not found' }, 404);
+    }
+
+    const jobId = await deps.repository.getActiveJobId(runId, nodeId);
+    if (jobId === null) return c.json({ error: 'node has no running job' }, 409);
+
+    await deps.sandbox.abortJob(jobId);
+    await deps.sandbox.killJob(jobId);
+    return c.json({ ok: true });
   });
 
   /** Reconnect with `?afterSeq=`; the browser passes the highest seq it has applied. */
@@ -333,6 +502,22 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
     return c.json(await listSkills(deps.config.skillsRoot));
+  });
+
+  /**
+   * The real content of one artifact, for the card's preview.
+   *
+   * Text-like bodies are decoded here rather than in the browser: the browser cannot read
+   * a `sl://` URI, and a signed URL for a 40KB markdown file would only be fetched to be
+   * decoded again on the other side.
+   */
+  api.get('/artifacts/:artifactId/preview', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const preview = await artifactPreview(deps, c.req.param('artifactId'));
+    if (preview === null) return c.json({ error: 'not found' }, 404);
+    return c.json(preview);
   });
 
   /**
@@ -442,7 +627,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   const nodes: RunNodeView[] = await Promise.all(graph.nodes.map(async (node) => {
     const execution = executions.find((entry) => entry.nodeId === node.id);
     const result = resultRows.find((entry) => entry.nodeId === node.id);
-    const artifacts = (result?.artifacts ?? []) as RunNodeView['artifact'][];
+    const reported = (result?.artifacts ?? []) as ArtifactEnvelope[];
 
     const awaiting = events.some(
       (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
@@ -452,6 +637,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // State is derived from the event log, which is the record the interpreter actually
     // writes. `node_executions` is a cache-fill table nothing populates per run, so
     // reading it alone reported every node as `queued` even after the run succeeded.
+    //
+    // The artifact table is keyed by the *artifact node*, which is what the interpreter
+    // stamps. Looking it up by step id found nothing, so a finished node kept reporting
+    // `queued` — the M1 leftover this lookup fixes.
     const recorded = artifactRows.find((entry) => entry.nodeId === node.id);
     const state =
       execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined);
@@ -459,7 +648,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       execution?.attempt ??
       events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
 
-    const primary = artifacts[0];
+    // Prefer the durable row: the callback's artifact list is what the container reported,
+    // while the row is what the control plane actually recorded and what a downstream step
+    // will be handed.
+    const primary = recorded === undefined ? reported[0] : toEnvelope(recorded);
     // The canvas needs a URL it can put straight into an <img>; the envelope only carries
     // a storage URI, which is not fetchable from a browser.
     const artifactUrl =
@@ -509,6 +701,42 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     nodes,
     lastSeq,
   };
+}
+
+/** A stored artifact row as the envelope the client renders. */
+function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
+  return {
+    artifactId: row.id,
+    runId: row.runId,
+    nodeId: row.nodeId,
+    attempt: row.attempt,
+    inputHash: row.inputHash,
+    type: row.type as ArtifactEnvelope['type'],
+    summary: row.summary,
+    storageUri: row.storageUri,
+    sizeBytes: row.sizeBytes,
+    origin: row.origin as ArtifactEnvelope['origin'],
+    ...(row.manifestUri === null ? {} : { manifestUri: row.manifestUri }),
+    ...(row.previewMeta === null
+      ? {}
+      : { previewMeta: row.previewMeta as Record<string, unknown> }),
+  };
+}
+
+/**
+ * Whether a `canRun` reason came from a yellow type diagnostic rather than a hard block.
+ *
+ * `canRun` flattens both into one string list, and the run gate has to tell them apart:
+ * a red connection blocks unconditionally, a yellow one needs an acknowledgement. Matching
+ * on the message text is what the diagnostic set actually offers, so the check re-derives
+ * the diagnostic set and compares membership instead of pattern-matching prose.
+ */
+function isWarningOnly(graph: GraphIR, reason: string): boolean {
+  const issues = new Set(validateGraph(graph).map((issue) => issue.message));
+  if (issues.has(reason)) return false;
+  return validateTypes(graph).some(
+    (diagnostic) => diagnostic.message === reason && diagnostic.state === 'warning',
+  );
 }
 
 /**

@@ -6,9 +6,9 @@ import type { SkillSummary } from '@secondloop/core';
 /**
  * The palette's skill list, read from `SKILL.md` rather than a separate registry.
  *
- * A skill package is the single source of truth for its own name, description and tool
- * allow-list; keeping a parallel JSON index would drift the moment someone edits a
- * `SKILL.md` and forgets the index.
+ * A skill package is the single source of truth for its own name, description, tool
+ * allow-list and port/config contract; keeping a parallel JSON index would drift the
+ * moment someone edits a `SKILL.md` and forgets the index.
  */
 export async function listSkills(skillsRoot: string): Promise<SkillSummary[]> {
   let entries: string[];
@@ -24,14 +24,16 @@ export async function listSkills(skillsRoot: string): Promise<SkillSummary[]> {
     if (entry.startsWith('.')) continue;
     try {
       const manifest = await loadSkillManifest(join(skillsRoot, entry));
+      const { frontmatter } = manifest;
       summaries.push({
         uri: `skill://${entry}`,
-        name: manifest.frontmatter.name,
-        description: manifest.frontmatter.description,
-        allowedTools: manifest.frontmatter.allowedTools,
-        // `accepts` is not part of the parsed frontmatter; the canvas shows it only when
-        // a skill declares it, so an empty list is the honest default.
-        accepts: [],
+        name: frontmatter.name,
+        description: frontmatter.description,
+        allowedTools: frontmatter.allowedTools,
+        executionTier: frontmatter.executionTier,
+        inputs: frontmatter.inputs,
+        outputs: frontmatter.outputs,
+        configSchema: frontmatter.configSchema,
       });
     } catch {
       // A directory that is not a skill package is skipped, not fatal: `skills/` is also
