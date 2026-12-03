@@ -22,7 +22,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { promisify } from 'node:util';
 
@@ -43,7 +43,12 @@ async function sharedStateDir() {
   // A bare or unusual layout has no usable common directory; per-checkout state is still
   // correct, just not shared.
   if (common === '') return join(ROOT, '.secondloop');
-  return join(ROOT, common, 'secondloop');
+  // `--git-common-dir` answers with an absolute path here and a path relative to the
+  // checkout elsewhere; `join` does not discard its first argument for an absolute second
+  // one, so resolving against ROOT unconditionally produced a nonsense nested path and the
+  // shared record was never found.
+  const base = isAbsolute(common) ? common : join(ROOT, common);
+  return join(base, 'secondloop');
 }
 const COMPOSE = ['compose', '-f', join(ROOT, 'docker/docker-compose.yml')];
 // Filled in by main() once the env file is located: `docker compose` looks for `.env`
