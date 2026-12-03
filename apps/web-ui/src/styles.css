@@ -742,3 +742,137 @@ select {
 .slc-trace__attempt {
   color: var(--slc-text-dim);
 }
+
+/* Meta-Agent composer: rendered inside .slc-layout__canvas, which is the positioning context. */
+/* ---------- meta-agent composer ---------- */
+
+/* Pinned inside .slc-layout__canvas, which is the positioning context. It overlays the
+   bottom of the graph on purpose: the composer is a persistent affordance, and reserving
+   layout height for it would shrink the canvas every time it is opened. */
+.slc-composer {
+  position: absolute;
+  inset: auto 0 0 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  max-height: 45%;
+  background: var(--slc-surface);
+  border-top: 1px solid var(--slc-border);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.slc-composer--collapsed {
+  box-shadow: none;
+}
+
+.slc-composer__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  flex: 0 0 auto;
+}
+
+.slc-composer__title {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+}
+
+.slc-composer__status {
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-composer__collapse,
+.slc-composer__expand {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+/* One line, ellipsised: the collapsed strip must not grow with the newest reply. */
+.slc-composer__hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-composer__transcript {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 12px 8px;
+}
+
+.slc-composer__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slc-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 2px solid transparent;
+}
+
+.slc-msg--user {
+  border-left-color: var(--slc-accent);
+}
+
+.slc-msg--assistant {
+  border-left-color: var(--slc-border);
+}
+
+.slc-msg__role {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+}
+
+.slc-msg__text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--slc-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.slc-composer__form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--slc-border);
+  flex: 0 0 auto;
+}
+
+.slc-composer__input {
+  flex: 1 1 auto;
+  resize: none;
+  min-height: 44px;
+  max-height: 120px;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.slc-composer__send {
+  background: var(--slc-accent);
+  border-color: var(--slc-accent);
+  color: #06122b;
+  font-weight: 600;
+  flex: 0 0 auto;
+}

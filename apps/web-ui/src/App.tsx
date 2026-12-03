@@ -6,10 +6,16 @@ import {
   Canvas,
   deriveNodeStreams,
   layoutGraph,
+  relaxOverlaps,
+  MetaAgentComposer,
   useRunStream,
   useWorkbench,
 } from '@secondloop/ui-canvas';
-import type { ApprovalSubmission, DecisionOptions } from '@secondloop/ui-canvas';
+import type {
+  ApprovalSubmission,
+  DecisionOptions,
+  MetaAgentMessage,
+} from '@secondloop/ui-canvas';
 import {
   abortNode,
   getWorkbench,
@@ -52,6 +58,8 @@ export function App() {
   const [shellError, setShellError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [tidying, setTidying] = useState(false);
+  const [agentMessages, setAgentMessages] = useState<MetaAgentMessage[]>([]);
+  const [agentPending, setAgentPending] = useState(false);
 
   // The token is needed by the stream too: EventSource cannot send an auth header.
   const stream = useRunStream(selectedRunId, { token: operatorToken() });
@@ -111,12 +119,69 @@ export function App() {
     }
   }, [reportError]);
 
+  /**
+   * The meta-agent turn.
+   *
+   * It is a starting point, not a chat product: the operator types what they want and the
+   * shell starts a run with it. The instruction is written to the blackboard first, because
+   * that is what the graph's nodes actually read — posting it as a message alone would show
+   * a conversation that has no effect on the run.
+   */
+  const handleAgentSubmit = useCallback(
+    async (text: string) => {
+      setAgentMessages((current) => [
+        ...current,
+        { id: `user-${String(current.length)}`, role: 'user', text },
+      ]);
+      setAgentPending(true);
+      setShellError(null);
+      try {
+        const current = workbench.blackboard;
+        if (current === null) throw new Error('the workbench has not loaded yet');
+        // The setters only mark the draft dirty; `startRun` reads the *saved* draft on the
+        // server, so a topic that was never saved is silently dropped and the run goes out
+        // with whatever topic was there before.
+        workbench.setBlackboard({
+          ...current,
+          entries: { ...current.entries, topic: text },
+        });
+        await workbench.save();
+        const started = await startRun({});
+        setSelectedRunId(started.runId);
+        setRuns(await listRuns());
+        setAgentMessages((current) => [
+          ...current,
+          {
+            id: `assistant-${String(current.length)}`,
+            role: 'assistant',
+            text: `Started a run with that topic. Watching run ${started.runId.slice(0, 8)}.`,
+          },
+        ]);
+      } catch (cause) {
+        reportError(cause);
+        setAgentMessages((current) => [
+          ...current,
+          {
+            id: `assistant-${String(current.length)}`,
+            role: 'assistant',
+            text: `Could not start a run: ${cause instanceof Error ? cause.message : String(cause)}`,
+          },
+        ]);
+      } finally {
+        setAgentPending(false);
+      }
+    },
+    [reportError, workbench],
+  );
+
   const handleTidy = useCallback(async () => {
     if (graph === null) return;
     setTidying(true);
     setShellError(null);
     try {
-      workbench.setPositions(await layoutGraph(graph));
+      // ELK gives the reading order; the relaxation pass only separates cards that the
+      // layered algorithm still packed closer than the card height allows.
+      workbench.setPositions(relaxOverlaps(await layoutGraph(graph)));
     } catch (cause) {
       reportError(cause);
     } finally {
@@ -315,6 +380,12 @@ export function App() {
             onDecision={handleCardDecision}
             onOpenTrace={setTraceNodeId}
             onError={(error) => setShellError(error.message)}
+          />
+          <MetaAgentComposer
+            messages={agentMessages}
+            onSubmit={(text) => void handleAgentSubmit(text)}
+            pending={agentPending}
+            disabled={starting}
           />
         </section>
 

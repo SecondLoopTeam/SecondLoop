@@ -12,6 +12,8 @@ export type { FlowEdge, FlowEdgeData, FlowNode, FlowNodeData } from './graph-to-
 export { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, layoutGraph } from './layout.js';
 export type { LayoutGraphOptions } from './layout.js';
 
+export { relaxOverlaps } from './physics.js';
+
 export { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom } from './lod.js';
 export type { LodTier } from './lod.js';
 
@@ -32,6 +34,11 @@ export { ApprovalPanel } from './ApprovalPanel.js';
 export type { ApprovalPanelProps, ApprovalSubmission } from './ApprovalPanel.js';
 export { StreamProgress } from './StreamProgress.js';
 export type { StreamProgressProps } from './StreamProgress.js';
+export { MetaAgentComposer } from './MetaAgentComposer.js';
+export type { MetaAgentComposerProps } from './MetaAgentComposer.js';
+/** The `slc-*` names the shell's stylesheet must define for the composer. */
+export { META_AGENT_CLASSES } from './meta-agent-composer.js';
+export type { MetaAgentMessage, MetaAgentRole } from './meta-agent-composer.js';
 
 export { useRunStream } from './useRunStream.js';
 export type { RunStreamOptions, RunStreamState } from './useRunStream.js';
