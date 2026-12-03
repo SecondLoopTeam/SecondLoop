@@ -1,0 +1,563 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  ArtifactNode,
+  BipartiteEdge,
+  DataTypeSpec,
+  GraphIR,
+  GraphNode,
+  GraphMutation,
+  PortSpec,
+  StepNode,
+} from '../index.js';
+import { computeInputHash, stepSourceIdentity } from './input-hash.js';
+import {
+  MutationError,
+  applyMutations,
+  isEmptyDiff,
+  newArtifactNode,
+  newLightStep,
+  newStepNode,
+} from './mutations.js';
+import { validateGraph, validateTypes } from './topology.js';
+
+/**
+ * The mutation primitives, and the two invariants that make them safe to expose to both
+ * the canvas and an agent: a batch validates only at its end, and applying it never
+ * mutates the graph it was given.
+ *
+ * The `updateArtifactType` case is the "never silently rewrite a neighbour" criterion: a
+ * type change must turn existing connections red rather than quietly adapting the steps
+ * that read them.
+ */
+
+const MD: DataTypeSpec = { media: 'markdown', cardinality: 'single' };
+
+function port(slot: string, dataType: DataTypeSpec = MD): PortSpec {
+  return { slot, label: slot, required: true, dataType };
+}
+
+function into(id: string, artifactId: string, stepId: string, slot: string): BipartiteEdge {
+  return { id, source: artifactId, target: stepId, direction: 'artifact_to_step', slot, kind: 'data' };
+}
+
+function produced(id: string, stepId: string, artifactId: string, slot: string): BipartiteEdge {
+  return { id, source: stepId, target: artifactId, direction: 'step_to_artifact', slot, kind: 'data' };
+}
+
+/** topic -> draft -> final: the smallest graph with a step, a produced artifact and a sink. */
+function pipelineGraph(): GraphIR {
+  return {
+    graphId: 'graph-mutations',
+    version: 3,
+    nodes: [
+      { id: 'a-topic', nodeType: 'artifact', label: 'Topic', dataType: { ...MD } },
+      newStepNode({
+        id: 's-draft',
+        label: 'Draft',
+        skillId: 'draft-writer',
+        inputs: [port('topic')],
+        outputs: [port('draft')],
+        config: { tone: 'warm' },
+      }),
+      { id: 'a-draft', nodeType: 'artifact', label: 'Draft', dataType: { ...MD } },
+      newStepNode({
+        id: 's-final',
+        label: 'Final',
+        skillId: 'polish',
+        inputs: [port('draft')],
+        outputs: [port('final')],
+      }),
+      { id: 'a-final', nodeType: 'artifact', label: 'Final', dataType: { ...MD } },
+    ],
+    edges: [
+      into('e-topic', 'a-topic', 's-draft', 'topic'),
+      produced('e-draft', 's-draft', 'a-draft', 'draft'),
+      into('e-final-in', 'a-draft', 's-final', 'draft'),
+      produced('e-final', 's-final', 'a-final', 'final'),
+    ],
+    blackboardSchemaVersion: 1,
+  };
+}
+
+function nodeOf<T extends GraphNode>(graph: GraphIR, nodeId: string): T {
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) throw new Error(`missing node ${nodeId}`);
+  return node as T;
+}
+
+function identityOf(node: StepNode): string {
+  return computeInputHash({
+    upstreamArtifactHashes: ['upstream-hash'],
+    sourceIdentity: stepSourceIdentity(node),
+    nodeConfig: {},
+    blackboardContentHash: 'blackboard',
+    humanRevisionInstructions: [],
+    loopIteration: 0,
+  });
+}
+
+describe('addArtifact and addStep', () => {
+  it('adds both node kinds and reports them in the diff', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      {
+        kind: 'addArtifact',
+        node: newArtifactNode({ id: 'a-notes', label: 'Notes', media: 'text' }),
+      },
+      {
+        kind: 'addStep',
+        node: newStepNode({
+          id: 's-notes',
+          label: 'Notes',
+          skillId: 'notes-writer',
+          inputs: [port('draft')],
+          outputs: [port('notes')],
+        }),
+      },
+    ]);
+
+    expect(applied.graph.nodes.map((node) => node.id)).toContain('a-notes');
+    expect(applied.graph.nodes.map((node) => node.id)).toContain('s-notes');
+    expect(applied.diff.addedNodes.map((node) => node.id)).toEqual(['a-notes', 's-notes']);
+    expect(applied.graph.version).toBe(5);
+  });
+
+  it('refuses a node id that already exists', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'addArtifact', node: newArtifactNode({ id: 'a-topic', label: 'Dup', media: 'text' }) },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('refuses a mutation whose node kind does not match its primitive', () => {
+    // Deliberately mistyped: the point of the test is that the runtime rejects an artifact
+    // handed to `addStep`, so the cast is the fixture, not a workaround.
+    const artifact = newArtifactNode({ id: 'a-x', label: 'X', media: 'text' });
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'addStep', node: artifact as unknown as StepNode },
+      ]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('removeNode', () => {
+  it('drops every edge that touched the node and leaves a graph that still validates', () => {
+    const applied = applyMutations(pipelineGraph(), [{ kind: 'removeNode', nodeId: 's-draft' }]);
+
+    expect(applied.graph.nodes.map((node) => node.id)).not.toContain('s-draft');
+    const touching = applied.graph.edges.filter(
+      (edge) => edge.source === 's-draft' || edge.target === 's-draft',
+    );
+    expect(touching).toEqual([]);
+    // Removing the *step* leaves its produced artifact behind: the artifact is its own
+    // node, and deleting data is a separate decision from deleting the work that made it.
+    expect(applied.graph.edges.map((edge) => edge.id)).toEqual(['e-final-in', 'e-final']);
+    expect(validateGraph(applied.graph)).toEqual([]);
+    expect(applied.diff.removedNodeIds).toEqual(['s-draft']);
+  });
+
+  it('refuses an unknown node', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [{ kind: 'removeNode', nodeId: 'ghost' }]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('updateArtifactType', () => {
+  it('turns a green connection red without rewriting the neighbour step', () => {
+    const before = pipelineGraph();
+    expect(validateTypes(before)).toEqual([]);
+    const stepBefore = nodeOf<StepNode>(before, 's-draft');
+
+    const applied = applyMutations(before, [
+      {
+        kind: 'updateArtifactType',
+        nodeId: 'a-topic',
+        dataType: { media: 'image', cardinality: 'single' },
+      },
+    ]);
+
+    const diagnostics = validateTypes(applied.graph);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]?.edgeId).toBe('e-topic');
+    expect(diagnostics[0]?.state).toBe('incompatible');
+    expect(diagnostics[0]?.layer).toBe('media');
+
+    // The consumer still declares what it declared: a type change reports the conflict
+    // instead of silently adapting the step that reads it.
+    expect(nodeOf<StepNode>(applied.graph, 's-draft')).toEqual(stepBefore);
+    expect(nodeOf<ArtifactNode>(applied.graph, 'a-topic').dataType.media).toBe('image');
+  });
+
+  it('refuses to retype a step', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'updateArtifactType', nodeId: 's-draft', dataType: { ...MD } },
+      ]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('updateStep', () => {
+  it('patches config and label in place', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { label: 'Redraft', config: { tone: 'cool' } } },
+    ]);
+
+    const node = nodeOf<StepNode>(applied.graph, 's-draft');
+    expect(node.label).toBe('Redraft');
+    expect(node.config).toEqual({ tone: 'cool' });
+    expect(applied.diff.modifiedNodes).toHaveLength(1);
+    expect(applied.diff.modifiedNodes[0]?.nodeId).toBe('s-draft');
+  });
+
+  it('converts a skill step into a light step and drops the skill binding', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { lightPrompt: 'summarise the topic' } },
+    ]);
+
+    const node = nodeOf<StepNode>(applied.graph, 's-draft');
+    expect(node.kind).toBe('light');
+    expect(node.executionTier).toBe('fast');
+    expect(node.lightSpec).toEqual({ mode: 'inline_prompt', prompt: 'summarise the topic' });
+    expect(node.skillRef).toBeUndefined();
+    expect(validateGraph(applied.graph)).toEqual([]);
+  });
+
+  it('refuses to patch an artifact as if it were a step', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'updateStep', nodeId: 'a-topic', patch: { label: 'nope' } },
+      ]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('forkSkillVariant', () => {
+  it('creates a stable variant id and folds the body and ports into the source identity', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v1' },
+    ]);
+
+    const node = nodeOf<StepNode>(forked.graph, 's-draft');
+    expect(node.skillRef?.variant?.variantId).toBe('s-draft-variant');
+    expect(node.skillRef?.variant?.baseSkillId).toBe('draft-writer');
+    expect(forked.diff.variants).toEqual([
+      { nodeId: 's-draft', variantId: 's-draft-variant', baseSkillId: 'draft-writer' },
+    ]);
+
+    const identity = (markdown: string): string => {
+      const applied = applyMutations(pipelineGraph(), [
+        { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: markdown },
+      ]);
+      return identityOf(nodeOf<StepNode>(applied.graph, 's-draft'));
+    };
+
+    // Same node, same variant id — the body is what separates the two caches.
+    expect(identity('# Draft v1')).not.toBe(identity('# Draft v2'));
+    expect(identity('# Draft v1')).toBe(identity('# Draft v1'));
+    // The variant identity is not the public skill's identity.
+    expect(identity('# Draft v1')).not.toBe(identityOf(nodeOf<StepNode>(pipelineGraph(), 's-draft')));
+  });
+
+  it('folds the port contract into the identity too', () => {
+    const narrow = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        outputs: [port('draft')],
+      },
+    ]);
+    const wide = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        outputs: [port('draft'), port('notes')],
+      },
+    ]);
+
+    expect(identityOf(nodeOf<StepNode>(narrow.graph, 's-draft'))).not.toBe(
+      identityOf(nodeOf<StepNode>(wide.graph, 's-draft')),
+    );
+    // The variant's ports become the node's ports, so the graph and the hash agree.
+    expect(nodeOf<StepNode>(wide.graph, 's-draft').outputs.map((entry) => entry.slot)).toEqual([
+      'draft',
+      'notes',
+    ]);
+  });
+
+  it('refuses to fork a step that has no public skill', () => {
+    const light = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { lightPrompt: 'inline' } },
+    ]);
+    expect(() =>
+      applyMutations(light.graph, [
+        { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# nope' },
+      ]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('promoteVariantToSkill and exportLightToSkill', () => {
+  it('promotes a forked variant back onto a public skill and reports the package', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v1' },
+    ]);
+
+    const promoted = applyMutations(forked.graph, [
+      { kind: 'promoteVariantToSkill', nodeId: 's-draft', targetSkillId: 'draft-writer-pro' },
+    ]);
+
+    const node = nodeOf<StepNode>(promoted.graph, 's-draft');
+    expect(node.kind).toBe('skill');
+    expect(node.skillRef).toEqual({ skillId: 'draft-writer-pro', skillVersion: '1.0.0' });
+    expect(node.skillRef?.variant).toBeUndefined();
+    expect(promoted.diff.promotedSkillIds).toEqual(['draft-writer-pro']);
+  });
+
+  it('exports a light step as a skill and drops its inline spec', () => {
+    const light = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { lightPrompt: 'inline' } },
+    ]);
+
+    const exported = applyMutations(light.graph, [
+      { kind: 'exportLightToSkill', nodeId: 's-draft', targetSkillId: 'draft-writer-v2' },
+    ]);
+
+    const node = nodeOf<StepNode>(exported.graph, 's-draft');
+    expect(node.kind).toBe('skill');
+    expect(node.skillRef).toEqual({ skillId: 'draft-writer-v2', skillVersion: '1.0.0' });
+    expect(node.lightSpec).toBeUndefined();
+    expect(exported.diff.promotedSkillIds).toEqual(['draft-writer-v2']);
+    expect(validateGraph(exported.graph)).toEqual([]);
+  });
+});
+
+describe('connect and disconnect', () => {
+  it('derives the edge direction from the endpoint kinds and defaults the kind to data', () => {
+    // A fresh consumer of `a-draft`: wiring it back into `s-draft` would close a cycle,
+    // which the structural validator rejects for good reason.
+    const applied = applyMutations(pipelineGraph(), [
+      {
+        kind: 'addStep',
+        node: newStepNode({
+          id: 's-notes',
+          label: 'Notes',
+          skillId: 'notes',
+          inputs: [port('draft')],
+          outputs: [port('notes')],
+        }),
+      },
+      {
+        kind: 'connect',
+        edge: { source: 'a-draft', target: 's-notes', slot: 'draft' },
+      },
+    ]);
+
+    const edge = applied.graph.edges.find((candidate) => candidate.target === 's-notes');
+    expect(edge?.direction).toBe('artifact_to_step');
+    expect(edge?.kind).toBe('data');
+    expect(edge?.id).toBe('e-a-draft-s-notes-draft');
+    expect(applied.diff.addedEdges).toHaveLength(1);
+  });
+
+  it('rejects a step-to-step connection', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'connect', edge: { source: 's-draft', target: 's-final', slot: 'final' } },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('rejects an artifact-to-artifact connection', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'connect', edge: { source: 'a-topic', target: 'a-draft', slot: 'draft' } },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('rejects an edge that binds a slot the receiving step does not declare', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'connect', edge: { source: 'a-draft', target: 's-final', slot: 'nope' } },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('removes an edge by id and reports it in the diff', () => {
+    const applied = applyMutations(pipelineGraph(), [{ kind: 'disconnect', edgeId: 'e-final-in' }]);
+
+    expect(applied.graph.edges.map((edge) => edge.id)).toEqual(['e-topic', 'e-draft', 'e-final']);
+    expect(applied.diff.removedEdgeIds).toEqual(['e-final-in']);
+    expect(validateGraph(applied.graph)).toEqual([]);
+  });
+
+  it('refuses to remove an edge that is not there', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [{ kind: 'disconnect', edgeId: 'e-ghost' }]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('setApproval', () => {
+  it('marks an artifact as a checkpoint and optionally a deliverable', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      { kind: 'setApproval', nodeId: 'a-draft', requiresApproval: true, deliverable: true },
+    ]);
+
+    const node = nodeOf<ArtifactNode>(applied.graph, 'a-draft');
+    expect(node.requiresApproval).toBe(true);
+    expect(node.deliverable).toBe(true);
+    expect(applied.diff.modifiedNodes.map((entry) => entry.nodeId)).toEqual(['a-draft']);
+  });
+
+  it('refuses to persist approval on a step', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'setApproval', nodeId: 's-draft', requiresApproval: true },
+      ]),
+    ).toThrow(MutationError);
+  });
+});
+
+describe('setBlackboard', () => {
+  it('leaves the graph untouched and only flags the draft as changed', () => {
+    const before = pipelineGraph();
+    const applied = applyMutations(before, [
+      { kind: 'setBlackboard', entries: { topic: 'new topic' } },
+    ]);
+
+    expect(applied.graph.nodes).toEqual(before.nodes);
+    expect(applied.graph.edges).toEqual(before.edges);
+    expect(applied.graph.version).toBe(before.version);
+    expect(applied.diff.blackboardChanged).toBe(true);
+    expect(isEmptyDiff(applied.diff)).toBe(false);
+  });
+});
+
+describe('batch semantics', () => {
+  it('lets a batch add a node and then wire it, even though the middle state is invalid', () => {
+    // The step is dropped onto the canvas without ports and connected afterwards; only the
+    // end state has to be well formed.
+    const batch: GraphMutation[] = [
+      { kind: 'addStep', node: newStepNode({ id: 's-notes', label: 'Notes', skillId: 'notes' }) },
+      {
+        kind: 'updateStep',
+        nodeId: 's-notes',
+        patch: { inputs: [port('draft')], outputs: [port('notes')] },
+      },
+      { kind: 'connect', edge: { source: 'a-draft', target: 's-notes', slot: 'draft' } },
+      { kind: 'addArtifact', node: newArtifactNode({ id: 'a-notes', label: 'Notes', media: 'text' }) },
+      { kind: 'connect', edge: { source: 's-notes', target: 'a-notes', slot: 'notes' } },
+    ];
+
+    const applied = applyMutations(pipelineGraph(), batch);
+    expect(validateGraph(applied.graph)).toEqual([]);
+
+    // The same first mutation on its own is rejected, which is what "validate at the end" means.
+    expect(() => applyMutations(pipelineGraph(), [batch[0] as GraphMutation])).toThrow(
+      MutationError,
+    );
+  });
+
+  it('does not mutate the graph it was given', () => {
+    const before = pipelineGraph();
+    const snapshot = JSON.parse(JSON.stringify(before)) as GraphIR;
+
+    applyMutations(before, [
+      { kind: 'addArtifact', node: newArtifactNode({ id: 'a-x', label: 'X', media: 'text' }) },
+      { kind: 'updateArtifactType', nodeId: 'a-topic', dataType: { media: 'image', cardinality: 'single' } },
+      { kind: 'setBlackboard', entries: { topic: 'changed' } },
+    ]);
+
+    expect(before).toEqual(snapshot);
+    expect(before.version).toBe(3);
+  });
+
+  it('lists a node added and then modified once, as added', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      {
+        kind: 'addStep',
+        node: newStepNode({
+          id: 's-notes',
+          label: 'Notes',
+          skillId: 'notes',
+          inputs: [port('draft')],
+          outputs: [port('notes')],
+        }),
+      },
+      { kind: 'updateStep', nodeId: 's-notes', patch: { label: 'Notes v2' } },
+      { kind: 'connect', edge: { source: 'a-draft', target: 's-notes', slot: 'draft' } },
+    ]);
+
+    expect(applied.diff.addedNodes.map((node) => node.id)).toEqual(['s-notes']);
+    expect(applied.diff.addedNodes[0]?.label).toBe('Notes v2');
+    expect(applied.diff.modifiedNodes).toEqual([]);
+  });
+
+  it('throws before returning when the end state is not well formed', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'removeNode', nodeId: 'a-topic' },
+        { kind: 'removeNode', nodeId: 'a-draft' },
+        { kind: 'removeNode', nodeId: 'a-final' },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('can skip structural validation when the caller is mid-edit', () => {
+    const applied = applyMutations(
+      pipelineGraph(),
+      [{ kind: 'addStep', node: newStepNode({ id: 's-bare', label: 'Bare', skillId: 'x' }) }],
+      { validate: false },
+    );
+
+    expect(validateGraph(applied.graph).map((issue) => issue.code)).toContain('orphan_step');
+  });
+});
+
+describe('node factories', () => {
+  it('builds a light step with the fast tier and no skill reference', () => {
+    const light = newLightStep({
+      id: 's-extract',
+      label: 'Extract',
+      transformOp: 'extract_fields',
+      transformConfig: { fields: ['coverPrompt'] },
+      inputs: [port('source')],
+      outputs: [port('fields')],
+    });
+
+    expect(light.kind).toBe('light');
+    expect(light.executionTier).toBe('fast');
+    expect(light.skillRef).toBeUndefined();
+    expect(light.lightSpec).toEqual({
+      mode: 'builtin_transform',
+      transformOp: 'extract_fields',
+      transformConfig: { fields: ['coverPrompt'] },
+    });
+  });
+
+  it('defaults a new artifact to single cardinality', () => {
+    expect(newArtifactNode({ id: 'a', label: 'A', media: 'image' }).dataType).toEqual({
+      media: 'image',
+      cardinality: 'single',
+    });
+  });
+});
+
+describe('unknown mutation kinds', () => {
+  it('rejects an unknown kind with a mutation error instead of returning undefined', () => {
+    // A caller can post any JSON. Before the `default` branch existed this fell through to
+    // `undefined` and the first property read on it threw a TypeError, which the HTTP layer
+    // reported as a 400 carrying "Cannot read properties of undefined (reading 'nodes')".
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        { kind: 'updateArtifact', nodeId: 'a-topic' } as unknown as GraphMutation,
+      ]),
+    ).toThrow(/unknown mutation kind "updateArtifact"/);
+  });
+});

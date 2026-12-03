@@ -1,10 +1,20 @@
 export type { InputHashComponents } from './input-hash.js';
 export {
+  artifactNodes,
   computeBlackboardContentHash,
   computeInputHash,
+  consumersOf,
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
+  producerOf,
+  stepInputMedia,
+  stepNodes,
+  stepOutputMedia,
+  stepSourceIdentity,
+  stepSupportsOutput,
 } from './input-hash.js';
+
+export { cardinalityMatches, compareDataTypes, mediaMatches, worstState } from './data-type.js';
 
 export type {
   ExecutionWave,
@@ -13,22 +23,40 @@ export type {
 } from './topology.js';
 export {
   DEFAULT_LOOP_ITERATIONS,
+  DEFAULT_STEP_BUDGET,
   GraphValidationError,
   MAX_LOOP_ITERATIONS,
   assertValidGraph,
+  canRun,
   collectDownstream,
   computeWaves,
+  defaultDataType,
+  deliverableIds,
+  entryArtifactIds,
+  isArtifactNode,
   isSequencingEdge,
+  isStepNode,
+  nodeById,
+  nodeTypeState,
+  portsOf,
   validateGraph,
+  validateTypes,
 } from './topology.js';
 
 export type {
   ExecutionPlan,
   NodeDisposition,
   PlanOptions,
-  PlannedNode,
+  PlannedArtifact,
+  PlannedStep,
 } from './plan.js';
-export { affectedSubtree, planExecution, planNodeIds } from './plan.js';
+export {
+  affectedSubtree,
+  planExecution,
+  planNodeIds,
+  plannedSteps,
+  producerStepOf,
+} from './plan.js';
 
 export type {
   ApprovalRequest,
@@ -41,3 +69,17 @@ export type {
   RunGraphResult,
 } from './interpreter.js';
 export { GraphInterpreter } from './interpreter.js';
+
+export type { ApplyResult } from './mutations.js';
+export {
+  MutationError,
+  applyMutations,
+  defaultEdgeId,
+  isEmptyDiff,
+  newArtifactNode,
+  newLightStep,
+  newStepNode,
+} from './mutations.js';
+
+export type { TransformContext, TransformInput, TransformResult } from './transforms.js';
+export { TRANSFORM_CONFIG_KEYS, TransformError, runBuiltinTransform } from './transforms.js';

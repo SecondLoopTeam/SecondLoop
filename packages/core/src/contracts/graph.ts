@@ -1,8 +1,195 @@
+/**
+ * The M1.5 typed bipartite graph.
+ *
+ * Two kinds of node are first class and nothing else is: an `ArtifactNode` is a piece of
+ * data (an entry material, an intermediate product, or a marked deliverable), and a
+ * `StepNode` is the work that turns artifacts into artifacts. The global blackboard is
+ * not a node — it is side state shared by every step, kept out of the canvas so that
+ * editing one entry material invalidates only its own downstream subtree.
+ *
+ * The shape is frozen here rather than in the interpreter because three consumers must
+ * agree on it byte for byte: the browser bundle, the control plane, and the cloud build.
+ */
+
+/** The carrier of an artifact. Layer 1 of the two-layer type contract. */
+export type MediaKind = 'markdown' | 'text' | 'json' | 'image' | 'audio' | 'video' | 'bundle';
+
+/**
+ * The pre-M1.5 name for `MediaKind`, kept because the sandbox harness, the output-manifest
+ * collector and every `SKILL.md`'s `manifest.json` example use it. It is the same closed
+ * set, so an alias is honest; a second type would let the two drift.
+ */
+export type ArtifactType = MediaKind;
+
+/** Whether a port carries one value or a list of them. Layer 1, like `media`. */
+export type Cardinality = 'single' | 'list';
+
+/** The primitive kind of one field inside a structured (`json`) artifact. */
+export type FieldKind = 'string' | 'number' | 'boolean' | 'array' | 'object';
+
+/**
+ * The two-layer type contract of an artifact.
+ *
+ * Layer 1 (`media` + `cardinality`) decides whether two ports may be connected at all.
+ * Layer 2 (`semanticTag`, `requiredFields`, `mediaConstraints`) decides whether the
+ * connection is actually usable — a mismatch there is a warning, not a hard block,
+ * because a human may know the producer does emit the field even though it did not
+ * declare it.
+ */
+export interface DataTypeSpec {
+  media: MediaKind;
+  cardinality: Cardinality;
+  /** Free-form semantic contract, e.g. "xhs-note". Matched when both sides declare one. */
+  semanticTag?: string;
+  /** Fields a downstream step needs to find in a structured artifact. */
+  requiredFields?: Record<string, FieldKind>;
+  mediaConstraints?: {
+    /** e.g. "3:4". Compared as a literal; no ratio arithmetic is implied. */
+    aspectRatio?: string;
+    mimeTypes?: string[];
+  };
+}
+
+/**
+ * One declared input or output of a step.
+ *
+ * `slot` is both the graph-side binding key and the sandbox-side directory name
+ * (`/workspace/input/upstream/<slot>/`), which is why it is validated as a single safe
+ * path segment rather than trusted.
+ */
+export interface PortSpec {
+  slot: string;
+  label: string;
+  required: boolean;
+  dataType: DataTypeSpec;
+}
+
+/** Execution tier is decided by the step's source and is read-only on the canvas. */
 export type ExecutionTier = 'fast' | 'agentic';
 
 export type EdgeKind = 'data' | 'branch' | 'loop' | 'prune';
 
-export type ArtifactType = 'markdown' | 'image' | 'video' | 'audio' | 'json' | 'bundle';
+/**
+ * Which way an edge runs.
+ *
+ * `data`, `branch` and `prune` edges are strictly bipartite: they carry (or condition)
+ * an artifact between the two node kinds, never between two nodes of the same kind.
+ * A `loop` edge is control flow, not data — it points from a quality-check step back at
+ * the artifact it wants regenerated, so it stays `step_to_artifact` too.
+ */
+export type EdgeDirection = 'artifact_to_step' | 'step_to_artifact';
+
+/**
+ * An artifact: the only thing that can be an entry material, an intermediate product, or
+ * a deliverable. Being explicit about `deliverable` is what keeps a branch endpoint from
+ * being mistaken for the thing the user actually wanted.
+ */
+export interface ArtifactNode {
+  id: string;
+  nodeType: 'artifact';
+  label: string;
+  dataType: DataTypeSpec;
+  /** Persisted human decision point: the run parks here once the artifact exists. */
+  requiresApproval?: boolean;
+  /** Explicitly marked as a final deliverable. Never inferred from graph shape. */
+  deliverable?: boolean;
+  /** Only meaningful on an entry artifact (one with no incoming edge). */
+  sourceInput?: {
+    value?: unknown;
+    assetUri?: string;
+  };
+}
+
+/** The three deterministic glue actions a light step may perform. */
+export type LightTransformOp = 'extract_fields' | 'merge_inputs' | 'format_transform';
+
+/**
+ * A private, draft-scoped copy of a public skill.
+ *
+ * Public `skills/` stays read-only while a canvas is edited, so two graphs that both use
+ * `xhs-note-writer` cannot corrupt each other. Any change to the instructions or the port
+ * contract produces one of these; the body and the ports are both folded into the
+ * step's `inputHash`, which is what makes a variant reproducible.
+ */
+export interface SkillVariantOverride {
+  baseSkillId: string;
+  baseSkillVersion: string;
+  /** Stable within the draft; travels with the draft's revision history. */
+  variantId: string;
+  /** The derived SKILL.md body. Part of the hash, not a display detail. */
+  skillMarkdown: string;
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+}
+
+/**
+ * A step: the only executable node kind.
+ *
+ * `kind: 'skill'` binds a public skill or a draft-private variant of one.
+ * `kind: 'light'` is the directory-free glue form — one inline prompt, or one of three
+ * deterministic data actions. There is deliberately no third form: arbitrary scripts and
+ * general control-flow operators are out of scope for this milestone.
+ */
+export interface StepNode {
+  id: string;
+  nodeType: 'step';
+  label: string;
+  kind: 'skill' | 'light';
+  /** Derived from the execution source; the canvas shows it and never edits it. */
+  executionTier: ExecutionTier;
+  skillRef?: {
+    skillId: string;
+    skillVersion: string;
+    variant?: SkillVariantOverride;
+  };
+  lightSpec?: {
+    mode: 'inline_prompt' | 'builtin_transform';
+    /** `inline_prompt` only: run as a single fast-tier model turn. */
+    prompt?: string;
+    /** `builtin_transform` only: a closed set, executed deterministically. */
+    transformOp?: LightTransformOp;
+    transformConfig?: Record<string, unknown>;
+  };
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+  /** Overrides of the skill's declared config defaults. */
+  config: Record<string, unknown>;
+  budget: NodeBudget;
+}
+
+export type GraphNode = ArtifactNode | StepNode;
+
+/**
+ * One connection. Which endpoint names a port depends on the direction: an
+ * `artifact_to_step` edge binds the target step's input slot, a `step_to_artifact` edge
+ * binds the source step's output slot.
+ */
+export interface BipartiteEdge {
+  id: string;
+  source: string;
+  target: string;
+  direction: EdgeDirection;
+  slot: string;
+  kind: EdgeKind;
+  /** Restricted expression key for quality loops and conditional routing. */
+  condition?: string;
+  /** Required when kind === 'loop'; the hard ceiling is 20. */
+  maxIterations?: number;
+}
+
+/**
+ * The frozen orchestration contract.
+ *
+ * Entry nodes are not stored: an artifact with no incoming edge *is* an entry material.
+ * Deriving it removes a field that could disagree with the edges it describes.
+ */
+export interface GraphIR {
+  graphId: string;
+  version: number;
+  nodes: GraphNode[];
+  edges: BipartiteEdge[];
+  blackboardSchemaVersion: number;
+}
 
 export type CanvasStreamEventKind =
   | 'node_queued'
@@ -14,8 +201,10 @@ export type CanvasStreamEventKind =
   | 'steering_applied'
   | 'checkpoint_waiting'
   | 'artifact_ready'
+  | 'artifact_edited'
   | 'node_failed'
-  | 'node_aborted';
+  | 'node_aborted'
+  | 'node_skipped';
 
 export type ApprovalDecision = 'approve' | 'reject' | 'branch_select';
 
@@ -29,49 +218,8 @@ export interface NodeBudget {
   /** Hard circuit breaker. Default 15. */
   maxSteps: number;
   maxTokens: number;
-  /** Default 180. */
+  /** Default 600; shared with the approval wait so the two cannot drift. */
   timeoutSec: number;
-}
-
-export interface SkillNode {
-  id: string;
-  /** Logical identifier, e.g. "storyboard-writer". */
-  skillId: string;
-  /** Semver or content digest, e.g. "1.2.0" or "sha256:...". */
-  skillVersion: string;
-  executionTier: ExecutionTier;
-  config: Record<string, unknown>;
-  /** Suspend for a human decision once this node finishes. */
-  checkpointAfter?: boolean;
-  budget: NodeBudget;
-}
-
-export interface GraphEdge {
-  id: string;
-  source: string;
-  target: string;
-  /**
-   * `data` carries an artifact downstream. `branch` is a data edge that additionally
-   * marks its target as one alternative a human may choose, so it runs from the fork
-   * point to the candidate. `loop` is a bounded back-edge. `prune` marks a subtree as
-   * conditional.
-   */
-  kind: EdgeKind;
-  /** Decides the fan-in landing point at /workspace/input/upstream/<inputSlot>. */
-  inputSlot: string;
-  /** Restricted expression key for quality loops and conditional routing. */
-  condition?: string;
-  /** Required when kind === 'loop'. Default ceiling 20. */
-  maxIterations?: number;
-}
-
-export interface GraphIR {
-  graphId: string;
-  version: number;
-  nodes: SkillNode[];
-  edges: GraphEdge[];
-  entryNodeIds: string[];
-  blackboardSchemaVersion: number;
 }
 
 export interface BlackboardSnapshot {
@@ -85,15 +233,18 @@ export interface BlackboardSnapshot {
 export interface ArtifactEnvelope {
   artifactId: string;
   runId: string;
+  /** The artifact *node* this envelope fills, not the step that produced it. */
   nodeId: string;
   attempt: number;
   /**
-   * SHA256 over sortedUpstreamArtifactHashes + skillId + skillVersion +
-   * canonicalNodeConfig + blackboardContentHash + humanRevisionInstructions +
+   * SHA256 over sortedUpstreamArtifactHashes + execution source identity +
+   * effectiveNodeConfig + blackboardContentHash + humanRevisionInstructions +
    * loopIteration.
    */
   inputHash: string;
-  type: ArtifactType;
+  /** The artifact's carrier. Same closed set as `DataTypeSpec.media`, named `type` here
+   * because a Skill writes it into `manifest.json` and every existing package reads it. */
+  type: MediaKind;
   /** Condensed summary for downstream Skills and result cards. */
   summary: string;
   /** IStorage object key — never a temporary signed URL. */
@@ -101,6 +252,8 @@ export interface ArtifactEnvelope {
   sizeBytes: number;
   manifestUri?: string;
   previewMeta?: Record<string, unknown>;
+  /** `manual` marks an artifact a human edited or adopted instead of a step output. */
+  origin?: 'run' | 'manual';
 }
 
 export interface ApprovalPayload {
@@ -108,7 +261,7 @@ export interface ApprovalPayload {
   /** Required when decision === 'branch_select'. */
   selectedBranchNodeId?: string;
   annotations?: string;
-  /** Injected into the next attempt's inputHash when a rejection re-runs the node. */
+  /** Folded into the next attempt's inputHash when a rejection re-runs the producer. */
   revisionInstruction?: string;
   actorId: string;
   idempotencyKey: string;
@@ -136,7 +289,7 @@ export interface UsageReport {
 export interface OutputManifestArtifact {
   /** Relative path inside /workspace/output only; path traversal is rejected. */
   relativePath: string;
-  type: ArtifactType;
+  type: MediaKind;
   mimeType: string;
   previewMeta?: Record<string, unknown>;
 }

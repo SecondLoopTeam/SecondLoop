@@ -1,13 +1,35 @@
-import type { ArtifactEnvelope, GraphIR, SkillNode } from '../contracts/graph.js';
-import { computeInputHash, groupUpstreamByInputSlot } from './input-hash.js';
-import { collectDownstream, collectDownstreamSkippingEdges, computeWaves } from './topology.js';
+import type {
+  ArtifactEnvelope,
+  ArtifactNode,
+  GraphIR,
+  StepNode,
+} from '../contracts/graph.js';
+import {
+  computeInputHash,
+  effectiveNodeConfig,
+  groupUpstreamByInputSlot,
+  stepSourceIdentity,
+} from './input-hash.js';
+import {
+  collectDownstream,
+  collectDownstreamSkippingEdges,
+  computeWaves,
+  entryArtifactIds,
+  isArtifactNode,
+  isStepNode,
+} from './topology.js';
 
 /**
- * Turning a graph into an executable plan.
+ * Turning a bipartite graph into an executable plan.
  *
- * A plan is a value, not a side effect: the runner walks it, and the durable layer
- * turns each step into a memoized Inngest step. Keeping planning pure means the same
- * plan is reproducible on replay, which is what makes step IDs stable.
+ * A plan is a value, not a side effect: the runner walks it, and the durable layer turns
+ * each step into a memoized Inngest step. Keeping planning pure means the same plan is
+ * reproducible on replay, which is what makes step IDs stable.
+ *
+ * Artifact nodes appear in the plan too, but as *placeholders*: an entry artifact carries
+ * its source value and needs no execution, while a produced artifact is filled by the step
+ * that writes it. Modelling them explicitly is what lets the planner answer "what does
+ * this step receive" without a second graph walk.
  */
 
 export type NodeDisposition =
@@ -15,25 +37,40 @@ export type NodeDisposition =
   | 'cached'
   /** Run because this node or something upstream of it changed. */
   | 'run'
+  /** An entry artifact: the operator supplied the value, nothing executes. */
+  | 'source'
   /** Reached by a `branch` edge that lost the human's `branch_select`. */
   | 'pruned';
 
-export interface PlannedNode {
-  node: SkillNode;
+export interface PlannedStep {
+  node: StepNode;
   disposition: NodeDisposition;
   /** Empty when `disposition === 'pruned'`. */
   inputHash: string;
-  /** Upstream artifacts grouped by `edge.inputSlot`, as the workspace contract expects. */
+  /** Upstream artifacts grouped by `edge.slot`, as the workspace contract expects. */
   upstreamBySlot: Map<string, ArtifactEnvelope[]>;
   /** Upstream artifacts in a stable order, for `inputHash` and the callback envelope. */
   upstreamArtifacts: ArtifactEnvelope[];
   /** Which loop iteration this execution belongs to; 0 outside any loop. */
   loopIteration: number;
+  /** The effective config the step runs with, defaults already merged. */
+  effectiveConfig: Record<string, unknown>;
+}
+
+export interface PlannedArtifact {
+  node: ArtifactNode;
+  disposition: NodeDisposition;
+  /** Present for an entry artifact with an inline value; absent for a produced one. */
+  sourceInput?: ArtifactNode['sourceInput'];
 }
 
 export interface ExecutionPlan {
   /** Waves in execution order; nodes inside a wave may run in parallel. */
-  waves: Array<{ index: number; nodes: PlannedNode[] }>;
+  waves: Array<{
+    index: number;
+    steps: PlannedStep[];
+    artifacts: PlannedArtifact[];
+  }>;
   /** Nodes excluded from this run, with the reason, for the canvas to explain itself. */
   skipped: Array<{ nodeId: string; reason: 'not_reachable' | 'pruned' | 'branch_not_selected' }>;
 }
@@ -41,15 +78,15 @@ export interface ExecutionPlan {
 export interface PlanOptions {
   graph: GraphIR;
   blackboardContentHash: string;
-  /** Artifacts already produced for this run, keyed by producing node id. */
+  /** Artifacts already produced for this run, keyed by producing *artifact* node id. */
   artifactsByNode: ReadonlyMap<string, ArtifactEnvelope>;
   /**
-   * Cache lookup: given an `inputHash`, return the previously produced artifact or
-   * null. Supplied by the caller so planning stays pure.
+   * Skill-declared config defaults, keyed by skill id. Supplied by the caller because
+   * parsing `SKILL.md` is a Node-side concern that must not enter `packages/core`.
    */
-  lookupCached?: (inputHash: string) => ArtifactEnvelope | null | undefined;
+  configDefaultsBySkill?: ReadonlyMap<string, Record<string, unknown>>;
   /**
-   * Nodes to execute. Omitted means every entry node. When given, only these nodes
+   * Nodes to execute. Omitted means every entry artifact. When given, only these nodes
    * and their downstream subtree run — this is the "single node re-run / downstream
    * re-run" switch from the plan.
    */
@@ -68,45 +105,67 @@ export interface PlanOptions {
 /**
  * Build the plan.
  *
- * Reachability is the first filter: a run seeded at `startNodeIds` must not touch
- * anything outside that subtree, or "re-run this node" would silently re-run the
- * whole graph. Branch pruning is the second filter, applied only when a human has
- * actually chosen.
+ * Reachability is the first filter: a run seeded at `startNodeIds` must not touch anything
+ * outside that subtree, or "re-run this node" would silently re-run the whole graph.
+ * Branch pruning is the second filter, applied only when a human has actually chosen.
  */
 export function planExecution(options: PlanOptions): ExecutionPlan {
   const { graph } = options;
-  const roots = options.startNodeIds && options.startNodeIds.length > 0
-    ? options.startNodeIds
-    : graph.entryNodeIds;
+  const roots =
+    options.startNodeIds && options.startNodeIds.length > 0
+      ? options.startNodeIds
+      : entryArtifactIds(graph);
 
   const reachable = collectDownstream(graph, roots);
-  const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
 
-  // Pruning is expressed as edges, not as a node blacklist, so that a shared fan-in
-  // node survives on the winning side.
+  // Pruning is a node set, derived from the decision, for one reason: a `branch` edge runs
+  // from the checkpoint to each candidate, so "everything reachable from the winner" would
+  // walk straight back out along the loser's own branch edge and consider the loser shared.
+  // Branch edges are therefore excluded from every reachability used here.
   //
-  // A `branch` edge runs from the fork point to one candidate, so the losing
-  // candidates are the `branch` edges' *targets* other than the selection. Cutting
-  // their outgoing edges — and the `branch` edge that feeds them — leaves the fork
-  // and everything downstream of it intact.
-  const removedEdges = new Set<string>();
+  // A decision cuts what the losing candidate *leads to* that the winner does not: the
+  // loser itself already ran — the human picked between two artifacts that both had to
+  // exist first — so it stays planned, while its exclusive refinement subtree does not.
+  const pruned = new Set<string>();
+  /**
+   * Candidates a decision rejected.
+   *
+   * They are excluded from every downstream step's *inputs* as well as from their exclusive
+   * subtree. A rejected candidate still exists as an artifact — the human chose between two
+   * that both had to be produced — but handing it to the join as if it were still in play is
+   * exactly what `branch_select` was supposed to prevent.
+   */
+  const rejectedCandidateIds = new Set<string>();
+  /**
+   * Steps that come *after* a checkpoint owning a branch decision.
+   *
+   * The decision only governs what runs downstream of it. The checkpoint step itself
+   * necessarily consumed every candidate — that is how the human had something to choose
+   * between — so filtering its inputs would change its `inputHash` between the run that
+   * asked and the resumed run that was told, and the picker would re-execute for no reason.
+   */
+  const downstreamOfCheckpoint = new Set<string>();
   if (options.selectedBranchNodeId) {
+    const winner = options.selectedBranchNodeId;
+    const winnerDownstream = collectDataDownstream(graph, [winner]);
+    const checkpointIds = new Set<string>();
     for (const edge of graph.edges) {
       if (edge.kind !== 'branch') continue;
-      if (edge.target === options.selectedBranchNodeId) continue;
-      removedEdges.add(edge.id);
-      for (const outgoing of graph.edges) {
-        if (outgoing.source === edge.target) removedEdges.add(outgoing.id);
+      checkpointIds.add(edge.source);
+      if (edge.target === winner) continue;
+      rejectedCandidateIds.add(edge.target);
+      const loserDownstream = collectDataDownstream(graph, [edge.target]);
+      for (const nodeId of loserDownstream) {
+        if (nodeId === edge.target) continue;
+        if (winnerDownstream.has(nodeId)) continue;
+        pruned.add(nodeId);
       }
     }
-  }
-
-  const pruned = new Set<string>();
-  if (removedEdges.size > 0) {
-    const stillReachable = collectDownstreamSkippingEdges(graph, roots, removedEdges);
-    for (const node of graph.nodes) {
-      // Roots are never pruned: the run was seeded at them.
-      if (!stillReachable.has(node.id) && !roots.includes(node.id)) pruned.add(node.id);
+    for (const checkpointId of checkpointIds) {
+      for (const nodeId of collectDataDownstream(graph, [checkpointId])) {
+        if (nodeId !== checkpointId) downstreamOfCheckpoint.add(nodeId);
+      }
     }
   }
 
@@ -124,40 +183,74 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
   const skippedIds = new Set(skipped.map((entry) => entry.nodeId));
 
   for (const wave of waves) {
-    const planned: PlannedNode[] = [];
+    const steps: PlannedStep[] = [];
+    const artifacts: PlannedArtifact[] = [];
+
     for (const nodeId of wave.nodeIds) {
       if (skippedIds.has(nodeId)) continue;
-      const node = nodeById.get(nodeId);
+      const node = byId.get(nodeId);
       if (node === undefined) continue;
 
-      const upstreamBySlot = groupUpstreamByInputSlot(graph, nodeId, options.artifactsByNode);
+      if (isArtifactNode(node)) {
+        const fed = graph.edges.some(
+          (edge) => edge.target === node.id && edge.direction === 'step_to_artifact',
+        );
+        artifacts.push({
+          node,
+          disposition: fed ? 'run' : 'source',
+          ...(node.sourceInput === undefined ? {} : { sourceInput: node.sourceInput }),
+        });
+        continue;
+      }
+
+      const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, options.artifactsByNode);
+      const upstreamBySlot = new Map<string, ArtifactEnvelope[]>();
+      const dropRejected = downstreamOfCheckpoint.has(nodeId);
+      for (const [slot, artifacts] of rawBySlot) {
+        const kept = dropRejected
+          ? artifacts.filter((artifact) => !rejectedCandidateIds.has(artifact.nodeId))
+          : artifacts;
+        // A slot that only ever received a rejected candidate is not "empty input": the
+        // step must not run against a hole, so the whole slot disappears and the required-
+        // port check upstream is what reports it.
+        if (kept.length > 0) upstreamBySlot.set(slot, kept);
+      }
       const upstreamArtifacts: ArtifactEnvelope[] = [];
       for (const slot of [...upstreamBySlot.keys()].sort()) {
         for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
       }
 
       const loopIteration = options.loopIterationsByNode?.get(nodeId) ?? 0;
+      // A private variant's config defaults come from the skill it was derived from, since
+      // that is the declaration the operator started editing.
+      const skillId = node.skillRef?.variant?.baseSkillId ?? node.skillRef?.skillId;
+      const defaults =
+        (skillId === undefined ? undefined : options.configDefaultsBySkill?.get(skillId)) ?? {};
+      const effectiveConfig = effectiveNodeConfig(node, defaults);
+
       const inputHash = computeInputHash({
         upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
-        skillId: node.skillId,
-        skillVersion: node.skillVersion,
-        nodeConfig: node.config,
+        sourceIdentity: stepSourceIdentity(node),
+        nodeConfig: effectiveConfig,
         blackboardContentHash: options.blackboardContentHash,
         humanRevisionInstructions: options.revisionInstructionsByNode?.get(nodeId) ?? [],
         loopIteration,
       });
 
-      const cached = options.lookupCached?.(inputHash);
-      planned.push({
+      steps.push({
         node,
-        disposition: cached ? 'cached' : 'run',
+        disposition: 'run',
         inputHash,
         upstreamBySlot,
         upstreamArtifacts,
         loopIteration,
+        effectiveConfig,
       });
     }
-    if (planned.length > 0) plannedWaves.push({ index: wave.index, nodes: planned });
+
+    if (steps.length > 0 || artifacts.length > 0) {
+      plannedWaves.push({ index: wave.index, steps, artifacts });
+    }
   }
 
   return { waves: plannedWaves, skipped };
@@ -165,16 +258,64 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
 
 /** Flatten a plan into execution order. Waves stay grouped for parallelism. */
 export function planNodeIds(plan: ExecutionPlan): string[] {
-  return plan.waves.flatMap((wave) => wave.nodes.map((planned) => planned.node.id));
+  return plan.waves.flatMap((wave) => wave.steps.map((planned) => planned.node.id));
+}
+
+/** Every planned step, flattened, for callers that only need the executable half. */
+export function plannedSteps(plan: ExecutionPlan): PlannedStep[] {
+  return plan.waves.flatMap((wave) => wave.steps);
+}
+
+/**
+ * Forward reachability over data edges only.
+ *
+ * `branch` edges are excluded because they run from a checkpoint back to the candidates it
+ * chooses between: including them would make every candidate "downstream" of the winner and
+ * defeat the whole point of a branch decision.
+ */
+function collectDataDownstream(graph: GraphIR, roots: readonly string[]): Set<string> {
+  const outgoing = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    if (edge.kind !== 'data') continue;
+    const list = outgoing.get(edge.source);
+    if (list) list.push(edge.target);
+    else outgoing.set(edge.source, [edge.target]);
+  }
+  const seen = new Set<string>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const current = queue.pop();
+    if (current === undefined || seen.has(current)) continue;
+    seen.add(current);
+    for (const target of outgoing.get(current) ?? []) {
+      if (!seen.has(target)) queue.push(target);
+    }
+  }
+  return seen;
 }
 
 /**
  * Nodes that must re-run when `changedNodeIds` change.
  *
- * The cache already handles "input unchanged → reuse", so this exists for the
- * canvas: it can grey out exactly the subtree that will be recomputed instead of
- * guessing, and the answer must match what the runner will actually do.
+ * The cache already handles "input unchanged → reuse", so this exists for the canvas: it
+ * can grey out exactly the subtree that will be recomputed instead of guessing, and the
+ * answer must match what the runner will actually do.
  */
 export function affectedSubtree(graph: GraphIR, changedNodeIds: readonly string[]): Set<string> {
   return collectDownstream(graph, changedNodeIds);
+}
+
+/**
+ * The step that must run in order to fill one artifact node.
+ *
+ * Used by "re-run this artifact": the operator points at the card they are unhappy with,
+ * and the work to redo is the step that wrote it.
+ */
+export function producerStepOf(graph: GraphIR, artifactId: string): StepNode | undefined {
+  const edge = graph.edges.find(
+    (candidate) => candidate.target === artifactId && candidate.direction === 'step_to_artifact',
+  );
+  if (edge === undefined) return undefined;
+  const node = graph.nodes.find((candidate) => candidate.id === edge.source);
+  return node !== undefined && isStepNode(node) ? node : undefined;
 }

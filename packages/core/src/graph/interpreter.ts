@@ -1,30 +1,29 @@
 import type {
   ApprovalPayload,
   ArtifactEnvelope,
+  ArtifactNode,
   BlackboardSnapshot,
   CanvasStreamEvent,
   CanvasStreamEventKind,
   GraphIR,
+  StepNode,
   UsageReport,
 } from '../contracts/graph.js';
-import type {
-  EventBusPort,
-  RepositoryPort,
-  SandboxPort,
-} from '../ports/index.js';
+import type { EventBusPort, RepositoryPort, SandboxPort } from '../ports/index.js';
 import { computeBlackboardContentHash } from './input-hash.js';
-import { planExecution, type ExecutionPlan, type PlannedNode } from './plan.js';
+import { planExecution, type ExecutionPlan, type PlannedStep } from './plan.js';
+import { isArtifactNode } from './topology.js';
 
 /**
- * The deterministic free-graph interpreter.
+ * The deterministic bipartite-graph interpreter.
  *
- * Determinism here does not mean "single-threaded": nodes inside a wave run
- * concurrently, but the *decisions* — which nodes run, in what order waves are
- * visited, what each node's `inputHash` is — depend only on the frozen graph and
- * blackboard. Concurrency must never change the outcome.
+ * Determinism here does not mean "single-threaded": steps inside a wave run concurrently,
+ * but the *decisions* — which steps run, in what order waves are visited, what each step's
+ * `inputHash` is — depend only on the frozen graph and the blackboard. Concurrency must
+ * never change the outcome.
  *
- * Every collaborator is injected. The interpreter holds no I/O of its own, which is
- * what lets it run unchanged on Node, in a Worker, and inside an Inngest step.
+ * Every collaborator is injected. The interpreter holds no I/O of its own, which is what
+ * lets it run unchanged on Node, in a Worker, and inside an Inngest step.
  */
 
 export type NodeOutcome =
@@ -37,30 +36,36 @@ export interface NodeExecutionContext {
   runId: string;
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
-  planned: PlannedNode;
+  planned: PlannedStep;
+  /** The artifact node this step is asked to fill. */
+  outputArtifact: ArtifactNode;
   /** Emit a canvas event; `seq` is assigned by the interpreter. */
   emit: (kind: CanvasStreamEventKind, payload: Record<string, unknown>) => Promise<void>;
-  /** Soft-steer instructions accumulated for this node before it started. */
+  /** Soft-steer instructions accumulated for this step before it started. */
   revisionInstructions: readonly string[];
+  /** 1-based attempt number; a rejection re-runs the step as the next attempt. */
+  attempt: number;
 }
 
 /**
- * Run one node. The host supplies this: the selfhost adapter dispatches to Docker,
- * the cloud adapter to E2B, and tests to an in-memory double.
+ * Run one step. The host supplies this: the selfhost adapter dispatches to Docker or to the
+ * in-process fast tier, and tests to an in-memory double.
  */
 export type NodeExecutor = (context: NodeExecutionContext) => Promise<NodeOutcome>;
 
 export interface ApprovalRequest {
   runId: string;
+  /** The artifact node that parked, not the step that produced it. */
   nodeId: string;
   attempt: number;
-  planned: PlannedNode;
+  planned: PlannedStep;
+  artifact: ArtifactEnvelope;
 }
 
 /**
- * Ask a human to decide. Returning `null` means "no human is attached" — the
- * interpreter then treats the checkpoint as approved rather than hanging forever,
- * which is the only sane behaviour for an unattended self-hosted run.
+ * Ask a human to decide. Returning `null` means "no human is attached" — the interpreter
+ * then treats the checkpoint as approved rather than hanging forever, which is the only
+ * sane behaviour for an unattended self-hosted run.
  */
 export type ApprovalRequester = (request: ApprovalRequest) => Promise<ApprovalPayload | null>;
 
@@ -72,10 +77,18 @@ export interface RunGraphParams {
   startNodeIds?: readonly string[];
   executeNode: NodeExecutor;
   requestApproval?: ApprovalRequester;
-  /** Soft-steer instructions per node, already applied before the run starts. */
+  /** Soft-steer instructions per step, already applied before the run starts. */
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
-  /** Per-node loop iteration counters, resolved by the caller across attempts. */
+  /** Per-step loop iteration counters, resolved by the caller across attempts. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
+  /** Skill-declared config defaults, keyed by skill id. */
+  configDefaultsBySkill?: ReadonlyMap<string, Record<string, unknown>>;
+  /**
+   * Attempt numbers already used per artifact node. A rejection re-runs the producer as
+   * attempt N+1, and reusing an attempt would collide with the `approvals` and
+   * `sandbox_results` primary keys.
+   */
+  nextAttemptByNode?: ReadonlyMap<string, number>;
   /**
    * A `branch_select` taken before this invocation started (e.g. a decision the operator
    * made while the run was suspended across a restart). A decision taken *during* this
@@ -93,14 +106,17 @@ export interface RunGraphParams {
 export interface RunGraphResult {
   runId: string;
   status: 'succeeded' | 'failed';
+  /** Filled artifact nodes, including entries and cache hits. */
   artifactsByNode: Map<string, ArtifactEnvelope>;
-  /** Nodes served from the cache instead of being executed. */
+  /** Artifact nodes served from the cache instead of being recomputed. */
   cacheHits: string[];
-  /** Nodes that actually ran, in completion order. */
+  /** Steps that actually ran, in completion order. */
   executed: string[];
   skipped: ExecutionPlan['skipped'];
   usage: UsageReport;
   errors: Array<{ nodeId: string; error: string }>;
+  /** Highest attempt number used per artifact node, so a resume continues from there. */
+  attemptsByNode: Map<string, number>;
 }
 
 export interface GraphInterpreterDeps {
@@ -122,17 +138,16 @@ export class GraphInterpreter {
   /**
    * Execute a run to completion.
    *
-   * Waves are visited in order; inside a wave every node starts together. A node
-   * failure fails the run rather than continuing, because a downstream node would
-   * otherwise run against a missing input and produce a plausible-looking artifact
-   * built on nothing.
+   * Waves are visited in order; inside a wave every step starts together. A step failure
+   * fails the run rather than continuing, because a downstream step would otherwise run
+   * against a missing input and produce a plausible-looking artifact built on nothing.
    */
   async run(params: RunGraphParams): Promise<RunGraphResult> {
     const { runId, graph, blackboard, executeNode } = params;
 
     // The frozen snapshot is authoritative. If a caller mutated `entries` without
-    // refreshing `contentHash`, recompute so a changed blackboard cannot hit the
-    // cache under a stale hash.
+    // refreshing `contentHash`, recompute so a changed blackboard cannot hit the cache
+    // under a stale hash.
     const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
 
     const artifactsByNode = new Map<string, ArtifactEnvelope>();
@@ -145,6 +160,9 @@ export class GraphInterpreter {
       sandboxSeconds: 0,
       modelCalls: 0,
     };
+    const attemptsByNode = new Map<string, number>(params.nextAttemptByNode ?? []);
+    const revisionInstructions = new Map(params.revisionInstructionsByNode ?? []);
+    const loopIterations = new Map(params.loopIterationsByNode ?? []);
 
     let seq = params.startSeq ?? 0;
     const emit = async (
@@ -166,11 +184,11 @@ export class GraphInterpreter {
       await this.deps.eventBus.publish(runId, event);
     };
 
-    // The plan is rebuilt before every wave, for two reasons that both come from the
-    // same fact: a node's fan-in only exists once its predecessors have produced
-    // artifacts. Rebuilding is cheap and safe — wave layering depends only on the graph,
-    // and the artifact map grows monotonically, so a node that has not run yet always
-    // resolves to the same `inputHash`.
+    // The plan is rebuilt before every wave, for two reasons that both come from the same
+    // fact: a step's fan-in only exists once its predecessors have produced artifacts.
+    // Rebuilding is cheap and safe — wave layering depends only on the graph, and the
+    // artifact map grows monotonically, so a step that has not run yet always resolves to
+    // the same `inputHash`.
     let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
     const buildPlan = (selection: string | null): ExecutionPlan =>
       planExecution({
@@ -179,88 +197,135 @@ export class GraphInterpreter {
         artifactsByNode,
         ...(params.startNodeIds ? { startNodeIds: params.startNodeIds } : {}),
         ...(selection === null ? {} : { selectedBranchNodeId: selection }),
-        ...(params.revisionInstructionsByNode
-          ? { revisionInstructionsByNode: params.revisionInstructionsByNode }
+        ...(params.configDefaultsBySkill
+          ? { configDefaultsBySkill: params.configDefaultsBySkill }
           : {}),
-        ...(params.loopIterationsByNode
-          ? { loopIterationsByNode: params.loopIterationsByNode }
+        ...(revisionInstructions.size > 0
+          ? { revisionInstructionsByNode: revisionInstructions }
           : {}),
+        ...(loopIterations.size > 0 ? { loopIterationsByNode: loopIterations } : {}),
       });
 
-    /** Nodes already entered. A rebuild must never re-enter one. */
+    /** Steps already entered. A rebuild must never re-enter one. */
     const attempted = new Set<string>();
 
-    const runOne = async (planned: PlannedNode, attempt: number): Promise<ApprovalPayload | null> => {
-      const nodeId = planned.node.id;
-      attempted.add(nodeId);
+    /** The artifact node a step writes. Every step has exactly one output port. */
+    const outputArtifactOf = (step: StepNode): ArtifactNode | undefined => {
+      const edge = graph.edges.find(
+        (candidate) => candidate.source === step.id && candidate.direction === 'step_to_artifact',
+      );
+      if (edge === undefined) return undefined;
+      const node = graph.nodes.find((candidate) => candidate.id === edge.target);
+      return node !== undefined && isArtifactNode(node) ? node : undefined;
+    };
+
+    const runOne = async (
+      planned: PlannedStep,
+      attempt: number,
+    ): Promise<ApprovalPayload | null> => {
+      const step = planned.node;
+      attempted.add(step.id);
+
+      const outputArtifact = outputArtifactOf(step);
+      if (outputArtifact === undefined) {
+        // A step with no output cannot be planned into a run; `validateGraph` reports it as
+        // an unknown slot, and reaching here means the graph changed mid-run.
+        errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
+        await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' });
+        return null;
+      }
 
       // The cache check is async, so it cannot happen during planning. A hit still
-      // registers its artifact for downstream fan-in but must not re-run — this is
-      // the "unchanged input, 100% cache hit" rule from the acceptance criteria.
+      // registers its artifact for downstream fan-in but must not re-run — this is the
+      // "unchanged input, 100% cache hit" rule from the acceptance criteria.
       const cached = await this.deps.repository.findCachedArtifactByInputHash(
         params.workspaceId,
         planned.inputHash,
       );
-      if (cached) {
-        artifactsByNode.set(nodeId, cached);
-        cacheHits.push(nodeId);
-        await emit(nodeId, cached.attempt, 'artifact_ready', {
+      if (cached !== null) {
+        artifactsByNode.set(outputArtifact.id, cached);
+        cacheHits.push(outputArtifact.id);
+        await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
           artifactId: cached.artifactId,
           fromCache: true,
         });
         return null;
       }
 
-      await emit(nodeId, attempt, 'node_started', { inputHash: planned.inputHash });
+      await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash });
 
       const outcome = await executeNode({
         runId,
         graph,
         blackboard,
         planned,
-        emit: (kind, payload) => emit(nodeId, attempt, kind, payload),
-        revisionInstructions: params.revisionInstructionsByNode?.get(nodeId) ?? [],
+        outputArtifact,
+        emit: (kind, payload) => emit(step.id, attempt, kind, payload),
+        revisionInstructions: revisionInstructions.get(step.id) ?? [],
+        attempt,
       });
 
       if (outcome.usage) accumulateUsage(usage, outcome.usage);
 
       if (outcome.status === 'succeeded') {
-        artifactsByNode.set(nodeId, outcome.artifact);
-        executed.push(nodeId);
-        await emit(nodeId, attempt, 'artifact_ready', {
-          artifactId: outcome.artifact.artifactId,
+        // The artifact is keyed by the node it fills, not by the step that produced it, so
+        // a downstream fan-in lookup and a canvas card agree on the identity.
+        const envelope: ArtifactEnvelope = {
+          ...outcome.artifact,
+          nodeId: outputArtifact.id,
+          attempt,
+        };
+        artifactsByNode.set(outputArtifact.id, envelope);
+        attemptsByNode.set(outputArtifact.id, attempt);
+        executed.push(step.id);
+        await emit(outputArtifact.id, attempt, 'artifact_ready', {
+          artifactId: envelope.artifactId,
           fromCache: false,
         });
 
-        if (!planned.node.checkpointAfter) return null;
+        if (outputArtifact.requiresApproval !== true) return null;
 
-        await emit(nodeId, attempt, 'checkpoint_waiting', {});
+        await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
         const decision = await params.requestApproval?.({
           runId,
-          nodeId,
+          nodeId: outputArtifact.id,
           attempt,
           planned,
+          artifact: envelope,
         });
         // `null` means nobody is attached; treat it as approval rather than hang.
         if (decision && decision.decision === 'reject') {
           errors.push({
-            nodeId,
+            nodeId: outputArtifact.id,
             error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
           });
-          await emit(nodeId, attempt, 'node_failed', { reason: 'rejected' });
+          await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
         }
         return decision ?? null;
       }
 
-      errors.push({ nodeId, error: outcome.error });
+      errors.push({ nodeId: step.id, error: outcome.error });
       const kind: CanvasStreamEventKind =
         outcome.status === 'aborted' ? 'node_aborted' : 'node_failed';
-      await emit(nodeId, attempt, kind, { error: outcome.error });
+      await emit(step.id, attempt, kind, { error: outcome.error });
       return null;
     };
 
-    const runWave = async (nodes: readonly PlannedNode[], attempt: number): Promise<void> => {
-      await Promise.all(nodes.map((planned) => runOne(planned, attempt)));
+    /**
+     * Run a wave's steps.
+     *
+     * The attempt number is derived per step from `attemptsByNode`, so a step re-entered
+     * after a rejection uses the next number instead of colliding with the row the previous
+     * attempt already wrote.
+     */
+    const runWave = async (steps: readonly PlannedStep[]): Promise<void> => {
+      await Promise.all(
+        steps.map((planned) => {
+          const artifactId = outputArtifactOf(planned.node)?.id ?? planned.node.id;
+          const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
+          return runOne(planned, attempt);
+        }),
+      );
     };
 
     let plan = buildPlan(selectedBranchNodeId);
@@ -268,7 +333,7 @@ export class GraphInterpreter {
       const wave = plan.waves[waveIndex];
       if (wave === undefined) break;
 
-      const pending = wave.nodes.filter((planned) => !attempted.has(planned.node.id));
+      const pending = wave.steps.filter((planned) => !attempted.has(planned.node.id));
       if (pending.length === 0) continue;
 
       for (const planned of pending) {
@@ -278,12 +343,30 @@ export class GraphInterpreter {
       // A checkpoint gates the rest of its own wave. Running the whole wave in parallel
       // would start the siblings before the human answered, and a `branch_select` could
       // then no longer stop work it was supposed to prune.
-      const checkpoints = pending.filter((planned) => planned.node.checkpointAfter);
-      const rest = pending.filter((planned) => !planned.node.checkpointAfter);
+      const checkpoints = pending.filter(
+        (planned) => outputArtifactOf(planned.node)?.requiresApproval === true,
+      );
+      const rest = pending.filter(
+        (planned) => outputArtifactOf(planned.node)?.requiresApproval !== true,
+      );
 
       for (const planned of checkpoints) {
-        const decision = await runOne(planned, 1);
+        const artifactId = outputArtifactOf(planned.node)?.id ?? planned.node.id;
+        const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
+        const decision = await runOne(planned, attempt);
         if (isBranchSelection(decision)) selectedBranchNodeId = decision.selectedBranchNodeId;
+        if (decision !== null && decision.decision === 'reject') {
+          // A rejection means "redo this step with the instruction". The instruction is
+          // folded into the input hash so the retry misses the cache, and the step is
+          // re-entered as the next attempt.
+          if (decision.revisionInstruction !== undefined) {
+            revisionInstructions.set(planned.node.id, [
+              ...(revisionInstructions.get(planned.node.id) ?? []),
+              decision.revisionInstruction,
+            ]);
+          }
+          attempted.delete(planned.node.id);
+        }
       }
 
       if (checkpoints.length > 0) {
@@ -291,22 +374,22 @@ export class GraphInterpreter {
         // from running twice.
         plan = buildPlan(selectedBranchNodeId);
         const survivors = rest.filter((planned) => !attempted.has(planned.node.id));
-        await runWave(survivors, 1);
+        await runWave(survivors);
         plan = buildPlan(selectedBranchNodeId);
         waveIndex -= 1;
         continue;
       }
 
-      await runWave(rest, 1);
+      await runWave(rest);
       plan = buildPlan(selectedBranchNodeId);
     }
 
-    // Bounded quality loops run *after* the first pass so the terminating condition
-    // can read a memoized artifact instead of depending on timing.
+    // Bounded quality loops run *after* the first pass so the terminating condition can
+    // read a memoized artifact instead of depending on timing.
     await this.runLoops({ graph, plan, artifactsByNode, runWave, errors });
 
     for (const skipped of plan.skipped) {
-      await emit(skipped.nodeId, 1, 'node_queued', { skipped: skipped.reason });
+      await emit(skipped.nodeId, 1, 'node_skipped', { reason: skipped.reason });
     }
 
     return {
@@ -318,31 +401,32 @@ export class GraphInterpreter {
       skipped: plan.skipped,
       usage,
       errors,
+      attemptsByNode,
     };
   }
 
   /**
-   * Re-run the body of every satisfiable `loop` edge, bounded by that edge's own
-   * ceiling and by the plan's hard limit.
+   * Re-run the body of every satisfiable `loop` edge, bounded by that edge's own ceiling
+   * and by the plan's hard limit.
    *
-   * A loop body is re-executed in wave order, one iteration at a time, so two
-   * independent loops can never interleave their bodies into an inconsistent state.
+   * A loop body is re-executed in wave order, one iteration at a time, so two independent
+   * loops can never interleave their bodies into an inconsistent state.
    */
   private async runLoops(params: {
     graph: GraphIR;
     plan: ExecutionPlan;
     artifactsByNode: Map<string, ArtifactEnvelope>;
-    runWave: (nodes: readonly PlannedNode[], attempt: number) => Promise<void>;
+    runWave: (steps: readonly PlannedStep[]) => Promise<void>;
     errors: Array<{ nodeId: string; error: string }>;
   }): Promise<void> {
     const { graph, plan, artifactsByNode, runWave, errors } = params;
 
-    // Planned nodes by id, plus the wave order they belong to, so a loop body can be
+    // Planned steps by id, plus the wave order they belong to, so a loop body can be
     // replayed in the same layering the first pass used.
-    const plannedById = new Map<string, PlannedNode>();
+    const plannedById = new Map<string, PlannedStep>();
     const waveIndexOf = new Map<string, number>();
     for (const wave of plan.waves) {
-      for (const planned of wave.nodes) {
+      for (const planned of wave.steps) {
         plannedById.set(planned.node.id, planned);
         waveIndexOf.set(planned.node.id, wave.index);
       }
@@ -351,9 +435,11 @@ export class GraphInterpreter {
     for (const edge of graph.edges) {
       if (edge.kind !== 'loop') continue;
       const ceiling = Math.min(edge.maxIterations ?? HARD_LOOP_CEILING, HARD_LOOP_CEILING);
-      const body = collectSubtree(graph, edge.target)
+      // A loop edge points from the checking step back at the artifact it wants redone, so
+      // the body is everything downstream of that artifact.
+      const body = [...collectSubtree(graph, edge.target)]
         .map((nodeId) => plannedById.get(nodeId))
-        .filter((planned): planned is PlannedNode => planned !== undefined)
+        .filter((planned): planned is PlannedStep => planned !== undefined)
         .sort(
           (left, right) =>
             (waveIndexOf.get(left.node.id) ?? 0) - (waveIndexOf.get(right.node.id) ?? 0),
@@ -362,8 +448,10 @@ export class GraphInterpreter {
       if (body.length === 0) continue;
 
       for (let iteration = 1; iteration <= ceiling; iteration += 1) {
-        // The source must have produced an artifact for the condition to be readable.
-        const sourceArtifact = artifactsByNode.get(edge.source);
+        // A loop edge points from the checking step back at the artifact it wants redone,
+        // so the condition reads that artifact: it is what the previous iteration left
+        // behind, and it is the only thing the check can have judged.
+        const sourceArtifact = artifactsByNode.get(edge.target);
         if (sourceArtifact === undefined) break;
         if (!evaluateLoopCondition(edge.condition, sourceArtifact)) break;
 
@@ -371,7 +459,7 @@ export class GraphInterpreter {
         let cursor = 0;
         while (cursor < body.length) {
           const waveIndex = waveIndexOf.get(body[cursor]?.node.id ?? '') ?? 0;
-          const group: PlannedNode[] = [];
+          const group: PlannedStep[] = [];
           while (
             cursor < body.length &&
             (waveIndexOf.get(body[cursor]?.node.id ?? '') ?? 0) === waveIndex
@@ -380,7 +468,7 @@ export class GraphInterpreter {
             if (planned) group.push(planned);
             cursor += 1;
           }
-          await runWave(group, iteration + 1);
+          await runWave(group);
         }
 
         if (errors.length > 0) return;
@@ -403,8 +491,8 @@ function accumulateUsage(target: UsageReport, delta: UsageReport): void {
 /**
  * Loop conditions are restricted expression keys, never evaluated as code.
  *
- * The plan calls them "受限表达式键", so the interpreter resolves a small closed
- * set instead of running `eval` on graph content that a user authored.
+ * The plan calls them "受限表达式键", so the interpreter resolves a small closed set
+ * instead of running `eval` on graph content that a user authored.
  */
 function evaluateLoopCondition(condition: string | undefined, artifact: ArtifactEnvelope): boolean {
   if (condition === undefined || condition === '') return false;
@@ -413,7 +501,7 @@ function evaluateLoopCondition(condition: string | undefined, artifact: Artifact
   const key = condition.slice(0, separator).trim();
   const rawValue = condition.slice(separator + 1).trim();
   switch (key) {
-    case 'artifact.type':
+    case 'artifact.media':
       return artifact.type === rawValue;
     case 'artifact.summary.contains':
       return artifact.summary.includes(rawValue);

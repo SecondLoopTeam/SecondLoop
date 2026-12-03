@@ -1,12 +1,22 @@
-import type { GraphIR, SkillNode } from '../contracts/graph.js';
+import type {
+  ArtifactNode,
+  BipartiteEdge,
+  DataTypeSpec,
+  GraphIR,
+  GraphNode,
+  PortSpec,
+  StepNode,
+} from '../contracts/graph.js';
+import type { TypeDiagnostic, TypeMatchState } from '../contracts/mutation.js';
+import { compareDataTypes, worstState } from './data-type.js';
 
 /**
- * Graph validation and wave computation.
+ * Structural validation of the bipartite graph, plus the two derived facts the canvas and
+ * the planner both need: which artifacts are entry materials, and how the steps layer.
  *
- * Everything here is pure and deterministic: the same graph always yields the same
- * waves in the same order. That is the precondition for Inngest step IDs to be
- * stable across replays — a plan that re-ordered itself on replay would re-execute
- * work that was already memoized.
+ * Everything here is pure and deterministic. Waves in particular must be stable across
+ * replays, because Inngest step ids are derived from execution order: a plan that
+ * re-ordered itself on replay would re-execute work that was already memoized.
  */
 
 export type GraphIssueCode =
@@ -14,12 +24,19 @@ export type GraphIssueCode =
   | 'duplicate_edge_id'
   | 'unknown_node_reference'
   | 'self_loop_edge'
-  | 'unknown_entry_node'
-  | 'missing_entry_nodes'
+  | 'non_bipartite_edge'
+  | 'unknown_slot'
+  | 'direction_mismatch'
+  | 'missing_entry_artifacts'
+  | 'orphan_step'
+  | 'duplicate_port_slot'
+  | 'invalid_port_slot'
   | 'loop_edge_without_iteration_ceiling'
   | 'loop_iteration_ceiling_exceeded'
   | 'unbounded_cycle'
-  | 'invalid_budget';
+  | 'invalid_budget'
+  | 'light_step_without_spec'
+  | 'skill_step_without_ref';
 
 export interface GraphIssue {
   code: GraphIssueCode;
@@ -34,12 +51,60 @@ export const MAX_LOOP_ITERATIONS = 20;
 /** Default applied when a `loop` edge omits `maxIterations`. */
 export const DEFAULT_LOOP_ITERATIONS = 20;
 
+export const DEFAULT_STEP_BUDGET = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
+
+export function isArtifactNode(node: GraphNode): node is ArtifactNode {
+  return node.nodeType === 'artifact';
+}
+
+export function isStepNode(node: GraphNode): node is StepNode {
+  return node.nodeType === 'step';
+}
+
+export function nodeById(graph: GraphIR, nodeId: string): GraphNode | undefined {
+  return graph.nodes.find((node) => node.id === nodeId);
+}
+
+/** Ports a step declares on the side the edge is bound to. */
+export function portsOf(step: StepNode, side: 'inputs' | 'outputs'): PortSpec[] {
+  return side === 'inputs' ? step.inputs : step.outputs;
+}
+
+/**
+ * Entry artifacts: the ones with no incoming edge.
+ *
+ * Derived rather than stored. A stored `entryNodeIds` could disagree with the edges it
+ * claims to describe, and the disagreement would only show up as a run that silently
+ * skipped an input.
+ */
+export function entryArtifactIds(graph: GraphIR): string[] {
+  const fed = new Set(graph.edges.map((edge) => edge.target));
+  return graph.nodes
+    .filter((node): node is ArtifactNode => isArtifactNode(node) && !fed.has(node.id))
+    .map((node) => node.id)
+    .sort();
+}
+
+/** Every artifact node that is explicitly marked as a deliverable. */
+export function deliverableIds(graph: GraphIR): string[] {
+  return graph.nodes
+    .filter((node): node is ArtifactNode => isArtifactNode(node) && node.deliverable === true)
+    .map((node) => node.id)
+    .sort();
+}
+
+/**
+ * Structural validation: the invariants that make a graph *well formed*, independent of
+ * whether its types line up. Type mismatches are reported separately by
+ * `validateTypes`, because they carry a three-state severity the canvas renders
+ * differently from a broken reference.
+ */
 export function validateGraph(graph: GraphIR): GraphIssue[] {
   const issues: GraphIssue[] = [];
-  const nodeById = new Map<string, SkillNode>();
+  const byId = new Map<string, GraphNode>();
 
   for (const node of graph.nodes) {
-    if (nodeById.has(node.id)) {
+    if (byId.has(node.id)) {
       issues.push({
         code: 'duplicate_node_id',
         message: `node id "${node.id}" is declared more than once`,
@@ -47,7 +112,11 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
       });
       continue;
     }
-    nodeById.set(node.id, node);
+    byId.set(node.id, node);
+  }
+
+  for (const node of graph.nodes) {
+    if (isStepNode(node)) issues.push(...validateStepNode(node));
   }
 
   const edgeIds = new Set<string>();
@@ -61,68 +130,71 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
     }
     edgeIds.add(edge.id);
 
-    if (!nodeById.has(edge.source)) {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (source === undefined) {
       issues.push({
         code: 'unknown_node_reference',
         message: `edge "${edge.id}" sources missing node "${edge.source}"`,
         edgeId: edge.id,
       });
     }
-    if (!nodeById.has(edge.target)) {
+    if (target === undefined) {
       issues.push({
         code: 'unknown_node_reference',
         message: `edge "${edge.id}" targets missing node "${edge.target}"`,
         edgeId: edge.id,
       });
     }
+    if (source === undefined || target === undefined) continue;
+
     if (edge.source === edge.target) {
       issues.push({
         code: 'self_loop_edge',
         message: `edge "${edge.id}" loops "${edge.source}" onto itself`,
         edgeId: edge.id,
       });
+      continue;
     }
+
+    issues.push(...validateEdgeBipartite(edge, source, target));
 
     if (edge.kind === 'loop') {
-      if (edge.maxIterations === undefined) {
-        // The plan allows omitting it (default 20), but an explicit ceiling above
-        // the hard limit is a graph-authoring bug, not a runtime condition.
-        continue;
-      }
-      if (edge.maxIterations < 1) {
-        issues.push({
-          code: 'loop_edge_without_iteration_ceiling',
-          message: `loop edge "${edge.id}" has maxIterations ${edge.maxIterations}; must be >= 1`,
-          edgeId: edge.id,
-        });
-      } else if (edge.maxIterations > MAX_LOOP_ITERATIONS) {
-        issues.push({
-          code: 'loop_iteration_ceiling_exceeded',
-          message: `loop edge "${edge.id}" declares maxIterations ${edge.maxIterations}; the hard ceiling is ${MAX_LOOP_ITERATIONS}`,
-          edgeId: edge.id,
-        });
+      if (edge.maxIterations !== undefined) {
+        if (edge.maxIterations < 1) {
+          issues.push({
+            code: 'loop_edge_without_iteration_ceiling',
+            message: `loop edge "${edge.id}" has maxIterations ${edge.maxIterations}; must be >= 1`,
+            edgeId: edge.id,
+          });
+        } else if (edge.maxIterations > MAX_LOOP_ITERATIONS) {
+          issues.push({
+            code: 'loop_iteration_ceiling_exceeded',
+            message: `loop edge "${edge.id}" declares maxIterations ${edge.maxIterations}; the hard ceiling is ${MAX_LOOP_ITERATIONS}`,
+            edgeId: edge.id,
+          });
+        }
       }
     }
   }
 
-  if (graph.entryNodeIds.length === 0 && graph.nodes.length > 0) {
-    issues.push({ code: 'missing_entry_nodes', message: 'graph has nodes but no entryNodeIds' });
-  }
-  for (const entryNodeId of graph.entryNodeIds) {
-    if (!nodeById.has(entryNodeId)) {
-      issues.push({
-        code: 'unknown_entry_node',
-        message: `entryNodeIds references missing node "${entryNodeId}"`,
-        nodeId: entryNodeId,
-      });
-    }
+  if (graph.nodes.length > 0 && entryArtifactIds(graph).length === 0) {
+    issues.push({
+      code: 'missing_entry_artifacts',
+      message: 'graph has nodes but no artifact without an incoming edge, so nothing can start a run',
+    });
   }
 
+  // A step with no inputs at all can never be fed; it is a graph-authoring mistake rather
+  // than an exotic-but-valid shape, and it would otherwise fail at run time with an empty
+  // workspace.
   for (const node of graph.nodes) {
-    if (node.budget.maxSteps < 1 || node.budget.timeoutSec < 1 || node.budget.maxTokens < 0) {
+    if (!isStepNode(node) || node.inputs.length > 0) continue;
+    const fed = graph.edges.some((edge) => edge.target === node.id);
+    if (!fed) {
       issues.push({
-        code: 'invalid_budget',
-        message: `node "${node.id}" has an invalid budget`,
+        code: 'orphan_step',
+        message: `step "${node.id}" declares no input ports and has no incoming edge`,
         nodeId: node.id,
       });
     }
@@ -138,7 +210,180 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
   return issues;
 }
 
-/** Throwing wrapper for callers that treat any issue as fatal. */
+function validateStepNode(node: StepNode): GraphIssue[] {
+  const issues: GraphIssue[] = [];
+
+  for (const side of ['inputs', 'outputs'] as const) {
+    const seen = new Set<string>();
+    for (const port of portsOf(node, side)) {
+      if (!isSafeSlot(port.slot)) {
+        issues.push({
+          code: 'invalid_port_slot',
+          message: `step "${node.id}" declares ${side} slot ${JSON.stringify(port.slot)}; a slot must be a single path-safe segment`,
+          nodeId: node.id,
+        });
+      }
+      if (seen.has(port.slot)) {
+        issues.push({
+          code: 'duplicate_port_slot',
+          message: `step "${node.id}" declares ${side} slot "${port.slot}" more than once`,
+          nodeId: node.id,
+        });
+      }
+      seen.add(port.slot);
+    }
+  }
+
+  if (node.kind === 'light' && node.lightSpec === undefined) {
+    issues.push({
+      code: 'light_step_without_spec',
+      message: `light step "${node.id}" has no lightSpec, so there is nothing to execute`,
+      nodeId: node.id,
+    });
+  }
+  if (node.kind === 'skill' && node.skillRef === undefined) {
+    issues.push({
+      code: 'skill_step_without_ref',
+      message: `step "${node.id}" has kind "skill" but no skillRef`,
+      nodeId: node.id,
+    });
+  }
+  if (node.budget.maxSteps < 1 || node.budget.timeoutSec < 1 || node.budget.maxTokens < 0) {
+    issues.push({
+      code: 'invalid_budget',
+      message: `step "${node.id}" has an invalid budget`,
+      nodeId: node.id,
+    });
+  }
+
+  return issues;
+}
+
+/**
+ * The strict bipartite rule, plus the direction/slot agreement that makes `slot` mean one
+ * unambiguous thing.
+ *
+ * `loop` edges point from the checking step back at the artifact to regenerate, so they
+ * are `step_to_artifact` like any other step output. `prune` and `branch` are structural
+ * markers that always accompany data flow, so they follow the same rule as `data`.
+ */
+function validateEdgeBipartite(
+  edge: BipartiteEdge,
+  source: GraphNode,
+  target: GraphNode,
+): GraphIssue[] {
+  const issues: GraphIssue[] = [];
+
+  const sourceIsArtifact = isArtifactNode(source);
+  const targetIsArtifact = isArtifactNode(target);
+  if (sourceIsArtifact === targetIsArtifact) {
+    issues.push({
+      code: 'non_bipartite_edge',
+      message: `edge "${edge.id}" connects ${source.nodeType} to ${target.nodeType}; edges must run between an artifact and a step`,
+      edgeId: edge.id,
+    });
+    return issues;
+  }
+
+  const expected: BipartiteEdge['direction'] = sourceIsArtifact
+    ? 'artifact_to_step'
+    : 'step_to_artifact';
+  if (edge.direction !== expected) {
+    issues.push({
+      code: 'direction_mismatch',
+      message: `edge "${edge.id}" declares direction "${edge.direction}" but runs ${source.nodeType} -> ${target.nodeType}`,
+      edgeId: edge.id,
+    });
+  }
+
+  // The slot must name a port on the *receiving* step: the target for an
+  // artifact_to_step edge, the source for a step_to_artifact one. Checking the wrong side
+  // would accept an edge into a slot that never receives anything.
+  const step = sourceIsArtifact ? (target as StepNode) : (source as StepNode);
+  const ports = sourceIsArtifact ? step.inputs : step.outputs;
+  if (!ports.some((port) => port.slot === edge.slot)) {
+    issues.push({
+      code: 'unknown_slot',
+      message: `edge "${edge.id}" binds slot "${edge.slot}", which step "${step.id}" does not declare as an ${sourceIsArtifact ? 'input' : 'output'}`,
+      edgeId: edge.id,
+    });
+  }
+
+  return issues;
+}
+
+function isSafeSlot(slot: string): boolean {
+  if (slot === '' || slot === '.' || slot === '..') return false;
+  return !/[/\\]/.test(slot) && !slot.includes('\0');
+}
+
+/**
+ * Type validation over every edge, with the three-state severity.
+ *
+ * A single artifact node feeding several steps is checked once per edge: two consumers
+ * may declare different required fields, and only one of them may be unsatisfied.
+ */
+export function validateTypes(graph: GraphIR): TypeDiagnostic[] {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const diagnostics: TypeDiagnostic[] = [];
+
+  for (const edge of graph.edges) {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (source === undefined || target === undefined) continue;
+    if (isArtifactNode(source) === isArtifactNode(target)) continue;
+
+    const artifact = (isArtifactNode(source) ? source : target) as ArtifactNode;
+    const step = (isArtifactNode(source) ? target : source) as StepNode;
+    const ports = isArtifactNode(source) ? step.inputs : step.outputs;
+    const port = ports.find((candidate) => candidate.slot === edge.slot);
+    if (port === undefined) {
+      // A missing slot is a structural problem already reported by `validateGraph`;
+      // repeating it here as a type diagnostic would double-count it in the canvas.
+      continue;
+    }
+
+    const compared = compareDataTypes(artifact.dataType, port.dataType);
+    for (const diagnostic of compared.diagnostics) {
+      diagnostics.push({
+        ...diagnostic,
+        edgeId: edge.id,
+        ...(isArtifactNode(source) ? {} : { nodeId: step.id }),
+      });
+    }
+  }
+
+  return diagnostics;
+}
+
+/** The worst type state among the edges touching one node. */
+export function nodeTypeState(graph: GraphIR, nodeId: string): TypeMatchState {
+  const diagnostics = validateTypes(graph).filter(
+    (diagnostic) =>
+      diagnostic.nodeId === nodeId ||
+      graph.edges.some(
+        (edge) => edge.id === diagnostic.edgeId && (edge.source === nodeId || edge.target === nodeId),
+      ),
+  );
+  return worstState(diagnostics.map((diagnostic) => diagnostic.state));
+}
+
+/**
+ * Whether a run may start.
+ *
+ * Only `incompatible` blocks. A `warning` is the operator's call: the plan says a yellow
+ * connection may be forced after acknowledging the risk, so treating it as fatal would
+ * make that path unreachable.
+ */
+export function canRun(graph: GraphIR): { ok: boolean; reasons: string[] } {
+  const reasons = validateGraph(graph).map((issue) => issue.message);
+  for (const diagnostic of validateTypes(graph)) {
+    if (diagnostic.state === 'incompatible') reasons.push(diagnostic.message);
+  }
+  return { ok: reasons.length === 0, reasons };
+}
+
+/** Throwing wrapper for callers that treat any structural issue as fatal. */
 export function assertValidGraph(graph: GraphIR): void {
   const issues = validateGraph(graph);
   if (issues.length === 0) return;
@@ -157,14 +402,14 @@ export class GraphValidationError extends Error {
 }
 
 /**
- * Edges that express a *must-finish-before* dependency.
+ * Edges that express a *must-finish-before* dependency between a step and an artifact.
  *
- * `loop` is a bounded back-edge, so it never constrains forward order. `branch` is
- * the fork-to-candidate marker the human chooses between: candidates are alternatives
- * at the same depth, not successors of the fork point, so ordering by it would both
- * invert the layering and create false cycles.
+ * `loop` is a bounded back-edge, so it never constrains forward order. `branch` marks a
+ * candidate a human may choose between: the candidates are alternatives at the same
+ * depth, not successors of the fork point, so ordering by it would both invert the
+ * layering and manufacture a cycle.
  */
-export function isSequencingEdge(edge: GraphIR['edges'][number]): boolean {
+export function isSequencingEdge(edge: BipartiteEdge): boolean {
   return edge.kind === 'data' || edge.kind === 'prune';
 }
 
@@ -175,12 +420,13 @@ export interface ExecutionWave {
 }
 
 /**
- * Kahn layering over sequencing edges.
+ * Kahn layering over sequencing edges, artifact and step nodes interleaved.
  *
- * Nodes in one wave have no dependency between them, so they may run in parallel.
- * A node only enters a wave once every sequencing predecessor has been placed,
- * which is what makes "parallel 2-branch fan-out then a fan-in node" behave as the
- * acceptance criteria describe.
+ * Nodes in one wave have no dependency between them, so they may run in parallel. Because
+ * every sequencing edge crosses the bipartite boundary, a wave alternates in practice:
+ * wave 0 is the entry artifacts, wave 1 the steps that read them, wave 2 the artifacts
+ * those steps produce, and so on. That alternation is what makes "two parallel branches
+ * then a join" fall out of the graph shape instead of needing a special case.
  */
 export function computeWaves(graph: GraphIR): ExecutionWave[] {
   const indegree = new Map<string, number>();
@@ -194,8 +440,8 @@ export function computeWaves(graph: GraphIR): ExecutionWave[] {
   for (const edge of graph.edges) {
     if (!isSequencingEdge(edge)) continue;
     if (!indegree.has(edge.target) || !indegree.has(edge.source)) continue;
-    // A duplicate edge between the same pair must not inflate the indegree, or the
-    // target would never reach zero.
+    // A duplicate edge between the same pair must not inflate the indegree, or the target
+    // would never reach zero.
     const list = successors.get(edge.source);
     if (list === undefined || list.includes(edge.target)) continue;
     list.push(edge.target);
@@ -234,9 +480,9 @@ export function collectDownstream(graph: GraphIR, roots: readonly string[]): Set
 /**
  * Reachability with certain edges treated as absent.
  *
- * Branch pruning needs this: removing a branch's *edge* asks "what is still
- * reachable", which correctly keeps a fan-in node that the surviving branch still
- * feeds, while dropping nodes only the discarded branch could reach.
+ * Branch pruning needs this: removing a branch's *edge* asks "what is still reachable",
+ * which correctly keeps a fan-in artifact that the surviving branch still feeds while
+ * dropping nodes only the discarded branch could reach.
  */
 export function collectDownstreamSkippingEdges(
   graph: GraphIR,
@@ -341,4 +587,12 @@ function findStronglyConnected(graph: GraphIR): string[][] {
 
 function findUnboundedCycles(graph: GraphIR): string[][] {
   return findStronglyConnected(graph).filter((component) => component.length > 1);
+}
+
+/**
+ * A default `DataTypeSpec` for a bare media kind, used where a caller only knows the
+ * carrier (a new node, a promoted artifact) and has no structured contract to state.
+ */
+export function defaultDataType(media: DataTypeSpec['media']): DataTypeSpec {
+  return { media, cardinality: 'single' };
 }

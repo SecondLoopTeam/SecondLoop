@@ -40,12 +40,29 @@ export interface DurableRunnerPort {
   sendSandboxResult(params: SendSandboxResultParams): Promise<void>;
 }
 
+/** One upstream artifact, tagged with the input slot it arrives on. */
+export interface UpstreamInput {
+  slot: string;
+  artifact: ArtifactEnvelope;
+}
+
 export interface DispatchSkillJobParams {
   runId: string;
   nodeId: string;
   attempt: number;
   skillUri: string;
-  inputIndex: ArtifactEnvelope[];
+  /**
+   * A draft-private variant's SKILL.md body. When present it replaces the file under
+   * `skills/<name>`, which is how copy-on-write reaches the sandbox without ever writing
+   * to the public skill directory.
+   */
+  skillMarkdown?: string;
+  /**
+   * Upstream artifacts keyed by input slot. The workspace contract is
+   * `/workspace/input/upstream/<slot>/`, so the slot — not the artifact id — is what names
+   * the prefetch directory.
+   */
+  upstream: UpstreamInput[];
   blackboardSnapshot: BlackboardSnapshot;
   budget: NodeBudget;
   /** Short-lived job-scoped token replacing any real API key. */

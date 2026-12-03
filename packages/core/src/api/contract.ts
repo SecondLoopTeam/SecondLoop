@@ -1,11 +1,15 @@
 import type {
   ApprovalPayload,
   ArtifactEnvelope,
-  ArtifactType,
   BlackboardSnapshot,
   CanvasStreamEvent,
+  ExecutionTier,
   GraphIR,
+  MediaKind,
+  PortSpec,
+  StepNode,
 } from '../contracts/graph.js';
+import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 
 /**
  * The HTTP surface the workbench and the control plane agree on.
@@ -26,6 +30,7 @@ export type RunNodeState =
   | 'skipped';
 
 export interface RunNodeView {
+  /** The *artifact* node id for a produced artifact; the step id for a step event. */
   nodeId: string;
   state: RunNodeState;
   attempt: number;
@@ -79,6 +84,8 @@ export interface WorkbenchState {
   positions: CanvasPositions;
   /** Bumped on every save; a stale client save is rejected with 409. */
   revision: number;
+  /** Whether the draft has an undo step available. */
+  canUndo: boolean;
 }
 
 export interface SaveWorkbenchRequest {
@@ -94,11 +101,90 @@ export interface SaveWorkbenchResponse {
   blackboard: BlackboardSnapshot;
 }
 
+/**
+ * A batch of graph changes.
+ *
+ * `dryRun` is the whole reason this endpoint exists rather than a `PUT /workbench`: the
+ * canvas must show a highlighted diff of what an agent *would* do, with the type
+ * diagnostics that would result, before anything is written.
+ */
+export interface MutateWorkbenchRequest {
+  mutations: GraphMutation[];
+  /** The revision the client edited from. A stale value is a 409, never a silent overwrite. */
+  baseRevision: number;
+  /** Apply nothing; return the diff and the diagnostics that would result. */
+  dryRun?: boolean;
+  /** Shown in the undo stack so an operator can tell an agent's edit from their own. */
+  label?: string;
+}
+
+export interface MutateWorkbenchResponse {
+  /** Present only when `dryRun` was false and the batch landed. */
+  revision?: number;
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  diff: GraphDiff;
+  /** Type diagnostics of the *resulting* graph, so a warning can be shown before applying. */
+  diagnostics: TypeDiagnostic[];
+  /** Structural problems that would block a run. Empty for a clean batch. */
+  issues: string[];
+  canUndo: boolean;
+}
+
+export interface UndoWorkbenchRequest {
+  baseRevision: number;
+}
+
+export interface UndoWorkbenchResponse {
+  revision: number;
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  /** What the undone batch changed, so the canvas can re-highlight it. */
+  diff: GraphDiff;
+  canUndo: boolean;
+}
+
+/**
+ * A natural-language edit request.
+ *
+ * Two scopes, deliberately separated: `node` edits one node's definition and is told it may
+ * not touch its neighbours, `graph` edits the whole draft. Neither can touch an in-flight
+ * run — those read a frozen snapshot.
+ */
+export type AgentScope =
+  | { kind: 'node'; nodeId: string; mode: 'design' }
+  | { kind: 'node'; nodeId: string; mode: 'runtime'; runId: string }
+  | { kind: 'graph' };
+
+export interface AgentMutateRequest {
+  scope: AgentScope;
+  instruction: string;
+  baseRevision: number;
+  /** The run an operator is looking at, so runtime steering has somewhere to go. */
+  runId?: string;
+}
+
+export interface AgentMutateResponse {
+  /** What the agent proposed; the client previews it and posts it to `/mutations`. */
+  mutations: GraphMutation[];
+  /** The agent's own words about the change, shown above the diff. */
+  summary: string;
+  /** Conflicts it found but was not allowed to fix, e.g. a neighbour's contract. */
+  conflicts: string[];
+  /** A runtime-scope reply carries no mutations; it carries the steer text instead. */
+  steering?: { runId: string; nodeId: string; instruction: string };
+}
+
 export interface StartRunRequest {
-  /** Omitted means every entry node. */
+  /** Omitted means every entry artifact. */
   startNodeIds?: string[];
   /** Re-run one node and everything downstream of it. */
   fromNodeId?: string;
+  /**
+   * Acknowledge yellow type diagnostics and run anyway. Without it a warning blocks the
+   * run, which is what makes "force run after confirming the risk" an explicit act.
+   */
+  acknowledgeWarnings?: boolean;
 }
 
 export interface StartRunResponse {
@@ -110,16 +196,29 @@ export interface SubmitApprovalRequest extends ApprovalPayload {}
 
 export interface SteerRequest {
   instruction: string;
+  mode?: 'soft' | 'hard';
 }
 
+/** One skill's declaration, parsed from its `SKILL.md`. */
 export interface SkillSummary {
-  /** `skill://<name>` target a node's `skillUri`-bearing config points at. */
+  /** `skill://<name>` target a step's `skillRef` points at. */
   uri: string;
   name: string;
   description: string;
   allowedTools: string[];
-  /** Artifact types this Skill declares it can consume, from SKILL.md `accepts`. */
-  accepts: ArtifactType[];
+  /** Derived from the skill's declaration; the canvas shows it and never edits it. */
+  executionTier: ExecutionTier;
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+  /** Declared config fields, with defaults, so the step drawer can render a real form. */
+  configSchema: Array<{
+    key: string;
+    label: string;
+    type: 'string' | 'number' | 'boolean' | 'array' | 'object';
+    required: boolean;
+    default?: unknown;
+    description?: string;
+  }>;
 }
 
 export interface ApiError {
@@ -130,4 +229,27 @@ export interface ApiError {
 export interface NodeTraceResponse {
   nodeId: string;
   events: CanvasStreamEvent[];
+}
+
+/** A rendered preview of one artifact, for the artifact card's real content view. */
+export interface ArtifactPreviewResponse {
+  artifactId: string;
+  media: MediaKind;
+  /** Markdown/plain text body, already decoded. Absent for binary media. */
+  text?: string;
+  /** Parsed JSON, for the key-fields view. Absent when the body is not JSON. */
+  json?: unknown;
+  /** Signed download URL, always present. */
+  url: string;
+  sizeBytes: number;
+}
+
+/** A new node a canvas gesture or an agent asked for. */
+export interface CreateNodeRequest {
+  nodeType: StepNode['nodeType'];
+  /** Which side of the bipartite graph to create; the canvas knows its own gesture. */
+  media?: MediaKind;
+  label: string;
+  skillId?: string;
+  nearNodeId?: string;
 }

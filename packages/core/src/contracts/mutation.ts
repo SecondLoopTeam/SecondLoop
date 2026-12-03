@@ -1,0 +1,156 @@
+import type {
+  BipartiteEdge,
+  DataTypeSpec,
+  GraphNode,
+  LightTransformOp,
+  MediaKind,
+  PortSpec,
+  SkillVariantOverride,
+} from './graph.js';
+
+/**
+ * Graph mutations and the diagnostics they produce.
+ *
+ * The canvas and the workbench's built-in agent share exactly these primitives: a
+ * hand-drag that adds an edge and a natural-language instruction that adds one both end
+ * up here, so there is one implementation of "what a legal change is" instead of two that
+ * drift. Everything is plain JSON in and plain JSON out — no class instances, no
+ * frontend coupling — which is what keeps a thin MCP wrapper possible later.
+ */
+
+/** How well a connection satisfies the two-layer type contract. */
+export type TypeMatchState = 'valid' | 'warning' | 'incompatible';
+
+export interface TypeDiagnostic {
+  /** `null` when the problem is a node in isolation rather than a connection. */
+  edgeId: string | null;
+  nodeId?: string;
+  state: TypeMatchState;
+  /** Operator-facing explanation; never a bare error code. */
+  message: string;
+  /** Which layer failed, so the canvas can offer the right repair. */
+  layer: 'media' | 'cardinality' | 'fields' | 'media_constraints' | 'slot';
+  /** The fields the downstream step declared and the upstream type does not carry. */
+  missingFields?: string[];
+}
+
+export interface NodeTypeDiagnostic {
+  nodeId: string;
+  state: TypeMatchState;
+  diagnostics: TypeDiagnostic[];
+}
+
+export type GraphMutationKind =
+  | 'addArtifact'
+  | 'addStep'
+  | 'removeNode'
+  | 'updateArtifactType'
+  | 'updateStep'
+  | 'forkSkillVariant'
+  | 'promoteVariantToSkill'
+  | 'exportLightToSkill'
+  | 'connect'
+  | 'disconnect'
+  | 'setApproval'
+  | 'setBlackboard';
+
+/**
+ * One atomic change.
+ *
+ * A batch of these is applied in order, and either the whole batch validates or nothing
+ * lands — which is what makes "preview the diff, then apply" honest.
+ */
+export type GraphMutation =
+  | { kind: 'addArtifact'; node: GraphNode & { nodeType: 'artifact' } }
+  | { kind: 'addStep'; node: GraphNode & { nodeType: 'step' } }
+  | { kind: 'removeNode'; nodeId: string }
+  | { kind: 'updateArtifactType'; nodeId: string; dataType: DataTypeSpec; label?: string }
+  | {
+      kind: 'updateStep';
+      nodeId: string;
+      patch: {
+        label?: string;
+        skillId?: string;
+        skillVersion?: string;
+        variant?: SkillVariantOverride | null;
+        lightPrompt?: string;
+        transformOp?: LightTransformOp;
+        transformConfig?: Record<string, unknown>;
+        inputs?: PortSpec[];
+        outputs?: PortSpec[];
+        config?: Record<string, unknown>;
+      };
+    }
+  | {
+      kind: 'forkSkillVariant';
+      nodeId: string;
+      /** The derived body. Everything else is taken from the node and its skill. */
+      skillMarkdown: string;
+      inputs?: PortSpec[];
+      outputs?: PortSpec[];
+    }
+  | {
+      kind: 'promoteVariantToSkill';
+      nodeId: string;
+      /** Name of the public skill to write. The control plane owns the write itself. */
+      targetSkillId: string;
+    }
+  | { kind: 'exportLightToSkill'; nodeId: string; targetSkillId: string }
+  | {
+      kind: 'connect';
+      edge: Pick<BipartiteEdge, 'source' | 'target' | 'slot'> & {
+        kind?: BipartiteEdge['kind'];
+        condition?: string;
+        maxIterations?: number;
+        id?: string;
+      };
+    }
+  | { kind: 'disconnect'; edgeId: string }
+  | { kind: 'setApproval'; nodeId: string; requiresApproval: boolean; deliverable?: boolean }
+  | {
+      kind: 'setBlackboard';
+      entries?: Record<string, unknown>;
+      assetUris?: Record<string, string>;
+    };
+
+/**
+ * A structured, previewable description of what a batch changed.
+ *
+ * It is a value rather than a log line because the canvas highlights it: added and
+ * modified nodes must be distinguishable from deleted ones, and a type change has to be
+ * shown as before/after rather than as "node X modified".
+ */
+export interface GraphDiff {
+  addedNodes: GraphNode[];
+  removedNodeIds: string[];
+  modifiedNodes: Array<{ nodeId: string; before: GraphNode; after: GraphNode }>;
+  addedEdges: BipartiteEdge[];
+  removedEdgeIds: string[];
+  modifiedEdges: Array<{ edgeId: string; before: BipartiteEdge; after: BipartiteEdge }>;
+  /** Variants created or replaced by this batch, keyed by the node that owns them. */
+  variants: Array<{ nodeId: string; variantId: string; baseSkillId: string }>;
+  /** Skill packages a promotion or export wrote, for the confirmation panel. */
+  promotedSkillIds: string[];
+  blackboardChanged: boolean;
+}
+
+/** A media kind paired with the canonical extension a rendered artifact gets on disk. */
+export const MEDIA_EXTENSIONS: Record<MediaKind, string> = {
+  markdown: 'md',
+  text: 'txt',
+  json: 'json',
+  image: 'png',
+  audio: 'wav',
+  video: 'mp4',
+  bundle: 'zip',
+};
+
+export const MEDIA_MIME_TYPES: Record<MediaKind, string> = {
+  markdown: 'text/markdown',
+  text: 'text/plain',
+  json: 'application/json',
+  image: 'image/png',
+  audio: 'audio/wav',
+  video: 'video/mp4',
+  bundle: 'application/zip',
+};

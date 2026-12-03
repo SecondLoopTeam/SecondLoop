@@ -1,0 +1,606 @@
+import type {
+  ArtifactNode,
+  BipartiteEdge,
+  GraphIR,
+  GraphNode,
+  LightTransformOp,
+  PortSpec,
+  SkillVariantOverride,
+  StepNode,
+} from '../contracts/graph.js';
+import type { GraphDiff, GraphMutation } from '../contracts/mutation.js';
+import { DEFAULT_STEP_BUDGET, isArtifactNode, isStepNode, validateGraph } from './topology.js';
+
+/**
+ * The deterministic mutation primitives.
+ *
+ * Every edit to a draft — a card dragged into a connection, a field retyped, an agent's
+ * proposed batch — goes through `applyMutations`. Nothing writes a whole `GraphIR` over
+ * the top of another, because that is exactly how `positions`, `budget` and private
+ * variants get silently lost when two code paths disagree about the full shape.
+ *
+ * Applying is pure: it returns the new graph plus a structured diff, and the caller
+ * decides whether to persist. `dryRun` is therefore free — it is the same call, with the
+ * result thrown away.
+ */
+
+export class MutationError extends Error {
+  readonly mutation: GraphMutation;
+
+  constructor(mutation: GraphMutation, message: string) {
+    super(message);
+    this.name = 'MutationError';
+    this.mutation = mutation;
+  }
+}
+
+export interface ApplyResult {
+  graph: GraphIR;
+  diff: GraphDiff;
+}
+
+/** A mutation's effect on a single node, recorded so a diff can be assembled once. */
+type NodeChange =
+  | { type: 'add'; node: GraphNode }
+  | { type: 'remove'; node: GraphNode }
+  | { type: 'modify'; before: GraphNode; after: GraphNode };
+
+type EdgeChange =
+  | { type: 'add'; edge: BipartiteEdge }
+  | { type: 'remove'; edge: BipartiteEdge }
+  | { type: 'modify'; before: BipartiteEdge; after: BipartiteEdge };
+
+/**
+ * Apply a batch in order.
+ *
+ * The batch is atomic in the sense that matters: it either produces a graph that passes
+ * structural validation, or it throws. A partially-valid intermediate is allowed *within*
+ * the batch — adding a step and then connecting it is two mutations that are only jointly
+ * well formed — which is why validation happens at the end rather than per step.
+ */
+export function applyMutations(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  options: { validate?: boolean } = {},
+): ApplyResult {
+  const nodeChanges: NodeChange[] = [];
+  const edgeChanges: EdgeChange[] = [];
+  const variants: GraphDiff['variants'] = [];
+  const promotedSkillIds: string[] = [];
+  let blackboardChanged = false;
+
+  let nodes = [...graph.nodes];
+  let edges = [...graph.edges];
+  let version = graph.version;
+
+  for (const mutation of mutations) {
+    const outcome = applyOne(mutation, nodes, edges);
+    nodes = outcome.nodes;
+    edges = outcome.edges;
+    if (outcome.nodeChange) nodeChanges.push(outcome.nodeChange);
+    if (outcome.edgeChange) edgeChanges.push(outcome.edgeChange);
+    if (outcome.variant) variants.push(outcome.variant);
+    if (outcome.promotedSkillId !== undefined) promotedSkillIds.push(outcome.promotedSkillId);
+    if (outcome.blackboardChanged) blackboardChanged = true;
+    if (outcome.versionBump) version += 1;
+  }
+
+  const next: GraphIR = {
+    ...graph,
+    version,
+    nodes,
+    edges,
+  };
+
+  // Structural validation only. Type diagnostics are a separate, three-state report that
+  // the caller renders: a yellow connection must be storable so the operator can come
+  // back to it.
+  if (options.validate !== false) {
+    const issues = validateGraph(next);
+    if (issues.length > 0) {
+      throw new MutationError(
+        mutations[0] ?? { kind: 'setBlackboard' },
+        `the resulting graph is not well formed: ${issues.map((issue) => issue.message).join('; ')}`,
+      );
+    }
+  }
+
+  return {
+    graph: next,
+    diff: buildDiff(nodeChanges, edgeChanges, variants, promotedSkillIds, blackboardChanged),
+  };
+}
+
+interface OneOutcome {
+  nodes: GraphNode[];
+  edges: BipartiteEdge[];
+  nodeChange?: NodeChange;
+  edgeChange?: EdgeChange;
+  variant?: GraphDiff['variants'][number];
+  promotedSkillId?: string;
+  blackboardChanged?: boolean;
+  versionBump?: boolean;
+}
+
+function applyOne(
+  mutation: GraphMutation,
+  nodes: GraphNode[],
+  edges: BipartiteEdge[],
+): OneOutcome {
+  switch (mutation.kind) {
+    case 'addArtifact':
+    case 'addStep': {
+      const expected = mutation.kind === 'addArtifact' ? 'artifact' : 'step';
+      if (mutation.node.nodeType !== expected) {
+        throw new MutationError(mutation, `${mutation.kind} expects a ${expected} node`);
+      }
+      if (nodes.some((node) => node.id === mutation.node.id)) {
+        throw new MutationError(mutation, `node "${mutation.node.id}" already exists`);
+      }
+      return {
+        nodes: [...nodes, mutation.node],
+        edges,
+        nodeChange: { type: 'add', node: mutation.node },
+        versionBump: true,
+      };
+    }
+
+    case 'removeNode': {
+      const node = nodes.find((candidate) => candidate.id === mutation.nodeId);
+      if (node === undefined) throw new MutationError(mutation, `node "${mutation.nodeId}" does not exist`);
+
+      // Removing a node removes every edge that touched it. Leaving a dangling edge would
+      // make the graph structurally invalid, and asking the caller to disconnect first
+      // would turn one intent into an unbounded number of round trips.
+      const dropped = edges.filter(
+        (edge) => edge.source === mutation.nodeId || edge.target === mutation.nodeId,
+      );
+      return {
+        nodes: nodes.filter((candidate) => candidate.id !== mutation.nodeId),
+        edges: edges.filter(
+          (edge) => edge.source !== mutation.nodeId && edge.target !== mutation.nodeId,
+        ),
+        nodeChange: { type: 'remove', node },
+        ...(dropped[0] === undefined ? {} : { edgeChange: { type: 'remove', edge: dropped[0] } }),
+        versionBump: true,
+      };
+    }
+
+    case 'updateArtifactType': {
+      const node = requireArtifact(nodes, mutation.nodeId, mutation);
+      const after: ArtifactNode = {
+        ...node,
+        dataType: mutation.dataType,
+        ...(mutation.label === undefined ? {} : { label: mutation.label }),
+      };
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after },
+        versionBump: true,
+      };
+    }
+
+    case 'updateStep': {
+      const node = requireStep(nodes, mutation.nodeId, mutation);
+      const patch = mutation.patch;
+      let after: StepNode = { ...node };
+
+      if (patch.label !== undefined) after = { ...after, label: patch.label };
+      if (patch.config !== undefined) after = { ...after, config: patch.config };
+      if (patch.inputs !== undefined) after = { ...after, inputs: patch.inputs };
+      if (patch.outputs !== undefined) after = { ...after, outputs: patch.outputs };
+
+      if (patch.skillId !== undefined) {
+        // Switching skill resets the variant: a private copy of the *old* skill's body
+        // applied to the new skill's identity would claim to be a variant of something it
+        // was never derived from.
+        after = {
+          ...after,
+          kind: 'skill',
+          skillRef: {
+            skillId: patch.skillId,
+            skillVersion: patch.skillVersion ?? '1.0.0',
+          },
+        };
+      } else if (patch.variant !== undefined) {
+        const base = after.skillRef;
+        if (base === undefined) {
+          throw new MutationError(mutation, `step "${node.id}" has no skill to derive a variant of`);
+        }
+        if (patch.variant === null) {
+          // Dropping a variant returns the step to the public skill, so the ports it
+          // inherited from the variant must go back to the skill's declaration too —
+          // otherwise the step would keep a contract its source no longer has.
+          const { variant: _dropped, ...withoutVariant } = base;
+          after = { ...after, skillRef: withoutVariant };
+        } else {
+          after = { ...after, skillRef: { ...base, variant: patch.variant } };
+        }
+      }
+
+      if (patch.lightPrompt !== undefined) {
+        after = {
+          ...after,
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: { mode: 'inline_prompt', prompt: patch.lightPrompt },
+        };
+        const { skillRef: _dropped, ...rest } = after;
+        after = rest;
+      }
+      if (patch.transformOp !== undefined) {
+        after = {
+          ...after,
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: {
+            mode: 'builtin_transform',
+            transformOp: patch.transformOp,
+            ...(patch.transformConfig === undefined ? {} : { transformConfig: patch.transformConfig }),
+          },
+        };
+        const { skillRef: _dropped, ...rest } = after;
+        after = rest;
+      }
+
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after },
+        versionBump: true,
+      };
+    }
+
+    case 'forkSkillVariant': {
+      const node = requireStep(nodes, mutation.nodeId, mutation);
+      const base = node.skillRef;
+      if (base === undefined) {
+        throw new MutationError(mutation, `step "${node.id}" has no public skill to derive from`);
+      }
+      const variant: SkillVariantOverride = {
+        baseSkillId: base.skillId,
+        baseSkillVersion: base.skillVersion,
+        // Deterministic per node: forking the same step twice replaces its variant rather
+        // than accumulating unnamed copies, which is what makes an edit-then-undo land
+        // back on exactly the previous body.
+        variantId: `${node.id}-variant`,
+        skillMarkdown: mutation.skillMarkdown,
+        inputs: mutation.inputs ?? base.variant?.inputs ?? node.inputs,
+        outputs: mutation.outputs ?? base.variant?.outputs ?? node.outputs,
+      };
+      const after: StepNode = {
+        ...node,
+        skillRef: { ...base, variant },
+        inputs: variant.inputs,
+        outputs: variant.outputs,
+      };
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after },
+        variant: { nodeId: node.id, variantId: variant.variantId, baseSkillId: variant.baseSkillId },
+        versionBump: true,
+      };
+    }
+
+    case 'promoteVariantToSkill':
+    case 'exportLightToSkill': {
+      const node = requireStep(nodes, mutation.nodeId, mutation);
+      // The write itself belongs to the control plane: `packages/core` is pure and has no
+      // filesystem. What happens here is the graph side — the node stops being a private
+      // variant (or a light step) and starts pointing at the public skill.
+      const after: StepNode = {
+        ...node,
+        kind: 'skill',
+        skillRef: {
+          skillId: mutation.targetSkillId,
+          skillVersion: '1.0.0',
+        },
+      };
+      const { lightSpec: _dropped, ...withoutLight } = after;
+      const final: StepNode = node.kind === 'light' ? withoutLight : after;
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? final : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after: final },
+        promotedSkillId: mutation.targetSkillId,
+        versionBump: true,
+      };
+    }
+
+    case 'connect': {
+      const request = mutation.edge;
+      const source = nodes.find((node) => node.id === request.source);
+      const target = nodes.find((node) => node.id === request.target);
+      if (source === undefined) throw new MutationError(mutation, `node "${request.source}" does not exist`);
+      if (target === undefined) throw new MutationError(mutation, `node "${request.target}" does not exist`);
+      if (isArtifactNode(source) === isArtifactNode(target)) {
+        throw new MutationError(
+          mutation,
+          `edges must run between an artifact and a step, not ${source.nodeType} -> ${target.nodeType}`,
+        );
+      }
+
+      const id = request.id ?? defaultEdgeId(request.source, request.target, request.slot);
+      if (edges.some((edge) => edge.id === id)) {
+        throw new MutationError(mutation, `edge "${id}" already exists`);
+      }
+
+      const edge: BipartiteEdge = {
+        id,
+        source: request.source,
+        target: request.target,
+        direction: isArtifactNode(source) ? 'artifact_to_step' : 'step_to_artifact',
+        slot: request.slot,
+        kind: request.kind ?? 'data',
+        ...(request.condition === undefined ? {} : { condition: request.condition }),
+        ...(request.maxIterations === undefined ? {} : { maxIterations: request.maxIterations }),
+      };
+      return {
+        nodes,
+        edges: [...edges, edge],
+        edgeChange: { type: 'add', edge },
+        versionBump: true,
+      };
+    }
+
+    case 'disconnect': {
+      const edge = edges.find((candidate) => candidate.id === mutation.edgeId);
+      if (edge === undefined) throw new MutationError(mutation, `edge "${mutation.edgeId}" does not exist`);
+      return {
+        nodes,
+        edges: edges.filter((candidate) => candidate.id !== mutation.edgeId),
+        edgeChange: { type: 'remove', edge },
+        versionBump: true,
+      };
+    }
+
+    case 'setApproval': {
+      const node = nodes.find((candidate) => candidate.id === mutation.nodeId);
+      if (node === undefined) throw new MutationError(mutation, `node "${mutation.nodeId}" does not exist`);
+      if (!isArtifactNode(node)) {
+        throw new MutationError(
+          mutation,
+          `approval is persisted on an artifact, but "${mutation.nodeId}" is a step`,
+        );
+      }
+      const after: ArtifactNode = {
+        ...node,
+        requiresApproval: mutation.requiresApproval,
+        ...(mutation.deliverable === undefined ? {} : { deliverable: mutation.deliverable }),
+      };
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after },
+        versionBump: true,
+      };
+    }
+
+    case 'setBlackboard':
+      // The blackboard is not a node and not an edge, so the graph is untouched; the flag
+      // is what tells the caller the *draft* changed and its hash must be recomputed.
+      return { nodes, edges, blackboardChanged: true };
+
+    default: {
+      // A caller can post any JSON. Without this branch an unknown kind fell through to
+      // `undefined`, and the first property read on it surfaced as
+      // "Cannot read properties of undefined (reading 'nodes')" — a server fault where the
+      // truth is that the request named a mutation that does not exist.
+      const unknown = mutation as { kind?: unknown };
+      throw new MutationError(
+        mutation,
+        `unknown mutation kind ${JSON.stringify(unknown.kind)}`,
+      );
+    }
+  }
+}
+
+function requireArtifact(
+  nodes: readonly GraphNode[],
+  nodeId: string,
+  mutation: GraphMutation,
+): ArtifactNode {
+  const node = nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) throw new MutationError(mutation, `node "${nodeId}" does not exist`);
+  if (!isArtifactNode(node)) {
+    throw new MutationError(mutation, `node "${nodeId}" is a step, not an artifact`);
+  }
+  return node;
+}
+
+function requireStep(
+  nodes: readonly GraphNode[],
+  nodeId: string,
+  mutation: GraphMutation,
+): StepNode {
+  const node = nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) throw new MutationError(mutation, `node "${nodeId}" does not exist`);
+  if (!isStepNode(node)) {
+    throw new MutationError(mutation, `node "${nodeId}" is an artifact, not a step`);
+  }
+  return node;
+}
+
+/** Stable edge id, so the same connection drawn twice resolves to the same edge. */
+export function defaultEdgeId(source: string, target: string, slot: string): string {
+  return `e-${source}-${target}-${slot}`;
+}
+
+function buildDiff(
+  nodeChanges: readonly NodeChange[],
+  edgeChanges: readonly EdgeChange[],
+  variants: GraphDiff['variants'],
+  promotedSkillIds: string[],
+  blackboardChanged: boolean,
+): GraphDiff {
+  const addedNodes: GraphNode[] = [];
+  const removedNodeIds: string[] = [];
+  const modifiedNodes: GraphDiff['modifiedNodes'] = [];
+  const addedEdges: BipartiteEdge[] = [];
+  const removedEdgeIds: string[] = [];
+  const modifiedEdges: GraphDiff['modifiedEdges'] = [];
+
+  // A node added and then modified inside one batch must show up as "added", not as
+  // "added plus modified": the operator sees the end state, and a double entry would
+  // highlight the same card twice.
+  const addedNodeIds = new Set<string>();
+  for (const change of nodeChanges) {
+    if (change.type === 'add') {
+      addedNodes.push(change.node);
+      addedNodeIds.add(change.node.id);
+    }
+  }
+  for (const change of nodeChanges) {
+    if (change.type === 'add') continue;
+    if (change.type === 'remove') {
+      removedNodeIds.push(change.node.id);
+      continue;
+    }
+    if (addedNodeIds.has(change.after.id)) {
+      const index = addedNodes.findIndex((node) => node.id === change.after.id);
+      if (index >= 0) addedNodes[index] = change.after;
+      continue;
+    }
+    modifiedNodes.push({ nodeId: change.after.id, before: change.before, after: change.after });
+  }
+
+  const addedEdgeIds = new Set<string>();
+  for (const change of edgeChanges) {
+    if (change.type === 'add') {
+      addedEdges.push(change.edge);
+      addedEdgeIds.add(change.edge.id);
+    }
+  }
+  for (const change of edgeChanges) {
+    if (change.type === 'add') continue;
+    if (change.type === 'remove') {
+      removedEdgeIds.push(change.edge.id);
+      continue;
+    }
+    if (addedEdgeIds.has(change.before.id)) continue;
+    modifiedEdges.push({ edgeId: change.before.id, before: change.before, after: change.after });
+  }
+
+  return {
+    addedNodes,
+    removedNodeIds,
+    modifiedNodes,
+    addedEdges,
+    removedEdgeIds,
+    modifiedEdges,
+    variants,
+    promotedSkillIds,
+    blackboardChanged,
+  };
+}
+
+/** Whether a diff changes nothing an operator would need to look at. */
+export function isEmptyDiff(diff: GraphDiff): boolean {
+  return (
+    diff.addedNodes.length === 0 &&
+    diff.removedNodeIds.length === 0 &&
+    diff.modifiedNodes.length === 0 &&
+    diff.addedEdges.length === 0 &&
+    diff.removedEdgeIds.length === 0 &&
+    diff.modifiedEdges.length === 0 &&
+    diff.variants.length === 0 &&
+    diff.promotedSkillIds.length === 0 &&
+    !diff.blackboardChanged
+  );
+}
+
+/**
+ * A fresh step node with sane defaults.
+ *
+ * Lives here rather than in the UI so the agent and the canvas create identical nodes:
+ * a step the agent adds must be editable in the same drawer, with the same budget, as one
+ * a human added.
+ */
+export function newStepNode(params: {
+  id: string;
+  label: string;
+  skillId: string;
+  skillVersion?: string;
+  inputs?: PortSpec[];
+  outputs?: PortSpec[];
+  config?: Record<string, unknown>;
+  executionTier?: StepNode['executionTier'];
+}): StepNode {
+  return {
+    id: params.id,
+    nodeType: 'step',
+    label: params.label,
+    kind: 'skill',
+    executionTier: params.executionTier ?? 'agentic',
+    skillRef: {
+      skillId: params.skillId,
+      skillVersion: params.skillVersion ?? '1.0.0',
+    },
+    inputs: params.inputs ?? [],
+    outputs: params.outputs ?? [],
+    config: params.config ?? {},
+    budget: { ...DEFAULT_STEP_BUDGET },
+  };
+}
+
+/** A fresh light step: the directory-free glue form. */
+export function newLightStep(params: {
+  id: string;
+  label: string;
+  prompt?: string;
+  transformOp?: LightTransformOp;
+  transformConfig?: Record<string, unknown>;
+  inputs?: PortSpec[];
+  outputs?: PortSpec[];
+}): StepNode {
+  const isPrompt = params.prompt !== undefined;
+  return {
+    id: params.id,
+    nodeType: 'step',
+    label: params.label,
+    kind: 'light',
+    // Both light forms run without a container, so both are `fast` by construction.
+    executionTier: 'fast',
+    lightSpec: isPrompt
+      ? { mode: 'inline_prompt', prompt: params.prompt ?? '' }
+      : {
+          mode: 'builtin_transform',
+          ...(params.transformOp === undefined ? {} : { transformOp: params.transformOp }),
+          ...(params.transformConfig === undefined
+            ? {}
+            : { transformConfig: params.transformConfig }),
+        },
+    inputs: params.inputs ?? [],
+    outputs: params.outputs ?? [],
+    config: {},
+    budget: { ...DEFAULT_STEP_BUDGET },
+  };
+}
+
+/** A fresh artifact node. */
+export function newArtifactNode(params: {
+  id: string;
+  label: string;
+  media: ArtifactNode['dataType']['media'];
+  cardinality?: ArtifactNode['dataType']['cardinality'];
+  requiresApproval?: boolean;
+  deliverable?: boolean;
+  semanticTag?: string;
+  requiredFields?: ArtifactNode['dataType']['requiredFields'];
+}): ArtifactNode {
+  return {
+    id: params.id,
+    nodeType: 'artifact',
+    label: params.label,
+    dataType: {
+      media: params.media,
+      cardinality: params.cardinality ?? 'single',
+      ...(params.semanticTag === undefined ? {} : { semanticTag: params.semanticTag }),
+      ...(params.requiredFields === undefined ? {} : { requiredFields: params.requiredFields }),
+    },
+    ...(params.requiresApproval === undefined ? {} : { requiresApproval: params.requiresApproval }),
+    ...(params.deliverable === undefined ? {} : { deliverable: params.deliverable }),
+  };
+}

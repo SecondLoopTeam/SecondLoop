@@ -1,6 +1,13 @@
 export type {
+  AgentMutateRequest,
+  AgentMutateResponse,
+  AgentScope,
   ApiError,
+  ArtifactPreviewResponse,
   CanvasPositions,
+  CreateNodeRequest,
+  MutateWorkbenchRequest,
+  MutateWorkbenchResponse,
   NodeTraceResponse,
   RunNodeState,
   RunNodeView,
@@ -13,5 +20,7 @@ export type {
   StartRunResponse,
   SteerRequest,
   SubmitApprovalRequest,
+  UndoWorkbenchRequest,
+  UndoWorkbenchResponse,
   WorkbenchState,
 } from './contract.js';
