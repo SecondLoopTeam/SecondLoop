@@ -432,7 +432,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   const events = await deps.eventBus.replayAfterSeq(runId, 0);
   const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
 
-  const nodes: RunNodeView[] = graph.nodes.map((node) => {
+  const nodes: RunNodeView[] = await Promise.all(graph.nodes.map(async (node) => {
     const execution = executions.find((entry) => entry.nodeId === node.id);
     const result = resultRows.find((entry) => entry.nodeId === node.id);
     const artifacts = (result?.artifacts ?? []) as RunNodeView['artifact'][];
@@ -450,11 +450,27 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       execution?.attempt ??
       events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
 
+    const primary = artifacts[0];
+    // The canvas needs a URL it can put straight into an <img>; the envelope only carries
+    // a storage URI, which is not fetchable from a browser.
+    const artifactUrl =
+      primary === undefined || primary.type !== 'image'
+        ? undefined
+        : await deps.storage
+            .getDownloadUrl(primary.storageUri.slice('sl://local/'.length))
+            // The signature covers key+expiry, not the host, so the URL can be handed to
+            // the browser as a path: it then resolves against whichever origin served the
+            // SPA. The absolute form names the *sandbox-facing* host (e.g. app:3080),
+            // which no browser can resolve.
+            .then((url) => new URL(url).pathname + new URL(url).search)
+            .catch(() => undefined);
+
     return {
       nodeId: node.id,
       state: state as RunNodeState,
       attempt: attemptForNode,
-      ...(artifacts[0] === undefined ? {} : { artifact: artifacts[0] }),
+      ...(primary === undefined ? {} : { artifact: primary }),
+      ...(artifactUrl === undefined ? {} : { artifactUrl }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
@@ -468,14 +484,17 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
           }
         : {}),
     };
-  });
+  }));
 
   return {
     runId: row.id,
     workspaceId: row.workspaceId,
     graphId: row.graphId,
     graphVersion: row.graphVersion,
-    status: row.status as RunView['status'],
+    // The stored column only records terminal transitions, so a run parked on a checkpoint
+    // (or one that just started) would report the stale `queued` it was inserted with.
+    // The node states are derived from events, so they are the authoritative summary.
+    status: deriveRunStatus(row.status, nodes),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     nodes,
@@ -516,4 +535,27 @@ export function stateFromEvents(
       // assistant_delta / tool_* mean the node is mid-flight.
       return 'running';
   }
+}
+
+/**
+ * Summarise node states into the run-level status the canvas badges.
+ *
+ * A terminal stored status wins: once the run function has written `succeeded` or
+ * `failed`, no derived state should override it. Before that, the nodes tell the story —
+ * most importantly `waiting_approval`, which is exactly when the operator must act.
+ */
+function deriveRunStatus(
+  stored: string,
+  nodes: RunNodeView[],
+): RunView['status'] {
+  if (stored === 'succeeded' || stored === 'failed' || stored === 'aborted') {
+    return stored;
+  }
+  if (nodes.some((node) => node.state === 'waiting_approval')) return 'waiting_approval';
+  if (nodes.some((node) => node.state === 'failed')) return 'failed';
+  if (nodes.some((node) => node.state === 'running')) return 'running';
+  if (nodes.every((node) => node.state === 'succeeded' || node.state === 'skipped')) {
+    return 'succeeded';
+  }
+  return 'queued';
 }

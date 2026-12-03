@@ -54,6 +54,31 @@ describe('LocalStorage signed endpoints', () => {
     expect(await download.text()).toBe('signed body');
   });
 
+  it('serves a download with the content type it was stored under', async () => {
+    // An <img> pointed at an octet-stream response does not render, so the type has to
+    // survive the round trip rather than being flattened on write.
+    const key = 'roundtrip/picture.png';
+    const target = await storage.createUploadTarget({
+      key,
+      maxBytes: 64,
+      allowedMimeTypes: ['image/png'],
+    });
+    const upload = await storage.handleHttpRequest(
+      new Request(target.uploadUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'image/png' },
+        body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+      }),
+    );
+    expect(upload.status).toBe(200);
+
+    const download = await storage.handleHttpRequest(
+      new Request(await storage.getDownloadUrl(key)),
+    );
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-type')).toBe('image/png');
+  });
+
   it('rejects an upload whose signature was tampered with', async () => {
     const target = await storage.createUploadTarget({
       key: 'roundtrip/tampered.bin',

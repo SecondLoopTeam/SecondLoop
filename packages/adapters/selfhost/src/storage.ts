@@ -16,6 +16,9 @@ import { deriveSecret, equalText, hmacSha256Hex } from './signing.js';
  * without a session cookie, and the key never leaves the control plane's disk root.
  */
 
+/** Sidecar holding an object's content type; stored next to the bytes, not in them. */
+const META_SUFFIX = '.meta';
+
 export interface LocalStorageOptions {
   /** Host directory that backs the bucket. Everything is written beneath it. */
   storageRoot: string;
@@ -94,10 +97,13 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
   async function writeObject(
     key: string,
     bytes: Uint8Array,
-    _contentType: string,
+    contentType: string,
   ): Promise<string> {
     const path = resolveObjectPath(key);
     await mkdir(dirname(path), { recursive: true });
+    // Remember the type: a download that always says octet-stream forces every browser
+    // to guess, and an <img> pointed at it simply fails to render.
+    await writeFile(`${path}${META_SUFFIX}`, contentType, 'utf8').catch(() => {});
     await writeFile(path, bytes);
     return storageUriFor(key);
   }
@@ -145,7 +151,9 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     },
 
     async deleteObject(key): Promise<void> {
-      await rm(resolveObjectPath(key), { force: true });
+      const path = resolveObjectPath(key);
+      await rm(path, { force: true });
+      await rm(`${path}${META_SUFFIX}`, { force: true });
     },
 
     async handleHttpRequest(request: Request): Promise<Response> {
@@ -210,10 +218,11 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // Artifact sizes are capped by the run's step budget, so serving from memory keeps the
     // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
     const bytes = await readFile(path);
+    const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
     return new Response(new Uint8Array(bytes), {
       headers: {
         'content-length': String(info.size),
-        'content-type': 'application/octet-stream',
+        'content-type': storedType.trim() === '' ? 'application/octet-stream' : storedType.trim(),
       },
     });
   }

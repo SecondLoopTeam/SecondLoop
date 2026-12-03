@@ -74,8 +74,17 @@ COPY packages/adapter-tests/tsconfig.json packages/adapter-tests/
 COPY packages/adapter-tests/src packages/adapter-tests/src
 COPY packages/adapters/selfhost/tsconfig.json packages/adapters/selfhost/
 COPY packages/adapters/selfhost/src packages/adapters/selfhost/src
+# The SPA is served by this same process, so it is built here rather than shipped as a
+# separate artifact. Without these the image starts cleanly and answers 404 on `/`.
+COPY packages/ui-canvas/tsconfig.json packages/ui-canvas/
+COPY packages/ui-canvas/src packages/ui-canvas/src
+COPY apps/web-ui/tsconfig.json apps/web-ui/
+COPY apps/web-ui/vite.config.ts apps/web-ui/
+COPY apps/web-ui/index.html apps/web-ui/
+COPY apps/web-ui/src apps/web-ui/src
 RUN pnpm install --frozen-lockfile
 RUN pnpm --filter @secondloop/selfhost-server run bundle
+RUN pnpm --filter @secondloop/web-ui run build
 
 # ---------------------------------------------------------------------------
 # runtime: node_modules from `deps` (prod subtree) + the built bundle.
@@ -90,6 +99,11 @@ WORKDIR /app/apps/selfhost-server
 # prod node_modules tree; only the bundle is overlaid from the build stage.
 COPY --from=deps /app /app
 COPY --from=build /app/apps/selfhost-server/dist ./dist
+# config.ts resolves webRoot to <repo>/apps/web-ui/dist, so the SPA must land there.
+COPY --from=build /app/apps/web-ui/dist /app/apps/web-ui/dist
+# config.ts resolves skillsRoot to <repo>/skills. Without it every dispatch silently
+# substitutes the `missing-skill` stub and the skill never runs as written.
+COPY skills /app/skills
 
 # Compose mounts named volumes here; seeding the directories as `node` makes the
 # fresh volumes inherit that ownership so the server can create workdirs/storage.
