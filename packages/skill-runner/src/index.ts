@@ -44,3 +44,15 @@ export {
   type CreateHarnessOptions,
   type HarnessRunResult,
 } from './harness.js';
+
+export {
+  createImageTool,
+  type ImageToolOptions,
+} from './image-tool.js';
+
+export {
+  createCheckControlTool,
+  createControlPoller,
+  type ControlPoller,
+  type ControlPollerOptions,
+} from './control-poll.js';

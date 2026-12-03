@@ -87,6 +87,61 @@ describe('createProxyStreamFn', () => {
     expect(proxy.received[0]?.body).toContain('"modelRef":"gpt-x"');
   });
 
+  it('declares the tools it was given and reassembles fragmented tool calls', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: [
+        `data: ${JSON.stringify({ toolCalls: [{ index: 0, id: 'call_a', name: 'read_file', argumentsDelta: '' }] })}\n\n`,
+        `data: ${JSON.stringify({ toolCalls: [{ index: 0, argumentsDelta: '{"path":' }] })}\n\n`,
+        `data: ${JSON.stringify({ toolCalls: [{ index: 0, argumentsDelta: '"/workspace/input/index.json"}' }] })}\n\n`,
+        'data: {"done":true,"finishReason":"tool_calls"}\n\n',
+      ],
+    }));
+
+    // Tool declarations travel on system messages; a stream that ignores them leaves the
+    // model with no schema and it prints call syntax as text instead of calling.
+    const withTools = {
+      messages: [
+        {
+          role: 'system',
+          content: 'You are the visual node.',
+          toolsAdded: [
+            {
+              name: 'read_file',
+              description: 'Read a file',
+              parameters: { type: 'object', properties: { path: { type: 'string' } } },
+            },
+          ],
+        },
+        { role: 'user', content: 'go' },
+      ],
+    } as never;
+
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'gpt-x',
+    });
+    const stream = streamFn(model, withTools) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string; content: unknown[] }>;
+    };
+
+    const events = await collect(stream);
+    const message = await stream.result();
+
+    expect(proxy.received[0]?.body).toContain('"name":"read_file"');
+    expect(message.stopReason).toBe('toolUse');
+    expect(message.content).toEqual([
+      {
+        type: 'toolCall',
+        id: 'call_a',
+        name: 'read_file',
+        arguments: { path: '/workspace/input/index.json' },
+      },
+    ]);
+    expect(events.some((event) => (event as { type: string }).type === 'toolcall_end')).toBe(true);
+  });
+
   it('surfaces a proxy error as a stream error instead of an empty answer', async () => {
     const proxy = await startProxy(() => ({
       status: 200,

@@ -59,7 +59,17 @@ export class OutputManifestError extends Error {
 export interface CollectOutputOptions {
   /** The `/workspace/output` directory. */
   outputDir: string;
+  /**
+   * Runtime metrics for the manifest.
+   *
+   * These are facts only the harness observes — how many steps the agent took and how
+   * long it ran — so the Skill cannot supply them and must not be asked to invent them.
+   * When passed they override whatever the manifest declared.
+   */
+  metrics?: OutputManifestMetrics;
 }
+
+export type OutputManifestMetrics = OutputManifest['metrics'];
 
 /** Read and validate `<outputDir>/manifest.json`, returning only safely collectable files. */
 export async function collectOutput(
@@ -67,7 +77,7 @@ export async function collectOutput(
 ): Promise<ValidatedOutput> {
   const manifestPath = join(options.outputDir, OUTPUT_MANIFEST_FILE_NAME);
   const raw = await readManifestText(manifestPath);
-  return validateOutputManifest(raw, options.outputDir, manifestPath);
+  return validateOutputManifest(raw, options.outputDir, manifestPath, options.metrics);
 }
 
 /** Validate manifest text against `outputDir` without reading the file from disk. */
@@ -75,6 +85,7 @@ export async function validateOutputManifest(
   raw: string,
   outputDir: string,
   manifestPath: string,
+  measuredMetrics?: OutputManifestMetrics,
 ): Promise<ValidatedOutput> {
   let parsed: unknown;
   try {
@@ -96,7 +107,7 @@ export async function validateOutputManifest(
       mimeType: artifact.mimeType,
       ...(artifact.previewMeta === undefined ? {} : { previewMeta: artifact.previewMeta }),
     })),
-    metrics: validateMetrics(record.metrics, manifestPath),
+    metrics: measuredMetrics ?? validateMetrics(record.metrics, manifestPath),
   };
   const realOutputDir = await resolveRealOutputDir(outputDir, manifestPath);
 

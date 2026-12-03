@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
-import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
+import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { ArtifactType, OutputManifest } from '@secondloop/core';
 import {
   collectOutput,
@@ -48,6 +48,12 @@ export interface CreateHarnessOptions {
    * tool the Skill did not grant is absent from the agent rather than merely unmentioned.
    */
   mcpConnections?: readonly McpServerConnection[];
+  /**
+   * Tools the container provides itself (the image tool, the steering channel). They are
+   * filtered by `allowedTools` exactly like MCP tools, so a Skill that did not ask for
+   * `generate_image` cannot call it.
+   */
+  extraTools?: readonly AgentTool[];
 }
 
 export interface HarnessRunResult {
@@ -65,6 +71,8 @@ export class SkillHarness {
   /** MCP server name to the tool names it contributed, after `allowedTools` filtering. */
   readonly mcpContributed: Record<string, string[]>;
   private readonly closeMcp: () => Promise<void>;
+  /** When this harness was created; the base for `durationMs` and `sandboxSeconds`. */
+  private readonly startedAtMs: number = Date.now();
 
   private constructor(params: {
     workspaceDir: string;
@@ -107,11 +115,16 @@ export class SkillHarness {
       allowedTools: skillManifest.frontmatter.allowedTools,
     });
 
+    const allowed = new Set(skillManifest.frontmatter.allowedTools);
+    const extras = (options.extraTools ?? []).filter(
+      (tool) => allowed.size === 0 || allowed.has(tool.name),
+    );
+
     const agent = new Agent({
       streamFn,
       initialState: {
         systemPrompt: systemMessage,
-        tools: mcp.tools,
+        tools: [...mcp.tools, ...extras],
       },
     });
 
@@ -156,9 +169,40 @@ export class SkillHarness {
     await this.closeMcp();
   }
 
-  /** Validate `/workspace/output/manifest.json` and return the safely collectable files. */
+  /**
+   * Validate `/workspace/output/manifest.json` and return the safely collectable files.
+   *
+   * Metrics are measured here, not read from the manifest: `stepsUsed` and `durationMs`
+   * describe what this harness did, and token counts live on the assistant messages. The
+   * Skill has no way to know them, so asking it to declare them only makes it guess.
+   */
   async collectOutput(): Promise<ValidatedOutput> {
-    return collectOutput({ outputDir: join(this.workspaceDir, OUTPUT_DIR_NAME) });
+    return collectOutput({
+      outputDir: join(this.workspaceDir, OUTPUT_DIR_NAME),
+      metrics: this.measureMetrics(),
+    });
+  }
+
+  private measureMetrics(): OutputManifest['metrics'] {
+    const messages = this.agent.state.messages;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let modelCalls = 0;
+    for (const message of messages) {
+      if (message.role !== 'assistant') continue;
+      modelCalls += 1;
+      promptTokens += message.usage?.input ?? 0;
+      completionTokens += message.usage?.output ?? 0;
+    }
+    const stepsUsed = messages.filter((message) => message.role === 'assistant').length;
+    return {
+      promptTokens,
+      completionTokens,
+      sandboxSeconds: Math.max(0, Math.round((Date.now() - this.startedAtMs) / 1000)),
+      modelCalls: Math.max(1, modelCalls),
+      stepsUsed,
+      durationMs: Math.max(0, Date.now() - this.startedAtMs),
+    };
   }
 }
 

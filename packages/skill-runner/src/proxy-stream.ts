@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import type { AssistantMessage, Message } from '@earendil-works/pi-ai';
+import type { AssistantMessage, Message, Tool, ToolCall } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 
 /**
@@ -15,8 +15,17 @@ export interface ProxyStreamOptions {
   modelRef: string;
 }
 
+interface ProxyToolCallDelta {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
+}
+
 interface ProxyChunk {
   delta?: string;
+  toolCalls?: ProxyToolCallDelta[];
+  finishReason?: string;
   done?: boolean;
   usage?: {
     promptTokens?: number;
@@ -41,7 +50,29 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           },
           body: JSON.stringify({
             modelRef: options.modelRef,
-            messages: context.messages satisfies Message[],
+            messages: toOpenAiMessages(context.messages),
+            // Tool declarations travel on the transcript's system messages, not on the
+            // context. Without forwarding them the model has no schema to call into and
+            // prints its call syntax as text, so the run ends with no manifest written.
+            ...(() => {
+              const declared: Tool[] = [];
+              for (const message of context.messages) {
+                if (message.role !== 'system' || message.toolsAdded === undefined) continue;
+                declared.push(...message.toolsAdded);
+              }
+              return declared.length === 0
+                ? {}
+                : {
+                    tools: declared.map((tool) => ({
+                      type: 'function',
+                      function: {
+                        name: tool.name,
+                        description: tool.description ?? '',
+                        parameters: tool.parameters ?? { type: 'object', properties: {} },
+                      },
+                    })),
+                  };
+            })(),
           }),
         });
 
@@ -50,6 +81,11 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
         }
 
         stream.push({ type: 'start', partial: message });
+
+        // Fragments are keyed by the provider's tool-call index, not by arrival order:
+        // parallel calls interleave, and one call's arguments can span several frames.
+        const toolSlots = new Map<number, { id: string; name: string; argumentsText: string }>();
+        let sawToolCalls = false;
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -78,6 +114,22 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
                 partial: message,
               });
             }
+            if (chunk.toolCalls !== undefined) {
+              for (const fragment of chunk.toolCalls) {
+                sawToolCalls = true;
+                const slot = toolSlots.get(fragment.index) ?? {
+                  id: '',
+                  name: '',
+                  argumentsText: '',
+                };
+                if (fragment.id !== undefined) slot.id = fragment.id;
+                if (fragment.name !== undefined) slot.name = fragment.name;
+                if (fragment.argumentsDelta !== undefined) {
+                  slot.argumentsText += fragment.argumentsDelta;
+                }
+                toolSlots.set(fragment.index, slot);
+              }
+            }
             if (chunk.usage !== undefined) {
               message.usage.input = chunk.usage.promptTokens ?? message.usage.input;
               message.usage.output = chunk.usage.completionTokens ?? message.usage.output;
@@ -85,7 +137,36 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           }
         }
 
-        stream.push({ type: 'done', reason: 'stop', message });
+        // Tool calls are assembled from fragments and appended only once complete: the
+        // agent loop reads them off the final message, and a half-parsed argument object
+        // would fail validation for a call the model actually got right.
+        if (toolSlots.size > 0) {
+          for (const [index, slot] of [...toolSlots.entries()].sort((a, b) => a[0] - b[0])) {
+            const call: ToolCall = {
+              type: 'toolCall',
+              id: slot.id === '' ? `call_${index}` : slot.id,
+              name: slot.name,
+              arguments: parseArguments(slot.argumentsText),
+            };
+            const contentIndex = message.content.length;
+            message.content = [...message.content, call];
+            stream.push({
+              type: 'toolcall_end',
+              contentIndex,
+              toolCall: call,
+              partial: message,
+            });
+          }
+        }
+
+        // The loop reads the final message's `stopReason`, not the event's `reason`; a
+        // tool-call turn marked "stop" makes it end the run instead of executing the call.
+        if (sawToolCalls) message.stopReason = 'toolUse';
+        stream.push({
+          type: 'done',
+          reason: sawToolCalls ? 'toolUse' : 'stop',
+          message,
+        });
         stream.end(message);
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
@@ -101,6 +182,79 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
 
     return stream;
   };
+}
+
+/**
+ * Rewrite the agent's internal transcript into the OpenAI chat shape.
+ *
+ * The two differ in ways that matter: assistant tool calls are `toolCall` content parts
+ * here and a `tool_calls` array there, and tool results are `role: "toolResult"` messages
+ * here but `role: "tool"` there. Sending the internal shape straight through makes the
+ * provider reject the follow-up turn with "Parse message failed", which aborts the run
+ * right after the model's first successful tool call.
+ */
+function toOpenAiMessages(messages: Message[]): unknown[] {
+  const out: unknown[] = [];
+  for (const message of messages) {
+    if (message.role === 'system') {
+      const text = typeof message.content === 'string' ? message.content : textOfMessage(message.content);
+      out.push({ role: 'system', content: text });
+      continue;
+    }
+    if (message.role === 'user') {
+      out.push({ role: 'user', content: textOfMessage(message.content) });
+      continue;
+    }
+    if (message.role === 'assistant') {
+      const text = textOfMessage(message.content);
+      const calls = message.content.filter((part) => part.type === 'toolCall');
+      if (calls.length === 0) {
+        out.push({ role: 'assistant', content: text });
+        continue;
+      }
+      out.push({
+        role: 'assistant',
+        content: text === '' ? null : text,
+        tool_calls: calls.map((part) => ({
+          id: part.id,
+          type: 'function',
+          function: { name: part.name, arguments: JSON.stringify(part.arguments ?? {}) },
+        })),
+      });
+      continue;
+    }
+    // Tool results are replayed one message per call; the API pairs them by tool_call_id.
+    out.push({
+      role: 'tool',
+      tool_call_id: message.toolCallId,
+      content: textOfMessage(message.content),
+    });
+  }
+  return out;
+}
+
+function textOfMessage(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((part): part is { type: 'text'; text: string } =>
+      typeof part === 'object' && part !== null && (part as { type?: unknown }).type === 'text',
+    )
+    .map((part) => part.text)
+    .join('');
+}
+
+/** A model that emits malformed arguments still produced a call; surface it as `{}`. */
+function parseArguments(text: string): ToolCall['arguments'] {
+  if (text.trim() === '') return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as ToolCall['arguments'])
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function parseFrame(frame: string): ProxyChunk | null {
