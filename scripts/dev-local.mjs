@@ -28,7 +28,27 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const ROOT = process.cwd();
+
+/**
+ * Where state that every worktree of this repository may share lives.
+ *
+ * A linked worktree gets its own working directory but shares the repository's `.git`
+ * directory, so that is the one place both checkouts can agree on. Anything recorded
+ * here is about the *inputs* (content hashes), never about a checkout, which is what
+ * makes it safe to share: two worktrees at the same commit describe the same image.
+ */
+async function sharedStateDir() {
+  const { stdout } = await run('git', ['rev-parse', '--git-common-dir'], { cwd: ROOT }).catch(() => ({ stdout: '' }));
+  const common = stdout.trim();
+  // A bare or unusual layout has no usable common directory; per-checkout state is still
+  // correct, just not shared.
+  if (common === '') return join(ROOT, '.secondloop');
+  return join(ROOT, common, 'secondloop');
+}
 const COMPOSE = ['compose', '-f', join(ROOT, 'docker/docker-compose.yml')];
+// Filled in by main() once the env file is located: `docker compose` looks for `.env`
+// beside the compose file, which a worktree may not have.
+let composeEnvFile = '';
 
 const API_PORT = Number(process.env.SECONDLOOP_DEV_API_PORT ?? 3099);
 const WEB_PORT = Number(process.env.SECONDLOOP_DEV_WEB_PORT ?? 5174);
@@ -61,6 +81,12 @@ function portOpen(port, host = '127.0.0.1') {
   });
 }
 
+/** Compose arguments, plus `--env-file` when the file is not the one compose would find. */
+function composeWithEnv() {
+  if (composeEnvFile === '') return COMPOSE;
+  return [...COMPOSE, '--env-file', composeEnvFile];
+}
+
 async function docker(args, options = {}) {
   return run('docker', args, { cwd: ROOT, maxBuffer: 8 * 1024 * 1024, ...options });
 }
@@ -73,7 +99,7 @@ async function docker(args, options = {}) {
  * runs on the host so that `node --watch` can reload it.
  */
 async function ensureContainers() {
-  const { stdout } = await docker([...COMPOSE, 'ps', '--format', '{{.Service}} {{.State}}']);
+  const { stdout } = await docker([...composeWithEnv(), 'ps', '--format', '{{.Service}} {{.State}}']);
   const states = new Map(
     stdout
       .split('\n')
@@ -89,7 +115,7 @@ async function ensureContainers() {
   }
 
   log(`starting ${needed.join(', ')}`);
-  await docker([...COMPOSE, 'up', '-d', ...needed], { stdio: 'inherit' });
+  await docker([...composeWithEnv(), 'up', '-d', ...needed], { stdio: 'inherit' });
 
   // Postgres has a healthcheck; wait for it rather than for a fixed sleep, or the first
   // migration race shows up as a confusing connection error.
@@ -101,9 +127,13 @@ async function ensureContainers() {
 
 /** Builds the sandbox image only when it is missing or its inputs changed. */
 async function ensureSandboxImage() {
-  const stampPath = join(ROOT, '.secondloop/sandbox-image.stamp');
-  // `.secondloop/` is gitignored runtime state, so a fresh worktree does not have it.
-  await mkdir(join(ROOT, '.secondloop'), { recursive: true });
+  // The record is kept per input-content-hash under the shared state directory rather
+  // than at a fixed path inside the checkout. Two reasons: a fresh worktree then sees the
+  // image the main checkout already built instead of rebuilding it once for itself, and
+  // two worktrees sitting on different commits cannot keep invalidating each other's
+  // record and rebuilding on every alternating run.
+  const stampDir = join(await sharedStateDir(), 'sandbox-image');
+  await mkdir(stampDir, { recursive: true });
   // The harness source counts as an input: the image bakes the bundled harness in, so a
   // change there with an unchanged Dockerfile would otherwise keep a stale image forever.
   const inputs = [
@@ -119,11 +149,11 @@ async function ensureSandboxImage() {
     const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
     parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
   }
-  const wanted = parts.join('|');
-  const recorded = await readFile(stampPath, 'utf8').catch(() => '');
+  const wanted = createHash('sha256').update(parts.join('|')).digest('hex');
+  const stampPath = join(stampDir, `${wanted}.ok`);
 
   const image = await docker(['images', '-q', 'secondloop-sandbox:dev']).catch(() => ({ stdout: '' }));
-  if (recorded.trim() === wanted && image.stdout.trim() !== '') {
+  if ((await stat(stampPath).catch(() => null)) !== null && image.stdout.trim() !== '') {
     log('sandbox image is current');
     return;
   }
@@ -141,21 +171,43 @@ async function ensureSandboxImage() {
     ['build', '-t', 'secondloop-sandbox:dev', '-f', 'apps/sandbox-image/Dockerfile', '.'],
     { stdio: 'inherit' },
   );
-  await writeFile(stampPath, `${wanted}\n`, 'utf8');
+  await writeFile(stampPath, `${new Date().toISOString()}\n`, 'utf8');
 }
 
 /**
- * Reads `docker/.env`, which is the single source of the shared secrets.
+ * Locates `docker/.env`, which is the single source of the shared secrets.
  *
- * The compose file already requires these, so a checkout that can run containers has
- * them; the dev servers need the same values because they sign the same callbacks.
+ * It is gitignored, so a linked worktree starts without one — but the secrets are
+ * properties of the machine, not of the checkout, and the containers the worktree is
+ * about to reuse were started from the main checkout's copy. So a worktree falls back to
+ * the main worktree's file instead of making the operator copy it in by hand, which is
+ * also the only way the two checkouts are guaranteed to agree on the signing key that the
+ * already-running Inngest is validating against.
+ *
+ * Returns the path as well, because `docker compose` resolves `.env` relative to the
+ * compose file's own directory: from a worktree without the file it would fail on the
+ * `:?` required-variable checks unless it is told where the file is.
  */
-async function readEnvFile() {
-  const text = await readFile(join(ROOT, 'docker/.env'), 'utf8').catch(() => null);
-  if (text === null) {
-    warn('docker/.env is missing — copy docker/.env.example and fill in both secrets');
-    process.exit(1);
+async function resolveEnvFile() {
+  const local = join(ROOT, 'docker/.env');
+  if ((await stat(local).catch(() => null)) !== null) return local;
+
+  const { stdout } = await run('git', ['worktree', 'list', '--porcelain'], { cwd: ROOT }).catch(() => ({ stdout: '' }));
+  const first = /^worktree (.+)$/mu.exec(stdout);
+  if (first !== null) {
+    const candidate = join(first[1].trim(), 'docker/.env');
+    if ((await stat(candidate).catch(() => null)) !== null) {
+      log(`using the main checkout's docker/.env (${candidate})`);
+      return candidate;
+    }
   }
+
+  warn('docker/.env is missing — copy docker/.env.example and fill in both secrets');
+  process.exit(1);
+}
+
+async function readEnvFile(path) {
+  const text = await readFile(path, 'utf8');
   const env = {};
   for (const line of text.split('\n')) {
     const match = /^([A-Z0-9_]+)=(.*)$/u.exec(line.trim());
@@ -206,7 +258,8 @@ process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
 async function main() {
-  const env = await readEnvFile();
+  composeEnvFile = await resolveEnvFile();
+  const env = await readEnvFile(composeEnvFile);
 
   // Re-running the command while an environment is up is the common case — the operator
   // forgets it is already running, or wants a second look. Reporting where it is beats
