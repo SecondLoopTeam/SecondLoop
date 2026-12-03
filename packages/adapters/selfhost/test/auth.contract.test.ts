@@ -68,7 +68,6 @@ function fixture(): AuthPortFixture {
         version: 1,
         nodes: [],
         edges: [],
-        entryNodeIds: [],
         blackboardSchemaVersion: 1,
       },
       blackboardSnapshot: { version: 1, contentHash: 'seed', entries: {}, assetUris: {} },

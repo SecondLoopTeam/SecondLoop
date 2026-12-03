@@ -51,7 +51,7 @@ export function createSelfhostRepository(
   };
 
   const seed: RepositorySeed = {
-    async seedRun({ runId, graph, blackboard }): Promise<void> {
+    async seedRun({ runId, graph, blackboard, startNodeIds }): Promise<void> {
       const snapshotGraph = graph ?? emptyGraph();
       const snapshotBlackboard = blackboard ?? emptyBlackboard();
       await db
@@ -63,6 +63,7 @@ export function createSelfhostRepository(
           graphVersion: snapshotGraph.version,
           graphSnapshot: snapshotGraph,
           blackboardSnapshot: snapshotBlackboard,
+          startNodeIds: startNodeIds ?? null,
           status: 'queued',
           updatedAt: new Date(),
         })
@@ -73,6 +74,7 @@ export function createSelfhostRepository(
             graphVersion: snapshotGraph.version,
             graphSnapshot: snapshotGraph,
             blackboardSnapshot: snapshotBlackboard,
+            startNodeIds: startNodeIds ?? null,
             updatedAt: new Date(),
           },
         });
@@ -104,6 +106,7 @@ export function createSelfhostRepository(
           sizeBytes: artifact.sizeBytes,
           manifestUri: artifact.manifestUri ?? null,
           previewMeta: artifact.previewMeta ?? null,
+          origin: artifact.origin ?? 'run',
         })
         .onConflictDoUpdate({
           target: [artifacts.workspaceId, artifacts.inputHash],
@@ -118,6 +121,7 @@ export function createSelfhostRepository(
             sizeBytes: artifact.sizeBytes,
             manifestUri: artifact.manifestUri ?? null,
             previewMeta: artifact.previewMeta ?? null,
+            origin: artifact.origin ?? 'run',
           },
         });
     },
@@ -141,13 +145,16 @@ export function createSelfhostRepository(
       };
     },
 
-    async readRunSnapshot(
-      runId,
-    ): Promise<{ graph: GraphIR; blackboard: BlackboardSnapshot } | null> {
+    async readRunSnapshot(runId): Promise<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      startNodeIds: string[] | null;
+    } | null> {
       const rows = await db
         .select({
           graph: runs.graphSnapshot,
           blackboard: runs.blackboardSnapshot,
+          startNodeIds: runs.startNodeIds,
         })
         .from(runs)
         .where(eq(runs.id, runId))
@@ -157,6 +164,7 @@ export function createSelfhostRepository(
       // The driver returns jsonb as plain JSON, so this is already a detached copy.
       return {
         graph: row.graph as GraphIR,
+        startNodeIds: row.startNodeIds ?? null,
         blackboard: row.blackboard as BlackboardSnapshot,
       };
     },
@@ -171,7 +179,6 @@ function emptyGraph(): GraphIR {
     version: 0,
     nodes: [],
     edges: [],
-    entryNodeIds: [],
     blackboardSchemaVersion: 1,
   };
 }

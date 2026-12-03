@@ -33,6 +33,15 @@ export interface LocalStorageOptions {
 export interface LocalStorage extends StoragePort {
   /** Resolve a key to its on-disk path, rejecting traversal. Throws on an unsafe key. */
   resolveObjectPath(key: string): string;
+  /**
+   * Read an object's bytes.
+   *
+   * `StoragePort` is deliberately URL-only so a cloud adapter can stay a thin proxy, but an
+   * in-process step (a built-in data transform) needs the bytes to do its work, and routing
+   * them through a signed HTTP round trip to itself would be a self-inflicted failure mode.
+   * Only the local adapter can offer this.
+   */
+  readObject(key: string): Promise<Uint8Array>;
   /** Control-plane HTTP entry point for `/storage/upload` and `/storage/objects`. */
   handleHttpRequest(request: Request): Promise<Response>;
 }
@@ -110,6 +119,10 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
 
   const storage: LocalStorage = {
     resolveObjectPath,
+
+    async readObject(key: string): Promise<Uint8Array> {
+      return new Uint8Array(await readFile(resolveObjectPath(key)));
+    },
 
     async createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult> {
       const path = resolveObjectPath(params.key);

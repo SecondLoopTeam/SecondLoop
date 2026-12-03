@@ -4,8 +4,8 @@ import {
   contentDigest,
   makeArtifactEnvelope,
   makeBlackboardSnapshot,
+  makeArtifactNode,
   makeGraphIR,
-  makeSkillNode,
 } from './fixtures.js';
 import { cloneJson, uniqueId } from './support.js';
 
@@ -25,6 +25,8 @@ export interface RepositorySeed {
     runId: string;
     graph?: GraphIR;
     blackboard?: BlackboardSnapshot;
+    /** The nodes a partial re-run was seeded at; omitted means the whole graph. */
+    startNodeIds?: string[];
   }): Promise<void>;
   seedNodeExecution(params: {
     runId: string;
@@ -37,7 +39,11 @@ export interface RepositorySeed {
   readNodeExecution(runId: string, nodeId: string): Promise<NodeExecutionRecord | null>;
   readRunSnapshot(
     runId: string,
-  ): Promise<{ graph: GraphIR; blackboard: BlackboardSnapshot } | null>;
+  ): Promise<{
+    graph: GraphIR;
+    blackboard: BlackboardSnapshot;
+    startNodeIds: string[] | null;
+  } | null>;
 }
 
 export interface RepositoryPortFixture {
@@ -238,10 +244,10 @@ export function describeRepositoryPortContract(
 
       // The canvas keeps editing the in-flight graph object after the snapshot...
       liveGraph.version = 99;
-      liveGraph.nodes.push(makeSkillNode('node-c'));
+      liveGraph.nodes.push(makeArtifactNode('artifact-c'));
       // ...and the caller must not be able to mutate the stored copy either.
       frozenGraph.version = 42;
-      frozenGraph.nodes.push(makeSkillNode('node-d'));
+      frozenGraph.nodes.push(makeArtifactNode('artifact-d'));
 
       const stored = await seed.readRunSnapshot(runId);
       expect(stored).not.toBeNull();

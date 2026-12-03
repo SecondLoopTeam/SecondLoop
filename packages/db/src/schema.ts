@@ -27,6 +27,13 @@ export const runs = pgTable(
     /** Frozen at triggerRun; in-flight runs never see later canvas edits. */
     graphSnapshot: jsonb('graph_snapshot').notNull(),
     blackboardSnapshot: jsonb('blackboard_snapshot').notNull(),
+    /**
+     * The nodes a partial re-run was seeded at; `null` means the whole graph.
+     *
+     * Frozen with the snapshot rather than read from the triggering event, because a
+     * replay has to reproduce the same start set after the event is gone.
+     */
+    startNodeIds: jsonb('start_node_ids').$type<string[]>(),
     status: text('status').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -59,14 +66,17 @@ export const artifacts = pgTable(
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
     attempt: integer('attempt').notNull(),
-    /** Cache lookup key: SHA256 over upstream hashes, skill identity, config, blackboard. */
+    /** Cache lookup key: SHA256 over upstream hashes, execution source, config, blackboard. */
     inputHash: text('input_hash').notNull(),
+    /** Layer-1 carrier of the artifact: markdown / text / json / image / audio / video / bundle. */
     type: text('type').notNull(),
     summary: text('summary').notNull(),
     storageUri: text('storage_uri').notNull(),
     sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
     manifestUri: text('manifest_uri'),
     previewMeta: jsonb('preview_meta'),
+    /** `manual` marks a human-edited or human-adopted artifact; `run` a step's output. */
+    origin: text('origin').notNull().default('run'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -188,3 +198,32 @@ export const workbenchDrafts = pgTable('workbench_drafts', {
   revision: integer('revision').notNull().default(1),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * The draft's undo stack.
+ *
+ * It stores whole draft states rather than inverse mutation batches. A private skill
+ * variant lives inside the `StepNode` that owns it, so an inverse batch would have to
+ * reconstruct a variant body from a diff — and a whole-state row restores the exact body
+ * by construction. The rows are bounded by the store, not by this schema.
+ */
+export const workbenchUndo = pgTable(
+  'workbench_undo',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    /** Monotonic within a workspace; the newest entry is the one an undo restores. */
+    seq: integer('seq').notNull(),
+    graph: jsonb('graph').notNull(),
+    blackboard: jsonb('blackboard').notNull(),
+    positions: jsonb('positions').notNull().default({}),
+    /** The revision this snapshot replaced, kept for the audit trail. */
+    revision: integer('revision').notNull(),
+    /** Who or what made the change, e.g. `edit` or `agent: whole-graph`. */
+    label: text('label').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspaceId, table.seq] }),
+    index('workbench_undo_workspace_idx').on(table.workspaceId, table.seq),
+  ],
+);

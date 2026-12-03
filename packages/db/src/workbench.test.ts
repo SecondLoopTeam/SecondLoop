@@ -25,7 +25,6 @@ function graph(name: string): GraphIR {
     version: 1,
     nodes: [],
     edges: [],
-    entryNodeIds: [],
     blackboardSchemaVersion: 1,
   };
 }
@@ -47,6 +46,22 @@ async function withStore<T>(
       revision integer DEFAULT 1 NOT NULL,
       updated_at timestamp with time zone DEFAULT now() NOT NULL
     )`);
+    // The undo stack is part of the draft store's schema, so a store test that does not
+    // create it would pass its CAS assertions while `canUndo` failed on every call.
+    await client.unsafe(`CREATE TABLE IF NOT EXISTS workbench_undo (
+      workspace_id text NOT NULL,
+      seq integer NOT NULL,
+      graph jsonb NOT NULL,
+      blackboard jsonb NOT NULL,
+      positions jsonb DEFAULT '{}'::jsonb NOT NULL,
+      revision integer NOT NULL,
+      label text NOT NULL,
+      created_at timestamp with time zone DEFAULT now() NOT NULL,
+      CONSTRAINT workbench_undo_workspace_id_seq_pk PRIMARY KEY (workspace_id, seq)
+    )`);
+    await client.unsafe(
+      `CREATE INDEX IF NOT EXISTS workbench_undo_workspace_idx ON workbench_undo (workspace_id, seq)`,
+    );
     const db = drizzle(client);
     return await run(createWorkbenchStore(db));
   } finally {

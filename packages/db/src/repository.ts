@@ -72,7 +72,7 @@ export function createCasRepository(db: RepositoryDb) {
         nodeId: row.nodeId,
         attempt: row.attempt,
         inputHash: row.inputHash,
-        type: row.type,
+        type: row.type as ArtifactEnvelope['type'],
         summary: row.summary,
         storageUri: row.storageUri,
         sizeBytes: row.sizeBytes,

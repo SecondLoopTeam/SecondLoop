@@ -419,6 +419,16 @@ async function prepareWorkspace(
   await chmod(outputDir, 0o777).catch(() => {});
   await chmod(inputDir, 0o777).catch(() => {});
 
+  // A draft-private variant has no directory: its body is the skill. Writing it over the
+  // copy is what makes copy-on-write reach the container while `skills/` stays untouched.
+  if (params.skillMarkdown !== undefined) {
+    await writeFile(join(skillDir, 'SKILL.md'), params.skillMarkdown, 'utf8');
+    await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
+    await writeIndex(params, inputDir, options);
+    await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
+    return;
+  }
+
   const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
   if (!materialized) {
     // No SKILL.md on disk: the harness fails fast inside the container and reports it
@@ -437,20 +447,33 @@ async function prepareWorkspace(
     );
   }
 
-  await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
+  await writeIndex(params, inputDir, options);
+  await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
+}
 
+/**
+ * Write `/workspace/input/index.json`, keyed by input slot.
+ *
+ * The workspace contract is `/workspace/input/upstream/<slot>/`, and a skill is told to
+ * read its inputs there. Keying by artifact id wrote a directory nothing read, which is
+ * why every downstream node used to fail with a missing input.
+ */
+async function writeIndex(
+  params: DispatchSkillJobParams,
+  inputDir: string,
+  options: SelfhostSandboxOptions,
+): Promise<void> {
   const index: Record<string, unknown> = {};
-  for (const artifact of params.inputIndex) {
-    index[artifact.artifactId] = {
-      ...artifact,
+  for (const entry of params.upstream) {
+    index[entry.slot] = {
+      ...entry.artifact,
       downloadUrl:
         options.resolveArtifactDownloadUrl === undefined
           ? ''
-          : await options.resolveArtifactDownloadUrl(artifact),
+          : await options.resolveArtifactDownloadUrl(entry.artifact),
     };
   }
   await writeFile(join(inputDir, 'index.json'), JSON.stringify(index), 'utf8');
-  await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
 }
 
 /**

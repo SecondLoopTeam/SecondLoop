@@ -21,7 +21,12 @@ const MIGRATIONS_DIR = join(HERE, '../../../../db/migrations');
  * Migrations in application order. Listed explicitly rather than globbed so that a
  * new file cannot be silently picked up half-written during a parallel edit.
  */
-const MIGRATIONS = ['0000_lonely_umar.sql', '0001_sandbox_results.sql'];
+const MIGRATIONS = [
+  '0000_lonely_umar.sql',
+  '0001_sandbox_results.sql',
+  '0002_workbench_drafts.sql',
+  '0003_bipartite_workbench.sql',
+];
 
 export interface TestDatabase {
   db: RepositoryDb;
@@ -77,6 +82,11 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 const MIGRATION_GUARDS: Record<string, string> = {
   '0000_lonely_umar.sql': 'runs',
   '0001_sandbox_results.sql': 'sandbox_results',
+  '0002_workbench_drafts.sql': 'workbench_drafts',
+  // Guarded by the table it creates rather than by a column it adds: a guard can only ask
+  // "does this table exist", and the ALTERs in this file are idempotent only on a fresh
+  // database — which is what the guard makes them.
+  '0003_bipartite_workbench.sql': 'workbench_undo',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

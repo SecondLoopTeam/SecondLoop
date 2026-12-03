@@ -1,14 +1,15 @@
 import type {
   ApprovalPayload,
   ArtifactEnvelope,
+  ArtifactNode,
+  BipartiteEdge,
   BlackboardSnapshot,
   CanvasStreamEvent,
   DispatchSkillJobParams,
-  GraphEdge,
   GraphIR,
   NodeBudget,
   SendSandboxResultParams,
-  SkillNode,
+  StepNode,
   TriggerRunParams,
   UsageReport,
 } from '@secondloop/core';
@@ -51,34 +52,65 @@ export function makeNodeBudget(overrides: Partial<NodeBudget> = {}): NodeBudget 
   return { maxSteps: 15, maxTokens: 8192, timeoutSec: 180, ...overrides };
 }
 
-export function makeSkillNode(id: string, overrides: Partial<SkillNode> = {}): SkillNode {
+export function makeStepNode(id: string, overrides: Partial<StepNode> = {}): StepNode {
   return {
     id,
-    skillId: `skill-${id}`,
-    skillVersion: '1.0.0',
+    nodeType: 'step',
+    label: `Step ${id}`,
+    kind: 'skill',
     executionTier: 'agentic',
+    skillRef: { skillId: `skill-${id}`, skillVersion: '1.0.0' },
+    inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+    outputs: [{ slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
     config: {},
     budget: makeNodeBudget(),
     ...overrides,
   };
 }
 
-export function makeGraphEdge(
+export function makeArtifactNode(id: string, overrides: Partial<ArtifactNode> = {}): ArtifactNode {
+  return {
+    id,
+    nodeType: 'artifact',
+    label: `Artifact ${id}`,
+    dataType: { media: 'markdown', cardinality: 'single' },
+    ...overrides,
+  };
+}
+
+export function makeBipartiteEdge(
   id: string,
   source: string,
   target: string,
-  overrides: Partial<GraphEdge> = {},
-): GraphEdge {
-  return { id, source, target, kind: 'data', inputSlot: 'default', ...overrides };
+  overrides: Partial<BipartiteEdge> = {},
+): BipartiteEdge {
+  const direction = overrides.direction ?? 'artifact_to_step';
+  return {
+    id,
+    source,
+    target,
+    direction,
+    slot: direction === 'artifact_to_step' ? 'in' : 'out',
+    kind: 'data',
+    ...overrides,
+  };
 }
 
+/**
+ * The smallest well-formed bipartite graph: entry artifact -> step -> produced artifact.
+ *
+ * A single-node graph cannot satisfy the contract (`validateGraph` requires at least one
+ * entry artifact and no orphan step), so the fixture is the minimal three-node shape.
+ */
 export function makeGraphIR(overrides: Partial<GraphIR> = {}): GraphIR {
   return {
     graphId: 'graph-adapter-tests',
     version: 1,
-    nodes: [makeSkillNode('node-a'), makeSkillNode('node-b')],
-    edges: [makeGraphEdge('edge-a-b', 'node-a', 'node-b')],
-    entryNodeIds: ['node-a'],
+    nodes: [makeArtifactNode('artifact-a'), makeStepNode('step-1'), makeArtifactNode('artifact-b')],
+    edges: [
+      makeBipartiteEdge('edge-a-1', 'artifact-a', 'step-1'),
+      makeBipartiteEdge('edge-1-b', 'step-1', 'artifact-b', { direction: 'step_to_artifact' }),
+    ],
     blackboardSchemaVersion: 1,
     ...overrides,
   };
@@ -180,7 +212,7 @@ export function makeDispatchSkillJobParams(
     nodeId: 'node-a',
     attempt: 1,
     skillUri: 'skill://adapter-tests/echo',
-    inputIndex: [makeArtifactEnvelope()],
+    upstream: [{ slot: 'in', artifact: makeArtifactEnvelope() }],
     blackboardSnapshot: makeBlackboardSnapshot(),
     budget: makeNodeBudget(),
     // Synthetic stand-ins: never real credentials, assembled to dodge secret scanners.

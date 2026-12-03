@@ -24,7 +24,10 @@ function artifactKey(workspaceId: string, inputHash: string): string {
 
 export function createInMemoryRepository(): RepositoryPortFixture {
   const executions = new Map<string, NodeExecutionRecord>();
-  const runs = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot }>();
+  const runs = new Map<
+    string,
+    { graph: GraphIR; blackboard: BlackboardSnapshot; startNodeIds: string[] | null }
+  >();
   const artifacts = new Map<string, ArtifactEnvelope>();
   const activeJobs = new Map<string, string>();
 
@@ -47,8 +50,13 @@ export function createInMemoryRepository(): RepositoryPortFixture {
 
     async saveRunSnapshot(runId, graph, blackboard): Promise<void> {
       // Deep clone on the way in: the caller keeps editing the live graph object,
-      // and the frozen snapshot must not move with it.
-      runs.set(runId, cloneJson({ graph, blackboard }));
+      // and the frozen snapshot must not move with it. The start set survives a snapshot
+      // rewrite: a mid-run save must not turn a partial re-run into a whole-graph one.
+      const existing = runs.get(runId);
+      runs.set(
+        runId,
+        cloneJson({ graph, blackboard, startNodeIds: existing?.startNodeIds ?? null }),
+      );
     },
 
     async findCachedArtifactByInputHash(workspaceId, inputHash): Promise<ArtifactEnvelope | null> {
@@ -72,18 +80,18 @@ export function createInMemoryRepository(): RepositoryPortFixture {
       version: 0,
       nodes: [],
       edges: [],
-      entryNodeIds: [],
       blackboardSchemaVersion: 1,
     },
     blackboard: { version: 0, contentHash: '', entries: {}, assetUris: {} },
   });
 
   const seed: RepositorySeed = {
-    async seedRun({ runId, graph, blackboard }): Promise<void> {
+    async seedRun({ runId, graph, blackboard, startNodeIds }): Promise<void> {
       const base = emptySnapshot();
       runs.set(runId, {
         graph: graph === undefined ? base.graph : cloneJson(graph),
         blackboard: blackboard === undefined ? base.blackboard : cloneJson(blackboard),
+        startNodeIds: startNodeIds ?? null,
       });
     },
 
@@ -104,9 +112,11 @@ export function createInMemoryRepository(): RepositoryPortFixture {
       return found === undefined ? null : cloneJson(found);
     },
 
-    async readRunSnapshot(
-      runId,
-    ): Promise<{ graph: GraphIR; blackboard: BlackboardSnapshot } | null> {
+    async readRunSnapshot(runId): Promise<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      startNodeIds: string[] | null;
+    } | null> {
       const found = runs.get(runId);
       return found === undefined ? null : cloneJson(found);
     },
