@@ -1,5 +1,11 @@
 import { createContext, useContext } from 'react';
-import type { ApprovalDecision } from '@secondloop/core';
+import type {
+  ApprovalDecision,
+  ArtifactPreviewResponse,
+  DataTypeSpec,
+  TypeDiagnostic,
+} from '@secondloop/core';
+import type { FlowHighlight } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
 import type { NodeRuntime, NodeStream } from './run-state.js';
 
@@ -29,6 +35,18 @@ export interface CanvasActions {
   onSteer(nodeId: string, instruction: string): void;
   onDecision(nodeId: string, decision: ApprovalDecision, options: DecisionOptions): void;
   onOpenTrace(nodeId: string): void;
+  /** Opens the step's config drawer. */
+  onOpenConfig(nodeId: string): void;
+  /** Opens the node-scoped agent panel. */
+  onOpenAgent(nodeId: string): void;
+  onSelectNode(nodeId: string | null): void;
+  /**
+   * A type edit is a server round-trip, never a local `graph` write: the resulting
+   * diagnostics are what tells the operator their change rippled downstream.
+   */
+  onEditArtifactType(nodeId: string, dataType: DataTypeSpec): void;
+  /** Fetches the artifact body the card previews; the shell caches it. */
+  onLoadPreview(nodeId: string): void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {
@@ -37,6 +55,13 @@ export interface CanvasRuntimeValue extends CanvasActions {
   lod: LodTier;
   runtimes: Readonly<Record<string, NodeRuntime>>;
   streams: Readonly<Record<string, NodeStream>>;
+  /** Keyed by artifact node id. */
+  previews: Readonly<Record<string, ArtifactPreviewResponse>>;
+  previewErrors: Readonly<Record<string, string>>;
+  selectedNodeId: string | null;
+  highlight: FlowHighlight;
+  /** Diagnostics of the last applied mutation batch, shown under the canvas. */
+  diagnostics: readonly TypeDiagnostic[];
 }
 
 export const CanvasRuntimeContext = createContext<CanvasRuntimeValue | null>(null);

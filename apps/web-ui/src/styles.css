@@ -167,6 +167,20 @@ select {
   color: var(--slc-bad);
 }
 
+/* A fact about the screen, not a problem: the last diff is still highlighted. */
+.slc-banner--info {
+  background: rgba(79, 140, 255, 0.12);
+  color: var(--slc-accent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.slc-banner--info button {
+  font-size: 11px;
+  padding: 1px 8px;
+}
+
 .slc-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 380px;
@@ -184,6 +198,7 @@ select {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow-y: auto;
   border-left: 1px solid var(--slc-border);
   background: var(--slc-surface);
 }
@@ -193,16 +208,16 @@ select {
 .slc-panel {
   padding: 10px 12px;
   min-height: 0;
-  overflow-y: auto;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--slc-border);
 }
 
 .slc-blackboard {
-  flex: 1 1 50%;
   border-bottom: 1px solid var(--slc-border);
 }
 
 .slc-approval {
-  flex: 1 1 50%;
+  border-bottom: 1px solid var(--slc-border);
 }
 
 .slc-panel__head {
@@ -367,7 +382,12 @@ select {
 }
 
 .react-flow__node-artifact {
-  width: 260px;
+  width: 300px;
+}
+
+/* A step is a compact action card: narrower, and it never grows into a document. */
+.react-flow__node-step {
+  width: 240px;
 }
 
 .slc-card {
@@ -380,6 +400,11 @@ select {
   border-radius: var(--slc-radius);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   color: var(--slc-text);
+}
+
+.slc-card--step {
+  gap: 4px;
+  padding: 8px 10px;
 }
 
 .slc-card--overview {
@@ -404,15 +429,82 @@ select {
   border-color: rgba(248, 113, 113, 0.7);
 }
 
+/* The three type states. `incompatible` is the run-blocking one, so it is thicker and
+   dashed as well as red — colour alone disappears on a dark canvas with crossing edges. */
+.slc-card--type-incompatible {
+  border-color: var(--slc-bad);
+  border-style: dashed;
+  border-width: 2px;
+}
+
+.slc-card--type-warning {
+  border-color: var(--slc-warn);
+}
+
+.slc-card--type-valid {
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+/* A node a pending diff would delete. */
+.slc-card--ghost,
+.slc-node--removed .slc-card {
+  opacity: 0.4;
+  border-style: dashed;
+  filter: grayscale(0.6);
+}
+
+.react-flow__node.slc-node--added .slc-card {
+  outline: 2px solid var(--slc-ok);
+  outline-offset: 1px;
+}
+
+.react-flow__node.slc-node--modified .slc-card {
+  outline: 2px solid var(--slc-accent);
+  outline-offset: 1px;
+}
+
+.react-flow__node.selected .slc-card {
+  box-shadow: 0 0 0 2px var(--slc-accent), 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Diff highlight on edges. The canvas emits `slc-edge--added/modified` on the edge itself,
+   which React Flow puts on `.react-flow__edge`, so the rule has to target the path inside. */
+.react-flow__edge.slc-edge--added .react-flow__edge-path {
+  stroke: var(--slc-ok);
+  stroke-width: 2.5;
+}
+
+.react-flow__edge.slc-edge--modified .react-flow__edge-path {
+  stroke: var(--slc-accent);
+  stroke-width: 2.5;
+  stroke-dasharray: 6 3;
+}
+
 .slc-card__head {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.slc-card__skill {
+.slc-card__title {
   font-weight: 650;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-card__subhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+.slc-card__skill {
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -424,21 +516,98 @@ select {
   border: 1px solid var(--slc-border);
   border-radius: 4px;
   padding: 0 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
-.slc-card__badge {
-  margin-left: auto;
-  font-size: 9px;
-  letter-spacing: 0.06em;
-  color: var(--slc-text-dim);
+.slc-card__types {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  flex-wrap: wrap;
+}
+
+.slc-type {
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
   border: 1px solid var(--slc-border);
   border-radius: 4px;
-  padding: 0 3px;
+  padding: 0 4px;
+  color: var(--slc-text-dim);
 }
 
-.slc-card__badge--entry {
+.slc-type--valid {
+  color: var(--slc-ok);
+  border-color: rgba(52, 211, 153, 0.5);
+}
+
+.slc-type--warning {
+  color: var(--slc-warn);
+  border-color: var(--slc-warn);
+}
+
+.slc-type--incompatible {
+  color: var(--slc-bad);
+  border-color: var(--slc-bad);
+  font-weight: 700;
+}
+
+.slc-card__type-edit {
+  font-size: 9px;
+  padding: 0 5px;
+  color: var(--slc-text-dim);
+  background: transparent;
+}
+
+.slc-card__type-editor {
+  display: flex;
+  gap: 4px;
+}
+
+.slc-card__type-editor select,
+.slc-card__type-editor button {
+  font-size: 10px;
+  padding: 1px 4px;
+}
+
+.slc-badge--entry {
   color: var(--slc-accent);
   border-color: var(--slc-accent);
+}
+
+.slc-badge--deliverable {
+  color: var(--slc-ok);
+  border-color: var(--slc-ok);
+}
+
+.slc-badge--approval {
+  color: var(--slc-warn);
+  border-color: var(--slc-warn);
+}
+
+.slc-badge--cache {
+  color: var(--slc-text-dim);
+  border-style: dashed;
+}
+
+.slc-badge--manual {
+  color: var(--slc-accent);
+  border-color: var(--slc-accent);
+}
+
+.slc-badge--source-public {
+  color: var(--slc-text-dim);
+}
+
+.slc-badge--source-variant {
+  color: var(--slc-accent);
+  border-color: var(--slc-accent);
+}
+
+.slc-badge--source-light {
+  color: var(--slc-warn);
+  border-color: rgba(251, 191, 36, 0.6);
 }
 
 .slc-light {
@@ -471,14 +640,72 @@ select {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--slc-text-dim);
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .slc-card__thumb {
   width: 100%;
-  max-height: 120px;
+  max-height: 160px;
   object-fit: cover;
   border-radius: 6px;
   border: 1px solid var(--slc-border);
+}
+
+/* The artifact body is the card's subject, so it gets the monospace treatment and a hard
+   cap: an unbounded document would push the action bar off the bottom of the viewport. */
+.slc-card__body {
+  margin: 0;
+  max-height: 132px;
+  overflow: hidden;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--slc-bg);
+  border: 1px solid var(--slc-border);
+  border-radius: 6px;
+  padding: 6px;
+}
+
+.slc-card__json {
+  margin: 0;
+  display: grid;
+  gap: 2px;
+  font-size: 10px;
+  max-height: 132px;
+  overflow: hidden;
+}
+
+.slc-card__json div {
+  display: flex;
+  gap: 6px;
+}
+
+.slc-card__json dt {
+  flex: 0 0 38%;
+  color: var(--slc-accent);
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-card__json dd {
+  margin: 0;
+  flex: 1 1 auto;
+  color: var(--slc-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-card__meta-line {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
 }
 
 .slc-card__thumb-text,
@@ -490,6 +717,15 @@ select {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
+}
+
+.slc-card__usage {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
 }
 
 .slc-card__error {
@@ -875,4 +1111,519 @@ select {
   color: #06122b;
   font-weight: 600;
   flex: 0 0 auto;
+}
+
+/* ---------- empty workspace ---------- */
+
+.slc-app--empty {
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+}
+
+.slc-app--empty h1 {
+  font-size: 18px;
+  margin: 0;
+}
+
+.slc-app--empty p {
+  max-width: 48ch;
+  color: var(--slc-text-dim);
+  margin: 0;
+}
+
+/* ---------- toolbar extras ---------- */
+
+.slc-toolbar__rev {
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+/* The run gate: a blocking confirmation, not a toast, because "run anyway" is a decision
+   about shipping something the graph says will break. */
+.slc-gate {
+  margin: 0;
+  padding: 10px 14px;
+  background: rgba(251, 191, 36, 0.1);
+  border-bottom: 1px solid var(--slc-warn);
+  flex: 0 0 auto;
+}
+
+.slc-gate h2 {
+  font-size: 12px;
+  margin: 0 0 6px;
+  color: var(--slc-warn);
+}
+
+/* A hard block is red, not amber: it is not a risk to weigh, it is a state that cannot run. */
+.slc-gate--blocked {
+  background: rgba(248, 113, 113, 0.1);
+  border-bottom-color: var(--slc-bad);
+}
+
+.slc-gate--blocked h2 {
+  color: var(--slc-bad);
+}
+
+.slc-gate ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--slc-text);
+}
+
+.slc-gate__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.slc-panel__error {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--slc-bad);
+}
+
+.slc-blackboard__scope {
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--slc-text-dim);
+  border-left: 2px solid var(--slc-border);
+  padding-left: 6px;
+}
+
+/* ---------- type linking ---------- */
+
+.slc-link {
+  border: 1px solid var(--slc-border);
+  border-radius: var(--slc-radius);
+  padding: 8px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slc-link--incompatible {
+  border-color: var(--slc-bad);
+}
+
+.slc-link--warning {
+  border-color: var(--slc-warn);
+}
+
+.slc-link--gap {
+  border-style: dashed;
+  border-color: var(--slc-bad);
+}
+
+.slc-link__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.slc-link__head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-link__slot {
+  margin-left: auto;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+.slc-link__message {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-link__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.slc-link__actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.slc-link__danger {
+  color: var(--slc-bad);
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+.slc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.slc-dot--valid {
+  background: var(--slc-ok);
+}
+
+.slc-dot--warning {
+  background: var(--slc-warn);
+}
+
+.slc-dot--incompatible {
+  background: var(--slc-bad);
+}
+
+/* ---------- agent ---------- */
+
+.slc-segmented {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--slc-border);
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+
+.slc-segmented button {
+  flex: 1 1 50%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+.slc-segmented button.is-active {
+  background: var(--slc-accent);
+  color: #06122b;
+  font-weight: 600;
+}
+
+.slc-agent__form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.slc-agent__form textarea {
+  resize: vertical;
+  font-size: 12px;
+}
+
+.slc-agent__form button {
+  align-self: flex-end;
+}
+
+.slc-agent__reply {
+  border-top: 1px solid var(--slc-border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slc-agent__summary {
+  margin: 0;
+  font-size: 12px;
+  color: var(--slc-text);
+}
+
+.slc-agent__conflicts {
+  border: 1px dashed var(--slc-warn);
+  border-radius: var(--slc-radius);
+  padding: 8px;
+}
+
+.slc-agent__conflicts h3 {
+  font-size: 11px;
+  margin: 0 0 4px;
+  color: var(--slc-warn);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.slc-agent__conflicts ul,
+.slc-diff__issues,
+.slc-diff__conflicts ul,
+.slc-diff__diagnostics {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+/* ---------- diff preview ---------- */
+
+.slc-diff {
+  border-top: 1px solid var(--slc-border);
+  background: var(--slc-surface-2);
+}
+
+.slc-diff__nodes {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.slc-diff__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 2px 4px;
+  border-left: 2px solid var(--slc-border);
+}
+
+.slc-diff__row--added {
+  border-left-color: var(--slc-ok);
+}
+
+.slc-diff__row--modified {
+  border-left-color: var(--slc-accent);
+}
+
+.slc-diff__row--removed {
+  border-left-color: var(--slc-bad);
+  color: var(--slc-text-dim);
+}
+
+.slc-diff__marker {
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-weight: 700;
+}
+
+.slc-diff__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-diff__type {
+  margin-left: auto;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+.slc-diff__edges,
+.slc-diff__promoted {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-diff__promoted {
+  color: var(--slc-warn);
+}
+
+.slc-diff__diagnostic {
+  font-size: 11px;
+}
+
+.slc-diff__diagnostic--warning {
+  color: var(--slc-warn);
+}
+
+.slc-diff__diagnostic--incompatible {
+  color: var(--slc-bad);
+}
+
+.slc-diff__conflicts {
+  border: 1px dashed var(--slc-warn);
+  border-radius: var(--slc-radius);
+  padding: 8px;
+  margin: 8px 0;
+}
+
+.slc-diff__conflicts h3 {
+  font-size: 11px;
+  margin: 0 0 4px;
+  color: var(--slc-warn);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.slc-diff__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.slc-diff__actions button:first-child {
+  background: var(--slc-accent);
+  border-color: var(--slc-accent);
+  color: #06122b;
+  font-weight: 600;
+}
+
+/* ---------- skill source ---------- */
+
+.slc-variant__contract {
+  display: grid;
+  gap: 3px;
+  margin: 8px 0;
+  font-size: 11px;
+}
+
+.slc-variant__contract div {
+  display: flex;
+  gap: 8px;
+}
+
+.slc-variant__contract dt {
+  flex: 0 0 30%;
+  color: var(--slc-text-dim);
+}
+
+.slc-variant__contract dd {
+  margin: 0;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-variant__actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+
+.slc-variant__actions button {
+  align-self: flex-start;
+  font-size: 11px;
+}
+
+/* ---------- config drawer ---------- */
+
+/* A drawer, not a panel: it covers the canvas from the right so the graph stays visible
+   behind it, which is what lets the operator watch a diff land while editing. */
+.slc-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(420px, 90vw);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  background: var(--slc-surface);
+  border-left: 1px solid var(--slc-border);
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
+}
+
+.slc-drawer__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.slc-drawer__head h2 {
+  font-size: 13px;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-drawer__head button {
+  margin-left: auto;
+  background: transparent;
+  border-color: transparent;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 6px;
+}
+
+.slc-drawer__note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-drawer__subhead {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+  margin: 10px 0 4px;
+}
+
+.slc-drawer__error {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-bad);
+}
+
+.slc-drawer__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.slc-drawer__actions button:first-child {
+  background: var(--slc-accent);
+  border-color: var(--slc-accent);
+  color: #06122b;
+  font-weight: 600;
+}
+
+.slc-drawer__publish {
+  margin-top: 12px;
+  border-top: 1px solid var(--slc-border);
+  padding-top: 8px;
+}
+
+.slc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-field__hint {
+  font-size: 10px;
+  color: var(--slc-text-dim);
+  font-style: normal;
+}
+
+.slc-field__error {
+  font-size: 10px;
+  color: var(--slc-bad);
+}
+
+.slc-budget {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  font-size: 11px;
+}
+
+.slc-budget dt {
+  color: var(--slc-text-dim);
+  font-size: 10px;
+}
+
+.slc-budget dd {
+  margin: 0;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
 }

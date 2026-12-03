@@ -3,19 +3,23 @@ import type {
   BlackboardSnapshot,
   CanvasPositions,
   GraphIR,
+  SaveWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
 import { ApiRequestError } from './http-error.js';
 
 /**
- * The editable draft.
+ * The editable draft: graph, blackboard and card positions.
  *
- * Graph and positions are kept in separate pieces of state on purpose: dragging a card
- * is a layout gesture, and folding it into the same object as the graph would make
- * every drag look like a graph edit to any effect that depends on `graph` identity.
+ * Deliberately not the owner of `revision`. The revision advances only when a write
+ * lands, and every write path already funnels through the preview state machine
+ * (`preview-state.ts`), so having a second copy here would mean two numbers to keep in
+ * step and a class of bug where they disagree after a 409. This hook stores the document;
+ * the caller passes the revision in and gets the new one back.
  *
- * The revision is the save guard. It is only advanced from a server response, never
- * optimistically, so two tabs cannot both believe they are current.
+ * Graph and positions are separate state on purpose: dragging a card is a layout
+ * gesture, and folding it into the graph would make every drag look like a graph edit to
+ * anything that depends on `graph` identity.
  */
 
 export interface WorkbenchApi {
@@ -24,175 +28,163 @@ export interface WorkbenchApi {
     graph: GraphIR;
     blackboard: BlackboardSnapshot;
     positions: CanvasPositions;
-    baseRevision?: number;
-  }): Promise<{ revision: number; blackboard: BlackboardSnapshot }>;
+    baseRevision: number;
+  }): Promise<SaveWorkbenchResponse>;
 }
 
-export interface WorkbenchDraft {
+export interface WorkbenchDraftState {
   graph: GraphIR | null;
   blackboard: BlackboardSnapshot | null;
   positions: CanvasPositions;
-  revision: number;
-}
-
-export interface WorkbenchDraftState extends WorkbenchDraft {
   loading: boolean;
-  saving: boolean;
   /** `true` once the draft has edits the server has not acknowledged. */
   dirty: boolean;
-  /** Save conflict or load failure, phrased for the operator. */
-  conflict: string | null;
+  /** The workspace has no draft yet, so the shell offers a starting graph. */
+  missing: boolean;
   error: string | null;
+  /** The revision the server handed out on load; the caller seeds its machine with it. */
+  loadedRevision: number;
+  /**
+   * Whether the server has an undo step for this draft.
+   *
+   * It lives here rather than only in the preview machine because a reload — after a 409,
+   * say — replaces the draft without any batch having been applied, and the toolbar's Undo
+   * button has to describe the *server's* stack, not the client's memory of it.
+   */
+  canUndo: boolean;
   setGraph(graph: GraphIR): void;
   setBlackboard(blackboard: BlackboardSnapshot): void;
   setPositions(positions: CanvasPositions): void;
-  save(): Promise<void>;
-  /** Discard local edits and reload from the server. */
-  reload(): Promise<void>;
+  /** Replaces the document with what a write returned. */
+  replace(graph: GraphIR, blackboard: BlackboardSnapshot, canUndo: boolean): void;
+  save(baseRevision: number): Promise<SaveWorkbenchResponse>;
+  /**
+   * Reloads the draft and returns what it found.
+   *
+   * It returns the state rather than only setting it because every caller that reloads does
+   * so to *recover* — after a 409, the client has to seed its revision from the newer
+   * server value in the same tick. Reading `loadedRevision` off this hook after awaiting
+   * would hand back the value from the render before the reload, which is exactly the stale
+   * revision that caused the conflict.
+   */
+  reload(): Promise<WorkbenchState>;
 }
 
 export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
   const [graph, setGraphState] = useState<GraphIR | null>(null);
   const [blackboard, setBlackboardState] = useState<BlackboardSnapshot | null>(null);
   const [positions, setPositionsState] = useState<CanvasPositions>({});
-  const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [conflict, setConflict] = useState<string | null>(null);
+  const [missing, setMissing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadedRevision, setLoadedRevision] = useState(0);
+  const [canUndo, setCanUndo] = useState(false);
 
-  // The save callback is handed to a button; reading the draft through a ref keeps it
-  // from capturing a stale revision and silently overwriting a newer save. Every write
-  // path below updates this ref in the same tick as the state it mirrors — a
-  // render-time sync effect would be too late for an edit-then-save in one handler.
-  const draftRef = useRef({ graph, blackboard, positions, revision });
+  // `save` is invoked from a button handler; reading through a ref keeps it from
+  // capturing a draft from a previous render.
+  const draftRef = useRef({ graph, blackboard, positions });
+  draftRef.current = { graph, blackboard, positions };
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<WorkbenchState> => {
     setLoading(true);
     setError(null);
-    setConflict(null);
     try {
       const state = await api.load();
-      draftRef.current = {
-        graph: state.graph,
-        blackboard: state.blackboard,
-        positions: state.positions,
-        revision: state.revision,
-      };
       setGraphState(state.graph);
       setBlackboardState(state.blackboard);
       setPositionsState(state.positions);
-      setRevision(state.revision);
+      setLoadedRevision(state.revision);
+      setCanUndo(state.canUndo);
       setDirty(false);
+      setMissing(false);
+      return state;
     } catch (loadError) {
+      // A 404 is not a broken server: this workspace has never been saved, and the
+      // shell's job is to offer a starting graph rather than a dead end.
+      if (loadError instanceof ApiRequestError && loadError.status === 404) {
+        setMissing(true);
+        setError(null);
+        throw loadError;
+      }
       setError(loadError instanceof Error ? loadError.message : String(loadError));
+      throw loadError;
     } finally {
       setLoading(false);
     }
   }, [api]);
 
   useEffect(() => {
-    void load();
+    // A workspace with no draft is an expected state, not a failure: the shell renders the
+    // bootstrap prompt from `missing`, so the rejection is already accounted for.
+    load().catch(() => undefined);
   }, [load]);
 
   const setGraph = useCallback((next: GraphIR) => {
-    draftRef.current = { ...draftRef.current, graph: next };
     setGraphState(next);
     setDirty(true);
   }, []);
 
   const setBlackboard = useCallback((next: BlackboardSnapshot) => {
-    draftRef.current = { ...draftRef.current, blackboard: next };
     setBlackboardState(next);
     setDirty(true);
   }, []);
 
   const setPositions = useCallback((next: CanvasPositions) => {
-    draftRef.current = { ...draftRef.current, positions: next };
     setPositionsState(next);
     setDirty(true);
   }, []);
 
-  const save = useCallback(async () => {
-    const draft = draftRef.current;
-    if (draft.graph === null || draft.blackboard === null) return;
+  const replace = useCallback(
+    (nextGraph: GraphIR, nextBlackboard: BlackboardSnapshot, nextCanUndo: boolean) => {
+      setGraphState(nextGraph);
+      setBlackboardState(nextBlackboard);
+      setCanUndo(nextCanUndo);
+      setDirty(false);
+    },
+    [],
+  );
 
-    setSaving(true);
-    setError(null);
-    try {
+  const save = useCallback(
+    async (baseRevision: number): Promise<SaveWorkbenchResponse> => {
+      const draft = draftRef.current;
+      if (draft.graph === null || draft.blackboard === null) {
+        throw new Error('the draft has not loaded yet');
+      }
       const result = await api.save({
         graph: draft.graph,
         blackboard: draft.blackboard,
         positions: draft.positions,
-        baseRevision: draft.revision,
+        baseRevision,
       });
+      // Only the document that was actually sent is now saved; edits made while the
+      // request was in flight are still unsaved, so the dirty flag has to survive them.
+      const sent = draft;
       const current = draftRef.current;
-      // The revision advances even if the operator typed during the request: the next
-      // save must build on the revision this one produced, or it would 409 against
-      // itself. Only the blackboard is taken from the server, since it may have been
-      // normalised there.
-      draftRef.current = {
-        graph: current.graph,
-        blackboard: isSameDraft(draft, current) ? result.blackboard : current.blackboard,
-        positions: current.positions,
-        revision: result.revision,
-      };
-      setRevision(result.revision);
-      if (isSameDraft(draft, current)) setBlackboardState(result.blackboard);
-      setConflict(null);
-      // Only the draft that was actually sent is now saved. Edits made while the
-      // request was in flight are still unsaved, so the dirty flag must survive them.
-      setDirty(!isSameDraft(draft, current));
-    } catch (saveError) {
-      // A 409 is not a failure to report as a broken server: someone else moved the
-      // draft, so the only safe recovery is to reload and let the operator re-apply.
-      if (saveError instanceof ApiRequestError && saveError.status === 409) {
-        setConflict(
-          'This draft was saved elsewhere. Reloaded the newer version; re-apply your edits.',
-        );
+      if (current.graph === sent.graph && current.positions === sent.positions) {
+        setBlackboardState(result.blackboard);
         setDirty(false);
-        await load();
-      } else {
-        setError(saveError instanceof Error ? saveError.message : String(saveError));
       }
-    } finally {
-      setSaving(false);
-    }
-  }, [api, load]);
+      return result;
+    },
+    [api],
+  );
 
   return {
     graph,
     blackboard,
     positions,
-    revision,
     loading,
-    saving,
     dirty,
-    conflict,
+    missing,
     error,
+    loadedRevision,
+    canUndo,
     setGraph,
     setBlackboard,
     setPositions,
+    replace,
     save,
     reload: load,
   };
-}
-
-/**
- * Whether the draft is still the one that was just sent.
- *
- * Identity comparison is exact here: every setter replaces its slice rather than
- * mutating it, so an unchanged draft keeps its object identity and an edited one does
- * not. A value comparison would have to walk the whole graph on every save.
- */
-function isSameDraft(
-  sent: { graph: GraphIR | null; blackboard: BlackboardSnapshot | null; positions: CanvasPositions },
-  current: { graph: GraphIR | null; blackboard: BlackboardSnapshot | null; positions: CanvasPositions },
-): boolean {
-  return (
-    sent.graph === current.graph &&
-    sent.blackboard === current.blackboard &&
-    sent.positions === current.positions
-  );
 }

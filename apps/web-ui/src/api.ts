@@ -1,5 +1,12 @@
 import type {
+  AgentMutateRequest,
+  AgentMutateResponse,
   ApprovalDecision,
+  ArtifactPreviewResponse,
+  GraphDiff,
+  GraphMutation,
+  MutateWorkbenchRequest,
+  MutateWorkbenchResponse,
   NodeTraceResponse,
   RunSummary,
   RunView,
@@ -8,6 +15,9 @@ import type {
   SkillSummary,
   StartRunRequest,
   StartRunResponse,
+  SteerRequest,
+  UndoWorkbenchRequest,
+  UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
@@ -34,57 +44,76 @@ export function operatorToken(): string {
   return typeof injected === 'string' ? injected : '';
 }
 
-async function failure(response: Response): Promise<ApiRequestError> {
-  const body = await response.text();
-  const status = `request failed with status ${String(response.status)}`;
-  if (body.length === 0) return new ApiRequestError(response.status, { error: status });
-
-  try {
-    const parsed: unknown = JSON.parse(body);
-    if (typeof parsed === 'object' && parsed !== null) {
-      const message = (parsed as { error?: unknown }).error;
-      if (typeof message === 'string' && message.length > 0) {
-        return new ApiRequestError(response.status, { error: message });
-      }
-    }
-  } catch {
-    // Not JSON. The raw body is still the most useful thing to show, so fall through.
-  }
-
-  return new ApiRequestError(response.status, { error: `${status}: ${body.slice(0, 200)}` });
+function headers(json: boolean): HeadersInit {
+  const token = operatorToken();
+  return {
+    ...(json ? { 'content-type': 'application/json' } : {}),
+    ...(token.length === 0 ? {} : { authorization: `Bearer ${token}` }),
+  };
 }
 
-async function send(
-  path: string,
-  method: string,
-  body?: unknown,
-): Promise<Response> {
-  const token = operatorToken();
-  const headers: Record<string, string> = {};
-  if (token !== '') headers['authorization'] = `Bearer ${token}`;
-  if (body !== undefined) headers['content-type'] = 'application/json';
-
-  const response = await fetch(`${BASE}${path}`, {
-    method,
-    headers,
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  if (!response.ok) throw await failure(response);
-  return response;
+async function failure(response: Response): Promise<ApiRequestError> {
+  let body: { error?: string } = {};
+  try {
+    body = (await response.json()) as { error?: string };
+  } catch {
+    // A proxy or a crash can answer with a non-JSON body; the status is still the fact
+    // that matters, so the message falls back to it rather than throwing a parse error.
+  }
+  return new ApiRequestError(response.status, { error: body.error ?? response.statusText });
 }
 
 async function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {
-  const response = await send(path, method, body);
-  const parsed: unknown = await response.json();
-  return parsed as T;
+  const response = await fetch(`${BASE}${path}`, {
+    method,
+    headers: headers(body !== undefined),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()) as T;
+}
+
+async function send(path: string, method: string, body?: unknown): Promise<void> {
+  const response = await fetch(`${BASE}${path}`, {
+    method,
+    headers: headers(body !== undefined),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (!response.ok) throw await failure(response);
 }
 
 export function getWorkbench(): Promise<WorkbenchState> {
   return sendJson<WorkbenchState>('/workbench', 'GET');
 }
 
-export function saveWorkbench(body: SaveWorkbenchRequest): Promise<SaveWorkbenchResponse> {
-  return sendJson<SaveWorkbenchResponse>('/workbench', 'PUT', body);
+export function saveWorkbench(request: SaveWorkbenchRequest): Promise<SaveWorkbenchResponse> {
+  return sendJson<SaveWorkbenchResponse>('/workbench', 'PUT', request);
+}
+
+/**
+ * A batch of graph edits.
+ *
+ * `dryRun` and the real apply are the same call with one flag flipped, which is what makes
+ * the preview trustworthy: the diff the operator approves is produced by the code path that
+ * will write it.
+ */
+export function mutateWorkbench(request: MutateWorkbenchRequest): Promise<MutateWorkbenchResponse> {
+  return sendJson<MutateWorkbenchResponse>('/workbench/mutations', 'POST', request);
+}
+
+export function undoWorkbench(request: UndoWorkbenchRequest): Promise<UndoWorkbenchResponse> {
+  return sendJson<UndoWorkbenchResponse>('/workbench/undo', 'POST', request);
+}
+
+export function agentMutate(request: AgentMutateRequest): Promise<AgentMutateResponse> {
+  return sendJson<AgentMutateResponse>('/workbench/agent', 'POST', request);
+}
+
+export function getArtifactPreview(artifactId: string): Promise<ArtifactPreviewResponse> {
+  return sendJson<ArtifactPreviewResponse>(
+    `/artifacts/${encodeURIComponent(artifactId)}/preview`,
+    'GET',
+  );
 }
 
 export function listSkills(): Promise<SkillSummary[]> {
@@ -99,47 +128,67 @@ export function getRun(runId: string): Promise<RunView> {
   return sendJson<RunView>(`/runs/${encodeURIComponent(runId)}`, 'GET');
 }
 
-export function startRun(body: StartRunRequest): Promise<StartRunResponse> {
-  return sendJson<StartRunResponse>('/runs', 'POST', body);
+export function startRun(request: StartRunRequest): Promise<StartRunResponse> {
+  return sendJson<StartRunResponse>('/runs', 'POST', request);
 }
 
-export interface ApprovalBody {
+/**
+ * One human decision on one open checkpoint.
+ *
+ * The node id and the attempt are in the *body* and the path ends in the plural
+ * `approvals`: a decision is a fact about a run, keyed by what is being decided, not a
+ * property of a node. The attempt is required because a retried node reopens the same
+ * checkpoint, and a decision aimed at the previous attempt must not be applied to this one.
+ */
+export function submitApproval(request: {
+  runId: string;
+  nodeId: string;
+  attempt: number;
   decision: ApprovalDecision;
-  actorId: string;
-  idempotencyKey: string;
   selectedBranchNodeId?: string;
   revisionInstruction?: string;
+  idempotencyKey: string;
+  actorId: string;
+}): Promise<void> {
+  const { runId, ...body } = request;
+  return send(`/runs/${encodeURIComponent(runId)}/approvals`, 'POST', body);
 }
 
-function nodePath(runId: string, nodeId: string, action: string): string {
-  return `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/${action}`;
+/** Hard abort: stop this node's job now. */
+export function abortNode(runId: string, nodeId: string): Promise<void> {
+  return send(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/abort`,
+    'POST',
+    {},
+  );
 }
 
-/** The node endpoints answer 202 with no body; only acceptance matters. */
-export async function submitApproval(
-  runId: string,
-  nodeId: string,
-  body: ApprovalBody,
-): Promise<void> {
-  await send(nodePath(runId, nodeId, 'approval'), 'POST', body);
+/** Soft steer: keep the work already done and change the direction of the rest. */
+export function steerNode(runId: string, nodeId: string, request: SteerRequest): Promise<void> {
+  return send(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/steer`,
+    'POST',
+    request,
+  );
 }
 
-export async function steerNode(
-  runId: string,
-  nodeId: string,
-  instruction: string,
-): Promise<void> {
-  await send(nodePath(runId, nodeId, 'steer'), 'POST', { instruction });
-}
-
-export async function abortNode(runId: string, nodeId: string): Promise<void> {
-  await send(nodePath(runId, nodeId, 'abort'), 'POST');
-}
-
-export async function rerunNode(runId: string, nodeId: string): Promise<void> {
-  await send(nodePath(runId, nodeId, 'rerun'), 'POST');
+export function rerunNode(runId: string, nodeId: string): Promise<void> {
+  return send(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/rerun`,
+    'POST',
+  );
 }
 
 export function getNodeTrace(runId: string, nodeId: string): Promise<NodeTraceResponse> {
-  return sendJson<NodeTraceResponse>(nodePath(runId, nodeId, 'trace'), 'GET');
+  return sendJson<NodeTraceResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/trace`,
+    'GET',
+  );
 }
+
+/** A 409 on a draft write: another tab moved the revision. */
+export function isRevisionConflict(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 409;
+}
+
+export type { GraphDiff, GraphMutation };

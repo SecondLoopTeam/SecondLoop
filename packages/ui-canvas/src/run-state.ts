@@ -3,15 +3,20 @@ import type {
   CanvasStreamEvent,
   RunNodeState,
   RunView,
+  UsageReport,
 } from '@secondloop/core';
 
 /**
  * Two derived views of a run, both pure functions of server data.
  *
- * `RunView` is the authority on node state; the event log is the authority on what a
- * node is doing *right now*. Keeping the derivations pure means the components never
- * accumulate their own copy of the run, so a refetch can never disagree with the
- * stream that is already on screen.
+ * `RunView` is the authority on node state; the event log is the authority on what a node
+ * is doing *right now*. Keeping the derivations pure means the components never
+ * accumulate their own copy of the run, so a refetch can never disagree with the stream
+ * that is already on screen.
+ *
+ * Event `nodeId` is the **artifact node** a produced artifact fills, not the step that
+ * produced it: the interpreter emits `artifact_ready`/`checkpoint_waiting` against the
+ * artifact so the card that shows the output is the card that lights up.
  */
 
 export type ToolActivityStatus = 'running' | 'succeeded' | 'failed';
@@ -23,12 +28,25 @@ export interface ToolActivity {
   detail?: string;
 }
 
+/** Whatever a node reported about its own cost. Every field is optional: not all report. */
+export interface NodeUsage {
+  durationMs?: number;
+  estimatedCostUsdMicros?: number;
+  tokens?: number;
+  stepsUsed?: number;
+}
+
 export interface NodeStream {
   attempt: number;
   text: string;
   tools: ToolActivity[];
   waiting: boolean;
   lastSeq: number;
+  /** Set from the `artifact_ready` payload: the artifact row was reused, not produced. */
+  fromCache: boolean;
+  /** Set from `artifact_edited`: a human rewrote the artifact by hand. */
+  edited: boolean;
+  usage?: NodeUsage;
 }
 
 export interface NodeRuntime {
@@ -55,10 +73,10 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
     runtimes[node.nodeId] = {
       state: node.state,
       attempt: node.attempt,
-      artifact: node.artifact,
-      artifactUrl: node.artifactUrl,
-      error: node.error,
-      skipReason: node.skipReason,
+      ...(node.artifact === undefined ? {} : { artifact: node.artifact }),
+      ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
+      ...(node.error === undefined ? {} : { error: node.error }),
+      ...(node.skipReason === undefined ? {} : { skipReason: node.skipReason }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
     };
@@ -83,12 +101,15 @@ export function deriveNodeStreams(
       tools: [],
       waiting: false,
       lastSeq: 0,
+      fromCache: false,
+      edited: false,
     };
     // A retry starts a new transcript; the previous attempt's text is not this
     // attempt's output and showing it would misreport what the model produced.
-    const base = event.attempt > current.attempt
-      ? { ...current, attempt: event.attempt, text: '', tools: [] }
-      : current;
+    const base =
+      event.attempt > current.attempt
+        ? { ...current, attempt: event.attempt, text: '', tools: [], fromCache: false, edited: false }
+        : current;
     streams[event.nodeId] = applyEvent(base, event);
   }
 
@@ -110,7 +131,7 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
 
     case 'tool_start': {
       const name = readString(event.payload, ['toolName', 'name', 'tool']) ?? 'tool';
-      const id = readString(event.payload, ['toolCallId', 'id']) ?? `${name}-${event.seq}`;
+      const id = readString(event.payload, ['toolCallId', 'id']) ?? `${name}-${String(event.seq)}`;
       return {
         ...stream,
         lastSeq: event.seq,
@@ -147,14 +168,64 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'checkpoint_waiting':
       return { ...stream, lastSeq: event.seq, waiting: true };
 
+    case 'artifact_ready':
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        waiting: false,
+        fromCache: event.payload['fromCache'] === true,
+        ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
+      };
+
+    case 'artifact_edited':
+      return { ...stream, lastSeq: event.seq, edited: true };
+
     case 'node_queued':
     case 'node_started':
     case 'steering_applied':
-    case 'artifact_ready':
     case 'node_failed':
     case 'node_aborted':
+    case 'node_skipped':
       return { ...stream, lastSeq: event.seq, waiting: false };
   }
+}
+
+/**
+ * Cost and duration, when the executor reported them.
+ *
+ * Read defensively from the payload because the two tiers report different shapes: a fast
+ * node knows its token count, an agentic one knows its sandbox seconds. A card that showed
+ * `0 ms` for "not reported" would be claiming a measurement nobody took.
+ */
+export function readUsage(payload: Record<string, unknown>): NodeUsage | undefined {
+  const usage = payload['usage'];
+  const source =
+    typeof usage === 'object' && usage !== null ? (usage as Record<string, unknown>) : payload;
+  const report = source as Partial<UsageReport>;
+
+  const durationMs = readNumber(source, ['durationMs', 'sandboxSeconds']);
+  const cost = readNumber(source, ['estimatedCostUsdMicros']);
+  const prompt = readNumber(report, ['promptTokens']);
+  const completion = readNumber(report, ['completionTokens']);
+  const tokens = prompt === undefined && completion === undefined ? undefined : (prompt ?? 0) + (completion ?? 0);
+  const stepsUsed = readNumber(source, ['stepsUsed']);
+
+  const result: NodeUsage = {
+    ...(durationMs === undefined ? {} : { durationMs }),
+    ...(cost === undefined ? {} : { estimatedCostUsdMicros: cost }),
+    ...(tokens === undefined ? {} : { tokens }),
+    ...(stepsUsed === undefined ? {} : { stepsUsed }),
+  };
+  return Object.keys(result).length === 0 ? undefined : result;
+}
+
+function readNumber(source: unknown, keys: readonly string[]): number | undefined {
+  if (typeof source !== 'object' || source === null) return undefined;
+  for (const key of keys) {
+    const value = (source as Record<string, unknown>)[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
 }
 
 function readString(
@@ -166,4 +237,17 @@ function readString(
     if (typeof value === 'string' && value.length > 0) return value;
   }
   return undefined;
+}
+
+/** `12.4 s` or `840 ms`, whichever reads better at card size. */
+export function formatDuration(durationMs: number): string {
+  if (durationMs < 1000) return `${String(Math.round(durationMs))} ms`;
+  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)} s`;
+  return `${Math.floor(durationMs / 60_000)}m ${String(Math.round((durationMs % 60_000) / 1000))}s`;
+}
+
+/** Micro-dollars to a readable amount; sub-cent costs keep four decimals. */
+export function formatCost(micros: number): string {
+  const usd = micros / 1_000_000;
+  return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
 }

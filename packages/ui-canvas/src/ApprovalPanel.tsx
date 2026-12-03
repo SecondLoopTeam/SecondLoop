@@ -15,6 +15,14 @@ import type { NodeStream } from './run-state.js';
 
 export interface ApprovalSubmission {
   nodeId: string;
+  /**
+   * The attempt this decision answers.
+   *
+   * Sent in the request body because the server cannot infer it: a rejected node reopens
+   * the same checkpoint on the next attempt, and a decision aimed at attempt 1 must not
+   * be applied to attempt 2.
+   */
+  attempt: number;
   decision: ApprovalDecision;
   idempotencyKey: string;
   selectedBranchNodeId?: string;
@@ -64,6 +72,7 @@ export function ApprovalPanel({
       const instruction = revision.trim();
       onSubmit({
         nodeId: focused.nodeId,
+        attempt,
         decision,
         idempotencyKey: keyFor(decision, selectedBranchNodeId),
         ...(selectedBranchNodeId === undefined ? {} : { selectedBranchNodeId }),
@@ -72,7 +81,7 @@ export function ApprovalPanel({
           : {}),
       });
     },
-    [focused, keyFor, onSubmit, revision],
+    [attempt, focused, keyFor, onSubmit, revision],
   );
 
   return (

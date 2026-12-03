@@ -117,6 +117,15 @@ export function BlackboardPanel({ blackboard, onChange, dirty }: BlackboardPanel
         hash {blackboard.contentHash.slice(0, 12)}
       </p>
 
+      {/* The blackboard is side state shared by every step, so it is where DNA goes — not
+          where one task's input goes. Saying so here is the only place an operator would
+          look before typing a brief into it and invalidating the whole graph. */}
+      <p className="slc-panel__hint slc-blackboard__scope">
+        Shared across every step: brand voice, banned words, a house style anchor. For one
+        task&apos;s specific input, add an entry artifact node on the canvas instead — editing
+        this panel invalidates every step that reads it.
+      </p>
+
       <div className="slc-blackboard__entries">
         {rows.length === 0 ? <p className="slc-empty">No entries yet.</p> : null}
         {rows.map((row, index) => (
