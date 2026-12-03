@@ -1,0 +1,22 @@
+[workspace]
+# The toolchain `dev-local` orchestrates. Node comes from here rather than from whatever
+# `nvm` happens to have activated, so a worktree behaves the same as the main checkout.
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "osx-64", "linux-64"]
+
+[dependencies]
+nodejs = ">=22.19"
+
+[tasks.setup]
+# Resolves dependencies for whichever checkout this is run from. A linked worktree starts
+# with no `node_modules`; pnpm hard-links them from the global store, which is fast and
+# needs no network, so there is nothing to copy from the main checkout.
+cmd = "node scripts/dev-deps.mjs"
+
+[tasks.dev-local]
+# One command for the whole local environment: containers, API, SPA.
+depends-on = ["setup"]
+cmd = "node scripts/dev-local.mjs"
+
+[tasks.check]
+cmd = "pnpm run check"
