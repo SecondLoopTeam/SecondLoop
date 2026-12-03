@@ -248,6 +248,11 @@ async function main() {
     SECONDLOOP_IMAGE_ENDPOINT:
       env.SECONDLOOP_IMAGE_ENDPOINT ?? 'https://hub.logiconsole.com/mcp/magpie/image',
     SECONDLOOP_PORT: String(API_PORT),
+    // The API only serves the SPA in production. In dev Vite does, and the built `dist/`
+    // may not exist at all in a fresh worktree — which made `serveStatic` log a missing-root
+    // warning on every boot. Pointing it at the SPA's source directory keeps the handler
+    // quiet without affecting anything the browser actually requests.
+    SECONDLOOP_WEB_ROOT: join(ROOT, 'apps/web-ui'),
     // Job containers must join the compose network to resolve `host.docker.internal`
     // reliably; the default bridge works on OrbStack but not on every runtime.
     SECONDLOOP_SANDBOX_NETWORK: 'secondloop_default',
@@ -285,12 +290,15 @@ async function main() {
     {},
   );
 
-  spawnChild(
-    'node',
-    'node',
-    ['--watch', '--watch-preserve-output', join(ROOT, 'apps/selfhost-server/dist/server.js')],
-    serverEnv,
-  );
+  // `node --watch` on a file that does not exist yet exits immediately; a fresh worktree
+  // has no dist/, so wait for esbuild's first build instead of racing it.
+  const bundled = join(ROOT, 'apps/selfhost-server/dist/server.js');
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    if ((await stat(bundled).catch(() => null)) !== null) break;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  spawnChild('node', 'node', ['--watch', '--watch-preserve-output', bundled], serverEnv);
 
   spawnChild(
     'web',
