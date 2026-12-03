@@ -20,6 +20,7 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
@@ -110,10 +111,13 @@ async function ensureSandboxImage() {
     'apps/sandbox-image/package.json',
     'packages/skill-runner/src/main.ts',
   ];
+  // Content, not mtime: checking out the same commit into a second worktree rewrites the
+  // file timestamps, so an mtime fingerprint reported "changed" for identical code and
+  // rebuilt the image every time the worktree was used.
   const parts = [];
   for (const input of inputs) {
-    const info = await stat(join(ROOT, input)).catch(() => null);
-    parts.push(`${input}:${info === null ? 'missing' : String(info.mtimeMs)}`);
+    const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
+    parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
   }
   const wanted = parts.join('|');
   const recorded = await readFile(stampPath, 'utf8').catch(() => '');
