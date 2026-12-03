@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { and, desc, eq } from 'drizzle-orm';
 import {
   approvals,
+  artifacts as artifactsTable,
   nodeExecutions,
   runs,
   sandboxResults,
@@ -429,6 +430,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 
   const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
 
+  // A fast node's artifact row is written inside a memoized Inngest step. If that step
+  // replays, the `artifact_ready` event it emitted the first time is not re-emitted, so
+  // the event log alone can show a finished node as still `running`. The artifact table is
+  // the durable record, so it is consulted as the tie-breaker.
+  const artifactRows = await deps.db.select().from(artifactsTable).where(eq(artifactsTable.runId, runId));
+
   const events = await deps.eventBus.replayAfterSeq(runId, 0);
   const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
 
@@ -445,7 +452,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // State is derived from the event log, which is the record the interpreter actually
     // writes. `node_executions` is a cache-fill table nothing populates per run, so
     // reading it alone reported every node as `queued` even after the run succeeded.
-    const state = execution?.state ?? stateFromEvents(events, node.id, awaiting, answered);
+    const recorded = artifactRows.find((entry) => entry.nodeId === node.id);
+    const state =
+      execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined);
     const attemptForNode =
       execution?.attempt ??
       events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
@@ -514,10 +523,15 @@ export function stateFromEvents(
   nodeId: string,
   awaiting: boolean,
   answered: boolean,
+  hasRecordedArtifact: boolean,
 ): string {
   const own = events.filter((event) => event.nodeId === nodeId);
   const last = own[own.length - 1];
   if (last === undefined) return 'queued';
+  // An artifact row means the node finished, whatever the log managed to record.
+  if (hasRecordedArtifact && last.kind !== 'node_failed' && last.kind !== 'node_aborted') {
+    return awaiting && !answered ? 'waiting_approval' : 'succeeded';
+  }
   switch (last.kind) {
     case 'artifact_ready':
       return 'succeeded';

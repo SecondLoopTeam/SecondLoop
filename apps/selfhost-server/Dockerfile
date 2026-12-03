@@ -102,8 +102,12 @@ COPY --from=build /app/apps/selfhost-server/dist ./dist
 # config.ts resolves webRoot to <repo>/apps/web-ui/dist, so the SPA must land there.
 COPY --from=build /app/apps/web-ui/dist /app/apps/web-ui/dist
 # config.ts resolves skillsRoot to <repo>/skills. Without it every dispatch silently
-# substitutes the `missing-skill` stub and the skill never runs as written.
+# substitutes the `missing-skill` stub and the skill never runs as written. The chmod is
+# not cosmetic: a SKILL.md authored with a 0600 umask stays unreadable to the non-root
+# runtime user, and `listSkills` swallows the resulting error, so the skill just vanishes
+# from the palette with no diagnostic anywhere.
 COPY skills /app/skills
+RUN chmod -R a+rX /app/skills
 
 # Compose mounts named volumes here; seeding the directories as `node` makes the
 # fresh volumes inherit that ownership so the server can create workdirs/storage.

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { loadSkillManifest, renderSystemMessage } from '@secondloop/skill-runner';
 import type { ArtifactEnvelope, ArtifactType, NodeBudget } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
@@ -26,13 +28,30 @@ function budgetFor(context: NodeExecutionContext): NodeBudget {
   return context.planned.node.budget ?? DEFAULT_BUDGET;
 }
 
+/**
+ * Loads the node's SKILL.md and returns its body as a system message.
+ *
+ * A fast node used to be told only its skill's *name* (`Skill: brief-writer@1`), which the
+ * model cannot act on — it wrote whatever the name suggested. The skill body is the
+ * instruction set, so a node that declares one must actually receive it. A node pointing at
+ * a skill that is not on disk keeps the old name-only behaviour rather than failing, because
+ * `skills/` is optional for a bare graph.
+ */
+async function loadSkillSystemMessage(
+  deps: Dependencies,
+  skillId: string,
+): Promise<string | null> {
+  const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId)).catch(() => null);
+  if (manifest === null) return null;
+  const body = renderSystemMessage(manifest);
+  return body === '' ? null : body;
+}
+
 /** Builds the message the fast tier sends: blackboard, upstream summaries, steer. */
-function buildMessages(context: NodeExecutionContext): unknown[] {
+function buildMessages(context: NodeExecutionContext, skillBody: string | null): unknown[] {
   const node = context.planned.node;
-  const lines: string[] = [
-    `Skill: ${node.skillId}@${node.skillVersion}`,
-    `Node: ${node.id}`,
-  ];
+  const lines: string[] = [`Node: ${node.id}`];
+  if (skillBody === null) lines.unshift(`Skill: ${node.skillId}@${node.skillVersion}`);
 
   const blackboardEntries = Object.entries(context.blackboard.entries);
   if (blackboardEntries.length > 0) {
@@ -70,6 +89,32 @@ function buildMessages(context: NodeExecutionContext): unknown[] {
  * downstream sandbox node receives its inputs as downloadable URLs, and an in-memory
  * artifact would make it fail with "object not found" only once the *next* node starts.
  */
+/**
+ * Decides the artifact type and extension for a fast node's raw output.
+ *
+ * A model asked for JSON frequently wraps it in a ```json fence. The fence is stripped
+ * rather than stored, because the downstream node reads this file expecting JSON and a
+ * fenced body fails to parse.
+ */
+function classifyFastOutput(
+  skillId: string,
+  raw: string,
+): { text: string; type: ArtifactType; extension: string } {
+  const text = raw.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/u.exec(text);
+  const body = fenced?.[1] === undefined ? text : fenced[1].trim();
+  const looksJson = body.startsWith('{') || body.startsWith('[');
+  if (looksJson) {
+    try {
+      JSON.parse(body);
+      return { text: body, type: 'json', extension: 'json' };
+    } catch {
+      // Not JSON after all; fall through and keep it as prose.
+    }
+  }
+  return { text: body, type: 'markdown', extension: 'md' };
+}
+
 async function persistFastArtifact(
   deps: Dependencies,
   context: NodeExecutionContext,
@@ -112,21 +157,23 @@ export async function executeFastNode(
       : deps.config.llm.defaultModel;
 
   try {
+    const skillBody = await loadSkillSystemMessage(deps, node.skillId);
+    const messages = buildMessages(context, skillBody);
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
       modelRef,
-      messages: buildMessages(context),
+      messages: skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
       onDelta: async () => {},
     });
 
+    // A fast node's deliverable is whatever its skill writes. Only the generic writer
+    // produces prose; a structured skill (a note, a plan) emits JSON, and recording it as
+    // markdown would hand the next node a file whose declared type contradicts its body.
+    const output = classifyFastOutput(node.skillId, result.outputText);
     return {
       status: 'succeeded',
-      artifact: await persistFastArtifact(deps, context, {
-        text: result.outputText,
-        type: 'markdown',
-        extension: 'md',
-      }),
+      artifact: await persistFastArtifact(deps, context, output),
       usage: result.usage,
     };
   } catch (error) {
