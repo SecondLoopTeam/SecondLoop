@@ -7,6 +7,33 @@ allowedTools:
   - write_file
   - copy_file
   - generate_image
+executionTier: agentic
+inputs:
+  - slot: note
+    label: Note
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+      semanticTag: xhs-note
+      requiredFields:
+        coverPrompt: string
+outputs:
+  - slot: cover
+    label: Cover
+    required: true
+    dataType:
+      media: image
+      cardinality: single
+      mediaConstraints:
+        aspectRatio: "3:4"
+configSchema:
+  - key: mood
+    label: Mood
+    type: string
+    required: false
+    default: calm
+    description: Overall mood to fold into the prompt when the note's own wording is neutral.
 ---
 
 # Role
@@ -54,6 +81,12 @@ note; you turn its `coverPrompt` into the one image that appears in the feed.
 小红书 covers are 3:4 portrait. Ask for it in the prompt itself ("3:4 portrait, 1080x1440")
 — the image tool has no separate size parameter, so the ratio only happens if the prompt
 says so. A square or landscape image gets cropped in the feed and loses its composition.
+The output port declares the same ratio and accepts PNG or JPEG; that declaration is what
+downstream matching reads, and nothing measures the pixels, so the prompt is the only thing
+that actually produces a 3:4 image.
+
+The node's config may carry a `mood`; fold it in only when the upstream `coverPrompt` is
+neutral about mood, so the note's own wording is never overwritten.
 
 # Rules
 

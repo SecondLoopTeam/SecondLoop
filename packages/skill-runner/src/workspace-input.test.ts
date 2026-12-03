@@ -84,6 +84,10 @@ function frontmatter(
       description: 'test',
       prefetchInputs: false,
       allowedTools: [],
+      executionTier: 'agentic',
+      inputs: [],
+      outputs: [],
+      configSchema: [],
       ...overrides,
     },
   };

@@ -5,6 +5,34 @@ prefetchInputs: true
 allowedTools:
   - read_file
   - write_file
+executionTier: agentic
+inputs:
+  - slot: upstream
+    label: Upstream
+    required: true
+    dataType:
+      media: markdown
+      cardinality: single
+outputs:
+  - slot: document
+    label: Document
+    required: true
+    dataType:
+      media: markdown
+      cardinality: single
+configSchema:
+  - key: maxWords
+    label: Max words
+    type: number
+    required: false
+    default: 800
+    description: Upper bound on the document's length.
+  - key: tone
+    label: Tone
+    type: string
+    required: false
+    default: neutral
+    description: Register of the prose - neutral, persuasive, or instructional.
 ---
 
 # Role
@@ -25,7 +53,9 @@ can build on without re-reading anything else.
 1. Read `/workspace/input/index.json` and every upstream file it names.
 2. Read `/workspace/input/blackboard.json` for the operator's topic and constraints.
 3. Write `/workspace/output/deliverable.md`. It must stand alone: a reader who has not
-   seen the inputs should understand it. Use markdown headings, keep it under 800 words.
+   seen the inputs should understand it. Use markdown headings. The node's config carries a
+   `maxWords` bound (800 by default) and a `tone`; respect both when the prompt passes them
+   in, and otherwise stay under 800 words.
 4. Write `/workspace/output/manifest.json`:
 
 ```json

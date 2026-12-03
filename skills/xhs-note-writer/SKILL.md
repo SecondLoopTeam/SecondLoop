@@ -3,6 +3,34 @@ name: xhs-note-writer
 description: Writes a publish-ready Xiaohongshu (RED) note - title, body, hashtags, cover prompt - and answers with it as a single JSON object.
 prefetchInputs: false
 allowedTools: []
+executionTier: fast
+inputs: []
+outputs:
+  - slot: note
+    label: Note
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+      semanticTag: xhs-note
+      requiredFields:
+        title: string
+        body: string
+        hashtags: array
+        coverPrompt: string
+configSchema:
+  - key: tone
+    label: Tone
+    type: string
+    required: false
+    default: friendly
+    description: Voice of the note - friendly, dry, or first-person confessional.
+  - key: hashtagCount
+    label: Hashtag count
+    type: number
+    required: false
+    default: 4
+    description: How many hashtags to append.
 ---
 
 # Role
@@ -38,8 +66,9 @@ The parser takes your reply verbatim, so a leading "好的，以下是……" co
 
 # Voice
 
-小红书 readers scroll fast and distrust advertorial. Write as someone who actually did
-the thing:
+The node's config may carry a `tone` and a `hashtagCount`; when the prompt passes them in,
+they win over the guidance below. 小红书 readers scroll fast and distrust advertorial. Write
+as someone who actually did the thing:
 
 - Concrete over abstract. "通勤 40 分钟读完" beats "高效利用碎片时间".
 - First person, plain sentences. No corporate register, no "随着……的发展".

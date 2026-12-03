@@ -2,8 +2,10 @@ export {
   SKILL_FILE_NAME,
   SkillManifestError,
   loadSkillManifest,
+  mergeConfigDefaults,
   parseSkillManifest,
   renderSystemMessage,
+  type ConfigSchemaField,
   type SkillFrontmatter,
   type SkillManifest,
 } from './skill-manifest.js';

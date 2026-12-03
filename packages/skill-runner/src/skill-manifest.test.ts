@@ -1,5 +1,13 @@
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { parseSkillManifest, renderSystemMessage } from './skill-manifest.js';
+import {
+  loadSkillManifest,
+  mergeConfigDefaults,
+  parseSkillManifest,
+  renderSystemMessage,
+  type ConfigSchemaField,
+} from './skill-manifest.js';
 
 const FILE = '/workspace/skill/SKILL.md';
 
@@ -19,6 +27,10 @@ describe('parseSkillManifest', () => {
       description: 'Turns a brief into shots',
       prefetchInputs: false,
       allowedTools: [],
+      executionTier: 'agentic',
+      inputs: [],
+      outputs: [],
+      configSchema: [],
     });
     expect(parsed.body).toContain('# Role');
     expect(parsed.body).toContain('You write storyboards.');
@@ -73,6 +85,164 @@ describe('parseSkillManifest', () => {
     expect(parsed.frontmatter.description).toBe('Writes: storyboards');
   });
 
+  it('parses executionTier, ports and configSchema', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: xhs-note-writer',
+          'description: Writes a note',
+          'executionTier: fast',
+          'inputs:',
+          '  - slot: brief',
+          '    label: Brief',
+          '    required: true',
+          '    dataType:',
+          '      media: markdown',
+          '      cardinality: single',
+          '      semanticTag: xhs-note',
+          '      requiredFields:',
+          '        title: string',
+          '        hashtags: array',
+          '      mediaConstraints:',
+          '        aspectRatio: "3:4"',
+          '        mimeTypes: [image/png, image/jpeg]',
+          'outputs:',
+          '  - slot: note',
+          '    label: Note',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          'configSchema:',
+          '  - key: tone',
+          '    label: Tone',
+          '    type: string',
+          '    required: false',
+          '    default: friendly',
+          '    description: Voice of the note',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.executionTier).toBe('fast');
+    expect(parsed.frontmatter.inputs).toEqual([
+      {
+        slot: 'brief',
+        label: 'Brief',
+        required: true,
+        dataType: {
+          media: 'markdown',
+          cardinality: 'single',
+          semanticTag: 'xhs-note',
+          requiredFields: { title: 'string', hashtags: 'array' },
+          mediaConstraints: { aspectRatio: '3:4', mimeTypes: ['image/png', 'image/jpeg'] },
+        },
+      },
+    ]);
+    expect(parsed.frontmatter.outputs).toEqual([
+      {
+        slot: 'note',
+        label: 'Note',
+        required: true,
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    ]);
+    expect(parsed.frontmatter.configSchema).toEqual([
+      {
+        key: 'tone',
+        label: 'Tone',
+        type: 'string',
+        required: false,
+        default: 'friendly',
+        description: 'Voice of the note',
+      },
+    ]);
+  });
+
+  it('parses mimeTypes written as a block sequence', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: a',
+          'description: b',
+          'outputs:',
+          '  - slot: cover',
+          '    label: Cover',
+          '    required: true',
+          '    dataType:',
+          '      media: image',
+          '      cardinality: single',
+          '      mediaConstraints:',
+          '        mimeTypes:',
+          '          - image/png',
+          '          - image/jpeg',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.outputs[0]?.dataType.mediaConstraints).toEqual({
+      mimeTypes: ['image/png', 'image/jpeg'],
+    });
+  });
+
+  it('treats `[]` as an explicitly empty port list', () => {
+    const parsed = parseSkillManifest(
+      manifest('name: a\ndescription: b\ninputs: []\noutputs: []'),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.inputs).toEqual([]);
+    expect(parsed.frontmatter.outputs).toEqual([]);
+  });
+
+  it('parses every default type from the declared field type', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: a',
+          'description: b',
+          'configSchema:',
+          '  - key: tone',
+          '    label: Tone',
+          '    type: string',
+          '    required: false',
+          '    default: friendly',
+          '  - key: maxWords',
+          '    label: Max words',
+          '    type: number',
+          '    required: false',
+          '    default: 800',
+          '  - key: dense',
+          '    label: Dense',
+          '    type: boolean',
+          '    required: false',
+          '    default: false',
+          '  - key: tags',
+          '    label: Tags',
+          '    type: array',
+          '    required: false',
+          '    default: ["#a", "#b"]',
+          '  - key: palette',
+          '    label: Palette',
+          '    type: object',
+          '    required: false',
+          '    default: {"bg": "#fff"}',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.configSchema.map((field) => field.default)).toEqual([
+      'friendly',
+      800,
+      false,
+      ['#a', '#b'],
+      { bg: '#fff' },
+    ]);
+  });
+
   it('reports the file path and line for a missing frontmatter block', () => {
     expect(() => parseSkillManifest('# Role\n\nNo frontmatter here.\n', FILE)).toThrowError(
       /^\/workspace\/skill\/SKILL\.md:1: missing YAML frontmatter/,
@@ -120,6 +290,234 @@ describe('parseSkillManifest', () => {
 
     expect(() => parseSkillManifest(raw, FILE)).toThrowError(/empty list item|must be a block sequence/);
   });
+
+  it('rejects an unknown key inside a port at that key line', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'inputs:',
+        '  - slot: brief',
+        '    label: Brief',
+        '    required: true',
+        '    colour: red',
+        '    dataType:',
+        '      media: markdown',
+        '      cardinality: single',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:8: inputs entry has unknown key "colour"/,
+    );
+  });
+
+  it('rejects an illegal media kind at that line', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'outputs:',
+        '  - slot: note',
+        '    label: Note',
+        '    required: true',
+        '    dataType:',
+        '      media: pdf',
+        '      cardinality: single',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:9: outputs entry "note" dataType "media" must be one of markdown, text, json, image, audio, video, bundle, got "pdf"/,
+    );
+  });
+
+  it('rejects an illegal cardinality', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'outputs:',
+        '  - slot: note',
+        '    label: Note',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: many',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:10: outputs entry "note" dataType "cardinality" must be one of single, list, got "many"/,
+    );
+  });
+
+  it('rejects a port without a slot at the port line', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'outputs:',
+        '  - label: Note',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:5: outputs entry is missing required key "slot"/,
+    );
+  });
+
+  it('rejects a port without dataType', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'inputs:',
+        '  - slot: brief',
+        '    label: Brief',
+        '    required: true',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:5: inputs entry "brief" is missing required key "dataType"/,
+    );
+  });
+
+  it('rejects a non-boolean required on a port', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'inputs:',
+        '  - slot: brief',
+        '    label: Brief',
+        '    required: yes',
+        '    dataType:',
+        '      media: markdown',
+        '      cardinality: single',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /\/workspace\/skill\/SKILL\.md:7: inputs entry "brief" "required" must be "true" or "false", got "yes"/,
+    );
+  });
+
+  it('rejects an illegal executionTier', () => {
+    const raw = manifest(['name: a', 'description: b', 'executionTier: turbo'].join('\n'));
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:4: frontmatter key "executionTier" must be one of fast, agentic, got "turbo"/,
+    );
+  });
+
+  it('rejects a default that does not match the declared type', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'configSchema:',
+        '  - key: tone',
+        '    label: Tone',
+        '    type: number',
+        '    required: false',
+        '    default: friendly',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:9: configSchema entry "tone" default must be a finite number, got "friendly"/,
+    );
+  });
+
+  it('rejects a non-boolean default for a boolean field', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'configSchema:',
+        '  - key: dense',
+        '    label: Dense',
+        '    type: boolean',
+        '    required: false',
+        '    default: maybe',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:9: configSchema entry "dense" default must be "true" or "false", got "maybe"/,
+    );
+  });
+
+  it('rejects a non-array default for an array field', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'configSchema:',
+        '  - key: tags',
+        '    label: Tags',
+        '    type: array',
+        '    required: false',
+        '    default: {"a": 1}',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:9: configSchema entry "tags" default must be a JSON array/,
+    );
+  });
+
+  it('rejects an unknown key inside a configSchema field', () => {
+    const raw = manifest(
+      [
+        'name: a',
+        'description: b',
+        'configSchema:',
+        '  - key: tone',
+        '    label: Tone',
+        '    type: string',
+        '    required: false',
+        '    widget: slider',
+      ].join('\n'),
+    );
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:9: configSchema entry has unknown key "widget"/,
+    );
+  });
+});
+
+describe('mergeConfigDefaults', () => {
+  const fields: ConfigSchemaField[] = [
+    { key: 'tone', label: 'Tone', type: 'string', required: false, default: 'friendly' },
+    { key: 'maxWords', label: 'Max words', type: 'number', required: false, default: 800 },
+    { key: 'style', label: 'Style', type: 'string', required: false },
+  ];
+
+  it('lays the declared defaults under the overrides', () => {
+    expect(mergeConfigDefaults(fields, { tone: 'dry' })).toEqual({
+      tone: 'dry',
+      maxWords: 800,
+    });
+  });
+
+  it('keeps an override for a key the skill never declared', () => {
+    expect(mergeConfigDefaults(fields, { operatorNote: 'keep me' })).toEqual({
+      tone: 'friendly',
+      maxWords: 800,
+      operatorNote: 'keep me',
+    });
+  });
+
+  it('skips a field that declares no default', () => {
+    expect(mergeConfigDefaults(fields, {})).not.toHaveProperty('style');
+  });
 });
 
 describe('renderSystemMessage', () => {
@@ -133,5 +531,112 @@ describe('renderSystemMessage', () => {
 
     expect(systemMessage).toBe('## Steps\n\n1. Read the brief\n\n### Detail');
     expect(systemMessage).not.toContain('name:');
+  });
+});
+
+describe('the checked-in skill packages', () => {
+  const skillsRoot = fileURLToPath(new URL('../../../skills/', import.meta.url));
+
+  it('parses xhs-note-writer as a fast tier step that answers with a note object', async () => {
+    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'xhs-note-writer'));
+
+    expect(frontmatter.executionTier).toBe('fast');
+    expect(frontmatter.inputs).toEqual([]);
+    expect(frontmatter.outputs).toEqual([
+      {
+        slot: 'note',
+        label: 'Note',
+        required: true,
+        dataType: {
+          media: 'json',
+          cardinality: 'single',
+          semanticTag: 'xhs-note',
+          requiredFields: {
+            title: 'string',
+            body: 'string',
+            hashtags: 'array',
+            coverPrompt: 'string',
+          },
+        },
+      },
+    ]);
+    expect(frontmatter.configSchema).toContainEqual(
+      expect.objectContaining({ key: 'tone', type: 'string', default: 'friendly' }),
+    );
+  });
+
+  it('parses xhs-cover-maker as a 3:4 cover renderer fed by a note', async () => {
+    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'xhs-cover-maker'));
+
+    expect(frontmatter.executionTier).toBe('agentic');
+    expect(frontmatter.inputs).toEqual([
+      {
+        slot: 'note',
+        label: 'Note',
+        required: true,
+        dataType: {
+          media: 'json',
+          cardinality: 'single',
+          semanticTag: 'xhs-note',
+          requiredFields: { coverPrompt: 'string' },
+        },
+      },
+    ]);
+    expect(frontmatter.outputs).toEqual([
+      {
+        slot: 'cover',
+        label: 'Cover',
+        required: true,
+        dataType: {
+          media: 'image',
+          cardinality: 'single',
+          mediaConstraints: { aspectRatio: '3:4' },
+        },
+      },
+    ]);
+  });
+
+  it('parses image-card-maker as markdown in, image out', async () => {
+    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'image-card-maker'));
+
+    expect(frontmatter.executionTier).toBe('agentic');
+    expect(frontmatter.inputs).toEqual([
+      {
+        slot: 'source',
+        label: 'Source',
+        required: true,
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    ]);
+    expect(frontmatter.outputs).toEqual([
+      {
+        slot: 'card',
+        label: 'Card',
+        required: true,
+        dataType: { media: 'image', cardinality: 'single' },
+      },
+    ]);
+  });
+
+  it('parses text-brief-writer as markdown in, markdown out', async () => {
+    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'text-brief-writer'));
+
+    expect(frontmatter.executionTier).toBe('agentic');
+    expect(frontmatter.inputs).toEqual([
+      {
+        slot: 'upstream',
+        label: 'Upstream',
+        required: true,
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    ]);
+    expect(frontmatter.outputs).toEqual([
+      {
+        slot: 'document',
+        label: 'Document',
+        required: true,
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    ]);
   });
 });
