@@ -442,15 +442,23 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     );
     const answered = approvalRows.some((entry) => entry.nodeId === node.id);
 
+    // State is derived from the event log, which is the record the interpreter actually
+    // writes. `node_executions` is a cache-fill table nothing populates per run, so
+    // reading it alone reported every node as `queued` even after the run succeeded.
+    const state = execution?.state ?? stateFromEvents(events, node.id, awaiting, answered);
+    const attemptForNode =
+      execution?.attempt ??
+      events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
+
     return {
       nodeId: node.id,
-      state: (execution?.state ?? 'queued') as RunNodeState,
-      attempt: execution?.attempt ?? 0,
+      state: state as RunNodeState,
+      attempt: attemptForNode,
       ...(artifacts[0] === undefined ? {} : { artifact: artifacts[0] }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
-              attempt: execution?.attempt ?? 1,
+              attempt: attemptForNode || 1,
               // The `branch` edges out of this node name exactly the candidates the
               // operator is allowed to pick between.
               branchCandidates: graph.edges
@@ -473,4 +481,39 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     nodes,
     lastSeq,
   };
+}
+
+/**
+ * Reconstruct a node's lifecycle state from its stream events.
+ *
+ * The last phase-defining event wins: a node that started and then failed is `failed`,
+ * not `running`. `checkpoint_waiting` means `waiting_approval` until a matching decision
+ * exists. A node with no events never ran, which is what `queued` means.
+ */
+export function stateFromEvents(
+  events: CanvasStreamEvent[],
+  nodeId: string,
+  awaiting: boolean,
+  answered: boolean,
+): string {
+  const own = events.filter((event) => event.nodeId === nodeId);
+  const last = own[own.length - 1];
+  if (last === undefined) return 'queued';
+  switch (last.kind) {
+    case 'artifact_ready':
+      return 'succeeded';
+    case 'node_failed':
+      return last.payload?.['reason'] === 'rejected' ? 'aborted' : 'failed';
+    case 'node_aborted':
+      return 'aborted';
+    case 'checkpoint_waiting':
+      return awaiting && !answered ? 'waiting_approval' : 'succeeded';
+    case 'node_started':
+      return 'running';
+    case 'node_queued':
+      return 'queued';
+    default:
+      // assistant_delta / tool_* mean the node is mid-flight.
+      return 'running';
+  }
 }
