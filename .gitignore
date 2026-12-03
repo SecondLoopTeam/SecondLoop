@@ -8,3 +8,6 @@ docs/
 
 # Local secrets; see docker/.env.example.
 .env
+
+# Runtime state: sandbox workdirs, uploaded artifacts, local storage.
+.secondloop/

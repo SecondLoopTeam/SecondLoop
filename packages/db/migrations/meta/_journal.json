@@ -15,6 +15,13 @@
       "when": 1796206868852,
       "tag": "0001_sandbox_results",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796210000000,
+      "tag": "0002_workbench_drafts",
+      "breakpoints": true
     }
   ]
 }

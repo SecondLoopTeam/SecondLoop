@@ -1,0 +1,36 @@
+{
+  "name": "@secondloop/selfhost-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "build": "tsc --noEmit -p tsconfig.json",
+    "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.js --external:hono --external:@hono/* --external:inngest --external:postgres --external:drizzle-orm"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@secondloop/adapters-selfhost": "workspace:*",
+    "@secondloop/core": "workspace:*",
+    "@secondloop/db": "workspace:*",
+    "@secondloop/skill-runner": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.23",
+    "inngest": "4.27.0",
+    "postgres": "4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "esbuild": "0.28.0"
+  }
+}

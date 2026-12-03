@@ -76,6 +76,18 @@ export interface RunGraphParams {
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
   /** Per-node loop iteration counters, resolved by the caller across attempts. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
+  /**
+   * A `branch_select` taken before this invocation started (e.g. a decision the operator
+   * made while the run was suspended across a restart). A decision taken *during* this
+   * invocation supersedes it.
+   */
+  selectedBranchNodeId?: string;
+  /**
+   * Highest `seq` already published for this run. A resumed run must continue numbering:
+   * `canvas_events` is keyed by (runId, seq), so reusing a value silently drops the new
+   * event and the canvas never sees it.
+   */
+  startSeq?: number;
 }
 
 export interface RunGraphResult {
@@ -134,7 +146,7 @@ export class GraphInterpreter {
       modelCalls: 0,
     };
 
-    let seq = 0;
+    let seq = params.startSeq ?? 0;
     const emit = async (
       nodeId: string,
       attempt: number,
@@ -154,27 +166,33 @@ export class GraphInterpreter {
       await this.deps.eventBus.publish(runId, event);
     };
 
-    const plan = planExecution({
-      graph,
-      blackboardContentHash: contentHash,
-      artifactsByNode,
-      ...(params.startNodeIds ? { startNodeIds: params.startNodeIds } : {}),
-      ...(params.revisionInstructionsByNode
-        ? { revisionInstructionsByNode: params.revisionInstructionsByNode }
-        : {}),
-      ...(params.loopIterationsByNode
-        ? { loopIterationsByNode: params.loopIterationsByNode }
-        : {}),
-    });
+    // The plan is rebuilt before every wave, for two reasons that both come from the
+    // same fact: a node's fan-in only exists once its predecessors have produced
+    // artifacts. Rebuilding is cheap and safe — wave layering depends only on the graph,
+    // and the artifact map grows monotonically, so a node that has not run yet always
+    // resolves to the same `inputHash`.
+    let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    const buildPlan = (selection: string | null): ExecutionPlan =>
+      planExecution({
+        graph,
+        blackboardContentHash: contentHash,
+        artifactsByNode,
+        ...(params.startNodeIds ? { startNodeIds: params.startNodeIds } : {}),
+        ...(selection === null ? {} : { selectedBranchNodeId: selection }),
+        ...(params.revisionInstructionsByNode
+          ? { revisionInstructionsByNode: params.revisionInstructionsByNode }
+          : {}),
+        ...(params.loopIterationsByNode
+          ? { loopIterationsByNode: params.loopIterationsByNode }
+          : {}),
+      });
 
-    for (const wave of plan.waves) {
-      for (const planned of wave.nodes) {
-        await emit(planned.node.id, 1, 'node_queued', { wave: wave.index });
-      }
-    }
+    /** Nodes already entered. A rebuild must never re-enter one. */
+    const attempted = new Set<string>();
 
-    const runOne = async (planned: PlannedNode, attempt: number): Promise<void> => {
+    const runOne = async (planned: PlannedNode, attempt: number): Promise<ApprovalPayload | null> => {
       const nodeId = planned.node.id;
+      attempted.add(nodeId);
 
       // The cache check is async, so it cannot happen during planning. A hit still
       // registers its artifact for downstream fan-in but must not re-run — this is
@@ -190,7 +208,7 @@ export class GraphInterpreter {
           artifactId: cached.artifactId,
           fromCache: true,
         });
-        return;
+        return null;
       }
 
       await emit(nodeId, attempt, 'node_started', { inputHash: planned.inputHash });
@@ -214,38 +232,73 @@ export class GraphInterpreter {
           fromCache: false,
         });
 
-        if (planned.node.checkpointAfter) {
-          await emit(nodeId, attempt, 'checkpoint_waiting', {});
-          const decision = await params.requestApproval?.({
-            runId,
+        if (!planned.node.checkpointAfter) return null;
+
+        await emit(nodeId, attempt, 'checkpoint_waiting', {});
+        const decision = await params.requestApproval?.({
+          runId,
+          nodeId,
+          attempt,
+          planned,
+        });
+        // `null` means nobody is attached; treat it as approval rather than hang.
+        if (decision && decision.decision === 'reject') {
+          errors.push({
             nodeId,
-            attempt,
-            planned,
+            error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
           });
-          // `null` means nobody is attached; treat it as approval rather than hang.
-          if (decision && decision.decision === 'reject') {
-            errors.push({
-              nodeId,
-              error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
-            });
-            await emit(nodeId, attempt, 'node_failed', { reason: 'rejected' });
-          }
+          await emit(nodeId, attempt, 'node_failed', { reason: 'rejected' });
         }
-        return;
+        return decision ?? null;
       }
 
       errors.push({ nodeId, error: outcome.error });
       const kind: CanvasStreamEventKind =
         outcome.status === 'aborted' ? 'node_aborted' : 'node_failed';
       await emit(nodeId, attempt, kind, { error: outcome.error });
+      return null;
     };
 
     const runWave = async (nodes: readonly PlannedNode[], attempt: number): Promise<void> => {
       await Promise.all(nodes.map((planned) => runOne(planned, attempt)));
     };
 
-    for (const wave of plan.waves) {
-      await runWave(wave.nodes, 1);
+    let plan = buildPlan(selectedBranchNodeId);
+    for (let waveIndex = 0; ; waveIndex += 1) {
+      const wave = plan.waves[waveIndex];
+      if (wave === undefined) break;
+
+      const pending = wave.nodes.filter((planned) => !attempted.has(planned.node.id));
+      if (pending.length === 0) continue;
+
+      for (const planned of pending) {
+        await emit(planned.node.id, 1, 'node_queued', { wave: wave.index });
+      }
+
+      // A checkpoint gates the rest of its own wave. Running the whole wave in parallel
+      // would start the siblings before the human answered, and a `branch_select` could
+      // then no longer stop work it was supposed to prune.
+      const checkpoints = pending.filter((planned) => planned.node.checkpointAfter);
+      const rest = pending.filter((planned) => !planned.node.checkpointAfter);
+
+      for (const planned of checkpoints) {
+        const decision = await runOne(planned, 1);
+        if (isBranchSelection(decision)) selectedBranchNodeId = decision.selectedBranchNodeId;
+      }
+
+      if (checkpoints.length > 0) {
+        // The decision may have cut part of this wave; `attempted` keeps the survivors
+        // from running twice.
+        plan = buildPlan(selectedBranchNodeId);
+        const survivors = rest.filter((planned) => !attempted.has(planned.node.id));
+        await runWave(survivors, 1);
+        plan = buildPlan(selectedBranchNodeId);
+        waveIndex -= 1;
+        continue;
+      }
+
+      await runWave(rest, 1);
+      plan = buildPlan(selectedBranchNodeId);
     }
 
     // Bounded quality loops run *after* the first pass so the terminating condition
@@ -389,4 +442,14 @@ function collectSubtree(graph: GraphIR, root: string): string[] {
     for (const target of outgoing.get(current) ?? []) queue.push(target);
   }
   return [...seen];
+}
+
+function isBranchSelection(
+  decision: ApprovalPayload | null,
+): decision is ApprovalPayload & { selectedBranchNodeId: string } {
+  return (
+    decision !== null &&
+    decision.decision === 'branch_select' &&
+    typeof decision.selectedBranchNodeId === 'string'
+  );
 }

@@ -169,3 +169,22 @@ export const sandboxResults = pgTable(
     index('sandbox_results_run_idx').on(table.runId),
   ],
 );
+
+/**
+ * The editable canvas draft, one row per workspace.
+ *
+ * Separate from `runs` on purpose: a run freezes its graph and blackboard snapshot at
+ * trigger time, and an operator editing the canvas while a run is suspended at an
+ * approval must not be able to mutate what that run will resume with. `revision` is a
+ * compare-and-set token — a save carrying a stale revision is rejected instead of
+ * silently overwriting an edit that landed in another tab.
+ */
+export const workbenchDrafts = pgTable('workbench_drafts', {
+  workspaceId: text('workspace_id').primaryKey(),
+  graph: jsonb('graph').notNull(),
+  blackboard: jsonb('blackboard').notNull(),
+  /** Canvas card positions. Not part of `GraphIR`: layout is not orchestration. */
+  positions: jsonb('positions').notNull().default({}),
+  revision: integer('revision').notNull().default(1),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});

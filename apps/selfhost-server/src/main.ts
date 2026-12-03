@@ -1,0 +1,133 @@
+import { serve } from '@hono/node-server';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { serve as inngestServe } from 'inngest/hono';
+import { loadConfig } from './config.js';
+import { createDependencies } from './deps.js';
+import { createApiRoutes } from './routes.js';
+import { createRunFunction } from './run-function.js';
+
+/**
+ * The self-hosted control plane: one Node process serving the workbench, the API, the
+ * model proxy and the Inngest endpoint.
+ *
+ * They live in one process because they share the same secrets and the same database
+ * handle, and splitting them would mean three deployments to keep in step for no
+ * isolation the single-operator case needs.
+ */
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const deps = await createDependencies(config);
+
+  const runFunction = createRunFunction(deps);
+
+  const app = new Hono();
+
+  // The canvas is served from this origin, so CORS is only for the `pnpm dev` case where
+  // the browser runs on Vite's port. Credentials are allowed but no wildcard: the
+  // operator token is a bearer header, and `*` with credentials is rejected by browsers.
+  app.use(
+    '/api/*',
+    cors({
+      origin: (origin) => origin ?? 'http://127.0.0.1:5173',
+      credentials: true,
+      allowHeaders: ['authorization', 'content-type'],
+      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    }),
+  );
+
+  /**
+   * The model proxy. A sandbox presents its short-lived job token and the gateway
+   * exchanges it for real upstream traffic, enforcing the node's token budget on the way
+   * through. The real API key never enters a container.
+   */
+  app.post('/api/llm/proxy', async (c) =>
+    (deps.llmGateway as unknown as { handleProxyRequest(request: Request): Promise<Response> })
+      .handleProxyRequest(c.req.raw),
+  );
+
+  /** Image egress for the same job token; see `handleImageRequest`. */
+  app.post('/api/llm/proxy/images', async (c) =>
+    (deps.llmGateway as unknown as { handleImageRequest(request: Request): Promise<Response> })
+      .handleImageRequest(c.req.raw),
+  );
+
+  app.route('/api', createApiRoutes(deps));
+
+  // `serveOrigin` is what inngest stores as this app's callback base. Without it the SDK
+  // derives the origin from the incoming register request's Host header, which in a
+  // containerised stack is `localhost:3080` from inngest's own point of view — every
+  // step then fails with "connection refused" while the event still looks delivered.
+  app.use(
+    '/inngest',
+    inngestServe({
+      client: deps.inngest,
+      functions: [runFunction],
+      serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
+    }),
+  );
+  app.get('/inngest', (c) => c.text('secondloop inngest endpoint'));
+
+  // Signed storage URLs: the canvas loads artifacts straight from here, so this must be
+  // served before the SPA fallback or every image would return index.html.
+  app.get('/storage/*', async (c) => deps.storage.handleHttpRequest(c.req.raw));
+
+  app.get('/healthz', (c) => c.json({ ok: true }));
+
+  /**
+   * The SPA shell, with the operator token injected.
+   *
+   * Registered *before* `serveStatic`, because that middleware also matches `/` and
+   * would otherwise serve the built `index.html` verbatim — leaving every API call
+   * unauthorized with no way forward in the browser.
+   *
+   * Self-hosted has one operator and the token *is* the deployment secret, so the page
+   * that the operator already loaded over their own origin is the right place to hand it
+   * over: no login form, and nothing to paste.
+   */
+  app.get('*', async (c, next) => {
+    // The shell only: a path with a file extension is a built asset and must be served by
+    // `serveStatic` below, or the JS bundle would be answered with HTML. `next()` is
+    // required here — returning a 404 ends the chain instead of falling through.
+    if (c.req.path.includes('.')) {
+      await next();
+      return;
+    }
+
+    const shell = await readFile(join(config.webRoot, 'index.html'), 'utf8').catch(() => null);
+    if (shell === null) {
+      await next();
+      return;
+    }
+    const injected = shell.replace(
+      '</head>',
+      `<script>globalThis.__SECONDLOOP_TOKEN__=${JSON.stringify(config.signingSecret)};</script></head>`,
+    );
+    return c.html(injected);
+  });
+
+  // Static assets last: `serveStatic` matches every path, so anything registered after it
+  // is unreachable.
+  app.use('/*', serveStatic({ root: config.webRoot }));
+
+  const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
+    console.log(`secondloop control plane listening on http://127.0.0.1:${info.port}`);
+  });
+
+  const shutdown = async (signal: string): Promise<void> => {
+    console.log(`received ${signal}, shutting down`);
+    server.close();
+    await deps.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exit(1);
+});

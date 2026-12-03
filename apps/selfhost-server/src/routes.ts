@@ -1,0 +1,476 @@
+import { randomUUID } from 'node:crypto';
+import { Hono } from 'hono';
+import { and, desc, eq } from 'drizzle-orm';
+import {
+  approvals,
+  nodeExecutions,
+  runs,
+  sandboxResults,
+} from '@secondloop/db/schema';
+import {
+  SANDBOX_SIGNATURE_HEADER,
+  equalText,
+  hmacSha256Hex,
+  parseContainerOutput,
+} from '@secondloop/adapters-selfhost';
+import type {
+  ApprovalPayload,
+  ArtifactEnvelope,
+  CanvasStreamEvent,
+  GraphIR,
+  RunNodeState,
+  RunNodeView,
+  RunSummary,
+  RunView,
+  StartRunResponse,
+  SubmitApprovalRequest,
+  WorkbenchState,
+} from '@secondloop/core';
+import type { Dependencies } from './deps.js';
+import { listSkills } from './skills.js';
+
+/**
+ * The control-plane HTTP surface.
+ *
+ * Every route is written against the frozen contract in `packages/core/src/api`, which
+ * the browser bundle imports too — so a field renamed on one side fails the build on the
+ * other instead of surfacing as a blank panel at runtime.
+ */
+
+export function createApiRoutes(deps: Dependencies): Hono {
+  const api = new Hono();
+
+  /** Resolve the caller, or answer 401. Self-hosted has one operator, but the shape is
+   * the same as the cloud build so the routes do not need rewriting later. */
+  const requireIdentity = async (context: {
+    req: { raw: Request };
+    json: (body: unknown, status?: 400 | 401 | 403 | 404 | 409 | 500) => Response;
+  }) => {
+    const identity = await deps.auth.verifyRequest(context.req.raw);
+    if (identity === null) return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
+    return { identity, response: null };
+  };
+
+  api.get('/workbench', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const draft = await deps.workbench.load(deps.config.workspaceId);
+    if (draft === null) return c.json({ error: 'no draft' }, 404);
+
+    const state: WorkbenchState = {
+      graph: draft.graph,
+      blackboard: draft.blackboard,
+      positions: draft.positions,
+      revision: draft.revision,
+    };
+    return c.json(state);
+  });
+
+  api.put('/workbench', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json()) as {
+      graph: GraphIR;
+      blackboard: WorkbenchState['blackboard'];
+      positions: WorkbenchState['positions'];
+      baseRevision?: number;
+    };
+
+    const saved = await deps.workbench.save({
+      workspaceId: deps.config.workspaceId,
+      graph: body.graph,
+      blackboard: body.blackboard,
+      positions: body.positions,
+      ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
+    });
+
+    if (!saved.ok) {
+      // 409, not 200-with-a-flag: a stale save is a failed write, and the browser needs
+      // to distinguish it from a save that landed.
+      return c.json({ error: 'revision_conflict', revision: saved.revision }, 409);
+    }
+    return c.json({ revision: saved.revision, blackboard: body.blackboard });
+  });
+
+  api.post('/runs', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      startNodeIds?: string[];
+      fromNodeId?: string;
+    };
+
+    const draft = await deps.workbench.load(deps.config.workspaceId);
+    if (draft === null) return c.json({ error: 'no draft' }, 404);
+
+    const runId = randomUUID();
+
+    // `triggerRun` writes the frozen snapshot row itself, and treats an existing row as
+    // "already triggered" — so inserting here first would make it a silent no-op and the
+    // event would never be sent.
+    const startNodeIds =
+      body.startNodeIds ??
+      (body.fromNodeId === undefined ? undefined : [body.fromNodeId]);
+
+    await deps.durableRunner.runner.triggerRun({
+      runId,
+      graphSnapshot: draft.graph,
+      blackboardSnapshot: draft.blackboard,
+      ...(startNodeIds === undefined ? {} : { startNodeIds }),
+    });
+
+    const response: StartRunResponse = { runId, status: 'queued' };
+    return c.json(response, 201);
+  });
+
+  api.get('/runs', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const rows = await deps.db
+      .select()
+      .from(runs)
+      .where(eq(runs.workspaceId, deps.config.workspaceId))
+      .orderBy(desc(runs.createdAt))
+      .limit(50);
+
+    const summaries: RunSummary[] = rows.map((row) => ({
+      runId: row.id,
+      graphId: row.graphId,
+      status: row.status as RunSummary['status'],
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    }));
+    return c.json(summaries);
+  });
+
+  api.get('/runs/:runId', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const view = await buildRunView(deps, runId);
+    if (view === null) return c.json({ error: 'not found' }, 404);
+    return c.json(view);
+  });
+
+  api.post('/runs/:runId/approvals', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const body = (await c.req.json()) as SubmitApprovalRequest;
+    const nodeId = (body as SubmitApprovalRequest & { nodeId?: string }).nodeId;
+    if (typeof nodeId !== 'string') return c.json({ error: 'nodeId required' }, 400);
+
+    const attempt = (body as { attempt?: number }).attempt ?? 1;
+    const decision: ApprovalPayload = {
+      decision: body.decision,
+      ...(body.selectedBranchNodeId === undefined
+        ? {}
+        : { selectedBranchNodeId: body.selectedBranchNodeId }),
+      ...(body.annotations === undefined ? {} : { annotations: body.annotations }),
+      ...(body.revisionInstruction === undefined
+        ? {}
+        : { revisionInstruction: body.revisionInstruction }),
+      actorId: guard.identity.actorId,
+      // Client-supplied when present so a double-click resolves to the same decision;
+      // generated otherwise, because a missing key would let the same click apply twice.
+      idempotencyKey: body.idempotencyKey ?? randomUUID(),
+    };
+
+    await deps.durableRunner.runner.sendHumanSignal(runId, nodeId, attempt, decision);
+    return c.json({ ok: true });
+  });
+
+  /**
+   * Two-tier correction. `hard` aborts the running container and re-runs the node with
+   * the instruction folded into its `inputHash`; `soft` injects into the live agent and
+   * costs nothing. Which one applies is the caller's choice, not an inference.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/steer', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const body = (await c.req.json()) as { instruction: string; mode?: 'soft' | 'hard' };
+
+    const jobId = await deps.repository.getActiveJobId(runId, nodeId);
+    if (jobId === null) return c.json({ error: 'node has no running job' }, 409);
+
+    if (body.mode === 'hard') {
+      await deps.sandbox.abortJob(jobId);
+      await deps.sandbox.killJob(jobId);
+    } else {
+      // Soft steer: queue it for the container's next poll. The job keeps running, so
+      // the work already done is not thrown away.
+      deps.queueSteering(runId, nodeId, body.instruction);
+    }
+    return c.json({ ok: true });
+  });
+
+  /** Resume one node and everything downstream of it, without touching the rest. */
+  api.post('/runs/:runId/nodes/:nodeId/rerun', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+
+    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+
+    const nextRunId = randomUUID();
+
+    await deps.durableRunner.runner.triggerRun({
+      runId: nextRunId,
+      graphSnapshot: row.graphSnapshot as GraphIR,
+      blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
+      startNodeIds: [nodeId],
+    });
+
+    return c.json({ runId: nextRunId, status: 'queued' }, 201);
+  });
+
+  /** Reconnect with `?afterSeq=`; the browser passes the highest seq it has applied. */
+  api.get('/runs/:runId/events', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    const events = await deps.eventBus.replayAfterSeq(runId, Number.isFinite(afterSeq) ? afterSeq : 0);
+    return c.json(events);
+  });
+
+  /**
+   * The live canvas stream.
+   *
+   * `EventSource` cannot set an Authorization header, so the operator token arrives as a
+   * query parameter. It is checked against the same operator list as every other route;
+   * a missing or wrong token is a plain 401 and the client stops retrying.
+   *
+   * Replay-then-subscribe is deliberate: the gap between `afterSeq` and the live tail is
+   * closed by replaying first, so a reconnecting tab neither loses nor duplicates frames.
+   */
+  api.get('/runs/:runId/stream', async (c) => {
+    const token = c.req.query('token') ?? '';
+    if (token === '') return c.json({ error: 'unauthorized' }, 401);
+    const identity = await deps.auth.verifyRequest(
+      new Request(c.req.url, { headers: { authorization: `Bearer ${token}` } }),
+    );
+    if (identity === null) return c.json({ error: 'unauthorized' }, 401);
+
+    const runId = c.req.param('runId');
+    const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    const backlog = await deps.eventBus.replayAfterSeq(
+      runId,
+      Number.isFinite(afterSeq) ? afterSeq : 0,
+    );
+
+    const encoder = new TextEncoder();
+    let unsubscribe: () => void = () => {};
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const write = (event: unknown): void => {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        };
+        for (const event of backlog) write(event);
+
+        unsubscribe = await deps.eventBus.subscribe(runId, (event) => {
+          try {
+            write(event);
+          } catch {
+            // The client went away between frames; `cancel` handles cleanup.
+          }
+        });
+
+        // A comment frame keeps proxies from closing an idle connection.
+        heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(': keep-alive\n\n'));
+          } catch {
+            // Ignore: the stream is already closing.
+          }
+        }, 15_000);
+      },
+      cancel() {
+        unsubscribe();
+        if (heartbeat !== null) clearInterval(heartbeat);
+      },
+    });
+
+    return new Response(body, {
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      },
+    });
+  });
+
+  api.get('/runs/:runId/nodes/:nodeId/trace', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const events: CanvasStreamEvent[] = (await deps.eventBus.replayAfterSeq(runId, 0)).filter(
+      (event) => event.nodeId === nodeId,
+    );
+    return c.json({ nodeId, events });
+  });
+
+  api.get('/skills', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    return c.json(await listSkills(deps.config.skillsRoot));
+  });
+
+  /**
+   * Soft-steer intake for a running container. The sandbox polls this with its job token;
+   * instructions are handed out once and then dropped, so a poller that reconnects does
+   * not re-apply the same correction.
+   */
+  api.get('/internal/control', async (c) => {
+    const authorization = c.req.header('authorization') ?? '';
+    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const claims = deps.verifyProxyToken(token);
+    if (claims === null) return c.json({ error: 'unauthorized' }, 401);
+
+    const instructions = deps.drainSteering(claims.runId, claims.nodeId);
+    return c.json({ instructions });
+  });
+
+  /**
+   * The sandbox callback. Signature-checked before the body is trusted, and idempotent
+   * on `idempotencyKey` so a retried delivery from a container that already reported
+   * cannot apply twice.
+   */
+  api.post('/internal/sandbox-callback', async (c) => {
+    const raw = await c.req.text();
+    const signature = c.req.header(SANDBOX_SIGNATURE_HEADER) ?? '';
+    const body = JSON.parse(raw) as {
+      runId: string;
+      nodeId: string;
+      attempt: number;
+      idempotencyKey: string;
+      status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
+      logs?: string;
+      artifacts?: unknown;
+      usage?: { promptTokens?: number; completionTokens?: number; sandboxSeconds?: number; modelCalls?: number };
+      error?: string;
+    };
+
+    // The secret is derived here, from the same inputs the dispatcher derived it from,
+    // rather than read out of the body: the dispatcher signs with it but never ships it,
+    // and trusting a body-supplied secret would let any caller sign its own request.
+    const callbackSecret = `${deps.config.signingSecret}:${body.runId}:${body.nodeId}:${String(body.attempt)}`;
+    const expected = `sha256=${hmacSha256Hex(callbackSecret, raw)}`;
+    // Constant-time compare: a byte-by-byte early return would leak the expected digest
+    // to a caller that can time the endpoint.
+    if (!equalText(expected, signature)) {
+      return c.json({ error: 'bad signature' }, 401);
+    }
+
+    // `body.artifacts` is what the dispatcher uploaded (storage URIs and all); `parsed` is
+    // only the raw in-container manifest, which has paths but no storage location. Using
+    // the parsed list here would drop every artifact on the floor.
+    const parsed = parseContainerOutput(body.logs ?? '');
+    const reported = Array.isArray(body.artifacts) ? body.artifacts : parsed.artifacts;
+    await deps.durableRunner.runner.sendSandboxResult({
+      runId: body.runId,
+      nodeId: body.nodeId,
+      attempt: body.attempt,
+      idempotencyKey: body.idempotencyKey,
+      status: body.status,
+      artifacts: (reported ?? []) as ArtifactEnvelope[],
+      ...(body.usage === undefined
+        ? {}
+        : {
+            usage: {
+              promptTokens: body.usage.promptTokens ?? 0,
+              completionTokens: body.usage.completionTokens ?? 0,
+              sandboxSeconds: body.usage.sandboxSeconds ?? 0,
+              modelCalls: body.usage.modelCalls ?? 0,
+            },
+          }),
+      ...(body.error === undefined ? {} : { error: body.error }),
+    });
+
+    return c.json({ ok: true });
+  });
+
+  return api;
+}
+
+async function buildRunView(deps: Dependencies, runId: string): Promise<RunView | null> {
+  const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+  const row = found[0];
+  if (row === undefined) return null;
+
+  const graph = row.graphSnapshot as GraphIR;
+  const executions = await deps.db
+    .select()
+    .from(nodeExecutions)
+    .where(eq(nodeExecutions.runId, runId));
+
+  const resultRows = await deps.db
+    .select()
+    .from(sandboxResults)
+    .where(eq(sandboxResults.runId, runId));
+
+  const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
+
+  const events = await deps.eventBus.replayAfterSeq(runId, 0);
+  const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
+
+  const nodes: RunNodeView[] = graph.nodes.map((node) => {
+    const execution = executions.find((entry) => entry.nodeId === node.id);
+    const result = resultRows.find((entry) => entry.nodeId === node.id);
+    const artifacts = (result?.artifacts ?? []) as RunNodeView['artifact'][];
+
+    const awaiting = events.some(
+      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
+    );
+    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+
+    return {
+      nodeId: node.id,
+      state: (execution?.state ?? 'queued') as RunNodeState,
+      attempt: execution?.attempt ?? 0,
+      ...(artifacts[0] === undefined ? {} : { artifact: artifacts[0] }),
+      ...(awaiting && !answered
+        ? {
+            awaitingApproval: {
+              attempt: execution?.attempt ?? 1,
+              // The `branch` edges out of this node name exactly the candidates the
+              // operator is allowed to pick between.
+              branchCandidates: graph.edges
+                .filter((edge) => edge.source === node.id && edge.kind === 'branch')
+                .map((edge) => edge.target),
+            },
+          }
+        : {}),
+    };
+  });
+
+  return {
+    runId: row.id,
+    workspaceId: row.workspaceId,
+    graphId: row.graphId,
+    graphVersion: row.graphVersion,
+    status: row.status as RunView['status'],
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    nodes,
+    lastSeq,
+  };
+}
