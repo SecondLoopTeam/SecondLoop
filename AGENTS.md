@@ -1,1 +1,17 @@
 - Use orbstack for local docker/docker-compose development.
+
+## Local development
+
+- `pixi run dev-local` brings up the whole local environment: the Postgres and Inngest
+  containers (reused if already running), the control plane on 3099, and Vite on 5174.
+  Open <http://127.0.0.1:5174>. Requires `docker/.env`; copy `docker/.env.example`.
+- Editing code needs no rebuild step: esbuild re-bundles the API in ~90ms and `node
+  --watch` restarts it, and Vite serves the SPA with HMR.
+- Ports are overridable via `SECONDLOOP_DEV_API_PORT` / `SECONDLOOP_DEV_WEB_PORT`, which
+  matters because 3080 is commonly occupied by something else.
+- In a linked worktree, run it from the worktree root. Dependencies come from
+  `pixi run setup` (part of `dev-local`): pnpm hard-links them from the global store in
+  about ten seconds, so a worktree needs no copy of the main checkout's `node_modules`.
+  Copy `docker/.env` into the worktree once, or the shared secrets are missing.
+- Running it while an environment is already up reports the URL instead of starting a
+  second stack.
