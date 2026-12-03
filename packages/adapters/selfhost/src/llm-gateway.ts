@@ -32,7 +32,15 @@ export interface SandboxProxyTokenClaims {
 }
 
 export interface SelfhostLlmGatewayOptions {
-  llm: LlmConfig;
+  /**
+   * Text config, plus the image channel.
+   *
+   * `imageModel` is a hint only: the magpie image endpoint picks the model, and passing a
+   * `group/...` id there is rejected as "model not found". `imageEndpoint` is the MCP URL
+   * that actually draws; the OpenAI-compatible `images/generations` path on the chat
+   * gateway has no image model routed at all.
+   */
+  llm: LlmConfig & { imageModel?: string; imageEndpoint?: string };
   /** Root secret; the proxy-token subkey is derived from it. */
   signingSecret: string;
   /** Lifetime of a proxy token. A sandbox job outliving it simply fails its next call. */
@@ -49,6 +57,11 @@ export interface SelfhostLlmGateway extends LlmGatewayPort {
    * `packages/skill-runner/src/proxy-stream.ts` parses: `data: {delta|done|usage|error}`.
    */
   handleProxyRequest(request: Request): Promise<Response>;
+  /**
+   * Control-plane entry for image generation. Same token check and budget as the text
+   * proxy: a Skill reaches images through this process, never with a provider key.
+   */
+  handleImageRequest(request: Request): Promise<Response>;
 }
 
 const TOKEN_PREFIX = 'slpx';
@@ -161,6 +174,7 @@ export function createSelfhostLlmGateway(
       const body = (await request.json().catch(() => null)) as {
         modelRef?: unknown;
         messages?: unknown;
+        tools?: unknown;
       } | null;
       if (body === null || !Array.isArray(body.messages)) {
         return new Response('bad request', { status: 400 });
@@ -176,6 +190,8 @@ export function createSelfhostLlmGateway(
         body: JSON.stringify({
           model: modelRef || options.llm.defaultModel,
           messages: body.messages,
+          // Forwarded only when present: some providers reject an empty `tools` array.
+          ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: claims.budget.maxTokens,
@@ -194,9 +210,17 @@ export function createSelfhostLlmGateway(
         let completionTokens = 0;
         let promptTokens = 0;
         let sawUsage = false;
+        let sawToolCalls = false;
         for await (const chunk of readOpenAiSse(upstream.body as ReadableStream<Uint8Array>)) {
           if (chunk.delta !== '') {
             yield { delta: chunk.delta };
+          }
+          if (chunk.toolCalls !== undefined) {
+            sawToolCalls = true;
+            yield { toolCalls: chunk.toolCalls };
+          }
+          if (chunk.finishReason !== undefined) {
+            yield { finishReason: chunk.finishReason };
           }
           if (chunk.usage !== undefined) {
             sawUsage = true;
@@ -207,14 +231,115 @@ export function createSelfhostLlmGateway(
         if (sawUsage) {
           yield { usage: { promptTokens, completionTokens } };
         }
-        yield { done: true };
+        yield { done: true, ...(sawToolCalls ? { finishReason: 'tool_calls' } : {}) };
+      });
+    },
+
+    async handleImageRequest(request: Request): Promise<Response> {
+      if (request.method !== 'POST') {
+        return new Response('method not allowed', { status: 405 });
+      }
+      const header = request.headers.get('authorization') ?? '';
+      const token = /^Bearer\s+(.+)$/iu.exec(header.trim())?.[1]?.trim() ?? '';
+      const claims = verifyToken(token);
+      if (claims === null) {
+        return new Response('unauthorized', { status: 401 });
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        model?: unknown;
+        prompt?: unknown;
+        n?: unknown;
+      } | null;
+      if (body === null || typeof body.prompt !== 'string' || body.prompt.trim() === '') {
+        return new Response('bad request', { status: 400 });
+      }
+
+      const endpoint = options.llm.imageEndpoint;
+      if (endpoint === undefined || endpoint === '') {
+        return new Response(
+          JSON.stringify({ error: { message: 'no image endpoint configured' } }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      // The magpie image MCP may answer immediately with the image or hand back an id to
+      // poll. Both are handled here so the sandbox tool sees one synchronous answer.
+      const deadlineMs = Date.now() + claims.budget.timeoutSec * 1000;
+      const callImage = async (
+        name: string,
+        args: Record<string, unknown>,
+      ): Promise<{ image?: string; pendingId?: string; error?: string }> => {
+        const response = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${options.llm.apiKey}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+          signal: AbortSignal.timeout(Math.max(1000, deadlineMs - Date.now())),
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          result?: { content?: Array<{ type?: string; text?: string; data?: string }>; isError?: boolean };
+          error?: { message?: string };
+        } | null;
+        const result = payload?.result;
+        if (result === undefined) {
+          return { error: payload?.error?.message ?? `image endpoint responded ${response.status}` };
+        }
+        const parts = result.content ?? [];
+        const imagePart = parts.find((part) => part.type === 'image' && typeof part.data === 'string');
+        if (imagePart?.data !== undefined) return { image: imagePart.data };
+        const text = parts.find((part) => typeof part.text === 'string')?.text ?? '';
+        const pending = /id "([^"]+)"/u.exec(text)?.[1];
+        if (result.isError === true) return { error: text };
+        if (pending !== undefined) return { pendingId: pending };
+        return { error: text === '' ? 'image endpoint returned no image' : text };
+      };
+
+      let outcome = await callImage('generate_image', { prompt: body.prompt });
+      // Poll an asynchronous generation, sleeping between attempts until the budget runs
+      // out. A single long request would be cut by the provider's own 20s-ish turnaround.
+      while (outcome.pendingId !== undefined && Date.now() < deadlineMs) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        outcome = await callImage('generation_result', { id: outcome.pendingId });
+      }
+
+      if (outcome.image === undefined) {
+        return new Response(
+          JSON.stringify({ error: { message: outcome.error ?? 'image generation timed out' } }),
+          { status: 502, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      // The sandbox tool speaks the OpenAI images shape, so the base64 is wrapped to match
+      // rather than teaching two shapes the same endpoint.
+      return new Response(JSON.stringify({ data: [{ b64_json: outcome.image }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
       });
     },
   };
 }
 
+/** One tool-call fragment exactly as the provider streams it. */
+interface OpenAiToolCallDelta {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
+}
+
 interface OpenAiChunk {
   delta: string;
+  toolCalls?: OpenAiToolCallDelta[];
+  finishReason?: string;
   usage?: UsageReport;
 }
 
@@ -267,13 +392,46 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
   if (typeof parsed !== 'object' || parsed === null) return null;
 
   const record = parsed as {
-    choices?: Array<{ delta?: { content?: unknown } }>;
-    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+    choices?: Array<{
+      delta?: { content?: unknown; tool_calls?: unknown };
+      finish_reason?: unknown;
+    }>;
+    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
   };
-  const delta = record.choices?.[0]?.delta?.content;
+  const choice = record.choices?.[0];
+  const delta = choice?.delta?.content;
   const usage = record.usage;
   const chunk: OpenAiChunk = { delta: typeof delta === 'string' ? delta : '' };
-  if (usage !== undefined) {
+
+  // Tool calls arrive as fragments: the first carries id and name, the rest only append
+  // to `arguments`. They must be relayed verbatim — dropping them leaves the model with
+  // no way to call a tool, and it degrades into printing call syntax as text.
+  const rawCalls = choice?.delta?.tool_calls;
+  if (Array.isArray(rawCalls)) {
+    const calls: OpenAiToolCallDelta[] = [];
+    for (const raw of rawCalls) {
+      if (typeof raw !== 'object' || raw === null) continue;
+      const entry = raw as {
+        index?: unknown;
+        id?: unknown;
+        function?: { name?: unknown; arguments?: unknown };
+      };
+      const index = typeof entry.index === 'number' ? entry.index : 0;
+      const call: OpenAiToolCallDelta = { index };
+      if (typeof entry.id === 'string') call.id = entry.id;
+      if (typeof entry.function?.name === 'string') call.name = entry.function.name;
+      if (typeof entry.function?.arguments === 'string') {
+        call.argumentsDelta = entry.function.arguments;
+      }
+      calls.push(call);
+    }
+    if (calls.length > 0) chunk.toolCalls = calls;
+  }
+  if (typeof choice?.finish_reason === 'string') chunk.finishReason = choice.finish_reason;
+  // Providers send `"usage": null` on ordinary content chunks, not just omitting it.
+  // Testing only for `undefined` let that null through to a `.prompt_tokens` read and
+  // killed the run mid-stream with "Cannot read properties of null".
+  if (typeof usage === 'object' && usage !== null) {
     chunk.usage = {
       promptTokens: toNumber(usage.prompt_tokens),
       completionTokens: toNumber(usage.completion_tokens),

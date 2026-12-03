@@ -42,6 +42,16 @@ beforeAll(async () => {
           `data: ${JSON.stringify({ choices: [{ delta: { content: delta } }] })}\n\n`,
         );
       }
+      // The real provider sends `"usage": null` on ordinary content chunks before the
+      // final one carries the totals. A parser that only rejects `undefined` dereferences
+      // that null and fails the whole node mid-stream, which is what happened against
+      // apihub on the first golden-flow run.
+      frames.push(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: ' ' } }],
+          usage: null,
+        })}\n\n`,
+      );
       frames.push(
         `data: ${JSON.stringify({
           choices: [{ delta: {} }],
@@ -133,8 +143,81 @@ describe('Selfhost LLM proxy token', () => {
 
   it('refuses a proxy request with no token', async () => {
     const response = await gateway.handleProxyRequest(
-      new Request('http://127.0.0.1/llm/proxy', { method: 'POST', body: '{}' }),
+      new Request('http://127.0.0.1/api/llm/proxy', { method: 'POST', body: '{}' }),
     );
     expect(response.status).toBe(401);
+  });
+});
+
+describe('image egress', () => {
+  it('refuses a request without a valid job token', async () => {
+    const response = await gateway.handleImageRequest(
+      new Request('http://control/api/llm/proxy/images', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer forged' },
+        body: JSON.stringify({ prompt: 'a calm lake' }),
+      }),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('draws through the image endpoint and wraps the base64 in the images shape', async () => {
+    const token = await gateway.issueSandboxProxyToken({
+      actorId: 'actor-adapter-tests',
+      runId: 'run-image',
+      nodeId: 'card',
+      attempt: 1,
+      budget: { maxSteps: 15, maxTokens: 4096, timeoutSec: 60 },
+    });
+
+    // A stand-in for the magpie image MCP: one JSON-RPC call that returns an image part.
+    const imageServer = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { content: [{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }] },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => imageServer.listen(0, '127.0.0.1', resolve));
+    const imageAddress = imageServer.address() as AddressInfo;
+
+    try {
+      const imageGateway = createSelfhostLlmGateway({
+        llm: {
+          baseUrl,
+          apiKey: FAKE_UPSTREAM_API_KEY,
+          defaultModel: 'fixture/fast-model',
+          imageEndpoint: `http://127.0.0.1:${String(imageAddress.port)}/mcp`,
+        },
+        signingSecret: 'test-signing-secret',
+        proxyTokenTtlSec: 60,
+      });
+      const imageToken = await imageGateway.issueSandboxProxyToken({
+        actorId: 'actor-adapter-tests',
+        runId: 'run-image',
+        nodeId: 'card',
+        attempt: 1,
+        budget: { maxSteps: 15, maxTokens: 4096, timeoutSec: 60 },
+      });
+
+      const response = await imageGateway.handleImageRequest(
+        new Request('http://control/api/llm/proxy/images', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${imageToken}` },
+          body: JSON.stringify({ prompt: 'a calm lake' }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { data?: Array<{ b64_json?: string }> };
+      expect(body.data?.[0]?.b64_json).toBe('aGVsbG8=');
+    } finally {
+      await new Promise<void>((resolve) => imageServer.close(() => resolve()));
+    }
   });
 });

@@ -52,6 +52,12 @@ export interface ContainerSpec {
   cpus: number;
   pidsLimit: number;
   mounts: ContainerMount[];
+  /**
+   * Docker network for the job. `bridge` gives internet access but cannot resolve the
+   * compose services it must call back into (`app`), while the compose network can do
+   * both. The deployer knows which one it is, so it is passed in rather than assumed.
+   */
+  network?: string;
 }
 
 export interface ContainerState {
@@ -157,7 +163,7 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
           PidsLimit: spec.pidsLimit,
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges:true'],
-          NetworkMode: 'bridge',
+          NetworkMode: spec.network ?? 'bridge',
           AutoRemove: false,
         },
       });

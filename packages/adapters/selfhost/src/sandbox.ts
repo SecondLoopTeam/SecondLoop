@@ -61,6 +61,10 @@ export interface SelfhostSandboxOptions {
   publicBaseUrl: string;
   /** Model ref handed to the container; the proxy decides what it resolves to. */
   modelRef: string;
+  /** Model ref for the image tool. Omitted means the tool is not offered. */
+  imageModelRef?: string;
+  /** Docker network the job containers join; the control plane's own network at runtime. */
+  network?: string;
   /** Container user; the image's unprivileged `skill` account. */
   containerUser?: string;
   /** Uploads collected output files. Without it a job reports no artifacts. */
@@ -262,6 +266,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       const jobId = newJobId(params);
       const workspaceDir = join(workdirRoot, jobId);
       const prompt = composePrompt(params);
+      const base = options.publicBaseUrl.replace(/\/+$/u, '');
 
       await prepareWorkspace(workspaceDir, params, options, prompt);
 
@@ -275,21 +280,29 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           env: {
             SECONDLOOP_WORKSPACE_DIR: workspaceDir,
             SECONDLOOP_SKILL_PROMPT: prompt,
-            SECONDLOOP_LLM_PROXY_URL: `${options.publicBaseUrl.replace(/\/+$/u, '')}/llm/proxy`,
+            SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
             SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
             SECONDLOOP_MODEL_REF: options.modelRef,
+            // The two optional tools. Empty values mean "do not offer the tool", which is
+            // how a deployment without an image model avoids advertising one.
+            SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
+            SECONDLOOP_CONTROL_URL: `${base}/api/internal/control`,
           },
           user: containerUser,
           memoryMb: options.limits.memoryMb,
           cpus: options.limits.cpus,
           pidsLimit: options.limits.pidsLimit,
+          ...(options.network === undefined ? {} : { network: options.network }),
           // Source equals target on every entry: the identical-path contract. The nested
-          // skill/input mounts win over the parent one by path depth, which is how they
-          // stay read-only while output/ stays writable.
+          // skill mount wins over the parent one by path depth, which is how the Skill stays
+          // read-only while the rest of the workspace is writable.
+          //
+          // input/ is deliberately writable: the harness prefetches upstream artifacts into
+          // input/upstream/<slot>/ before the Skill reads them, so a read-only input mount
+          // makes every downstream node fail with EROFS during preparation.
           mounts: [
             { source: workspaceDir, target: workspaceDir },
             { source: join(workspaceDir, 'skill'), target: join(workspaceDir, 'skill'), readOnly: true },
-            { source: join(workspaceDir, 'input'), target: join(workspaceDir, 'input'), readOnly: true },
           ],
         },
       );
@@ -400,9 +413,11 @@ async function prepareWorkspace(
   await mkdir(skillDir, { recursive: true });
   await mkdir(inputDir, { recursive: true });
   await mkdir(outputDir, { recursive: true });
-  // The container runs as uid 10001 while the host user owns the directory. output/ is the
-  // one place the Skill writes, so it is opened up rather than chown'd (which needs root).
+  // The container runs as uid 10001 while the host user owns the directory. output/ is where
+  // the Skill writes and input/upstream/ is where the harness prefetches, so both are opened
+  // up rather than chown'd (which needs root).
   await chmod(outputDir, 0o777).catch(() => {});
+  await chmod(inputDir, 0o777).catch(() => {});
 
   const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
   if (!materialized) {
