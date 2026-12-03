@@ -77,21 +77,47 @@ services:
     environment:
       SECONDLOOP_DATABASE_URL: postgresql://secondloop:secondloop@postgres:5432/secondloop
       SECONDLOOP_INNGEST_BASE_URL: http://inngest:8288
-      SECONDLOOP_INNGEST_SIGNING_KEY: ${SECONDLOOP_SIGNING_KEY:?}
-      SECONDLOOP_INNGEST_EVENT_KEY: ${SECONDLOOP_EVENT_KEY:?}
-      # Must be reachable from inside a sandbox container, not from the host.
-      SECONDLOOP_PUBLIC_BASE_URL: http://host.docker.internal:3080
-      # Identical absolute path on both sides of the mount, which is what keeps
-      # in-container and host paths from ever disagreeing.
-      SECONDLOOP_WORKDIR_ROOT: /var/lib/secondloop/workdirs
-      SECONDLOOP_STORAGE_ROOT: /var/lib/secondloop/storage
+      # Where inngest calls back into this app. It runs in its own container, so this must
+      # be the app's service name on the compose network, not localhost or a host alias.
+      SECONDLOOP_INNGEST_SERVE_URL: http://app:3080/inngest
+      # The same key pair inngest itself is started with; a mismatch surfaces as every
+      # event rejected with 401 and runs stuck in Running with no other symptom.
+      SECONDLOOP_SIGNING_KEY: ${SECONDLOOP_SIGNING_KEY:?set SECONDLOOP_SIGNING_KEY in docker/.env}
+      SECONDLOOP_INNGEST_SIGNING_KEY: ${SECONDLOOP_SIGNING_KEY:?set SECONDLOOP_SIGNING_KEY in docker/.env}
+      SECONDLOOP_EVENT_KEY: ${SECONDLOOP_EVENT_KEY:?set SECONDLOOP_EVENT_KEY in docker/.env}
+      SECONDLOOP_INNGEST_EVENT_KEY: ${SECONDLOOP_EVENT_KEY:?set SECONDLOOP_EVENT_KEY in docker/.env}
+      # Must be reachable from inside a sandbox container, not from the host. On the
+      # compose network the app's own service name resolves, which is also the only
+      # address a sandbox container can use to post its result callback.
+      SECONDLOOP_PUBLIC_BASE_URL: http://app:3080
+      # Identical absolute path on both sides of the mount. The sandbox dispatcher
+      # bind-mounts `<workdir>/<job>` into every job container, and Docker resolves that
+      # source on the HOST — so these must be host paths, not paths inside this container.
+      # A named volume here would make every sandbox mount fail to resolve.
+      SECONDLOOP_WORKDIR_ROOT: ${SECONDLOOP_WORKDIR_ROOT:-${PWD}/.secondloop/workdirs}
+      SECONDLOOP_STORAGE_ROOT: ${SECONDLOOP_STORAGE_ROOT:-${PWD}/.secondloop/storage}
       SECONDLOOP_SANDBOX_IMAGE: secondloop-sandbox:dev
+      # Job containers must reach this app by service name to post their callback, so
+      # they join the compose network instead of the default bridge.
+      SECONDLOOP_SANDBOX_NETWORK: ${COMPOSE_PROJECT_NAME:-secondloop}_default
+      # The text model and its key. Without these the control plane refuses to start.
+      SECONDLOOP_LLM_BASE_URL: ${SECONDLOOP_LLM_BASE_URL:?set SECONDLOOP_LLM_BASE_URL in docker/.env}
+      SECONDLOOP_LLM_API_KEY: ${SECONDLOOP_LLM_API_KEY:?set SECONDLOOP_LLM_API_KEY in docker/.env}
+      SECONDLOOP_LLM_MODEL: ${SECONDLOOP_LLM_MODEL:-group/deepseek-flash}
+      # Image generation goes through the magpie MCP endpoint; it shares the key above.
+      SECONDLOOP_IMAGE_ENDPOINT: ${SECONDLOOP_IMAGE_ENDPOINT:-https://hub.logiconsole.com/mcp/magpie/image}
+    # The image runs as an unprivileged `node` user. The mounted socket is root:root 0660
+    # inside the container, so the process needs the socket's group or every dispatch dies
+    # with EACCES on /var/run/docker.sock before a sandbox even starts.
+    group_add:
+      - '${SECONDLOOP_DOCKER_GID:-0}'
     volumes:
       # The sandbox dispatcher needs the Docker socket. Production should front
       # this with a restricted proxy; the local stack trusts the operator.
       - /var/run/docker.sock:/var/run/docker.sock
-      - workdirs:/var/lib/secondloop/workdirs
-      - storage:/var/lib/secondloop/storage
+      # Host bind, not a named volume: see SECONDLOOP_WORKDIR_ROOT above.
+      - ${SECONDLOOP_WORKDIR_ROOT:-${PWD}/.secondloop/workdirs}:${SECONDLOOP_WORKDIR_ROOT:-${PWD}/.secondloop/workdirs}
+      - ${SECONDLOOP_STORAGE_ROOT:-${PWD}/.secondloop/storage}:${SECONDLOOP_STORAGE_ROOT:-${PWD}/.secondloop/storage}
     depends_on:
       postgres:
         condition: service_healthy
@@ -102,6 +128,3 @@ services:
 
 volumes:
   postgres-data:
-  # Shared with every sandbox container at the same absolute path.
-  workdirs:
-  storage:

@@ -1,0 +1,744 @@
+/*
+ * The workbench shell.
+ *
+ * Plain CSS on purpose: the repo has no Tailwind pipeline, and adding one for a single
+ * app would put a build step in front of every other package. Class names are prefixed
+ * `slc-` (SecondLoop canvas) so they cannot collide with React Flow's own styles.
+ */
+
+:root {
+  --slc-bg: #0b1120;
+  --slc-surface: #111a2e;
+  --slc-surface-2: #16203a;
+  --slc-border: #253352;
+  --slc-text: #e6ecf8;
+  --slc-text-dim: #93a3c0;
+  --slc-accent: #4f8cff;
+  --slc-ok: #34d399;
+  --slc-warn: #fbbf24;
+  --slc-bad: #f87171;
+  --slc-radius: 10px;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--slc-bg);
+  color: var(--slc-text);
+  font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+button {
+  font: inherit;
+  color: var(--slc-text);
+  background: var(--slc-surface-2);
+  border: 1px solid var(--slc-border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--slc-accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+input,
+textarea,
+select {
+  font: inherit;
+  color: var(--slc-text);
+  background: var(--slc-bg);
+  border: 1px solid var(--slc-border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  min-width: 0;
+}
+
+/* ---------- shell ---------- */
+
+.slc-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.slc-app--loading,
+.slc-app--error {
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--slc-text-dim);
+}
+
+.slc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--slc-surface);
+  border-bottom: 1px solid var(--slc-border);
+  flex: 0 0 auto;
+}
+
+.slc-toolbar__title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  margin: 0 8px 0 0;
+}
+
+.slc-toolbar__primary {
+  background: var(--slc-accent);
+  border-color: var(--slc-accent);
+  color: #06122b;
+  font-weight: 600;
+}
+
+.slc-toolbar__runs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--slc-text-dim);
+}
+
+.slc-toolbar__runs select {
+  max-width: 320px;
+}
+
+.slc-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--slc-border);
+  color: var(--slc-text-dim);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.slc-badge--running,
+.slc-badge--live {
+  color: var(--slc-ok);
+  border-color: var(--slc-ok);
+}
+
+.slc-badge--waiting_approval,
+.slc-badge--reconnecting {
+  color: var(--slc-warn);
+  border-color: var(--slc-warn);
+}
+
+.slc-badge--failed,
+.slc-badge--aborted {
+  color: var(--slc-bad);
+  border-color: var(--slc-bad);
+}
+
+.slc-banner {
+  margin: 0;
+  padding: 6px 14px;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.slc-banner--warn {
+  background: rgba(251, 191, 36, 0.12);
+  color: var(--slc-warn);
+}
+
+.slc-banner--error {
+  background: rgba(248, 113, 113, 0.12);
+  color: var(--slc-bad);
+}
+
+.slc-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.slc-layout__canvas {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.slc-layout__side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--slc-border);
+  background: var(--slc-surface);
+}
+
+/* ---------- panels ---------- */
+
+.slc-panel {
+  padding: 10px 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.slc-blackboard {
+  flex: 1 1 50%;
+  border-bottom: 1px solid var(--slc-border);
+}
+
+.slc-approval {
+  flex: 1 1 50%;
+}
+
+.slc-panel__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slc-panel__head h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+  margin: 0;
+}
+
+.slc-panel__meta {
+  font-size: 11px;
+  color: var(--slc-text-dim);
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.slc-panel__dirty {
+  color: var(--slc-warn);
+  font-style: normal;
+}
+
+.slc-panel__hint {
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+  margin: 2px 0 8px;
+}
+
+.slc-panel__subhead {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+  margin: 12px 0 6px;
+}
+
+.slc-empty {
+  color: var(--slc-text-dim);
+  font-size: 12px;
+  margin: 6px 0;
+}
+
+.slc-row {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.slc-row__key {
+  flex: 0 0 40%;
+}
+
+.slc-row__value {
+  flex: 1 1 auto;
+}
+
+.slc-row__remove {
+  padding: 2px 8px;
+  color: var(--slc-text-dim);
+}
+
+.slc-row--add input {
+  flex: 1 1 auto;
+}
+
+/* ---------- approval ---------- */
+
+.slc-approval__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.slc-approval__tabs button.is-active {
+  border-color: var(--slc-accent);
+  color: var(--slc-accent);
+}
+
+.slc-approval__node {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.slc-approval__node span {
+  color: var(--slc-text-dim);
+  font-size: 11px;
+}
+
+.slc-approval__artifact {
+  font-size: 12px;
+  color: var(--slc-text-dim);
+  margin: 6px 0;
+}
+
+.slc-approval__branches {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.slc-approval__branches h3 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+  margin: 0 0 2px;
+}
+
+.slc-approval__revision {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-approval__revision textarea {
+  resize: vertical;
+}
+
+.slc-approval__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.slc-approval__actions button:first-child {
+  background: var(--slc-ok);
+  border-color: var(--slc-ok);
+  color: #052018;
+  font-weight: 600;
+}
+
+.slc-approval__reject {
+  color: var(--slc-bad);
+  border-color: var(--slc-bad);
+}
+
+.slc-approval__error {
+  color: var(--slc-bad);
+  font-size: 12px;
+  margin: 8px 0 0;
+}
+
+/* ---------- cards ---------- */
+
+.slc-flow {
+  background: var(--slc-bg);
+}
+
+.react-flow__node-artifact {
+  width: 260px;
+}
+
+.slc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  background: var(--slc-surface);
+  border: 1px solid var(--slc-border);
+  border-radius: var(--slc-radius);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  color: var(--slc-text);
+}
+
+.slc-card--overview {
+  padding: 6px 8px;
+  gap: 2px;
+}
+
+.slc-card--busy {
+  border-color: var(--slc-accent);
+}
+
+.slc-card--waiting {
+  border-color: var(--slc-warn);
+  box-shadow: 0 0 0 1px var(--slc-warn), 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+.slc-card--ok {
+  border-color: rgba(52, 211, 153, 0.6);
+}
+
+.slc-card--bad {
+  border-color: rgba(248, 113, 113, 0.7);
+}
+
+.slc-card__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slc-card__skill {
+  font-weight: 650;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-card__tier {
+  font-size: 10px;
+  color: var(--slc-text-dim);
+  border: 1px solid var(--slc-border);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.slc-card__badge {
+  margin-left: auto;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+  border: 1px solid var(--slc-border);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+
+.slc-card__badge--entry {
+  color: var(--slc-accent);
+  border-color: var(--slc-accent);
+}
+
+.slc-light {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--slc-text-dim);
+}
+
+.slc-light--busy {
+  background: var(--slc-accent);
+}
+
+.slc-light--waiting {
+  background: var(--slc-warn);
+}
+
+.slc-light--ok {
+  background: var(--slc-ok);
+}
+
+.slc-light--bad {
+  background: var(--slc-bad);
+}
+
+.slc-card__state {
+  margin: 0;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--slc-text-dim);
+}
+
+.slc-card__thumb {
+  width: 100%;
+  max-height: 120px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--slc-border);
+}
+
+.slc-card__thumb-text,
+.slc-card__summary {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.slc-card__error {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-bad);
+}
+
+.slc-card__skip {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-text-dim);
+}
+
+.slc-card__meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+  margin: 0;
+  font-size: 10px;
+}
+
+.slc-card__meta div {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.slc-card__meta dt {
+  color: var(--slc-text-dim);
+}
+
+.slc-card__meta dd {
+  margin: 0;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slc-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-top: 1px solid var(--slc-border);
+  padding-top: 6px;
+}
+
+.slc-card__actions button {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+.slc-card__approve {
+  background: var(--slc-ok);
+  border-color: var(--slc-ok);
+  color: #052018;
+}
+
+.slc-card__danger {
+  color: var(--slc-bad);
+}
+
+.slc-card__branches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.slc-card__branches-label {
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+.slc-card__steer {
+  display: flex;
+  gap: 4px;
+}
+
+.slc-card__steer input {
+  flex: 1 1 auto;
+  font-size: 11px;
+}
+
+.slc-handle {
+  width: 8px;
+  height: 8px;
+  background: var(--slc-accent);
+  border: none;
+}
+
+/* ---------- stream ---------- */
+
+.slc-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-left: 2px solid transparent;
+  padding-left: 6px;
+}
+
+.slc-stream--waiting {
+  border-left-color: var(--slc-warn);
+}
+
+.slc-stream__waiting {
+  margin: 0;
+  font-size: 11px;
+  color: var(--slc-warn);
+}
+
+.slc-stream__text {
+  margin: 0;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--slc-text);
+  background: var(--slc-bg);
+  border: 1px solid var(--slc-border);
+  border-radius: 6px;
+  padding: 6px;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.slc-stream__tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.slc-tool {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--slc-text-dim);
+}
+
+.slc-tool__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--slc-text-dim);
+}
+
+.slc-tool--running .slc-tool__dot {
+  background: var(--slc-accent);
+}
+
+.slc-tool--succeeded .slc-tool__dot {
+  background: var(--slc-ok);
+}
+
+.slc-tool--failed .slc-tool__dot {
+  background: var(--slc-bad);
+}
+
+.slc-tool__name {
+  color: var(--slc-text);
+}
+
+.slc-tool__detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slc-stream__active {
+  margin: 0;
+  font-size: 10px;
+  color: var(--slc-accent);
+}
+
+/* ---------- trace ---------- */
+
+.slc-trace {
+  position: fixed;
+  right: 396px;
+  bottom: 16px;
+  width: min(560px, 60vw);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--slc-surface);
+  border: 1px solid var(--slc-border);
+  border-radius: var(--slc-radius);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 20;
+  overflow: hidden;
+}
+
+.slc-trace__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--slc-border);
+}
+
+.slc-trace__head h2 {
+  font-size: 12px;
+  margin: 0;
+}
+
+.slc-trace__error {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--slc-bad);
+  font-size: 12px;
+}
+
+.slc-trace__events {
+  list-style: none;
+  margin: 0;
+  padding: 6px 10px;
+  overflow: auto;
+  font-family: ui-monospace, 'SFMono-Regular', monospace;
+  font-size: 10px;
+}
+
+.slc-trace__event {
+  display: grid;
+  grid-template-columns: 48px 96px 36px minmax(0, 1fr);
+  gap: 6px;
+  padding: 3px 0;
+  border-bottom: 1px dashed rgba(37, 51, 82, 0.6);
+}
+
+.slc-trace__event pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--slc-text-dim);
+}
+
+.slc-trace__seq {
+  color: var(--slc-text-dim);
+}
+
+.slc-trace__kind {
+  color: var(--slc-accent);
+}
+
+.slc-trace__attempt {
+  color: var(--slc-text-dim);
+}
