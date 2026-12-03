@@ -20,7 +20,7 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { promisify } from 'node:util';
@@ -101,6 +101,8 @@ async function ensureContainers() {
 /** Builds the sandbox image only when it is missing or its inputs changed. */
 async function ensureSandboxImage() {
   const stampPath = join(ROOT, '.secondloop/sandbox-image.stamp');
+  // `.secondloop/` is gitignored runtime state, so a fresh worktree does not have it.
+  await mkdir(join(ROOT, '.secondloop'), { recursive: true });
   // The harness source counts as an input: the image bakes the bundled harness in, so a
   // change there with an unchanged Dockerfile would otherwise keep a stale image forever.
   const inputs = [
