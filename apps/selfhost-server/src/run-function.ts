@@ -22,7 +22,6 @@ import {
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import {
-  DEFAULT_BUDGET,
   executeBuiltinTransform,
   executeFastStep,
   startSandboxStep,
@@ -180,7 +179,7 @@ export function createRunFunction(deps: Dependencies) {
         //
         // So: poll in bounded slices, reading the row before each wait. The row is the
         // source of truth, so a missed event costs one short slice, not the whole budget.
-        const budgetSec = context.planned.node.budget?.timeoutSec ?? DEFAULT_BUDGET.timeoutSec;
+        const budgetSec = context.planned.node.budget?.timeoutSec ?? deps.config.nodeTimeoutSec;
         const SLICE_SEC = 15;
         const reported = await (async (): Promise<RecordedSandboxResult | null> => {
           for (let waited = 0; waited < budgetSec; waited += SLICE_SEC) {

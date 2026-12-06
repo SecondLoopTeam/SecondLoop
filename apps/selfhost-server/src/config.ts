@@ -55,6 +55,8 @@ export interface ServerConfig extends SelfhostConfig {
   dockerSocketPath: string;
   /** Lifetime of one sandbox job's model-proxy token. */
   proxyTokenTtlSec: number;
+  /** Fallback per-node timeout; a step's own budget wins when it declares one. */
+  nodeTimeoutSec: number;
 }
 
 export function loadConfig(): ServerConfig {
@@ -116,5 +118,8 @@ export function loadConfig(): ServerConfig {
     sandboxNetwork: process.env.SECONDLOOP_SANDBOX_NETWORK ?? '',
     dockerSocketPath: process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock',
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
+    // How long one node may run before it is treated as timed out. A step can override it
+    // with its own budget; this is the fallback for steps that declare none.
+    nodeTimeoutSec: optionalNumber('SECONDLOOP_NODE_TIMEOUT_SEC', 600),
   };
 }

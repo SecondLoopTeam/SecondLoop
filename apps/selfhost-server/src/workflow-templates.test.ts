@@ -96,11 +96,25 @@ describe('workflow-templates', () => {
     }
   });
 
-  it('starts a no-input skill without inventing an entry artifact', () => {
-    // `xhs-note-writer` declares no inputs, so no entry artifact precedes it.
+  it('feeds a no-input skill through an optional upstream port so the chain can start', () => {
+    // `xhs-note-writer` declares no inputs. Left that way, the graph has no entry artifact
+    // and the step has no ports and no incoming edge, so topology refuses the run and the
+    // template cannot be executed at all. The optional `upstream` port is the same one the
+    // starter graph gives this skill, and an optional port a skill ignores is harmless.
     const graph = buildTemplateGraph('xhs-image-note', 'g-test', ALL);
-    expect(graph.nodes.some((node) => node.id === 'entry')).toBe(false);
-    expect(graph.nodes.some((node) => node.id === 'step-xhs-note-writer')).toBe(true);
+    const entry = graph.nodes.find((node) => node.id === 'entry');
+    expect(entry).toBeDefined();
+    expect(entry?.nodeType).toBe('artifact');
+
+    const step = graph.nodes.find((node) => node.id === 'step-xhs-note-writer');
+    expect(step?.nodeType === 'step' ? step.inputs.map((port) => port.slot) : []).toEqual([
+      'upstream',
+    ]);
+    expect(
+      graph.edges.some(
+        (edge) => edge.source === 'entry' && edge.target === 'step-xhs-note-writer',
+      ),
+    ).toBe(true);
   });
 
   it('gives every skill output a deliverable artifact', () => {

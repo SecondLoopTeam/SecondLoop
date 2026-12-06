@@ -96,7 +96,23 @@ export function buildTemplateGraph(
     if (skill === undefined) throw new Error(`template references missing skill: ${skillName}`);
 
     const stepId = `step-${skillName}`;
-    const firstInput = skill.inputs[0];
+    // A skill that declares no inputs still needs a start: the validator refuses a step with
+    // no ports and no incoming edge, and a chain that begins with one cannot be run. Give it
+    // the same optional `upstream` port the starter graph gives `xhs-note-writer`, so an
+    // entry artifact can feed it. The port is optional, so a skill that ignores it is
+    // unaffected.
+    const declaredInputs =
+      skill.inputs.length > 0
+        ? skill.inputs
+        : [
+            {
+              slot: 'upstream',
+              label: 'Upstream',
+              required: false,
+              dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+            },
+          ];
+    const firstInput = declaredInputs[0];
 
     // A skill whose first input exists needs something feeding it. If nothing upstream
     // produced that type, an operator-supplied entry artifact starts the chain.
@@ -129,7 +145,7 @@ export function buildTemplateGraph(
       kind: 'skill',
       executionTier: skill.executionTier,
       skillRef: { skillId: skill.name, skillVersion: '1.0.0' },
-      inputs: skill.inputs,
+      inputs: declaredInputs,
       outputs: skill.outputs,
       config: {},
       budget: { ...STEP_BUDGET },

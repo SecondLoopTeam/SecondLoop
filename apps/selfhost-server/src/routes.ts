@@ -344,6 +344,33 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json(empty);
     }
 
+    // A run whose trigger never reached the executor stays `queued` forever: nothing in the
+    // run itself is running, so no node-level timeout ever fires. Close those out with the
+    // same per-node timeout, so "排队中" cannot be a terminal state.
+    const stalledBefore = new Date(Date.now() - deps.config.nodeTimeoutSec * 1000);
+    const stalled = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.workspaceId, deps.config.workspaceId),
+          eq(runs.graphId, graphId),
+          eq(runs.status, 'queued'),
+          lte(runs.createdAt, stalledBefore),
+        ),
+      );
+    if (stalled.length > 0) {
+      await deps.db
+        .update(runs)
+        .set({ status: 'failed', updatedAt: new Date() })
+        .where(
+          inArray(
+            runs.id,
+            stalled.map((row) => row.id),
+          ),
+        );
+    }
+
     return c.json(
       await listRunHistory(deps, {
         graphId,
