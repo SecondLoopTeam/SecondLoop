@@ -1,4 +1,6 @@
+import { useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 
 /**
  * Full-screen review for a file artifact (a PDF today).
@@ -28,9 +30,13 @@ export interface FileReviewModalProps {
 }
 
 export function FileReviewModal(props: FileReviewModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
   return (
     <div
+      ref={dialogRef}
       role="dialog"
+      aria-modal="true"
       aria-label={`全屏审校：${props.label}`}
       className="fixed inset-0 z-50 flex flex-col bg-canvas/80 backdrop-blur-sm"
     >

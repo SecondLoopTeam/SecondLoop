@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import type { ArtifactEnvelope, ArtifactPreviewResponse } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatBytes } from '@secondloop/ui-canvas';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 
 /**
  * The full-screen image branch review.
@@ -46,11 +47,14 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
   const [zoom, setZoom] = useState(100);
   const [rejectNote, setRejectNote] = useState('');
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
   const active = props.candidates.find((candidate) => candidate.nodeId === props.activeNodeId);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[2px]">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="image-review-title"
@@ -79,10 +83,19 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
           <div className="flex min-h-0 flex-1 gap-space-md overflow-x-auto">
             {props.candidates.map((candidate) => {
               const isActive = candidate.nodeId === props.activeNodeId;
+              /*
+               * The button's name is spelled out rather than read off its contents: the
+               * contents change with preview loading (an unloaded candidate has no image),
+               * and a name that says "暂无图片" for a candidate whose image exists is a lie
+               * the operator has no way to check.
+               */
+              const sizeLabel =
+                candidate.artifact === null ? '体积未知' : formatBytes(candidate.artifact.sizeBytes);
               return (
                 <button
                   key={candidate.nodeId}
                   type="button"
+                  aria-label={`${candidate.label}${candidate.current ? '（当前分支）' : ''}，${sizeLabel}`}
                   onClick={() => props.onSelect(candidate.nodeId)}
                   className={`flex min-w-[220px] flex-1 flex-col overflow-hidden rounded-xl border text-left transition-colors ${
                     isActive
@@ -101,11 +114,11 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
                     ) : null}
                   </div>
                   <div className="flex flex-1 items-center justify-center overflow-hidden bg-surface-sunken p-2">
-                    {candidate.preview?.url === undefined ? (
-                      <span className="font-body-sm text-body-sm text-text-muted">暂无图片</span>
+                    {candidate.preview === null ? (
+                      <span className="font-body-sm text-body-sm text-text-muted">预览未就绪</span>
                     ) : (
                       <img
-                        alt={candidate.label}
+                        alt=""
                         src={candidate.preview.url}
                         style={{ transform: `scale(${String(zoom / 100)})` }}
                         className="max-h-[46vh] max-w-full object-contain transition-transform"

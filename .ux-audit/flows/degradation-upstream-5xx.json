@@ -1,0 +1,33 @@
+{
+  "name": "上游 5xx 降级",
+  "description": "前置（手工）：草稿 brief 含 UXFAIL，mock 桩对该请求返回 500。预期失败卡片显示中文文案「模型服务返回 500…」，而不是英文原文。",
+  "steps": [
+    {
+      "name": "open-graph",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 3000
+    },
+    {
+      "name": "run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "wait-failure",
+      "action": "wait",
+      "ms": 15000
+    },
+    {
+      "name": "assert-copy",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500"
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "待拍板决策",
+  "description": "前置（手工）：产物节点 requiresApproval=true 且该步骤输入已变，跑一次得到「待拍板」Run。剧本覆盖：全屏审校开合、驳回重跑、采纳放行。",
+  "steps": [
+    {
+      "name": "open-graph",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "fullscreen-review",
+      "action": "click",
+      "target": "全屏审校"
+    },
+    {
+      "name": "modal",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "tab-cycles",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "close",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 600
+    }
+  ]
+}

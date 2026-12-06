@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 
 /**
  * The full-screen text review.
@@ -82,6 +83,8 @@ export function TextReviewModal(props: TextReviewModalProps) {
    * click is acknowledged without a toast that would cover the field they just copied.
    */
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
 
   const copyDraft = useCallback(async () => {
     try {
@@ -110,6 +113,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[2px]">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="text-review-title"

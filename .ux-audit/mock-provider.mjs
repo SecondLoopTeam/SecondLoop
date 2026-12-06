@@ -115,6 +115,13 @@ const server = createServer(async (request, response) => {
     // The app streams chat completions. Answering a `stream: true` request with a plain JSON
     // body reads as "model returned an empty response (0 completion tokens)", so the stub has
     // to speak SSE whenever the caller asks for it.
+    // A run whose brief carries UXFAIL makes the stub answer 500, which is how the
+    // degradation path (upstream 5xx) gets exercised without touching real credentials.
+    if (raw.includes('UXFAIL')) {
+      send(response, 500, { error: 'stub upstream failure' });
+      return;
+    }
+
     let parsed = {};
     try {
       parsed = JSON.parse(raw || '{}');
