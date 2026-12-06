@@ -1,0 +1,42 @@
+/*
+ * The two typefaces, self-hosted.
+ *
+ * The Stitch screens load Inter and JetBrains Mono from `fonts.googleapis.com`. A
+ * self-hosted deployment cannot depend on a CDN: with the network restricted the request
+ * hangs and the text falls back to whatever the OS has, which changes every metric the
+ * screens were drawn against.
+ *
+ * Fontsource ships the same files as npm packages, so Vite bundles them and the font family
+ * names stay `Inter` / `JetBrains Mono` — the screens' `font-body-md` etc. need no renaming.
+ * Only the `latin` subset is imported: the workbench's own copy is Latin plus CJK, and the
+ * CJK glyphs come from the system stack regardless, so the cyrillic/greek subsets would be
+ * weight the browser never uses.
+ *
+ * `@fontsource-variable/*` declares the family as `Inter Variable` / `JetBrains Mono
+ * Variable`, which is not what the screens ask for. The `@font-face` blocks below are the
+ * same files under the names the theme's `--font-*` variables reference.
+ */
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2')
+    format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2')
+    format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}

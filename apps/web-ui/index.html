@@ -1,9 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SecondLoop Workbench</title>
+    <script>
+      // Applied before first paint, so a dark-preferring operator never sees a white flash.
+      // Kept inline and dependency-free on purpose: a module import would land after the
+      // first frame, which is exactly the frame this exists to fix.
+      (function () {
+        try {
+          var stored = localStorage.getItem('sl.theme') || 'system';
+          var dark =
+            stored === 'dark' ||
+            (stored === 'system' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.toggle('dark', dark);
+        } catch (error) {
+          /* Storage disabled: render the light default rather than blocking the page. */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import type { Plugin } from 'vite';
 
 /**
@@ -45,7 +46,7 @@ function injectDevToken(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), injectDevToken()],
+  plugins: [react(), tailwindcss(), injectDevToken()],
   base: '/',
   server: {
     proxy: {
