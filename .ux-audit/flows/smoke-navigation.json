@@ -1,0 +1,63 @@
+{
+  "targetType": "web",
+  "name": "smoke-navigation",
+  "description": "顶栏与设置弹窗的冒烟路径：画布可加载、设置能开、Esc 能关。修复前后各跑一次，红转绿才算修好。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open-workbench",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "topbar-run-visible",
+      "action": "assert",
+      "expect": {
+        "text": "运行"
+      }
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settings-open",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "settings-title",
+      "action": "assert",
+      "expect": {
+        "text": "模型与生图凭据设置"
+      }
+    },
+    {
+      "name": "close-by-escape",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "settings-closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "back-to-canvas",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    }
+  ]
+}

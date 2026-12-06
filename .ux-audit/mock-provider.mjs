@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+/**
+ * OpenAI-compatible stub for UX audits.
+ *
+ * A UX run should not spend real model or image quota: the point of the audit is the
+ * interface, and a generation that takes 40 seconds makes the flow flaky. Point the
+ * workbench's Agent / image channel at this server (设置 → Base URL) and every chat or image
+ * call answers instantly with a fixed payload.
+ *
+ *   node .ux-audit/mock-provider.mjs            # listens on 127.0.0.1:4599
+ *   PORT=5000 node .ux-audit/mock-provider.mjs
+ *
+ * What it can and cannot stand in for:
+ * - Chat completions: any *fast* step (for example `xhs-note-writer`) gets the canned note
+ *   JSON below. Agentic steps that expect tool calls are not simulated — they need a real
+ *   model, so keep those out of mock runs.
+ * - Images: any caller of `POST /v1/images/generations` gets a 1×1 PNG, which is enough to
+ *   prove the pipeline stores and serves a cover, not enough to judge the picture.
+ */
+import { createServer } from 'node:http';
+
+const PORT = Number(process.env.PORT ?? 4599);
+
+/** A note that satisfies the `xhs-note` artifact's required fields. */
+const NOTE = {
+  title: '冰箱里放一夜，早上直接喝',
+  body: '冷萃咖啡液前一晚放进冰箱，第二天拎起就能喝。通勤路上不用等，也不用找店。',
+  hashtags: ['#冷萃咖啡', '#通勤早餐', '#懒人咖啡'],
+  coverPrompt: 'A glass of cold brew on a wooden desk by a window, morning light, shallow depth of field',
+};
+
+/** 1×1 transparent PNG. */
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    request.on('error', reject);
+  });
+}
+
+function send(response, status, payload) {
+  const body = JSON.stringify(payload);
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(body),
+  });
+  response.end(body);
+}
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url ?? '/', `http://127.0.0.1:${PORT}`);
+  const raw = request.method === 'POST' ? await readBody(request) : '';
+
+  // Every call is logged: when a flow fails it is usually because something reached the real
+  // provider instead of this stub, and an empty log is the proof.
+  process.stdout.write(`${request.method ?? 'GET'} ${url.pathname} ${raw.length}B\n`);
+
+  if (url.pathname.endsWith('/chat/completions')) {
+    send(response, 200, {
+      id: 'chatcmpl-ux-mock',
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: 'ux-mock',
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content: JSON.stringify(NOTE) },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 60, total_tokens: 70 },
+    });
+    return;
+  }
+
+  if (url.pathname.endsWith('/images/generations')) {
+    send(response, 200, {
+      created: Math.floor(Date.now() / 1000),
+      data: [{ b64_json: PNG.toString('base64') }],
+    });
+    return;
+  }
+
+  if (url.pathname.endsWith('/models')) {
+    send(response, 200, {
+      object: 'list',
+      data: [
+        { id: 'ux-mock-chat', object: 'model', owned_by: 'ux-audit' },
+        { id: 'ux-mock-image', object: 'model', owned_by: 'ux-audit' },
+      ],
+    });
+    return;
+  }
+
+  send(response, 404, { error: { message: `no stub for ${url.pathname}` } });
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  process.stdout.write(`ux mock provider on http://127.0.0.1:${PORT}/v1\n`);
+});

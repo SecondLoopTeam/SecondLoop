@@ -1,0 +1,14 @@
+{
+  "targetType": "web",
+  "name": "deliverables-drawer",
+  "description": "交付物抽屉：打开后能看到本 Run 的产物，且扩展名与真实格式一致（JPEG 的封面就该叫 .jpg）。不点下载——下载会触发浏览器文件落地，不适合放进自动剧本。",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": "desktop" },
+    { "name": "open", "action": "goto", "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline" },
+    { "name": "settle", "action": "wait", "ms": 2500 },
+    { "name": "open-drawer", "action": "click", "target": "交付物" },
+    { "name": "drawer-open", "action": "wait", "ms": 800 },
+    { "name": "note-listed", "action": "assert", "expect": { "text": "Note.json" } },
+    { "name": "cover-is-jpeg", "action": "assert", "expect": { "text": "Cover image.jpg" } }
+  ]
+}

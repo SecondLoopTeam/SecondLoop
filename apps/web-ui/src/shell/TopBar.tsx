@@ -78,7 +78,7 @@ function BarButton(props: {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap md:h-12 md:flex-nowrap md:overflow-hidden md:py-0">
+    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:overflow-hidden lg:py-0">
       <div className="flex min-w-0 shrink-0 flex-nowrap items-center gap-2">
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent text-white">

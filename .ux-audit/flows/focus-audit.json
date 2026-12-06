@@ -1,0 +1,54 @@
+{
+  "targetType": "web",
+  "name": "focus-audit",
+  "description": "焦点样式专项：只跑 focus 探针。当前已知红项：画布节点 div.react-flow__node 与连线 g.react-flow__edge 在键盘聚焦后没有可见焦点环——按钮层已通过。修好后这条应变绿。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "tab-1",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-2",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-3",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-4",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-5",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "focus-probe",
+      "action": "assert",
+      "probe": [
+        "focus"
+      ]
+    }
+  ]
+}

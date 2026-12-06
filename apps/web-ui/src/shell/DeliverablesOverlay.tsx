@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { DeliverableEntry } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatBytes } from '@secondloop/ui-canvas';
@@ -29,6 +30,16 @@ export interface DeliverablesOverlayProps {
 }
 
 export function DeliverablesOverlay(props: DeliverablesOverlayProps) {
+  // Same rule as every other modal in the workbench: Esc closes it. Without this the drawer
+  // was the one overlay a keyboard operator could not dismiss.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') props.onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [props.onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
       <div

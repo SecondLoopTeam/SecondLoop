@@ -172,7 +172,9 @@
 
   /* Cards are focusable (tabindex on the node wrapper); without a ring a keyboard operator
      cannot tell which card the next key will act on. */
+  .react-flow__node:focus,
   .react-flow__node:focus-visible,
+  .react-flow__edge:focus,
   .react-flow__edge:focus-visible {
     outline: 2px solid var(--sl-accent);
     outline-offset: 2px;

@@ -1,0 +1,81 @@
+{
+  "targetType": "web",
+  "name": "keyboard-only",
+  "description": "纯键盘用户走查：Tab 能走完顶栏与画布，Esc 能关掉模态。焦点样式单独放在 focus-audit.json，因为画布节点/连线的焦点环目前仍会被探针判红。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "tab-1",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-2",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-3",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-4",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "tab-5",
+      "action": "press",
+      "value": "Tab"
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settle-modal",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "modal-visible",
+      "action": "assert",
+      "expect": {
+        "text": "模型与生图凭据设置"
+      }
+    },
+    {
+      "name": "escape",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "settle-close",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "modal-gone",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    }
+  ]
+}

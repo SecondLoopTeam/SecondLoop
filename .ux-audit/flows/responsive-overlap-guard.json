@@ -1,0 +1,13 @@
+{
+  "targetType": "web",
+  "name": "responsive-overlap-guard",
+  "description": "三档视口各跑一次 overlap 探针。这条流程对应「顶栏窄屏重叠」这类 P0 的回归守卫：任何一档出现重叠就变红。overflow 没有放进来——画布本身是可拖拽的无限平面，探针会把它的内部滚动宽度当成内容被裁切。",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": "desktop" },
+    { "name": "desktop-overlap", "action": "assert", "probe": ["overlap"] },
+    { "name": "tablet", "action": "viewport", "viewport": "tablet" },
+    { "name": "tablet-overlap", "action": "assert", "probe": ["overlap"] },
+    { "name": "mobile", "action": "viewport", "viewport": "mobile" },
+    { "name": "mobile-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

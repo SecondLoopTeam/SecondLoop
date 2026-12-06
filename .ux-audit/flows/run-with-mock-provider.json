@@ -1,0 +1,14 @@
+{
+  "targetType": "web",
+  "name": "run-with-mock-provider",
+  "description": "起一次完整 Run 并等到终态。前提：先把设置里的 Agent / 图片通道指向 .ux-audit/mock-provider.mjs（Base URL http://127.0.0.1:4599/v1），否则这条流程会真的花模型与生图额度。它只验证「运行链路能走完并产出交付物」，不验证生成质量。",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": "desktop" },
+    { "name": "open", "action": "goto", "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline" },
+    { "name": "settle", "action": "wait", "ms": 2500 },
+    { "name": "start-run", "action": "click", "target": "运行" },
+    { "name": "run-started", "action": "wait", "ms": 4000 },
+    { "name": "run-status", "action": "assert", "expect": { "text": "已完成" } },
+    { "name": "deliverables-present", "action": "assert", "expect": { "text": "交付物" } }
+  ]
+}
