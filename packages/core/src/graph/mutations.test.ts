@@ -561,3 +561,73 @@ describe('unknown mutation kinds', () => {
     ).toThrow(/unknown mutation kind "updateArtifact"/);
   });
 });
+
+describe('step output contract', () => {
+  it('flags a step that declares no output port', () => {
+    // A step is a skill, and a skill must say what it produces. Without this check the node
+    // validated clean, then could never fill an artifact — the graph had nothing to wire it
+    // to and the run pruned it with no explanation.
+    const graph = pipelineGraph();
+    const step = nodeOf<StepNode>(graph, 's-final');
+    step.outputs = [];
+
+    expect(validateGraph(graph).map((issue) => issue.code)).toContain('step_without_output_contract');
+  });
+
+  it('accepts a step that declares an output port', () => {
+    expect(validateGraph(pipelineGraph())).toEqual([]);
+  });
+});
+
+/**
+ * An entry's value is written through a mutation, and only an entry may have one.
+ *
+ * The entry card is where an operator types what they want produced; `sourceInput` is what
+ * the trigger reads to materialise the entry artifact before the run function starts. With
+ * no mutation able to write it, the entry stayed empty, every downstream step ran on
+ * `{"error": "no topic"}`, and the canvas looked correctly wired the whole time.
+ */
+describe('setSourceInput', () => {
+  function entryGraph(): GraphIR {
+    return {
+      graphId: 'graph-entry',
+      version: 1,
+      nodes: [{ id: 'a-topic', nodeType: 'artifact', label: 'Topic', dataType: { ...MD } }],
+      edges: [],
+      blackboardSchemaVersion: 1,
+    };
+  }
+
+  it('stores the value on an entry artifact', () => {
+    const graph = entryGraph();
+
+    const { graph: next } = applyMutations(graph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', value: '冷萃咖啡液的夏日通勤喝法' },
+    ]);
+
+    expect(nodeOf<ArtifactNode>(next, 'a-topic').sourceInput).toEqual({
+      value: '冷萃咖啡液的夏日通勤喝法',
+    });
+    expect(next.version).toBeGreaterThan(graph.version);
+  });
+
+  it('refuses a step, where there is no input slot to fill', () => {
+    const graph = pipelineGraph();
+
+    expect(() =>
+      applyMutations(graph, [{ kind: 'setSourceInput', nodeId: 's-draft', value: 'x' }]),
+    ).toThrow(/is a step/);
+  });
+
+  /**
+   * A mid-graph artifact's value comes from the step that fills it. Accepting a second
+   * source of truth here would let the canvas show one thing while the run used another.
+   */
+  it('refuses an artifact that something already fills', () => {
+    const graph = pipelineGraph();
+
+    expect(() =>
+      applyMutations(graph, [{ kind: 'setSourceInput', nodeId: 'a-draft', value: 'x' }]),
+    ).toThrow(/is not an entry/);
+  });
+});

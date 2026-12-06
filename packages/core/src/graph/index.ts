@@ -43,12 +43,15 @@ export {
   validateTypes,
 } from './topology.js';
 
+export { manualInputHash, pickArtifactRow } from './artifact-selection.js';
+
 export type {
   ExecutionPlan,
   NodeDisposition,
   PlanOptions,
   PlannedArtifact,
   PlannedStep,
+  SkipReason,
 } from './plan.js';
 export {
   affectedSubtree,

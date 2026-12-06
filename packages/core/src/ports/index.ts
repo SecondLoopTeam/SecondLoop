@@ -7,6 +7,7 @@ import type {
   LifecycleMode,
   NodeBudget,
   ReservationReleaseReason,
+  RerunScope,
   SandboxResultStatus,
   UsageReport,
 } from '../contracts/graph.js';
@@ -16,6 +17,22 @@ export interface TriggerRunParams {
   graphSnapshot: GraphIR;
   blackboardSnapshot: BlackboardSnapshot;
   startNodeIds?: string[];
+  /**
+   * How far a re-run reaches.
+   *
+   * `single` recomputes only the seeded nodes and leaves their dependants stale, which is
+   * what an operator comparing two attempts at one step wants. `downstream` continues
+   * through them. Absent means `downstream` — the behaviour before the field existed.
+   */
+  scope?: RerunScope;
+  /**
+   * The run this one continues, when it is a partial re-run.
+   *
+   * The new run recomputes `startNodeIds` and nothing else, so everything upstream of them
+   * keeps the bytes the base run produced. Frozen on the row for the same reason the start
+   * set is: a replay reads the row, and the trigger event is gone by then.
+   */
+  baseRunId?: string;
 }
 
 export interface SendSandboxResultParams {
@@ -140,6 +157,14 @@ export interface InvokeFastNodeParams {
   modelRef: string;
   messages: unknown[];
   budget: NodeBudget;
+  /**
+   * Which configured role this call spends.
+   *
+   * Absent means `agent`. A fast step is meant to run on the operator's cheap text model
+   * when they configured one, and on the agent's when they did not — collapsing the two
+   * would send every fast step to the expensive model the dialog was told to keep out of it.
+   */
+  role?: 'agent' | 'fast_text';
   onDelta: (delta: string) => Promise<void>;
 }
 

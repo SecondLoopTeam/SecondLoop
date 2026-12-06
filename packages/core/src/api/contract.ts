@@ -7,7 +7,9 @@ import type {
   GraphIR,
   MediaKind,
   PortSpec,
+  RerunScope,
   StepNode,
+  UsageReport,
 } from '../contracts/graph.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 
@@ -41,12 +43,27 @@ export interface RunNodeView {
   /** Why the node did not run, when `state === 'skipped'`. */
   skipReason?: string;
   error?: string;
+  /**
+   * What the node cost, read back from its `node_succeeded` event.
+   *
+   * Carried on the view rather than only in the live stream so a page refresh still shows
+   * the duration and tokens: the event log is durable, the client's stream buffer is not.
+   */
+  usage?: UsageReport;
   /** Set when the node is waiting for a human, so the panel can key its decision. */
   awaitingApproval?: {
     attempt: number;
     /** Candidate node ids the operator may pick, for a `branch_select` checkpoint. */
     branchCandidates: string[];
   };
+  /**
+   * Set on a candidate artifact once the operator has chosen at its checkpoint.
+   *
+   * A losing candidate is not deleted — it had to be produced for the human to compare —
+   * so the canvas needs this to fold it into a "已剪枝" card with an "展开找回" action
+   * instead of leaving it looking like live work.
+   */
+  branchOutcome?: 'selected' | 'rejected';
 }
 
 export interface RunView {
@@ -54,6 +71,15 @@ export interface RunView {
   workspaceId: string;
   graphId: string;
   graphVersion: number;
+  /**
+   * This run's ordinal within its workflow, 1-based, oldest first.
+   *
+   * The top bar names a run the way the design does — `Run #14 · 10:28` — and an ordinal
+   * is the only part of that a UUID cannot supply. It is derived on read rather than
+   * stored: a counter column would need backfilling and would drift the moment a run row
+   * was written outside the route.
+   */
+  runNumber: number;
   status: 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'aborted';
   createdAt: string;
   updatedAt: string;
@@ -86,6 +112,8 @@ export interface WorkbenchState {
   revision: number;
   /** Whether the draft has an undo step available. */
   canUndo: boolean;
+  /** Whether the draft has a redo step available. */
+  canRedo: boolean;
 }
 
 export interface SaveWorkbenchRequest {
@@ -94,11 +122,29 @@ export interface SaveWorkbenchRequest {
   positions: CanvasPositions;
   /** Revision the client edited from. Omitted means "overwrite unconditionally". */
   baseRevision?: number;
+  /**
+   * Whether this save is an undoable edit. Defaults to `true`.
+   *
+   * A card drag saves layout only, and the plan is explicit that positions "落盘不污染撤销
+   * 栈": without this flag every debounced drag flush would push an undo step, so a single
+   * card nudge would cost the operator a press of Undo and push their last real edit
+   * further down the stack.
+   */
+  pushUndo?: boolean;
+  /**
+   * Which workflow this save belongs to.
+   *
+   * The route defaults to "the most recently updated workflow" for old bookmarks, which is
+   * exactly wrong for a background flush: it would write this canvas's layout onto whichever
+   * workflow happened to be touched last.
+   */
+  graphId?: string;
 }
 
 export interface SaveWorkbenchResponse {
   revision: number;
   blackboard: BlackboardSnapshot;
+  canRedo: boolean;
 }
 
 /**
@@ -112,6 +158,12 @@ export interface MutateWorkbenchRequest {
   mutations: GraphMutation[];
   /** The revision the client edited from. A stale value is a 409, never a silent overwrite. */
   baseRevision: number;
+  /**
+   * The workflow being edited. Optional so an old client keeps working, but the canvas
+   * always sends it: without it the server resolves "the most recently updated workflow",
+   * and an edit would land on a workflow the operator is not looking at.
+   */
+  graphId?: string;
   /** Apply nothing; return the diff and the diagnostics that would result. */
   dryRun?: boolean;
   /** Shown in the undo stack so an operator can tell an agent's edit from their own. */
@@ -129,10 +181,13 @@ export interface MutateWorkbenchResponse {
   /** Structural problems that would block a run. Empty for a clean batch. */
   issues: string[];
   canUndo: boolean;
+  canRedo: boolean;
 }
 
 export interface UndoWorkbenchRequest {
   baseRevision: number;
+  /** The workflow whose undo cursor moves; same reason as `MutateWorkbenchRequest.graphId`. */
+  graphId?: string;
 }
 
 export interface UndoWorkbenchResponse {
@@ -142,6 +197,7 @@ export interface UndoWorkbenchResponse {
   /** What the undone batch changed, so the canvas can re-highlight it. */
   diff: GraphDiff;
   canUndo: boolean;
+  canRedo: boolean;
 }
 
 /**
@@ -160,6 +216,11 @@ export interface AgentMutateRequest {
   scope: AgentScope;
   instruction: string;
   baseRevision: number;
+  /**
+   * The workflow the instruction is about. The agent reads the draft it is editing, so
+   * without this it would propose changes against the wrong workflow's graph.
+   */
+  graphId?: string;
   /** The run an operator is looking at, so runtime steering has somewhere to go. */
   runId?: string;
 }
@@ -176,6 +237,13 @@ export interface AgentMutateResponse {
 }
 
 export interface StartRunRequest {
+  /**
+   * Which workflow to run.
+   *
+   * Omitted means the workspace's most recently updated one, which is what keeps a client
+   * from before multi-workflow able to start a run at all.
+   */
+  graphId?: string;
   /** Omitted means every entry artifact. */
   startNodeIds?: string[];
   /** Re-run one node and everything downstream of it. */
@@ -185,11 +253,32 @@ export interface StartRunRequest {
    * run, which is what makes "force run after confirming the risk" an explicit act.
    */
   acknowledgeWarnings?: boolean;
+  /**
+   * Values for this run's entry artifacts, keyed by artifact-node id.
+   *
+   * Entry material is per-run data, not part of the workflow definition: the same pipeline
+   * runs on a different topic every time, and folding the topic into the saved graph would
+   * make every run overwrite the last one's input in the draft's undo history. The value is
+   * merged into the frozen snapshot for this run only.
+   */
+  entryInputs?: Record<string, { value?: unknown; assetUri?: string }>;
 }
 
 export interface StartRunResponse {
   runId: string;
   status: RunView['status'];
+}
+
+/**
+ * A re-run of one node.
+ *
+ * `scope` is explicit rather than inferred from which control was clicked, because the two
+ * answers cost very different amounts: `downstream` recomputes every step that consumes
+ * this node, `single` recomputes only the node itself and leaves its dependants marked
+ * stale. Absent means `downstream` — the behaviour before this field existed.
+ */
+export interface RerunNodeRequest {
+  scope?: RerunScope;
 }
 
 export interface SubmitApprovalRequest extends ApprovalPayload {}
@@ -252,4 +341,238 @@ export interface CreateNodeRequest {
   label: string;
   skillId?: string;
   nearNodeId?: string;
+}
+
+/* ------------------------------------------------------------------------- *
+ * M1.6 additions
+ * ------------------------------------------------------------------------- */
+
+/** The three model roles the settings dialog configures. */
+export type ProviderRole = 'agent' | 'fast_text' | 'image';
+
+/** Wire protocol. Only `openai` is implemented this cycle; the others save but fail the test. */
+export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
+
+/** The folded advanced block. Every field is optional; an empty field is not sent upstream. */
+export interface AdvancedParams {
+  reasoningEffort?: string;
+  temperature?: number;
+}
+
+/**
+ * One role's stored configuration, as the browser sees it.
+ *
+ * There is no `apiKey` field, and there never will be: the ciphertext never leaves the
+ * control plane. What the dialog needs to render is *whether* a key is configured and
+ * where the effective value came from, so `hasApiKey` and `source` carry that instead.
+ */
+export interface ProviderSettingsView {
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  defaultModel: string;
+  /** Whether a key is stored. The value itself is never returned. */
+  hasApiKey: boolean;
+  /**
+   * Where the effective configuration came from. `env` means the deployment's environment
+   * variables supplied it and the database has no row; `ui` means the operator saved it.
+   */
+  source: 'env' | 'ui';
+  /** Only meaningful for `fast_text` and `image`: reuse the agent role's endpoint and key. */
+  inheritAgent: boolean;
+  advancedParams: AdvancedParams;
+}
+
+export interface SettingsResponse {
+  agent: ProviderSettingsView;
+  fastText: ProviderSettingsView;
+  image: ProviderSettingsView;
+  /**
+   * Which roles are usable right now. The workbench blocks a run until `agent` is true,
+   * and the settings dialog opens itself on first load when it is not.
+   */
+  ready: { agent: boolean; fastText: boolean; image: boolean };
+}
+
+/**
+ * A settings save.
+ *
+ * `apiKey` omitted or empty means "keep the stored ciphertext". That is the difference
+ * between an operator changing the model name and an operator wiping their key by saving a
+ * form they did not retype.
+ */
+export interface SaveSettingsRequest {
+  role: ProviderRole;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  defaultModel: string;
+  apiKey?: string;
+  inheritAgent?: boolean;
+  advancedParams?: AdvancedParams;
+}
+
+export interface SaveSettingsResponse {
+  settings: SettingsResponse;
+}
+
+export interface TestSettingsRequest {
+  role: ProviderRole;
+  /**
+   * Test what is in the dialog right now instead of what was last saved.
+   *
+   * The button sits in the same form as the fields, so the operator's mental model is
+   * "does what I typed work". Probing the saved row instead answered a different question:
+   * a freshly typed wrong key came back "successful" because the *previous* key was still
+   * stored, and the operator only found out on the first real run. A test that can only
+   * confirm the old configuration is worse than no test.
+   *
+   * Omitted means "probe the saved configuration", which is what the first-run flow and
+   * any caller outside the dialog still want.
+   */
+  draft?: {
+    protocol: ProviderProtocol;
+    baseUrl: string;
+    defaultModel: string;
+    /** Empty means "reuse the stored key", mirroring `PUT /api/settings`. */
+    apiKey?: string;
+    advancedParams?: AdvancedParams;
+  };
+}
+
+export interface TestSettingsResponse {
+  ok: boolean;
+  /** A human-readable outcome, always present — including for the unsupported protocols. */
+  message: string;
+}
+
+/** One workflow the workbench can switch between. */
+export interface WorkflowSummary {
+  graphId: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListWorkflowsResponse {
+  workflows: WorkflowSummary[];
+  /** The workflow a request without a `graphId` resolves to: the most recently updated. */
+  activeGraphId: string | null;
+}
+
+/** One ready-made starting pipeline an empty workspace can be created from. */
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  description: string;
+  /** The `skills/` directory names this template chains, in order. */
+  skills: string[];
+}
+
+export interface ListWorkflowTemplatesResponse {
+  templates: WorkflowTemplate[];
+}
+
+export interface CreateWorkflowRequest {
+  name: string;
+  /**
+   * How the empty canvas is filled. `blank` writes an empty graph; `agent` asks the
+   * workbench agent for a starting flow from `instruction`; `template` instantiates one of
+   * the ready-made pipelines named by `templateId`.
+   */
+  seed?: 'blank' | 'agent' | 'template';
+  instruction?: string;
+  /** Which `GET /api/workflow-templates` entry to instantiate, when `seed: 'template'`. */
+  templateId?: string;
+}
+
+export interface CreateWorkflowResponse {
+  workflow: WorkflowSummary;
+  /** Present when `seed: 'agent'` produced a starting graph. */
+  graph?: GraphIR;
+}
+
+export interface RenameWorkflowRequest {
+  name: string;
+}
+
+/** A run in the history switcher. */
+export interface RunHistoryEntry extends RunSummary {
+  /** A short, human-readable digest of the entry material this run started from. */
+  entrySummary: string;
+  /** How many nodes in this run are parked on a checkpoint right now. */
+  pendingApprovals: number;
+}
+
+export interface ListRunsResponse {
+  runs: RunHistoryEntry[];
+  /** Opaque cursor for the next page; absent when this is the last page. */
+  nextCursor?: string;
+}
+
+/** One node waiting for a human decision, for the top bar's badge and focus jump. */
+export interface PendingApproval {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  /** The artifact node whose card the operator should be looking at. */
+  artifactNodeId: string;
+}
+
+export interface ListPendingApprovalsResponse {
+  approvals: PendingApproval[];
+}
+
+export interface AbortRunResponse {
+  ok: boolean;
+  /**
+   * The status the run holds *after* the request.
+   *
+   * Present when the abort was a no-op because the run had already ended: the caller asked
+   * to stop something that was already stopped, which is a success, but the run keeps the
+   * status it earned. Without it the client would flip its own badge to `aborted` and
+   * disagree with the server until the next poll.
+   */
+  status?: 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'aborted';
+}
+
+/** One deliverable, for the summary overlay and the ZIP assembly. */
+export interface DeliverableEntry {
+  artifactId: string;
+  nodeId: string;
+  name: string;
+  url: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+export interface ListDeliverablesResponse {
+  deliverables: DeliverableEntry[];
+}
+
+/**
+ * A manual artifact version.
+ *
+ * Metadata only — never bytes. The browser uploads through the signed target first and
+ * then names the resulting storage URI here, so the control plane never buffers an image or
+ * a text body inside a JSON request.
+ */
+export interface SaveArtifactVersionRequest {
+  storageUri: string;
+  type: MediaKind;
+  summary: string;
+  sizeBytes: number;
+  mimeType: string;
+}
+
+export interface SaveArtifactVersionResponse {
+  artifact: ArtifactEnvelope;
+}
+
+/** A skill's real body, for the second-level drawer and for public-skill prefill. */
+export interface SkillDetailResponse {
+  uri: string;
+  name: string;
+  /** The `SKILL.md` body without its frontmatter. */
+  body: string;
+  frontmatter: Record<string, unknown>;
+  allowedTools: string[];
 }

@@ -52,6 +52,7 @@ export type GraphMutationKind =
   | 'connect'
   | 'disconnect'
   | 'setApproval'
+  | 'setSourceInput'
   | 'setBlackboard';
 
 /**
@@ -65,6 +66,16 @@ export type GraphMutation =
   | { kind: 'addStep'; node: GraphNode & { nodeType: 'step' } }
   | { kind: 'removeNode'; nodeId: string }
   | { kind: 'updateArtifactType'; nodeId: string; dataType: DataTypeSpec; label?: string }
+  /**
+   * Set the value an entry artifact starts a run with.
+   *
+   * The entry card is where an operator types what they want produced, and the value has to
+   * live on the *node*: `sourceInput` is what the trigger reads to materialise the entry
+   * artifact before the run function starts. Without a way to write it the entry stayed
+   * empty and every downstream step ran on `{"error": "no topic"}` — the card looked
+   * editable, the graph looked wired, and nothing reached the model.
+   */
+  | { kind: 'setSourceInput'; nodeId: string; value?: unknown; assetUri?: string }
   | {
       kind: 'updateStep';
       nodeId: string;

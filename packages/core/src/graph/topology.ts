@@ -36,7 +36,8 @@ export type GraphIssueCode =
   | 'unbounded_cycle'
   | 'invalid_budget'
   | 'light_step_without_spec'
-  | 'skill_step_without_ref';
+  | 'skill_step_without_ref'
+  | 'step_without_output_contract';
 
 export interface GraphIssue {
   code: GraphIssueCode;
@@ -245,6 +246,16 @@ function validateStepNode(node: StepNode): GraphIssue[] {
     issues.push({
       code: 'skill_step_without_ref',
       message: `step "${node.id}" has kind "skill" but no skillRef`,
+      nodeId: node.id,
+    });
+  }
+  // A step is a skill, and a skill must declare what it produces. Without an output port the
+  // node can never fill an artifact, so the graph has nothing to wire it to and the run
+  // either prunes it or fails at the checkpoint — both long after the edit looked valid.
+  if (node.outputs.length === 0) {
+    issues.push({
+      code: 'step_without_output_contract',
+      message: `step "${node.id}" declares no output port, so it produces no artifact`,
       nodeId: node.id,
     });
   }

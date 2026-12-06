@@ -2,6 +2,7 @@ import type {
   ArtifactEnvelope,
   ArtifactNode,
   GraphIR,
+  RerunScope,
   StepNode,
 } from '../contracts/graph.js';
 import {
@@ -64,6 +65,17 @@ export interface PlannedArtifact {
   sourceInput?: ArtifactNode['sourceInput'];
 }
 
+/**
+ * Why a node is not part of this run.
+ *
+ * `stale` is distinct from `not_reachable` on purpose. Both mean "this node did not run",
+ * but only `stale` means "it did not run *because* its upstream is being recomputed, so
+ * what it shows you is out of date". A `single`-scope re-run is entirely made of these, and
+ * the canvas has to be able to say so rather than implying the node was pruned by a branch
+ * decision or was never in scope.
+ */
+export type SkipReason = 'not_reachable' | 'pruned' | 'branch_not_selected' | 'stale';
+
 export interface ExecutionPlan {
   /** Waves in execution order; nodes inside a wave may run in parallel. */
   waves: Array<{
@@ -72,7 +84,7 @@ export interface ExecutionPlan {
     artifacts: PlannedArtifact[];
   }>;
   /** Nodes excluded from this run, with the reason, for the canvas to explain itself. */
-  skipped: Array<{ nodeId: string; reason: 'not_reachable' | 'pruned' | 'branch_not_selected' }>;
+  skipped: Array<{ nodeId: string; reason: SkipReason }>;
 }
 
 export interface PlanOptions {
@@ -91,6 +103,15 @@ export interface PlanOptions {
    * re-run" switch from the plan.
    */
   startNodeIds?: readonly string[];
+  /**
+   * How far past `startNodeIds` the plan reaches. Default `downstream`.
+   *
+   * Under `single` the reachable set is the seeds themselves, so their dependants fall
+   * out of the plan and are reported as `not_reachable`: they are not stale because they
+   * failed, they are stale because the step they read from is being recomputed. Re-running
+   * them is a separate, separately-billed decision.
+   */
+  scope?: RerunScope;
   /**
    * `branch_select` outcome: only the named branch survives, its siblings are pruned.
    * `null` means no branch decision has been made yet.
@@ -116,7 +137,15 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
       ? options.startNodeIds
       : entryArtifactIds(graph);
 
-  const reachable = collectDownstream(graph, roots);
+  // `single` stops at the seeds. Their dependants are deliberately left out rather than
+  // planned-and-cached: a step whose upstream is being recomputed must not be allowed to
+  // report a cache hit against the input it no longer has. They are labelled `stale`
+  // rather than `not_reachable` so the canvas can say "out of date" instead of "pruned".
+  const downstream = collectDownstream(graph, roots);
+  const reachable =
+    options.scope === 'single'
+      ? new Set(roots.filter((nodeId) => graph.nodes.some((node) => node.id === nodeId)))
+      : downstream;
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
 
   // Pruning is a node set, derived from the decision, for one reason: a `branch` edge runs
@@ -175,7 +204,11 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
 
   for (const node of graph.nodes) {
     if (!reachable.has(node.id)) {
-      skipped.push({ nodeId: node.id, reason: 'not_reachable' });
+      // Reachable from the seeds but deliberately not run: `single` scope.
+      skipped.push({
+        nodeId: node.id,
+        reason: downstream.has(node.id) ? 'stale' : 'not_reachable',
+      });
     } else if (pruned.has(node.id)) {
       skipped.push({ nodeId: node.id, reason: 'branch_not_selected' });
     }

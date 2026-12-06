@@ -24,6 +24,7 @@ export type {
   OutputManifestArtifact,
   PortSpec,
   ReservationReleaseReason,
+  RerunScope,
   SandboxResultStatus,
   SkillVariantOverride,
   StepNode,

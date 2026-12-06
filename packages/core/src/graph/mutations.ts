@@ -378,6 +378,39 @@ function applyOne(
       };
     }
 
+    case 'setSourceInput': {
+      const node = nodes.find((candidate) => candidate.id === mutation.nodeId);
+      if (node === undefined) throw new MutationError(mutation, `node "${mutation.nodeId}" does not exist`);
+      if (!isArtifactNode(node)) {
+        throw new MutationError(
+          mutation,
+          `source input lives on an entry artifact, but "${mutation.nodeId}" is a step`,
+        );
+      }
+      // Only an entry has an input to set. A mid-graph artifact's value comes from the step
+      // that fills it, so accepting one here would create a second, silently ignored source
+      // of truth for the same slot.
+      if (edges.some((edge) => edge.target === node.id && edge.kind !== 'branch')) {
+        throw new MutationError(
+          mutation,
+          `"${mutation.nodeId}" is not an entry: something already fills it`,
+        );
+      }
+      const after: ArtifactNode = {
+        ...node,
+        sourceInput: {
+          ...(mutation.value === undefined ? {} : { value: mutation.value }),
+          ...(mutation.assetUri === undefined ? {} : { assetUri: mutation.assetUri }),
+        },
+      };
+      return {
+        nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
+        edges,
+        nodeChange: { type: 'modify', before: node, after },
+        versionBump: true,
+      };
+    }
+
     case 'setBlackboard':
       // The blackboard is not a node and not an edge, so the graph is untouched; the flag
       // is what tells the caller the *draft* changed and its hash must be recomputed.

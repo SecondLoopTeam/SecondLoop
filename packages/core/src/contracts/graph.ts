@@ -208,6 +208,18 @@ export type CanvasStreamEventKind =
 
 export type ApprovalDecision = 'approve' | 'reject' | 'branch_select';
 
+/**
+ * How much of the graph a re-run covers.
+ *
+ * `single` recomputes only the node the operator pointed at and leaves everything
+ * downstream showing the result of the previous attempt; `downstream` continues through
+ * them. They are different intents — "redo this one card so I can compare attempts" versus
+ * "redo this and everything that consumed it" — and the second one costs real money, so it
+ * is a choice rather than an inference. `downstream` is the default because it is what a
+ * re-run meant before the field existed.
+ */
+export type RerunScope = 'single' | 'downstream';
+
 export type SandboxResultStatus = 'succeeded' | 'failed' | 'timed_out' | 'aborted';
 
 export type LifecycleMode = 'ephemeral' | 'session_reuse';
@@ -263,6 +275,14 @@ export interface ApprovalPayload {
   annotations?: string;
   /** Folded into the next attempt's inputHash when a rejection re-runs the producer. */
   revisionInstruction?: string;
+  /**
+   * The manual version an operator saved while answering this checkpoint, if any.
+   *
+   * "Save edits and release" writes a `manual` row and then approves. Without carrying that
+   * row back, the interpreter would keep the AI draft it parked on and resume downstream on
+   * it, so the edit would show on the canvas but never reach the next step.
+   */
+  artifact?: ArtifactEnvelope;
   actorId: string;
   idempotencyKey: string;
 }
@@ -283,6 +303,15 @@ export interface UsageReport {
   completionTokens: number;
   sandboxSeconds: number;
   modelCalls: number;
+  /**
+   * Wall-clock time the step took, as the harness measured it.
+   *
+   * `sandboxSeconds` is time inside the container, which is zero for a step that never got
+   * one (an LLM-only step, a cache hit). The card shows elapsed time, so it needs this:
+   * without it the duration was visible while the stream was live and gone after a refresh,
+   * which is the one thing the step card is supposed to survive.
+   */
+  durationMs?: number;
   estimatedCostUsdMicros?: number;
 }
 

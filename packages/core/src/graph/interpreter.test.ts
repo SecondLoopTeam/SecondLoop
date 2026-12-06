@@ -686,4 +686,118 @@ describe('GraphInterpreter checkpoints', () => {
     expect(result.status).toBe('succeeded');
     expect(result.executed).toEqual(['s-draft', 's-final']);
   });
+
+  it('consumes the manual version a save-and-release approval carries, not the AI draft', async () => {
+    const { interpreter } = harness();
+    const draftSeenByFinal: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-checkpoint-manual',
+      graph: linearGraph(true),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: async (context) => {
+        // The downstream step reads the draft through its input slot; recording it here is
+        // what proves the edited row — not the AI draft the interpreter parked on — flows on.
+        if (context.planned.node.id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('draft') ?? []) {
+            draftSeenByFinal.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'idem-manual',
+        artifact: {
+          artifactId: 'manual-draft',
+          runId: 'run-tests',
+          nodeId: 'a-draft',
+          attempt: 1,
+          inputHash: 'manual:ai:1',
+          type: 'markdown',
+          summary: 'edited by hand',
+          storageUri: 'artifacts/a-draft.manual.md',
+          sizeBytes: 200,
+          origin: 'manual',
+        },
+      }),
+    });
+
+    expect(draftSeenByFinal).toEqual(['manual-draft']);
+    // The map the run returns (and a resume reseeds from) must hold the manual row too.
+    expect(result.artifactsByNode.get('a-draft')?.artifactId).toBe('manual-draft');
+    expect(result.status).toBe('succeeded');
+  });
+
+  /**
+   * The replay an approval actually triggers.
+   *
+   * Answering a checkpoint re-executes the whole run body. On that pass the checkpointed
+   * step's input is unchanged, so its cache key hits — and the hit used to overwrite the
+   * seeded manual row and return before the checkpoint block, which is the only code that
+   * applies the operator's edit. The result was a run whose card showed the manual version
+   * while its downstream step consumed the AI one, i.e. exactly the "card and downstream
+   * disagree" failure the plan forbids.
+   */
+  it('keeps a seeded manual row when the checkpointed step is a cache hit on replay', async () => {
+    const { interpreter, repository } = harness();
+    const draftSeenByFinal: string[] = [];
+
+    // The AI draft the step produced on the first pass, already cached under this run's
+    // input hash — that is what makes the replay a cache hit.
+    const first = await interpreter.run({
+      runId: 'run-replay-manual-1',
+      graph: linearGraph(true),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: succeed(),
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'idem-first',
+      }),
+    });
+    seedCache(repository, first);
+
+    const manualDraft: ArtifactEnvelope = {
+      ...envelope('a-draft', 'manual:ai:1'),
+      artifactId: 'manual-draft',
+      origin: 'manual',
+      summary: 'edited by hand',
+    };
+
+    const result = await interpreter.run({
+      runId: 'run-replay-manual',
+      graph: linearGraph(true),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      // What the resume seeds: the manual row the approval is about to carry.
+      seedArtifacts: new Map([['a-draft', manualDraft]]),
+      executeNode: async (context) => {
+        if (context.planned.node.id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('draft') ?? []) {
+            draftSeenByFinal.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'idem-replay-manual',
+      }),
+    });
+
+    expect(draftSeenByFinal).toEqual(['manual-draft']);
+    expect(result.artifactsByNode.get('a-draft')?.artifactId).toBe('manual-draft');
+    expect(result.status).toBe('succeeded');
+  });
 });

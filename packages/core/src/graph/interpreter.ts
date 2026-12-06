@@ -6,6 +6,7 @@ import type {
   CanvasStreamEvent,
   CanvasStreamEventKind,
   GraphIR,
+  RerunScope,
   StepNode,
   UsageReport,
 } from '../contracts/graph.js';
@@ -75,6 +76,13 @@ export interface RunGraphParams {
   blackboard: BlackboardSnapshot;
   workspaceId: string;
   startNodeIds?: readonly string[];
+  /**
+   * How far past `startNodeIds` to walk. Default `downstream`.
+   *
+   * `single` exists so an operator can recompute one card without paying for everything
+   * that reads it; the dependants are reported as skipped, which is what marks them stale.
+   */
+  scope?: RerunScope;
   executeNode: NodeExecutor;
   requestApproval?: ApprovalRequester;
   /** Soft-steer instructions per step, already applied before the run starts. */
@@ -101,6 +109,16 @@ export interface RunGraphParams {
    * event and the canvas never sees it.
    */
   startSeq?: number;
+  /**
+   * Artifacts that already exist before the walk starts, keyed by artifact-node id.
+   *
+   * An entry artifact carries its value in `sourceInput`, but that is a *declaration* on the
+   * node, not a stored artifact. Unless the caller turns it into a real envelope first, a
+   * step reading the entry finds nothing and the whole downstream chain runs on empty input.
+   * Seeding them here keeps the interpreter's `artifactsByNode` the single source of "what a
+   * step can read", whichever way the artifact came into being.
+   */
+  seedArtifacts?: ReadonlyMap<string, ArtifactEnvelope>;
 }
 
 export interface RunGraphResult {
@@ -150,7 +168,7 @@ export class GraphInterpreter {
     // under a stale hash.
     const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
 
-    const artifactsByNode = new Map<string, ArtifactEnvelope>();
+    const artifactsByNode = new Map<string, ArtifactEnvelope>(params.seedArtifacts ?? []);
     const cacheHits: string[] = [];
     const executed: string[] = [];
     const errors: Array<{ nodeId: string; error: string }> = [];
@@ -196,6 +214,7 @@ export class GraphInterpreter {
         blackboardContentHash: contentHash,
         artifactsByNode,
         ...(params.startNodeIds ? { startNodeIds: params.startNodeIds } : {}),
+        ...(params.scope === undefined ? {} : { scope: params.scope }),
         ...(selection === null ? {} : { selectedBranchNodeId: selection }),
         ...(params.configDefaultsBySkill
           ? { configDefaultsBySkill: params.configDefaultsBySkill }
@@ -243,6 +262,22 @@ export class GraphInterpreter {
         planned.inputHash,
       );
       if (cached !== null) {
+        // A manual row outranks the cache hit. The cache key describes what the *AI* step
+        // produced, so a hit here means "the model's draft is unchanged" — it says nothing
+        // about a version the operator saved over it. Overwriting with `cached` put the AI
+        // draft back into the map the downstream steps read from, and because this branch
+        // returns before the checkpoint block, the swapped-in manual artifact was never
+        // re-applied on the replay that follows an approval: the card showed the edit while
+        // the next step consumed the original.
+        const existing = artifactsByNode.get(outputArtifact.id);
+        if (existing?.origin === 'manual') {
+          cacheHits.push(outputArtifact.id);
+          await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
+            artifactId: existing.artifactId,
+            fromCache: true,
+          });
+          return null;
+        }
         artifactsByNode.set(outputArtifact.id, cached);
         cacheHits.push(outputArtifact.id);
         await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
@@ -281,6 +316,10 @@ export class GraphInterpreter {
         await emit(outputArtifact.id, attempt, 'artifact_ready', {
           artifactId: envelope.artifactId,
           fromCache: false,
+          // The step's own cost travels with the event that says it finished: the client's
+          // live buffer is gone after a refresh, and the event log is what remains to
+          // rebuild the card's duration and token line from.
+          ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
 
         if (outputArtifact.requiresApproval !== true) return null;
@@ -300,6 +339,18 @@ export class GraphInterpreter {
             error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
           });
           await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
+          return decision;
+        }
+
+        // "Save edits and release" approves with the manual row the save wrote. Swap the AI
+        // draft the interpreter is holding for that row, or every downstream step keeps
+        // consuming the AI original and the edit silently does nothing in a real run.
+        if (decision?.artifact !== undefined) {
+          artifactsByNode.set(outputArtifact.id, {
+            ...decision.artifact,
+            nodeId: outputArtifact.id,
+            attempt,
+          });
         }
         return decision ?? null;
       }
@@ -307,7 +358,12 @@ export class GraphInterpreter {
       errors.push({ nodeId: step.id, error: outcome.error });
       const kind: CanvasStreamEventKind =
         outcome.status === 'aborted' ? 'node_aborted' : 'node_failed';
-      await emit(step.id, attempt, kind, { error: outcome.error });
+      // A failed step still burned tokens and sandbox time; dropping its usage would make a
+      // retried-then-failed node look free in the run's total.
+      await emit(step.id, attempt, kind, {
+        error: outcome.error,
+        ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+      });
       return null;
     };
 
