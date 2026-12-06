@@ -221,7 +221,10 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
             </button>
             <button
               type="button"
-              onClick={() => props.onApprove(props.activeNodeId)}
+              onClick={() => {
+                props.onApprove(props.activeNodeId);
+                props.onClose();
+              }}
               disabled={props.busy}
               className="h-8 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
             >

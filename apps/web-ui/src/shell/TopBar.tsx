@@ -13,6 +13,9 @@ import { Icon } from '../icons/Icon.js';
  *    never a list of messages inline.
  * 3. Run and Stop are separate buttons, not a toggle. "Stop" that only appears once a run
  *    starts is a button that is missing exactly when an operator is looking for it.
+ *
+ * Responsive: the bar keeps its height and lets the secondary cluster scroll horizontally
+ * on narrow viewports, rather than clipping controls off the right edge.
  */
 
 export interface TopBarProps {
@@ -75,13 +78,13 @@ function BarButton(props: {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="z-40 flex h-12 w-full shrink-0 flex-nowrap items-center justify-between overflow-hidden border-b border-border bg-surface px-3 whitespace-nowrap">
-      <div className="flex min-w-0 flex-nowrap items-center gap-2">
+    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap md:h-12 md:flex-nowrap md:overflow-hidden md:py-0">
+      <div className="flex min-w-0 shrink-0 flex-nowrap items-center gap-2">
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent text-white">
             <Icon name="hub" size={14} />
           </span>
-          <span className="font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary">
+          <span className="hidden font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary sm:inline">
             SecondLoop
           </span>
         </div>
@@ -89,11 +92,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenWorkflowMenu}
-          // Shrinkable, unlike its siblings: the workflow name is the one label with a
-          // `truncate` cap, so it is what gives way when the bar runs out of width. With
-          // every child `shrink-0` the left cluster overflowed the header's
-          // `overflow-hidden` and the run badge was clipped mid-string.
-          className="flex h-7 min-w-[104px] shrink items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+          className="flex h-7 min-w-[104px] shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
         >
           <Icon name="account_tree" size={14} className="text-text-secondary" />
           <span className="min-w-0 max-w-[168px] truncate">{props.workflowName}</span>
@@ -110,8 +109,8 @@ export function TopBar(props: TopBarProps) {
         </button>
       </div>
 
-      <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
-        <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm">
+      <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+        <div className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm md:flex">
           <span className="flex items-center gap-1 whitespace-nowrap text-warning">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span>{props.warnings} 告警</span>
@@ -132,13 +131,9 @@ export function TopBar(props: TopBarProps) {
           <Icon name="play_arrow" size={14} filled />
           <span>运行</span>
         </BarButton>
-        <BarButton
-          onClick={props.onStop}
-          disabled={!props.isRunning}
-          title="停止正在进行的运行"
-        >
+        <BarButton onClick={props.onStop} disabled={!props.isRunning} title="停止正在进行的运行">
           <Icon name="stop" size={14} filled className="text-text-secondary" />
-          <span>停止</span>
+          <span className="hidden sm:inline">停止</span>
         </BarButton>
 
         <button
@@ -152,36 +147,32 @@ export function TopBar(props: TopBarProps) {
               props.pendingApprovals > 0 ? 'animate-pulse' : 'opacity-40'
             }`}
           />
-          <span>{props.pendingApprovals} 处待拍板</span>
+          <span className="hidden sm:inline">{props.pendingApprovals} 处待拍板</span>
         </button>
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 
         <BarButton onClick={props.onTidy} title="重新排布卡片">
           <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
-          <span>Tidy Up</span>
+          <span className="hidden lg:inline">Tidy Up</span>
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次改图">
           <Icon name="undo" size={14} className="text-text-secondary" />
-          <span>撤销</span>
+          <span className="hidden lg:inline">撤销</span>
         </BarButton>
         <BarButton onClick={props.onRedo} disabled={!props.canRedo} title="重做">
           <Icon name="redo" size={14} className="text-text-secondary" />
-          <span>重做</span>
+          <span className="hidden lg:inline">重做</span>
         </BarButton>
         <BarButton onClick={props.onOpenDeliverables} title="交付物清单与一键下载">
-          {/* The design gives this button `inventory_2`; `download` was a stand-in from before
-              that glyph existed in the closed set, and read as "save file" rather than "the box
-              of deliverables". */}
+          {/* The design gives this button `inventory_2`; `download` was a stand-in before that
+              glyph existed in the closed set, and read as "save file" rather than "the box of
+              deliverables". */}
           <Icon name="inventory_2" size={14} className="text-text-secondary" />
-          <span>交付物 ({props.deliverableCount})</span>
+          <span className="hidden lg:inline">交付物 ({props.deliverableCount})</span>
+          <span className="lg:hidden">{props.deliverableCount}</span>
         </BarButton>
 
-        {/*
-          The appearance toggle. Not drawn in the Stitch screens — the plan names it as one
-          of the three allowed additions — so it takes the bar's own icon-button shape
-          rather than inventing a control style.
-        */}
         <button
           type="button"
           aria-label={props.isDark ? '切换到明色' : '切换到暗色'}

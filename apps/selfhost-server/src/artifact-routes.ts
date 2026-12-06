@@ -31,6 +31,69 @@ import { cachedArtifactIdFromEvents } from './routes.js';
  * of guessing from graph shape.
  */
 
+
+/**
+ * The bytes decide the file type, not the media kind.
+ *
+ * An image step can return JPEG while the graph's media kind says `image` and the artifact
+ * row says `image/png`; naming that file `.png` produces a download that most viewers open
+ * and strict tools refuse. Sniffing the signature at the download boundary is cheap and
+ * keeps the stored key stable.
+ */
+const IMAGE_SIGNATURES: ReadonlyArray<{
+  extension: string;
+  mimeType: string;
+  test: (bytes: Uint8Array) => boolean;
+}> = [
+  {
+    extension: 'jpg',
+    mimeType: 'image/jpeg',
+    test: (bytes) => bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff,
+  },
+  {
+    extension: 'png',
+    mimeType: 'image/png',
+    test: (bytes) =>
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47,
+  },
+  {
+    extension: 'gif',
+    mimeType: 'image/gif',
+    test: (bytes) => bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46,
+  },
+  {
+    extension: 'webp',
+    mimeType: 'image/webp',
+    test: (bytes) =>
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50,
+  },
+];
+
+function sniffImage(bytes: Uint8Array): { extension: string; mimeType: string } | null {
+  return IMAGE_SIGNATURES.find((signature) => signature.test(bytes)) ?? null;
+}
+
+async function sniffStoredImage(
+  deps: Dependencies,
+  storageUri: string,
+): Promise<{ extension: string; mimeType: string } | null> {
+  try {
+    const bytes = await deps.storage.readObject(storageUri.slice('sl://local/'.length));
+    return sniffImage(bytes);
+  } catch {
+    // A missing object is reported by the download itself; naming falls back to the
+    // declared media kind rather than failing the whole listing.
+    return null;
+  }
+}
+
 function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
   return {
     artifactId: row.id,
@@ -266,13 +329,14 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
       if (chosen === undefined) continue;
       // The graph's label is what the operator named this deliverable; the artifact's own
       // summary is a model's description of the body and makes a poor file name.
-      const name = `${node.label || node.id}.${MEDIA_EXTENSIONS[chosen.type]}`;
+      const sniffed = chosen.type === 'image' ? await sniffStoredImage(deps, chosen.storageUri) : null;
+      const name = `${node.label || node.id}.${sniffed?.extension ?? MEDIA_EXTENSIONS[chosen.type]}`;
       deliverables.push({
         artifactId: chosen.artifactId,
         nodeId: node.id,
         name,
         url: await downloadPath(deps, chosen.storageUri, { name }),
-        mimeType: MEDIA_MIME_TYPES[chosen.type],
+        mimeType: sniffed?.mimeType ?? MEDIA_MIME_TYPES[chosen.type],
         sizeBytes: chosen.sizeBytes,
       });
     }
@@ -337,7 +401,8 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
 
       // Two nodes may share a label; a duplicate name inside a ZIP silently overwrites, so
       // the later one gets a numeric suffix instead.
-      const base = `${node.label || node.id}.${MEDIA_EXTENSIONS[chosen.type]}`;
+      const sniffed = chosen.type === 'image' ? sniffImage(bytes) : null;
+      const base = `${node.label || node.id}.${sniffed?.extension ?? MEDIA_EXTENSIONS[chosen.type]}`;
       let name = base;
       let suffix = 2;
       while (used.has(name)) {

@@ -54,6 +54,16 @@ export function ReviewModal(props: ReviewModalProps) {
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   const runtime = run?.nodes.find((candidate) => candidate.nodeId === nodeId);
 
+  // Esc closes every review modal: they are full-screen and the close button is a corner
+  // away from where the operator is reading.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') props.onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [props.onClose]);
+
   useEffect(() => {
     if (node?.nodeType !== 'artifact') return;
     // JSON is reviewed as text: its preview already carries the decoded body, and the

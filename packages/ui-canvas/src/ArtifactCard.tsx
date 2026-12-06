@@ -237,7 +237,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       <header className="flex h-8 items-center justify-between gap-1 rounded-t-lg border-b border-border/60 bg-surface-sunken/40 px-space-sm">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`h-2 w-2 shrink-0 rounded-full ${DOT_CLASS[status]}`} aria-hidden="true" />
-          <span className="truncate font-title-md text-title-md text-text-primary" title={data.label}>
+          <span className="line-clamp-2 break-words font-title-md text-title-md text-text-primary" title={data.label}>
             {data.label}
           </span>
         </div>
@@ -358,6 +358,18 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 下载
               </button>
             </div>
+          </div>
+        ) : null}
+
+        {!isWaiting && status === 'ok' ? (
+          <div className="nodrag nopan">
+            <button
+              type="button"
+              className="h-6 w-full rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+              onClick={() => runtime.onOpenReview(id)}
+            >
+              审校
+            </button>
           </div>
         ) : null}
 

@@ -48,12 +48,16 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
     }
 
     const runRows = await deps.db
-      .select({ id: runs.id, graphSnapshot: runs.graphSnapshot })
+      .select({ id: runs.id, status: runs.status, graphSnapshot: runs.graphSnapshot })
       .from(runs)
       .where(and(eq(runs.workspaceId, deps.config.workspaceId), eq(runs.graphId, graphId)));
 
     const pending: PendingApproval[] = [];
     for (const run of runRows) {
+      // A run that already ended (aborted or failed) can still carry an un-decided
+      // `checkpoint_waiting` in its log; surfacing it puts the badge on a dead run and lets
+      // an operator "approve" an error artifact. Only live runs are actionable.
+      if (run.status === 'aborted' || run.status === 'failed') continue;
       const events: CanvasStreamEvent[] = await deps.eventBus.replayAfterSeq(run.id, 0);
       const decided = await deps.db
         .select()

@@ -89,6 +89,12 @@ export interface CanvasProps extends CanvasActions {
   diagnostics?: readonly TypeDiagnostic[];
   /** Edges that are blocking a run; the canvas marks them as blocked. */
   blockedEdgeIds?: readonly string[];
+  /**
+   * Bumped by the shell when the graph should be re-framed (first load, Tidy Up, undo of a
+   * layout change). React Flow's own `fitView` prop only runs on mount, so a re-layout
+   * otherwise leaves cards outside the viewport.
+   */
+  fitViewKey?: number;
 }
 
 const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepCard };
@@ -163,6 +169,7 @@ function CanvasSurface(props: CanvasProps) {
     setEdges(derived.edges);
   }, [derived, setNodes, setEdges]);
 
+
   const runtimes = useMemo<Record<string, NodeRuntime>>(
     () => (run === null ? {} : runtimesFromRunView(run)),
     [run],
@@ -210,7 +217,16 @@ function CanvasSurface(props: CanvasProps) {
    * The start is captured here and the end decides — if `toNode` is null the operator let go
    * over the background, which is the signal to open the picker rather than give up.
    */
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, fitView } = useReactFlow();
+  // Re-frame the whole graph when the shell asks for it. Deferred by a tick so the new
+  // positions are in the store before React Flow measures them.
+  useEffect(() => {
+    if (props.fitViewKey === undefined) return;
+    const timer = window.setTimeout(() => {
+      void fitView({ padding: 0.2, duration: 200 });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [props.fitViewKey, fitView]);
   const dragOrigin = useRef<{
     nodeId: string;
     direction: NodeCreationDirection;
@@ -360,7 +376,7 @@ function CanvasSurface(props: CanvasProps) {
          * control the plan forbids, and React Flow's default styling is a fixed dark button
          * that ignores the theme — it stayed near-black on a light canvas.
          */}
-        <MiniMap pannable zoomable nodeColor={miniMapColor} />
+        <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
       {pendingCreate === null ? null : (
         <NodeCreatorPopover

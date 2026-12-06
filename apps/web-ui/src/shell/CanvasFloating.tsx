@@ -82,7 +82,7 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
   if (!props.expanded) {
     return (
       <div
-        className="absolute bottom-3 left-1/2 z-30 -translate-x-1/2"
+        className="absolute bottom-16 left-1/2 md:bottom-3 z-30 -translate-x-1/2"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
       >
@@ -105,7 +105,7 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
   }
 
   return (
-    <div className="absolute bottom-3 left-1/2 z-30 w-[520px] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface floating-shadow">
+    <div className="absolute bottom-16 left-1/2 md:bottom-3 z-30 w-[520px] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface floating-shadow">
       <header className="flex h-9 items-center justify-between border-b border-border/60 bg-surface-sunken/40 px-3">
         <div className="flex items-center gap-1.5">
           <Icon name="auto_awesome" size={16} className="text-accent" />

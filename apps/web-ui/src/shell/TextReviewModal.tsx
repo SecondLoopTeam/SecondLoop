@@ -318,6 +318,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
                   props.onChange(draft);
                   if (changed) props.onSaveOnly();
                   props.onApprove();
+                  props.onClose();
                 }}
                 className="h-8 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
               >

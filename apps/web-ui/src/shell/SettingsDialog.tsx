@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   AdvancedParams,
   ProviderProtocol,
@@ -116,6 +116,14 @@ const FIELD_CLASS =
   'h-7 rounded-lg border border-border bg-surface-raised px-space-sm font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none';
 
 export function SettingsDialog(props: SettingsDialogProps) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') props.onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [props.onClose]);
+
   const [drafts, setDrafts] = useState<Record<ProviderRole, SettingsDraft>>(() => ({
     agent: draftFrom(props.settings.agent),
     fast_text: draftFrom(props.settings.fastText),

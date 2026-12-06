@@ -164,6 +164,8 @@ export function App() {
   // Held in a ref rather than in the memo's dependency list so a switch does not rebuild
   // `workbench` and re-run its mount-time load.
   const activeGraphIdRef = useRef<string | null>(readGraphIdFromUrl());
+  // Bumped when the canvas should re-frame: first load of a graph and after Tidy Up.
+  const [fitViewKey, setFitViewKey] = useState(0);
   const workbenchApi = useMemo(
     () => ({
       load: () =>
@@ -272,7 +274,6 @@ export function App() {
   const [metaExpanded, setMetaExpanded] = useState(false);
   const [metaInput, setMetaInput] = useState('');
   const [zoom, setZoom] = useState(1);
-  const [fitSignal, setFitSignal] = useState(0);
   const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
   const [deliverablesOpen, setDeliverablesOpen] = useState(false);
@@ -349,7 +350,12 @@ export function App() {
   useEffect(() => {
     let active = true;
     const poll = (): void => {
-      listRuns()
+      // Scoped to the workflow on screen: an unscoped call answers for "the most recently
+      // updated workflow", so opening an older graph showed another graph's runs and the
+      // newest run was never auto-selected — which is why a failed run's reason vanished
+      // after a refresh.
+      const graphId = activeGraphIdRef.current;
+      listRuns(graphId === null ? undefined : { graphId })
         .then((next) => {
           if (active) setRuns(next.runs);
         })
@@ -733,6 +739,17 @@ export function App() {
     }
   }, [reportError, workbench]);
 
+  // Frame a graph once, when it first arrives. React Flow's `fitView` prop only runs on
+  // mount, so a graph loaded after the canvas mounted could otherwise stay off-screen.
+  const fittedGraphRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (graph === null) return;
+    const key = activeGraphIdRef.current ?? 'default';
+    if (fittedGraphRef.current === key) return;
+    fittedGraphRef.current = key;
+    setFitViewKey((value) => value + 1);
+  }, [graph]);
+
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
       if (graph === null) return;
@@ -754,7 +771,10 @@ export function App() {
       setStarting(true);
       setShellError(null);
       try {
-        const started = await startRun(acknowledgeWarnings ? { acknowledgeWarnings: true } : {});
+        const started = await startRun({
+          ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        });
         setSelectedRunId(started.runId);
         setRuns((await listRuns()).runs);
         setRunGate(null);
@@ -832,6 +852,9 @@ export function App() {
       // meant the one gesture most worth keeping was the one guaranteed to be lost on
       // refresh.
       handlePositionsChange(relaxOverlaps(await layoutGraph(graph)));
+      // The whole point of Tidy Up is to see the new layout; without this the cards that
+      // moved right simply leave the viewport.
+      setFitViewKey((value) => value + 1);
     } catch (cause) {
       reportError(cause);
     } finally {
@@ -1124,6 +1147,46 @@ export function App() {
     },
     [refreshWorkflows, reportError, workbench],
   );
+
+  /**
+   * Give an empty graph its first node.
+   *
+   * "从空白开始" used to be a dead end: the blank workflow has no nodes, and every way of
+   * creating one in this canvas starts from an existing card's handle. The entry artifact
+   * is the one node that needs no upstream, so seeding it here is what makes the blank path
+   * usable at all.
+   */
+  const handleAddStarterNode = useCallback(async () => {
+    setShellError(null);
+    try {
+      const result = await mutateWorkbench({
+        mutations: [
+          {
+            kind: 'addArtifact',
+            node: {
+              id: `entry-${Math.random().toString(36).slice(2, 8)}`,
+              label: '入口',
+              nodeType: 'artifact',
+              deliverable: false,
+              requiresApproval: false,
+              dataType: { media: 'markdown', cardinality: 'single' },
+              sourceInput: { value: '' },
+            },
+          },
+        ],
+        baseRevision: preview.revision,
+        label: '添加入口节点',
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+      });
+      if (result.revision === undefined) {
+        setShellError('服务器没有提交这次改动，请重试');
+        return;
+      }
+      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [preview.revision, workbench, reportError]);
 
   const handleCreateBlank = useCallback(async () => {
     await handleCreateWorkflow();
@@ -1875,21 +1938,45 @@ export function App() {
             </div>
           ) : null}
 
+          {shellError === null ? null : (
+            <div className="absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger shadow-lg">
+              <span className="min-w-0 break-words">{shellError}</span>
+              <button
+                type="button"
+                className="shrink-0 underline"
+                onClick={() => setShellError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {isBlankGraph ? (
-            <EmptyWorkbench
-              onCreateFromPrompt={(instruction) => void handleCreateFromPrompt(instruction)}
-              onStartBlank={() => void handleCreateBlank()}
-              onUploadReference={(file) => void handleUploadReference(file)}
-              onOpenSettings={() => setSettingsOpen(true)}
-              templates={workflowTemplates}
-              onCreateFromTemplate={(templateId, name) => void handleCreateFromTemplate(templateId, name)}
-              busy={bootstrapping}
-              blocked={settings !== null && !settings.ready.agent}
-              error={shellError}
-            />
-          ) : (
-            <>
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-space-lg">
+              <div className="pointer-events-auto w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg text-center floating-shadow">
+                <p className="font-title-md text-title-md text-text-primary">这张工作流还没有节点</p>
+                <p className="mt-space-xs font-body-sm text-body-sm text-text-secondary">
+                  先放一个入口节点，再把它连到后面的步骤。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleAddStarterNode()}
+                  className="mt-space-md h-9 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90"
+                >
+                  添加入口节点
+                </button>
+                {shellError === null ? null : (
+                  <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+                    {shellError}
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          <>
               <Canvas
+                fitViewKey={fitViewKey}
                 graph={graph}
                 positions={workbench.positions}
                 run={run}
@@ -1920,7 +2007,13 @@ export function App() {
                 onUploadSourceAsset={handleUploadSourceAsset}
                 onLoadPreview={handleLoadPreview}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
-                onError={(error) => setShellError(error.message)}
+                onError={(error) => {
+                  // React Flow reports a zero-sized parent once on the first paint, before
+                  // the flex container has been measured; the graph renders a frame later.
+                  // Surfacing that as a run error is noise the operator cannot act on.
+                  if (error.message.startsWith('004:')) return;
+                  setShellError(error.message);
+                }}
               />
 
               {openEdgeWarning === null ? null : (
@@ -1944,7 +2037,7 @@ export function App() {
                 zoomPercent={zoomPercent}
                 onZoomIn={() => setZoom((value) => Math.min(2.5, value + 0.1))}
                 onZoomOut={() => setZoom((value) => Math.max(0.1, value - 0.1))}
-                onFitView={() => setFitSignal((value) => value + 1)}
+                onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
 
@@ -1964,7 +2057,6 @@ export function App() {
                 replySummary={agentReply?.summary ?? null}
               />
             </>
-          )}
 
           {preview.preview === null ? null : (
             <DiffPreviewPanel

@@ -55,7 +55,7 @@ describe('checkConnection', () => {
     const check = checkConnection(g, { source: 'cover', target: 'writer' });
     expect(check.accepted).toBe(false);
     expect(check.state).toBe('incompatible');
-    expect(check.message).toContain('cannot be read');
+    expect(check.message).toContain('无法被接受');
     expect(connectionMutation({ source: 'cover', target: 'writer' }, check)).toBeNull();
   });
 

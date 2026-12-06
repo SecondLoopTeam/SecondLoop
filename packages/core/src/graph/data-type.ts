@@ -50,7 +50,7 @@ export function compareDataTypes(
       edgeId: null,
       state: 'incompatible',
       layer: 'media',
-      message: `an ${upstream.media} artifact cannot be read by a port that accepts ${downstream.media}`,
+      message: `${upstream.media} 产物无法被接受 ${downstream.media} 的端口读取`,
     });
     // Cardinality is meaningless once the carrier is wrong, and reporting both would
     // suggest two independent repairs where only one exists.
@@ -64,8 +64,8 @@ export function compareDataTypes(
       layer: 'cardinality',
       message:
         upstream.cardinality === 'single'
-          ? 'a single artifact cannot fill a port that expects a list'
-          : 'a list of artifacts cannot fill a port that expects one',
+          ? '单个产物无法填入需要列表的端口'
+          : '产物列表无法填入只接受单个产物的端口',
     });
     return { state: 'incompatible', diagnostics };
   }
@@ -81,7 +81,7 @@ export function compareDataTypes(
       edgeId: null,
       state: 'warning',
       layer: 'fields',
-      message: `the upstream ${upstream.media} does not declare ${missingFields.join(', ')}, which this port needs`,
+      message: `上游 ${upstream.media} 未声明 ${missingFields.join('、')}，本端口需要这些字段`,
       missingFields,
     });
   }
@@ -92,7 +92,7 @@ export function compareDataTypes(
       edgeId: null,
       state: 'warning',
       layer: 'media_constraints',
-      message: `this port wants a ${requiredAspect} aspect ratio; upstream declares ${upstream.mediaConstraints?.aspectRatio ?? 'none'}`,
+      message: `本端口要求 ${requiredAspect} 画幅，上游声明的是 ${upstream.mediaConstraints?.aspectRatio ?? '未声明'}`,
     });
   }
 
@@ -105,7 +105,7 @@ export function compareDataTypes(
         edgeId: null,
         state: 'warning',
         layer: 'media_constraints',
-        message: `upstream does not declare ${unsupported.join(', ')}`,
+        message: `上游未声明 ${unsupported.join('、')}`,
       });
     }
   }

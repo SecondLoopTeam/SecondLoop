@@ -182,7 +182,7 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
   if (graph.nodes.length > 0 && entryArtifactIds(graph).length === 0) {
     issues.push({
       code: 'missing_entry_artifacts',
-      message: 'graph has nodes but no artifact without an incoming edge, so nothing can start a run',
+      message: '图中没有任何带上游输入的产物节点，因此无法开始运行',
     });
   }
 
@@ -195,7 +195,7 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
     if (!fed) {
       issues.push({
         code: 'orphan_step',
-        message: `step "${node.id}" declares no input ports and has no incoming edge`,
+        message: `步骤「${node.id}」既没有输入端口，也没有入边`,
         nodeId: node.id,
       });
     }

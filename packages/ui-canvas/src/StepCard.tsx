@@ -136,7 +136,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`h-2 w-2 shrink-0 rounded-full ${DOT_CLASS[status]}`} aria-hidden="true" />
-          <span className="truncate font-title-md text-title-md text-text-primary" title={data.label}>
+          <span className="line-clamp-2 break-words font-title-md text-title-md text-text-primary" title={data.label}>
             {data.label}
           </span>
         </div>

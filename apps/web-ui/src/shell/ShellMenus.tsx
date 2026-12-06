@@ -12,10 +12,11 @@ import { Icon } from '../icons/Icon.js';
  * the workflow it belongs to — "run 42" alone tells nobody anything.
  */
 
-function MenuShell(props: { children: React.ReactNode; width: string }) {
+function MenuShell(props: { children: React.ReactNode; width: string; align?: 'left' | 'right' }) {
+  const align = props.align ?? 'left';
   return (
     <div
-      className={`absolute left-0 top-full z-50 mt-1 overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+      className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
     >
       {props.children}
     </div>
@@ -135,7 +136,7 @@ const STATUS_LABEL: Record<string, string> = {
 
 export function RunHistoryMenu(props: RunHistoryMenuProps) {
   return (
-    <MenuShell width="w-[340px]">
+    <MenuShell width="w-[340px]" align="right">
       <div className="max-h-[360px] overflow-y-auto p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
