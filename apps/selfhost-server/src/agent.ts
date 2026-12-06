@@ -22,6 +22,7 @@ import {
   validateTypes,
 } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
+import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import type { LlmGatewayPort } from '@secondloop/core';
 
 /**
@@ -69,11 +70,22 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
 
   const reply = await params.llmGateway.invokeFastNode({
     actorId: params.config.actorId,
-    modelRef: params.config.llm.defaultModel,
+    // Empty on purpose: the gateway resolves the agent role at call time, so a model saved
+    // in the settings dialog reaches the graph-editing conversation instead of the value
+    // the process happened to boot with.
+    modelRef: '',
     messages: [{ role: 'user', content: prompt }],
     budget: { maxSteps: 1, maxTokens: 4096, timeoutSec: 120 },
     onDelta: async () => {},
   });
+
+  // An upstream that streams no deltas is not a successful proposal. Without this the
+  // caller applies an empty batch and the operator gets a workflow whose canvas is blank,
+  // with nothing to explain why — which is exactly what "generate from one sentence"
+  // looked like before the empty case was distinguished from the "no change" case.
+  if (reply.outputText.trim() === '') {
+    throw new Error('模型没有返回任何内容，请重试或换一个模型。');
+  }
 
   const parsed = parseAgentReply(reply.outputText);
   const mutations = sanitizeMutations(parsed.mutations, params.graph);
@@ -227,6 +239,8 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
     '3. Do not change any node outside your scope.',
     '4. Do not invent a skill id that is not in the palette.',
     '',
+    SKILL_AUTHORING_RULES,
+    '',
     `Instruction: ${params.instruction}`,
   ].join('\n');
 }
@@ -287,6 +301,16 @@ function sanitizeMutations(
     if (typeof mutation !== 'object' || mutation === null) continue;
     const kind = (mutation as { kind?: unknown }).kind;
     if (typeof kind !== 'string') continue;
+
+    // A proposal may build its own context: on a blank canvas the nodes and the edges
+    // between them all arrive in one list, and a `connect` names ids that only the
+    // preceding `addArtifact`/`addStep` in *this* proposal created. Checking every edge
+    // against the graph as it stands before the proposal therefore dropped all of them —
+    // "generate a workflow from one sentence" produced nodes with no connections.
+    if (kind === 'addArtifact' || kind === 'addStep') {
+      const added = (mutation as { node?: { id?: unknown } }).node?.id;
+      if (typeof added === 'string') allowed.add(added);
+    }
 
     if (scope !== undefined && scope.kind === 'node') {
       const target = (mutation as { nodeId?: unknown }).nodeId;
