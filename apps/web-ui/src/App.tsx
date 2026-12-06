@@ -1000,11 +1000,23 @@ export function App() {
   );
 
   const handleLoadPreview = useCallback(
-    (nodeId: string) => {
-      const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
+    (nodeId: string, artifactIdOverride?: string) => {
+      const artifactId =
+        artifactIdOverride ??
+        run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return;
       getArtifactPreview(artifactId)
-        .then((result) => setPreviews((current) => ({ ...current, [nodeId]: result })))
+        .then((result) => {
+          setPreviews((current) => ({ ...current, [nodeId]: result }));
+          // A stale failure would otherwise outlive the artifact it described: the card skips
+          // loading a preview while an error is recorded, so it never gets the chance to.
+          setPreviewErrors((current) => {
+            if (current[nodeId] === undefined) return current;
+            const next = { ...current };
+            delete next[nodeId];
+            return next;
+          });
+        })
         .catch((cause: unknown) => {
           setPreviewErrors((current) => ({ ...current, [nodeId]: messageOf(cause) }));
         });
@@ -1391,12 +1403,20 @@ export function App() {
           delete next[nodeId];
           return next;
         });
-        handleLoadPreview(nodeId);
-        // The replacement changes which row the node resolves to, and that row is what the
-        // review modal reads its state from. Refreshing only the preview left the modal on
-        // "采纳当前方案并放行" with no 恢复 AI 原图 button even though the manual row was
-        // already stored: the picture had changed and the panel still said nothing had.
-        refreshRun();
+        setPreviewErrors((current) => {
+          if (current[nodeId] === undefined) return current;
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        // The replacement changes which row the node resolves to, and that row is what both
+        // the preview and the review modal read from. Previewing with the id this closure
+        // still holds asks for the row that was just superseded, so the view is fetched first
+        // and the preview follows the row it now names.
+        const refreshed = await refreshRun();
+        const savedId = refreshed?.nodes.find((node) => node.nodeId === nodeId)?.artifact
+          ?.artifactId;
+        if (savedId !== undefined) handleLoadPreview(nodeId, savedId);
       } catch (cause) {
         reportError(cause);
       }
@@ -1429,10 +1449,18 @@ export function App() {
           delete next[nodeId];
           return next;
         });
-        handleLoadPreview(nodeId);
-        // Same reason as the replace path: restoring deletes the manual row, and the modal's
-        // "manual" flag and primary button are derived from the run view that row lives in.
-        refreshRun();
+        setPreviewErrors((current) => {
+          if (current[nodeId] === undefined) return current;
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        // Same reason as the replace path: restoring deletes the manual row, and both the
+        // modal's "manual" flag and the artifact id to preview live in the refreshed view.
+        const refreshed = await refreshRun();
+        const restoredId = refreshed?.nodes.find((node) => node.nodeId === nodeId)?.artifact
+          ?.artifactId;
+        if (restoredId !== undefined) handleLoadPreview(nodeId, restoredId);
       } catch (cause) {
         reportError(cause);
       }
@@ -1481,6 +1509,12 @@ export function App() {
         });
         delete textDrafts.current[nodeId];
         setPreviews((current) => {
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        setPreviewErrors((current) => {
+          if (current[nodeId] === undefined) return current;
           const next = { ...current };
           delete next[nodeId];
           return next;

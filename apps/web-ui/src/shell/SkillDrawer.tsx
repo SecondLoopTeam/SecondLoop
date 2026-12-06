@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   CanvasStreamEvent,
   NodeTraceResponse,
@@ -55,6 +55,16 @@ function Section(props: { title: string; children: React.ReactNode; hint?: strin
 }
 
 export function SkillDrawer(props: SkillDrawerProps) {
+  // A panel that opens without taking focus is a panel a keyboard user has to hunt for.
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    panelRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus();
+    };
+  }, []);
+
   const [traceOpen, setTraceOpen] = useState(false);
   const [trace, setTrace] = useState<NodeTraceResponse | null>(null);
   const [traceError, setTraceError] = useState<string | null>(null);
@@ -92,8 +102,10 @@ export function SkillDrawer(props: SkillDrawerProps) {
 
   return (
     <aside
+      ref={panelRef}
+      tabIndex={-1}
       aria-label="技能详情"
-      className="z-30 flex h-full w-[360px] shrink-0 flex-col border-l border-border bg-surface"
+      className="z-30 flex h-full w-[360px] shrink-0 flex-col border-l border-border bg-surface outline-none"
     >
       <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-space-lg py-space-md">
         <div className="min-w-0">

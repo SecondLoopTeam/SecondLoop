@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GraphMutation, StepNode } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import type { SkillOption } from '@secondloop/ui-canvas';
@@ -75,6 +75,17 @@ const TEXTAREA_CLASS =
 export function StepInspector(props: StepInspectorProps) {
   const { node, skills } = props;
   const source = stepSource(node);
+  // Opening the inspector is a deliberate move; leaving focus on the card behind it makes
+  // the panel invisible to a keyboard or screen-reader user until they tab into it by luck.
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    panelRef.current?.focus();
+    return () => {
+      if (previous instanceof HTMLElement) previous.focus();
+    };
+  }, []);
+
   const [name, setName] = useState(node.label);
   const [prompt, setPrompt] = useState(node.lightSpec?.prompt ?? '');
   const [conversation, setConversation] = useState('');
@@ -101,8 +112,10 @@ export function StepInspector(props: StepInspectorProps) {
 
   return (
     <aside
+      ref={panelRef}
+      tabIndex={-1}
       aria-label="步骤检查器"
-      className="z-30 flex h-full w-[340px] shrink-0 flex-col border-l border-border bg-surface"
+      className="z-30 flex h-full w-[340px] shrink-0 flex-col border-l border-border bg-surface outline-none"
     >
       <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-space-lg py-space-md">
         <div className="min-w-0">

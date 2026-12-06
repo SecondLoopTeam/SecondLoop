@@ -25,7 +25,14 @@ export interface RunViewState {
   run: RunView | null;
   loading: boolean;
   error: string | null;
-  refresh(): void;
+  /**
+   * Refetch and hand back the view that came back.
+   *
+   * Callers that write to a node and then immediately re-read it (replacing or restoring an
+   * artifact) need the *new* view, not the one their closure captured — asking for a preview
+   * with the id they still hold fetches the row the write just removed.
+   */
+  refresh(): Promise<RunView | null>;
 }
 
 export function useRunView(
@@ -41,8 +48,39 @@ export function useRunView(
   // not turn into a burst of GETs, and the last event in the burst must still be seen.
   const inFlight = useRef(false);
   const queued = useRef(false);
+  const nonceRef = useRef(0);
+  // Each waiter names the fetch generation it will accept. A waiter that asks while a
+  // request is already in flight must not be answered by *that* request: its response
+  // describes the run as it was before the write that prompted the refresh.
+  const awaiting = useRef<Array<{ resolve: (view: RunView | null) => void; after: number }>>([]);
 
-  const refresh = useCallback(() => setNonce((value) => value + 1), []);
+  const settle = useCallback((generation: number, view: RunView | null) => {
+    const keep: typeof awaiting.current = [];
+    for (const entry of awaiting.current) {
+      if (generation >= entry.after) entry.resolve(view);
+      else keep.push(entry);
+    }
+    awaiting.current = keep;
+  }, []);
+
+  const drain = useCallback((view: RunView | null) => {
+    const pending = awaiting.current;
+    awaiting.current = [];
+    for (const entry of pending) entry.resolve(view);
+  }, []);
+
+  const refresh = useCallback((): Promise<RunView | null> => {
+    return new Promise((resolve) => {
+      awaiting.current.push({ resolve, after: nonceRef.current + 1 });
+      // Always ask for a new fetch: coalescing into the request already in flight would
+      // answer with the state the caller is trying to move away from.
+      setNonce((value) => value + 1);
+    });
+  }, []);
+
+  // A refresh whose request never lands (unmount, run switch) must not leave its caller
+  // waiting forever.
+  useEffect(() => () => drain(null), [drain]);
 
   const structuralCount = events.reduce(
     (count, event) => (STRUCTURAL_EVENTS.has(event.kind) ? count + 1 : count),
@@ -63,20 +101,24 @@ export function useRunView(
       setRun(null);
       setLoading(false);
       setError(null);
+      drain(null);
       return;
     }
 
     let active = true;
     inFlight.current = true;
+    nonceRef.current = nonce;
     setLoading(true);
 
     getRun(runId)
       .then((next) => {
+        settle(nonce, next);
         if (!active) return;
         setRun(next);
         setError(null);
       })
       .catch((cause: unknown) => {
+        settle(nonce, null);
         if (!active) return;
         setError(cause instanceof Error ? cause.message : String(cause));
       })
@@ -93,7 +135,7 @@ export function useRunView(
     return () => {
       active = false;
     };
-  }, [runId, nonce]);
+  }, [runId, nonce, settle, drain]);
 
   return { run, loading, error, refresh };
 }
