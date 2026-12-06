@@ -79,6 +79,40 @@ describe('LocalStorage signed endpoints', () => {
     expect(download.headers.get('content-type')).toBe('image/png');
   });
 
+  it('rejects an upload whose bytes are declared as another type', async () => {
+    // The target is issued for text/plain; sending image bytes under an image content type
+    // used to be accepted, which let a file masquerade as whatever the uploader claimed.
+    const target = await storage.createUploadTarget({
+      key: 'roundtrip/mismatch.bin',
+      maxBytes: 64,
+      allowedMimeTypes: ['text/plain'],
+    });
+    const response = await storage.handleHttpRequest(
+      new Request(target.uploadUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'image/png' },
+        body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+      }),
+    );
+    expect(response.status).toBe(415);
+  });
+
+  it('accepts the declared type even when the client adds a charset parameter', async () => {
+    const target = await storage.createUploadTarget({
+      key: 'roundtrip/charset.txt',
+      maxBytes: 64,
+      allowedMimeTypes: ['text/plain'],
+    });
+    const response = await storage.handleHttpRequest(
+      new Request(target.uploadUrl, {
+        method: 'PUT',
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+        body: new TextEncoder().encode('hello'),
+      }),
+    );
+    expect(response.status).toBe(200);
+  });
+
   it('rejects an upload whose signature was tampered with', async () => {
     const target = await storage.createUploadTarget({
       key: 'roundtrip/tampered.bin',

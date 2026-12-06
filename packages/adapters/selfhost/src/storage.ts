@@ -87,8 +87,15 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     return target;
   }
 
-  function signUpload(key: string, expiresAtSec: number, maxBytes: number): string {
-    return hmacSha256Hex(uploadSecret, `upload\n${key}\n${expiresAtSec}\n${maxBytes}`);
+  function signUpload(
+    key: string,
+    expiresAtSec: number,
+    maxBytes: number,
+    mime: string,
+  ): string {
+    // The type is part of what the target authorises: without it in the signature a client
+    // could keep the URL and swap the declared type for anything.
+    return hmacSha256Hex(uploadSecret, `upload\n${key}\n${expiresAtSec}\n${maxBytes}\n${mime}`);
   }
 
   function signDownload(key: string, expiresAtSec: number): string {
@@ -130,15 +137,17 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
       // holding bytes would otherwise silently overwrite another artifact.
       await mkdir(dirname(path), { recursive: true });
       const expiresAtSec = expiryFrom(params.expiresInSec);
+      const mime = params.allowedMimeTypes[0] ?? 'application/octet-stream';
       const query = new URLSearchParams({
         key: params.key,
         expires: String(expiresAtSec),
         maxBytes: String(params.maxBytes),
-        sig: signUpload(params.key, expiresAtSec, params.maxBytes),
+        mime,
+        sig: signUpload(params.key, expiresAtSec, params.maxBytes, mime),
       });
       return {
         uploadUrl: `${baseUrl}${UPLOAD_PATH}?${query.toString()}`,
-        headers: { 'content-type': params.allowedMimeTypes[0] ?? 'application/octet-stream' },
+        headers: { 'content-type': mime },
         storageUri: storageUriFor(params.key),
       };
     },
@@ -191,8 +200,15 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     if (expiresAtSec * 1000 < Date.now()) {
       return new Response('expired', { status: 403 });
     }
-    if (!equalText(signature, signUpload(key, expiresAtSec, maxBytes))) {
+    const mime = url.searchParams.get('mime') ?? 'application/octet-stream';
+    if (!equalText(signature, signUpload(key, expiresAtSec, maxBytes, mime))) {
       return new Response('bad signature', { status: 403 });
+    }
+    // The signed type is the one the target was issued for; anything else means the caller
+    // is trying to store a different kind of file than it asked permission for.
+    const sentType = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (sentType !== '' && sentType !== mime.toLowerCase()) {
+      return new Response('unsupported media type', { status: 415 });
     }
 
     const declaredLength = request.headers.get('content-length');
