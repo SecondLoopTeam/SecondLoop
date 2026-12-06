@@ -34,11 +34,30 @@ export const runs = pgTable(
      * replay has to reproduce the same start set after the event is gone.
      */
     startNodeIds: jsonb('start_node_ids').$type<string[]>(),
+    /**
+     * The run whose artifacts this run starts from, when it is a partial re-run.
+     *
+     * A re-run names one step to recompute; everything upstream of it keeps the bytes the
+     * previous run produced. Without this link the new run loaded only its own (empty)
+     * artifact set, so the seeded step dispatched with an empty `/workspace/input`.
+     */
+    baseRunId: text('base_run_id'),
     status: text('status').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('runs_workspace_idx').on(table.workspaceId)],
+  (table) => [
+    index('runs_workspace_idx').on(table.workspaceId),
+    // Run history is read one workflow at a time, newest first; without the graph column
+    // the workspace index narrows to every run in the workspace and the sort is a scan.
+    index('runs_workspace_graph_created_idx').on(
+      table.workspaceId,
+      table.graphId,
+      table.createdAt,
+    ),
+    // Every re-run reads its parent by this column.
+    index('runs_base_run_idx').on(table.baseRunId),
+  ],
 );
 
 export const nodeExecutions = pgTable(
@@ -181,23 +200,32 @@ export const sandboxResults = pgTable(
 );
 
 /**
- * The editable canvas draft, one row per workspace.
+ * The editable canvas draft, one row per workflow.
  *
  * Separate from `runs` on purpose: a run freezes its graph and blackboard snapshot at
  * trigger time, and an operator editing the canvas while a run is suspended at an
  * approval must not be able to mutate what that run will resume with. `revision` is a
  * compare-and-set token — a save carrying a stale revision is rejected instead of
  * silently overwriting an edit that landed in another tab.
+ *
+ * `undoSeq` is the cursor into `workbench_undo`: the row at `seq = undoSeq` is the state
+ * this draft holds, so undo and redo move the pointer instead of deleting rows.
  */
-export const workbenchDrafts = pgTable('workbench_drafts', {
-  workspaceId: text('workspace_id').primaryKey(),
-  graph: jsonb('graph').notNull(),
-  blackboard: jsonb('blackboard').notNull(),
-  /** Canvas card positions. Not part of `GraphIR`: layout is not orchestration. */
-  positions: jsonb('positions').notNull().default({}),
-  revision: integer('revision').notNull().default(1),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const workbenchDrafts = pgTable(
+  'workbench_drafts',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    graph: jsonb('graph').notNull(),
+    blackboard: jsonb('blackboard').notNull(),
+    /** Canvas card positions. Not part of `GraphIR`: layout is not orchestration. */
+    positions: jsonb('positions').notNull().default({}),
+    revision: integer('revision').notNull().default(1),
+    undoSeq: integer('undo_seq').notNull().default(0),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.graphId] })],
+);
 
 /**
  * The draft's undo stack.
@@ -211,7 +239,8 @@ export const workbenchUndo = pgTable(
   'workbench_undo',
   {
     workspaceId: text('workspace_id').notNull(),
-    /** Monotonic within a workspace; the newest entry is the one an undo restores. */
+    graphId: text('graph_id').notNull(),
+    /** Monotonic within a workflow; the draft's `undoSeq` points at the newest live one. */
     seq: integer('seq').notNull(),
     graph: jsonb('graph').notNull(),
     blackboard: jsonb('blackboard').notNull(),
@@ -223,7 +252,53 @@ export const workbenchUndo = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    primaryKey({ columns: [table.workspaceId, table.seq] }),
+    primaryKey({ columns: [table.workspaceId, table.graphId, table.seq] }),
     index('workbench_undo_workspace_idx').on(table.workspaceId, table.seq),
   ],
+);
+
+/**
+ * The workflow index: one row per graph an operator can open.
+ *
+ * The identifier is `GraphIR.graphId` itself rather than a second id, so a workflow and
+ * its draft cannot drift apart. `(workspace_id, updated_at)` is the index `latest` needs
+ * to answer "the workflow you were last editing" for a URL that carries no graphId.
+ */
+export const workflows = pgTable(
+  'workflows',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    name: text('name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspaceId, table.graphId] }),
+    index('workflows_workspace_updated_idx').on(table.workspaceId, table.updatedAt),
+  ],
+);
+
+/**
+ * One model role's endpoint and key, per workspace.
+ *
+ * The key is stored as ciphertext and this layer never decrypts it: the encoding is the
+ * credential layer's business, and keeping it opaque here means a change to the cipher
+ * format needs no migration. `provider` is the role (`agent`, `fast_text`, `image`).
+ */
+export const providerCredentials = pgTable(
+  'provider_credentials',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    provider: text('provider').notNull(),
+    protocol: text('protocol').notNull(),
+    baseUrl: text('base_url').notNull(),
+    apiKeyCiphertext: text('api_key_ciphertext').notNull(),
+    defaultModel: text('default_model').notNull(),
+    /** Reuse the `agent` role's endpoint and key instead of the columns above. */
+    inheritAgent: boolean('inherit_agent').notNull().default(false),
+    advancedParamsJson: jsonb('advanced_params_json').notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.provider] })],
 );

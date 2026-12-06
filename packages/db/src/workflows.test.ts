@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest';
+import { testBlackboard, testGraph, withDb } from './test-support.js';
+import { createWorkbenchStore } from './workbench.js';
+import { createWorkflowStore } from './workflows.js';
+
+/**
+ * The workflow index's one load-bearing property is its ordering: `latest` backs the
+ * "no graphId in the URL, fall back to the one you were last editing" path, so it has to
+ * sort by `updated_at` and not by insertion order or name. A list that happens to be
+ * insertion-ordered passes on a fresh database and returns the wrong workflow the moment
+ * an older workflow is touched.
+ */
+
+describe('workflow store', () => {
+  it('lists workflows of one workspace newest-updated first', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+
+      await store.create({ workspaceId, graphId: 'older', name: 'Older' });
+      await store.create({ workspaceId, graphId: 'newer', name: 'Newer' });
+
+      // Ordering is pinned by `touch` in both directions rather than by insertion order:
+      // two rows created back to back may land on the same timestamp, which would make an
+      // insert-ordered assertion pass by luck and the sort itself untested.
+      await store.touch(workspaceId, 'older');
+      expect((await store.list(workspaceId)).map((row) => row.graphId)).toEqual([
+        'older',
+        'newer',
+      ]);
+      expect((await store.latest(workspaceId))?.graphId).toBe('older');
+
+      await store.touch(workspaceId, 'newer');
+      expect((await store.list(workspaceId)).map((row) => row.graphId)).toEqual([
+        'newer',
+        'older',
+      ]);
+      expect((await store.latest(workspaceId))?.graphId).toBe('newer');
+    });
+  });
+
+  it('scopes the list to one workspace', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const mine = `ws-${crypto.randomUUID()}`;
+      const other = `ws-${crypto.randomUUID()}`;
+
+      await store.create({ workspaceId: mine, graphId: 'g1', name: 'Mine' });
+      await store.create({ workspaceId: other, graphId: 'g2', name: 'Other' });
+
+      expect((await store.list(mine)).map((row) => row.name)).toEqual(['Mine']);
+      expect(await store.get(mine, 'g2')).toBeNull();
+      expect(await store.latest(other)).toMatchObject({ graphId: 'g2', name: 'Other' });
+    });
+  });
+
+  it('returns null when a workspace has no workflow at all', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      expect(await store.list(workspaceId)).toEqual([]);
+      expect(await store.latest(workspaceId)).toBeNull();
+    });
+  });
+
+  it('renames without changing which workflow is latest', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+
+      await store.create({ workspaceId, graphId: 'first', name: 'First' });
+      await store.create({ workspaceId, graphId: 'second', name: 'Second' });
+      // Two rows created in a row may share a timestamp, so the ordering is pinned by a
+      // touch rather than left to whatever `now()` happened to be.
+      await store.touch(workspaceId, 'second');
+
+      await store.rename(workspaceId, 'first', 'Renamed');
+      expect(await store.get(workspaceId, 'first')).toMatchObject({ name: 'Renamed' });
+      expect((await store.latest(workspaceId))?.graphId).toBe('second');
+    });
+  });
+
+  it('removes the workflow together with its draft and undo rows', async () => {
+    // A leftover draft would resurrect the workflow on the next fallback-to-latest, and a
+    // leftover undo row would be restored into a draft that no longer exists.
+    await withDb(async (db) => {
+      const workflows = createWorkflowStore(db);
+      const workbench = createWorkbenchStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      const graphId = 'graph-a';
+
+      await workflows.create({ workspaceId, graphId, name: 'Doomed' });
+      await workflows.create({ workspaceId, graphId: 'keeper', name: 'Keeper' });
+      await workbench.save({
+        workspaceId,
+        graphId,
+        graph: testGraph(0),
+        blackboard: testBlackboard(),
+        positions: {},
+      });
+      await workbench.save({
+        workspaceId,
+        graphId,
+        graph: testGraph(1),
+        blackboard: testBlackboard(),
+        positions: {},
+        pushUndo: true,
+      });
+      expect(await workbench.canUndo(workspaceId, graphId)).toBe(true);
+
+      await workflows.remove(workspaceId, graphId);
+
+      expect(await workflows.get(workspaceId, graphId)).toBeNull();
+      expect(await workbench.load(workspaceId, graphId)).toBeNull();
+      expect(await workbench.canUndo(workspaceId, graphId)).toBe(false);
+      // The other workflow is untouched.
+      expect((await workflows.latest(workspaceId))?.graphId).toBe('keeper');
+    });
+  });
+});
