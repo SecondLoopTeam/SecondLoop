@@ -56,6 +56,14 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 
 `ux_stress` 的三种模式（空提交 / 超长输入 / 连点）不是 `ux_run_flow` 的动作，只能单独调。跑之前先想清楚它会不会写进真实状态：设置弹窗的字段是**输入即保存**的，`long-input` 和 `empty-submit` 会把 Base URL 与已存密钥一起改掉。要压测这一屏，先备份 `GET /api/settings`，压完用 `PUT /api/settings`（`{role, protocol, baseUrl, defaultModel}`，不传 `apiKey` 表示保留）写回去——密钥若已被清空则只能重新填。
 
+## 拖拽建节点的正确手法（此前记成「不存在」是错的）
+
+从**步骤卡右侧的源手柄**按住拖到空白画布，松手会弹出「选择产物类型」（Markdown／文本／JSON／图片／音频／视频／文件包）。
+拖错起点（落在卡片内部）只会平移画布——我上一轮就是这样误判成「没有这个交互」的。
+
+新建的产物卡若类型对不上上游，卡片立刻标「不匹配」，底部差异面板同时列出后果
+（实测：`image 产物无法被接受 json 的端口读取`），可以「放弃」或「应用到画布」二选一。
+
 ## 待拍板聚焦为什么还没跑通
 
 `App.tsx` 的 `focusNextApproval` 会在点徽标时切到该 Run 并选中 `artifactNodeId`，机制在代码里是通的。但本地拿不到可点的目标：
@@ -63,7 +71,15 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 1. 顶栏徽标按设计过滤掉已中止/失败的 Run，而运行列表仍给失败的 Run #111 标「1 处待拍板」——两处口径不一致，徽标被禁用。
 2. 用 mock 桩重跑模板时两个步骤都命中产物缓存，`pendingApprovals` 恒为 0，也不会产生新的待审产物。
 
-要跑通这条，需要一个「跑到一半停下来等审」的 Run：把模板的 brief 文案改掉（绕过缓存）再运行，且让 agentic 的封面步骤真的走到审校点。
+要跑通这条，需要一个 `requiresApproval: true` 的产物节点**成功**产出——检查点在
+`interpreter.ts:327` 只在产物成功且该节点要求审校时才发。实测：笔记步骤用 mock 能成功
+（13 ms，产物进缓存），但封面是 agentic 步骤，mock 给不出工具调用，步骤直接失败，于是
+永远走不到检查点。本地要造出待拍板，必须有一条真实可用的模型通道。
+
+## mock 桩必须会流式
+
+工作台的对话请求带 `stream: true`。桩最初只回普通 JSON，被读成
+「model returned an empty response (0 completion tokens)」；补上 SSE 分块后才算真正可用。
 
 ## 连点「运行」的实测对比
 

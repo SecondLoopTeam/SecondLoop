@@ -62,6 +62,36 @@ const server = createServer(async (request, response) => {
   process.stdout.write(`${request.method ?? 'GET'} ${url.pathname} ${raw.length}B\n`);
 
   if (url.pathname.endsWith('/chat/completions')) {
+    // The app streams chat completions. Answering a `stream: true` request with a plain JSON
+    // body reads as "model returned an empty response (0 completion tokens)", so the stub has
+    // to speak SSE whenever the caller asks for it.
+    let wantsStream = false;
+    try {
+      wantsStream = JSON.parse(raw || '{}').stream === true;
+    } catch {
+      wantsStream = false;
+    }
+    if (wantsStream) {
+      const content = JSON.stringify(NOTE);
+      response.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      const chunk = (delta, finish) =>
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-ux-mock',
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: 'ux-mock',
+          choices: [{ index: 0, delta, finish_reason: finish }],
+        })}\n\n`;
+      response.write(chunk({ role: 'assistant', content }, null));
+      response.write(chunk({}, 'stop'));
+      response.write('data: [DONE]\n\n');
+      response.end();
+      return;
+    }
     send(response, 200, {
       id: 'chatcmpl-ux-mock',
       object: 'chat.completion',
