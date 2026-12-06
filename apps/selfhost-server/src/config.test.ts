@@ -102,3 +102,21 @@ describe('loadConfig', () => {
     }
   });
 });
+
+describe('node timeout budget', () => {
+  // The per-node ceiling is what stops a wedged step from holding the whole run; a silent
+  // change to the fallback would only show up as a run that never ends.
+  it('falls back to ten minutes when nothing is configured', () => {
+    delete process.env.SECONDLOOP_NODE_TIMEOUT_SEC;
+    expect(loadConfig().nodeTimeoutSec).toBe(600);
+  });
+
+  it('honours an explicit override', () => {
+    process.env.SECONDLOOP_NODE_TIMEOUT_SEC = '45';
+    try {
+      expect(loadConfig().nodeTimeoutSec).toBe(45);
+    } finally {
+      delete process.env.SECONDLOOP_NODE_TIMEOUT_SEC;
+    }
+  });
+});
