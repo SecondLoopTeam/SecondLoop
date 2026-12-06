@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest';
+import type { SkillSummary } from '@secondloop/core';
+import { validateTypes } from '@secondloop/core';
+import { buildTemplateGraph, listTemplates } from './workflow-templates.js';
+
+/**
+ * Templates are chains of existing skills, so what these assert is the two properties that
+ * make that claim true rather than decorative: every edge is type-compatible (the same
+ * `validateTypes` the canvas runs), and every edge respects the artifact↔step bipartite
+ * rule — a step never points at another step.
+ */
+
+function skill(overrides: Partial<SkillSummary> & Pick<SkillSummary, 'name'>): SkillSummary {
+  return {
+    uri: `skill://${overrides.name}`,
+    name: overrides.name,
+    description: overrides.description ?? `${overrides.name} does a thing. More prose follows.`,
+    allowedTools: overrides.allowedTools ?? [],
+    executionTier: overrides.executionTier ?? 'agentic',
+    inputs: overrides.inputs ?? [],
+    outputs: overrides.outputs ?? [],
+    configSchema: overrides.configSchema ?? [],
+  };
+}
+
+const NOTE = skill({
+  name: 'xhs-note-writer',
+  executionTier: 'fast',
+  inputs: [],
+  outputs: [
+    {
+      slot: 'note',
+      label: 'Note',
+      required: true,
+      dataType: { media: 'json', cardinality: 'single', semanticTag: 'xhs-note' },
+    },
+  ],
+});
+
+const COVER = skill({
+  name: 'xhs-cover-maker',
+  inputs: [
+    {
+      slot: 'note',
+      label: 'Note',
+      required: true,
+      dataType: { media: 'json', cardinality: 'single', semanticTag: 'xhs-note' },
+    },
+  ],
+  outputs: [
+    { slot: 'cover', label: 'Cover', required: true, dataType: { media: 'image', cardinality: 'single' } },
+  ],
+});
+
+const BRIEF = skill({
+  name: 'text-brief-writer',
+  inputs: [{ slot: 'upstream', label: 'Upstream', required: false, dataType: { media: 'markdown', cardinality: 'single' } }],
+  outputs: [{ slot: 'document', label: 'Document', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+});
+
+const CARD = skill({
+  name: 'image-card-maker',
+  inputs: [{ slot: 'source', label: 'Source', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+  outputs: [{ slot: 'card', label: 'Card', required: true, dataType: { media: 'image', cardinality: 'single' } }],
+});
+
+const ALL = [NOTE, COVER, BRIEF, CARD];
+
+describe('workflow-templates', () => {
+  it('only lists templates whose skills all exist', () => {
+    const full = listTemplates(ALL).map((template) => template.id);
+    expect(full).toContain('xhs-image-note');
+    // Drop the cover skill: the xhs template can no longer be built, so it must vanish.
+    const partial = listTemplates([NOTE, BRIEF, CARD]).map((template) => template.id);
+    expect(partial).not.toContain('xhs-image-note');
+    expect(partial).toContain('brief-to-card');
+  });
+
+  it('builds a bipartite graph whose every edge is type-compatible', () => {
+    for (const template of listTemplates(ALL)) {
+      const graph = buildTemplateGraph(template.id, 'g-test', ALL);
+
+      // No step → step edges; the graph alternates artifact and step.
+      for (const edge of graph.edges) {
+        const source = graph.nodes.find((node) => node.id === edge.source);
+        const target = graph.nodes.find((node) => node.id === edge.target);
+        expect(source).toBeDefined();
+        expect(target).toBeDefined();
+        expect(source!.nodeType).not.toBe(target!.nodeType);
+      }
+
+      // The same type checker the canvas applies must find no broken link on a fresh graph.
+      const diagnostics = validateTypes(graph);
+      const broken = diagnostics.filter((diagnostic) => diagnostic.layer === 'media');
+      expect(broken).toEqual([]);
+    }
+  });
+
+  it('starts a no-input skill without inventing an entry artifact', () => {
+    // `xhs-note-writer` declares no inputs, so no entry artifact precedes it.
+    const graph = buildTemplateGraph('xhs-image-note', 'g-test', ALL);
+    expect(graph.nodes.some((node) => node.id === 'entry')).toBe(false);
+    expect(graph.nodes.some((node) => node.id === 'step-xhs-note-writer')).toBe(true);
+  });
+
+  it('gives every skill output a deliverable artifact', () => {
+    const graph = buildTemplateGraph('brief-to-card', 'g-test', ALL);
+    const deliverables = graph.nodes.filter(
+      (node) => node.nodeType === 'artifact' && node.deliverable === true,
+    );
+    // brief→document, card→card: one deliverable artifact per step output.
+    expect(deliverables.length).toBe(2);
+  });
+});

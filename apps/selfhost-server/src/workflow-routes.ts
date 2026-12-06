@@ -1,0 +1,212 @@
+import { randomUUID } from 'node:crypto';
+import type { Hono } from 'hono';
+import type {
+  BlackboardSnapshot,
+  CreateWorkflowRequest,
+  CreateWorkflowResponse,
+  GraphIR,
+  ListWorkflowsResponse,
+  ListWorkflowTemplatesResponse,
+  WorkflowSummary,
+} from '@secondloop/core';
+import { applyMutations, computeBlackboardContentHash } from '@secondloop/core';
+import type { WorkflowRow } from '@secondloop/db';
+import type { Dependencies } from './deps.js';
+import { proposeMutations } from './agent.js';
+import { listSkills } from './skills.js';
+import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
+
+/**
+ * The workflow switcher's four routes.
+ *
+ * A workflow *is* a `GraphIR.graphId` — there is no second identifier, so every route here
+ * is a thin layer over `WorkflowStore` plus the draft it addresses. The one piece of real
+ * logic is creation: a new workflow must arrive with a draft already in place, because a
+ * graph with no draft row is a workflow the workbench cannot open.
+ */
+
+/** A brand-new, empty canvas. The agent path replaces this with a proposed graph. */
+function emptyGraph(graphId: string): GraphIR {
+  return {
+    graphId,
+    version: 1,
+    nodes: [],
+    edges: [],
+    blackboardSchemaVersion: 1,
+  };
+}
+
+function emptyBlackboard(): BlackboardSnapshot {
+  return {
+    version: 1,
+    contentHash: computeBlackboardContentHash({}, {}),
+    entries: {},
+    assetUris: {},
+  };
+}
+
+function toSummary(row: WorkflowRow): WorkflowSummary {
+  return {
+    graphId: row.graphId,
+    name: row.name,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+async function listResponse(deps: Dependencies): Promise<ListWorkflowsResponse> {
+  const rows = await deps.workflows.list(deps.config.workspaceId);
+  const latest = rows[0];
+  return {
+    workflows: rows.map(toSummary),
+    // The list is ordered by `updated_at` descending, so the first row *is* the fallback a
+    // request without a graphId resolves to. Reading it here keeps the two in agreement by
+    // construction instead of by a second query that could disagree.
+    activeGraphId: latest === undefined ? null : latest.graphId,
+  };
+}
+
+export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
+  const requireIdentity = async (context: {
+    req: { raw: Request };
+    json: (body: unknown, status?: 400 | 401 | 403 | 404 | 409 | 500) => Response;
+  }) => {
+    const identity = await deps.auth.verifyRequest(context.req.raw);
+    if (identity === null) {
+      return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
+    }
+    return { identity, response: null };
+  };
+
+  api.get('/workflows', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    return c.json(await listResponse(deps));
+  });
+
+  /**
+   * The ready-made pipelines an empty workspace can start from. Only templates whose every
+   * skill currently exists under `skills/` are returned, so the list can never offer a
+   * combination that would fail at create time.
+   */
+  api.get('/workflow-templates', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const response: ListWorkflowTemplatesResponse = {
+      templates: listTemplates(await listSkills(deps.config.skillsRoot)),
+    };
+    return c.json(response);
+  });
+
+  api.post('/workflows', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const body = (await c.req.json().catch(() => ({}))) as Partial<CreateWorkflowRequest>;
+    const name = typeof body.name === 'string' && body.name !== '' ? body.name : '未命名工作流';
+    const graphId = randomUUID();
+
+    let graph = emptyGraph(graphId);
+    if (body.seed === 'agent') {
+      // A failed proposal must not leave a half-created workflow behind: the row is written
+      // after this block, so answering 502 here means the operator retries a clean slate
+      // instead of finding an empty canvas they did not ask for. The message is passed
+      // through because "the model returned nothing" is actionable and a bare 500 is not.
+      let proposed;
+      try {
+        proposed = await proposeMutations({
+        llmGateway: deps.llmGateway,
+        config: deps.config,
+        graph,
+        blackboard: emptyBlackboard(),
+        skills: await listSkills(deps.config.skillsRoot),
+        scope: { kind: 'graph' },
+        instruction:
+          typeof body.instruction === 'string' && body.instruction !== ''
+            ? body.instruction
+            : name,
+        });
+      } catch (cause: unknown) {
+        return c.json(
+          { error: cause instanceof Error ? cause.message : String(cause) },
+          502,
+        );
+      }
+      // The proposal is applied here rather than handed back as mutations: a workflow that
+      // exists but whose canvas is still empty would be indistinguishable from `blank`, and
+      // the client would have to run a second round trip to make it real.
+      if (proposed.mutations.length > 0) {
+        graph = applyMutations(emptyGraph(graphId), proposed.mutations).graph;
+      }
+    }
+
+    if (body.seed === 'template') {
+      // A template is instantiated from the skills that exist right now, so a template whose
+      // skills are gone answers 400 rather than creating a graph with a dangling step.
+      if (typeof body.templateId !== 'string' || body.templateId === '') {
+        return c.json({ error: 'templateId is required for seed: template' }, 400);
+      }
+      try {
+        graph = buildTemplateGraph(body.templateId, graphId, await listSkills(deps.config.skillsRoot));
+      } catch (cause: unknown) {
+        return c.json({ error: cause instanceof Error ? cause.message : String(cause) }, 400);
+      }
+    }
+
+    const blackboard = emptyBlackboard();
+    // Index first: the draft row is unreachable without it, and `save` writes the draft and
+    // its undo baseline in two statements that assume the workflow exists.
+    await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId, name });
+    await deps.workbench.save({
+      workspaceId: deps.config.workspaceId,
+      graphId,
+      graph,
+      blackboard,
+      positions: body.seed === 'template' ? templatePositions(graph) : {},
+    });
+
+    const response: CreateWorkflowResponse = {
+      workflow: {
+        graphId,
+        name,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      ...(body.seed === 'agent' ? { graph } : {}),
+    };
+    return c.json(response, 201);
+  });
+
+  api.put('/workflows/:graphId', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const graphId = c.req.param('graphId');
+    const body = (await c.req.json().catch(() => ({}))) as { name?: unknown };
+    if (typeof body.name !== 'string' || body.name === '') {
+      return c.json({ error: 'name required' }, 400);
+    }
+
+    const existing = await deps.workflows.get(deps.config.workspaceId, graphId);
+    if (existing === null) return c.json({ error: 'not found' }, 404);
+
+    // `rename` deliberately does not touch `updated_at`: renaming is not editing, and
+    // bumping it would silently move the "workflow you were last editing" fallback.
+    await deps.workflows.rename(deps.config.workspaceId, graphId, body.name);
+    return c.json(await listResponse(deps));
+  });
+
+  api.delete('/workflows/:graphId', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const graphId = c.req.param('graphId');
+    const existing = await deps.workflows.get(deps.config.workspaceId, graphId);
+    if (existing === null) return c.json({ error: 'not found' }, 404);
+
+    await deps.workflows.remove(deps.config.workspaceId, graphId);
+    // The response carries the new active id so the client does not have to re-list to
+    // find out which workflow it just fell back to.
+    return c.json(await listResponse(deps));
+  });
+}

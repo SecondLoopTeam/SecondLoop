@@ -200,14 +200,22 @@ export async function executeFastStep(
 ): Promise<NodeOutcome> {
   const step = context.planned.node;
   const configured = context.planned.effectiveConfig['model'];
-  const modelRef = typeof configured === 'string' ? configured : deps.config.llm.defaultModel;
+  // Empty unless the step pins one: the gateway resolves the role's configured model at
+  // call time, and filling in the boot-time default here would silently override a model
+  // the operator saved in the settings dialog.
+  const modelRef = typeof configured === 'string' ? configured : '';
 
+  const startedAtMs = Date.now();
   try {
     const skillBody = await resolveSkillBody(deps, step);
     const messages = buildMessages(context, skillBody);
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
       modelRef,
+      // A fast step is the workbench's own summarising turn, so it spends the operator's
+      // fast-text role when they configured one. The model ref above still wins when the
+      // step named a model explicitly.
+      role: 'fast_text',
       messages:
         skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
@@ -216,10 +224,24 @@ export async function executeFastStep(
 
     const declared = context.outputArtifact.dataType.media;
     const output = classifyFastOutput(declared, result.outputText);
+    // An empty body is not a successful step. The upstream can answer HTTP 200 and then
+    // stream no deltas — a quota-shaped response, a filtered completion, a proxy that
+    // swallows the body — and treating that as success writes a zero-byte artifact that
+    // reads as the step's real output. Every downstream step then plans against an empty
+    // note and fails somewhere unrelated, which is why the cause has to be named here.
+    if (output.text.trim() === '') {
+      return {
+        status: 'failed',
+        error: `model returned an empty response (${String(result.usage.completionTokens)} completion tokens); the step produced no content`,
+      };
+    }
     return {
       status: 'succeeded',
       artifact: await persistArtifact(deps, context, output),
-      usage: result.usage,
+      // The gateway reports tokens only, so the elapsed time is measured here. A step that
+      // never gets a container would otherwise show no duration at all once the page is
+      // refreshed, and the card's whole point is to still say how long it took.
+      usage: { ...result.usage, durationMs: Date.now() - startedAtMs },
     };
   } catch (error) {
     return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
@@ -334,7 +356,11 @@ export async function startSandboxStep(
     blackboardSnapshot: context.blackboard,
     budget,
     llmProxyToken,
-    callbackUrl: `${deps.config.publicBaseUrl}/api/internal/sandbox-callback`,
+    // `controlBaseUrl`, not `publicBaseUrl`: the watcher POSTs this from *this* process, and
+    // `host.docker.internal` is a container-only name. Using the sandbox-facing origin here
+    // made every callback fail with ENOTFOUND, which is why a finished job left its node at
+    // `running` until the node budget expired.
+    callbackUrl: `${deps.config.controlBaseUrl}/api/internal/sandbox-callback`,
     // Derived, not random: a replayed dispatch of the same attempt must present the same
     // secret, or the callback from the first container would fail verification.
     callbackSecret: `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`,

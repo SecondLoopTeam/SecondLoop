@@ -101,6 +101,7 @@ function harness(initialRevision: number): Harness {
     positions: {},
     revision: initialRevision,
     canUndo: false,
+    canRedo: false,
   };
 
   const writeSkillPackage = vi.fn(async () => {});
@@ -109,31 +110,52 @@ function harness(initialRevision: number): Harness {
     async load() {
       return current;
     },
-    async save(params: { baseRevision: number }) {
+    async save(params: {
+      baseRevision: number;
+      graph: WorkbenchState['graph'];
+      blackboard: WorkbenchState['blackboard'];
+    }) {
       // Mirrors the store's single-statement compare-and-set: the revision the caller read
       // must still be the revision on disk, or the save is refused.
       if (params.baseRevision !== current.revision) {
-        return { ok: false as const, revision: current.revision, canUndo: false };
+        return { ok: false as const, revision: current.revision };
       }
+      // The real store writes what it is handed. Keeping only `current` made the double
+      // unable to observe any payload, so a batch that dropped the blackboard looked saved.
       const next: WorkbenchState = {
         ...current,
+        graph: params.graph,
+        blackboard: params.blackboard,
         revision: current.revision + 1,
       };
       current = next;
       saved.push(next);
-      return { ok: true as const, revision: next.revision, canUndo: true };
+      return { ok: true as const, revision: next.revision, canUndo: true, canRedo: false };
     },
     async canUndo() {
       return saved.length > 0;
     },
+    async canRedo() {
+      // Nothing is ever undone in these fixtures, so the cursor is always at the top.
+      return false;
+    },
     async undo() {
-      return { ok: false as const, revision: current.revision, canUndo: false };
+      return { ok: false as const, revision: current.revision, canUndo: false, canRedo: false };
+    },
+  };
+
+  // `mutateDraft` resolves an absent `graphId` through the workflow registry, so the stub
+  // has to answer `latest`. One workflow keeps the resolution deterministic.
+  const workflows = {
+    async latest() {
+      return { workspaceId: 'ws-test', graphId: 'graph-a', name: 'graph-a' };
     },
   };
 
   const deps = {
     config: { workspaceId: 'ws-test' },
     workbench,
+    workflows,
     writeSkillPackage,
   } as unknown as Dependencies;
 
@@ -145,6 +167,50 @@ const PROMOTE = {
   nodeId: 's-work',
   targetSkillId: 'promoted-work',
 };
+
+describe('mutateDraft blackboard', () => {
+  /**
+   * `setBlackboard` is the one mutation whose payload is not part of the graph.
+   *
+   * `applyMutations` can only flag it, so the merge has to happen at save time. When it did
+   * not, the batch was accepted with a fresh revision and the entries were dropped: the UI
+   * showed a blackboard that had `topic`, the run read the old one, and a skill that takes
+   * its subject from the blackboard answered `{"error":"no topic"}`.
+   */
+  it('persists the entries a setBlackboard batch carries', async () => {
+    const { deps, saved } = harness(3);
+
+    await mutateDraft(deps, {
+      mutations: [{ kind: 'setBlackboard', entries: { topic: '冷萃咖啡液' } }],
+      baseRevision: 3,
+    });
+
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.blackboard.entries).toEqual({ topic: '冷萃咖啡液' });
+    // The hash keys cache identity, so it must describe what was actually stored.
+    expect(saved[0]?.blackboard.contentHash).not.toBe('bb');
+  });
+
+  it('keeps entries the batch does not mention', async () => {
+    const { deps, saved } = harness(3);
+    const workbench = deps.workbench as unknown as { load: () => Promise<WorkbenchState> };
+    const load = workbench.load.bind(workbench);
+    workbench.load = async () => {
+      const state = await load();
+      return { ...state, blackboard: { ...state.blackboard, entries: { brandVoice: 'warm' } } };
+    };
+
+    await mutateDraft(deps, {
+      mutations: [{ kind: 'setBlackboard', entries: { topic: 'only the new key' } }],
+      baseRevision: 3,
+    });
+
+    expect(saved[0]?.blackboard.entries).toEqual({
+      brandVoice: 'warm',
+      topic: 'only the new key',
+    });
+  });
+});
 
 describe('mutateDraft side effects', () => {
   it('writes no skill package on a dry run', async () => {
@@ -177,7 +243,7 @@ describe('mutateDraft side effects', () => {
     workbench.save = async (params) => {
       await realSave(params);
       // Always refuse, whatever the real store said.
-      return { ok: false, revision: 4, canUndo: false };
+      return { ok: false, revision: 4 };
     };
 
     await expect(

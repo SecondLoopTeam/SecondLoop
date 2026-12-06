@@ -1,6 +1,6 @@
 import { and, eq } from 'drizzle-orm';
 import { sandboxResults } from '@secondloop/db/schema';
-import type { ArtifactEnvelope } from '@secondloop/core';
+import type { ArtifactEnvelope, UsageReport } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 
 /**
@@ -18,6 +18,23 @@ export async function loadSandboxArtifact(
   nodeId: string,
   attempt: number,
 ): Promise<ArtifactEnvelope | null> {
+  return (await loadSandboxResult(deps, runId, nodeId, attempt)).artifact;
+}
+
+/**
+ * Read back what a callback recorded: its artifact *and* what the container cost.
+ *
+ * The usage half is easy to strand. It arrives on the callback, is written to the row, and
+ * then — if only the artifact is read back — never reaches the step's outcome, so the card
+ * shows a node that took a minute and called a model five times as "0 tokens, 0s". Both
+ * halves come from the same row, so they are read together.
+ */
+export async function loadSandboxResult(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<{ artifact: ArtifactEnvelope | null; usage?: UsageReport }> {
   const rows = await deps.db
     .select()
     .from(sandboxResults)
@@ -33,8 +50,54 @@ export async function loadSandboxArtifact(
     .limit(1);
 
   const row = rows[0];
-  if (row === undefined) return null;
+  if (row === undefined) return { artifact: null };
 
   const artifacts = row.artifacts as ArtifactEnvelope[];
-  return artifacts[0] ?? null;
+  const usage = row.usage as UsageReport | null;
+  return {
+    artifact: artifacts[0] ?? null,
+    ...(usage === null ? {} : { usage }),
+  };
+}
+
+/** The shape the wait step needs: what the container reported, or `null` if it never did. */
+export interface RecordedSandboxResult {
+  status: 'succeeded' | 'failed' | 'aborted';
+  error?: string;
+}
+
+/**
+ * The recorded outcome of one sandbox attempt, for the case where its event was missed.
+ *
+ * `waitForEvent` only observes events sent after it registers. Two sandbox steps in the
+ * same wave can both dispatch, and the faster container can report before its sibling's
+ * wait exists — the row lands, the event is dropped, and without this lookup the run would
+ * sit in `running` forever while its container is already gone.
+ */
+export async function loadRecordedSandboxResult(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<RecordedSandboxResult | null> {
+  const rows = await deps.db
+    .select()
+    .from(sandboxResults)
+    .where(
+      and(
+        eq(sandboxResults.runId, runId),
+        eq(sandboxResults.nodeId, nodeId),
+        eq(sandboxResults.attempt, attempt),
+      ),
+    )
+    .limit(1);
+
+  const row = rows[0];
+  if (row === undefined) return null;
+  const status = row.status;
+  if (status !== 'succeeded' && status !== 'failed' && status !== 'aborted') return null;
+  return {
+    status,
+    ...(row.error === null || row.error === undefined ? {} : { error: row.error }),
+  };
 }

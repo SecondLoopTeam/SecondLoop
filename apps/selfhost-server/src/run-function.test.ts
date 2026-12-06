@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest';
+import type { Dependencies } from './deps.js';
+import { loadExistingArtifacts } from './run-function.js';
+import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
+
+/**
+ * Which stored row a rerun or continuation seeds downstream.
+ *
+ * A node can carry two rows — the AI original and a `manual` edit — and `loadExistingArtifacts`
+ * used to keep whichever the database returned last, so a rerun could hand the AI draft to the
+ * next step while the canvas showed the edit. It now routes through `pickArtifactRow`, the same
+ * rule the canvas uses, which is what this pins.
+ */
+
+function row(overrides: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: 'ai-row',
+    workspaceId: 'ws-test',
+    runId: 'run-1',
+    nodeId: 'a-draft',
+    attempt: 1,
+    inputHash: 'hash',
+    type: 'markdown',
+    summary: 'summary',
+    storageUri: 'sl://local/x.md',
+    sizeBytes: 10,
+    manifestUri: null,
+    previewMeta: null,
+    origin: 'run',
+    createdAt: new Date(),
+    ...overrides,
+  };
+}
+
+function depsWithRows(
+  rows: Array<Record<string, unknown>>,
+  seen?: unknown[],
+): Dependencies {
+  const chain = {
+    from: () => chain,
+    where: (condition: unknown) => {
+      seen?.push(condition);
+      // A drizzle query is thenable *and* chainable: `.where(...)` alone resolves, while
+      // `.where(...).limit(1)` also resolves. Handing back a promise with a `limit` that
+      // returns itself covers both call shapes these readers use.
+      return Object.assign(Promise.resolve(rows), { limit: async () => rows });
+    },
+  };
+  return { db: { select: () => chain } } as unknown as Dependencies;
+}
+
+describe('loadExistingArtifacts', () => {
+  it('seeds the manual row over the AI row regardless of database order', async () => {
+    const ai = row({ id: 'ai-row', origin: 'run' });
+    const manual = row({ id: 'manual-row', origin: 'manual', inputHash: 'manual:ai-row:1' });
+
+    // Both orders: the old map-by-node let the last row win, so order was the bug.
+    for (const rows of [
+      [ai, manual],
+      [manual, ai],
+    ]) {
+      const seeded = await loadExistingArtifacts(depsWithRows(rows), 'run-1');
+      expect(seeded.get('a-draft')?.artifactId).toBe('manual-row');
+    }
+  });
+
+  it('keeps the higher attempt when only AI rows exist', async () => {
+    const first = row({ id: 'first', attempt: 1 });
+    const second = row({ id: 'second', attempt: 2 });
+
+    const seeded = await loadExistingArtifacts(depsWithRows([first, second]), 'run-1');
+    expect(seeded.get('a-draft')?.artifactId).toBe('second');
+  });
+});
+
+
+/**
+ * A partial re-run has to read two runs, not one.
+ *
+ * `POST /runs/:runId/nodes/:nodeId/rerun` starts a *new* run seeded at one step; everything
+ * upstream of that step keeps the bytes the previous run produced. Only this run's rows were
+ * loaded, so the seeded step dispatched with an empty `/workspace/input` and its container
+ * failed on `cannot read output manifest` — a message that says nothing about a missing
+ * upstream. The parent run has to be in the query.
+ */
+describe('loadExistingArtifacts on a partial re-run', () => {
+  it('reads the base run too, so upstream artifacts are not lost', async () => {
+    const filters: unknown[] = [];
+    const upstream = row({ id: 'from-base', nodeId: 'note', runId: 'run-base' });
+
+    const seeded = await loadExistingArtifacts(
+      depsWithRows([upstream], filters),
+      'run-next',
+      'run-base',
+    );
+
+    expect(seeded.get('note')?.artifactId).toBe('from-base');
+    // One condition naming both run ids, rather than two sequential queries: the rule that
+    // picks a version per node has to see both candidates at once, or the base run's copy
+    // and this run's copy would be picked between separately.
+    expect(filters).toHaveLength(1);
+    expect(boundValues(filters[0])).toEqual(expect.arrayContaining(['run-next', 'run-base']));
+  });
+});
+
+
+/**
+ * The literal parameters a drizzle condition binds.
+ *
+ * `JSON.stringify` cannot see them: a `SQL` object points back at its table, which points
+ * back at the column. The chunks hold the bound values directly, so reading those is both
+ * possible and exactly what the query will compare against.
+ */
+function boundValues(node: unknown, out: string[] = []): string[] {
+  if (Array.isArray(node)) {
+    for (const entry of node) boundValues(entry, out);
+    return out;
+  }
+  if (typeof node === 'string') {
+    out.push(node);
+    return out;
+  }
+  if (typeof node === 'object' && node !== null) {
+    // A `SQL` object holds its pieces in `queryChunks`; a bound parameter chunk holds the
+    // value directly. A column chunk carries its table and type, which is not data.
+    const chunks = (node as { queryChunks?: unknown }).queryChunks;
+    if (chunks !== undefined) boundValues(chunks, out);
+    const value = (node as { value?: unknown }).value;
+    if (value !== undefined) boundValues(value, out);
+  }
+  return out;
+}
+
+
+/**
+ * A sandbox step's usage has to reach the step's outcome, not stop at the row.
+ *
+ * The callback writes `{promptTokens, completionTokens, sandboxSeconds, modelCalls}` into
+ * `sandbox_results`. Reading back only the artifact left that column stranded, so a node
+ * that ran a model five times showed "0 tokens, 0s" on the card — indistinguishable from a
+ * cache hit that did no work at all. Both come from the same row and are read together.
+ */
+describe('loadSandboxResult', () => {
+  it('returns the artifact and the container usage from the same row', async () => {
+    const usage = { promptTokens: 2560, completionTokens: 480, sandboxSeconds: 42, modelCalls: 5 };
+    const artifact = { artifactId: 'job-1:cover.png', nodeId: 'cover' };
+    const result = await loadSandboxResult(
+      depsWithRows([{ artifacts: [artifact], usage }]),
+      'run-1',
+      'make-cover',
+      1,
+    );
+
+    expect(result.artifact).toEqual(artifact);
+    expect(result.usage).toEqual(usage);
+  });
+
+  it('reports no usage rather than zeros when the row has none', async () => {
+    // A null column must stay absent: a fabricated `{0,0,0,0}` would be reported as a real
+    // measurement of zero, which is the very thing this read is meant to stop.
+    const result = await loadSandboxResult(
+      depsWithRows([{ artifacts: [], usage: null }]),
+      'run-1',
+      'make-cover',
+      1,
+    );
+
+    expect(result.artifact).toBeNull();
+    expect(result.usage).toBeUndefined();
+  });
+});
+
+/**
+ * The fallback for a missed callback event.
+ *
+ * `waitForEvent` only observes events sent after it registers, so with two sandbox steps in
+ * one wave a fast container can report before its sibling is waiting. The row is written
+ * regardless, so a miss must read it rather than time out: without this the run sat in
+ * `running` forever with both containers already exited and both rows `succeeded`.
+ */
+describe('loadRecordedSandboxResult', () => {
+  it('reports the recorded status so a missed event is not a timeout', async () => {
+    const result = await loadRecordedSandboxResult(
+      depsWithRows([{ status: 'succeeded', error: null }]),
+      'run-1',
+      'make-cover',
+      1,
+    );
+    expect(result).toEqual({ status: 'succeeded' });
+  });
+
+  it('carries the container error through when the node failed', async () => {
+    const result = await loadRecordedSandboxResult(
+      depsWithRows([{ status: 'failed', error: 'skill exited 1' }]),
+      'run-1',
+      'make-cover',
+      1,
+    );
+    expect(result).toEqual({ status: 'failed', error: 'skill exited 1' });
+  });
+
+  it('answers null when the container has not reported at all', async () => {
+    // Only then is the run genuinely out of time, which is what the caller turns into a
+    // timeout and a killed container.
+    expect(
+      await loadRecordedSandboxResult(depsWithRows([]), 'run-1', 'make-cover', 1),
+    ).toBeNull();
+  });
+});

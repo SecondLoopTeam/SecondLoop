@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, eq, inArray, lte } from 'drizzle-orm';
 import {
+  activeJobs,
   approvals,
   artifacts as artifactsTable,
   nodeExecutions,
@@ -9,23 +10,28 @@ import {
   sandboxResults,
 } from '@secondloop/db/schema';
 import {
+  RUN_ABORTED_EVENT,
   SANDBOX_SIGNATURE_HEADER,
   equalText,
   hmacSha256Hex,
   parseContainerOutput,
 } from '@secondloop/adapters-selfhost';
 import type {
+  AbortRunResponse,
   AgentMutateRequest,
   AgentMutateResponse,
   ApprovalPayload,
   ArtifactEnvelope,
   CanvasStreamEvent,
+  MediaKind,
   GraphIR,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
+  ListRunsResponse,
+  RerunNodeRequest,
   RunNodeState,
+  UsageReport,
   RunNodeView,
-  RunSummary,
   RunView,
   StartRunRequest,
   StartRunResponse,
@@ -34,7 +40,15 @@ import type {
   UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
-import { canRun, validateGraph, validateTypes } from '@secondloop/core';
+import {
+  MEDIA_EXTENSIONS,
+  MEDIA_MIME_TYPES,
+  canRun,
+  isArtifactNode,
+  pickArtifactRow,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import {
@@ -46,6 +60,12 @@ import {
   mutateDraft,
   undoDraft,
 } from './workbench-routes.js';
+import { registerApprovalRoutes } from './approval-routes.js';
+import { registerArtifactRoutes } from './artifact-routes.js';
+import { listRunHistory } from './run-history.js';
+import { registerRedoRoutes } from './redo-routes.js';
+import { registerSettingsRoutes } from './settings-routes.js';
+import { registerWorkflowRoutes } from './workflow-routes.js';
 
 /**
  * The control-plane HTTP surface.
@@ -73,8 +93,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
+    // The workflow the client is looking at, when it named one. Without this the answer was
+    // always the *most recently updated* workflow, so switching to B and refreshing handed
+    // back A — and the canvas then silently edited the wrong draft.
+    const requestedGraphId = c.req.query('graphId');
     try {
-      return c.json(await loadDraft(deps));
+      return c.json(await loadDraft(deps, requestedGraphId));
     } catch (error) {
       // A fresh workspace legitimately has no draft yet. The client's job is to offer a
       // starting graph, so this is a 404 with a stable body rather than an error page.
@@ -103,6 +127,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         baseRevision: body.baseRevision,
         ...(body.dryRun === undefined ? {} : { dryRun: body.dryRun }),
         ...(body.label === undefined ? {} : { label: body.label }),
+        ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
       });
       return c.json(result);
     } catch (error) {
@@ -120,14 +145,21 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const body = (await c.req.json()) as UndoWorkbenchRequest;
+    const body = (await c.req.json()) as UndoWorkbenchRequest & { graphId?: string };
     try {
-      const result: UndoWorkbenchResponse = await undoDraft(deps, body.baseRevision);
+      const result: UndoWorkbenchResponse = await undoDraft(
+        deps,
+        body.baseRevision,
+        body.graphId,
+      );
       return c.json(result);
     } catch (error) {
       if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
       if (error instanceof RevisionConflict) {
-        return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+        // `error.reason` is `revision_conflict` for a real race, and
+        // `nothing_to_undo` / `nothing_to_redo` when the cursor is already at the end of
+        // the stack in that direction.
+        return c.json({ error: error.reason, revision: error.revision }, 409);
       }
       throw error;
     }
@@ -148,12 +180,25 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (typeof body.instruction !== 'string' || body.instruction.trim() === '') {
       return c.json({ error: 'instruction required' }, 400);
     }
+    // `scope` decides what the agent is allowed to touch, so a request without one has no
+    // safe default: widening it to the whole graph would hand a node-scoped caller more
+    // authority than it asked for, and `collectConflicts` reads `scope.kind` directly, so
+    // the omission used to surface as a 500 from inside the conflict pass.
+    const scope = body.scope;
+    if (
+      scope === undefined ||
+      scope === null ||
+      (scope.kind !== 'graph' && scope.kind !== 'node')
+    ) {
+      return c.json({ error: 'scope required' }, 400);
+    }
 
     try {
       const result: AgentMutateResponse = await agentMutate(deps, {
-        scope: body.scope,
+        scope,
         instruction: body.instruction,
         baseRevision: body.baseRevision,
+        ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
       });
       // A runtime-scope reply is a steering instruction. Deliver it to the live container
       // here so the browser does not have to make a second call it could forget.
@@ -179,17 +224,27 @@ export function createApiRoutes(deps: Dependencies): Hono {
       blackboard: WorkbenchState['blackboard'];
       positions: WorkbenchState['positions'];
       baseRevision?: number;
+      graphId?: string;
+      pushUndo?: boolean;
     };
+
+    // The draft's own `graphId` is authoritative: a client saving a graph it edited is
+    // saving *that* workflow, and a mismatched id would write one workflow's body under
+    // another's key.
+    const graphId = body.graphId ?? body.graph.graphId;
 
     const saved = await deps.workbench.save({
       workspaceId: deps.config.workspaceId,
+      graphId,
       graph: body.graph,
       blackboard: body.blackboard,
       positions: body.positions,
       ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
       // Saving a whole draft from the client is an edit like any other, so it belongs on
-      // the undo stack; otherwise "undo" would silently skip the biggest change of all.
-      pushUndo: true,
+      // the undo stack by default; otherwise "undo" would silently skip the biggest change
+      // of all. The one exception is the layout-only flush the canvas sends after a card
+      // drag: it names `pushUndo: false` because moving a card must not cost an undo step.
+      pushUndo: body.pushUndo !== false,
       undoLabel: 'save draft',
     });
 
@@ -198,7 +253,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
       // to distinguish it from a save that landed.
       return c.json({ error: 'revision_conflict', revision: saved.revision }, 409);
     }
-    return c.json({ revision: saved.revision, blackboard: body.blackboard });
+    return c.json({
+      revision: saved.revision,
+      blackboard: body.blackboard,
+      canRedo: saved.canRedo,
+    });
   });
 
   api.post('/runs', async (c) => {
@@ -207,8 +266,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const body = (await c.req.json().catch(() => ({}))) as StartRunRequest;
 
-    const draft = await deps.workbench.load(deps.config.workspaceId);
-    if (draft === null) return c.json({ error: 'no draft' }, 404);
+    const draft = await loadDraft(deps, body.graphId);
 
     // The gate the canvas mirrors: a red connection blocks, a yellow one needs an explicit
     // acknowledgement. Letting a red graph through would start a run that is guaranteed to
@@ -233,9 +291,25 @@ export function createApiRoutes(deps: Dependencies): Hono {
       body.startNodeIds ??
       (body.fromNodeId === undefined ? undefined : [body.fromNodeId]);
 
+    // Entry material arrives per run and is merged into the frozen snapshot, never saved
+    // back to the draft: the same pipeline runs on a new topic each time, and writing the
+    // value into the draft would churn its undo history and make every run overwrite the
+    // last run's input. Only nodes that exist in the graph and are actually entries (no
+    // producing step) accept a value, so a stray key is ignored rather than creating a node.
+    const graphSnapshot = applyEntryInputs(draft.graph, body.entryInputs);
+
+    // Write the entry artifacts *before* the durable function starts.
+    //
+    // Doing this inside the run function looks simpler but breaks the run: seeding artifacts
+    // changes which nodes the walk considers done, so the second execution of the same run
+    // asks for steps the first one never created and Inngest fails it with "could not find
+    // step ... to run". Materialising them here keeps every execution of the function looking
+    // at an identical artifact set.
+    await seedEntryArtifacts(deps, runId, graphSnapshot);
+
     await deps.durableRunner.runner.triggerRun({
       runId,
-      graphSnapshot: draft.graph,
+      graphSnapshot,
       blackboardSnapshot: draft.blackboard,
       ...(startNodeIds === undefined ? {} : { startNodeIds }),
     });
@@ -244,25 +318,40 @@ export function createApiRoutes(deps: Dependencies): Hono {
     return c.json(response, 201);
   });
 
+  /**
+   * Run history for one workflow, newest first.
+   *
+   * `graphId` defaults to the workflow the operator was last editing, so a bare `/runs`
+   * keeps meaning "the runs of what is on screen" rather than listing every workflow's
+   * runs together. The page is a `{ runs, nextCursor }` object rather than a bare array:
+   * the history switcher has to know whether a "load more" exists, and an array cannot
+   * say that.
+   */
   api.get('/runs', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const rows = await deps.db
-      .select()
-      .from(runs)
-      .where(eq(runs.workspaceId, deps.config.workspaceId))
-      .orderBy(desc(runs.createdAt))
-      .limit(50);
+    const requestedGraphId = c.req.query('graphId');
+    const graphId =
+      requestedGraphId !== undefined && requestedGraphId !== ''
+        ? requestedGraphId
+        : (await deps.workflows.latest(deps.config.workspaceId))?.graphId;
 
-    const summaries: RunSummary[] = rows.map((row) => ({
-      runId: row.id,
-      graphId: row.graphId,
-      status: row.status as RunSummary['status'],
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    }));
-    return c.json(summaries);
+    // No workflow at all is a legitimate empty page, not an error: a fresh workspace has
+    // no runs and the switcher simply shows nothing until one is created.
+    if (graphId === undefined) {
+      const empty: ListRunsResponse = { runs: [] };
+      return c.json(empty);
+    }
+
+    return c.json(
+      await listRunHistory(deps, {
+        graphId,
+        ...(c.req.query('status') === undefined ? {} : { status: c.req.query('status') }),
+        ...(c.req.query('cursor') === undefined ? {} : { cursor: c.req.query('cursor') }),
+        ...(c.req.query('limit') === undefined ? {} : { limit: c.req.query('limit') }),
+      }),
+    );
   });
 
   api.get('/runs/:runId', async (c) => {
@@ -369,11 +458,39 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const nextRunId = randomUUID();
 
+    // Absent means `downstream`: the behaviour this route had before the field existed, so
+    // an older client that never sends it keeps re-running the whole subtree.
+    const body = (await c.req.json().catch(() => ({}))) as Partial<RerunNodeRequest>;
+    const scope = body.scope ?? 'downstream';
+    if (scope !== 'single' && scope !== 'downstream') {
+      return c.json({ error: 'scope must be single or downstream' }, 400);
+    }
+
+    // A manual version describes the output of the run being replaced. Leaving it in place
+    // would make the fresh AI row lose the selection rule to a stale edit, so the rerun
+    // would appear to change nothing. Deleting it is what makes "restore the AI original"
+    // and "rerun" mean the same thing: the AI row is all that is left.
+    await deps.db
+      .delete(artifactsTable)
+      .where(
+        and(
+          eq(artifactsTable.runId, runId),
+          inArray(artifactsTable.nodeId, artifactsForSeed(graph, seedId)),
+          eq(artifactsTable.origin, 'manual'),
+        ),
+      );
+
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
       graphSnapshot: graph,
       blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
       startNodeIds: [seedId],
+      scope,
+      // Everything upstream of the seed keeps the bytes this run produced. Without the
+      // link the new run loaded only its own (empty) artifact set, so a re-run of a sandbox
+      // step dispatched with an empty `/workspace/input` and the container failed on
+      // `cannot read output manifest` rather than on anything the operator could act on.
+      baseRunId: runId,
     });
 
     return c.json({ runId: nextRunId, status: 'queued' }, 201);
@@ -386,6 +503,129 @@ export function createApiRoutes(deps: Dependencies): Hono {
    * and lets the run re-enter the node. The two are different operator intents and must
    * not be reachable only by a `mode` string a caller can mistype.
    */
+  /**
+   * Stop a run entirely. The canvas's global stop calls this, not the per-node one.
+   *
+   * Three things have to happen and none of them can be left to `cancelOn` alone: the
+   * orchestration must be cancelled, the stored status must become `aborted` so `deriveRunStatus`
+   * stops recomputing it from node states, and any live sandbox container must be killed so
+   * a stopped run leaves nothing consuming resources. `cancelOn` only does the first — it
+   * halts the function without running any handler of its own.
+   */
+  api.post('/runs/:runId/abort', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+
+    /*
+     * A run that already ended must not be relabelled.
+     *
+     * Aborting is idempotent while a run is live — a second click, or two operators racing,
+     * both mean "stop this" — but a run that already succeeded, failed or aborted is a
+     * finished record. Rewriting `failed` to `aborted` erased *why* it failed: the canvas
+     * stopped showing the upstream error and the history claimed a human stopped it. The
+     * plan's "状态锁定 aborted 不被覆写" is the same rule from the other side.
+     */
+    const terminal = ['succeeded', 'failed', 'aborted'].includes(runRow.status);
+    if (terminal) {
+      const status = runRow.status as NonNullable<AbortRunResponse['status']>;
+      return c.json({ ok: true, status } satisfies AbortRunResponse);
+    }
+
+    // Kill every live job first: cancelling the event stops the *next* step from starting,
+    // but a step already inside `waitForEvent` would otherwise leave its container running
+    // until its own timeout. Query `activeJobs` rather than `sandboxResults` — a running
+    // job has no result row yet, so reading `sandboxResults` left every live container alive.
+    const liveJobs = await deps.db
+      .select()
+      .from(activeJobs)
+      .where(eq(activeJobs.runId, runId));
+    const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
+    let seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0);
+    const alreadyAborted = new Set<string>();
+    for (const live of liveJobs) {
+      await deps.sandbox.abortJob(live.jobId).catch(() => undefined);
+      await deps.sandbox.killJob(live.jobId).catch(() => undefined);
+      seq += 1;
+      alreadyAborted.add(live.nodeId);
+      await deps.eventBus.publish(runId, {
+        runId,
+        nodeId: live.nodeId,
+        attempt: live.attempt,
+        seq,
+        ts: Date.now(),
+        kind: 'node_aborted',
+        payload: { reason: 'run_aborted' },
+      });
+    }
+
+    // A step that is mid-flight but has no sandbox job — a light step, which runs in-process
+    // — leaves no `active_jobs` row, so the loop above found nothing to stop and the node
+    // stayed `running` on a run whose badge already said `aborted`. `cancelOn` halts the
+    // orchestration without running any handler of its own, so the terminal event has to be
+    // written here; the interpreter can never get the chance.
+    //
+    // Derived from the log rather than from `node_executions`: the last phase-defining event
+    // is what the canvas reads, and that is the same rule used everywhere else.
+    const inFlight = new Set<string>();
+    for (const event of priorEvents) {
+      switch (event.kind) {
+        case 'node_started':
+        case 'node_queued':
+        case 'assistant_delta':
+        case 'tool_start':
+        case 'tool_update':
+        case 'tool_end':
+          inFlight.add(event.nodeId);
+          break;
+        case 'artifact_ready':
+        case 'node_failed':
+        case 'node_aborted':
+        case 'node_skipped':
+          inFlight.delete(event.nodeId);
+          break;
+        default:
+          break;
+      }
+    }
+    const lastSeqFor = new Map<string, { seq: number; attempt: number }>();
+    for (const event of priorEvents) {
+      lastSeqFor.set(event.nodeId, { seq: event.seq, attempt: event.attempt });
+    }
+    for (const nodeId of inFlight) {
+      if (alreadyAborted.has(nodeId)) continue;
+      const seen = lastSeqFor.get(nodeId);
+      if (seen === undefined) continue;
+      seq += 1;
+      await deps.eventBus.publish(runId, {
+        runId,
+        nodeId,
+        attempt: seen.attempt,
+        seq,
+        ts: Date.now(),
+        kind: 'node_aborted',
+        payload: { reason: 'run_aborted' },
+      });
+    }
+
+    // Broadcast the cancel event the function's `cancelOn` matches on.
+    await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+
+    // Lock the status. Without this a cancelled run keeps reporting `running` or `queued`
+    // because its node states were never given a terminal value.
+    await deps.db
+      .update(runs)
+      .set({ status: 'aborted', updatedAt: new Date() })
+      .where(eq(runs.id, runId));
+
+    const response: AbortRunResponse = { ok: true };
+    return c.json(response);
+  });
+
   api.post('/runs/:runId/nodes/:nodeId/abort', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
@@ -404,6 +644,20 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     await deps.sandbox.abortJob(jobId);
     await deps.sandbox.killJob(jobId);
+    const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
+    const seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
+    const nodeAttempts = priorEvents
+      .filter((event) => event.nodeId === nodeId)
+      .reduce((max, event) => Math.max(max, event.attempt), 1);
+    await deps.eventBus.publish(runId, {
+      runId,
+      nodeId,
+      attempt: nodeAttempts,
+      seq,
+      ts: Date.now(),
+      kind: 'node_aborted',
+      payload: { reason: 'operator_aborted' },
+    });
     return c.json({ ok: true });
   });
 
@@ -551,7 +805,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
       status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
       logs?: string;
       artifacts?: unknown;
-      usage?: { promptTokens?: number; completionTokens?: number; sandboxSeconds?: number; modelCalls?: number };
+      usage?: {
+        promptTokens?: number;
+        completionTokens?: number;
+        sandboxSeconds?: number;
+        modelCalls?: number;
+        durationMs?: number;
+      };
       error?: string;
     };
 
@@ -586,6 +846,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
               completionTokens: body.usage.completionTokens ?? 0,
               sandboxSeconds: body.usage.sandboxSeconds ?? 0,
               modelCalls: body.usage.modelCalls ?? 0,
+              ...(body.usage.durationMs === undefined
+                ? {}
+                : { durationMs: body.usage.durationMs }),
             },
           }),
       ...(body.error === undefined ? {} : { error: body.error }),
@@ -593,6 +856,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     return c.json({ ok: true });
   });
+
+  // Registered as their own modules: each owns a domain (workflows, credentials, run
+  // history, approvals, artifacts and uploads) and keeping them out of this file stops it
+  // from becoming the place every route lands.
+  registerWorkflowRoutes(api, deps);
+  registerSettingsRoutes(api, deps);
+  registerApprovalRoutes(api, deps);
+  registerArtifactRoutes(api, deps);
+  registerRedoRoutes(api, deps);
 
   return api;
 }
@@ -624,6 +896,33 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   const events = await deps.eventBus.replayAfterSeq(runId, 0);
   const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
 
+  // Artifact-node states first, so a step node can borrow its output's state.
+  //
+  // A step emits `node_queued`/`node_started` under its own id, but the terminal
+  // `artifact_ready` under the id of the artifact it fills. Deriving every node from its
+  // own events alone therefore left a step that succeeded reporting `running` forever —
+  // and `running` reads as "still working", so the card pulsed indefinitely.
+  const artifactNodeIds = new Set(
+    graph.nodes.filter((node) => isArtifactNode(node)).map((node) => node.id),
+  );
+  const artifactStateById = new Map<string, string>();
+  for (const node of graph.nodes) {
+    if (!isArtifactNode(node)) continue;
+    const recorded =
+      pickArtifactRow(
+        artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
+      ) ?? (await resolveCachedArtifact(deps, events, node.id));
+    const execution = executions.find((entry) => entry.nodeId === node.id);
+    const awaiting = events.some(
+      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
+    );
+    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+    artifactStateById.set(
+      node.id,
+      execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined),
+    );
+  }
+
   const nodes: RunNodeView[] = await Promise.all(graph.nodes.map(async (node) => {
     const execution = executions.find((entry) => entry.nodeId === node.id);
     const result = resultRows.find((entry) => entry.nodeId === node.id);
@@ -641,9 +940,52 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // The artifact table is keyed by the *artifact node*, which is what the interpreter
     // stamps. Looking it up by step id found nothing, so a finished node kept reporting
     // `queued` — the M1 leftover this lookup fixes.
-    const recorded = artifactRows.find((entry) => entry.nodeId === node.id);
+    // Grouped then picked, rather than `find`: a node can carry both an AI row and a
+    // manual one, and `find` returns whichever the database happened to order first. The
+    // canvas would then show one version while a downstream step consumed the other.
+    const recorded =
+      pickArtifactRow(
+        artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
+      ) ?? (await resolveCachedArtifact(deps, events, node.id));
+    // A step reports through its artifacts: if it recorded no terminal event of its own,
+    // its state is the state of everything it produced. `running` is kept when the step
+    // has started but no output has resolved yet, which is the honest reading.
+    const ownTerminal = events.some(
+      (event) =>
+        event.nodeId === node.id &&
+        (event.kind === 'artifact_ready' ||
+          event.kind === 'node_failed' ||
+          event.kind === 'node_aborted' ||
+          event.kind === 'node_skipped'),
+    );
+    const ownEvents = events.filter((event) => event.nodeId === node.id);
+    const producedIds = graph.edges
+      .filter((edge) => edge.source === node.id && edge.direction === 'step_to_artifact')
+      .map((edge) => edge.target);
+    const producedStates = producedIds
+      .map((id) => artifactStateById.get(id))
+      .filter((value): value is string => value !== undefined);
+    const derivedState =
+      !isArtifactNode(node) && !ownTerminal && producedStates.length > 0
+        ? producedStates.every((value) => value === 'succeeded')
+          ? 'succeeded'
+          : producedStates.some((value) => value === 'failed')
+            ? 'failed'
+            : producedStates.some((value) => value === 'waiting_approval')
+              ? 'waiting_approval'
+              : // Not `running` blindly: a step whose output is merely absent has not
+                // necessarily started. Claiming it runs leaves a node spinning that the
+                // planner has not reached yet — what a downstream node showed while an
+                // upstream checkpoint was still waiting on a human.
+                ownEvents.some((event) => event.kind === 'node_started')
+                ? 'running'
+                : 'queued'
+        : undefined;
+
     const state =
-      execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined);
+      derivedState ??
+      execution?.state ??
+      stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined);
     const attemptForNode =
       execution?.attempt ??
       events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
@@ -651,11 +993,27 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // Prefer the durable row: the callback's artifact list is what the container reported,
     // while the row is what the control plane actually recorded and what a downstream step
     // will be handed.
-    const primary = recorded === undefined ? reported[0] : toEnvelope(recorded);
-    // The canvas needs a URL it can put straight into an <img>; the envelope only carries
-    // a storage URI, which is not fetchable from a browser.
+    //
+    // The fallback is normalised rather than passed through. A container's payload is
+    // whatever the skill wrote, so it carries no `origin` — and `origin` is what tells the
+    // card whether this is a step's output or a human's edit. Passing it through raw left
+    // one artifact in a real run without the field while every other one had it, so a
+    // reader that branches on `origin === 'manual'` saw `undefined` and treated a step
+    // output as neither. A sandbox artifact is always a run output by definition.
+    const primary =
+      recorded === undefined
+        ? reported[0] === undefined
+          ? undefined
+          : { ...reported[0], origin: reported[0].origin ?? ('run' as const) }
+        : recorded;
+    // The canvas needs a URL it can put straight into an <img>/<audio>/<video>/<iframe>; the
+    // envelope only carries a storage URI, which is not fetchable from a browser.
+    //
+    // Every binary media kind gets one, not just `image`: an audio or video deliverable that
+    // only had a storage URI could be listed but never played, and a `bundle` (PDF included)
+    // could never be opened — both gates the canvas already renders a slot for.
     const artifactUrl =
-      primary === undefined || primary.type !== 'image'
+      primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
         ? undefined
         : await deps.storage
             .getDownloadUrl(primary.storageUri.slice('sl://local/'.length))
@@ -666,32 +1024,66 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
             .then((url) => new URL(url).pathname + new URL(url).search)
             .catch(() => undefined);
 
+    // The node's own `node_succeeded` event is where the executor's usage report landed.
+    // Read from the log rather than from a live stream so a refresh keeps showing what the
+    // step actually cost; without this the card went blank on reload.
+    const usage = usageFromEvents(events, node.id, producedIds);
+
+    // The reason a skipped node was skipped has to travel with the view, or the card can
+    // only say "skipped" without saying why — which is the part the operator needs.
+    const skippedEvent = events
+      .filter((event) => event.nodeId === node.id && event.kind === 'node_skipped')
+      .at(-1);
+    const skipReason =
+      typeof skippedEvent?.payload['reason'] === 'string'
+        ? (skippedEvent.payload['reason'] as string)
+        : undefined;
+
+    const error = failureReasonFromEvents(events, node.id);
+
     return {
       nodeId: node.id,
       state: state as RunNodeState,
       attempt: attemptForNode,
+      ...(usage === undefined ? {} : { usage }),
+      ...(skipReason === undefined ? {} : { skipReason }),
+      ...(error === undefined ? {} : { error }),
       ...(primary === undefined ? {} : { artifact: primary }),
       ...(artifactUrl === undefined ? {} : { artifactUrl }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
               attempt: attemptForNode || 1,
-              // The `branch` edges out of this node name exactly the candidates the
-              // operator is allowed to pick between.
-              branchCandidates: graph.edges
-                .filter((edge) => edge.source === node.id && edge.kind === 'branch')
-                .map((edge) => edge.target),
+              branchCandidates: branchCandidatesOf(graph, node.id),
             },
           }
         : {}),
+      ...(branchOutcomeOf(graph, approvalRows, node.id) === undefined
+        ? {}
+        : { branchOutcome: branchOutcomeOf(graph, approvalRows, node.id) }),
     };
   }));
+
+  // The ordinal the top bar shows, counted over the runs of this workflow that are not
+  // newer than this one. Counting per workflow rather than per workspace keeps `Run #3`
+  // meaningful when the operator switches workflows.
+  const olderSiblings = await deps.db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(
+      and(
+        eq(runs.workspaceId, row.workspaceId),
+        eq(runs.graphId, row.graphId),
+        lte(runs.createdAt, row.createdAt),
+      ),
+    );
 
   return {
     runId: row.id,
     workspaceId: row.workspaceId,
     graphId: row.graphId,
     graphVersion: row.graphVersion,
+    runNumber: olderSiblings.length,
     // The stored column only records terminal transitions, so a run parked on a checkpoint
     // (or one that just started) would report the stale `queued` it was inserted with.
     // The node states are derived from events, so they are the authoritative summary.
@@ -703,7 +1095,312 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   };
 }
 
+
+
+/**
+ * Why a node failed, in the words the executor or the sandbox reported.
+ *
+ * Read from the event log rather than the artifact row so the reason survives a refresh: before
+ * this the card could only ever say `Failed`, which tells an operator nothing about what to fix.
+ * An executor's own message wins over a bare `reason` such as `rejected`, because "why" is the
+ * part worth showing.
+ */
+export function failureReasonFromEvents(
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): string | undefined {
+  const failed = events
+    .filter((event) => event.nodeId === nodeId && event.kind === 'node_failed')
+    .at(-1);
+  const payload = failed?.payload;
+  const message = payload?.['error'];
+  if (typeof message === 'string' && message !== '') return message;
+  const reason = payload?.['reason'];
+  return typeof reason === 'string' && reason !== '' ? reason : undefined;
+}
+
+/**
+ * Media kinds a browser can fetch and render from a signed URL.
+ *
+ * Text kinds are excluded on purpose: the canvas renders their bytes as prose, not through
+ * a URL, and minting one would tempt a caller into an `<img src>` on a markdown file.
+ */
+const BROWSER_FETCHABLE_MEDIA: ReadonlySet<MediaKind> = new Set([
+  'image',
+  'audio',
+  'video',
+  'bundle',
+]);
+
+/**
+ * The usage an executor reported on `node_succeeded`, or undefined when it reported none.
+ *
+ * Defensive because the payload crosses a container boundary: a malformed number must not
+ * turn into `NaN` on the card, and an absent report must stay absent rather than become a
+ * row of zeroes that claims a measurement nobody took.
+ */
+/**
+ * What a node cost, read from the events that can carry a usage report.
+ *
+ * A step's cost does not live on the step's own id: the interpreter emits `artifact_ready`
+ * under the *artifact* node it filled. Reading only `node.id` therefore found nothing, and a
+ * step that spent a minute in a container showed no duration and no tokens on its card —
+ * the same step/artifact split that once left it stuck at `running`.
+ */
+export function usageFromEvents(
+  events: readonly CanvasStreamEvent[],
+  nodeId: string,
+  producedIds: readonly string[],
+): UsageReport | undefined {
+  const scope = new Set<string>([nodeId, ...producedIds]);
+  // The newest *reporting* event wins, not simply the newest event in scope.
+  //
+  // A node is re-entered several times in one run: the first pass executes it and reports
+  // what that cost, then a later pass hits the cache and emits `artifact_ready` with no
+  // usage at all — the run did no work, so it reported none. Taking `.at(-1)` over every
+  // candidate let that empty re-emit erase the real measurement, so a step that had spent
+  // tokens showed no cost line after a refresh. A cache hit is not a new measurement; the
+  // last event that actually carried numbers is.
+  const reported = events
+    .filter(
+      (candidate) =>
+        scope.has(candidate.nodeId) &&
+        (candidate.kind === 'artifact_ready' ||
+          candidate.kind === 'node_failed' ||
+          candidate.kind === 'node_aborted') &&
+        readUsageReport(candidate.payload) !== undefined,
+    )
+    .at(-1);
+  return readUsageReport(reported?.payload);
+}
+
+function readUsageReport(payload: Record<string, unknown> | undefined): UsageReport | undefined {
+  if (payload === undefined) return undefined;
+  const raw = payload['usage'];
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const source = raw as Record<string, unknown>;
+  const num = (key: string): number | undefined => {
+    const value = source[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  };
+  const promptTokens = num('promptTokens');
+  const completionTokens = num('completionTokens');
+  const sandboxSeconds = num('sandboxSeconds');
+  const modelCalls = num('modelCalls');
+  const durationMsEarly = num('durationMs');
+  if (
+    promptTokens === undefined &&
+    completionTokens === undefined &&
+    sandboxSeconds === undefined &&
+    modelCalls === undefined &&
+    durationMsEarly === undefined
+  ) {
+    return undefined;
+  }
+  const estimatedCostUsdMicros = num('estimatedCostUsdMicros');
+  // The harness reports both; `sandboxSeconds` alone loses the elapsed time of a step that
+  // ran without a container, which is most of them.
+  const durationMs = durationMsEarly;
+  return {
+    promptTokens: promptTokens ?? 0,
+    completionTokens: completionTokens ?? 0,
+    sandboxSeconds: sandboxSeconds ?? 0,
+    modelCalls: modelCalls ?? 0,
+    ...(durationMs === undefined ? {} : { durationMs }),
+    ...(estimatedCostUsdMicros === undefined ? {} : { estimatedCostUsdMicros }),
+  };
+}
+
+
+/**
+ * Fold this run's entry values into the graph snapshot.
+ *
+ * Returns a new graph; the draft is left untouched. An input for a node that is not an entry
+ * (it has a producing step) is dropped rather than applied: the node's value comes from that
+ * step, and honouring a caller-supplied value would let a run ignore its own producer.
+ */
+export function applyEntryInputs(
+  graph: GraphIR,
+  entryInputs: Record<string, { value?: unknown; assetUri?: string }> | undefined,
+): GraphIR {
+  if (entryInputs === undefined) return graph;
+  const produced = new Set(
+    graph.edges
+      .filter((edge) => edge.direction === 'step_to_artifact')
+      .map((edge) => edge.target),
+  );
+
+  const nodes = graph.nodes.map((node) => {
+    if (node.nodeType !== 'artifact' || produced.has(node.id)) return node;
+    const input = entryInputs[node.id];
+    if (input === undefined) return node;
+    return {
+      ...node,
+      sourceInput: {
+        ...(input.value === undefined ? {} : { value: input.value }),
+        ...(input.assetUri === undefined ? {} : { assetUri: input.assetUri }),
+      },
+    };
+  });
+
+  return { ...graph, nodes };
+}
+
+
+/**
+ * Turn every entry artifact's `sourceInput` into a stored artifact.
+ *
+ * An entry artifact is where a run begins: it has no producing step, so its value lives in the
+ * node's `sourceInput` rather than in an `artifacts` row. Without writing that value out, the
+ * first step reads an empty slot and the chain runs on nothing — which is what a run reported
+ * as `{"error":"no topic"}` before this existed.
+ *
+ * The row goes through the same `recordArtifact` path a step uses, so an entry is a first-class
+ * cache entry too: previewable, downloadable and matchable by `pickArtifactRow`.
+ */
+async function seedEntryArtifacts(
+  deps: Dependencies,
+  runId: string,
+  graph: GraphIR,
+): Promise<void> {
+  const produced = new Set(
+    graph.edges
+      .filter((edge) => edge.direction === 'step_to_artifact')
+      .map((edge) => edge.target),
+  );
+
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'artifact') continue;
+    // Only entries: an artifact filled by a step is produced during the walk.
+    if (produced.has(node.id)) continue;
+    const input = node.sourceInput;
+    if (input === undefined) continue;
+
+    const body = await encodeEntryBody(deps, node.dataType.media, input.value, input.assetUri);
+    if (body === null) continue;
+
+    const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[node.dataType.media]}`;
+    const storageUri = await deps.storage.putObject(key, body.bytes, body.contentType);
+
+    await deps.recordArtifact({
+      artifactId: randomUUID(),
+      runId,
+      nodeId: node.id,
+      attempt: 1,
+      // An entry has no upstream, so its identity is its own content. The blackboard hash is
+      // deliberately not folded in: editing a blackboard entry should not stale the value a
+      // human typed straight into a card.
+      inputHash: createHash('sha256').update(new Uint8Array(body.bytes)).digest('hex'),
+      type: node.dataType.media,
+      summary: body.summary,
+      storageUri,
+      sizeBytes: body.bytes.byteLength,
+      origin: 'run',
+    });
+  }
+}
+
+
+/**
+ * The bytes and summary an entry artifact contributes.
+ *
+ * Text-like media are stored as their own text. An uploaded file arrives as an `assetUri` and
+ * its bytes are copied through untouched. A binary entry with no uploaded file has nothing to
+ * store, so it is skipped rather than written as `[object Object]`.
+ */
+export async function encodeEntryBody(
+  deps: Dependencies,
+  type: MediaKind,
+  value: unknown,
+  assetUri: string | undefined,
+): Promise<{ bytes: ArrayBuffer; contentType: string; summary: string } | null> {
+  const inlineText =
+    typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value, null, 2);
+  const summary = inlineText.trim() !== '' ? inlineText.slice(0, 200) : `uploaded ${type} entry`;
+
+  if (assetUri !== undefined && assetUri.startsWith('sl://local/')) {
+    const stored = await deps.storage
+      .readObject(assetUri.slice('sl://local/'.length))
+      .catch(() => null);
+    if (stored === null) return null;
+    // Copied into a fresh buffer: `putObject` takes an ArrayBuffer, and handing it a view could
+    // give it a larger backing store than the bytes it represents.
+    const bytes = new ArrayBuffer(stored.byteLength);
+    new Uint8Array(bytes).set(stored);
+    return { bytes, contentType: MEDIA_MIME_TYPES[type], summary };
+  }
+
+  // No uploaded file: an image/audio/video/bundle slot has no correct inline byte sequence, so
+  // it is skipped rather than filled with `[object Object]`.
+  if (type === 'image' || type === 'audio' || type === 'video' || type === 'bundle') return null;
+  if (inlineText.trim() === '') return null;
+  return {
+    bytes: new TextEncoder().encode(inlineText).buffer as ArrayBuffer,
+    contentType: MEDIA_MIME_TYPES[type],
+    summary,
+  };
+}
+
+
+/**
+ * A cached artifact, resolved from the id the `artifact_ready` event named.
+ *
+ * A cache hit emits `artifact_ready` with `fromCache: true` and the *original* artifact id, and
+ * deliberately writes no row for this run — that is the whole point of a hit. Reading only
+ * `artifacts.run_id = thisRun` therefore found nothing and the card went blank exactly when the
+ * cache did its job. The event is the link back to the row.
+ */
+async function resolveCachedArtifact(
+  deps: Dependencies,
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): Promise<ArtifactEnvelope | undefined> {
+  const artifactId = cachedArtifactIdFromEvents(events, nodeId);
+  if (artifactId === undefined) return undefined;
+
+  const found = await deps.db
+    .select()
+    .from(artifactsTable)
+    .where(eq(artifactsTable.id, artifactId))
+    .limit(1);
+  const row = found[0];
+  return row === undefined ? undefined : toEnvelope(row);
+}
+
+/**
+ * The artifact id a run's cache hit points back at, for one node.
+ *
+ * The last hit wins: a node that was rerun and hit the cache again should show what was
+ * consumed on the latest attempt, not the first.
+ */
+export function cachedArtifactIdFromEvents(
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): string | undefined {
+  const hit = events
+    .filter((event) => event.nodeId === nodeId && event.kind === 'artifact_ready')
+    .filter((event) => event.payload['fromCache'] === true)
+    .at(-1);
+  const artifactId = hit?.payload['artifactId'];
+  return typeof artifactId === 'string' ? artifactId : undefined;
+}
+
 /** A stored artifact row as the envelope the client renders. */
+
+/**
+ * The artifact nodes a rerun of `seedId` will overwrite.
+ *
+ * Re-running a step rewrites the artifacts it produces, and re-running an artifact
+ * re-runs its producer — which rewrites that artifact. Both spellings have to clear the
+ * manual row, or one of the two entry points would keep a stale edit alive.
+ */
+function artifactsForSeed(graph: GraphIR, seedId: string): string[] {
+  const produced = graph.edges
+    .filter((edge) => edge.source === seedId && edge.direction === 'step_to_artifact')
+    .map((edge) => edge.target);
+  return produced.length > 0 ? produced : [seedId];
+}
+
 function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
   return {
     artifactId: row.id,
@@ -746,6 +1443,59 @@ function isWarningOnly(graph: GraphIR, reason: string): boolean {
  * not `running`. `checkpoint_waiting` means `waiting_approval` until a matching decision
  * exists. A node with no events never ran, which is what `queued` means.
  */
+/**
+ * The candidate artifacts a checkpoint artifact's operator may pick between.
+ *
+ * The `branch` edges leave from the *step* that filled the artifact, not from the artifact
+ * itself: on the bipartite graph an artifact cannot point at another artifact. Reading them
+ * off the artifact therefore always returned an empty list, so the picker had nothing to
+ * offer even though the graph declared candidates.
+ */
+/**
+ * Whether this candidate was the one the operator picked at its checkpoint.
+ *
+ * Only meaningful for a candidate artifact: the checkpoint's own artifact carries the
+ * decision, and the candidates sit beside it on `branch` edges. A losing candidate keeps
+ * its artifact — it had to exist for the comparison — so the canvas needs this flag to
+ * fold it away rather than present it as live output.
+ */
+export function branchOutcomeOf(
+  graph: GraphIR,
+  approvalRows: readonly { nodeId: string; selectedBranchNodeId?: string | null }[],
+  candidateNodeId: string,
+): 'selected' | 'rejected' | undefined {
+  for (const edge of graph.edges) {
+    if (edge.kind !== 'branch' || edge.target !== candidateNodeId) continue;
+    // The decision is recorded against the artifact the checkpoint filled, which is the
+    // step's `step_to_artifact` output. Find that row and read its selection.
+    const checkpointArtifact = graph.edges.find(
+      (into) =>
+        into.direction === 'step_to_artifact' &&
+        into.source === edge.source &&
+        into.kind === 'data',
+    )?.target;
+    if (checkpointArtifact === undefined) continue;
+    const row = approvalRows.find((entry) => entry.nodeId === checkpointArtifact);
+    const chosen = row?.selectedBranchNodeId ?? null;
+    if (chosen === null) continue;
+    return chosen === candidateNodeId ? 'selected' : 'rejected';
+  }
+  return undefined;
+}
+
+export function branchCandidatesOf(graph: GraphIR, artifactNodeId: string): string[] {
+  const producers = new Set(
+    graph.edges
+      .filter(
+        (edge) => edge.direction === 'step_to_artifact' && edge.target === artifactNodeId,
+      )
+      .map((edge) => edge.source),
+  );
+  return graph.edges
+    .filter((edge) => edge.kind === 'branch' && producers.has(edge.source))
+    .map((edge) => edge.target);
+}
+
 export function stateFromEvents(
   events: CanvasStreamEvent[],
   nodeId: string,
@@ -769,6 +1519,10 @@ export function stateFromEvents(
       return 'aborted';
     case 'checkpoint_waiting':
       return awaiting && !answered ? 'waiting_approval' : 'succeeded';
+    case 'node_skipped':
+      // Without this the `default` branch reported a skipped node as `running`, so a node
+      // the planner deliberately did not run stayed spinning on the canvas forever.
+      return 'skipped';
     case 'node_started':
       return 'running';
     case 'node_queued':

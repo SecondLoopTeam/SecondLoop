@@ -11,6 +11,7 @@ import type {
 import {
   applyMutations,
   canRun,
+  computeBlackboardContentHash,
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
@@ -33,11 +34,24 @@ export interface MutationContext {
 
 export class RevisionConflict extends Error {
   readonly revision: number;
+  /**
+   * Which kind of "did not move" this was.
+   *
+   * `nothing_to_undo` / `nothing_to_redo` are not conflicts at all: the caller held the
+   * right revision and simply asked to move past the end of the stack in that direction.
+   * All three still answer 409, but the body has to tell them apart or the client can only
+   * ever say "reload", which fixes nothing when the cursor is already at the end.
+   */
+  readonly reason: 'revision_conflict' | 'nothing_to_undo' | 'nothing_to_redo';
 
-  constructor(revision: number) {
-    super('revision_conflict');
+  constructor(
+    revision: number,
+    reason: 'revision_conflict' | 'nothing_to_undo' | 'nothing_to_redo' = 'revision_conflict',
+  ) {
+    super(reason);
     this.name = 'RevisionConflict';
     this.revision = revision;
+    this.reason = reason;
   }
 }
 
@@ -48,15 +62,37 @@ export class DraftMissing extends Error {
   }
 }
 
-export async function loadDraft(deps: Dependencies): Promise<WorkbenchState> {
-  const draft = await deps.workbench.load(deps.config.workspaceId);
+/**
+ * Which workflow a request is about.
+ *
+ * An explicit `graphId` wins. Without one the answer is the workspace's most recently
+ * updated workflow, which is what keeps an old bookmark to a bare `/workbench` pointing at
+ * something real instead of 404ing after multi-workflow landed.
+ */
+export async function resolveGraphId(
+  deps: Dependencies,
+  requested: string | undefined,
+): Promise<string | null> {
+  if (requested !== undefined && requested !== '') return requested;
+  const latest = await deps.workflows.latest(deps.config.workspaceId);
+  return latest === null ? null : latest.graphId;
+}
+
+export async function loadDraft(
+  deps: Dependencies,
+  requestedGraphId?: string,
+): Promise<WorkbenchState> {
+  const graphId = await resolveGraphId(deps, requestedGraphId);
+  if (graphId === null) throw new DraftMissing();
+  const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (draft === null) throw new DraftMissing();
   return {
     graph: draft.graph,
     blackboard: draft.blackboard,
     positions: draft.positions,
     revision: draft.revision,
-    canUndo: await deps.workbench.canUndo(deps.config.workspaceId),
+    canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
+    canRedo: await deps.workbench.canRedo(deps.config.workspaceId, graphId),
   };
 }
 
@@ -74,13 +110,26 @@ export async function mutateDraft(
     baseRevision: number;
     dryRun?: boolean;
     label?: string;
+    graphId?: string;
   },
 ): Promise<MutateWorkbenchResponse> {
-  const draft = await deps.workbench.load(deps.config.workspaceId);
+  const graphId = await resolveGraphId(deps, params.graphId);
+  if (graphId === null) throw new DraftMissing();
+  const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (draft === null) throw new DraftMissing();
   if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
 
   const applied = applyMutations(draft.graph, params.mutations);
+
+  // `setBlackboard` is the one mutation whose payload lives outside the graph, so
+  // `applyMutations` can only flag it (`diff.blackboardChanged`) and the values have to be
+  // merged here. Leaving that to the caller's `draft.blackboard` made the mutation a no-op:
+  // the operator's entries were accepted with a new revision and silently dropped, and the
+  // next run read the old blackboard — a skill that reads `topic` from it answered
+  // `{"error":"no topic"}` against a blackboard the UI said had one.
+  const blackboard = applied.diff.blackboardChanged
+    ? mergeBlackboard(draft.blackboard, params.mutations)
+    : draft.blackboard;
 
   // Promotion and export write a skill package. They are part of the same batch so a
   // preview can show "this will create skill X" before anything touches disk.
@@ -95,18 +144,22 @@ export async function mutateDraft(
   if (params.dryRun === true) {
     return {
       graph: applied.graph,
-      blackboard: draft.blackboard,
+      blackboard,
       diff: applied.diff,
       diagnostics,
       issues,
-      canUndo: await deps.workbench.canUndo(deps.config.workspaceId),
+      canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
+      // A preview is not an edit, so the redo cursor cannot have moved: reporting the
+      // stored value keeps the button's state honest without a second round trip.
+      canRedo: await deps.workbench.canRedo(deps.config.workspaceId, graphId),
     };
   }
 
   const saved = await deps.workbench.save({
     workspaceId: deps.config.workspaceId,
+    graphId,
     graph: applied.graph,
-    blackboard: draft.blackboard,
+    blackboard,
     positions: draft.positions,
     baseRevision: params.baseRevision,
     pushUndo: true,
@@ -131,21 +184,30 @@ export async function mutateDraft(
     diagnostics,
     issues,
     canUndo: saved.canUndo,
+    // A new edit deletes everything past the cursor, so this is false unless the batch
+    // itself was a no-op save.
+    canRedo: saved.canRedo,
   };
 }
 
 export async function undoDraft(
   deps: Dependencies,
   baseRevision: number,
+  requestedGraphId?: string,
 ): Promise<UndoWorkbenchResponse> {
-  const before = await deps.workbench.load(deps.config.workspaceId);
+  const graphId = await resolveGraphId(deps, requestedGraphId);
+  if (graphId === null) throw new DraftMissing();
+  const before = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (before === null) throw new DraftMissing();
 
   const undone = await deps.workbench.undo({
     workspaceId: deps.config.workspaceId,
+    graphId,
     baseRevision,
   });
-  if (!undone.ok || undone.restored === undefined) throw new RevisionConflict(undone.revision);
+  if (!undone.ok || undone.restored === undefined) {
+    throw new RevisionConflict(undone.revision, undone.reason);
+  }
 
   // The restored state is a whole snapshot, so the diff is computed against what was on
   // screen rather than stored: the canvas needs to highlight what came *back*.
@@ -157,6 +219,7 @@ export async function undoDraft(
     blackboard: undone.restored.blackboard,
     diff: applied.diff,
     canUndo: undone.canUndo,
+    canRedo: undone.canRedo,
   };
 }
 
@@ -169,9 +232,16 @@ export async function undoDraft(
  */
 export async function agentMutate(
   deps: Dependencies,
-  params: { scope: AgentScope; instruction: string; baseRevision: number },
+  params: {
+    scope: AgentScope;
+    instruction: string;
+    baseRevision: number;
+    graphId?: string;
+  },
 ): Promise<AgentMutateResponse> {
-  const draft = await deps.workbench.load(deps.config.workspaceId);
+  const graphId = await resolveGraphId(deps, params.graphId);
+  if (graphId === null) throw new DraftMissing();
+  const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (draft === null) throw new DraftMissing();
   if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
 
@@ -235,4 +305,32 @@ export async function artifactPreview(
 /** The skill palette, with the declared contracts the step drawer renders. */
 export async function skillPalette(deps: Dependencies): Promise<SkillSummary[]> {
   return await listSkills(deps.config.skillsRoot);
+}
+
+/**
+ * Fold a batch's `setBlackboard` payloads into the stored snapshot.
+ *
+ * Later mutations win, and an omitted field keeps its previous value: a caller that only
+ * means to add one entry must not have to resend the whole blackboard, and a caller that
+ * clears one must be able to do so without dropping the rest. The content hash is
+ * recomputed here because it is what the interpreter keys cache identity on — a stale hash
+ * would let a step report a cache hit against a blackboard it never saw.
+ */
+function mergeBlackboard(
+  current: WorkbenchState['blackboard'],
+  mutations: readonly GraphMutation[],
+): WorkbenchState['blackboard'] {
+  let entries = { ...current.entries };
+  let assetUris = { ...current.assetUris };
+  for (const mutation of mutations) {
+    if (mutation.kind !== 'setBlackboard') continue;
+    if (mutation.entries !== undefined) entries = { ...entries, ...mutation.entries };
+    if (mutation.assetUris !== undefined) assetUris = { ...assetUris, ...mutation.assetUris };
+  }
+  return {
+    version: current.version,
+    entries,
+    assetUris,
+    contentHash: computeBlackboardContentHash(entries, assetUris),
+  };
 }

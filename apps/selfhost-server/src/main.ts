@@ -73,7 +73,11 @@ async function main(): Promise<void> {
 
   // Signed storage URLs: the canvas loads artifacts straight from here, so this must be
   // served before the SPA fallback or every image would return index.html.
-  app.get('/storage/*', async (c) => deps.storage.handleHttpRequest(c.req.raw));
+  //
+  // `all`, not `get`: the same handler serves both the download path and the upload path,
+  // and an upload is a PUT. Registering only `get` made every browser upload answer 404 —
+  // the signed target was minted, the PUT reached the server, and nothing wrote the bytes.
+  app.all('/storage/*', async (c) => deps.storage.handleHttpRequest(c.req.raw));
 
   app.get('/healthz', (c) => c.json({ ok: true }));
 

@@ -41,14 +41,14 @@ function optionalNumber(name: string, fallback: number): number {
 export interface ServerConfig extends SelfhostConfig {
   /** Port the HTTP server listens on. */
   port: number;
+  /** Origin this process uses to reach *itself*; never a sandbox-facing address. */
+  controlBaseUrl: string;
   /** Directory holding `skill://<name>` packages. */
   skillsRoot: string;
   /** Built workbench assets to serve at `/`. */
   webRoot: string;
-  /** Upstream key the image tool is allowed to reach through the proxy. */
+  /** Model the image channel sends; its endpoint and key are the `llm` slice's. */
   imageModel: string;
-  /** Magpie image MCP URL; the only channel that actually draws for this deployment. */
-  imageEndpoint: string;
   /** Docker network for sandbox jobs. Empty keeps the engine default (bridge). */
   sandboxNetwork: string;
   /** Docker Engine socket the sandbox adapter talks to. */
@@ -59,6 +59,20 @@ export interface ServerConfig extends SelfhostConfig {
 
 export function loadConfig(): ServerConfig {
   const publicBaseUrl = process.env.SECONDLOOP_PUBLIC_BASE_URL ?? 'http://host.docker.internal:3000';
+  // Where *this process* reaches itself. Distinct from `publicBaseUrl` on purpose: that one is
+  // the address a sandbox container uses, and `host.docker.internal` resolves only inside a
+  // container. Reusing it for calls the control plane makes to itself sent every sandbox
+  // callback to an unresolvable name, so the callback silently never arrived and its node
+  // reported `running` until the budget ran out.
+  //
+  // The port is taken from `publicBaseUrl` so the two can never drift apart when the dev
+  // runner moves the stack off its default port: the container address and the loopback
+  // address must reach the same listener.
+  // Defaults to loopback on the same port the server listens on; `SECONDLOOP_CONTROL_BASE_URL`
+  // overrides it for a deployment that reaches itself through a proxy.
+  const port = optionalNumber('SECONDLOOP_PORT', 3000);
+  const controlBaseUrl =
+    process.env.SECONDLOOP_CONTROL_BASE_URL ?? `http://127.0.0.1:${String(port)}`;
 
   return {
     databaseUrl: required('SECONDLOOP_DATABASE_URL'),
@@ -67,6 +81,7 @@ export function loadConfig(): ServerConfig {
     workdirRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_WORKDIR_ROOT ?? '.secondloop/workdirs'),
     storageRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_STORAGE_ROOT ?? '.secondloop/storage'),
     publicBaseUrl,
+    controlBaseUrl,
     signingSecret: required('SECONDLOOP_SIGNING_KEY'),
     sandboxImage: process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop-sandbox:dev',
     sandboxLimits: {
@@ -89,17 +104,15 @@ export function loadConfig(): ServerConfig {
         process.env.SECONDLOOP_INNGEST_SERVE_URL ?? new URL('/inngest', publicBaseUrl).href,
     },
     llm: {
-      baseUrl: required('SECONDLOOP_LLM_BASE_URL'),
-      apiKey: required('SECONDLOOP_LLM_API_KEY'),
+      baseUrl: process.env.SECONDLOOP_LLM_BASE_URL ?? '',
+      apiKey: process.env.SECONDLOOP_LLM_API_KEY ?? '',
       defaultModel: process.env.SECONDLOOP_LLM_MODEL ?? 'gpt-4o-mini',
     },
     signedUrlTtlSec: optionalNumber('SECONDLOOP_SIGNED_URL_TTL_SEC', 3600),
-    port: optionalNumber('SECONDLOOP_PORT', 3000),
+    port,
     skillsRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_SKILLS_ROOT ?? 'skills'),
     webRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_WEB_ROOT ?? 'apps/web-ui/dist'),
     imageModel: process.env.SECONDLOOP_IMAGE_MODEL ?? 'gpt-image-2',
-    imageEndpoint:
-      process.env.SECONDLOOP_IMAGE_ENDPOINT ?? 'https://hub.logiconsole.com/mcp/magpie/image',
     sandboxNetwork: process.env.SECONDLOOP_SANDBOX_NETWORK ?? '',
     dockerSocketPath: process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock',
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),

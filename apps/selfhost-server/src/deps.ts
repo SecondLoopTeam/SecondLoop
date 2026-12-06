@@ -6,6 +6,7 @@ import {
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
+  createCredentialResolver,
   createSelfhostEventBus,
   createSelfhostLlmGateway,
   createSelfhostRepository,
@@ -15,7 +16,13 @@ import {
   type SandboxProxyTokenClaims,
   type SelfhostSandbox,
 } from '@secondloop/adapters-selfhost';
-import { createWorkbenchStore, type RepositoryDb, type WorkbenchStore } from '@secondloop/db';
+import {
+  createWorkbenchStore,
+  createWorkflowStore,
+  type RepositoryDb,
+  type WorkbenchStore,
+  type WorkflowStore,
+} from '@secondloop/db';
 import type {
   ArtifactEnvelope,
   EventBusPort,
@@ -41,6 +48,13 @@ export interface Dependencies {
   config: ServerConfig;
   db: RepositoryDb;
   workbench: WorkbenchStore;
+  /**
+   * The workflow registry.
+   *
+   * Needed wherever a request names no `graphId`: "the newest workflow" is a row in this
+   * table, not something derivable from the draft rows alone.
+   */
+  workflows: WorkflowStore;
   eventBus: EventBusPort;
   repository: RepositoryPort;
   /** Writes the artifact row a cache lookup reads; without it nothing is ever cached. */
@@ -95,11 +109,59 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const eventBus = createSelfhostEventBus({ db });
   const { repository, seed } = createSelfhostRepository({ db, workspaceId: config.workspaceId });
 
+  // The dialog writes to `provider_credentials`; the gateway has to read it per call or a
+  // saved key would never be the one that runs. Resolution is lazy so the boot path does
+  // not require a database round-trip, and a role with nothing configured falls back to
+  // the environment values the gateway was built with.
+  const credentialResolver = createCredentialResolver({
+    db,
+    workspaceId: config.workspaceId,
+    signingSecret: config.signingSecret,
+    env: {
+      baseUrl: config.llm.baseUrl,
+      apiKey: config.llm.apiKey,
+      model: config.llm.defaultModel,
+      imageModel: config.imageModel,
+    },
+  });
+
   const llmGateway = createSelfhostLlmGateway({
     llm: {
       ...config.llm,
       imageModel: config.imageModel,
-      imageEndpoint: config.imageEndpoint,
+    },
+    resolveCredentials: async () => {
+      const [agent, fastText, image] = await Promise.all([
+        credentialResolver.resolve('agent'),
+        credentialResolver.resolve('fast_text'),
+        credentialResolver.resolve('image'),
+      ]);
+      if (agent === null) return null;
+      return {
+        baseUrl: agent.baseUrl,
+        apiKey: agent.apiKey,
+        defaultModel: agent.model,
+        // The agent role's folded advanced block travels with every agent call; a sandbox
+        // step reaches the same model through the proxy, so the block belongs here rather
+        // than at each call site.
+        advancedParams: agent.advancedParams,
+        // The image channel may legitimately have its own endpoint and key; when it does
+        // not, it inherits the agent's, which is the same rule the dialog shows.
+        imageModel: image?.model ?? config.imageModel,
+        ...(image === null
+          ? {}
+          : { imageBaseUrl: image.baseUrl, imageApiKey: image.apiKey }),
+        // Fast-text is optional: when unconfigured its fields stay absent and the gateway
+        // falls back to the agent role, which is exactly what the dialog promises.
+        ...(fastText === null
+          ? {}
+          : {
+              fastTextBaseUrl: fastText.baseUrl,
+              fastTextApiKey: fastText.apiKey,
+              fastTextModel: fastText.model,
+              fastTextAdvancedParams: fastText.advancedParams,
+            }),
+      };
     },
     signingSecret: config.signingSecret,
     // Long enough to outlive one sandbox job; the sandbox is torn down at that point
@@ -114,7 +176,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     limits: config.sandboxLimits,
     ...(config.sandboxNetwork === '' ? {} : { network: config.sandboxNetwork }),
     publicBaseUrl: config.publicBaseUrl,
-    modelRef: config.llm.defaultModel,
+    // Left empty on purpose: the sandbox names no model, so the proxy resolves the agent
+    // role at call time. Pinning `config.llm.defaultModel` here is what made a model saved
+    // in the settings dialog invisible to every agentic step until the process restarted.
     imageModelRef: config.imageModel,
     storage,
     skillsRoot: config.skillsRoot,
@@ -138,6 +202,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   });
 
   const workbench = createWorkbenchStore(db);
+  const workflows = createWorkflowStore(db);
 
   // Steering lives in memory on purpose: an instruction that outlived the container it
   // was aimed at has no one to reach, and persisting it would only resurrect it on the
@@ -208,6 +273,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     config,
     db,
     workbench,
+    workflows,
     eventBus,
     repository,
     recordArtifact: (artifact: ArtifactEnvelope) =>

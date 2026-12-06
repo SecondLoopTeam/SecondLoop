@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ArtifactEnvelope, NodeExecutionContext, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { startSandboxStep } from './executors.js';
+import { executeFastStep, startSandboxStep } from './executors.js';
 
 /**
  * The sandbox dispatch must be keyed by *input slot*, not by artifact id.
@@ -152,5 +152,84 @@ describe('startSandboxStep', () => {
 
     expect(dispatched.jobId).toBe('job-1');
     expect(recordActiveJob).toHaveBeenCalledWith('run-1', 's-cover', 2, 'job-1');
+  });
+});
+
+/**
+ * An empty model response must not be recorded as success.
+ *
+ * The upstream can answer HTTP 200 and stream zero content deltas. `invokeFastNode` returns
+ * `outputText: ''` for that, and before this guard the step persisted a zero-byte artifact
+ * and reported `succeeded` — so every downstream step planned against an empty note and
+ * failed somewhere unrelated. The step has to fail, and name the reason.
+ */
+describe('executeFastStep — empty output', () => {
+  function fastStep(): StepNode {
+    return {
+      id: 'write-note',
+      nodeType: 'step',
+      label: 'Write the note',
+      kind: 'skill',
+      executionTier: 'fast',
+      skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.0.0' },
+      inputs: [
+        {
+          slot: 'upstream',
+          label: 'Upstream',
+          required: false,
+          dataType: { media: 'markdown', cardinality: 'single' },
+        },
+      ],
+      outputs: [
+        {
+          slot: 'note',
+          label: 'Note',
+          required: true,
+          dataType: { media: 'json', cardinality: 'single' },
+        },
+      ],
+      config: {},
+      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    };
+  }
+
+  function context(): NodeExecutionContext {
+    return {
+      runId: 'run-1',
+      workspaceId: 'ws-1',
+      attempt: 1,
+      graph: { graphId: 'g', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] },
+      blackboard: { entries: {}, assetUris: {} },
+      revisionInstructions: [],
+      planned: {
+        node: fastStep(),
+        inputHash: 'h',
+        effectiveConfig: {},
+        upstreamBySlot: new Map(),
+        upstreamArtifacts: [],
+      },
+      outputArtifact: {
+        id: 'note',
+        nodeType: 'artifact',
+        label: 'Note',
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    } as unknown as NodeExecutionContext;
+  }
+
+  it('fails instead of persisting a zero-byte artifact', async () => {
+    const deps = {
+      config: { skillsRoot: '/nonexistent' },
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: '',
+          usage: { promptTokens: 0, completionTokens: 0, modelCalls: 1 },
+        }),
+      },
+    } as unknown as Dependencies;
+
+    const outcome = await executeFastStep(deps, context());
+    expect(outcome.status).toBe('failed');
+    expect(outcome.status === 'failed' ? outcome.error : '').toContain('empty response');
   });
 });
