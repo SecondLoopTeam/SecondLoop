@@ -232,12 +232,26 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
     const bytes = await readFile(path);
     const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
-    return new Response(new Uint8Array(bytes), {
-      headers: {
-        'content-length': String(info.size),
-        'content-type': storedType.trim() === '' ? 'application/octet-stream' : storedType.trim(),
-      },
-    });
+    const headers: Record<string, string> = {
+      'content-length': String(info.size),
+      'content-type': storedType.trim() === '' ? 'application/octet-stream' : storedType.trim(),
+    };
+
+    // `?download=1` turns the same signed URL into a save-as. Without it the browser
+    // renders inline, which is what the canvas wants for a preview but not what an
+    // operator wants when they click "download" on a deliverable.
+    if (url.searchParams.get('download') === '1') {
+      const name = (url.searchParams.get('name') ?? '').trim() || key.split('/').pop() || 'download';
+      // The name comes from a graph label, which is arbitrary Unicode. HTTP headers are
+      // ASCII-only, so the plain `filename` fallback is transliterated to a safe subset and
+      // the real name travels in RFC 5987's `filename*`. Quoting alone is not enough: a raw
+      // CJK byte in the header makes Node reject the whole response with a 500.
+      const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\\r\n]/g, '_');
+      headers['content-disposition'] =
+        `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())}`;
+    }
+
+    return new Response(new Uint8Array(bytes), { headers });
   }
 
   return storage;

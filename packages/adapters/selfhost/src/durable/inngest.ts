@@ -22,10 +22,17 @@ export const APPROVAL_SUBMITTED_EVENT = 'secondloop/approval.submitted';
 /** A sandbox reported its result over the HMAC-signed callback. */
 export const SANDBOX_RESULT_EVENT = 'secondloop/sandbox.result';
 
+/** A human asked to stop a run entirely. Inngest's `cancelOn` matches on this. */
+export const RUN_ABORTED_EVENT = 'secondloop/run.aborted';
+
 export interface RunRequestedData {
   runId: string;
   workspaceId: string;
   startNodeIds?: string[];
+  /** Mirrors `TriggerRunParams.scope`; absent means `downstream`. */
+  scope?: 'single' | 'downstream';
+  /** Mirrors `TriggerRunParams.baseRunId`; the run a partial re-run continues. */
+  baseRunId?: string;
 }
 
 export interface ApprovalSubmittedData {

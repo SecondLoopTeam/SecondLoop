@@ -35,6 +35,16 @@ export interface SandboxContainerOutput {
   manifest?: unknown;
   artifacts?: unknown;
   error?: string;
+  /** What the container measured: tokens, model calls, wall-clock seconds and cost. */
+  metrics?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    sandboxSeconds?: number;
+    modelCalls?: number;
+    /** Elapsed wall-clock time for the step, which `sandboxSeconds` does not equal. */
+    durationMs?: number;
+    estimatedCostUsdMicros?: number;
+  };
 }
 
 export interface SandboxJobCallbackBody {
@@ -46,6 +56,8 @@ export interface SandboxJobCallbackBody {
   artifacts: ArtifactEnvelope[];
   usage: UsageReport;
   error?: string;
+  /** The container's raw output; the receiver parses it for artifacts and diagnostics. */
+  logs?: string;
 }
 
 export const SANDBOX_SIGNATURE_HEADER = 'x-secondloop-signature';
@@ -59,8 +71,14 @@ export interface SelfhostSandboxOptions {
   limits: SandboxLimits;
   /** Origin the container uses to reach the control plane, e.g. http://host.docker.internal:3000. */
   publicBaseUrl: string;
-  /** Model ref handed to the container; the proxy decides what it resolves to. */
-  modelRef: string;
+  /**
+   * Model ref handed to the container; the proxy decides what it resolves to.
+   *
+   * Empty means "ask the proxy": the control plane resolves the agent role per call, so a
+   * model saved in the settings dialog reaches sandbox steps without a restart. A non-empty
+   * value pins one model and is used by tests.
+   */
+  modelRef?: string;
   /** Model ref for the image tool. Omitted means the tool is not offered. */
   imageModelRef?: string;
   /** Docker network the job containers join; the control plane's own network at runtime. */
@@ -174,7 +192,10 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const logs = await options.docker.logs(record.containerId).catch(() => '');
     const parsed = parseContainerOutput(logs);
     const artifacts = status === 'succeeded' ? await collectArtifacts(record, parsed) : [];
-    const failureMessage = error ?? parsed.error;
+    // The harness's own JSON line is tried first: it carries the real cause ("image generation
+    // failed with HTTP 554", "manifest rejected: ...") while the exit code only says *that*
+    // it failed. Preferring the exit code hid every useful diagnostic behind `exit code 1`.
+    const failureMessage = parsed.error ?? error;
 
     const body: SandboxJobCallbackBody = {
       runId: record.params.runId,
@@ -184,15 +205,35 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       idempotencyKey: `sandbox-result:${record.jobId}`,
       status,
       artifacts,
-      usage: { promptTokens: 0, completionTokens: 0, sandboxSeconds: 0, modelCalls: 0 },
+      usage: usageFrom(parsed.metrics),
       ...(failureMessage === undefined ? {} : { error: failureMessage }),
+      // Kept on failure too: without the container's own output a user debugging the node sees
+      // only the harness's one-line summary, never the tool errors that led to it.
+      logs,
     };
+
+    // Kept next to the workspace, not inside output/: output/ is what the manifest describes,
+    // and a stray text file there would confuse `collectArtifacts`. This is the container's own
+    // account of what it did, which is the only way to explain a failed node — the exit code
+    // and the one-line summary both stop short of naming the tool call that went wrong.
+    await writeFile(join(record.workspaceDir, 'container.log'), logs, 'utf8').catch(() => {});
 
     // Read the logs before removing: AutoRemove would race the read.
     await options.docker.removeContainer(record.containerId).catch(() => {});
-    await postCallback(record.params, body, signatureFor).catch(() => {
-      // The control plane also polls node state, so a lost callback delays a run rather
-      // than corrupting it. Swallowing keeps the watcher alive for the next job.
+    await postCallback(record.params, body, signatureFor).catch((error: unknown) => {
+      // Report, do not swallow. A rejected callback leaves the node `running` until the
+      // node's whole wall-clock budget expires, which reads as "the step hangs" and hides
+      // the real cause (an unreachable control plane, a rotated secret). The watcher still
+      // stays alive for the next job because the failure is handled, not rethrown.
+      const cause =
+        error instanceof Error && error.cause instanceof Error
+          ? `${(error.cause as { code?: string }).code ?? ''} ${error.cause.message}`
+          : '';
+      console.error(
+        `[sandbox] callback for ${record.params.runId}/${record.params.nodeId} failed:`,
+        error instanceof Error ? error.message : error,
+        cause,
+      );
     });
   }
 
@@ -282,7 +323,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             SECONDLOOP_SKILL_PROMPT: prompt,
             SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
             SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
-            SECONDLOOP_MODEL_REF: options.modelRef,
+            SECONDLOOP_MODEL_REF: options.modelRef ?? '',
             // The two optional tools. Empty values mean "do not offer the tool", which is
             // how a deployment without an image model avoids advertising one.
             SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
@@ -389,15 +430,36 @@ async function postCallback(
   sign: (secret: string, rawBody: string) => string,
 ): Promise<void> {
   const rawBody = JSON.stringify(body);
-  await fetch(params.callbackUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      [SANDBOX_SIGNATURE_HEADER]: sign(params.callbackSecret, rawBody),
-    },
-    body: rawBody,
-    signal: AbortSignal.timeout(10_000),
-  });
+
+  // Retried, because a container's name resolution goes flaky after a long run and the poll
+  // watcher has already torn the container down by the time this fires: a single lost POST is
+  // therefore unrecoverable, and the node sits at `running` until its whole budget expires
+  // even though the work finished or failed minutes earlier. Both failure modes observed in
+  // practice are transient — `ENOTFOUND` from the name resolver, and a read timeout while the
+  // control plane is busy proxying a long model call — so a few spaced attempts cover them.
+  const attempts = 3;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetch(params.callbackUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [SANDBOX_SIGNATURE_HEADER]: sign(params.callbackSecret, rawBody),
+        },
+        body: rawBody,
+        signal: AbortSignal.timeout(60_000),
+      });
+      // A 4xx is a rejected signature or an unknown run: retrying cannot fix it, and saying so
+      // once beats masking a real configuration fault behind three identical failures.
+      if (response.ok || (response.status >= 400 && response.status < 500)) return;
+      lastError = new Error(`HTTP ${String(response.status)}`);
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, 1_000 * attempt));
+  }
+  throw lastError;
 }
 
 async function prepareWorkspace(
@@ -447,6 +509,11 @@ async function prepareWorkspace(
     );
   }
 
+  // The harness reads `input/blackboard.json` unconditionally, so it has to exist even when
+  // the workspace is empty. The variant branch below has always written it; this path was
+  // missing it, which made every skill materialised from `skills/<id>` fail on startup with
+  // ENOENT — a public skill could never run, only a draft variant could.
+  await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
 }
@@ -525,6 +592,31 @@ export function parseContainerOutput(logs: string): SandboxContainerOutput {
     }
   }
   return { ok: false, error: 'container produced no result JSON' };
+}
+
+/**
+ * The container's measured metrics as the callback's usage report.
+ *
+ * A missing or malformed block is reported as zeros rather than rejected: the bytes and the
+ * manifest are what the run needs, and a metrics squabble would fail a step that succeeded.
+ */
+function usageFrom(metrics: SandboxContainerOutput['metrics']): UsageReport {
+  const count = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+  const estimatedCostUsdMicros = count(metrics?.estimatedCostUsdMicros);
+  const durationMs = count(metrics?.durationMs);
+  return {
+    promptTokens: count(metrics?.promptTokens),
+    completionTokens: count(metrics?.completionTokens),
+    sandboxSeconds: count(metrics?.sandboxSeconds),
+    modelCalls: count(metrics?.modelCalls),
+    // Kept apart from `sandboxSeconds`: a step that never got a container still took time,
+    // and the card's elapsed readout is what a refreshed page is supposed to still show.
+    ...(durationMs === 0 ? {} : { durationMs }),
+    // Absent rather than zero when the container could not price the run: a printed
+    // "$0.000" would claim a measurement that was never taken.
+    ...(estimatedCostUsdMicros === 0 ? {} : { estimatedCostUsdMicros }),
+  };
 }
 
 function newJobId(params: DispatchSkillJobParams): string {

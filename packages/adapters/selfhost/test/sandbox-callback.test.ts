@@ -158,6 +158,15 @@ describe.skipIf(!probe.available)(`sandbox callback over real HTTP (${skipReason
     // A container that could not run the skill reports failure rather than success.
     expect(callback.parsed.status).toBe('failed');
     expect(callback.parsed.artifacts).toEqual([]);
+    // The usage block is present and numeric even for a job that produced nothing: the
+    // receiver writes it straight into the row, so a missing block would be an undefined
+    // column rather than a zero.
+    expect(callback.parsed.usage).toMatchObject({
+      promptTokens: expect.any(Number),
+      completionTokens: expect.any(Number),
+      sandboxSeconds: expect.any(Number),
+      modelCalls: expect.any(Number),
+    });
   }, 90_000);
 
   it('rejects the same body under a different secret', async () => {

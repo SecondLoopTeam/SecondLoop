@@ -69,7 +69,7 @@ export function createSelfhostDurableRunner(
 
   const runner: DurableRunnerPort = {
     async triggerRun(params: TriggerRunParams): Promise<void> {
-      const { runId, graphSnapshot, blackboardSnapshot, startNodeIds } = params;
+      const { runId, graphSnapshot, blackboardSnapshot, startNodeIds, scope, baseRunId } = params;
 
       const inserted = await insertOnce(() =>
         db
@@ -83,6 +83,13 @@ export function createSelfhostDurableRunner(
             graphVersion: graphSnapshot.version,
             graphSnapshot,
             blackboardSnapshot,
+            // Frozen here as well as sent on the event: a replay reads the row, and the
+            // event is gone by then. Without this a rerun's start set was lost the moment
+            // the function re-entered, so it walked the whole graph — and a rerun of a
+            // sandbox step then dispatched with an empty upstream, because the earlier
+            // artifacts were never carried into the new run.
+            ...(startNodeIds === undefined ? {} : { startNodeIds }),
+            ...(baseRunId === undefined ? {} : { baseRunId }),
             status: 'queued',
           })
           .onConflictDoNothing()
@@ -101,6 +108,8 @@ export function createSelfhostDurableRunner(
           runId,
           workspaceId: workspaceIdFor(graphSnapshot),
           ...(startNodeIds === undefined ? {} : { startNodeIds }),
+          ...(scope === undefined ? {} : { scope }),
+          ...(baseRunId === undefined ? {} : { baseRunId }),
         },
       });
     },

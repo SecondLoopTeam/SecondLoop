@@ -44,9 +44,19 @@ export {
 
 export { deriveSecret, equalText, hmacSha256Base64Url, hmacSha256Hex } from './signing.js';
 
+export { decryptSecret, encryptSecret } from './credential-crypto.js';
+
+export {
+  createCredentialResolver,
+  type CredentialEnvDefaults,
+  type CredentialResolver,
+  type ResolvedModel,
+} from './credentials.js';
+
 export {
   APPROVAL_SUBMITTED_EVENT,
   RUN_REQUESTED_EVENT,
+  RUN_ABORTED_EVENT,
   SANDBOX_RESULT_EVENT,
   createInngestClient,
   toApprovalEventData,

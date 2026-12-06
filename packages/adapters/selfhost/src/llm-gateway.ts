@@ -31,20 +31,58 @@ export interface SandboxProxyTokenClaims {
   expiresAtSec: number;
 }
 
+/** The effective endpoint and key for one call, after the dialog's settings are applied. */
+export interface LlmCredentialSnapshot {
+  baseUrl: string;
+  apiKey: string;
+  defaultModel: string;
+  /** The folded advanced block for the agent role; empty when the dialog left it blank. */
+  advancedParams?: Record<string, unknown>;
+  /**
+   * The fast-text role's own endpoint, key and model.
+   *
+   * Absent means "inherit the agent's", which is the rule the dialog states. A fast step is
+   * usually a cheap summarising turn on a different provider, so resolving it through the
+   * agent's key would send that step to a model the operator never chose for it.
+   */
+  fastTextBaseUrl?: string;
+  fastTextApiKey?: string;
+  fastTextModel?: string;
+  fastTextAdvancedParams?: Record<string, unknown>;
+  imageModel: string;
+  /**
+   * The image channel's own endpoint and key, when it is configured separately.
+   *
+   * Absent means "inherit the agent's", which is the same rule the dialog states. A
+   * separate image provider is common — a hosted image API next to a text model — so
+   * forcing both through one key would make the channel unusable in that setup.
+   */
+  imageBaseUrl?: string;
+  imageApiKey?: string;
+}
+
 export interface SelfhostLlmGatewayOptions {
   /**
-   * Text config, plus the image channel.
+   * Text config plus the image channel's model.
    *
-   * `imageModel` is a hint only: the magpie image endpoint picks the model, and passing a
-   * `group/...` id there is rejected as "model not found". `imageEndpoint` is the MCP URL
-   * that actually draws; the OpenAI-compatible `images/generations` path on the chat
-   * gateway has no image model routed at all.
+   * Images go to `images/generations` on the same base URL with the same key: there is no
+   * separate image endpoint, only a model override.
    */
-  llm: LlmConfig & { imageModel?: string; imageEndpoint?: string };
+  llm: LlmConfig & { imageModel: string };
   /** Root secret; the proxy-token subkey is derived from it. */
   signingSecret: string;
   /** Lifetime of a proxy token. A sandbox job outliving it simply fails its next call. */
   proxyTokenTtlSec: number;
+  /**
+   * Where the effective endpoint and key come from at call time.
+   *
+   * The dialog writes to `provider_credentials`, so a gateway built only from
+   * `options.llm` would keep using whatever the process started with and silently ignore
+   * every key an operator saved. Resolving per call is what makes the saved key the one
+   * that runs; absent, the environment values stay authoritative (tests, and a deployment
+   * that has never opened the dialog).
+   */
+  resolveCredentials?: () => Promise<LlmCredentialSnapshot | null>;
   /** Injected for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
 }
@@ -76,8 +114,46 @@ export function createSelfhostLlmGateway(
     return hmacSha256Base64Url(tokenSecret, encodedPayload);
   }
 
-  function upstreamUrl(path: string): string {
-    return `${options.llm.baseUrl.replace(/\/+$/u, '')}/${path.replace(/^\/+/u, '')}`;
+  /**
+   * The endpoint, key and model to use right now.
+   *
+   * A resolver that throws or returns null is not an error: it means "nothing configured
+   * through the dialog", and the environment values are the answer. Failing the call
+   * instead would make a deployment that never opened the dialog stop working.
+   */
+  async function effective(): Promise<LlmCredentialSnapshot> {
+    const resolved = await options.resolveCredentials?.().catch(() => null);
+    if (resolved === null || resolved === undefined) {
+      return {
+        baseUrl: options.llm.baseUrl,
+        apiKey: options.llm.apiKey,
+        defaultModel: options.llm.defaultModel,
+        imageModel: options.llm.imageModel,
+      };
+    }
+    return resolved;
+  }
+
+  function upstreamUrl(path: string, baseUrl: string): string {
+    return `${baseUrl.replace(/\/+$/u, '')}/${path.replace(/^\/+/u, '')}`;
+  }
+
+  /**
+   * The folded advanced block, narrowed to what the wire accepts.
+   *
+   * The dialog stores whatever it sent as an opaque JSON blob, so narrowing here is what
+   * keeps a hand-edited row from smuggling arbitrary fields into an upstream request. An
+   * empty value means "do not send it": a provider that does not know `reasoning_effort`
+   * rejects the whole call rather than ignoring the field.
+   */
+  function advancedBody(params: Record<string, unknown> | undefined): Record<string, unknown> {
+    if (params === undefined) return {};
+    return {
+      ...(typeof params.reasoningEffort === 'string' && params.reasoningEffort !== ''
+        ? { reasoning_effort: params.reasoningEffort }
+        : {}),
+      ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
+    };
   }
 
   function verifyToken(token: string): SandboxProxyTokenClaims | null {
@@ -101,18 +177,34 @@ export function createSelfhostLlmGateway(
 
   return {
     async invokeFastNode(params: InvokeFastNodeParams): Promise<InvokeFastNodeResult> {
-      const response = await fetchImpl(upstreamUrl('chat/completions'), {
+      const creds = await effective();
+      // A fast-text role with nothing configured falls back to the agent's endpoint and key,
+      // which is the dialog's stated rule. Only the model name and the advanced block are
+      // taken from that role, because those are what "仅指定模型" promised to change.
+      const useFastText = params.role === 'fast_text';
+      const baseUrl = (useFastText ? creds.fastTextBaseUrl : undefined) ?? creds.baseUrl;
+      const apiKey = (useFastText ? creds.fastTextApiKey : undefined) ?? creds.apiKey;
+      const model =
+        params.modelRef ||
+        (useFastText ? creds.fastTextModel : undefined) ||
+        creds.defaultModel;
+      const advanced = useFastText
+        ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
+        : creds.advancedParams;
+
+      const response = await fetchImpl(upstreamUrl('chat/completions', baseUrl), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${options.llm.apiKey}`,
+          authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: params.modelRef || options.llm.defaultModel,
+          model,
           messages: params.messages,
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: params.budget.maxTokens,
+          ...advancedBody(advanced),
         }),
         signal: AbortSignal.timeout(params.budget.timeoutSec * 1000),
       });
@@ -180,21 +272,23 @@ export function createSelfhostLlmGateway(
         return new Response('bad request', { status: 400 });
       }
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
+      const creds = await effective();
 
-      const upstream = await fetchImpl(upstreamUrl('chat/completions'), {
+      const upstream = await fetchImpl(upstreamUrl('chat/completions', creds.baseUrl), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${options.llm.apiKey}`,
+          authorization: `Bearer ${creds.apiKey}`,
         },
         body: JSON.stringify({
-          model: modelRef || options.llm.defaultModel,
+          model: modelRef || creds.defaultModel,
           messages: body.messages,
           // Forwarded only when present: some providers reject an empty `tools` array.
           ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: claims.budget.maxTokens,
+          ...advancedBody(creds.advancedParams),
         }),
         signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
       });
@@ -247,85 +341,69 @@ export function createSelfhostLlmGateway(
       }
 
       const body = (await request.json().catch(() => null)) as {
-        model?: unknown;
         prompt?: unknown;
-        n?: unknown;
+        size?: unknown;
       } | null;
       if (body === null || typeof body.prompt !== 'string' || body.prompt.trim() === '') {
         return new Response('bad request', { status: 400 });
       }
+      // Forwarded only when the caller named one: an explicit `size` the provider does not
+      // support is a hard 400, while omitting it lets the provider use its own default.
+      const size = typeof body.size === 'string' && body.size !== '' ? body.size : undefined;
 
-      const endpoint = options.llm.imageEndpoint;
-      if (endpoint === undefined || endpoint === '') {
-        return new Response(
-          JSON.stringify({ error: { message: 'no image endpoint configured' } }),
-          { status: 503, headers: { 'content-type': 'application/json' } },
+      const creds = await effective();
+      const imageBase = creds.imageBaseUrl ?? creds.baseUrl;
+      const imageKey = creds.imageApiKey ?? creds.apiKey;
+      const upstream = await fetchImpl(upstreamUrl('images/generations', imageBase), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${imageKey}`,
+        },
+        body: JSON.stringify({
+          model: creds.imageModel,
+          prompt: body.prompt,
+          n: 1,
+          ...(size === undefined ? {} : { size }),
+          response_format: 'b64_json',
+        }),
+        signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
+      });
+
+      if (!upstream.ok) {
+        const detail = await upstream.text().catch(() => '');
+        return imageFailure(`image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`);
+      }
+
+      const payload = (await upstream.json().catch(() => null)) as {
+        data?: Array<{ b64_json?: unknown }>;
+      } | null;
+      const encoded = payload?.data?.[0]?.b64_json;
+      if (typeof encoded !== 'string' || encoded === '') {
+        // A 200 with no image is a failure, not an empty picture: returning one would hand
+        // the Skill a zero-byte PNG and hide a broken image model behind a blank card.
+        const detail = JSON.stringify(payload).slice(0, 512);
+        return imageFailure(
+          `image upstream responded ${upstream.status} without data[0].b64_json: ${detail}`,
         );
       }
 
-      // The magpie image MCP may answer immediately with the image or hand back an id to
-      // poll. Both are handled here so the sandbox tool sees one synchronous answer.
-      const deadlineMs = Date.now() + claims.budget.timeoutSec * 1000;
-      const callImage = async (
-        name: string,
-        args: Record<string, unknown>,
-      ): Promise<{ image?: string; pendingId?: string; error?: string }> => {
-        const response = await fetchImpl(endpoint, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            accept: 'application/json, text/event-stream',
-            authorization: `Bearer ${options.llm.apiKey}`,
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'tools/call',
-            params: { name, arguments: args },
-          }),
-          signal: AbortSignal.timeout(Math.max(1000, deadlineMs - Date.now())),
-        });
-        const payload = (await response.json().catch(() => null)) as {
-          result?: { content?: Array<{ type?: string; text?: string; data?: string }>; isError?: boolean };
-          error?: { message?: string };
-        } | null;
-        const result = payload?.result;
-        if (result === undefined) {
-          return { error: payload?.error?.message ?? `image endpoint responded ${response.status}` };
-        }
-        const parts = result.content ?? [];
-        const imagePart = parts.find((part) => part.type === 'image' && typeof part.data === 'string');
-        if (imagePart?.data !== undefined) return { image: imagePart.data };
-        const text = parts.find((part) => typeof part.text === 'string')?.text ?? '';
-        const pending = /id "([^"]+)"/u.exec(text)?.[1];
-        if (result.isError === true) return { error: text };
-        if (pending !== undefined) return { pendingId: pending };
-        return { error: text === '' ? 'image endpoint returned no image' : text };
-      };
-
-      let outcome = await callImage('generate_image', { prompt: body.prompt });
-      // Poll an asynchronous generation, sleeping between attempts until the budget runs
-      // out. A single long request would be cut by the provider's own 20s-ish turnaround.
-      while (outcome.pendingId !== undefined && Date.now() < deadlineMs) {
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-        outcome = await callImage('generation_result', { id: outcome.pendingId });
-      }
-
-      if (outcome.image === undefined) {
-        return new Response(
-          JSON.stringify({ error: { message: outcome.error ?? 'image generation timed out' } }),
-          { status: 502, headers: { 'content-type': 'application/json' } },
-        );
-      }
-
-      // The sandbox tool speaks the OpenAI images shape, so the base64 is wrapped to match
-      // rather than teaching two shapes the same endpoint.
-      return new Response(JSON.stringify({ data: [{ b64_json: outcome.image }] }), {
+      // The sandbox tool speaks the OpenAI images shape, so the decoded bytes are wrapped
+      // back into it rather than teaching the tool a second response shape.
+      const bytes = Buffer.from(encoded, 'base64');
+      return new Response(JSON.stringify({ data: [{ b64_json: bytes.toString('base64') }] }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
     },
   };
+}
+
+function imageFailure(message: string): Response {
+  return new Response(JSON.stringify({ error: { message } }), {
+    status: 502,
+    headers: { 'content-type': 'application/json' },
+  });
 }
 
 /** One tool-call fragment exactly as the provider streams it. */
