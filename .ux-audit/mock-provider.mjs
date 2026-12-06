@@ -53,6 +53,56 @@ function send(response, status, payload) {
   response.end(body);
 }
 
+/**
+ * The cover step is agentic: it needs tool calls, not prose. Answering with text made the step
+ * fail on a missing `/workspace/output/manifest.json`, which in turn meant no approval
+ * checkpoint was ever emitted. These two rounds are the minimum the skill asks for — render one
+ * image, then write the manifest — after which the loop gets a plain closing message.
+ */
+function agentToolCall(body, round) {
+  if (round === 0) {
+    return {
+      id: 'call_img_1',
+      type: 'function',
+      function: {
+        name: 'generate_image',
+        arguments: JSON.stringify({ prompt: 'a glass of cold brew on a wooden desk, morning light' }),
+      },
+    };
+  }
+  if (round === 1) {
+    return {
+      id: 'call_manifest_1',
+      type: 'function',
+      function: {
+        name: 'write_file',
+        arguments: JSON.stringify({
+          path: 'manifest.json',
+          content: JSON.stringify({
+            schemaVersion: 1,
+            summary: 'cold brew on a wooden desk',
+            artifacts: [
+              {
+                relativePath: 'generated.png',
+                type: 'image',
+                mimeType: 'image/png',
+                previewMeta: { alt: 'cold brew coffee on a desk by the window' },
+              },
+            ],
+          }),
+        }),
+      },
+    };
+  }
+  return null;
+}
+
+function assistantToolRounds(messages) {
+  return (messages ?? []).filter(
+    (message) => message?.role === 'assistant' && Array.isArray(message.tool_calls),
+  ).length;
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://127.0.0.1:${PORT}`);
   const raw = request.method === 'POST' ? await readBody(request) : '';
@@ -65,11 +115,58 @@ const server = createServer(async (request, response) => {
     // The app streams chat completions. Answering a `stream: true` request with a plain JSON
     // body reads as "model returned an empty response (0 completion tokens)", so the stub has
     // to speak SSE whenever the caller asks for it.
-    let wantsStream = false;
+    let parsed = {};
     try {
-      wantsStream = JSON.parse(raw || '{}').stream === true;
+      parsed = JSON.parse(raw || '{}');
     } catch {
-      wantsStream = false;
+      parsed = {};
+    }
+    const wantsStream = parsed.stream === true;
+    const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+    const toolCall = hasTools ? agentToolCall(parsed, assistantToolRounds(parsed.messages)) : null;
+
+    if (hasTools) {
+      const finish = toolCall === null ? 'stop' : 'tool_calls';
+      const message =
+        toolCall === null
+          ? { role: 'assistant', content: '封面与清单都已写好。' }
+          : { role: 'assistant', content: '', tool_calls: [toolCall] };
+      if (wantsStream) {
+        response.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        const chunk = (delta, finishReason) =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-ux-mock',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'ux-mock',
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })}\n\n`;
+        const delta =
+          toolCall === null
+            ? { role: 'assistant', content: message.content }
+            : {
+                role: 'assistant',
+                tool_calls: [{ index: 0, ...toolCall }],
+              };
+        response.write(chunk(delta, null));
+        response.write(chunk({}, finish));
+        response.write('data: [DONE]\n\n');
+        response.end();
+        return;
+      }
+      send(response, 200, {
+        id: 'chatcmpl-ux-mock',
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: 'ux-mock',
+        choices: [{ index: 0, message, finish_reason: finish }],
+        usage: { prompt_tokens: 10, completion_tokens: 40, total_tokens: 50 },
+      });
+      return;
     }
     if (wantsStream) {
       const content = JSON.stringify(NOTE);
