@@ -41,6 +41,7 @@ export {
   OUTPUT_DIR_NAME,
   SKILL_DIR_NAME,
   SkillHarness,
+  diagnoseRunFailure,
   summarizeCollectedOutput,
   type CollectedOutputSummary,
   type CreateHarnessOptions,

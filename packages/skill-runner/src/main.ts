@@ -3,8 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
-import { summarizeCollectedOutput } from './harness.js';
-import { SkillHarness } from './harness.js';
+import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
 import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
 import { createCheckControlTool, createControlPoller } from './control-poll.js';
@@ -73,19 +72,38 @@ async function main(): Promise<void> {
   const scratch = await mkdtemp(join(tmpdir(), 'secondloop-skill-'));
   try {
     const run = await harness.run(SKILL_PROMPT);
+    const initialDiagnosis = diagnoseRunFailure(run.messages);
+    if (initialDiagnosis.streamError !== undefined) {
+      throw new Error(`LLM stream failed: ${initialDiagnosis.streamError}`);
+    }
     // A Skill that writes a manifest in its own invented shape is a recurring failure mode;
     // the model simply guesses key names it was never given. Feeding the validator's own
     // message back as one more turn lets it correct itself against the real contract
     // instead of the run dying on a schema the Skill never saw.
     const validated = await harness.collectOutput().catch(async (error: unknown) => {
       if (!(error instanceof OutputManifestError)) throw error;
-      await harness.run(
+      // Do not waste another turn when a tool already failed and no manifest exists:
+      // surface the underlying tool error directly so the operator sees why it stopped.
+      if (initialDiagnosis.toolError !== undefined && error.message.includes('cannot read output manifest')) {
+        throw new Error(initialDiagnosis.toolError);
+      }
+      const retryRun = await harness.run(
         `The output manifest was rejected: ${error.message}\n` +
           'Rewrite /workspace/output/manifest.json so it matches the required shape exactly ' +
           '(top-level keys: schemaVersion: 1, summary, artifacts[] with relativePath, type, ' +
           'mimeType). Do not invent other key names.',
       );
-      return harness.collectOutput();
+      const retryDiagnosis = diagnoseRunFailure(retryRun.messages);
+      if (retryDiagnosis.streamError !== undefined) {
+        throw new Error(`LLM stream failed: ${retryDiagnosis.streamError}`);
+      }
+      return harness.collectOutput().catch((finalError: unknown) => {
+        const detail = retryDiagnosis.toolError ?? retryDiagnosis.assistantText;
+        if (detail !== undefined && finalError instanceof OutputManifestError) {
+          throw new Error(`${detail.slice(0, 400)} (${finalError.message})`);
+        }
+        throw finalError;
+      });
     });
     const summary = summarizeCollectedOutput(validated);
 
@@ -95,6 +113,11 @@ async function main(): Promise<void> {
         outputText: run.outputText,
         manifest: summary.manifest,
         artifacts: summary.inventory,
+        // The harness already measured these for the manifest; carrying them on the result
+        // line is what lets the control plane show a real duration and token count on the
+        // card. Without it every sandbox step reported zero, which reads as "the model did
+        // nothing" on a node that just spent a minute inside a container.
+        metrics: summary.manifest.metrics,
       }),
     );
   } finally {

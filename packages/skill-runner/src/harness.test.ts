@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpClient, Tool as McpToolDefinition } from '@earendil-works/pi-mcp';
-import { SkillHarness, summarizeCollectedOutput } from './harness.js';
+import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
 import type { McpServerConnection } from './mcp-tools.js';
 import { SkillManifestError } from './skill-manifest.js';
 
@@ -74,12 +74,12 @@ function assistantMessage(text: string) {
     provider: 'faux',
     model: 'faux-1',
     usage: {
-      input: 0,
-      output: 0,
+      input: 1_200,
+      output: 300,
       cacheRead: 0,
       cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      totalTokens: 1_500,
+      cost: { input: 0.005, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.007 },
     },
     stopReason: 'stop' as const,
     timestamp: Date.now(),
@@ -262,6 +262,64 @@ describe('SkillHarness.collectOutput', () => {
         sizeBytes: 8,
       },
     ]);
+  });
+});
+
+describe('SkillHarness metrics', () => {
+  it('prices the run from the turns the provider already priced', async () => {
+    // The design prints "11.6 s · 2,410 tok · $0.018" on a step card. Duration and tokens were
+    // measured all along; the cost was sitting on each assistant message's own `cost.total`
+    // and was simply never summed, so every real card was silent on the third field.
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn('done'),
+    });
+    await harness.run('write something');
+    await writeFile(
+      join(workspaceDir, 'output', 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        summary: 's',
+        artifacts: [{ relativePath: 'story.md', type: 'markdown', mimeType: 'text/markdown' }],
+      }),
+      'utf8',
+    );
+    await writeFile(join(workspaceDir, 'output', 'story.md'), '# Story\n', 'utf8');
+
+    const { manifest } = await harness.collectOutput();
+
+    expect(manifest.metrics.promptTokens).toBe(1_200);
+    expect(manifest.metrics.completionTokens).toBe(300);
+    expect(manifest.metrics.estimatedCostUsdMicros).toBe(7_000);
+  });
+});
+
+describe('diagnoseRunFailure', () => {
+  it('extracts a stream error from a failed assistant turn', () => {
+    const failed = {
+      ...assistantMessage(''),
+      stopReason: 'error' as const,
+      errorMessage: 'upstream 554: gateway failure',
+    };
+    expect(diagnoseRunFailure([failed])).toEqual({
+      streamError: 'upstream 554: gateway failure',
+    });
+  });
+
+  it('extracts the latest tool error and final assistant explanation when manifest is missing', () => {
+    const toolErr = {
+      role: 'toolResult' as const,
+      toolCallId: 'c1',
+      toolName: 'generate_image',
+      content: [{ type: 'text' as const, text: 'image generation failed with HTTP 554' }],
+      isError: true,
+      timestamp: 1,
+    };
+    const reply = assistantMessage('Image generation failed so cover.png was not written.');
+    expect(diagnoseRunFailure([toolErr as unknown as AgentMessage, reply])).toEqual({
+      toolError: 'image generation failed with HTTP 554',
+      assistantText: 'Image generation failed so cover.png was not written.',
+    });
   });
 });
 

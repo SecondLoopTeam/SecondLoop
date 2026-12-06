@@ -188,14 +188,19 @@ export class SkillHarness {
     let promptTokens = 0;
     let completionTokens = 0;
     let modelCalls = 0;
+    // The provider client already prices each turn; summing its `cost.total` is the only
+    // way the card can print the "$0.018" the design shows. Left unsummed, every card was
+    // silent on cost even though the numbers were sitting in the message.
+    let costUsd = 0;
     for (const message of messages) {
       if (message.role !== 'assistant') continue;
       modelCalls += 1;
       promptTokens += message.usage?.input ?? 0;
       completionTokens += message.usage?.output ?? 0;
+      costUsd += message.usage?.cost?.total ?? 0;
     }
     const stepsUsed = messages.filter((message) => message.role === 'assistant').length;
-    return {
+    const metrics: OutputManifest['metrics'] = {
       promptTokens,
       completionTokens,
       sandboxSeconds: Math.max(0, Math.round((Date.now() - this.startedAtMs) / 1000)),
@@ -203,6 +208,10 @@ export class SkillHarness {
       stepsUsed,
       durationMs: Math.max(0, Date.now() - this.startedAtMs),
     };
+    // Micros, as the contract names it. Rounded rather than truncated so a fraction of a
+    // cent does not silently become free.
+    if (costUsd > 0) metrics.estimatedCostUsdMicros = Math.round(costUsd * 1_000_000);
+    return metrics;
   }
 }
 
@@ -243,4 +252,54 @@ function lastAssistantText(messages: readonly AgentMessage[]): string {
     return parts.join('');
   }
   return '';
+}
+
+/**
+ * Extract the real failure reason from an agent transcript when a Skill finishes without
+ * producing `/workspace/output/manifest.json`.
+ *
+ * `pi-agent-core` records a stream/proxy error on the final assistant message rather than
+ * throwing from `agent.prompt()`, and a model that hits a tool error (such as an upstream
+ * image 554) often explains why it stopped instead of writing a manifest. Without inspecting
+ * the transcript, `collectOutput()` hides both behind `ENOENT: output/manifest.json`.
+ */
+export function diagnoseRunFailure(messages: readonly AgentMessage[]): {
+  streamError?: string;
+  toolError?: string;
+  assistantText?: string;
+} {
+  let streamError: string | undefined;
+  let toolError: string | undefined;
+  let assistantText: string | undefined;
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message === undefined) continue;
+    if (message.role === 'assistant') {
+      if (streamError === undefined && message.stopReason === 'error' && message.errorMessage) {
+        streamError = message.errorMessage;
+      }
+      if (assistantText === undefined) {
+        const text = message.content
+          .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+          .map((block) => block.text)
+          .join('')
+          .trim();
+        if (text !== '') assistantText = text;
+      }
+    } else if (message.role === 'toolResult' && message.isError && toolError === undefined) {
+      const text = message.content
+        .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+        .map((block) => block.text)
+        .join('')
+        .trim();
+      if (text !== '') toolError = text;
+    }
+  }
+
+  return {
+    ...(streamError === undefined ? {} : { streamError }),
+    ...(toolError === undefined ? {} : { toolError }),
+    ...(assistantText === undefined ? {} : { assistantText }),
+  };
 }
