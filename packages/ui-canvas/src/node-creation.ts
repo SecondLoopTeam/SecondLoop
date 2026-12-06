@@ -1,0 +1,205 @@
+import type {
+  ArtifactNode,
+  DataTypeSpec,
+  GraphMutation,
+  MediaKind,
+  StepNode,
+  TypeMatchState,
+} from '@secondloop/core';
+import { compareDataTypes, DEFAULT_STEP_BUDGET } from '@secondloop/core';
+import type { SkillOption } from './skill-variant.js';
+
+/**
+ * The "drag off a card to build the opposite node" gesture, as pure functions.
+ *
+ * A bipartite graph has exactly two legal successors for any card: an artifact is only ever
+ * followed by a step, and a step only ever by an artifact. So the drag chooses the *kind*
+ * of the new node for the operator — there is nothing to decide there — and all this module
+ * has to answer is which skill (or which media) to build it from, and what pair of mutations
+ * lands it without leaving a half-wired card behind.
+ *
+ * The mutation builders deliberately carry no position: where a card sits is `positions`,
+ * which lives beside the graph rather than inside it. The shell records the drop point
+ * separately, so a create gesture can never smuggle layout into the orchestration contract.
+ */
+
+/** The media kinds a new artifact may be, in the order the design lists them. */
+export const MEDIA_OPTIONS: MediaKind[] = [
+  'markdown',
+  'text',
+  'json',
+  'image',
+  'audio',
+  'video',
+  'bundle',
+];
+
+/** The media name as the design prints it: a format, in plain words. */
+export const MEDIA_LABEL: Record<MediaKind, string> = {
+  markdown: 'Markdown',
+  text: '文本',
+  json: 'JSON',
+  image: '图片',
+  audio: '音频',
+  video: '视频',
+  bundle: '文件包',
+};
+
+/** Which side of the bipartite pair a drag builds. */
+export type NodeCreationDirection = 'artifact_to_step' | 'step_to_artifact';
+
+/**
+ * Which card a drag off `nodeType` builds. Artifact→step, step→artifact, and nothing else —
+ * a drag off any other node kind builds nothing (null), which keeps the gesture from inventing
+ * a third role the bipartite contract has no room for.
+ */
+export function directionFromSourceNodeType(
+  nodeType: string,
+): NodeCreationDirection | null {
+  if (nodeType === 'artifact') return 'artifact_to_step';
+  if (nodeType === 'step') return 'step_to_artifact';
+  return null;
+}
+
+/** What the operator picked in the popover: a skill for the step, a media for the artifact. */
+export type NodeCreationChoice =
+  | { kind: 'skill'; skill: SkillOption }
+  | { kind: 'artifact'; media: MediaKind };
+
+/** A skill candidate paired with how well it receives the upstream artifact. */
+export interface RankedSkill {
+  skill: SkillOption;
+  state: TypeMatchState;
+}
+
+const SEVERITY: Record<TypeMatchState, number> = { incompatible: 0, warning: 1, valid: 2 };
+
+/**
+ * Order skills so the ones that can actually read the upstream artifact come first.
+ *
+ * A skill with no input ports cannot be the downstream of an artifact at all — there is no
+ * slot for the edge to bind — so it is dropped rather than ranked last: offering it would
+ * promise a connection the graph validator then rejects. A skill with no output port is
+ * dropped for the same reason on the other side of the pair.
+ *
+ * A skill is judged by its *best* input port, matching how the existing drop pre-check
+ * (`checkConnection`) scores a connection: the artifact binds to the port that satisfies it,
+ * and one usable port is enough.
+ */
+export function rankSkillsForArtifact(
+  upstream: DataTypeSpec | null,
+  skills: readonly SkillOption[],
+): RankedSkill[] {
+  return skills
+    .filter((skill) => skill.inputs.length > 0 && skill.outputs.length > 0)
+    .map((skill) => ({
+      skill,
+      state: upstream === null ? 'valid' : bestInputState(upstream, skill),
+    }))
+    .sort(
+      (a, b) =>
+        SEVERITY[b.state] - SEVERITY[a.state] || a.skill.name.localeCompare(b.skill.name),
+    );
+}
+
+function bestInputState(upstream: DataTypeSpec, skill: SkillOption): TypeMatchState {
+  let best: TypeMatchState = 'incompatible';
+  for (const port of skill.inputs) {
+    const { state } = compareDataTypes(upstream, port.dataType);
+    if (SEVERITY[state] > SEVERITY[best]) best = state;
+  }
+  return best;
+}
+
+/** Search the skill picker by name or description; an empty query keeps everything. */
+export function filterSkills(
+  skills: readonly SkillOption[],
+  query: string,
+): SkillOption[] {
+  const needle = query.trim().toLowerCase();
+  if (needle === '') return [...skills];
+  return skills.filter(
+    (skill) =>
+      skill.name.toLowerCase().includes(needle) ||
+      (skill.description ?? '').toLowerCase().includes(needle),
+  );
+}
+
+/** The card's top-left, placed so the drop point lands near its centre. */
+export function dropNodePosition(
+  point: { x: number; y: number },
+  size: { width: number; height: number },
+): { x: number; y: number } {
+  return {
+    x: Math.round(point.x - size.width / 2),
+    y: Math.round(point.y - size.height / 2),
+  };
+}
+
+/** The card sizes the centring uses, which mirror the width set on each card component. */
+export const STEP_NODE_SIZE = { width: 176, height: 96 };
+export const ARTIFACT_NODE_SIZE = { width: 200, height: 120 };
+
+/**
+ * Build the step + edge a drag off an artifact produces.
+ *
+ * The add comes first and the edge second because the server validates the batch in order:
+ * a `connect` that names a node introduced later in the same batch would have nothing to
+ * attach to yet.
+ *
+ * The slot is the skill's first input port. Picking the first rather than the best-matching
+ * port is intentional: the operator already chose the skill, and the picker sorted compatible
+ * skills first, so the first port is the one that skill presents for this upstream.
+ */
+export function buildStepFromSkill(
+  skill: SkillOption,
+  params: { stepId: string; artifactNodeId: string },
+): GraphMutation[] {
+  const firstInput = skill.inputs[0]!;
+  const node: StepNode = {
+    id: params.stepId,
+    nodeType: 'step',
+    label: skill.name,
+    kind: 'skill',
+    executionTier: skill.executionTier,
+    skillRef: { skillId: skill.skillId, skillVersion: '1.0.0' },
+    inputs: skill.inputs,
+    outputs: skill.outputs,
+    config: {},
+    budget: { ...DEFAULT_STEP_BUDGET },
+  };
+  return [
+    { kind: 'addStep', node },
+    {
+      kind: 'connect',
+      edge: { source: params.artifactNodeId, target: params.stepId, slot: firstInput.slot },
+    },
+  ];
+}
+
+/**
+ * Build the artifact + edge a drag off a step produces.
+ *
+ * The slot is the step's first output port; a step always declares at least one, because the
+ * graph validator refuses one that produces nothing.
+ */
+export function buildArtifactFromStep(
+  step: StepNode,
+  media: MediaKind,
+  artifactId: string,
+): GraphMutation[] {
+  const firstOutput = step.outputs[0]!;
+  const node: ArtifactNode = {
+    id: artifactId,
+    nodeType: 'artifact',
+    label: MEDIA_LABEL[media],
+    dataType: { media, cardinality: 'single' },
+  };
+  return [
+    { kind: 'addArtifact', node },
+    {
+      kind: 'connect',
+      edge: { source: step.id, target: artifactId, slot: firstOutput.slot },
+    },
+  ];
+}
