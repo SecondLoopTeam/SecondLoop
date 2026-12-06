@@ -1,0 +1,120 @@
+import type { BrokenLink, LinkingAction, LinkingActionKind } from '@secondloop/ui-canvas';
+import { Icon } from '../icons/Icon.js';
+
+/**
+ * The connection-warning overlay.
+ *
+ * The canvas already refuses an incompatible drop, but a warning is not a refusal: the
+ * edge exists, the run will start, and a field the downstream step needs is simply not
+ * there. Leaving that as a red border asks the operator to work out what to change.
+ *
+ * The repairs are not invented here — `analyzeLinking` already computes them with their
+ * reasons, and `linkingMutation` already knows which ones are a single mutation. This
+ * panel is the missing *entry point*: until it existed nothing in the UI called
+ * `analyzeLinking`, so a warned edge offered no action at all.
+ */
+
+/** The design's labels, matched to the action kinds the linker produces. */
+const ACTION_LABEL: Partial<Record<LinkingActionKind, string>> = {
+  agent_adapt: '一键 Agent 适配',
+  replace_skill: '换技能',
+  sync_neighbour_type: '同步改类型',
+  disconnect: '断开',
+  escalate_tier: '提升执行档位',
+  insert_adapter: '插入转换步骤',
+};
+
+/** Design order: the one-button fix first, the destructive one last. */
+const ACTION_ORDER: LinkingActionKind[] = [
+  'agent_adapt',
+  'replace_skill',
+  'sync_neighbour_type',
+  'insert_adapter',
+  'escalate_tier',
+  'disconnect',
+];
+
+export interface EdgeWarningPanelProps {
+  link: BrokenLink;
+  busy?: boolean;
+  onAction(action: LinkingAction): void;
+  onClose(): void;
+}
+
+export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
+  const { link } = props;
+  const ordered = [...link.actions].sort(
+    (a, b) => ACTION_ORDER.indexOf(a.kind) - ACTION_ORDER.indexOf(b.kind),
+  );
+
+  return (
+    <aside
+      role="dialog"
+      aria-label="连线告警"
+      className="w-[300px] rounded-xl border border-warning/40 bg-surface-raised shadow-lg"
+    >
+      <header className="flex items-start justify-between gap-2 border-b border-border/60 px-3 py-2">
+        <div className="flex items-start gap-1.5">
+          <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-warning" />
+          <div className="min-w-0">
+            <h2 className="font-label-md text-label-md text-text-primary">连线告警</h2>
+            <p className="mt-0.5 font-body-sm text-body-sm leading-snug text-text-secondary">
+              {link.message}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭"
+          onClick={props.onClose}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-muted hover:bg-surface-sunken hover:text-text-primary"
+        >
+          <Icon name="close" size={14} />
+        </button>
+      </header>
+
+      <div className="flex flex-col gap-1 p-2">
+        {ordered.map((action) => {
+          const label = ACTION_LABEL[action.kind] ?? action.label;
+          const destructive = action.kind === 'disconnect';
+          return (
+            <button
+              key={`${action.kind}:${action.edgeId}`}
+              type="button"
+              disabled={props.busy === true}
+              title={action.reason}
+              onClick={() => props.onAction(action)}
+              className={
+                destructive
+                  ? 'flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5 text-left font-label-md text-label-md text-danger hover:bg-danger-soft/60 disabled:opacity-40'
+                  : action.kind === 'agent_adapt'
+                    ? 'flex items-center gap-1.5 rounded-lg bg-accent px-2 py-1.5 text-left font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40'
+                    : 'flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-left font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40'
+              }
+            >
+              <Icon name={iconFor(action.kind)} size={14} />
+              <span className="truncate">{label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </aside>
+  );
+}
+
+function iconFor(
+  kind: LinkingActionKind,
+): 'auto_fix_high' | 'compare' | 'refresh' | 'content_cut' | 'upgrade' {
+  switch (kind) {
+    case 'agent_adapt':
+      return 'auto_fix_high';
+    case 'sync_neighbour_type':
+      return 'refresh';
+    case 'insert_adapter':
+      return 'upgrade';
+    case 'disconnect':
+      return 'content_cut';
+    default:
+      return 'compare';
+  }
+}

@@ -1,24 +1,41 @@
 import type {
+  AbortRunResponse,
   AgentMutateRequest,
   AgentMutateResponse,
   ApprovalDecision,
   ArtifactPreviewResponse,
+  CreateWorkflowRequest,
+  CreateWorkflowResponse,
   GraphDiff,
   GraphMutation,
+  ListDeliverablesResponse,
+  ListPendingApprovalsResponse,
+  ListRunsResponse,
+  ListWorkflowsResponse,
+  RunHistoryEntry,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   NodeTraceResponse,
-  RunSummary,
-  RunView,
+  ProviderRole,
+  SaveArtifactVersionRequest,
+  SaveArtifactVersionResponse,
+  SaveSettingsRequest,
   SaveWorkbenchRequest,
   SaveWorkbenchResponse,
+  SaveSettingsResponse,
+  SettingsResponse,
+  SkillDetailResponse,
   SkillSummary,
   StartRunRequest,
   StartRunResponse,
   SteerRequest,
+  RunView,
+  TestSettingsRequest,
+  TestSettingsResponse,
   UndoWorkbenchRequest,
   UndoWorkbenchResponse,
   WorkbenchState,
+  ListWorkflowTemplatesResponse,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 
@@ -82,8 +99,18 @@ async function send(path: string, method: string, body?: unknown): Promise<void>
   if (!response.ok) throw await failure(response);
 }
 
-export function getWorkbench(): Promise<WorkbenchState> {
-  return sendJson<WorkbenchState>('/workbench', 'GET');
+/**
+ * The draft, optionally for one workflow.
+ *
+ * `graphId` is a query parameter rather than a path segment because the route predates
+ * multi-workflow: a bare `/workbench` still means "the most recently updated workflow", so
+ * an old bookmark keeps working instead of 404ing.
+ */
+export function getWorkbench(graphId?: string): Promise<WorkbenchState> {
+  return sendJson<WorkbenchState>(
+    graphId === undefined ? '/workbench' : `/workbench?graphId=${encodeURIComponent(graphId)}`,
+    'GET',
+  );
 }
 
 export function saveWorkbench(request: SaveWorkbenchRequest): Promise<SaveWorkbenchResponse> {
@@ -105,6 +132,16 @@ export function undoWorkbench(request: UndoWorkbenchRequest): Promise<UndoWorkbe
   return sendJson<UndoWorkbenchResponse>('/workbench/undo', 'POST', request);
 }
 
+/**
+ * Move the undo cursor forward again.
+ *
+ * Same request and response shape as undo: the cursor lives on the server, so redo is a
+ * direction on one endpoint pair rather than a client-held replay buffer.
+ */
+export function redoWorkbench(request: UndoWorkbenchRequest): Promise<UndoWorkbenchResponse> {
+  return sendJson<UndoWorkbenchResponse>('/workbench/redo', 'POST', request);
+}
+
 export function agentMutate(request: AgentMutateRequest): Promise<AgentMutateResponse> {
   return sendJson<AgentMutateResponse>('/workbench/agent', 'POST', request);
 }
@@ -120,8 +157,158 @@ export function listSkills(): Promise<SkillSummary[]> {
   return sendJson<SkillSummary[]>('/skills', 'GET');
 }
 
-export function listRuns(): Promise<RunSummary[]> {
-  return sendJson<RunSummary[]>('/runs', 'GET');
+export function listRuns(params?: {
+  graphId?: string;
+  status?: string;
+  cursor?: string;
+  limit?: number;
+}): Promise<ListRunsResponse> {
+  const query = new URLSearchParams();
+  if (params?.graphId !== undefined) query.set('graphId', params.graphId);
+  if (params?.status !== undefined) query.set('status', params.status);
+  if (params?.cursor !== undefined) query.set('cursor', params.cursor);
+  if (params?.limit !== undefined) query.set('limit', String(params.limit));
+  const suffix = query.size === 0 ? '' : `?${query.toString()}`;
+  return sendJson<ListRunsResponse>(`/runs${suffix}`, 'GET').then(normaliseRunPage);
+}
+
+/**
+ * Accept either page shape from `/runs`.
+ *
+ * The route returned a bare array before this cycle, and a control plane built from an older
+ * commit can still be serving one. Reading `.runs` off an array yields `undefined`, and the
+ * shell then indexes it — which unmounts the whole app to a blank page over a shape
+ * mismatch in one list. Normalising here keeps that failure a missing run list instead of a
+ * dead workbench.
+ */
+function normaliseRunPage(page: ListRunsResponse | RunHistoryEntry[]): ListRunsResponse {
+  if (Array.isArray(page)) return { runs: page };
+  return page;
+}
+
+export function listPendingApprovals(graphId?: string): Promise<ListPendingApprovalsResponse> {
+  return sendJson<ListPendingApprovalsResponse>(
+    graphId === undefined
+      ? '/approvals/pending'
+      : `/approvals/pending?graphId=${encodeURIComponent(graphId)}`,
+    'GET',
+  );
+}
+
+/** Stop the whole run: every live job, plus the orchestration itself. */
+export function abortRun(runId: string): Promise<AbortRunResponse> {
+  return sendJson<AbortRunResponse>(`/runs/${encodeURIComponent(runId)}/abort`, 'POST', {});
+}
+
+export function listDeliverables(runId: string): Promise<ListDeliverablesResponse> {
+  return sendJson<ListDeliverablesResponse>(
+    `/runs/${encodeURIComponent(runId)}/deliverables`,
+    'GET',
+  );
+}
+
+export function listWorkflows(): Promise<ListWorkflowsResponse> {
+  return sendJson<ListWorkflowsResponse>('/workflows', 'GET');
+}
+
+export function createWorkflow(request: CreateWorkflowRequest): Promise<CreateWorkflowResponse> {
+  return sendJson<CreateWorkflowResponse>('/workflows', 'POST', request);
+}
+
+export function listWorkflowTemplates(): Promise<ListWorkflowTemplatesResponse> {
+  return sendJson<ListWorkflowTemplatesResponse>('/workflow-templates', 'GET');
+}
+
+export function renameWorkflow(graphId: string, name: string): Promise<ListWorkflowsResponse> {
+  return sendJson<ListWorkflowsResponse>(
+    `/workflows/${encodeURIComponent(graphId)}`,
+    'PUT',
+    { name },
+  );
+}
+
+export function deleteWorkflow(graphId: string): Promise<ListWorkflowsResponse> {
+  return sendJson<ListWorkflowsResponse>(
+    `/workflows/${encodeURIComponent(graphId)}`,
+    'DELETE',
+  );
+}
+
+export function getSettings(): Promise<SettingsResponse> {
+  return sendJson<SettingsResponse>('/settings', 'GET');
+}
+
+export function saveSettings(request: SaveSettingsRequest): Promise<SaveSettingsResponse> {
+  return sendJson<SaveSettingsResponse>('/settings', 'PUT', request);
+}
+
+/**
+ * Probe one role's connectivity.
+ *
+ * It answers 200 with `ok: false` for a reachable-but-wrong key, rather than a 4xx: "the key
+ * is wrong" is a successful test that produced a negative result, and conflating the two
+ * would make the dialog unable to distinguish a bad key from a broken server.
+ */
+/**
+ * Probe one role's endpoint.
+ *
+ * `draft` is the dialog's current form values. Sending them is what makes the button answer
+ * "does what I typed work" instead of "did what I saved last time work" — the difference
+ * between catching a bad key before saving and finding out on the first real run.
+ */
+export function testSettings(
+  role: ProviderRole,
+  draft?: TestSettingsRequest['draft'],
+): Promise<TestSettingsResponse> {
+  return sendJson<TestSettingsResponse>('/settings/test', 'POST', {
+    role,
+    ...(draft === undefined ? {} : { draft }),
+  });
+}
+
+/**
+ * Save a manual artifact version.
+ *
+ * Metadata only. The bytes go through the signed upload target first, so this call never
+ * carries an image or a text body inside JSON.
+ */
+export function saveArtifactVersion(
+  artifactId: string,
+  request: SaveArtifactVersionRequest,
+): Promise<SaveArtifactVersionResponse> {
+  return sendJson<SaveArtifactVersionResponse>(
+    `/artifacts/${encodeURIComponent(artifactId)}`,
+    'PUT',
+    request,
+  );
+}
+
+/**
+ * Drop a manual artifact version so the AI original is what downstream sees again.
+ *
+ * The restore is a delete rather than a write: there is only ever one manual row, and
+ * "restored" is the absence of it.
+ */
+export function restoreArtifactVersion(artifactId: string): Promise<void> {
+  return send(`/artifacts/${encodeURIComponent(artifactId)}/manual-version`, 'DELETE');
+}
+
+export function getSkill(skillId: string): Promise<SkillDetailResponse> {
+  return sendJson<SkillDetailResponse>(`/skills/${encodeURIComponent(skillId)}`, 'GET');
+}
+
+/** A signed upload target for entry files and for artifact replacement bytes. */
+export interface UploadTarget {
+  uploadUrl: string;
+  storageUri: string;
+  key: string;
+}
+
+export function createUploadTarget(request: {
+  fileName: string;
+  contentType: string;
+}): Promise<UploadTarget> {
+  return sendJson<UploadTarget>('/storage/upload-target', 'POST', request);
 }
 
 export function getRun(runId: string): Promise<RunView> {
@@ -172,10 +359,23 @@ export function steerNode(runId: string, nodeId: string, request: SteerRequest):
   );
 }
 
-export function rerunNode(runId: string, nodeId: string): Promise<void> {
+/**
+ * Re-run one node.
+ *
+ * `scope` is the difference between "recompute this card" and "recompute this card and
+ * everything downstream of it". `single` deliberately leaves the dependants stale — the
+ * canvas marks them — because an operator comparing two attempts at one step does not want
+ * the whole tail re-billed.
+ */
+export function rerunNode(
+  runId: string,
+  nodeId: string,
+  options: { scope: 'single' | 'downstream' },
+): Promise<void> {
   return send(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/rerun`,
     'POST',
+    options,
   );
 }
 

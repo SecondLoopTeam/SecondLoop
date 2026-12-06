@@ -1,0 +1,460 @@
+import { useState } from 'react';
+import type {
+  AdvancedParams,
+  ProviderProtocol,
+  ProviderRole,
+  ProviderSettingsView,
+  SettingsResponse,
+} from '@secondloop/core';
+import { Icon } from '../icons/Icon.js';
+import type { ThemePreference } from '../theme.js';
+
+/**
+ * The credentials dialog.
+ *
+ * Three sections in a fixed order, and the order is the point: the agent model is required,
+ * the other two are optional and say so in the header. An operator who has never configured
+ * anything must be able to save after filling in one section — anything that makes the
+ * optional sections look mandatory turns a one-minute setup into a form to abandon.
+ *
+ * The key field is a password input that never receives a value from the server. What it
+ * shows is whether a key exists ("已加密保存（留空保留原密钥）"), so saving a changed model
+ * name cannot silently wipe a key the operator did not retype.
+ */
+
+export interface SettingsDialogProps {
+  settings: SettingsResponse;
+  theme: ThemePreference;
+  onThemeChange(preference: ThemePreference): void;
+  onSave(role: ProviderRole, draft: SettingsDraft): void;
+  /**
+   * Commit every slot at once, which is what the footer button does.
+   *
+   * The per-slot buttons stay because a single test-then-save round trip is the common
+   * case; the footer exists so an operator filling all three does not have to hunt for
+   * three buttons, and the design draws it that way.
+   */
+  onSaveAll(drafts: Record<ProviderRole, SettingsDraft>): void;
+  onTest(role: ProviderRole, draft: SettingsDraft): void;
+  /** Which role is currently being probed, and the last outcome per role. */
+  testState: Partial<Record<ProviderRole, { busy: boolean; ok?: boolean; message?: string }>>;
+  onClose(): void;
+  /** True on first launch, when there is no agent credential at all. */
+  firstRun: boolean;
+  busy: boolean;
+  error: string | null;
+}
+
+export interface SettingsDraft {
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  defaultModel: string;
+  apiKey: string;
+  inheritAgent: boolean;
+  advancedParams: AdvancedParams;
+}
+
+const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string }> = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'gemini', label: 'Gemini' },
+];
+
+const ROLE_COPY: Record<
+  ProviderRole,
+  {
+    title: string;
+    icon: 'chat' | 'bolt' | 'image';
+    optional: boolean;
+    hint?: string;
+    /** The design names the image channel's three fields after what they hold. */
+    modelLabel: string;
+    urlLabel: string;
+    keyLabel: string;
+  }
+> = {
+  agent: {
+    title: 'Agent 模型（必填 · 复杂步骤与对话改图）',
+    icon: 'chat',
+    optional: false,
+    modelLabel: '默认模型',
+    urlLabel: 'Base URL',
+    keyLabel: 'API Key',
+  },
+  fast_text: {
+    title: '快速文本模型',
+    icon: 'bolt',
+    optional: true,
+    hint: '未配置时自动使用 Agent 模型',
+    modelLabel: '默认模型',
+    urlLabel: 'Base URL',
+    keyLabel: 'API Key',
+  },
+  image: {
+    title: '生图渠道',
+    icon: 'image',
+    optional: true,
+    hint: '未配置时暂不启用生图',
+    modelLabel: '默认生图模型',
+    urlLabel: 'Image Endpoint',
+    keyLabel: 'Image API Key',
+  },
+};
+
+function draftFrom(view: ProviderSettingsView): SettingsDraft {
+  return {
+    protocol: view.protocol,
+    baseUrl: view.baseUrl,
+    defaultModel: view.defaultModel,
+    apiKey: '',
+    inheritAgent: view.inheritAgent,
+    advancedParams: view.advancedParams,
+  };
+}
+
+const FIELD_CLASS =
+  'h-7 rounded-lg border border-border bg-surface-raised px-space-sm font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none';
+
+export function SettingsDialog(props: SettingsDialogProps) {
+  const [drafts, setDrafts] = useState<Record<ProviderRole, SettingsDraft>>(() => ({
+    agent: draftFrom(props.settings.agent),
+    fast_text: draftFrom(props.settings.fastText),
+    image: draftFrom(props.settings.image),
+  }));
+  const [advancedOpen, setAdvancedOpen] = useState<Record<ProviderRole, boolean>>({
+    agent: false,
+    fast_text: false,
+    image: false,
+  });
+
+  const patch = (role: ProviderRole, next: Partial<SettingsDraft>) => {
+    setDrafts((current) => ({ ...current, [role]: { ...current[role], ...next } }));
+  };
+
+  const copyFromAgent = (role: ProviderRole) => {
+    const agent = drafts.agent;
+    patch(role, {
+      protocol: agent.protocol,
+      baseUrl: agent.baseUrl,
+      apiKey: agent.apiKey,
+      advancedParams: agent.advancedParams,
+      inheritAgent: false,
+    });
+  };
+
+  const views: Record<ProviderRole, ProviderSettingsView> = {
+    agent: props.settings.agent,
+    fast_text: props.settings.fastText,
+    image: props.settings.image,
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        className="flex w-full max-w-[680px] flex-col overflow-hidden rounded-xl border border-border bg-surface modal-shadow"
+      >
+        <header className="flex items-start justify-between gap-space-md border-b border-border px-space-xl py-space-lg">
+          <div className="flex flex-col gap-1">
+            <h1 id="settings-title" className="font-headline-md text-headline-md text-text-primary">
+              模型与生图凭据设置
+            </h1>
+            <p className="font-body-sm text-body-sm text-text-secondary">
+              首次使用只需配置 Agent 模型即可开始；快速文本模型与生图渠道均为可选，默认留空不影响下一步。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={props.onClose}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+          >
+            <Icon name="close" size={18} />
+          </button>
+        </header>
+
+        <div className="flex max-h-[calc(100vh-180px)] flex-col gap-space-sm overflow-y-auto px-space-xl py-space-lg">
+          {(['agent', 'fast_text', 'image'] as const).map((role) => {
+            const copy = ROLE_COPY[role];
+            const draft = drafts[role];
+            const view = views[role];
+            const test = props.testState[role];
+            const inherited = role !== 'agent' && draft.inheritAgent;
+
+            return (
+              <section
+                key={role}
+                className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-space-sm">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Icon name={copy.icon} size={16} className="text-accent" />
+                    <h2 className="font-title-md text-title-md text-text-primary">{copy.title}</h2>
+                    {copy.optional ? (
+                      <span className="rounded border border-border bg-surface-sunken px-1.5 font-label-sm text-label-sm text-text-secondary">
+                        可选
+                      </span>
+                    ) : null}
+                    {copy.hint === undefined ? null : (
+                      <span className="font-body-sm text-body-sm text-text-secondary">{copy.hint}</span>
+                    )}
+                  </div>
+                  <span className="inline-flex h-5 items-center gap-1.5 rounded-lg border border-accent-soft bg-accent-soft/50 px-2 font-mono-sm text-mono-sm text-accent">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        view.source === 'ui' ? 'bg-accent' : 'bg-text-muted'
+                      }`}
+                    />
+                    生效来源：{view.source === 'ui' ? '界面填写' : '环境变量'}
+                  </span>
+                </div>
+
+                {role !== 'agent' ? (
+                  <div className="flex flex-wrap items-center gap-space-sm">
+                    <label className="inline-flex cursor-pointer items-center gap-1 font-body-sm text-body-sm text-text-secondary select-none">
+                      <input
+                        type="checkbox"
+                        checked={draft.inheritAgent}
+                        onChange={(event) => patch(role, { inheritAgent: event.target.checked })}
+                      />
+                      <span>沿用 Agent 参数（仅指定模型）</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => copyFromAgent(role)}
+                      className="h-6 rounded-lg border border-border bg-surface-sunken px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface"
+                    >
+                      从 Agent 复制参数
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-2 gap-x-space-md gap-y-space-xs">
+                  <div className="flex flex-col gap-0.5">
+                    <label className="font-label-sm text-label-sm text-text-primary">接口协议</label>
+                    <select
+                      className={FIELD_CLASS}
+                      value={draft.protocol}
+                      onChange={(event) =>
+                        patch(role, { protocol: event.target.value as ProviderProtocol })
+                      }
+                    >
+                      {PROTOCOL_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <label className="font-label-sm text-label-sm text-text-primary">{copy.modelLabel}</label>
+                    <input
+                      type="text"
+                      className={`${FIELD_CLASS} font-mono-sm`}
+                      value={draft.defaultModel}
+                      placeholder={copy.optional ? '选填，如 gpt-4.1-mini' : '如 gpt-4.1'}
+                      onChange={(event) => patch(role, { defaultModel: event.target.value })}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <label className="font-label-sm text-label-sm text-text-primary">{copy.urlLabel}</label>
+                    <input
+                      type="text"
+                      className={`${FIELD_CLASS} font-mono-sm`}
+                      value={inherited ? '' : draft.baseUrl}
+                      disabled={inherited}
+                      placeholder={inherited ? '沿用 Agent 的 Base URL' : 'https://api.openai.com/v1'}
+                      onChange={(event) => patch(role, { baseUrl: event.target.value })}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <label className="font-label-sm text-label-sm text-text-primary">{copy.keyLabel}</label>
+                      {view.hasApiKey ? (
+                        <span className="rounded bg-success/15 px-1.5 font-label-sm text-[10px] text-success">
+                          已加密保存（留空保留原密钥）
+                        </span>
+                      ) : null}
+                    </div>
+                    <input
+                      type="password"
+                      className={`${FIELD_CLASS} font-mono-sm`}
+                      value={draft.apiKey}
+                      disabled={inherited}
+                      placeholder={
+                        inherited
+                          ? '沿用 Agent 的 Key'
+                          : view.hasApiKey
+                            ? '••••••••••••••••'
+                            : '粘贴你的 API Key'
+                      }
+                      onChange={(event) => patch(role, { apiKey: event.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen((current) => ({ ...current, [role]: !current[role] }))}
+                  className="flex w-full items-center justify-between rounded-lg border border-border/60 bg-surface-sunken/50 px-space-sm py-1 text-left font-body-sm text-body-sm text-text-secondary transition-colors hover:text-text-primary"
+                >
+                  <span>
+                    高级参数（思考深度：
+                    {draft.advancedParams.reasoningEffort ?? '模型默认'} · Temperature：
+                    {draft.advancedParams.temperature === undefined ? '留空不传' : draft.advancedParams.temperature}
+                    ）
+                  </span>
+                  <span className="text-text-muted">{advancedOpen[role] ? '▾' : '▸'}</span>
+                </button>
+
+                {advancedOpen[role] ? (
+                  <div className="grid grid-cols-2 gap-x-space-md gap-y-space-xs">
+                    <div className="flex flex-col gap-0.5">
+                      <label className="font-label-sm text-label-sm text-text-primary">思考深度</label>
+                      <input
+                        type="text"
+                        className={`${FIELD_CLASS} font-mono-sm`}
+                        placeholder="留空使用模型默认"
+                        value={draft.advancedParams.reasoningEffort ?? ''}
+                        onChange={(event) =>
+                          patch(role, {
+                            advancedParams: {
+                              ...draft.advancedParams,
+                              reasoningEffort: event.target.value === '' ? undefined : event.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <label className="font-label-sm text-label-sm text-text-primary">Temperature</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        className={`${FIELD_CLASS} font-mono-sm`}
+                        placeholder="留空不传"
+                        value={draft.advancedParams.temperature ?? ''}
+                        onChange={(event) =>
+                          patch(role, {
+                            advancedParams: {
+                              ...draft.advancedParams,
+                              temperature:
+                                event.target.value === '' ? undefined : Number(event.target.value),
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="flex items-center justify-between gap-space-md border-t border-border/60 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => props.onTest(role, draft)}
+                    disabled={test?.busy === true}
+                    className="inline-flex h-6 items-center gap-1 rounded-lg border border-border bg-surface-raised px-space-sm font-label-sm text-label-sm text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
+                  >
+                    <Icon name="network_check" size={14} className="text-accent" />
+                    <span>{test?.busy === true ? '测试中…' : '测试连通'}</span>
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {test?.message === undefined ? null : (
+                      <span
+                        className={`inline-flex h-5 items-center gap-1.5 rounded-lg px-2 font-mono-sm text-mono-sm ${
+                          test.ok === true
+                            ? 'bg-success/15 text-success'
+                            : 'bg-danger-soft/50 text-danger'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            test.ok === true ? 'bg-success' : 'bg-danger'
+                          }`}
+                        />
+                        {test.message}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => props.onSave(role, draft)}
+                      disabled={props.busy}
+                      className="h-6 rounded-lg bg-accent px-2.5 font-label-sm text-label-sm text-white hover:opacity-90 disabled:opacity-40"
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+              </section>
+            );
+          })}
+
+          {/*
+            The appearance group. Not in the Stitch screen — the plan names it as one of the
+            three allowed additions — so it uses the same section shell as the credential
+            sections rather than introducing a new one.
+          */}
+          <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
+            <div className="flex items-center gap-1.5">
+              <Icon name="light_mode" size={16} className="text-accent" />
+              <h2 className="font-title-md text-title-md text-text-primary">外观</h2>
+            </div>
+            <div className="grid grid-cols-3 rounded-lg border border-border bg-surface-sunken p-0.5">
+              {(
+                [
+                  ['system', '跟随系统'],
+                  ['light', '明色'],
+                  ['dark', '暗色'],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => props.onThemeChange(value)}
+                  className={
+                    props.theme === value
+                      ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
+                      : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary'
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {props.error === null ? null : (
+            <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+              {props.error}
+            </p>
+          )}
+        </div>
+
+        <footer className="flex items-center justify-between border-t border-border bg-surface-sunken/40 px-space-xl py-space-md">
+          <span className="font-body-sm text-body-sm text-text-secondary">
+            {props.firstRun ? '还没有可用的 Agent 模型凭据' : '保存后立即生效，无需重启'}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={props.onClose}
+              className="h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => props.onSaveAll(drafts)}
+              disabled={props.busy}
+              className="h-8 rounded-lg bg-accent px-3 font-label-md text-label-md text-accent-foreground transition-colors hover:bg-accent-hover disabled:opacity-40"
+            >
+              {props.firstRun ? '保存并开始使用' : '保存'}
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,205 @@
+import type { ReactNode } from 'react';
+import { Icon } from '../icons/Icon.js';
+
+/**
+ * The top bar.
+ *
+ * One row, 48px, and it holds everything an operator reaches for while a run is on screen.
+ * Three rules from the design that this file encodes rather than approximates:
+ *
+ * 1. Nothing in the bar is a debug readout. No `seq`, no `rev`, no save button — the draft
+ *    saves itself, and a revision number would be noise an operator cannot act on.
+ * 2. The validation summary is a *summary*: a count per severity that opens the details,
+ *    never a list of messages inline.
+ * 3. Run and Stop are separate buttons, not a toggle. "Stop" that only appears once a run
+ *    starts is a button that is missing exactly when an operator is looking for it.
+ */
+
+export interface TopBarProps {
+  workflowName: string;
+  runLabel: string;
+  runTone: 'idle' | 'busy' | 'waiting' | 'failed';
+  warnings: number;
+  errors: number;
+  pendingApprovals: number;
+  deliverableCount: number;
+  canRun: boolean;
+  isRunning: boolean;
+  isDark: boolean;
+  /** A draft edit that no in-flight run will see; the banner names it. */
+  onOpenWorkflowMenu(): void;
+  onOpenRunMenu(): void;
+  onRun(): void;
+  onStop(): void;
+  onFocusApprovals(): void;
+  onTidy(): void;
+  onUndo(): void;
+  onRedo(): void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onOpenDeliverables(): void;
+  onToggleTheme(): void;
+  onOpenSettings(): void;
+}
+
+const RUN_TONE_DOT: Record<TopBarProps['runTone'], string> = {
+  idle: 'bg-text-muted',
+  busy: 'bg-accent animate-pulse',
+  waiting: 'bg-warning animate-pulse',
+  failed: 'bg-danger',
+};
+
+/** The one button shape the bar uses, so a new control cannot invent its own padding. */
+function BarButton(props: {
+  children: ReactNode;
+  onClick(): void;
+  title?: string;
+  disabled?: boolean;
+  primary?: boolean;
+  plain?: boolean;
+}) {
+  const { children, onClick, title, disabled = false, primary = false, plain = false } = props;
+  const base =
+    'flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50';
+  const look = primary
+    ? 'bg-accent text-white hover:opacity-90'
+    : plain
+      ? 'text-text-secondary hover:bg-surface-sunken hover:text-text-primary'
+      : 'border border-border bg-surface text-text-primary hover:bg-surface-sunken';
+  return (
+    <button type="button" className={`${base} ${look}`} onClick={onClick} title={title} disabled={disabled}>
+      {children}
+    </button>
+  );
+}
+
+export function TopBar(props: TopBarProps) {
+  return (
+    <header className="z-40 flex h-12 w-full shrink-0 flex-nowrap items-center justify-between overflow-hidden border-b border-border bg-surface px-3 whitespace-nowrap">
+      <div className="flex min-w-0 flex-nowrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent text-white">
+            <Icon name="hub" size={14} />
+          </span>
+          <span className="font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary">
+            SecondLoop
+          </span>
+        </div>
+        <span className="h-4 w-px shrink-0 bg-border" />
+        <button
+          type="button"
+          onClick={props.onOpenWorkflowMenu}
+          // Shrinkable, unlike its siblings: the workflow name is the one label with a
+          // `truncate` cap, so it is what gives way when the bar runs out of width. With
+          // every child `shrink-0` the left cluster overflowed the header's
+          // `overflow-hidden` and the run badge was clipped mid-string.
+          className="flex h-7 min-w-[104px] shrink items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+        >
+          <Icon name="account_tree" size={14} className="text-text-secondary" />
+          <span className="min-w-0 max-w-[168px] truncate">{props.workflowName}</span>
+          <Icon name="expand_more" size={14} className="text-text-secondary" />
+        </button>
+        <button
+          type="button"
+          onClick={props.onOpenRunMenu}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+        >
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_TONE_DOT[props.runTone]}`} />
+          <span className="whitespace-nowrap font-mono-md text-xs">{props.runLabel}</span>
+          <Icon name="expand_more" size={14} className="text-text-secondary" />
+        </button>
+      </div>
+
+      <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+        <div className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm">
+          <span className="flex items-center gap-1 whitespace-nowrap text-warning">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+            <span>{props.warnings} 告警</span>
+          </span>
+          <span className="text-border">·</span>
+          <span className="flex items-center gap-1 whitespace-nowrap text-danger">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
+            <span>{props.errors} 错误</span>
+          </span>
+        </div>
+
+        <BarButton
+          onClick={props.onRun}
+          primary
+          disabled={!props.canRun || props.isRunning}
+          title={props.canRun ? '运行整图' : '存在阻断性错误，先修好连线'}
+        >
+          <Icon name="play_arrow" size={14} filled />
+          <span>运行</span>
+        </BarButton>
+        <BarButton
+          onClick={props.onStop}
+          disabled={!props.isRunning}
+          title="停止正在进行的运行"
+        >
+          <Icon name="stop" size={14} filled className="text-text-secondary" />
+          <span>停止</span>
+        </BarButton>
+
+        <button
+          type="button"
+          onClick={props.onFocusApprovals}
+          disabled={props.pendingApprovals === 0}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 disabled:cursor-default disabled:border-border disabled:bg-surface-sunken disabled:text-text-muted"
+        >
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-full bg-warning ${
+              props.pendingApprovals > 0 ? 'animate-pulse' : 'opacity-40'
+            }`}
+          />
+          <span>{props.pendingApprovals} 处待拍板</span>
+        </button>
+
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+
+        <BarButton onClick={props.onTidy} title="重新排布卡片">
+          <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
+          <span>Tidy Up</span>
+        </BarButton>
+        <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次改图">
+          <Icon name="undo" size={14} className="text-text-secondary" />
+          <span>撤销</span>
+        </BarButton>
+        <BarButton onClick={props.onRedo} disabled={!props.canRedo} title="重做">
+          <Icon name="redo" size={14} className="text-text-secondary" />
+          <span>重做</span>
+        </BarButton>
+        <BarButton onClick={props.onOpenDeliverables} title="交付物清单与一键下载">
+          {/* The design gives this button `inventory_2`; `download` was a stand-in from before
+              that glyph existed in the closed set, and read as "save file" rather than "the box
+              of deliverables". */}
+          <Icon name="inventory_2" size={14} className="text-text-secondary" />
+          <span>交付物 ({props.deliverableCount})</span>
+        </BarButton>
+
+        {/*
+          The appearance toggle. Not drawn in the Stitch screens — the plan names it as one
+          of the three allowed additions — so it takes the bar's own icon-button shape
+          rather than inventing a control style.
+        */}
+        <button
+          type="button"
+          aria-label={props.isDark ? '切换到明色' : '切换到暗色'}
+          onClick={props.onToggleTheme}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95"
+        >
+          <Icon name={props.isDark ? 'light_mode' : 'dark_mode'} size={15} />
+        </button>
+
+        <button
+          type="button"
+          aria-label="设置"
+          onClick={props.onOpenSettings}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95"
+        >
+          <Icon name="settings" size={15} />
+        </button>
+      </div>
+    </header>
+  );
+}

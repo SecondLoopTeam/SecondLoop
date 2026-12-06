@@ -7,60 +7,104 @@ import type {
   BlackboardSnapshot,
   CanvasPositions,
   DataTypeSpec,
+  DeliverableEntry,
+  GraphIR,
   GraphMutation,
+  ProviderRole,
+  RunHistoryEntry,
   RunSummary,
+  RunView,
+  SettingsResponse,
+  SkillDetailResponse,
+  SkillSummary,
+  StepNode,
+  TypeDiagnostic,
+  WorkflowSummary,
+  WorkflowTemplate,
 } from '@secondloop/core';
 import { canRun, validateTypes } from '@secondloop/core';
 import {
-  AgentPanel,
   ApiRequestError,
-  ApprovalPanel,
-  BlackboardPanel,
   Canvas,
-  ConfigDrawer,
-  DiffPreview,
-  LinkingPanel,
-  MetaAgentComposer,
-  SkillVariantPanel,
   canApply,
   deriveNodeStreams,
+  formatRunLabel,
   highlightFromDiff,
   emptyHighlight,
   initialPreviewState,
+  analyzeLinking,
   layoutGraph,
   linkingMutation,
   previewReducer,
   relaxOverlaps,
+  buildArtifactFromStep,
+  buildStepFromSkill,
   useRunStream,
   useWorkbench,
 } from '@secondloop/ui-canvas';
 import type {
   AgentMode,
   ApprovalSubmission,
+  BrokenLink,
   DecisionOptions,
-  DrawerMode,
   FlowHighlight,
   LinkingAction,
-  MetaAgentMessage,
+  NodeCreationChoice,
+  NodeCreationDirection,
   PendingPreview,
   SkillOption,
 } from '@secondloop/ui-canvas';
 import {
   abortNode,
+  abortRun,
   agentMutate,
+  createUploadTarget,
+  createWorkflow,
+  deleteWorkflow,
   getArtifactPreview,
+  getSettings,
+  getSkill,
   getWorkbench,
+  listDeliverables,
+  listPendingApprovals,
   listRuns,
   listSkills,
+  listWorkflows,
+  listWorkflowTemplates,
   mutateWorkbench,
   operatorToken,
+  renameWorkflow,
+  redoWorkbench,
   rerunNode,
+  restoreArtifactVersion,
+  saveArtifactVersion,
+  saveSettings,
   saveWorkbench,
   startRun,
   steerNode,
   submitApproval,
+  testSettings,
   undoWorkbench,
 } from './api.js';
+import type { SettingsDraft } from './shell/SettingsDialog.js';
+import { TopBar } from './shell/TopBar.js';
+import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
+import { DraftIsolationBanner } from './shell/DiffAndDraft.js';
+import { DiffPreviewPanel } from './shell/DiffAndDraft.js';
+import { LinkingRepairOverlay } from './shell/DiffAndDraft.js';
+import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
+import { MetaAgentCapsule, ZoomCluster } from './shell/CanvasFloating.js';
+import { planStepEdit } from '@secondloop/ui-canvas';
+import { StepInspector } from './shell/StepInspector.js';
+import { SkillDrawer } from './shell/SkillDrawer.js';
+import { SettingsDialog } from './shell/SettingsDialog.js';
+import { ReviewModal } from './shell/ReviewModal.js';
+import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
+import { RunGateDialog } from './shell/RunGateDialog.js';
+import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
+import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
+import { useTheme } from './useTheme.js';
+import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { TracePanel } from './TracePanel.js';
 import { useRunView } from './useRunView.js';
@@ -84,25 +128,63 @@ const ACTOR_ID = 'local-operator';
 /** A run started from a script or another tab shows up here only by polling. */
 const RUNS_POLL_MS = 5000;
 
+/**
+ * Status words for the top bar's run badge, matching the design's `待拍板`.
+ *
+ * Duplicated from the run-history menu rather than exported from it: the menu's copy also
+ * drives dot colours, and the two would drift together the moment one gained a status the
+ * other does not show. A missing entry falls back to the raw status in `formatRunLabel`.
+ */
+const RUN_STATUS_LABELS: Record<string, string> = {
+  succeeded: '已完成',
+  failed: '失败',
+  running: '运行中',
+  queued: '排队中',
+  aborted: '已中止',
+  waiting_approval: '待拍板',
+};
+
 /** Long enough to swallow a burst of keystrokes, short enough to feel saved. */
 const BLACKBOARD_DEBOUNCE_MS = 600;
+
+/**
+ * How long a card drag settles before its layout is written.
+ *
+ * Dragging emits a position on every pointer move; writing each one would be a request per
+ * frame. The plan asks for exactly this: debounced, silent, and out of the undo stack.
+ */
+const POSITIONS_DEBOUNCE_MS = 500;
 
 type AgentReply = AgentMutateResponse;
 
 export function App() {
-  const workbenchApi = useMemo(() => ({ load: getWorkbench, save: saveWorkbench }), []);
+  // The active workflow has to be part of the load call, not just of the mutations: a bare
+  // `GET /workbench` answers about the *most recently updated* workflow, so switching to B
+  // and calling `reload()` would re-read A and leave the canvas showing the wrong draft.
+  // Held in a ref rather than in the memo's dependency list so a switch does not rebuild
+  // `workbench` and re-run its mount-time load.
+  const activeGraphIdRef = useRef<string | null>(readGraphIdFromUrl());
+  const workbenchApi = useMemo(
+    () => ({
+      load: () =>
+        activeGraphIdRef.current === null
+          ? getWorkbench()
+          : getWorkbench(activeGraphIdRef.current),
+      save: saveWorkbench,
+    }),
+    [],
+  );
   const workbench = useWorkbench(workbenchApi);
-  const [preview, dispatch] = useReducer(previewReducer, initialPreviewState(0, false));
+  const [preview, dispatch] = useReducer(previewReducer, initialPreviewState(0, false, false));
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [drawer, setDrawer] = useState<{ nodeId: string; mode: DrawerMode } | null>(null);
   const [agentNodeId, setAgentNodeId] = useState<string | null>(null);
   const [traceNodeId, setTraceNodeId] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, ArtifactPreviewResponse>>({});
   const [previewErrors, setPreviewErrors] = useState<Record<string, string>>({});
-  const [skills, setSkills] = useState<SkillOption[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [agentReply, setAgentReply] = useState<AgentReply | null>(null);
   /**
@@ -120,7 +202,9 @@ export function App() {
   const [starting, setStarting] = useState(false);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
-  const [agentMessages, setAgentMessages] = useState<MetaAgentMessage[]>([]);
+  const [agentMessages, setAgentMessages] = useState<
+    { role: 'user' | 'assistant'; text: string }[]
+  >([]);
   /**
    * The pre-run gate.
    *
@@ -134,22 +218,116 @@ export function App() {
     null,
   );
 
+  /* ---- M1.6 shell state ---- */
+
+  const theme = useTheme();
+
+  /** Which workflow the canvas is showing; `null` means "the newest", resolved by the server. */
+  const [activeGraphId, setActiveGraphId] = useState<string | null>(() => readGraphIdFromUrl());
+  /**
+   * The same value, written synchronously.
+   *
+   * `workbenchApi.load` reads it at call time, and a handler calls `reload()` immediately
+   * after choosing a workflow — before React has re-rendered. Going through the state alone
+   * would therefore reload the *previous* workflow's draft.
+   */
+  const chooseGraphId = useCallback((graphId: string | null) => {
+    activeGraphIdRef.current = graphId;
+    setActiveGraphId(graphId);
+    // Keep the URL in step so a reload or a shared link opens the same workflow. `replace`
+    // rather than `push`: switching workflows is not a navigation the back button should
+    // walk back through one at a time.
+    const url = new URL(window.location.href);
+    if (graphId === null) url.searchParams.delete('graph');
+    else url.searchParams.set('graph', graphId);
+    window.history.replaceState(null, '', url);
+  }, []);
+  const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
+  const [workflowTemplates, setWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
+  const [workflowMenuOpen, setWorkflowMenuOpen] = useState(false);
+  const [runMenuOpen, setRunMenuOpen] = useState(false);
+  const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
+  const [runCursor, setRunCursor] = useState<string | null>(null);
+
+  const [pendingApprovals, setPendingApprovals] = useState<
+    Array<{ runId: string; nodeId: string; artifactNodeId: string }>
+  >([]);
+
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [testState, setTestState] = useState<
+    Partial<Record<ProviderRole, { busy: boolean; ok?: boolean; message?: string }>>
+  >({});
+
+  const [railOpen, setRailOpen] = useState(false);
+  /**
+   * Which card's connection warning is open.
+   *
+   * The warning belongs to an *edge*, but the operator reaches it from the card it lands
+   * on, so the card id is the handle and the diagnostic is looked up from it.
+   */
+  const [edgeWarningNodeId, setEdgeWarningNodeId] = useState<string | null>(null);
+  const [metaExpanded, setMetaExpanded] = useState(false);
+  const [metaInput, setMetaInput] = useState('');
+  const [zoom, setZoom] = useState(1);
+  const [fitSignal, setFitSignal] = useState(0);
+  const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
+  const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
+  const [deliverablesOpen, setDeliverablesOpen] = useState(false);
+  const [deliverables, setDeliverables] = useState<DeliverableEntry[]>([]);
+  const [skillDrawer, setSkillDrawer] = useState<{ skillId: string; nodeId: string | null } | null>(
+    null,
+  );
+  const [skillDetail, setSkillDetail] = useState<SkillDetailResponse | null>(null);
+  const [skillDetailLoading, setSkillDetailLoading] = useState(false);
+  const [skillDetailError, setSkillDetailError] = useState<string | null>(null);
+
   /**
    * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
    */
   const blackboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** The layout-only flush: debounced, and never an undo step. */
+  const positionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /*
+   * Where a dropped-in card should land, held until its add+connect batch is applied.
+   *
+   * Positions live beside the graph while the mutation only carries nodes and edges, so the
+   * drop point is stashed here keyed by the id the batch introduces; `applyPreview` folds it
+   * into the position map the instant the graph actually contains that id. Keeping it out of
+   * the position state until then avoids leaving a position for a node that was cancelled.
+   */
+  const pendingDropPositions = useRef<Record<string, { x: number; y: number }>>({});
+
+  // The text review modal reports its draft on each save action rather than on every
+  // keystroke. Holding it here lets the save handler upload exactly what was on screen.
+  const textDrafts = useRef<Record<string, string>>({});
+  /*
+   * Artifact writes that a decision must not outrun.
+   *
+   * "保存修改并放行" and "使用替换图并放行" both release the node immediately while the
+   * manual bytes are still uploading. The downstream step reads the artifact the instant it
+   * is released, so approving first let it consume the AI version and the operator's edit
+   * landed afterwards — the exact "card shows one version, downstream got the other" failure
+   * the acceptance criteria call out. Decisions wait for any in-flight write for their node.
+   */
+  const pendingWrites = useRef<Record<string, Promise<void>>>({});
 
   // A debounced write that fires after unmount would post a mutation for a screen the
   // operator has already left, and set state on a dead component doing it.
   useEffect(
     () => () => {
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
+      if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
     },
     [],
   );
 
   const stream = useRunStream(selectedRunId, { token: operatorToken() });
-  const { run: fetchedRun } = useRunView(selectedRunId, stream.events);
+  const { run: fetchedRun, refresh: refreshRun } = useRunView(selectedRunId, stream.events);
   const streams = useMemo(() => deriveNodeStreams(stream.events), [stream.events]);
 
   // The draft's revision seeds the preview machine once, on load. Seeding it on every
@@ -164,23 +342,16 @@ export function App() {
       // A saved draft can already have undo history from an earlier session, so Undo has
       // to start out describing the server rather than assuming an empty stack.
       canUndo: workbench.canUndo,
+      canRedo: workbench.canRedo,
     });
-  }, [workbench.loading, workbench.loadedRevision, workbench.canUndo]);
-
-  useEffect(() => {
-    // The drawer is a full-height overlay on the same edge as the side panel, so a preview
-    // that arrives behind it would be invisible. Closing on arrival is what makes "Preview
-    // changes" actually show the changes; a *failed* dry run leaves the drawer open with the
-    // error, because there is nothing to look at and the form is still worth keeping.
-    if (preview.preview !== null) setDrawer(null);
-  }, [preview.preview]);
+  }, [workbench.loading, workbench.loadedRevision, workbench.canUndo, workbench.canRedo]);
 
   useEffect(() => {
     let active = true;
     const poll = (): void => {
       listRuns()
         .then((next) => {
-          if (active) setRuns(next);
+          if (active) setRuns(next.runs);
         })
         .catch((cause: unknown) => {
           if (active) setShellError(cause instanceof Error ? cause.message : String(cause));
@@ -199,16 +370,7 @@ export function App() {
     listSkills()
       .then((next) => {
         if (!active) return;
-        setSkills(
-          next.map((skill) => ({
-            skillId: skill.name,
-            name: skill.name,
-            executionTier: skill.executionTier,
-            inputs: skill.inputs,
-            outputs: skill.outputs,
-            configSchema: skill.configSchema,
-          })),
-        );
+        setSkills(next);
       })
       .catch((cause: unknown) => {
         if (active) setSkillsError(cause instanceof Error ? cause.message : String(cause));
@@ -226,6 +388,140 @@ export function App() {
     setSelectedRunId(newest.runId);
   }, [runs, selectedRunId]);
 
+  /* ---- M1.6 loading ---- */
+
+  // Settings load first and gate everything else: on a fresh install there is no agent
+  // credential, and the dialog has to open itself rather than let the operator discover the
+  // problem by pressing Run and getting a 401.
+  useEffect(() => {
+    let active = true;
+    getSettings()
+      .then((next) => {
+        if (!active) return;
+        setSettings(next);
+        if (!next.ready.agent) setSettingsOpen(true);
+      })
+      .catch((cause: unknown) => {
+        if (active) setSettingsError(messageOf(cause));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    listWorkflows()
+      .then((result) => {
+        if (!active) return;
+        setWorkflows(result.workflows);
+        // The URL wins when it names a workflow that still exists: a deep link or a reload
+        // is an explicit request for that draft. Falling back to the server's "most
+        // recently updated" answer is right only when the URL says nothing.
+        const requested = readGraphIdFromUrl();
+        const known = requested !== null && result.workflows.some((w) => w.graphId === requested);
+        chooseGraphId(known ? requested : result.activeGraphId);
+      })
+      .catch((cause: unknown) => {
+        if (active) setShellError(messageOf(cause));
+      });
+    // Templates are read alongside the workflow list so the empty canvas has its options
+    // the first time it paints, not after a second round trip.
+    listWorkflowTemplates()
+      .then((result) => {
+        if (active) setWorkflowTemplates(result.templates);
+      })
+      .catch(() => {
+        if (active) setWorkflowTemplates([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // The history list and the pending-approval badge poll together: both answer "what is
+  // happening right now", and a badge that lags the list it sits next to reads as a bug.
+  useEffect(() => {
+    let active = true;
+    const poll = (): void => {
+      const graphId = activeGraphId ?? undefined;
+      Promise.all([
+        listRuns(graphId === undefined ? {} : { graphId }),
+        listPendingApprovals(graphId),
+      ])
+        .then(([page, pending]) => {
+          if (!active) return;
+          setRunHistory(page.runs);
+          setRunCursor(page.nextCursor ?? null);
+          setPendingApprovals(pending.approvals);
+        })
+        .catch((cause: unknown) => {
+          if (active) setShellError(messageOf(cause));
+        });
+    };
+    poll();
+    const timer = setInterval(poll, RUNS_POLL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [activeGraphId]);
+
+  /*
+   * The deliverables of the run on screen.
+   *
+   * Fetched when the run changes, not when the overlay opens: the top bar prints this count
+   * as a badge, so loading it lazily left the button reading "交付物 (0)" on every run that
+   * had actually produced something — the number only appeared after the operator clicked
+   * through to the list, which is the one moment they no longer need telling.
+   */
+  useEffect(() => {
+    if (selectedRunId === null) {
+      setDeliverables([]);
+      return;
+    }
+    let active = true;
+    listDeliverables(selectedRunId)
+      .then((result) => {
+        if (active) setDeliverables(result.deliverables);
+      })
+      .catch((cause: unknown) => {
+        // A failed count is not worth an error banner: the overlay reports the same failure
+        // with context, and a red bar over a badge is noise the operator cannot act on.
+        if (active) setDeliverables([]);
+        void cause;
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRunId]);
+
+  // The skill drawer's body is fetched on open, not with the palette: the palette is loaded
+  // on every page and the bodies are large.
+  useEffect(() => {
+    if (skillDrawer === null) {
+      setSkillDetail(null);
+      setSkillDetailError(null);
+      return;
+    }
+    let active = true;
+    setSkillDetailLoading(true);
+    setSkillDetailError(null);
+    getSkill(skillDrawer.skillId)
+      .then((detail) => {
+        if (active) setSkillDetail(detail);
+      })
+      .catch((cause: unknown) => {
+        if (active) setSkillDetailError(messageOf(cause));
+      })
+      .finally(() => {
+        if (active) setSkillDetailLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [skillDrawer]);
+
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;
   // A `RunView` fetched for the previous selection stays in state until the next fetch
@@ -236,6 +532,31 @@ export function App() {
   const reportError = useCallback((cause: unknown) => {
     setShellError(cause instanceof Error ? cause.message : String(cause));
   }, []);
+
+  /**
+   * Re-sync after a refused undo/redo without crying conflict.
+   *
+   * A 409 from these two routes is one of two things. `revision_conflict` means another
+   * writer moved first and the reload is the fix — that path shows the banner. The two
+   * `nothing_to_*` codes
+   * means the cursor is already at the end of its stack: nothing failed, the button was
+   * simply one step behind. Reloading still corrects `canUndo`/`canRedo` so the button
+   * disables itself, but reporting it as a conflict would tell the operator to worry about
+   * a race that did not happen.
+   */
+  const resyncAfterExhausted = useCallback(async () => {
+    try {
+      const state = await workbench.reload();
+      dispatch({
+        type: 'reset',
+        revision: state.revision,
+        canUndo: state.canUndo,
+        canRedo: state.canRedo,
+      });
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [reportError, workbench]);
 
   const reloadAfterConflict = useCallback(async () => {
     try {
@@ -250,6 +571,7 @@ export function App() {
         type: 'conflicted',
         revision: state.revision,
         canUndo: state.canUndo,
+        canRedo: state.canRedo,
         error: 'revision_conflict',
       });
     } catch (cause) {
@@ -281,6 +603,10 @@ export function App() {
           baseRevision: preview.revision,
           dryRun: true,
           label,
+          // The workflow this batch is about. Omitting it makes the server resolve "the
+          // most recently updated workflow", so a preview could describe an edit to a
+          // different draft than the one on screen.
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
         });
         const pending: PendingPreview = {
           baseRevision: preview.revision,
@@ -312,6 +638,7 @@ export function App() {
         mutations: [...preview.preview.mutations],
         baseRevision: preview.preview.baseRevision,
         label: preview.preview.label,
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
       });
       if (result.revision === undefined) {
         // A dry run that came back without a revision means the batch did not land; the
@@ -319,11 +646,26 @@ export function App() {
         dispatch({ type: 'applyFailed', error: 'the server did not commit this batch' });
         return;
       }
-      workbench.replace(result.graph, result.blackboard, result.canUndo);
+      // Fold in any drop positions the batch introduced, so a freshly-built card shows up
+      // where it was dropped rather than waiting for the next layout pass. Only ids the new
+      // graph actually contains are kept: a create whose preview was cancelled never adds
+      // its node, and its stale drop point must not leak a position for a node that is gone.
+      const dropped = pendingDropPositions.current;
+      pendingDropPositions.current = {};
+      const introduced: CanvasPositions = {};
+      for (const [id, point] of Object.entries(dropped)) {
+        if (result.graph.nodes.some((node) => node.id === id)) introduced[id] = point;
+      }
+      const settledPositions =
+        Object.keys(introduced).length === 0
+          ? undefined
+          : { ...workbench.positions, ...introduced };
+      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo, settledPositions);
       dispatch({
         type: 'applied',
         revision: result.revision,
         canUndo: result.canUndo,
+        canRedo: result.canRedo,
         diff: result.diff,
       });
     } catch (cause) {
@@ -338,22 +680,30 @@ export function App() {
   const handleUndo = useCallback(async () => {
     dispatch({ type: 'applyStarted' });
     try {
-      const result = await undoWorkbench({ baseRevision: preview.revision });
-      workbench.replace(result.graph, result.blackboard, result.canUndo);
+      const result = await undoWorkbench({
+        baseRevision: preview.revision,
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+      });
+      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
       dispatch({
         type: 'undone',
         revision: result.revision,
         canUndo: result.canUndo,
+        canRedo: result.canRedo,
         diff: result.diff,
       });
     } catch (cause) {
       if (cause instanceof ApiRequestError && cause.status === 409) {
+        if (cause.message === 'nothing_to_undo' || cause.message === 'nothing_to_redo') {
+          await resyncAfterExhausted();
+          return;
+        }
         await reloadAfterConflict();
         return;
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [preview.revision, workbench, reloadAfterConflict]);
+  }, [preview.revision, workbench, reloadAfterConflict, resyncAfterExhausted]);
 
   const handleBootstrap = useCallback(async () => {
     setBootstrapping(true);
@@ -364,34 +714,24 @@ export function App() {
         blackboard: starterBlackboard(),
         positions: STARTER_POSITIONS,
         baseRevision: 0,
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
       });
       // The reload is what makes the bootstrap authoritative: the server may normalise the
       // graph (ids, defaults), and the client's copy must be the saved one, not the one it
       // just posted.
       const state = await workbench.reload();
-      dispatch({ type: 'reset', revision: state.revision, canUndo: state.canUndo });
+      dispatch({
+        type: 'reset',
+        revision: state.revision,
+        canUndo: state.canUndo,
+        canRedo: state.canRedo,
+      });
     } catch (cause) {
       reportError(cause);
     } finally {
       setBootstrapping(false);
     }
   }, [reportError, workbench]);
-
-  const handleSave = useCallback(async () => {
-    setShellError(null);
-    try {
-      const saved = await workbench.save(preview.revision);
-      // A save is pushed onto the server's undo stack like any other edit, so Undo becomes
-      // available even though this call reports only a revision.
-      dispatch({ type: 'reset', revision: saved.revision, canUndo: true });
-    } catch (cause) {
-      if (cause instanceof ApiRequestError && cause.status === 409) {
-        await reloadAfterConflict();
-        return;
-      }
-      reportError(cause);
-    }
-  }, [preview.revision, reloadAfterConflict, reportError, workbench]);
 
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
@@ -416,7 +756,7 @@ export function App() {
       try {
         const started = await startRun(acknowledgeWarnings ? { acknowledgeWarnings: true } : {});
         setSelectedRunId(started.runId);
-        setRuns(await listRuns());
+        setRuns((await listRuns()).runs);
         setRunGate(null);
       } catch (cause) {
         reportError(cause);
@@ -427,6 +767,58 @@ export function App() {
     [graph, reportError],
   );
 
+  /**
+   * The layout flush a card drag ends with.
+   *
+   * Positions used to live only in memory: `setPositions` marked the draft dirty and
+   * nothing ever wrote it, so every drag was lost on refresh while the rest of the draft
+   * survived. Writing it is not a graph edit, though — it must not enter the undo stack
+   * (the plan is explicit that a drag must not cost a press of Undo), and it must not
+   * touch the preview machine, because that machine's revision belongs to graph edits.
+   *
+   * So it posts `pushUndo: false` and adopts the revision the server hands back, keeping
+   * the preview machine's number in step without opening or cancelling any preview. A 409
+   * means a graph edit landed while the drag was settling; the reload that follows is the
+   * correct response, and the drag itself is re-derivable by dragging again.
+   */
+  const flushPositions = useCallback(
+    async (positions: CanvasPositions) => {
+      const graph = workbench.graph;
+      const blackboard = workbench.blackboard;
+      if (graph === null || blackboard === null) return;
+      try {
+        const saved = await saveWorkbench({
+          graph,
+          blackboard,
+          positions,
+          baseRevision: preview.revision,
+          pushUndo: false,
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        });
+        dispatch({ type: 'reset', revision: saved.revision, canUndo: preview.canUndo, canRedo: saved.canRedo });
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        // A failed layout flush is not worth an error banner: the card is still where the
+        // operator dropped it, and the next drag retries.
+      }
+    },
+    [preview.revision, preview.canUndo, reloadAfterConflict, workbench.blackboard, workbench.graph],
+  );
+
+  const handlePositionsChange = useCallback(
+    (positions: CanvasPositions) => {
+      workbench.setPositions(positions);
+      if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
+      positionsTimer.current = setTimeout(() => {
+        void flushPositions(positions);
+      }, POSITIONS_DEBOUNCE_MS);
+    },
+    [flushPositions, workbench],
+  );
+
   const handleTidy = useCallback(async () => {
     if (graph === null) return;
     setTidying(true);
@@ -434,13 +826,18 @@ export function App() {
     try {
       // ELK lays out the *whole* graph, so overlaps are relaxed after it, not before: the
       // relaxation pass exists for cards whose real height exceeds the box ELK was given.
-      workbench.setPositions(relaxOverlaps(await layoutGraph(graph)));
+      //
+      // Routed through the same flush as a drag rather than `setPositions` alone: Tidy Up is
+      // the *largest* layout change the operator can make, and writing it only to memory
+      // meant the one gesture most worth keeping was the one guaranteed to be lost on
+      // refresh.
+      handlePositionsChange(relaxOverlaps(await layoutGraph(graph)));
     } catch (cause) {
       reportError(cause);
     } finally {
       setTidying(false);
     }
-  }, [graph, reportError, workbench]);
+  }, [graph, handlePositionsChange, reportError]);
 
   const withNode = useCallback(
     async (nodeId: string, action: (targetRunId: string, targetNodeId: string) => Promise<void>) => {
@@ -475,30 +872,40 @@ export function App() {
             ? {}
             : { revisionInstruction: submission.revisionInstruction }),
         });
+        // The decision changes the run's own view — the checkpoint stops waiting, the
+        // rejected candidate gains its pruned reason — so the cards must re-read it. Without
+        // this the card kept saying "待拍板" for a decision the server had already applied.
+        refreshRun();
       } catch (cause) {
         setDecisionError(messageOf(cause));
       } finally {
         setDecisionPending(false);
       }
     },
-    [runId],
+    [runId, refreshRun],
   );
 
   const handleCardDecision = useCallback(
     (nodeId: string, decision: ApprovalDecision, options: DecisionOptions) => {
       const attempt = run?.nodes.find((node) => node.nodeId === nodeId)?.attempt ?? 0;
-      void sendDecision({
-        nodeId,
-        attempt,
-        decision,
-        idempotencyKey: options.idempotencyKey,
-        ...(options.selectedBranchNodeId === undefined
-          ? {}
-          : { selectedBranchNodeId: options.selectedBranchNodeId }),
-        ...(options.revisionInstruction === undefined
-          ? {}
-          : { revisionInstruction: options.revisionInstruction }),
-      });
+      // Approval releases the node to its downstream consumer, so it must not overtake a
+      // manual version still being written for that same node.
+      const pending = pendingWrites.current[nodeId];
+      void (async () => {
+        if (pending !== undefined) await pending;
+        await sendDecision({
+          nodeId,
+          attempt,
+          decision,
+          idempotencyKey: options.idempotencyKey,
+          ...(options.selectedBranchNodeId === undefined
+            ? {}
+            : { selectedBranchNodeId: options.selectedBranchNodeId }),
+          ...(options.revisionInstruction === undefined
+            ? {}
+            : { revisionInstruction: options.revisionInstruction }),
+        });
+      })();
     },
     [run, sendDecision],
   );
@@ -516,6 +923,48 @@ export function App() {
     [propose],
   );
 
+  /**
+   * A drag off a card onto empty canvas: build the opposite card and wire it.
+   *
+   * The add and the connect go in one batch because either alone leaves an illegal graph —
+   * a step with no upstream, or an edge to a node the server has never seen — and the batch
+   * is validated as a whole.
+   *
+   * The drop point is held in a ref rather than written now: no node exists until the
+   * operator applies the diff, so recording a position up front would leave a stray entry
+   * behind if they cancel. `applyPreview` writes it once the graph actually contains the
+   * node, which is the first moment a position can mean anything.
+   */
+  const handleCreateNodeFromDrop = useCallback(
+    (
+      sourceNodeId: string,
+      direction: NodeCreationDirection,
+      dropPosition: { x: number; y: number },
+      choice: NodeCreationChoice,
+    ) => {
+      const current = workbench.graph;
+      if (current === null) return;
+      const newId =
+        direction === 'artifact_to_step'
+          ? `step-${crypto.randomUUID()}`
+          : `artifact-${crypto.randomUUID()}`;
+      let mutations: GraphMutation[];
+      if (choice.kind === 'skill') {
+        mutations = buildStepFromSkill(choice.skill, { stepId: newId, artifactNodeId: sourceNodeId });
+      } else {
+        const source = current.nodes.find((node) => node.id === sourceNodeId);
+        if (source === undefined || source.nodeType !== 'step') return;
+        mutations = buildArtifactFromStep(source, choice.media, newId);
+      }
+      pendingDropPositions.current[newId] = dropPosition;
+      void propose(
+        mutations,
+        `create ${direction === 'artifact_to_step' ? 'step' : 'artifact'} from ${sourceNodeId}`,
+      );
+    },
+    [propose, workbench.graph],
+  );
+
   const handleLoadPreview = useCallback(
     (nodeId: string) => {
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
@@ -527,6 +976,538 @@ export function App() {
         });
     },
     [run],
+  );
+
+  /**
+   * Re-run one node, at the scope the operator asked for.
+   *
+   * `single` and `downstream` are separate intents, so they are separate calls: the card's
+   * "单跑" recomputes only that node and leaves its dependants showing stale results (which
+   * the canvas marks), while "重跑下游" continues through them.
+   */
+  const handleRerun = useCallback(
+    async (nodeId: string, scope: 'single' | 'downstream') => {
+      if (runId === null) return;
+      try {
+        await rerunNode(runId, nodeId, { scope });
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [reportError, runId],
+  );
+
+  /** Stop the whole run: every live job, plus the orchestration itself. */
+  const handleStopRun = useCallback(async () => {
+    if (runId === null) return;
+    try {
+      await abortRun(runId);
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [reportError, runId]);
+
+  /**
+   * Redo the batch the server just undid.
+   *
+   * The undo stack is a cursor on the server (`undo_seq`), so redo is its own call rather
+   * than a client-side replay: the client never held the undone state to begin with.
+   */
+  const handleRedo = useCallback(async () => {
+    try {
+      const state = await redoWorkbench({
+        baseRevision: preview.revision,
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+      });
+      workbench.replace(state.graph, state.blackboard, state.canUndo, state.canRedo);
+      dispatch({
+        type: 'reset',
+        revision: state.revision,
+        canUndo: state.canUndo,
+        canRedo: state.canRedo,
+      });
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.status === 409) {
+        if (cause.message === 'nothing_to_undo' || cause.message === 'nothing_to_redo') {
+          await resyncAfterExhausted();
+          return;
+        }
+        await reloadAfterConflict();
+        return;
+      }
+      reportError(cause);
+    }
+  }, [preview.revision, reloadAfterConflict, reportError, resyncAfterExhausted, workbench]);
+
+  /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
+  const switchWorkflow = useCallback(
+    async (graphId: string) => {
+      chooseGraphId(graphId);
+      setSelectedRunId(null);
+      setSelectedNodeId(null);
+      setTraceNodeId(null);
+      try {
+        await workbench.reload();
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [reportError, workbench],
+  );
+
+  const refreshWorkflows = useCallback(async () => {
+    const result = await listWorkflows();
+    setWorkflows(result.workflows);
+    return result;
+  }, []);
+
+  const handleCreateWorkflow = useCallback(async () => {
+    setBootstrapping(true);
+    try {
+      const created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
+      await refreshWorkflows();
+      chooseGraphId(created.workflow.graphId);
+      await workbench.reload();
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      setBootstrapping(false);
+    }
+  }, [refreshWorkflows, reportError, workbench]);
+
+  const handleRenameWorkflow = useCallback(
+    async (graphId: string, name: string) => {
+      try {
+        const result = await renameWorkflow(graphId, name);
+        setWorkflows(result.workflows);
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [reportError],
+  );
+
+  const handleDeleteWorkflow = useCallback(
+    async (graphId: string) => {
+      try {
+        const result = await deleteWorkflow(graphId);
+        setWorkflows(result.workflows);
+        if (result.activeGraphId !== null && result.activeGraphId !== activeGraphId) {
+          chooseGraphId(result.activeGraphId);
+          await workbench.reload();
+        }
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [activeGraphId, reportError, workbench],
+  );
+
+  /** Ask the agent for a starting graph, then land on it. */
+  const handleCreateFromPrompt = useCallback(
+    async (instruction: string) => {
+      setBootstrapping(true);
+      try {
+        const created = await createWorkflow({
+          name: instruction.slice(0, 24),
+          seed: 'agent',
+          instruction,
+        });
+        await refreshWorkflows();
+        chooseGraphId(created.workflow.graphId);
+        await workbench.reload();
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setBootstrapping(false);
+      }
+    },
+    [refreshWorkflows, reportError, workbench],
+  );
+
+  const handleCreateBlank = useCallback(async () => {
+    await handleCreateWorkflow();
+  }, [handleCreateWorkflow]);
+
+  /** Instantiate a ready-made pipeline, then land on it. */
+  const handleCreateFromTemplate = useCallback(
+    async (templateId: string, name: string) => {
+      setBootstrapping(true);
+      try {
+        const created = await createWorkflow({ name, seed: 'template', templateId });
+        await refreshWorkflows();
+        chooseGraphId(created.workflow.graphId);
+        await workbench.reload();
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setBootstrapping(false);
+      }
+    },
+    [refreshWorkflows, reportError, workbench],
+  );
+
+  /**
+   * Upload a reference file and name it in the shared material.
+   *
+   * Bytes go to the signed target and only the resulting URI is recorded, so the blackboard
+   * stays a small JSON document no matter how large the file is.
+   */
+  const handleUploadReference = useCallback(
+    async (file: File) => {
+      try {
+        const target = await createUploadTarget({
+          fileName: file.name,
+          contentType: file.type === '' ? 'application/octet-stream' : file.type,
+        });
+        await fetch(target.uploadUrl, {
+          method: 'PUT',
+          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
+          body: file,
+        });
+        const base: BlackboardSnapshot = blackboard ?? {
+          entries: {},
+          assetUris: {},
+          version: 0,
+          contentHash: '',
+        };
+        const next: BlackboardSnapshot = {
+          ...base,
+          assetUris: { ...base.assetUris, [file.name]: target.storageUri },
+        };
+        workbench.setBlackboard(next);
+        await propose(
+          [{ kind: 'setBlackboard', entries: next.entries, assetUris: next.assetUris }],
+          '上传参考素材',
+        );
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [blackboard, propose, reportError, workbench],
+  );
+
+  const handleUploadSharedAsset = useCallback(() => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (file !== undefined) void handleUploadReference(file);
+    };
+    input.click();
+  }, [handleUploadReference]);
+
+  const handleSaveSettings = useCallback(
+    async (role: ProviderRole, draft: SettingsDraft) => {
+      setSettingsBusy(true);
+      setSettingsError(null);
+      try {
+        const saved = await saveSettings({
+          role,
+          protocol: draft.protocol,
+          baseUrl: draft.baseUrl,
+          defaultModel: draft.defaultModel,
+          ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
+          inheritAgent: draft.inheritAgent,
+          advancedParams: draft.advancedParams,
+        });
+        setSettings(saved.settings);
+      } catch (cause) {
+        setSettingsError(messageOf(cause));
+      } finally {
+        setSettingsBusy(false);
+      }
+    },
+    [],
+  );
+
+  /**
+   * Save every slot the dialog is holding, then close it.
+   *
+   * A slot the operator never touched still gets written: it carries the values the dialog
+   * loaded, so the write is a no-op on the server's side but keeps one code path instead of
+   * a dirty-tracking scheme. An empty slot is skipped — writing an empty base URL would
+   * fail validation for a channel the operator deliberately left unconfigured.
+   */
+  const handleSaveAllSettings = useCallback(
+    async (drafts: Record<ProviderRole, SettingsDraft>) => {
+      setSettingsBusy(true);
+      setSettingsError(null);
+      try {
+        let saved = settings;
+        for (const role of ['agent', 'fast_text', 'image'] as const) {
+          const draft = drafts[role];
+          if (draft.baseUrl.trim() === '' || draft.defaultModel.trim() === '') continue;
+          saved = (
+            await saveSettings({
+              role,
+              protocol: draft.protocol,
+              baseUrl: draft.baseUrl,
+              defaultModel: draft.defaultModel,
+              ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
+              inheritAgent: draft.inheritAgent,
+              advancedParams: draft.advancedParams,
+            })
+          ).settings;
+        }
+        setSettings(saved);
+        setSettingsOpen(false);
+      } catch (cause) {
+        setSettingsError(messageOf(cause));
+      } finally {
+        setSettingsBusy(false);
+      }
+    },
+    [settings],
+  );
+
+  const handleTestSettings = useCallback(async (role: ProviderRole, draft: SettingsDraft) => {
+    setTestState((current) => ({ ...current, [role]: { busy: true } }));
+    try {
+      // The draft, not the saved row: the button sits under the fields it is testing.
+      const result = await testSettings(role, {
+        protocol: draft.protocol,
+        baseUrl: draft.baseUrl,
+        defaultModel: draft.defaultModel,
+        ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
+        advancedParams: draft.advancedParams,
+      });
+      setTestState((current) => ({
+        ...current,
+        [role]: { busy: false, ok: result.ok, message: result.message },
+      }));
+    } catch (cause) {
+      setTestState((current) => ({
+        ...current,
+        [role]: { busy: false, ok: false, message: messageOf(cause) },
+      }));
+    }
+  }, []);
+
+  /**
+   * Replace an artifact with a local file.
+   *
+   * Upload first, then name the URI: the control plane never buffers an image inside a JSON
+   * request, and the artifact row keeps pointing at storage rather than at a blob.
+   */
+  const handleReplaceArtifact = useCallback(
+    (nodeId: string, file: File): Promise<void> => {
+      const write = (async () => {
+      const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
+      if (artifactId === undefined) return;
+      try {
+        const target = await createUploadTarget({
+          fileName: file.name,
+          contentType: file.type === '' ? 'application/octet-stream' : file.type,
+        });
+        await fetch(target.uploadUrl, {
+          method: 'PUT',
+          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
+          body: file,
+        });
+        await saveArtifactVersion(artifactId, {
+          storageUri: target.storageUri,
+          type: 'image',
+          summary: file.name,
+          sizeBytes: file.size,
+          mimeType: file.type === '' ? 'application/octet-stream' : file.type,
+        });
+        setPreviews((current) => {
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        handleLoadPreview(nodeId);
+        // The replacement changes which row the node resolves to, and that row is what the
+        // review modal reads its state from. Refreshing only the preview left the modal on
+        // "采纳当前方案并放行" with no 恢复 AI 原图 button even though the manual row was
+        // already stored: the picture had changed and the panel still said nothing had.
+        refreshRun();
+      } catch (cause) {
+        reportError(cause);
+      }
+      })();
+      pendingWrites.current[nodeId] = write;
+      void write.finally(() => {
+        if (pendingWrites.current[nodeId] === write) delete pendingWrites.current[nodeId];
+      });
+      return write;
+    },
+    [handleLoadPreview, refreshRun, reportError, run],
+  );
+
+  /**
+   * Drop the manual row so the AI original is what downstream sees again.
+   *
+   * Tracked like the other two writes: "恢复 AI 原图" is often followed at once by an
+   * approval, and releasing the node before the manual row is gone would hand downstream the
+   * very version the operator just discarded.
+   */
+  const handleRestoreArtifact = useCallback(
+    (nodeId: string): Promise<void> => {
+      const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
+      if (artifactId === undefined) return Promise.resolve();
+      const write = (async () => {
+      try {
+        await restoreArtifactVersion(artifactId);
+        setPreviews((current) => {
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        handleLoadPreview(nodeId);
+        // Same reason as the replace path: restoring deletes the manual row, and the modal's
+        // "manual" flag and primary button are derived from the run view that row lives in.
+        refreshRun();
+      } catch (cause) {
+        reportError(cause);
+      }
+      })();
+      pendingWrites.current[nodeId] = write;
+      void write.finally(() => {
+        if (pendingWrites.current[nodeId] === write) delete pendingWrites.current[nodeId];
+      });
+      return write;
+    },
+    [handleLoadPreview, refreshRun, reportError, run],
+  );
+
+  /**
+   * Persist the text review's edited body as this artifact's manual version.
+   *
+   * Same three steps as `handleReplaceArtifact` — upload the bytes, name the URI, then
+   * re-read the preview — because a text body is still bytes and the control plane must not
+   * buffer it inside JSON. The body saved is the one the modal last reported through
+   * `onChange`; a save that fires without any edit has nothing to write and returns.
+   */
+  const handleSaveArtifactText = useCallback(
+    (nodeId: string): Promise<void> => {
+      const text = textDrafts.current[nodeId];
+      if (text === undefined) return Promise.resolve();
+      const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
+      if (artifactId === undefined) return Promise.resolve();
+      const write = (async () => {
+      try {
+        const bytes = new TextEncoder().encode(text);
+        const target = await createUploadTarget({
+          fileName: `${nodeId}.md`,
+          contentType: 'text/markdown',
+        });
+        await fetch(target.uploadUrl, {
+          method: 'PUT',
+          headers: { 'content-type': 'text/markdown' },
+          body: bytes,
+        });
+        await saveArtifactVersion(artifactId, {
+          storageUri: target.storageUri,
+          type: 'markdown',
+          summary: text.split('\n')[0]?.slice(0, 80) ?? '',
+          sizeBytes: bytes.byteLength,
+          mimeType: 'text/markdown',
+        });
+        delete textDrafts.current[nodeId];
+        setPreviews((current) => {
+          const next = { ...current };
+          delete next[nodeId];
+          return next;
+        });
+        handleLoadPreview(nodeId);
+      } catch (cause) {
+        reportError(cause);
+      }
+      })();
+      pendingWrites.current[nodeId] = write;
+      void write.finally(() => {
+        if (pendingWrites.current[nodeId] === write) delete pendingWrites.current[nodeId];
+      });
+      return write;
+    },
+    [handleLoadPreview, reportError, run],
+  );
+
+  const openReview = useCallback(
+    (nodeId: string) => {
+      setReviewNodeId(nodeId);
+      handleLoadPreview(nodeId);
+    },
+    [handleLoadPreview],
+  );
+
+  const handleDownloadZip = useCallback(async () => {
+    if (runId === null) return;
+    // Fetched with the operator token and saved from a blob. A plain `open(url)` would be a
+    // fresh top-level navigation, which carries no `Authorization` header — the route would
+    // answer 401 and the operator would get an error page instead of a file.
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/deliverables.zip`, {
+        headers: { authorization: `Bearer ${operatorToken()}` },
+      });
+      if (!response.ok) throw new Error(`下载失败（HTTP ${String(response.status)}）`);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `deliverables-${runId.slice(0, 8)}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setShellError(error instanceof Error ? error.message : String(error));
+    }
+  }, [runId]);
+
+  const focusNextApproval = useCallback(() => {
+    const next = pendingApprovals[0];
+    if (next === undefined) return;
+    if (next.runId !== selectedRunId) setSelectedRunId(next.runId);
+    setSelectedNodeId(next.artifactNodeId);
+  }, [pendingApprovals, selectedRunId]);
+
+  const loadMoreRuns = useCallback(async () => {
+    if (runCursor === null) return;
+    try {
+      const page = await listRuns({
+        ...(activeGraphId === null ? {} : { graphId: activeGraphId }),
+        cursor: runCursor,
+      });
+      setRunHistory((current) => [...current, ...page.runs]);
+      setRunCursor(page.nextCursor ?? null);
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [activeGraphId, reportError, runCursor]);
+
+  const handleEditSourceInput = useCallback(
+    (nodeId: string, input: { value?: unknown; assetUri?: string }) => {
+      void propose([{ kind: 'setSourceInput', nodeId, ...input }], `entry ${nodeId}`);
+    },
+    [propose],
+  );
+
+  /**
+   * Store a dragged file as an entry's input.
+   *
+   * The bytes go through the same signed upload target a replaced artifact uses, and only
+   * the resulting `sl://` URI is written to the node — the graph must stay small enough to
+   * hash and diff, so it never carries content.
+   */
+  const handleUploadSourceAsset = useCallback(
+    async (nodeId: string, file: File) => {
+      const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+      try {
+        const target = await createUploadTarget({ fileName: file.name, contentType });
+        await fetch(target.uploadUrl, {
+          method: 'PUT',
+          headers: { 'content-type': contentType },
+          body: file,
+        });
+        await propose([{ kind: 'setSourceInput', nodeId, assetUri: target.storageUri }], `entry ${nodeId}`);
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [propose, reportError],
   );
 
   const handleEditArtifactType = useCallback(
@@ -567,6 +1548,9 @@ export function App() {
           instruction,
           baseRevision: preview.revision,
           ...(runId === null ? {} : { runId }),
+          // The agent reads the draft it is proposing changes to, so it has to know which
+          // workflow that is. Without it the proposal describes another graph.
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
         });
         setAgentReply(reply);
         // A runtime reply is a steering instruction, not a draft edit: it must never be
@@ -645,12 +1629,7 @@ export function App() {
     return highlightFromDiff(diff, graph);
   }, [preview.preview, preview.lastDiff, graph]);
 
-  const diagnostics = preview.preview?.diagnostics ?? [];
-
-  const drawerNode =
-    graph === null || drawer === null
-      ? undefined
-      : graph.nodes.find((node) => node.id === drawer.nodeId && node.nodeType === 'step');
+  const previewDiagnostics = preview.preview?.diagnostics ?? [];
 
   const agentNode =
     graph === null || agentNodeId === null
@@ -670,319 +1649,469 @@ export function App() {
       ? undefined
       : graph.nodes.find((node) => node.id === selectedNodeId);
 
+  /* ---- derived values the shell's chrome reads ---- */
+
+  /*
+   * The validation split the top bar's summary badge counts.
+   *
+   * `validateTypes` answers one list; the split by `state` is the *presentation* of it, and
+   * it lives here so the badge, the run gate and the diff preview all count the same way.
+   * `incompatible` is the run-blocking state; `warning` is advisory.
+   */
+  const diagnostics = useMemo(() => (graph === null ? [] : validateTypes(graph)), [graph]);
+  const errors = useMemo(
+    () => diagnostics.filter((entry) => entry.state === 'incompatible'),
+    [diagnostics],
+  );
+  const warnings = useMemo(
+    () => diagnostics.filter((entry) => entry.state === 'warning'),
+    [diagnostics],
+  );
+
+  /**
+   * The broken edge the warning overlay is describing.
+   *
+   * `analyzeLinking` is keyed by the node the operator touched, and a card can sit on
+   * several edges, so the panel shows the first broken link whose node is this card. The
+   * repairs it carries are the same objects `linkingMutation` consumes, which is what keeps
+   * the button and the mutation from drifting apart.
+   */
+  const openEdgeWarning: BrokenLink | null = useMemo(() => {
+    if (graph === null || edgeWarningNodeId === null) return null;
+    const report = analyzeLinking(graph, edgeWarningNodeId);
+    return (
+      report.broken.find(
+        (link) =>
+          link.artifactNodeId === edgeWarningNodeId || link.stepNodeId === edgeWarningNodeId,
+      ) ?? null
+    );
+  }, [graph, edgeWarningNodeId]);
+
+  const workflowName =
+    workflows.find((workflow) => workflow.graphId === activeGraphId)?.name ??
+    '未命名工作流';
+
+  /** The step the inspector describes: a selected step card, and only a step. */
+  const selectedStep: StepNode | undefined =
+    graph === null || selectedNodeId === null
+      ? undefined
+      : (graph.nodes.find(
+          (node): node is StepNode => node.id === selectedNodeId && node.nodeType === 'step',
+        ) ?? undefined);
+
+  /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
+  const isBlankGraph = graph !== null && graph.nodes.length === 0;
+
+  const zoomPercent = Math.round(zoom * 100);
+
   if (workbench.loading) {
-    return <main className="slc-app slc-app--loading">Loading workbench…</main>;
+    return (
+      <main className="flex h-full w-full items-center justify-center bg-canvas-bg">
+        <div className="flex flex-col items-center gap-2">
+          <span className="h-5 w-5 animate-spin rounded-full border-2 border-border border-t-accent" />
+          <span className="font-body-sm text-body-sm text-text-secondary">正在读取画布…</span>
+        </div>
+      </main>
+    );
   }
 
+  /*
+   * A workspace with no draft at all.
+   *
+   * Distinct from the empty canvas below: this one has no graph document to edit, so there
+   * is nothing to draw and no shared material to name. The single action seeds the starter
+   * pipeline, because an operator who has never used this needs an example more than a
+   * blank grid.
+   */
   if (workbench.missing) {
     return (
-      <main className="slc-app slc-app--empty">
-        <h1>No draft yet</h1>
-        <p>
-          This workspace has never been saved, so there is no graph to show. Start from the
-          Xiaohongshu card pipeline — brief → note → cover — and edit it from there.
-        </p>
-        <button
-          type="button"
-          className="slc-toolbar__primary"
-          onClick={() => void handleBootstrap()}
-          disabled={bootstrapping}
-        >
-          {bootstrapping ? 'Creating…' : 'Create the starter draft'}
-        </button>
-        {shellError === null ? null : <p className="slc-banner slc-banner--error">{shellError}</p>}
+      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
+          <h1 className="font-headline-sm text-headline-sm text-text-primary">还没有任何工作流</h1>
+          <p className="mt-1.5 font-body-md text-body-md leading-relaxed text-text-secondary">
+            这个工作区还没保存过草稿。可以从一条小红书图文流水线开始——选题、正文、封面——再在上面改。
+          </p>
+          <button
+            type="button"
+            className="mt-space-md flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+            onClick={() => void handleBootstrap()}
+            disabled={bootstrapping}
+          >
+            <Icon name="auto_awesome" size={15} />
+            <span>{bootstrapping ? '创建中…' : '创建示例工作流'}</span>
+          </button>
+          {shellError === null ? null : (
+            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+              {shellError}
+            </p>
+          )}
+        </div>
       </main>
     );
   }
 
   if (graph === null || blackboard === null) {
     return (
-      <main className="slc-app slc-app--error">
-        <h1>Workbench unavailable</h1>
-        <p>{workbench.error ?? 'the server returned no workbench state'}</p>
-        <button type="button" onClick={() => void workbench.reload()}>
-          Retry
-        </button>
+      <main className="flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
+          <div className="flex items-center gap-1.5">
+            <Icon name="error" size={18} className="text-danger" />
+            <h1 className="font-title-md text-title-md text-text-primary">画布打不开</h1>
+          </div>
+          <p className="mt-1.5 font-body-sm text-body-sm leading-relaxed text-text-secondary">
+            {workbench.error ?? '服务端没有返回工作台状态。'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void workbench.reload()}
+            className="mt-space-md h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+          >
+            重试
+          </button>
+        </div>
       </main>
     );
   }
 
+  // The design's badge reads `Run #14 · 10:28 · 待拍板`; a truncated UUID is the debugging
+  // token the plan bars from the top bar. Both call sites share one formatter so the top
+  // bar and the deliverables overlay can never disagree about which run is on screen.
+  const runLabel = (value: RunView | null): string =>
+    value === null ? '未运行' : formatRunLabel(value, RUN_STATUS_LABELS);
+
   const busy = preview.status !== 'idle';
+  const runAllowed = graph !== null && canRun(graph) && errors.length === 0;
 
   return (
-    <main className="slc-app">
-      <header className="slc-toolbar">
-        <h1 className="slc-toolbar__title">SecondLoop</h1>
+    // `relative` is load-bearing: the step drawer and the trace panel anchor to this box,
+    // and without it they resolve against the window and slide up under the top bar.
+    <main className="relative flex h-full w-full flex-col overflow-hidden bg-canvas-bg">
+      <TopBar
+        workflowName={workflowName}
+        runLabel={runLabel(run)}
+        runTone={
+          run === null
+            ? 'idle'
+            : run.status === 'failed'
+              ? 'failed'
+              : run.status === 'waiting_approval'
+                ? 'waiting'
+                : run.status === 'running'
+                  ? 'busy'
+                  : 'idle'
+        }
+        warnings={warnings.length}
+        errors={errors.length}
+        pendingApprovals={pendingApprovals.length}
+        deliverableCount={deliverables.length}
+        canRun={runAllowed}
+        isRunning={run?.status === 'running'}
+        isDark={theme.isDark}
+        onOpenWorkflowMenu={() => setWorkflowMenuOpen((open) => !open)}
+        onOpenRunMenu={() => setRunMenuOpen((open) => !open)}
+        onRun={() => void handleStartRun(false)}
+        onStop={() => void handleStopRun()}
+        onFocusApprovals={focusNextApproval}
+        onTidy={() => void handleTidy()}
+        onUndo={() => void handleUndo()}
+        onRedo={() => void handleRedo()}
+        canUndo={preview.canUndo}
+        canRedo={preview.canRedo}
+        onOpenDeliverables={() => setDeliverablesOpen(true)}
+        onToggleTheme={theme.toggle}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
-        <button
-          type="button"
-          className="slc-toolbar__primary"
-          onClick={() => void handleStartRun(false)}
-          disabled={starting}
-        >
-          {starting ? 'Starting…' : 'Start run'}
-        </button>
+      <DraftIsolationBanner
+        frozenRevision={run?.graphVersion ?? 0}
+        drifted={run !== null && run.graphVersion < preview.revision}
+      />
 
-        <button type="button" onClick={() => void handleTidy()} disabled={tidying}>
-          {tidying ? 'Tidying…' : 'Tidy up'}
-        </button>
+      <div className="relative flex min-h-0 flex-1">
+        <SharedSettingsRail
+          blackboard={blackboard}
+          onChange={handleBlackboardChange}
+          count={Object.keys(blackboard.entries).length + Object.keys(blackboard.assetUris).length}
+          expanded={railOpen}
+          onToggle={() => setRailOpen((open) => !open)}
+          onUpload={() => void handleUploadSharedAsset()}
+        />
 
-        <button type="button" onClick={() => void handleSave()} disabled={workbench.dirty === false}>
-          {workbench.dirty ? 'Save draft *' : 'Save draft'}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void handleUndo()}
-          disabled={!preview.canUndo || busy}
-          title="Undo the last batch the server committed"
-        >
-          Undo
-        </button>
-
-        <label className="slc-toolbar__runs">
-          <span>Run</span>
-          <select
-            value={selectedRunId ?? ''}
-            onChange={(event) => {
-              setSelectedRunId(event.target.value === '' ? null : event.target.value);
-              setSelectedNodeId(null);
-              setTraceNodeId(null);
-            }}
-          >
-            <option value="">none</option>
-            {runs.map((candidate) => (
-              <option key={candidate.runId} value={candidate.runId}>
-                {candidate.runId} · {candidate.status}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <span className={`slc-badge slc-badge--${run?.status ?? 'idle'}`}>
-          {run === null ? 'no run' : run.status}
-        </span>
-
-        <span
-          className={`slc-badge slc-badge--${
-            selectedRunId === null ? 'idle' : stream.connected ? 'live' : 'reconnecting'
-          }`}
-        >
-          {selectedRunId === null
-            ? 'no stream'
-            : stream.connected
-              ? `live · seq ${String(stream.lastSeq)}`
-              : 'reconnecting'}
-        </span>
-
-        <span className="slc-toolbar__rev">rev {preview.revision}</span>
-      </header>
-
-      {preview.lastDiff === null || preview.preview !== null ? null : (
-        <p className="slc-banner slc-banner--info">
-          Highlighting what the last batch changed.{' '}
-          <button type="button" onClick={() => dispatch({ type: 'dismissDiff' })}>
-            Clear
-          </button>
-        </p>
-      )}
-      {preview.conflict === null ? null : (
-        <p className="slc-banner slc-banner--warn">
-          This draft moved on the server. Reloaded the newer revision; re-apply your edit.
-        </p>
-      )}
-      {workbench.error === null ? null : (
-        <p className="slc-banner slc-banner--error">{workbench.error}</p>
-      )}
-      {shellError === null ? null : <p className="slc-banner slc-banner--error">{shellError}</p>}
-      {stream.error === null ? null : <p className="slc-banner slc-banner--warn">{stream.error}</p>}
-      {preview.error === null ? null : <p className="slc-banner slc-banner--error">{preview.error}</p>}
-      {skillsError === null ? null : <p className="slc-banner slc-banner--warn">{skillsError}</p>}
-
-      {runGate === null ? null : (
-        <div
-          className={`slc-gate slc-gate--${runGate.kind}`}
-          role="alertdialog"
-          aria-label="Run gate"
-        >
-          <h2>
-            {runGate.kind === 'blocked'
-              ? 'This graph cannot run yet'
-              : 'This graph will run with warnings'}
-          </h2>
-          <ul>
-            {runGate.reasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-          <div className="slc-gate__actions">
-            {runGate.kind === 'warn' ? (
-              <button type="button" onClick={() => void handleStartRun(true)} disabled={starting}>
-                Run anyway
-              </button>
-            ) : (
-              // No override on a hard block: the fix is on the canvas, so the dialog points
-              // there and closes rather than offering a request the server will refuse.
-              <button
-                type="button"
-                onClick={() => {
-                  setRunGate(null);
-                  setSelectedNodeId(graph.nodes[0]?.id ?? null);
+        <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
+          {workflowMenuOpen ? (
+            <div className="absolute left-3 top-3 z-50">
+              <WorkflowMenu
+                workflows={workflows}
+                activeGraphId={activeGraphId}
+                onSelect={(graphId) => {
+                  setWorkflowMenuOpen(false);
+                  void switchWorkflow(graphId);
                 }}
-              >
-                Show me on the canvas
-              </button>
-            )}
-            <button type="button" onClick={() => setRunGate(null)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
+                onCreate={() => {
+                  setWorkflowMenuOpen(false);
+                  void handleCreateWorkflow();
+                }}
+                onRename={(graphId, name) => void handleRenameWorkflow(graphId, name)}
+                onDelete={(graphId) => void handleDeleteWorkflow(graphId)}
+                onClose={() => setWorkflowMenuOpen(false)}
+              />
+            </div>
+          ) : null}
+          {runMenuOpen ? (
+            <div className="absolute right-3 top-3 z-50">
+              <RunHistoryMenu
+                runs={runHistory}
+                activeRunId={selectedRunId}
+                onSelect={(runId) => {
+                  setRunMenuOpen(false);
+                  setSelectedRunId(runId);
+                  setSelectedNodeId(null);
+                  setTraceNodeId(null);
+                }}
+                onLoadMore={() => void loadMoreRuns()}
+                hasMore={runCursor !== null}
+                onClose={() => setRunMenuOpen(false)}
+              />
+            </div>
+          ) : null}
 
-      <div className="slc-layout">
-        <section className="slc-layout__canvas" aria-label="Graph canvas">
-          <Canvas
-            graph={graph}
-            positions={workbench.positions}
-            run={run}
-            events={stream.events}
-            previews={previews}
-            previewErrors={previewErrors}
-            selectedNodeId={selectedNodeId}
-            highlight={highlight}
-            diagnostics={diagnostics}
-            onPositionsChange={(positions: CanvasPositions) => workbench.setPositions(positions)}
-            onConnectEdge={handleConnectEdge}
-            onSelectNode={setSelectedNodeId}
-            onRerun={(nodeId) => void withNode(nodeId, rerunNode)}
-            onAbort={(nodeId) => void withNode(nodeId, abortNode)}
-            onSteer={(nodeId, instruction) =>
-              void withNode(nodeId, (targetRunId, targetNodeId) =>
-                steerNode(targetRunId, targetNodeId, { instruction }),
-              )
-            }
-            onDecision={handleCardDecision}
-            onOpenTrace={setTraceNodeId}
-            onOpenConfig={(nodeId) => setDrawer({ nodeId, mode: 'config' })}
-            onOpenAgent={setAgentNodeId}
-            onEditArtifactType={handleEditArtifactType}
-            onLoadPreview={handleLoadPreview}
-            onError={(error) => setShellError(error.message)}
-          />
-          <MetaAgentComposer
-            messages={agentMessages}
-            onSubmit={(text) => void handleGraphAgentSubmit(text)}
-            pending={agentPending}
-            disabled={starting}
-          />
-        </section>
-
-        <aside className="slc-layout__side">
-          <BlackboardPanel
-            blackboard={blackboard}
-            onChange={handleBlackboardChange}
-            dirty={workbench.dirty}
-          />
-
-          <ApprovalPanel
-            run={run}
-            activeNodeId={selectedNodeId}
-            streams={streams}
-            pending={decisionPending}
-            error={decisionError}
-            onSelectNode={setSelectedNodeId}
-            onSubmit={(submission) => void sendDecision(submission)}
-          />
-
-          <LinkingPanel
-            graph={graph}
-            selectedNodeId={selectedNodeId}
-            onAction={handleLinkingAction}
-            busy={busy}
-            error={null}
-          />
-
-          {selectedNode === undefined || selectedNode.nodeType !== 'step' ? null : (
-            <SkillVariantPanel
-              node={selectedNode}
-              skills={skills}
-              // Each door opens the drawer in the mode that door is about. A parameter tune
-              // and an instruction rewrite take different mutation paths (an override vs a
-              // private fork), so routing them both to one generic form would leave the
-              // operator unable to tell which one they are doing — the exact confusion this
-              // panel exists to prevent.
-              onOpenConfig={() => setDrawer({ nodeId: selectedNode.id, mode: 'config' })}
-              onFork={() => setDrawer({ nodeId: selectedNode.id, mode: 'contract' })}
-              onPromote={() => setDrawer({ nodeId: selectedNode.id, mode: 'publish' })}
-              onExportLight={() => setDrawer({ nodeId: selectedNode.id, mode: 'publish' })}
-              busy={busy}
-              error={null}
+          {isBlankGraph ? (
+            <EmptyWorkbench
+              onCreateFromPrompt={(instruction) => void handleCreateFromPrompt(instruction)}
+              onStartBlank={() => void handleCreateBlank()}
+              onUploadReference={(file) => void handleUploadReference(file)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              templates={workflowTemplates}
+              onCreateFromTemplate={(templateId, name) => void handleCreateFromTemplate(templateId, name)}
+              busy={bootstrapping}
+              blocked={settings !== null && !settings.ready.agent}
+              error={shellError}
             />
-          )}
+          ) : (
+            <>
+              <Canvas
+                graph={graph}
+                positions={workbench.positions}
+                run={run}
+                events={stream.events}
+                previews={previews}
+                previewErrors={previewErrors}
+                selectedNodeId={selectedNodeId}
+                highlight={highlight}
+                diagnostics={previewDiagnostics}
+                onPositionsChange={handlePositionsChange}
+                onConnectEdge={handleConnectEdge}
+                onCreateNode={handleCreateNodeFromDrop}
+                skills={skillOptions(skills)}
+                onSelectNode={setSelectedNodeId}
+                onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
+                onAbort={(nodeId) => void withNode(nodeId, abortNode)}
+                onSteer={(nodeId, instruction) =>
+                  void withNode(nodeId, (targetRunId, targetNodeId) =>
+                    steerNode(targetRunId, targetNodeId, { instruction }),
+                  )
+                }
+                onDecision={handleCardDecision}
+                onOpenTrace={setTraceNodeId}
+                onOpenAgent={setAgentNodeId}
+                onOpenReview={openReview}
+                onEditArtifactType={handleEditArtifactType}
+                onEditSourceInput={handleEditSourceInput}
+                onUploadSourceAsset={handleUploadSourceAsset}
+                onLoadPreview={handleLoadPreview}
+                onOpenEdgeWarning={setEdgeWarningNodeId}
+                onError={(error) => setShellError(error.message)}
+              />
 
-          {agentNode === undefined ? null : (
-            <AgentPanel
-              nodeId={agentNode.id}
-              nodeLabel={agentNode.label}
-              runId={runId}
-              nodeIsStep={agentNode.nodeType === 'step'}
-              busy={agentPending}
-              error={agentError}
-              reply={agentReply}
-              onSubmit={(resolved, instruction, mode) => {
-                if (resolved.ok) void submitAgent(resolved.scope, instruction, mode);
-              }}
-              onClose={() => setAgentNodeId(null)}
-            />
+              {openEdgeWarning === null ? null : (
+                <div className="pointer-events-auto absolute right-4 top-4 z-20">
+                  <EdgeWarningPanel
+                    link={openEdgeWarning}
+                    busy={preview.status !== 'idle'}
+                    onAction={(action) => {
+                      handleLinkingAction(action);
+                      // The panel closes on any choice: a hand-built mutation reloads the
+                      // graph (so the warning is gone) and an agent handoff opens the
+                      // node panel, which the overlay would otherwise cover.
+                      setEdgeWarningNodeId(null);
+                    }}
+                    onClose={() => setEdgeWarningNodeId(null)}
+                  />
+                </div>
+              )}
+
+              <ZoomCluster
+                zoomPercent={zoomPercent}
+                onZoomIn={() => setZoom((value) => Math.min(2.5, value + 0.1))}
+                onZoomOut={() => setZoom((value) => Math.max(0.1, value - 0.1))}
+                onFitView={() => setFitSignal((value) => value + 1)}
+                onTidy={() => void handleTidy()}
+              />
+
+              <MetaAgentCapsule
+                messages={agentMessages}
+                value={metaInput}
+                onChange={setMetaInput}
+                onSubmit={() => {
+                  const text = metaInput.trim();
+                  if (text === '') return;
+                  setMetaInput('');
+                  void handleGraphAgentSubmit(text);
+                }}
+                busy={agentPending}
+                expanded={metaExpanded}
+                onToggle={() => setMetaExpanded((open) => !open)}
+                replySummary={agentReply?.summary ?? null}
+              />
+            </>
           )}
 
           {preview.preview === null ? null : (
-            <DiffPreview
+            <DiffPreviewPanel
               label={preview.preview.label}
-              {...(preview.preview.summary === undefined
-                ? {}
-                : { summary: preview.preview.summary })}
               diff={preview.preview.diff}
-              graph={graph.nodes}
               diagnostics={preview.preview.diagnostics}
-              issues={preview.preview.issues}
-              conflicts={preview.preview.conflicts}
-              canApply={canApply(preview)}
               busy={busy}
               error={preview.error}
               onApply={() => void applyPreview()}
-              onCancel={() => dispatch({ type: 'cancelled' })}
-              // The only sanctioned response to a conflict. It re-asks the same instruction
-              // at graph scope, where the agent is allowed to touch the neighbours it
-              // refused to touch from a node scope. Nothing is repaired behind the
-              // operator's back, and the result arrives as a new preview.
-              {...(lastAgent === null || preview.preview.conflicts.length === 0
-                ? {}
-                : {
-                    onWiden: () => {
-                      void submitAgent({ kind: 'graph' }, lastAgent, 'design');
-                    },
-                  })}
+              onDiscard={() => dispatch({ type: 'cancelled' })}
             />
           )}
-        </aside>
+
+          {linkingIssue === null ? null : (
+            <LinkingRepairOverlay message={linkingIssue} onClose={() => setLinkingIssue(null)} />
+          )}
+        </section>
+
+        {selectedStep === undefined ? null : (
+          <StepInspector
+            node={selectedStep}
+            skills={skillOptions(skills)}
+            busy={busy}
+            runtimeAvailable={run?.status === 'running'}
+            onClose={() => setSelectedNodeId(null)}
+            onPropose={(mutations, label) => void propose(mutations, label)}
+            onOpenDetail={() => setSkillDrawer({ skillId: selectedStep.skillRef?.skillId ?? selectedStep.id, nodeId: selectedStep.id })}
+            onConverse={(instruction, mode) =>
+              void submitAgent(
+                mode === 'runtime' && selectedRunId !== null
+                  ? { kind: 'node', nodeId: selectedStep.id, mode: 'runtime', runId: selectedRunId }
+                  : { kind: 'node', nodeId: selectedStep.id, mode: 'design' },
+                instruction,
+                mode,
+              )
+            }
+          />
+        )}
+
+        {skillDrawer === null ? null : (
+          <SkillDrawer
+            skillId={skillDrawer.skillId}
+            summary={skills.find((entry) => entry.name === skillDrawer.skillId)}
+            detail={skillDetail}
+            loading={skillDetailLoading}
+            error={skillDetailError}
+            fromNodeLabel={
+              skillDrawer.nodeId === null
+                ? null
+                : (graph.nodes.find((node) => node.id === skillDrawer.nodeId)?.label ?? null)
+            }
+            // The trace belongs to the node the drawer was opened from, and the run is
+            // whichever one the canvas is showing. Both are null for a palette entry that
+            // is not on the canvas, which the drawer renders as "not run yet".
+            traceNodeId={skillDrawer.nodeId}
+            runId={run?.runId ?? null}
+            onClose={() => setSkillDrawer(null)}
+            onForkVariant={() => {
+              // Deriving is a write, so it goes through the same preview-then-apply path as
+              // every other edit. Closing the drawer alone made this button a no-op: the
+              // step kept pointing at the public skill, no variant was created, and the
+              // instruction the operator came here to change was never theirs to change.
+              const node = graph.nodes.find((candidate) => candidate.id === skillDrawer.nodeId);
+              if (node === undefined || node.nodeType !== 'step') return;
+              const plan = planStepEdit({
+                node,
+                draft: { skillMarkdown: skillDetail?.body ?? undefined },
+                declaredKeys: [],
+              });
+              if (plan.mutations.length === 0) return;
+              setSkillDrawer(null);
+              void propose(plan.mutations, `派生变体 ${node.label}`);
+            }}
+          />
+        )}
       </div>
 
-      {drawerNode === undefined || drawerNode.nodeType !== 'step' || drawer === null ? null : (
-        <ConfigDrawer
-          node={drawerNode}
-          mode={drawer.mode}
-          skills={skills}
-          busy={busy}
-          // A failed dry run reports here rather than only in the banner behind the drawer:
-          // the drawer is where the operator is looking, and losing the form they filled in
-          // to chase an error message would be the worst possible response to a bad value.
-          error={preview.error}
-          onClose={() => setDrawer(null)}
-          onPropose={(mutations, label) => {
-            void propose(mutations, label);
+      {settingsOpen && settings !== null ? (
+        <SettingsDialog
+          settings={settings}
+          theme={theme.preference}
+          onThemeChange={theme.choose}
+          onSave={(role, draft) => void handleSaveSettings(role, draft)}
+          onSaveAll={(drafts) => void handleSaveAllSettings(drafts)}
+          onTest={(role, draft) => void handleTestSettings(role, draft)}
+          testState={testState}
+          onClose={() => setSettingsOpen(false)}
+          firstRun={!settings.ready.agent}
+          busy={settingsBusy}
+          error={settingsError}
+        />
+      ) : null}
+
+      {reviewNodeId === null ? null : (
+        <ReviewModal
+          nodeId={reviewNodeId}
+          run={run}
+          graph={graph}
+          previews={previews}
+          onLoadPreview={handleLoadPreview}
+          onDecision={handleCardDecision}
+          onReplace={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
+          onRestore={(nodeId) => void handleRestoreArtifact(nodeId)}
+          onChange={(nodeId, text) => {
+            // "保存并放行" and "仅保存暂不放行" both call this just before `onSaveOnly`; the
+            // draft is stashed here so that handler has the exact bytes to upload.
+            textDrafts.current[nodeId] = text;
           }}
+          onSaveOnly={(nodeId) => void handleSaveArtifactText(nodeId)}
+          onClose={() => setReviewNodeId(null)}
+          busy={decisionPending}
+          sharedSettings={Object.entries(blackboard.entries).map(([key, value]) => ({
+            key,
+            value: typeof value === 'string' ? value : JSON.stringify(value),
+          }))}
+        />
+      )}
+
+      {deliverablesOpen ? (
+        <DeliverablesOverlay
+          runLabel={runLabel(run)}
+          deliverables={deliverables}
+          onDownloadOne={(entry) => globalThis.open(entry.url, '_blank')}
+          onPreviewOne={(entry) => globalThis.open(entry.url, '_blank')}
+          onCopyOne={(entry) => {
+            // Fetch rather than read from memory: the body is a stored object, and the
+            // overlay has no reason to have loaded every deliverable it lists.
+            void fetch(entry.url)
+              .then((response) => response.text())
+              .then((text) => navigator.clipboard.writeText(text))
+              .catch((cause: unknown) => reportError(cause));
+          }}
+          onDownloadZip={() => void handleDownloadZip()}
+          onClose={() => setDeliverablesOpen(false)}
+        />
+      ) : null}
+
+      {runGate === null ? null : (
+        <RunGateDialog
+          gate={runGate}
+          starting={starting}
+          onRunAnyway={() => void handleStartRun(true)}
+          onShowOnCanvas={() => {
+            setRunGate(null);
+            setSelectedNodeId(graph.nodes[0]?.id ?? null);
+          }}
+          onCancel={() => setRunGate(null)}
         />
       )}
 
@@ -991,8 +2120,39 @@ export function App() {
   );
 }
 
+/**
+ * The workflow named in the URL, if any.
+ *
+ * The canvas has to know this *before* its first load: `GET /workbench` without a graph id
+ * answers about the most recently updated workflow, so a shared or reloaded link would
+ * otherwise open a different draft than the one it names.
+ */
+function readGraphIdFromUrl(): string | null {
+  const value = new URLSearchParams(window.location.search).get('graph');
+  return value === null || value === '' ? null : value;
+}
+
 function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * The canvas's view of a skill.
+ *
+ * `SkillOption` and `SkillSummary` carry the same facts under different keys — the canvas
+ * keys steps by `skillId` while the API calls it `name` — so this is a rename, not a
+ * projection, and it exists only to keep that one difference in one place.
+ */
+function skillOptions(skills: readonly SkillSummary[]): SkillOption[] {
+  return skills.map((skill) => ({
+    skillId: skill.name,
+    name: skill.name,
+    description: skill.description,
+    executionTier: skill.executionTier,
+    inputs: skill.inputs,
+    outputs: skill.outputs,
+    configSchema: skill.configSchema,
+  }));
 }
 
 export default App;

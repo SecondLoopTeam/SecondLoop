@@ -1,6 +1,7 @@
 import type { CanvasStreamEvent, NodeTraceResponse, RunView } from '@secondloop/core';
 import { useEffect, useState } from 'react';
 import { getNodeTrace } from './api.js';
+import { Icon } from './icons/Icon.js';
 
 /**
  * The expert drill-down: one node's raw event log.
@@ -58,30 +59,60 @@ export function TracePanel({ run, nodeId, onClose }: TracePanelProps) {
   const events = trace?.events.slice(-VISIBLE_EVENTS) ?? [];
 
   return (
-    <div className="slc-trace" role="dialog" aria-label={`Trace for ${nodeId}`}>
-      <header className="slc-trace__head">
-        <h2>Trace · {nodeId}</h2>
-        <button type="button" onClick={onClose} aria-label="Close trace">
-          ×
+    <div
+      role="dialog"
+      aria-label={`${nodeId} 的事件日志`}
+      className="fixed inset-y-0 right-0 z-50 flex w-[440px] flex-col border-l border-border bg-surface"
+    >
+      <header className="flex shrink-0 items-center justify-between border-b border-border px-space-lg py-space-md">
+        <div className="flex items-center gap-1.5">
+          <Icon name="data_object" size={16} className="text-accent" />
+          <h2 className="font-title-md text-title-md text-text-primary">事件日志</h2>
+          <span className="font-mono-sm text-mono-sm text-text-muted">{nodeId}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭事件日志"
+          className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+        >
+          <Icon name="close" size={15} />
         </button>
       </header>
 
-      {loading ? <p className="slc-empty">Loading events…</p> : null}
-      {error === null ? null : <p className="slc-trace__error">{error}</p>}
-      {!loading && error === null && events.length === 0 ? (
-        <p className="slc-empty">No events recorded for this node.</p>
-      ) : null}
+      <div className="min-h-0 flex-1 overflow-y-auto p-space-md">
+        {loading ? (
+          <p className="font-body-sm text-body-sm text-text-muted">正在读取事件…</p>
+        ) : null}
+        {error === null ? null : (
+          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+            {error}
+          </p>
+        )}
+        {!loading && error === null && events.length === 0 ? (
+          <p className="font-body-sm text-body-sm text-text-muted">这个节点还没有记录任何事件。</p>
+        ) : null}
 
-      <ol className="slc-trace__events">
-        {events.map((event) => (
-          <li key={event.seq} className={`slc-trace__event slc-trace__event--${event.kind}`}>
-            <span className="slc-trace__seq">#{event.seq}</span>
-            <span className="slc-trace__kind">{event.kind}</span>
-            <span className="slc-trace__attempt">a{event.attempt}</span>
-            <pre>{describe(event)}</pre>
-          </li>
-        ))}
-      </ol>
+        <ol className="space-y-1">
+          {events.map((event) => (
+            <li
+              key={event.seq}
+              className="rounded-lg border border-border/60 bg-surface-sunken px-2 py-1.5"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono-sm text-mono-sm text-text-muted">#{event.seq}</span>
+                <span className="rounded bg-accent-soft/50 px-1 font-label-sm text-label-sm text-accent">
+                  {event.kind}
+                </span>
+                <span className="font-mono-sm text-mono-sm text-text-muted">a{event.attempt}</span>
+              </div>
+              <pre className="mt-1 whitespace-pre-wrap break-words font-mono-sm text-mono-sm leading-relaxed text-text-secondary">
+                {describe(event)}
+              </pre>
+            </li>
+          ))}
+        </ol>
+      </div>
     </div>
   );
 }

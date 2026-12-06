@@ -1,0 +1,190 @@
+import type { RunHistoryEntry, WorkflowSummary } from '@secondloop/core';
+import { Icon } from '../icons/Icon.js';
+
+/**
+ * The two dropdowns the top bar opens.
+ *
+ * Both are anchored menus rather than modals: an operator switches workflow or scrolls back
+ * through runs *while keeping the graph in view*, and a modal would take that away for a
+ * choice that is cheap to reverse.
+ *
+ * The run list is grouped by workflow because a run's identity is only meaningful next to
+ * the workflow it belongs to — "run 42" alone tells nobody anything.
+ */
+
+function MenuShell(props: { children: React.ReactNode; width: string }) {
+  return (
+    <div
+      className={`absolute left-0 top-full z-50 mt-1 overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+    >
+      {props.children}
+    </div>
+  );
+}
+
+export interface WorkflowMenuProps {
+  workflows: readonly WorkflowSummary[];
+  activeGraphId: string | null;
+  onSelect(graphId: string): void;
+  onCreate(): void;
+  onRename(graphId: string, name: string): void;
+  onDelete(graphId: string): void;
+  onClose(): void;
+}
+
+export function WorkflowMenu(props: WorkflowMenuProps) {
+  return (
+    <MenuShell width="w-[300px]">
+      <div className="max-h-[320px] overflow-y-auto p-1">
+        {props.workflows.map((workflow) => {
+          const active = workflow.graphId === props.activeGraphId;
+          return (
+            <div
+              key={workflow.graphId}
+              className={`group flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 ${
+                active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => props.onSelect(workflow.graphId)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              >
+                <Icon
+                  name="account_tree"
+                  size={14}
+                  className={active ? 'text-accent' : 'text-text-secondary'}
+                />
+                <span
+                  className={`truncate font-label-md text-label-md ${
+                    active ? 'text-accent' : 'text-text-primary'
+                  }`}
+                >
+                  {workflow.name}
+                </span>
+                {active ? (
+                  <Icon name="check" size={14} className="shrink-0 text-accent" />
+                ) : null}
+              </button>
+              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                <button
+                  type="button"
+                  aria-label={`重命名 ${workflow.name}`}
+                  onClick={() => {
+                    const next = globalThis.prompt('工作流名称', workflow.name);
+                    if (next !== null && next.trim() !== '') props.onRename(workflow.graphId, next.trim());
+                  }}
+                  className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-surface hover:text-text-primary"
+                >
+                  <Icon name="edit" size={12} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`删除 ${workflow.name}`}
+                  disabled={props.workflows.length <= 1}
+                  onClick={() => props.onDelete(workflow.graphId)}
+                  className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger disabled:opacity-30"
+                >
+                  <Icon name="delete" size={12} />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div className="border-t border-border/60 p-1">
+        <button
+          type="button"
+          onClick={props.onCreate}
+          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 font-label-md text-label-md text-accent hover:bg-surface-sunken"
+        >
+          <Icon name="add" size={14} />
+          <span>新建工作流</span>
+        </button>
+      </div>
+    </MenuShell>
+  );
+}
+
+export interface RunHistoryMenuProps {
+  runs: readonly RunHistoryEntry[];
+  activeRunId: string | null;
+  onSelect(runId: string): void;
+  onLoadMore(): void;
+  hasMore: boolean;
+  onClose(): void;
+}
+
+const STATUS_DOT: Record<string, string> = {
+  succeeded: 'bg-success',
+  failed: 'bg-danger',
+  running: 'bg-accent animate-pulse',
+  queued: 'bg-text-muted',
+  aborted: 'bg-text-muted',
+  waiting_approval: 'bg-warning animate-pulse',
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  succeeded: '已完成',
+  failed: '失败',
+  running: '运行中',
+  queued: '排队中',
+  aborted: '已中止',
+  waiting_approval: '待拍板',
+};
+
+export function RunHistoryMenu(props: RunHistoryMenuProps) {
+  return (
+    <MenuShell width="w-[340px]">
+      <div className="max-h-[360px] overflow-y-auto p-1">
+        {props.runs.length === 0 ? (
+          <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
+        ) : null}
+        {props.runs.map((run) => {
+          const active = run.runId === props.activeRunId;
+          return (
+            <button
+              key={run.runId}
+              type="button"
+              onClick={() => props.onSelect(run.runId)}
+              className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left ${
+                active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[run.status] ?? 'bg-text-muted'}`} />
+                  <span className="truncate font-label-md text-label-md text-text-primary">
+                    {run.entrySummary === '' ? '（无入口摘要）' : run.entrySummary}
+                  </span>
+                </div>
+                <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
+                  {STATUS_LABEL[run.status] ?? run.status}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1.5 pl-3">
+                <span className="truncate font-mono-sm text-mono-sm text-text-muted">{run.runId}</span>
+                {run.pendingApprovals > 0 ? (
+                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning">
+                    {run.pendingApprovals} 处待拍板
+                  </span>
+                ) : null}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      {props.hasMore ? (
+        <div className="border-t border-border/60 p-1">
+          <button
+            type="button"
+            onClick={props.onLoadMore}
+            className="w-full rounded-lg px-2 py-1.5 font-label-md text-label-md text-accent hover:bg-surface-sunken"
+          >
+            加载更早的运行
+          </button>
+        </div>
+      ) : null}
+    </MenuShell>
+  );
+}
