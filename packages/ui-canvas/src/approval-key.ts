@@ -2,6 +2,22 @@ import { useCallback, useRef } from 'react';
 import type { ApprovalDecision } from '@secondloop/core';
 
 /**
+ * What a decision carries from the panel to the shell.
+ *
+ * The server cannot infer the attempt, so it travels with the decision: a rejected node
+ * reopens the same checkpoint on the next attempt, and a decision aimed at attempt 1 must
+ * not be applied to attempt 2.
+ */
+export interface ApprovalSubmission {
+  nodeId: string;
+  attempt: number;
+  decision: ApprovalDecision;
+  idempotencyKey: string;
+  selectedBranchNodeId?: string;
+  revisionInstruction?: string;
+}
+
+/**
  * Idempotency keys for human decisions.
  *
  * A double-clicked Approve must not produce two decisions, and a retried request must

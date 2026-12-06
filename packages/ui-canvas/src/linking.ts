@@ -2,9 +2,11 @@ import type {
   ArtifactNode,
   DataTypeSpec,
   GraphIR,
+  GraphMutation,
   MediaKind,
   PortSpec,
   StepNode,
+  TypeDiagnostic,
 } from '@secondloop/core';
 import {
   compareDataTypes,
@@ -48,6 +50,15 @@ export interface LinkingAction {
   nodeId: string;
   /** The type `sync_neighbour_type` would write onto that node. */
   dataType?: DataTypeSpec;
+  /**
+   * Which port `sync_neighbour_type` rewrites, when the neighbour is a *step*.
+   *
+   * A step's contract lives on its ports, not on the node, so syncing a step is an
+   * `updateStep` patch rather than an `updateArtifactType`: the latter rejects a step
+   * outright ("node X is a step, not an artifact"), which made this repair fail every
+   * time it was offered.
+   */
+  syncPort?: { slot: string; side: 'inputs' | 'outputs' };
 }
 
 /** One broken connection, grouped by the neighbour on the other side of it. */
@@ -96,22 +107,52 @@ function repairsFor(params: {
   step: StepNode;
   port: PortSpec;
   changedSide: 'artifact' | 'step';
+  missingFields?: readonly string[];
+  layer?: TypeDiagnostic['layer'];
 }): LinkingAction[] {
-  const { edgeId, artifact, step, port, changedSide } = params;
-  const neighbour = changedSide === 'artifact' ? step : artifact;
-  const targetType = changedSide === 'artifact' ? artifact.dataType : port.dataType;
+  const { edgeId, artifact, step, port, changedSide, missingFields, layer } = params;
+
+  /**
+   * The one repair that writes a *type*, and which side it belongs on.
+   *
+   * A missing field is repaired by adding it to the producer, never by deleting the
+   * requirement from the consumer: widening the port makes the warning disappear while the
+   * step still needs the field at run time. Only the other layers — where the two sides
+   * genuinely disagree rather than one being incomplete — are resolved by rewriting the
+   * side the operator just left alone.
+   */
+  const fixTypeOnProducer = layer === 'fields' && missingFields !== undefined && missingFields.length > 0;
+  const syncTarget = fixTypeOnProducer
+    ? artifact
+    : changedSide === 'artifact'
+      ? step
+      : artifact;
+  const syncType: DataTypeSpec = fixTypeOnProducer
+    ? {
+        ...artifact.dataType,
+        requiredFields: {
+          ...(artifact.dataType.requiredFields ?? {}),
+          ...Object.fromEntries(missingFields.map((field) => [field, 'string'] as const)),
+        },
+      }
+    : changedSide === 'artifact'
+      ? artifact.dataType
+      : port.dataType;
 
   return [
     {
       kind: 'sync_neighbour_type',
       label: 'Sync the neighbour type',
-      reason:
-        changedSide === 'artifact'
+      reason: fixTypeOnProducer
+        ? `Add ${missingFields.join(', ')} to "${artifact.label}", which "${step.label}" needs but the artifact does not declare.`
+        : changedSide === 'artifact'
           ? `Rewrite "${step.label}"'s "${port.slot}" port to ${describeType(artifact.dataType)}.`
           : `Rewrite "${artifact.label}" to ${describeType(port.dataType)}, which is what "${step.label}" now declares.`,
       edgeId,
-      nodeId: neighbour.id,
-      dataType: targetType,
+      nodeId: syncTarget.id,
+      dataType: syncType,
+      // Only a step target needs a port patch; an artifact is written by node type.
+      ...(syncTarget === step ? { syncPort: { slot: port.slot, side: (changedSide === 'artifact' ? 'inputs' : 'outputs') as 'inputs' | 'outputs' } } : {}),
     },
     {
       kind: 'agent_adapt',
@@ -210,7 +251,15 @@ export function analyzeLinking(graph: GraphIR, changedNodeId: string): LinkingRe
         state: compared.state,
         changedSide: 'artifact',
         message: compared.diagnostics[0]?.message ?? 'the two types no longer line up',
-        actions: repairsFor({ edgeId: edge.id, artifact: node, step, port, changedSide: 'artifact' }),
+        actions: repairsFor({
+          edgeId: edge.id,
+          artifact: node,
+          step,
+          port,
+          changedSide: 'artifact',
+          missingFields: compared.diagnostics[0]?.missingFields,
+          layer: compared.diagnostics[0]?.layer,
+        }),
       });
     }
 
@@ -259,7 +308,15 @@ export function analyzeLinking(graph: GraphIR, changedNodeId: string): LinkingRe
       state: compared.state,
       changedSide: 'step',
       message: compared.diagnostics[0]?.message ?? 'the two types no longer line up',
-      actions: repairsFor({ edgeId: edge.id, artifact, step, port, changedSide: 'step' }),
+      actions: repairsFor({
+        edgeId: edge.id,
+        artifact,
+        step,
+        port,
+        changedSide: 'step',
+        missingFields: compared.diagnostics[0]?.missingFields,
+        layer: compared.diagnostics[0]?.layer,
+      }),
     });
   }
 
@@ -299,4 +356,36 @@ export function capabilityGap(step: StepNode, requiredMedia: MediaKind): Capabil
       },
     ],
   };
+}
+
+/**
+ * The one mutation a repair action maps to, when it maps to one at all.
+ *
+ * Lives here rather than beside the panel that used to call it: the panel is gone, the
+ * mapping is not. It is a pure function over the action, so a caller can decide what to
+ * propose without the canvas package owning any transport.
+ */
+export function linkingMutation(action: LinkingAction): GraphMutation | null {
+  if (action.kind === 'disconnect') {
+    if (action.edgeId === undefined) return null;
+    return { kind: 'disconnect', edgeId: action.edgeId };
+  }
+  if (action.kind === 'sync_neighbour_type') {
+    if (action.dataType === undefined) return null;
+    // A step neighbour is fixed by rewriting the one port that binds the edge; an artifact
+    // neighbour by rewriting the artifact's declared type.
+    if (action.syncPort !== undefined) {
+      return {
+        kind: 'updateStep',
+        nodeId: action.nodeId,
+        patch: {
+          [action.syncPort.side]: [{ slot: action.syncPort.slot, label: action.syncPort.slot, required: true, dataType: action.dataType }],
+        } as { inputs: PortSpec[] } | { outputs: PortSpec[] },
+      };
+    }
+    return { kind: 'updateArtifactType', nodeId: action.nodeId, dataType: action.dataType };
+  }
+  // `agent_adapt`, `replace_skill`, `escalate_tier` and `insert_adapter` all need a proposal
+  // the agent makes; a hand-built mutation for them would be guessing at a contract.
+  return null;
 }

@@ -38,6 +38,8 @@ export interface PreviewState {
   /** Server-committed revision. Advanced only by a response that wrote something. */
   revision: number;
   canUndo: boolean;
+  /** Whether the server's undo cursor can step forward onto an undone change. */
+  canRedo: boolean;
   /** The proposal on screen. Non-null means "apply or cancel is waiting for a click". */
   preview: PendingPreview | null;
   /** The diff to keep highlighted after the preview closes (applied or undone). */
@@ -49,22 +51,27 @@ export interface PreviewState {
 }
 
 export type PreviewAction =
-  | { type: 'reset'; revision: number; canUndo: boolean }
+  | { type: 'reset'; revision: number; canUndo: boolean; canRedo: boolean }
   | { type: 'previewStarted' }
   | { type: 'previewReady'; preview: PendingPreview }
   | { type: 'previewFailed'; error: string }
   | { type: 'applyStarted' }
-  | { type: 'applied'; revision: number; canUndo: boolean; diff: GraphDiff }
+  | { type: 'applied'; revision: number; canUndo: boolean; canRedo: boolean; diff: GraphDiff }
   | { type: 'applyFailed'; error: string }
   | { type: 'cancelled' }
-  | { type: 'undone'; revision: number; canUndo: boolean; diff: GraphDiff }
-  | { type: 'conflicted'; revision: number; error: string; canUndo?: boolean }
+  | { type: 'undone'; revision: number; canUndo: boolean; canRedo: boolean; diff: GraphDiff }
+  | { type: 'conflicted'; revision: number; error: string; canUndo?: boolean; canRedo?: boolean }
   | { type: 'dismissDiff' };
 
-export function initialPreviewState(revision: number, canUndo: boolean): PreviewState {
+export function initialPreviewState(
+  revision: number,
+  canUndo: boolean,
+  canRedo: boolean,
+): PreviewState {
   return {
     revision,
     canUndo,
+    canRedo,
     preview: null,
     lastDiff: null,
     status: 'idle',
@@ -76,7 +83,7 @@ export function initialPreviewState(revision: number, canUndo: boolean): Preview
 export function previewReducer(state: PreviewState, action: PreviewAction): PreviewState {
   switch (action.type) {
     case 'reset':
-      return { ...initialPreviewState(action.revision, action.canUndo) };
+      return { ...initialPreviewState(action.revision, action.canUndo, action.canRedo) };
 
     case 'previewStarted':
       return { ...state, status: 'previewing', error: null, conflict: null };
@@ -102,6 +109,7 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
         status: 'idle',
         revision: action.revision,
         canUndo: action.canUndo,
+        canRedo: action.canRedo,
         preview: null,
         lastDiff: action.diff,
         error: null,
@@ -122,6 +130,7 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
         status: 'idle',
         revision: action.revision,
         canUndo: action.canUndo,
+        canRedo: action.canRedo,
         preview: null,
         lastDiff: action.diff,
         error: null,
@@ -136,6 +145,7 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
         // The reload that accompanies a conflict can also reveal a different undo stack
         // (another tab may have added or consumed a step), so it is carried when known.
         ...(action.canUndo === undefined ? {} : { canUndo: action.canUndo }),
+        ...(action.canRedo === undefined ? {} : { canRedo: action.canRedo }),
         preview: null,
         error: null,
         conflict: action.error,

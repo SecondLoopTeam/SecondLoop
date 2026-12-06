@@ -35,10 +35,13 @@ function preview(baseRevision: number): PendingPreview {
 }
 
 function ready(baseRevision = 4): PreviewState {
-  return previewReducer(previewReducer(initialPreviewState(baseRevision, false), { type: 'previewStarted' }), {
-    type: 'previewReady',
-    preview: preview(baseRevision),
-  });
+  return previewReducer(
+    previewReducer(initialPreviewState(baseRevision, false, false), { type: 'previewStarted' }),
+    {
+      type: 'previewReady',
+      preview: preview(baseRevision),
+    },
+  );
 }
 
 describe('preview state machine', () => {
@@ -59,9 +62,16 @@ describe('preview state machine', () => {
 
   it('advances the revision and keeps the diff on apply', () => {
     const diff = emptyDiff();
-    const state = previewReducer(ready(4), { type: 'applied', revision: 5, canUndo: true, diff });
+    const state = previewReducer(ready(4), {
+      type: 'applied',
+      revision: 5,
+      canUndo: true,
+      canRedo: false,
+      diff,
+    });
     expect(state.revision).toBe(5);
     expect(state.canUndo).toBe(true);
+    expect(state.canRedo).toBe(false);
     expect(state.preview).toBeNull();
     expect(state.lastDiff).toBe(diff);
   });
@@ -88,6 +98,22 @@ describe('preview state machine', () => {
     expect(state.canUndo).toBe(true);
   });
 
+  it('carries the reloaded redo flag through a conflict', () => {
+    const state = previewReducer(
+      { ...ready(4), canRedo: false },
+      { type: 'conflicted', revision: 9, error: 'revision_conflict', canRedo: true },
+    );
+    expect(state.canRedo).toBe(true);
+  });
+
+  it('keeps the redo flag when a conflict does not report one', () => {
+    const state = previewReducer(
+      { ...ready(4), canRedo: true },
+      { type: 'conflicted', revision: 9, error: 'revision_conflict' },
+    );
+    expect(state.canRedo).toBe(true);
+  });
+
   it('keeps the undo flag when a conflict does not report one', () => {
     const state = previewReducer(
       { ...ready(4), canUndo: true },
@@ -108,13 +134,14 @@ describe('preview state machine', () => {
     expect(previewIsCurrent(stale)).toBe(false);
   });
 
-  it('records the undone diff as the highlight and keeps canUndo from the response', () => {
+  it('records the undone diff as the highlight and keeps the stack flags from the response', () => {
     const state = previewReducer(
-      { ...initialPreviewState(7, true), lastDiff: emptyDiff() },
-      { type: 'undone', revision: 6, canUndo: false, diff: emptyDiff() },
+      { ...initialPreviewState(7, true, false), lastDiff: emptyDiff() },
+      { type: 'undone', revision: 6, canUndo: false, canRedo: true, diff: emptyDiff() },
     );
     expect(state.revision).toBe(6);
     expect(state.canUndo).toBe(false);
+    expect(state.canRedo).toBe(true);
     expect(state.lastDiff).not.toBeNull();
   });
 
@@ -123,11 +150,13 @@ describe('preview state machine', () => {
       type: 'applied',
       revision: 5,
       canUndo: true,
+      canRedo: false,
       diff: emptyDiff(),
     });
     const cleared = previewReducer(applied, { type: 'dismissDiff' });
     expect(cleared.lastDiff).toBeNull();
     expect(cleared.revision).toBe(5);
+    expect(cleared.canRedo).toBe(false);
   });
 
   it('refuses to apply while an apply is already in flight', () => {

@@ -52,6 +52,24 @@ export type {
 } from './linking.js';
 
 export {
+  ARTIFACT_NODE_SIZE,
+  MEDIA_LABEL,
+  MEDIA_OPTIONS,
+  STEP_NODE_SIZE,
+  buildArtifactFromStep,
+  buildStepFromSkill,
+  directionFromSourceNodeType,
+  dropNodePosition,
+  filterSkills,
+  rankSkillsForArtifact,
+} from './node-creation.js';
+export type {
+  NodeCreationChoice,
+  NodeCreationDirection,
+  RankedSkill,
+} from './node-creation.js';
+
+export {
   SOURCE_LABEL,
   canPublish,
   configFields,
@@ -73,16 +91,13 @@ export type {
 
 export {
   artifactPreviewView,
-  cameFromCache,
-  fileMetaOf,
   formatBytes,
   isManualArtifact,
   jsonFields,
   previewKindFor,
   textHead,
-  typeBadgeLabel,
 } from './artifact-preview.js';
-export type { ArtifactPreviewView, FileMeta, JsonField, PreviewKind } from './artifact-preview.js';
+export type { ArtifactPreviewView, JsonField, PreviewKind } from './artifact-preview.js';
 
 export { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, layoutGraph } from './layout.js';
 export type { LayoutGraphOptions } from './layout.js';
@@ -99,6 +114,8 @@ export {
   deriveNodeStreams,
   formatCost,
   formatDuration,
+  describeSkipReason,
+  formatRunLabel,
   readUsage,
   runtimesFromRunView,
 } from './run-state.js';
@@ -109,46 +126,19 @@ export type { RunStreamOptions, RunStreamState } from './useRunStream.js';
 
 export { ApiRequestError } from './http-error.js';
 
-export { ApprovalPanel } from './ApprovalPanel.js';
-export type { ApprovalPanelProps, ApprovalSubmission } from './ApprovalPanel.js';
 
 export { ArtifactCard } from './ArtifactCard.js';
 export { StepCard } from './StepCard.js';
 export { Canvas } from './Canvas.js';
 export type { CanvasProps } from './Canvas.js';
 
-export { ConfigDrawer } from './ConfigDrawer.js';
-export type { ConfigDrawerProps, DrawerMode } from './ConfigDrawer.js';
 
-export { BlackboardPanel } from './BlackboardPanel.js';
-export type { BlackboardPanelProps } from './BlackboardPanel.js';
 
-export { LinkingPanel, linkingMutation } from './LinkingPanel.js';
-export type { LinkingPanelProps } from './LinkingPanel.js';
 
-export { SkillVariantPanel } from './SkillVariantPanel.js';
-export type { SkillVariantPanelProps } from './SkillVariantPanel.js';
 
-export { AgentPanel, DiffPreview, diffRows } from './AgentPanel.js';
-export type { AgentPanelProps, DiffNodeRow, DiffPreviewProps } from './AgentPanel.js';
 
-export { MetaAgentComposer } from './MetaAgentComposer.js';
-export type { MetaAgentComposerProps } from './MetaAgentComposer.js';
-export {
-  INITIAL_COMPOSER_STATE,
-  META_AGENT_CLASSES,
-  appendMessage,
-  collapsedHint,
-  composerPanelReducer,
-  keyIntent,
-  sendableText,
-} from './meta-agent-composer.js';
-export type {
-  ComposerPanelState,
-  ComposerPanelState as ComposerState,
-  MetaAgentMessage,
-  MetaAgentRole,
-} from './meta-agent-composer.js';
+export { linkingMutation } from './linking.js';
+export type { ApprovalSubmission } from './approval-key.js';
 
 export { StreamProgress } from './StreamProgress.js';
 export type { StreamProgressProps } from './StreamProgress.js';
@@ -156,4 +146,9 @@ export type { StreamProgressProps } from './StreamProgress.js';
 export { useWorkbench } from './useWorkbench.js';
 export type { WorkbenchApi, WorkbenchDraftState } from './useWorkbench.js';
 
-export type { CanvasActions, CanvasRuntimeValue, DecisionOptions } from './canvas-context.js';
+export type {
+  CanvasActions,
+  CanvasRuntimeValue,
+  DecisionOptions,
+  RerunScope,
+} from './canvas-context.js';

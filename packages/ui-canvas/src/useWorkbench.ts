@@ -29,6 +29,8 @@ export interface WorkbenchApi {
     blackboard: BlackboardSnapshot;
     positions: CanvasPositions;
     baseRevision: number;
+    /** `false` for a layout-only flush, so a card drag does not enter the undo stack. */
+    pushUndo?: boolean;
   }): Promise<SaveWorkbenchResponse>;
 }
 
@@ -52,12 +54,25 @@ export interface WorkbenchDraftState {
    * button has to describe the *server's* stack, not the client's memory of it.
    */
   canUndo: boolean;
+  /**
+   * Whether the server has a redo step for this draft.
+   *
+   * Like `canUndo`, this describes the *server's* cursor rather than the client's memory:
+   * a reload can reveal a stack the client did not itself move.
+   */
+  canRedo: boolean;
   setGraph(graph: GraphIR): void;
   setBlackboard(blackboard: BlackboardSnapshot): void;
   setPositions(positions: CanvasPositions): void;
   /** Replaces the document with what a write returned. */
-  replace(graph: GraphIR, blackboard: BlackboardSnapshot, canUndo: boolean): void;
-  save(baseRevision: number): Promise<SaveWorkbenchResponse>;
+  replace(
+    graph: GraphIR,
+    blackboard: BlackboardSnapshot,
+    canUndo: boolean,
+    canRedo: boolean,
+    nextPositions?: CanvasPositions,
+  ): void;
+  save(baseRevision: number, pushUndo?: boolean): Promise<SaveWorkbenchResponse>;
   /**
    * Reloads the draft and returns what it found.
    *
@@ -80,6 +95,7 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
   const [error, setError] = useState<string | null>(null);
   const [loadedRevision, setLoadedRevision] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
 
   // `save` is invoked from a button handler; reading through a ref keeps it from
   // capturing a draft from a previous render.
@@ -96,6 +112,7 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
       setPositionsState(state.positions);
       setLoadedRevision(state.revision);
       setCanUndo(state.canUndo);
+      setCanRedo(state.canRedo);
       setDirty(false);
       setMissing(false);
       return state;
@@ -136,17 +153,30 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
   }, []);
 
   const replace = useCallback(
-    (nextGraph: GraphIR, nextBlackboard: BlackboardSnapshot, nextCanUndo: boolean) => {
+    (
+      nextGraph: GraphIR,
+      nextBlackboard: BlackboardSnapshot,
+      nextCanUndo: boolean,
+      nextCanRedo: boolean,
+      /**
+       * Positions to adopt alongside the new graph. A just-created node has no layout slot
+       * yet, so the shell passes where the operator dropped it; without this the card would
+       * jump to a fallback position the first time the canvas re-reads props.
+       */
+      nextPositions?: CanvasPositions,
+    ) => {
       setGraphState(nextGraph);
       setBlackboardState(nextBlackboard);
       setCanUndo(nextCanUndo);
+      setCanRedo(nextCanRedo);
+      if (nextPositions !== undefined) setPositionsState(nextPositions);
       setDirty(false);
     },
     [],
   );
 
   const save = useCallback(
-    async (baseRevision: number): Promise<SaveWorkbenchResponse> => {
+    async (baseRevision: number, pushUndo = true): Promise<SaveWorkbenchResponse> => {
       const draft = draftRef.current;
       if (draft.graph === null || draft.blackboard === null) {
         throw new Error('the draft has not loaded yet');
@@ -156,6 +186,7 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
         blackboard: draft.blackboard,
         positions: draft.positions,
         baseRevision,
+        ...(pushUndo ? {} : { pushUndo: false }),
       });
       // Only the document that was actually sent is now saved; edits made while the
       // request was in flight are still unsaved, so the dirty flag has to survive them.
@@ -180,6 +211,7 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
     error,
     loadedRevision,
     canUndo,
+    canRedo,
     setGraph,
     setBlackboard,
     setPositions,

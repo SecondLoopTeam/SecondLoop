@@ -7,36 +7,39 @@ import type {
 /**
  * What an artifact card shows of its own content.
  *
- * The card is artifact-first: the preview *is* the card, and the badges are annotations on
- * it. Which body each media kind shows is decided here rather than in the component, so the
- * rule "binary media shows metadata, never bytes" is one testable statement instead of four
- * branches in JSX.
+ * The card is artifact-first: the preview *is* the card, and the role label is an annotation
+ * on it. Which body each media kind shows is decided here rather than in the component, so
+ * the rule "binary media shows metadata, never bytes" is one testable statement instead of
+ * four branches in JSX.
+ *
+ * The kinds are the seven the design draws, one per card body shape: an image, a video's
+ * first frame, an audio bar, a PDF attachment row, readable JSON fields, and markdown text.
  */
 
-export type PreviewKind = 'image' | 'text' | 'json' | 'meta';
+export type PreviewKind = 'image' | 'video' | 'audio' | 'file' | 'json' | 'text';
 
 export function previewKindFor(media: MediaKind): PreviewKind {
   switch (media) {
     case 'image':
       return 'image';
+    case 'video':
+      return 'video';
+    case 'audio':
+      return 'audio';
+    case 'bundle':
+      return 'file';
+    case 'json':
+      return 'json';
     case 'markdown':
     case 'text':
       return 'text';
-    case 'json':
-      return 'json';
-    case 'bundle':
-    case 'audio':
-    case 'video':
-      return 'meta';
   }
 }
 
 export interface JsonField {
   key: string;
   /** A short rendering of the value, already truncated. */
-  display: string;
-  /** The value's JSON type, so a nested object reads differently from a string. */
-  type: string;
+  value: string;
 }
 
 const MAX_JSON_FIELDS = 6;
@@ -47,17 +50,7 @@ export function jsonFields(value: unknown, limit = MAX_JSON_FIELDS): JsonField[]
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return [];
   return Object.entries(value as Record<string, unknown>)
     .slice(0, limit)
-    .map(([key, entry]) => ({
-      key,
-      display: describeJsonValue(entry),
-      type: jsonTypeOf(entry),
-    }));
-}
-
-function jsonTypeOf(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  return typeof value;
+    .map(([key, entry]) => ({ key, value: describeJsonValue(entry) }));
 }
 
 function describeJsonValue(value: unknown): string {
@@ -73,20 +66,8 @@ function describeJsonValue(value: unknown): string {
 }
 
 /** The first few lines of a text body, collapsed so a card stays one card tall. */
-export function textHead(text: string, lines: number): string {
-  const all = text.split('\n');
-  return all.slice(0, lines).join('\n');
-}
-
-export interface FileMeta {
-  sizeBytes: number;
-  /** Human-readable, because "184320" tells an operator nothing. */
-  sizeLabel: string;
-  media: MediaKind;
-}
-
-export function fileMetaOf(media: MediaKind, sizeBytes: number): FileMeta {
-  return { sizeBytes, sizeLabel: formatBytes(sizeBytes), media };
+export function textHead(text: string, lines: number): string[] {
+  return text.split('\n').slice(0, lines);
 }
 
 export function formatBytes(bytes: number): string {
@@ -99,14 +80,21 @@ export function formatBytes(bytes: number): string {
 /** What the card body should be, given the envelope and whatever preview has arrived. */
 export interface ArtifactPreviewView {
   kind: PreviewKind;
-  /** Image sources, in the order the card may try them. */
   imageUrl?: string;
-  text?: string;
-  json?: JsonField[];
-  meta?: FileMeta;
+  /** Video and audio sources. */
+  mediaUrl?: string;
+  /** The signed URL with an attachment disposition, for the card's download button. */
+  downloadUrl?: string;
+  /** The readable file name a `bundle` card prints, from the envelope's summary. */
+  fileName?: string;
+  sizeLabel: string;
+  jsonFields?: JsonField[];
+  lines?: string[];
   /** Set when the preview request itself failed, so the card can say so instead of lying. */
   error?: string;
   loading: boolean;
+  /** Whether this artifact was reused from a previous run's cache. */
+  fromCache: boolean;
 }
 
 export function artifactPreviewView(params: {
@@ -114,70 +102,65 @@ export function artifactPreviewView(params: {
   sizeBytes: number;
   /** `RunNodeView.artifactUrl`, already a browser-fetchable path. */
   artifactUrl?: string;
+  summary?: string;
   preview?: ArtifactPreviewResponse | null;
   previewError?: string | null;
   loading?: boolean;
   textLines?: number;
+  fromCache?: boolean;
 }): ArtifactPreviewView {
-  const { media, sizeBytes, artifactUrl, preview, previewError, loading = false } = params;
+  const {
+    media,
+    sizeBytes,
+    artifactUrl,
+    summary,
+    preview,
+    previewError,
+    loading = false,
+    fromCache = false,
+  } = params;
   const kind = previewKindFor(media);
+  const base: ArtifactPreviewView = {
+    kind,
+    sizeLabel: formatBytes(sizeBytes),
+    loading,
+    fromCache,
+    ...(artifactUrl === undefined || artifactUrl === '' ? {} : { downloadUrl: artifactUrl }),
+    ...(previewError == null ? {} : { error: previewError }),
+  };
 
-  if (kind === 'image') {
-    const url = artifactUrl ?? preview?.url;
-    return {
-      kind,
-      ...(url === undefined || url === '' ? {} : { imageUrl: url }),
-      loading,
-      ...(previewError == null ? {} : { error: previewError }),
-    };
-  }
-
-  if (kind === 'text') {
-    return {
-      kind,
-      ...(preview?.text === undefined
-        ? {}
-        : { text: textHead(preview.text, params.textLines ?? 5) }),
-      loading,
-      ...(previewError == null ? {} : { error: previewError }),
-    };
-  }
-
-  if (kind === 'json') {
-    const fields = preview?.json === undefined ? [] : jsonFields(preview.json);
-    return {
-      kind,
-      ...(fields.length === 0 ? {} : { json: fields }),
+  switch (kind) {
+    case 'image': {
+      const url = artifactUrl ?? preview?.url;
+      return { ...base, ...(url === undefined || url === '' ? {} : { imageUrl: url }) };
+    }
+    case 'video':
+    case 'audio': {
+      const url = artifactUrl ?? preview?.url;
+      return { ...base, ...(url === undefined || url === '' ? {} : { mediaUrl: url }) };
+    }
+    case 'file':
+      return { ...base, ...(summary === undefined ? {} : { fileName: summary }) };
+    case 'json': {
+      const fields = preview?.json === undefined ? [] : jsonFields(preview.json);
+      if (fields.length > 0) return { ...base, jsonFields: fields };
       // A json artifact whose body did not parse still has text worth showing.
-      ...(fields.length === 0 && preview?.text !== undefined
-        ? { text: textHead(preview.text, 3) }
-        : {}),
-      loading,
-      ...(previewError == null ? {} : { error: previewError }),
-    };
+      return {
+        ...base,
+        ...(preview?.text === undefined ? {} : { lines: textHead(preview.text, 3) }),
+      };
+    }
+    case 'text':
+      return {
+        ...base,
+        ...(preview?.text === undefined
+          ? {}
+          : { lines: textHead(preview.text, params.textLines ?? 5) }),
+      };
   }
-
-  return { kind, meta: fileMetaOf(media, sizeBytes), loading, ...(previewError == null ? {} : { error: previewError }) };
-}
-
-/**
- * Whether a `fromCache` badge applies.
- *
- * The flag rides on the `artifact_ready` event payload, not on the envelope: the same
- * artifact row can be reused by one run and produced by the next, so a persisted column
- * would be wrong half the time.
- */
-export function cameFromCache(payload: Record<string, unknown> | undefined): boolean {
-  return payload?.['fromCache'] === true;
-}
-
-/** The media/cardinality/tag line the type badge shows. */
-export function typeBadgeLabel(media: MediaKind, cardinality: 'single' | 'list', semanticTag?: string): string {
-  const cardinalityLabel = cardinality === 'list' ? 'list' : 'one';
-  return semanticTag === undefined ? `${media} · ${cardinalityLabel}` : `${media} · ${cardinalityLabel} · ${semanticTag}`;
 }
 
 /** A manual artifact is one a human edited or adopted rather than one a step wrote. */
-export function isManualArtifact(artifact: ArtifactEnvelope | undefined): boolean {
+export function isManualArtifact(artifact: ArtifactEnvelope | null | undefined): boolean {
   return artifact?.origin === 'manual';
 }

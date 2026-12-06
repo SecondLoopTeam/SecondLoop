@@ -56,9 +56,13 @@ export interface NodeRuntime {
   artifactUrl?: string;
   error?: string;
   skipReason?: string;
+  /** Cost read back from the run view, so a refreshed page still shows it. */
+  usage?: NodeUsage;
   awaitingApproval: boolean;
   /** Candidate node ids for a `branch_select` checkpoint, in server order. */
   branchCandidates: string[];
+  /** Set on a candidate artifact once its checkpoint was answered. */
+  branchOutcome?: 'selected' | 'rejected';
 }
 
 /**
@@ -66,6 +70,26 @@ export interface NodeRuntime {
  * whole transcript in React state would grow without bound for no visible benefit.
  */
 const MAX_STREAM_CHARS = 8000;
+
+/**
+ * A server `UsageReport` as the card's `NodeUsage`.
+ *
+ * The report carries `sandboxSeconds`; the card formats milliseconds. Converting here, at
+ * the one boundary where the two shapes meet, keeps every other reader from having to
+ * remember which of the two it is holding.
+ */
+function usageFromReport(report: UsageReport): NodeUsage {
+  const tokens = report.promptTokens + report.completionTokens;
+  return {
+    // `durationMs` first: `sandboxSeconds` is container time, which is zero for a step that
+    // never got one, so reading only it made an LLM step claim "0 ms" after every refresh.
+    durationMs: report.durationMs ?? report.sandboxSeconds * 1000,
+    ...(tokens === 0 ? {} : { tokens }),
+    ...(report.estimatedCostUsdMicros === undefined
+      ? {}
+      : { estimatedCostUsdMicros: report.estimatedCostUsdMicros }),
+  };
+}
 
 export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> {
   const runtimes: Record<string, NodeRuntime> = {};
@@ -77,8 +101,10 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
       ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
       ...(node.error === undefined ? {} : { error: node.error }),
       ...(node.skipReason === undefined ? {} : { skipReason: node.skipReason }),
+      ...(node.usage === undefined ? {} : { usage: usageFromReport(node.usage) }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
+      ...(node.branchOutcome === undefined ? {} : { branchOutcome: node.branchOutcome }),
     };
   }
   return runtimes;
@@ -203,7 +229,12 @@ export function readUsage(payload: Record<string, unknown>): NodeUsage | undefin
     typeof usage === 'object' && usage !== null ? (usage as Record<string, unknown>) : payload;
   const report = source as Partial<UsageReport>;
 
-  const durationMs = readNumber(source, ['durationMs', 'sandboxSeconds']);
+  // `durationMs` is already milliseconds; `sandboxSeconds` is seconds. Reading them with
+  // one call treated a 12-second run as 12 ms, which is why a step could claim to have
+  // finished in "12 ms" after a visible twelve-second wait.
+  const reportedMs = readNumber(source, ['durationMs']);
+  const reportedSeconds = readNumber(source, ['sandboxSeconds']);
+  const durationMs = reportedMs ?? (reportedSeconds === undefined ? undefined : reportedSeconds * 1000);
   const cost = readNumber(source, ['estimatedCostUsdMicros']);
   const prompt = readNumber(report, ['promptTokens']);
   const completion = readNumber(report, ['completionTokens']);
@@ -250,4 +281,52 @@ export function formatDuration(durationMs: number): string {
 export function formatCost(micros: number): string {
   const usd = micros / 1_000_000;
   return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+}
+
+/**
+ * The top bar's run badge, in the shape the design uses: `Run #14 · 10:28 · 待拍板`.
+ *
+ * The three parts are deliberate. The ordinal identifies the run within its workflow in a
+ * way a human can say out loud; the clock time says *when*; the status word is what the
+ * operator acts on. A truncated UUID was none of those — it is a debugging token, and the
+ * plan forbids exactly that class of badge in the top bar.
+ */
+export function formatRunLabel(
+  run: { runNumber: number; createdAt: string; status: string },
+  statusLabels: Record<string, string>,
+  timeZone?: string,
+): string {
+  const created = new Date(run.createdAt);
+  const clock = Number.isNaN(created.getTime())
+    ? '--:--'
+    : created.toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        ...(timeZone === undefined ? {} : { timeZone }),
+      });
+  const status = statusLabels[run.status] ?? run.status;
+  return `Run #${String(run.runNumber)} · ${clock} · ${status}`;
+}
+
+/**
+ * Why a card was left out of a run, in words an operator can act on.
+ *
+ * The interpreter's `SkipReason` is a machine tag (`stale`, `not_reachable`, …) and the
+ * card used to print it verbatim, so the canvas showed English enum names — exactly the
+ * technical badge the subtraction-boundary criterion bars. Each value maps to a sentence
+ * that says what happened, because "stale" alone does not tell anyone what to do.
+ *
+ * An unknown tag falls back to a neutral sentence rather than the raw value: a future reason
+ * added in the planner should degrade to plain language, not leak its identifier.
+ */
+const SKIP_REASON_LABELS: Record<string, string> = {
+  stale: '上游已改动，本次运行未重新计算此节点',
+  not_reachable: '不在本次运行范围内',
+  branch_not_selected: '未选中此分支',
+  pruned: '已剪枝：该分支未被采纳',
+};
+
+export function describeSkipReason(reason: string): string {
+  return SKIP_REASON_LABELS[reason] ?? '本次运行未计算此节点';
 }

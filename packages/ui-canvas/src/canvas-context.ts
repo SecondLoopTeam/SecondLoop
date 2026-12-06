@@ -29,24 +29,55 @@ export interface DecisionOptions {
   selectedBranchNodeId?: string;
 }
 
+/** How much of the graph a re-run covers. */
+export type RerunScope = 'single' | 'downstream';
+
 export interface CanvasActions {
-  onRerun(nodeId: string): void;
+  /**
+   * Re-run one node. `single` recomputes just that node and marks downstream dirty without
+   * continuing; `downstream` continues. They are different operator intents — "redo this"
+   * versus "redo this and everything that depended on it" — so neither is a default.
+   */
+  onRerun(nodeId: string, scope: RerunScope): void;
   onAbort(nodeId: string): void;
   onSteer(nodeId: string, instruction: string): void;
   onDecision(nodeId: string, decision: ApprovalDecision, options: DecisionOptions): void;
   onOpenTrace(nodeId: string): void;
   /** Opens the step's config drawer. */
-  onOpenConfig(nodeId: string): void;
   /** Opens the node-scoped agent panel. */
   onOpenAgent(nodeId: string): void;
+  /** Opens the full-screen review modal for an artifact awaiting a decision. */
+  onOpenReview(nodeId: string): void;
   onSelectNode(nodeId: string | null): void;
   /**
    * A type edit is a server round-trip, never a local `graph` write: the resulting
    * diagnostics are what tells the operator their change rippled downstream.
    */
   onEditArtifactType(nodeId: string, dataType: DataTypeSpec): void;
+  /**
+   * Set what an entry artifact starts a run with.
+   *
+   * A separate action from `onEditArtifactType` because it is a different kind of edit: the
+   * type is structure, the value is content, and only the value has to reach the trigger
+   * before the run begins.
+   */
+  onEditSourceInput(nodeId: string, input: { value?: unknown; assetUri?: string }): void;
+  /**
+   * Upload a file for an entry artifact and store it as that entry's `assetUri`.
+   *
+   * Separate from `onEditSourceInput` because it has to talk to the upload target before the
+   * mutation can be written: the node only ever carries a storage URI, never bytes.
+   */
+  onUploadSourceAsset(nodeId: string, file: File): Promise<void>;
   /** Fetches the artifact body the card previews; the shell caches it. */
   onLoadPreview(nodeId: string): void;
+  /**
+   * Opens the connection-warning overlay for the edge that lands on this node.
+   *
+   * A warning is not a refusal — the edge exists — so the card cannot fix it locally. The
+   * overlay offers the four repairs the design draws.
+   */
+  onOpenEdgeWarning?(nodeId: string): void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {

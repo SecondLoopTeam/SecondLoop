@@ -138,7 +138,7 @@ describe('graphToFlow', () => {
     expect(edges[0]?.data?.diagnostics.length).toBeGreaterThan(0);
     // The run-blocking state must be visibly different from a plain red-free edge: it is
     // thicker and dashed as well as red.
-    expect(edges[0]?.style?.stroke).toBe('#f87171');
+    expect(edges[0]?.style?.stroke).toBe('var(--sl-danger)');
     expect(edges[0]?.style?.strokeWidth).toBe(3);
     expect(edges[0]?.style?.strokeDasharray).toBeDefined();
     expect(artifactData(nodes[0]?.data).typeState).toBe('incompatible');
@@ -210,7 +210,7 @@ describe('graphToFlow', () => {
     expect(byId.get('loop')?.markerEnd).toBeUndefined();
     // All four are valid, so all four share the valid colour.
     expect(new Set([...byId.values()].map((entry) => entry.style?.stroke))).toEqual(
-      new Set(['#34d399']),
+      new Set(['var(--sl-success)']),
     );
   });
 

@@ -37,10 +37,17 @@ export function sourceOf(kind: 'skill' | 'light', hasVariant: boolean): StepSour
   return hasVariant ? 'variant' : 'public';
 }
 
+/**
+ * The single source-of-definition label the step card's head carries.
+ *
+ * Chinese, and exactly three values, because the design gives the head room for one label
+ * and the operator's question is only ever "where does this definition live". The English
+ * `skillId` and the execution tier are drawer material, not card material.
+ */
 export const SOURCE_LABEL: Record<StepSource, string> = {
-  public: 'Public skill',
-  variant: 'This graph only',
-  light: 'Light step',
+  public: '公共技能',
+  variant: '本图技能',
+  light: '轻量步骤',
 };
 
 export interface StepEditDraft {
@@ -233,6 +240,8 @@ export interface ConfigField {
 
 /** A skill's declaration, as the palette hands it over. */
 export interface SkillOption {
+  /** The skill's human-readable summary, which the node-creator picker searches. */
+  description?: string;
   skillId: string;
   name: string;
   executionTier: StepNode['executionTier'];

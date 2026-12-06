@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ArtifactNode, DataTypeSpec, GraphIR, PortSpec, StepNode } from '@secondloop/core';
-import { analyzeLinking, capabilityGap } from './linking.js';
+import { analyzeLinking, capabilityGap, linkingMutation } from './linking.js';
 
 function port(slot: string, dataType: DataTypeSpec): PortSpec {
   return { slot, label: slot, required: true, dataType };
@@ -166,5 +166,67 @@ describe('capabilityGap', () => {
       'audio',
     );
     expect(gap.supported).toEqual(['markdown', 'json']);
+  });
+});
+
+describe('linkingMutation — sync_neighbour_type', () => {
+  const json = { media: 'json', cardinality: 'single' } as const;
+
+  it('adds a missing field to the upstream artifact instead of widening the port', () => {
+    // The artifact does not declare `coverPrompt`, which the step's port needs. The repair
+    // must add the field to the producer: rewriting the port to match the artifact would
+    // silence the warning while leaving the step short of data at run time.
+    const graph: GraphIR = {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        artifact('a', { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } }),
+        step('s', {
+          inputs: [
+            port('note', { media: 'json', cardinality: 'single', requiredFields: { title: 'string', coverPrompt: 'string' } }),
+          ],
+        }),
+      ],
+      edges: [{ id: 'e1', source: 'a', target: 's', direction: 'artifact_to_step', slot: 'note', kind: 'data' }],
+    };
+    const report = analyzeLinking(graph, 'a');
+    const sync = report.broken[0]?.actions.find((action) => action.kind === 'sync_neighbour_type');
+    expect(sync).toBeDefined();
+    // It writes the artifact, not the step.
+    expect(sync!.nodeId).toBe('a');
+    expect(sync!.dataType?.requiredFields).toEqual({ title: 'string', coverPrompt: 'string' });
+
+    const mutation = linkingMutation(sync!);
+    expect(mutation?.kind).toBe('updateArtifactType');
+    if (mutation?.kind !== 'updateArtifactType') return;
+    expect(mutation.nodeId).toBe('a');
+  });
+
+  it('rewrites a step port for a non-field mismatch, as an updateStep patch', () => {
+    // A media mismatch is a genuine disagreement, not incompleteness, so the repair lands
+    // on the step's port — and must be an `updateStep`, since `updateArtifactType` rejects
+    // a step node server-side.
+    const graph: GraphIR = {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        artifact('a', json),
+        step('s', { inputs: [port('note', { media: 'markdown', cardinality: 'single' })] }),
+      ],
+      edges: [{ id: 'e1', source: 'a', target: 's', direction: 'artifact_to_step', slot: 'note', kind: 'data' }],
+    };
+    const report = analyzeLinking(graph, 'a');
+    const sync = report.broken[0]?.actions.find((action) => action.kind === 'sync_neighbour_type');
+    expect(sync).toBeDefined();
+    expect(sync!.nodeId).toBe('s');
+
+    const mutation = linkingMutation(sync!);
+    expect(mutation?.kind).toBe('updateStep');
+    if (mutation?.kind !== 'updateStep') return;
+    expect(mutation.patch.inputs).toEqual([
+      { slot: 'note', label: 'note', required: true, dataType: json },
+    ]);
   });
 });

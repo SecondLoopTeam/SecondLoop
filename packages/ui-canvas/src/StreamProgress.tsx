@@ -33,20 +33,41 @@ export function StreamProgress({ stream, compact = false, maxLines }: StreamProg
   const running = stream.tools.filter((tool) => tool.status === 'running');
 
   return (
-    <div className={`slc-stream${stream.waiting ? ' slc-stream--waiting' : ''}`}>
-      {stream.waiting ? <p className="slc-stream__waiting">Waiting for your decision</p> : null}
+    <div
+      className={`mt-space-xs rounded border px-space-xs py-1 ${
+        stream.waiting
+          ? 'border-warning/40 bg-warning/10'
+          : 'border-border bg-surface-sunken'
+      }`}
+    >
+      {stream.waiting ? (
+        <p className="text-label-sm text-warning">Waiting for your decision</p>
+      ) : null}
 
-      {text.length > 0 ? <pre className="slc-stream__text">{text}</pre> : null}
+      {text.length > 0 ? (
+        <pre className="max-h-24 overflow-hidden whitespace-pre-wrap break-words font-mono-md text-label-sm text-text-muted">
+          {text}
+        </pre>
+      ) : null}
 
       {stream.tools.length > 0 ? (
-        <ul className="slc-stream__tools" aria-label="Tool activity">
+        <ul className="mt-1 flex flex-col gap-0.5" aria-label="Tool activity">
           {stream.tools.slice(-4).map((tool) => (
-            <li key={tool.id} className={`slc-tool slc-tool--${tool.status}`}>
-              <span className="slc-tool__dot" aria-hidden="true" />
-              <span className="slc-tool__name">{tool.name}</span>
-              <span className="slc-tool__status">{tool.status}</span>
+            <li key={tool.id} className="flex items-center gap-1 text-label-sm text-text-muted">
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  tool.status === 'running'
+                    ? 'bg-accent'
+                    : tool.status === 'failed'
+                      ? 'bg-danger'
+                      : 'bg-success'
+                }`}
+              />
+              <span className="truncate font-mono-md">{tool.name}</span>
+              <span className="text-text-muted">{tool.status}</span>
               {tool.detail !== undefined && !compact ? (
-                <span className="slc-tool__detail">{tool.detail}</span>
+                <span className="truncate text-text-muted">{tool.detail}</span>
               ) : null}
             </li>
           ))}
@@ -54,7 +75,7 @@ export function StreamProgress({ stream, compact = false, maxLines }: StreamProg
       ) : null}
 
       {running.length > 0 ? (
-        <p className="slc-stream__active" aria-live="polite">
+        <p className="mt-0.5 text-label-sm text-text-muted" aria-live="polite">
           {running.length === 1 ? `${running[0]?.name} running…` : `${running.length} tools running…`}
         </p>
       ) : null}

@@ -56,6 +56,14 @@ export type ArtifactFlowData = {
   requiresApproval: boolean;
   /** An artifact with no incoming edge is where a run may start. */
   entry: boolean;
+  /**
+   * The value an entry starts a run with.
+   *
+   * Only entries carry one. The card needs it to show what the operator typed and to seed
+   * its editor; without it the input looked empty on every reload even though the run was
+   * using the stored value.
+   */
+  sourceInput?: { value?: unknown; assetUri?: string };
   /** Rendered only to show what a pending diff would delete. */
   ghost: boolean;
 };
@@ -148,10 +156,17 @@ const FALLBACK_COLUMNS = 4;
 const FALLBACK_COLUMN_WIDTH = 320;
 const FALLBACK_ROW_HEIGHT = 220;
 
+/**
+ * Edge colour per type state, read from the semantic tokens.
+ *
+ * The values live in the stylesheet's `:root` / `.dark` blocks and nowhere else, so an
+ * edge follows the theme without this module knowing which theme is on — and a single
+ * definition of "warning" covers the edge, the badge and the card border.
+ */
 const TYPE_STROKE: Record<TypeMatchState, string> = {
-  valid: '#34d399',
-  warning: '#fbbf24',
-  incompatible: '#f87171',
+  valid: 'var(--sl-success)',
+  warning: 'var(--sl-warning)',
+  incompatible: 'var(--sl-danger)',
 };
 
 /** Line style per edge kind; `undefined` means solid. */
@@ -165,7 +180,7 @@ const KIND_DASH: Record<EdgeKind, string | undefined> = {
 /** An `incompatible` edge always reads as dashed, even when its kind is solid. */
 const INCOMPATIBLE_DASH = '6 3';
 
-const GHOST_STROKE = '#64748b';
+const GHOST_STROKE = 'var(--sl-text-muted)';
 
 function fallbackPosition(index: number): { x: number; y: number } {
   return {
@@ -266,7 +281,7 @@ function edgePresentation(
   if (edge.kind === 'prune') style.opacity = 0.55;
 
   const arrow = { type: 'arrowclosed' as const, color: stroke, width: 18, height: 18 };
-  const labelBgStyle = { fill: '#0b1120', fillOpacity: 0.9 };
+  const labelBgStyle = { fill: 'var(--sl-surface)', fillOpacity: 0.9 };
   const labelStyle = { fill: stroke, fontSize: 11, fontWeight: 600 };
 
   const className = ['slc-edge', `slc-edge--${state}`, blocked ? 'slc-edge--blocked' : '']
@@ -338,7 +353,7 @@ function ghostEdgePresentation(edge: BipartiteEdge): Partial<FlowEdge> {
     label: 'removed',
     labelShowBg: true,
     labelStyle: { fill: GHOST_STROKE, fontSize: 10 },
-    labelBgStyle: { fill: '#0b1120', fillOpacity: 0.9 },
+    labelBgStyle: { fill: 'var(--sl-surface)', fillOpacity: 0.9 },
   };
 }
 
@@ -364,6 +379,7 @@ function artifactData(
     deliverable: node.deliverable === true,
     requiresApproval: node.requiresApproval === true,
     entry,
+    ...(node.sourceInput === undefined ? {} : { sourceInput: node.sourceInput }),
     ghost,
   };
 }

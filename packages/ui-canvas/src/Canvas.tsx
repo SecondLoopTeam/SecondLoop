@@ -2,20 +2,21 @@
 import '@xyflow/react/dist/style.css';
 import {
   Background,
-  Controls,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
   useEdgesState,
   useNodesState,
+  useReactFlow,
   useViewport,
 } from '@xyflow/react';
-import type { Connection } from '@xyflow/react';
-import { useCallback, useEffect, useMemo } from 'react';
+import type { Connection, FinalConnectionState, OnConnectStartParams } from '@xyflow/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArtifactPreviewResponse,
   CanvasPositions,
   CanvasStreamEvent,
+  DataTypeSpec,
   GraphIR,
   RunView,
   TypeDiagnostic,
@@ -36,6 +37,10 @@ import { checkConnection } from './edge-check.js';
 import { lodForZoom } from './lod.js';
 import { deriveNodeStreams, runtimesFromRunView } from './run-state.js';
 import type { NodeRuntime } from './run-state.js';
+import { NodeCreatorPopover } from './NodeCreatorPopover.js';
+import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
+import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
+import type { SkillOption } from './skill-variant.js';
 
 /**
  * The canvas.
@@ -60,6 +65,21 @@ export interface CanvasProps extends CanvasActions {
    * still sends it as a `connect` mutation, which the server re-validates.
    */
   onConnectEdge(source: string, target: string, slot: string): void;
+  /**
+   * Called when a drag off a card is released on empty canvas instead of on a handle.
+   *
+   * The canvas picks the node kind from the source card — an artifact can only be followed
+   * by a step and a step only by an artifact — so the shell receives the operator's *choice*
+   * of skill or media, not a node kind, and turns it into the add + connect pair.
+   */
+  onCreateNode(
+    sourceNodeId: string,
+    direction: NodeCreationDirection,
+    dropPosition: { x: number; y: number },
+    choice: NodeCreationChoice,
+  ): void;
+  /** The skills the node-creator picker offers; empty until the palette has loaded. */
+  skills: readonly SkillOption[];
   onError?(error: Error): void;
   /** Fetched artifact bodies, keyed by artifact node id. */
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
@@ -80,6 +100,14 @@ const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepC
 const SNAP_GRID: [number, number] = [16, 16];
 const CONNECTION_RADIUS = 48;
 
+/**
+ * How far a press must travel before it counts as dragging off a handle rather than a click.
+ *
+ * A handle click is a real interaction (it selects, and on some cards opens the inspector), so
+ * it must not be mistaken for "drag to create"; a few pixels of jitter is not intent.
+ */
+const DRAG_THRESHOLD = 6;
+
 function CanvasSurface(props: CanvasProps) {
   const {
     graph,
@@ -88,6 +116,8 @@ function CanvasSurface(props: CanvasProps) {
     events,
     onPositionsChange,
     onConnectEdge,
+    onCreateNode,
+    skills,
     onError,
     previews,
     previewErrors,
@@ -100,11 +130,14 @@ function CanvasSurface(props: CanvasProps) {
     onSteer,
     onDecision,
     onOpenTrace,
-    onOpenConfig,
     onOpenAgent,
+    onOpenReview,
     onSelectNode,
     onEditArtifactType,
+    onEditSourceInput,
+    onUploadSourceAsset,
     onLoadPreview,
+    onOpenEdgeWarning,
   } = props;
 
   const derived = useMemo(
@@ -169,6 +202,82 @@ function CanvasSurface(props: CanvasProps) {
     [graph, onConnectEdge],
   );
 
+  /**
+   * A drag that starts on a source handle and ends on empty canvas builds the opposite card.
+   *
+   * React Flow has no concept of "connect to empty space": `onConnect` only fires when a
+   * connection lands on a handle, so a drop on the pane is otherwise just a cancelled drag.
+   * The start is captured here and the end decides — if `toNode` is null the operator let go
+   * over the background, which is the signal to open the picker rather than give up.
+   */
+  const { screenToFlowPosition } = useReactFlow();
+  const dragOrigin = useRef<{
+    nodeId: string;
+    direction: NodeCreationDirection;
+    start: { x: number; y: number };
+  } | null>(null);
+  const [pendingCreate, setPendingCreate] = useState<{
+    nodeId: string;
+    direction: NodeCreationDirection;
+    anchor: { x: number; y: number };
+    flow: { x: number; y: number };
+    upstream: DataTypeSpec | null;
+  } | null>(null);
+
+  const handleConnectStart = useCallback(
+    (event: MouseEvent | TouchEvent, params: OnConnectStartParams) => {
+      dragOrigin.current = null;
+      if (params.nodeId === null || params.handleType !== 'source') return;
+      const source = graph.nodes.find((node) => node.id === params.nodeId);
+      if (source === undefined) return;
+      // Only a source handle builds a card, and the kind it builds is its own opposite.
+      const direction = directionFromSourceNodeType(source.nodeType);
+      if (direction === null) return;
+      dragOrigin.current = { nodeId: params.nodeId, direction, start: eventPoint(event) };
+    },
+    [graph],
+  );
+
+  const handleConnectEnd = useCallback(
+    (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) => {
+      const origin = dragOrigin.current;
+      dragOrigin.current = null;
+      // A connection that reached a node is handled by `onConnect`; a drag that reached an
+      // incompatible node is a refusal. Either way `toNode` is set and no card is created.
+      if (origin === null || connectionState.toNode !== null) return;
+
+      const point = eventPoint(event);
+      // A click that never left the handle also ends with no target; without this the picker
+      // would pop open every time the operator merely tapped a handle to inspect it.
+      if (Math.hypot(point.x - origin.start.x, point.y - origin.start.y) < DRAG_THRESHOLD) return;
+
+      const upstream =
+        origin.direction === 'artifact_to_step'
+          ? artifactTypeOf(graph, origin.nodeId)
+          : null;
+      setPendingCreate({
+        nodeId: origin.nodeId,
+        direction: origin.direction,
+        anchor: point,
+        flow: screenToFlowPosition(point),
+        upstream,
+      });
+    },
+    [graph, screenToFlowPosition],
+  );
+
+  const chooseFromPopover = useCallback(
+    (choice: NodeCreationChoice) => {
+      const pending = pendingCreate;
+      if (pending === null) return;
+      setPendingCreate(null);
+      // Centre the new card on the drop point; the card's size is fixed per kind.
+      const size = pending.direction === 'artifact_to_step' ? STEP_NODE_SIZE : ARTIFACT_NODE_SIZE;
+      onCreateNode(pending.nodeId, pending.direction, dropNodePosition(pending.flow, size), choice);
+    },
+    [pendingCreate, onCreateNode],
+  );
+
   const runtimeValue = useMemo(
     () => ({
       onRerun,
@@ -176,11 +285,14 @@ function CanvasSurface(props: CanvasProps) {
       onSteer,
       onDecision,
       onOpenTrace,
-      onOpenConfig,
       onOpenAgent,
+      onOpenReview,
       onSelectNode,
       onEditArtifactType,
+      onEditSourceInput,
+      onUploadSourceAsset,
       onLoadPreview,
+      onOpenEdgeWarning,
       runId: run?.runId ?? null,
       lod,
       runtimes,
@@ -197,11 +309,14 @@ function CanvasSurface(props: CanvasProps) {
       onSteer,
       onDecision,
       onOpenTrace,
-      onOpenConfig,
       onOpenAgent,
+      onOpenReview,
       onSelectNode,
       onEditArtifactType,
+      onEditSourceInput,
+      onUploadSourceAsset,
       onLoadPreview,
+      onOpenEdgeWarning,
       run,
       lod,
       runtimes,
@@ -227,6 +342,8 @@ function CanvasSurface(props: CanvasProps) {
         onNodeClick={(_event, node) => onSelectNode(node.id)}
         onPaneClick={() => onSelectNode(null)}
         onConnect={handleConnect}
+        onConnectStart={handleConnectStart}
+        onConnectEnd={handleConnectEnd}
         isValidConnection={isValidConnection}
         snapToGrid
         snapGrid={SNAP_GRID}
@@ -236,23 +353,54 @@ function CanvasSurface(props: CanvasProps) {
         fitView
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >
-        <Background gap={16} size={1} />
-        <Controls showInteractive={false} />
+        <Background gap={16} size={1} color="var(--sl-canvas-dot)" />
+        {/*
+         * No `<Controls>`: the app's own `ZoomCluster` already offers zoom out, the current
+         * percentage, zoom in and fit. Two sets of the same four actions is the duplicate
+         * control the plan forbids, and React Flow's default styling is a fixed dark button
+         * that ignores the theme — it stayed near-black on a light canvas.
+         */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} />
       </ReactFlow>
+      {pendingCreate === null ? null : (
+        <NodeCreatorPopover
+          direction={pendingCreate.direction}
+          anchor={pendingCreate.anchor}
+          upstream={pendingCreate.upstream}
+          skills={skills}
+          onChooseSkill={(skill) => chooseFromPopover({ kind: 'skill', skill })}
+          onChooseMedia={(media) => chooseFromPopover({ kind: 'artifact', media })}
+          onCancel={() => setPendingCreate(null)}
+        />
+      )}
     </CanvasRuntimeContext.Provider>
   );
+}
+
+/** Client coordinates of a release, whether the gesture was a mouse or a touch. */
+function eventPoint(event: MouseEvent | TouchEvent): { x: number; y: number } {
+  if ('changedTouches' in event) {
+    const touch = event.changedTouches[0] ?? event.touches[0];
+    return { x: touch?.clientX ?? 0, y: touch?.clientY ?? 0 };
+  }
+  return { x: event.clientX, y: event.clientY };
+}
+
+/** The upstream artifact's type, so the picker can rank skills by whether they can read it. */
+function artifactTypeOf(graph: GraphIR, nodeId: string): DataTypeSpec | null {
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  return node !== undefined && node.nodeType === 'artifact' ? node.dataType : null;
 }
 
 /** The minimap is the only place a card's type state is read without its body. */
 function miniMapColor(node: { data?: { typeState?: string } }): string {
   switch (node.data?.typeState) {
     case 'incompatible':
-      return '#f87171';
+      return 'var(--sl-danger)';
     case 'warning':
-      return '#fbbf24';
+      return 'var(--sl-warning)';
     default:
-      return '#253352';
+      return 'var(--sl-border)';
   }
 }
 

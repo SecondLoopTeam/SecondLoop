@@ -3,31 +3,24 @@ import type { NodeProps } from '@xyflow/react';
 import { useCallback, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { StepFlowNode } from './graph-to-flow.js';
-import { formatCost, formatDuration } from './run-state.js';
+import { describeSkipReason, formatCost, formatDuration } from './run-state.js';
 import { SOURCE_LABEL, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 
 /**
  * A step, drawn as a compact action card.
  *
- * Deliberately smaller than an artifact card: the artifact is the thing being judged, the
- * step is the thing that made it. What it carries is what an operator needs while a run is
- * in flight — progress, tool calls, cost, the reason it failed — plus the two runtime
- * levers (soft steer, hard abort) and the two design-time doors (config drawer, agent).
+ * Deliberately a different *shape* from an artifact card, not just a different colour: a
+ * grey badge with an 8px radius against the artifact's white 4px sheet. That is what makes
+ * the bipartite graph readable at a glance — "the thing being judged" and "the thing that
+ * made it" never look interchangeable.
  *
- * `executionTier` is read-only here. It is derived from the step's source, so offering a
- * control for it would offer an edit the server would refuse.
+ * What it carries is what an operator needs while a run is in flight: the source of the
+ * definition (public skill / this graph's skill / light step), the runtime micro-state, and
+ * the cost. `executionTier` is *not* on the card — it is derived from the source, so a
+ * control for it would offer an edit the server refuses, and the design keeps it in the
+ * drawer instead.
  */
-
-const STATE_LABEL: Record<string, string> = {
-  queued: 'Queued',
-  running: 'Running',
-  waiting_approval: 'Waiting',
-  succeeded: 'Succeeded',
-  failed: 'Failed',
-  aborted: 'Aborted',
-  skipped: 'Skipped',
-};
 
 function statusOf(state: string): 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' {
   switch (state) {
@@ -45,6 +38,14 @@ function statusOf(state: string): 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' {
   }
 }
 
+const DOT_CLASS: Record<ReturnType<typeof statusOf>, string> = {
+  idle: 'bg-text-muted',
+  busy: 'bg-accent animate-pulse',
+  waiting: 'bg-warning animate-pulse',
+  ok: 'bg-success',
+  bad: 'bg-danger',
+};
+
 export function StepCard(props: NodeProps<StepFlowNode>) {
   const { id, data } = props;
   const runtime = useCanvasRuntime();
@@ -57,7 +58,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
   const source = sourceOf(data.kind, data.variantBase !== undefined);
-  const usage = stream?.usage;
+  // Live first, run view second. The stream only ever carries a step's own events, and the
+  // cost lands on the *artifact's* `artifact_ready` — so right after a refresh, when there is
+  // no live frame, the number has to come from the run view or the card reads as free.
+  const usage = stream?.usage ?? node?.usage;
+  /*
+   * Duration, tokens and cost on one mono line, as the design prints them. Assembled before
+   * the JSX because a node reports whatever subset it can: a builtin transform has a
+   * duration and no tokens, an agent step has all three, and the separator must not double.
+   */
+  const usageLine = [
+    usage?.durationMs === undefined ? null : formatDuration(usage.durationMs),
+    usage?.tokens === undefined ? null : `${usage.tokens.toLocaleString()} tok`,
+    usage?.estimatedCostUsdMicros === undefined ? null : formatCost(usage.estimatedCostUsdMicros),
+  ]
+    .filter((part): part is string => part !== null)
+    .join(' · ');
 
   const submitSteer = useCallback(() => {
     const text = instruction.trim();
@@ -67,118 +83,197 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     setSteering(false);
   }, [id, instruction, runtime]);
 
-  const classes = [
-    'slc-card',
-    'slc-card--step',
-    `slc-card--${lod}`,
-    `slc-card--${status}`,
-    `slc-card--type-${data.typeState}`,
-    data.ghost ? 'slc-card--ghost' : '',
-  ]
-    .filter((name) => name.length > 0)
-    .join(' ');
+  const borderClass =
+    status === 'bad'
+      ? 'border-danger'
+      : status === 'waiting'
+        ? 'border-2 border-warning ring-2 ring-warning/15'
+        : status === 'busy'
+          ? 'border-2 border-accent ring-2 ring-accent/15'
+          : data.typeState === 'incompatible'
+            ? 'border-2 border-danger border-dashed'
+            : data.typeState === 'warning'
+              ? 'border-warning'
+              : 'border-border';
 
   return (
     <article
-      className={classes}
+      className={[
+        'relative w-[176px] rounded-xl border bg-card-step floating-shadow',
+        borderClass,
+        data.ghost ? 'border-dashed opacity-40' : '',
+      ]
+        .filter((name) => name.length > 0)
+        .join(' ')}
       data-node-id={id}
       data-node-kind="step"
       data-lod={lod}
       data-type-state={data.typeState}
-      aria-label={`${data.label} — ${data.executionTier} step, ${STATE_LABEL[state] ?? state}`}
+      aria-label={data.label}
     >
-      <Handle type="target" position={Position.Left} className="slc-handle slc-handle--in" />
-      <Handle type="source" position={Position.Right} className="slc-handle slc-handle--out" />
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!h-3 !w-3 !rounded-full !border-2 !border-success !bg-surface"
+      />
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="!h-3 !w-3 !rounded-full !border-2 !border-success !bg-surface"
+      />
 
-      <header className="slc-card__head">
-        <span className={`slc-light slc-light--${status}`} aria-hidden="true" />
-        <span className="slc-card__title" title={data.label}>
-          {data.label}
-        </span>
+      <header
+        className={[
+          'flex h-8 items-center justify-between gap-1 rounded-t-xl border-b px-space-sm',
+          status === 'busy'
+            ? 'border-accent/20 bg-accent-soft/30'
+            : status === 'bad'
+              ? 'border-danger/20 bg-danger-soft/30'
+              : status === 'waiting'
+                ? 'border-warning/20 bg-warning-soft/40'
+                : 'border-border/60 bg-surface-sunken/40',
+        ].join(' ')}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`h-2 w-2 shrink-0 rounded-full ${DOT_CLASS[status]}`} aria-hidden="true" />
+          <span className="truncate font-title-md text-title-md text-text-primary" title={data.label}>
+            {data.label}
+          </span>
+        </div>
         <span
-          className={`slc-badge slc-badge--source-${source}`}
-          title={data.variantBase === undefined ? undefined : `Forked from ${data.variantBase}`}
+          className="shrink-0 rounded bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary"
+          title={data.variantBase === undefined ? undefined : `派生自 ${data.variantBase}`}
         >
           {SOURCE_LABEL[source]}
         </span>
       </header>
 
-      <p className="slc-card__subhead">
-        <span className="slc-card__tier" title="Derived from the step's source; not editable here">
-          {data.executionTier}
-        </span>
-        {data.skillId === undefined ? null : (
-          <span className="slc-card__skill" title={data.skillId}>
-            {data.skillId}
-          </span>
+      <div className="space-y-1.5 p-space-sm">
+        {status === 'busy' ? (
+          <div className="flex items-center gap-1.5 rounded bg-accent-soft/40 px-1.5 py-1 font-label-sm text-label-sm text-accent">
+            <span className="h-2.5 w-2.5 shrink-0 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+            <span className="truncate">
+              {stream?.tools.at(-1)?.name ?? '正在执行…'}
+            </span>
+          </div>
+        ) : null}
+
+        {lod !== 'overview' && status !== 'busy' ? (
+          <StreamProgress stream={stream} compact={lod === 'standard'} />
+        ) : null}
+
+        {usageLine === '' ? null : (
+          <div className="rounded bg-surface-sunken px-1.5 py-1 font-mono-sm text-mono-sm text-text-primary">
+            {usageLine}
+          </div>
         )}
-        {data.transformOp === undefined ? null : (
-          <span className="slc-card__skill">{data.transformOp}</span>
+
+        {node?.error !== undefined ? (
+          <div className="rounded bg-danger-soft/60 px-1.5 py-1 font-body-sm text-body-sm leading-snug text-danger">
+            {node.error}
+          </div>
+        ) : null}
+
+        {node?.skipReason !== undefined ? (
+          <div className="rounded border border-dashed border-text-muted px-1.5 py-1 font-body-sm text-body-sm text-text-muted">
+            已剪枝：{describeSkipReason(node.skipReason)}
+          </div>
+        ) : null}
+
+        {lod === 'overview' ? null : (
+          <div className="nodrag nopan flex items-center gap-1 pt-0.5">
+            {status === 'bad' ? (
+              <button
+                type="button"
+                className="flex h-6 w-full items-center justify-center gap-1 rounded bg-danger text-label-sm text-white hover:opacity-90"
+                onClick={() => runtime.onRerun(id, 'downstream')}
+              >
+                重试
+              </button>
+            ) : status === 'busy' ? (
+              <>
+                <button
+                  type="button"
+                  className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                  onClick={() => setSteering((open) => !open)}
+                >
+                  软纠偏
+                </button>
+                <button
+                  type="button"
+                  className="h-6 flex-1 rounded border border-danger/40 bg-danger-soft/40 text-label-sm text-danger hover:bg-danger-soft"
+                  onClick={() => runtime.onAbort(id)}
+                >
+                  中止
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                  onClick={() => runtime.onRerun(id, 'single')}
+                >
+                  单跑
+                </button>
+                <button
+                  type="button"
+                  className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                  onClick={() => runtime.onRerun(id, 'downstream')}
+                >
+                  重跑下游
+                </button>
+              </>
+            )}
+          </div>
         )}
-        <span className="slc-card__state">{STATE_LABEL[state] ?? state}</span>
-      </p>
 
-      {lod === 'overview' ? null : <StreamProgress stream={stream} compact={lod === 'standard'} />}
-
-      {lod === 'overview' ? null : usage === undefined ? null : (
-        <p className="slc-card__usage">
-          {usage.durationMs === undefined ? null : <span>{formatDuration(usage.durationMs)}</span>}
-          {usage.estimatedCostUsdMicros === undefined ? null : (
-            <span>{formatCost(usage.estimatedCostUsdMicros)}</span>
-          )}
-          {usage.tokens === undefined ? null : <span>{usage.tokens.toLocaleString()} tok</span>}
-        </p>
-      )}
-
-      {node?.error === undefined ? null : <p className="slc-card__error">{node.error}</p>}
-      {node?.skipReason === undefined ? null : (
-        <p className="slc-card__skip">Skipped: {node.skipReason}</p>
-      )}
-
-      {lod === 'overview' ? null : (
-        <footer className="slc-card__actions nodrag nopan">
-          <button type="button" onClick={() => runtime.onOpenConfig(id)} title="Edit this step's config">
-            Configure
-          </button>
-          <button type="button" onClick={() => runtime.onOpenAgent(id)} title="Edit this step with the agent">
-            Agent
-          </button>
-          <button type="button" onClick={() => setSteering((open) => !open)} title="Soft steer: keep the work, change the direction">
-            Steer
-          </button>
-          <button
-            type="button"
-            className="slc-card__danger"
-            onClick={() => runtime.onAbort(id)}
-            title="Hard abort: stop this step now"
-          >
-            Abort
-          </button>
-          {lod === 'detail' ? (
-            <button type="button" onClick={() => runtime.onOpenTrace(id)}>
-              Trace
+        {/* The design's card carries exactly two actions. Configuration and the trace log
+            are not buttons here: clicking the card opens the inspector rail, which is where
+            the design puts both, and a third button would be a second way in. */}
+        {lod === 'detail' ? (
+          <div className="nodrag nopan flex items-center gap-1">
+            <button
+              type="button"
+              className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+              onClick={() => runtime.onRerun(id, 'single')}
+            >
+              单跑
             </button>
-          ) : null}
-        </footer>
-      )}
+            <button
+              type="button"
+              className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+              onClick={() => runtime.onRerun(id, 'downstream')}
+            >
+              重跑下游
+            </button>
+          </div>
+        ) : null}
 
-      {lod !== 'overview' && steering ? (
-        <form
-          className="slc-card__steer nodrag nopan"
-          onSubmit={(event) => {
-            event.preventDefault();
-            submitSteer();
-          }}
-        >
-          <input
-            value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
-            placeholder="Soft steer instruction"
-            aria-label="Soft steer instruction"
-          />
-          <button type="submit">Send</button>
-        </form>
-      ) : null}
+        {lod !== 'overview' && steering ? (
+          <form
+            className="nodrag nopan flex items-center gap-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitSteer();
+            }}
+          >
+            <input
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+              placeholder="软纠偏指令"
+              aria-label="软纠偏指令"
+              className="h-6 min-w-0 flex-1 rounded border border-border bg-surface-raised px-1.5 text-label-sm"
+            />
+            <button
+              type="submit"
+              className="h-6 rounded bg-accent px-2 text-label-sm text-white hover:opacity-90"
+            >
+              发送
+            </button>
+          </form>
+        ) : null}
+      </div>
     </article>
   );
 }
