@@ -1,7 +1,7 @@
 {
   "targetType": "web",
   "name": "mobile-composer",
-  "description": "手机宽度下的输入条：胶囊能展开成改图输入框，输入后按钮变为可发送。软键盘遮挡无法在无头浏览器里复现，需要真机补测。",
+  "description": "手机宽度（390）下的输入条与画布手势：胶囊展开成改图输入框、能输入、左滑能平移画布。软键盘遮挡无头浏览器复现不了，需真机补测。",
   "steps": [
     {
       "name": "mobile",
@@ -38,6 +38,12 @@
       "name": "typed",
       "action": "wait",
       "ms": 400
+    },
+    {
+      "name": "pan-canvas",
+      "action": "swipe",
+      "direction": "left",
+      "amount": 300
     }
   ]
 }

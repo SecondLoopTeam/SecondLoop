@@ -27,7 +27,8 @@ ux_close()
 | `flows/run-with-mock-provider.json` | 起一次完整 Run 到终态 | 需先接 mock，见下 |
 | `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 绿（拦截图已实测） |
 | `flows/keyboard-modal-cycle.json` | 键盘：阻断弹窗 Esc 关闭 | 待复验（凭据缺失时弹窗被设置框遮住） |
-| `flows/mobile-composer.json` | 手机宽度：胶囊展开与输入 | 待复验 |
+| `flows/mobile-composer.json` | 手机宽度：胶囊展开、输入、左滑平移画布 | 绿（8/8） |
+| `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 

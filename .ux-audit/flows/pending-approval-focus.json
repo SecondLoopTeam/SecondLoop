@@ -1,0 +1,32 @@
+{
+  "targetType": "web",
+  "name": "pending-approval-focus",
+  "description": "待拍板徽标点击后应把对应节点带进视野。当前跑不了：本地没有处于「等待拍板」的 Run（唯一带待拍板的 Run #111 已失败，按设计被徽标过滤成 0）。等有活跃待拍板时再补跑。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "badge-click",
+      "action": "click",
+      "target": "处待拍板"
+    },
+    {
+      "name": "settle-focus",
+      "action": "wait",
+      "ms": 900
+    }
+  ]
+}
