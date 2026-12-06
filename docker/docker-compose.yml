@@ -58,6 +58,14 @@ services:
       - ${SECONDLOOP_SIGNING_KEY:?set SECONDLOOP_SIGNING_KEY in docker/.env}
       - --event-key
       - ${SECONDLOOP_EVENT_KEY:?set SECONDLOOP_EVENT_KEY in docker/.env}
+      # The dev server only learns about an app when something tells it the app's serve URL:
+      # either the app registers itself or the server is launched with `--sdk-url`. Nothing
+      # in this stack registers itself any more (the full `app` container is not part of the
+      # dev loop), so without this flag every run is accepted and then fails to reach the
+      # SDK. The host alias works because Inngest runs on the same Docker network as the
+      # sandbox jobs and resolves `host.docker.internal` to the host.
+      - --sdk-url
+      - http://host.docker.internal:${SECONDLOOP_DEV_API_PORT:-3099}/inngest
       # The UI and GraphQL surface have no auth of their own; keep them closed.
       - --no-ui
     depends_on:
@@ -100,12 +108,13 @@ services:
       # Job containers must reach this app by service name to post their callback, so
       # they join the compose network instead of the default bridge.
       SECONDLOOP_SANDBOX_NETWORK: ${COMPOSE_PROJECT_NAME:-secondloop}_default
-      # The text model and its key. Without these the control plane refuses to start.
-      SECONDLOOP_LLM_BASE_URL: ${SECONDLOOP_LLM_BASE_URL:?set SECONDLOOP_LLM_BASE_URL in docker/.env}
-      SECONDLOOP_LLM_API_KEY: ${SECONDLOOP_LLM_API_KEY:?set SECONDLOOP_LLM_API_KEY in docker/.env}
+      # Optional: the control plane boots without model credentials, so the workbench can
+      # be opened and the credentials entered there.
+      SECONDLOOP_LLM_BASE_URL: ${SECONDLOOP_LLM_BASE_URL:-}
+      SECONDLOOP_LLM_API_KEY: ${SECONDLOOP_LLM_API_KEY:-}
       SECONDLOOP_LLM_MODEL: ${SECONDLOOP_LLM_MODEL:-group/deepseek-flash}
-      # Image generation goes through the magpie MCP endpoint; it shares the key above.
-      SECONDLOOP_IMAGE_ENDPOINT: ${SECONDLOOP_IMAGE_ENDPOINT:-https://hub.logiconsole.com/mcp/magpie/image}
+      # Image generation reuses the Agent's base URL and key; only the model name differs.
+      SECONDLOOP_IMAGE_MODEL: ${SECONDLOOP_IMAGE_MODEL:-gpt-image-2}
     # The image runs as an unprivileged `node` user. The mounted socket is root:root 0660
     # inside the container, so the process needs the socket's group or every dispatch dies
     # with EACCES on /var/run/docker.sock before a sandbox even starts.

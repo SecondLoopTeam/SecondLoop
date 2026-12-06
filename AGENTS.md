@@ -18,3 +18,19 @@
   a worktree on the same commit reuses the image instead of rebuilding it.
 - Running it while an environment is already up reports the URL instead of starting a
   second stack.
+
+## Database migrations
+
+- `DATABASE_URL=postgres://secondloop:secondloop@127.0.0.1:55432/secondloop pnpm --filter
+  @secondloop/db migrate` applies `packages/db/migrations/`. `drizzle.config.ts` reads only
+  `DATABASE_URL`, and neither `docker/.env` nor `dev-local` sets it, so the variable has to
+  be passed explicitly. Against a fresh database this is the whole story.
+- **Two tables in the dev database are Inngest's, not this repo's**: `goose_db_version`
+  and `migrations`. Do not read them as this project's migration state — the project tracks
+  its own in `drizzle.__drizzle_migrations`.
+- That table is what `migrate` replays from. If it is empty on a database whose tables
+  already exist (a database restored from a dump, or one built before the table was
+  tracked), `migrate` starts at `0000` and fails on the first `CREATE TABLE`. The fix is to
+  insert the already-applied rows into `drizzle.__drizzle_migrations`; the hashes are the
+  ones a fresh `migrate` writes, so build them by migrating an empty database and copying
+  its rows over.

@@ -21,7 +21,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { promisify } from 'node:util';
@@ -141,10 +141,19 @@ async function ensureSandboxImage() {
   await mkdir(stampDir, { recursive: true });
   // The harness source counts as an input: the image bakes the bundled harness in, so a
   // change there with an unchanged Dockerfile would otherwise keep a stale image forever.
+  // The whole skill-runner package, not just its entry: the harness bundles every module it
+  // imports, so a change to the manifest parser or the workspace contract has to count as an
+  // input. Watching only `main.ts` left a stale image in place after the frontmatter parser
+  // gained multi-line sequence support, and every agentic skill then failed on a SKILL.md
+  // its own repository parsed fine.
   const inputs = [
     'apps/sandbox-image/Dockerfile',
     'apps/sandbox-image/package.json',
     'packages/skill-runner/src/main.ts',
+    ...(await readdir(join(ROOT, 'packages/skill-runner/src')).catch(() => []))
+      .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))
+      .sort()
+      .map((name) => `packages/skill-runner/src/${name}`),
   ];
   // Content, not mtime: checking out the same commit into a second worktree rewrites the
   // file timestamps, so an mtime fingerprint reported "changed" for identical code and
@@ -307,8 +316,6 @@ async function main() {
     SECONDLOOP_LLM_BASE_URL: env.SECONDLOOP_LLM_BASE_URL,
     SECONDLOOP_LLM_API_KEY: env.SECONDLOOP_LLM_API_KEY,
     SECONDLOOP_LLM_MODEL: env.SECONDLOOP_LLM_MODEL ?? 'group/deepseek-flash',
-    SECONDLOOP_IMAGE_ENDPOINT:
-      env.SECONDLOOP_IMAGE_ENDPOINT ?? 'https://hub.logiconsole.com/mcp/magpie/image',
     SECONDLOOP_PORT: String(API_PORT),
     // The API only serves the SPA in production. In dev Vite does, and the built `dist/`
     // may not exist at all in a fresh worktree — which made `serveStatic` log a missing-root
