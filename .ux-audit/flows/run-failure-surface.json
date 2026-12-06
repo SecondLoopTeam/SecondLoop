@@ -1,0 +1,39 @@
+{
+  "targetType": "web",
+  "name": "run-failure-surface",
+  "description": "失败呈现：把 Agent 通道指向一个没人监听的端口后运行，失败节点应红框标注原因并给出「重试」。前置动作不在剧本里（改设置），跑前手动把 Base URL 设成 http://127.0.0.1:9/v1，跑完改回。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "wait",
+      "action": "wait",
+      "ms": 15000
+    },
+    {
+      "name": "failed",
+      "action": "assert",
+      "expect": {
+        "text": "重试"
+      }
+    }
+  ]
+}

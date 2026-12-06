@@ -1,0 +1,42 @@
+{
+  "targetType": "web",
+  "name": "run-history-pagination",
+  "description": "运行历史翻页：点「加载更早的运行」应追加更早的记录。当前为红——点击后列表不增长，且该按钮与最后一行在视觉上重叠；接口明明还有 30 多条（默认页 20 条，cursor 生效）。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "open-runs",
+      "action": "click",
+      "target": "Run #"
+    },
+    {
+      "name": "menu",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "load-more",
+      "action": "click",
+      "target": "加载更早的运行"
+    },
+    {
+      "name": "loaded",
+      "action": "wait",
+      "ms": 2500
+    }
+  ]
+}
