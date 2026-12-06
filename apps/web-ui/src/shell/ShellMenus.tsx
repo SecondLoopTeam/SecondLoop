@@ -16,7 +16,7 @@ function MenuShell(props: { children: React.ReactNode; width: string; align?: 'l
   const align = props.align ?? 'left';
   return (
     <div
-      className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+      className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
     >
       {props.children}
     </div>
@@ -137,7 +137,7 @@ const STATUS_LABEL: Record<string, string> = {
 export function RunHistoryMenu(props: RunHistoryMenuProps) {
   return (
     <MenuShell width="w-[340px]" align="right">
-      <div className="max-h-[360px] overflow-y-auto p-1">
+      <div className="max-h-[360px] min-h-0 overflow-y-auto overscroll-contain p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
         ) : null}
@@ -165,7 +165,8 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
               </div>
               <div className="flex items-center justify-between gap-1.5 pl-3">
                 <span className="truncate font-mono-sm text-mono-sm text-text-muted">{run.runId}</span>
-                {run.pendingApprovals > 0 ? (
+                {run.pendingApprovals > 0 &&
+                (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
                   <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning">
                     {run.pendingApprovals} 处待拍板
                   </span>

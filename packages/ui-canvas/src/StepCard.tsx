@@ -6,6 +6,7 @@ import type { StepFlowNode } from './graph-to-flow.js';
 import { describeSkipReason, formatCost, formatDuration } from './run-state.js';
 import { SOURCE_LABEL, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
+import { describeRunError } from './error-text.js';
 
 /**
  * A step, drawn as a compact action card.
@@ -170,7 +171,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
         {node?.error !== undefined ? (
           <div className="rounded bg-danger-soft/60 px-1.5 py-1 font-body-sm text-body-sm leading-snug text-danger">
-            {node.error}
+            {describeRunError(node.error)}
           </div>
         ) : null}
 

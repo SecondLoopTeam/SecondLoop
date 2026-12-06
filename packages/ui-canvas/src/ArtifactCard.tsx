@@ -10,6 +10,7 @@ import { useCanvasRuntime } from './canvas-context.js';
 import type { ArtifactFlowData, ArtifactFlowNode } from './graph-to-flow.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
+import { describeRunError } from './error-text.js';
 
 /**
  * An artifact, drawn as a card whose body *is* the artifact.
@@ -375,7 +376,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
         {status === 'bad' && node?.error !== undefined ? (
           <div className="rounded bg-danger-soft/60 px-1.5 py-1 font-body-sm text-body-sm leading-snug text-danger">
-            {node.error}
+            {describeRunError(node.error)}
           </div>
         ) : null}
 
@@ -444,7 +445,7 @@ function ArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
   if (view.error !== undefined) {
     return (
       <div className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger">
-        {view.error}
+        {describeRunError(view.error)}
       </div>
     );
   }

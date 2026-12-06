@@ -202,6 +202,8 @@ export function App() {
   const [decisionPending, setDecisionPending] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  const lastStartAtRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [agentMessages, setAgentMessages] = useState<
@@ -753,6 +755,12 @@ export function App() {
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
       if (graph === null) return;
+      // Ten clicks on 运行 used to start seven runs, one of them still queued: the button
+      // never disabled and `starting` is state, so every click in the same frame passed.
+      // The ref stops overlapping starts; the cooldown also swallows a burst of clicks that
+      // arrives after a fast run has already finished and re-enabled the button.
+      if (startingRef.current) return;
+      if (Date.now() - lastStartAtRef.current < 1500) return;
       const gate = canRun(graph);
       // Only `incompatible` blocks. A warning is the operator's call, so it becomes a
       // confirmation instead of a refusal — otherwise the acknowledge path is unreachable.
@@ -768,6 +776,8 @@ export function App() {
         return;
       }
 
+      startingRef.current = true;
+      lastStartAtRef.current = Date.now();
       setStarting(true);
       setShellError(null);
       try {
@@ -781,6 +791,7 @@ export function App() {
       } catch (cause) {
         reportError(cause);
       } finally {
+        startingRef.current = false;
         setStarting(false);
       }
     },
@@ -1868,7 +1879,7 @@ export function App() {
         pendingApprovals={pendingApprovals.length}
         deliverableCount={deliverables.length}
         canRun={runAllowed}
-        isRunning={run?.status === 'running'}
+        isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
         onOpenWorkflowMenu={() => setWorkflowMenuOpen((open) => !open)}
         onOpenRunMenu={() => setRunMenuOpen((open) => !open)}

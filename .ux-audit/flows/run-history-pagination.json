@@ -1,7 +1,7 @@
 {
   "targetType": "web",
   "name": "run-history-pagination",
-  "description": "运行历史翻页：点「加载更早的运行」应追加更早的记录。当前为红——点击后列表不增长，且该按钮与最后一行在视觉上重叠；接口明明还有 30 多条（默认页 20 条，cursor 生效）。",
+  "description": "运行历史翻页：点「加载更早的运行」应在列表末尾追加更早的记录。追加发生在末尾，停在顶部看不到——必须滚动列表才看得到，所以这条剧本末尾带一次向下滚动。",
   "steps": [
     {
       "name": "desktop",
@@ -37,6 +37,13 @@
       "name": "loaded",
       "action": "wait",
       "ms": 2500
+    },
+    {
+      "name": "scroll-list",
+      "action": "scroll",
+      "direction": "down",
+      "amount": 6,
+      "target": "加载更早的运行"
     }
   ]
 }

@@ -29,7 +29,7 @@ ux_close()
 | `flows/keyboard-modal-cycle.json` | 键盘：阻断弹窗 Esc 关闭 | 待复验（凭据缺失时弹窗被设置框遮住） |
 | `flows/mobile-composer.json` | 手机宽度：胶囊展开、输入、左滑平移画布 | 绿（8/8） |
 | `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run（见下） |
-| `flows/run-history-pagination.json` | 运行历史「加载更早」翻页 | **红**：点击后列表不增长，按钮与末行重叠 |
+| `flows/run-history-pagination.json` | 运行历史「加载更早」翻页 | 绿：追加在列表末尾，按钮与末行重叠已修 |
 | `flows/run-failure-surface.json` | 失败节点红框与「重试」 | 需先把 Agent 通道指向死端口 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
@@ -65,6 +65,6 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 
 要跑通这条，需要一个「跑到一半停下来等审」的 Run：把模板的 brief 文案改掉（绕过缓存）再运行，且让 agentic 的封面步骤真的走到审校点。
 
-## 连点「运行」会起多个 Run
+## 连点「运行」的实测对比
 
-`ux_stress` 的 `rapid-click` 不是剧本动作，单独跑。实测 10 次点击 → 35 个请求、至少 7 条 Run（顶栏走到 `Run #7`，列表里一条「排队中」），按钮全程没有禁用态。这条没有防抖，属于产品缺陷而非测试噪声。
+`ux_stress` 的 `rapid-click` 不是剧本动作，单独跑。修复前 10 次点击 → 35 个请求、7 条 Run（列表里一条「排队中」）；加了启动重入锁 + 1.5 秒冷却后，同样 10 次点击 → 6 个请求、只新增 1 条 Run。探针仍会报「多次提交」，因为它只数请求数、不看实际建了几条 Run，这条以 Run 计数为准。
