@@ -115,6 +115,11 @@ const server = createServer(async (request, response) => {
     // The app streams chat completions. Answering a `stream: true` request with a plain JSON
     // body reads as "model returned an empty response (0 completion tokens)", so the stub has
     // to speak SSE whenever the caller asks for it.
+    // UXSLOW holds the answer back so the run can be watched while a step is in flight.
+    if (raw.includes('UXSLOW')) {
+      await new Promise((resolve) => setTimeout(resolve, 9000));
+    }
+
     // A run whose brief carries UXFAIL makes the stub answer 500, which is how the
     // degradation path (upstream 5xx) gets exercised without touching real credentials.
     if (raw.includes('UXFAIL')) {
