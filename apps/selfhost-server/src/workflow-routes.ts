@@ -45,6 +45,28 @@ function emptyBlackboard(): BlackboardSnapshot {
   };
 }
 
+/**
+ * A template has to arrive with a topic.
+ *
+ * `xhs-note-writer` answers `{"error": "no topic"}` when the blackboard is empty, by design:
+ * it refuses to invent one. A template created on an empty blackboard therefore ran, produced
+ * an error artifact, and looked broken. These are sample values the operator can see and edit
+ * in the blackboard bar — not hidden defaults.
+ */
+function templateBlackboard(): BlackboardSnapshot {
+  const entries = {
+    topic: '冷萃咖啡液：冰箱里放一夜，早上直接喝',
+    brandVoice: '通勤上班族的轻松口吻，短句，不夸张',
+    bannedWords: '最好、第一、国家级',
+  };
+  return {
+    version: 1,
+    contentHash: computeBlackboardContentHash(entries, {}),
+    entries,
+    assetUris: {},
+  };
+}
+
 function toSummary(row: WorkflowRow): WorkflowSummary {
   return {
     graphId: row.graphId,
@@ -153,7 +175,7 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       }
     }
 
-    const blackboard = emptyBlackboard();
+    const blackboard = body.seed === 'template' ? templateBlackboard() : emptyBlackboard();
     // Index first: the draft row is unreachable without it, and `save` writes the draft and
     // its undo baseline in two statements that assume the workflow exists.
     await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId, name });

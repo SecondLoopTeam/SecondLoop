@@ -44,7 +44,8 @@ note; you turn its `coverPrompt` into the one image that appears in the feed.
 # Inputs
 
 - `/workspace/input/index.json` describes the upstream artifact. Its prefetched copy is
-  already on disk at `/workspace/input/upstream/<inputSlot>/<file>` — read that path, not
+  already on disk at `/workspace/input/upstream/<inputSlot>/<inputSlot>.<ext>` (for the
+  `note` slot that is `/workspace/input/upstream/note/note.json`) — read that path, not
   a path derived from the artifact id.
 - `/workspace/input/blackboard.json` holds the operator's entries.
 

@@ -45,7 +45,7 @@ a human can approve or reject at the next checkpoint.
 # Inputs
 
 - `/workspace/input/index.json` describes the upstream artifact. Its prefetched copy is
-  already on disk at `/workspace/input/upstream/<artifactId>/<file>` — read that path, not
+  already on disk at `/workspace/input/upstream/<inputSlot>/<inputSlot>.<ext>` — read that path, not
   a path derived from the artifact id.
 - `/workspace/input/blackboard.json` holds the operator's blackboard entries.
 

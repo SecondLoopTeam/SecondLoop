@@ -136,10 +136,10 @@ describe('prepareWorkspaceInput', () => {
     expect(report.blackboard.contentHash).toBe('sha256:abc');
     expect(report.blackboard.entries).toEqual({ brief: 'a lighthouse at dusk' });
     expect(report.prefetched).toHaveLength(1);
-    expect(report.prefetched[0]?.relativePath).toBe('upstream/script/small.md');
+    expect(report.prefetched[0]?.relativePath).toBe('upstream/script/script.md');
     expect(report.deferred).toEqual([]);
     expect(
-      await readFile(join(inputDir, 'upstream', 'script', 'small.md'), 'utf8'),
+      await readFile(join(inputDir, 'upstream', 'script', 'script.md'), 'utf8'),
     ).toBe('small artifact body');
   });
 

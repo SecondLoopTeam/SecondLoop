@@ -46,7 +46,7 @@ can build on without re-reading anything else.
 - `/workspace/input/index.json` lists every upstream artifact with its node id, type and
   local path. Read it first.
 - `/workspace/input/blackboard.json` holds the operator's blackboard entries.
-- Upstream files sit under `/workspace/input/upstream/<inputSlot>/`.
+- Upstream files sit under `/workspace/input/upstream/<inputSlot>/<inputSlot>.<ext>`.
 
 # Steps
 

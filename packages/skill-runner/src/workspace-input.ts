@@ -93,6 +93,7 @@ export async function prepareWorkspaceInput(
   const prefetchAll = options.manifest.frontmatter.prefetchInputs;
   const prefetched: PrefetchedInput[] = [];
   const deferred: DeferredInput[] = [];
+  const taken = new Set<string>();
 
   for (const [inputSlot, entry] of Object.entries(index)) {
     assertSafeInputSlot(inputSlot);
@@ -109,11 +110,12 @@ export async function prepareWorkspaceInput(
 
     // The index is keyed by inputSlot, so each slot owns its own directory and the file
     // name cannot collide with another slot's.
-    const fileName = deriveFileName(entry);
+    const fileName = deriveFileName(entry, inputSlot, taken);
     const targetDir = join(inputDir, UPSTREAM_DIR_NAME, inputSlot);
     await mkdir(targetDir, { recursive: true });
     const targetPath = join(targetDir, fileName);
 
+    taken.add(fileName);
     const written = await downloadToFile(entry, targetPath);
 
     prefetched.push({
@@ -245,11 +247,46 @@ function assertSafeInputSlot(inputSlot: string): void {
   }
 }
 
-function deriveFileName(entry: InputIndexEntry): string {
+/**
+ * Name the prefetched copy after its input slot, not after the storage key.
+ *
+ * The storage key is `<artifactId>-<inputHash>.json` — unique, but not something a Skill can
+ * know: a model asked to read `upstream/note/` has to guess, and a real run failed doing
+ * exactly that (`note-9e6098c6306c.json` next to the real
+ * `xhs-note-writer-note-9e6098c6306c.json`). Naming the file `<slot>.<ext>` makes the path
+ * in the Workspace Contract literally true and keeps two artifacts in one slot apart with a
+ * numeric suffix.
+ */
+function deriveFileName(entry: InputIndexEntry, inputSlot: string, taken: Set<string>): string {
+  const extension = extensionOf(entry);
+  const base = `${inputSlot}${extension}`;
+  if (!taken.has(base)) return base;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${inputSlot}-${index}${extension}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+const DEFAULT_EXTENSION_BY_TYPE: Record<ArtifactType, string> = {
+  markdown: '.md',
+  text: '.txt',
+  json: '.json',
+  image: '.png',
+  audio: '.wav',
+  video: '.mp4',
+  bundle: '.zip',
+};
+
+function extensionOf(entry: InputIndexEntry): string {
   const fromUri = safeBaseName(entry.storageUri);
-  if (fromUri !== null) return fromUri;
-  const fromArtifact = safeBaseName(entry.artifactId);
-  return fromArtifact ?? 'artifact';
+  if (fromUri !== null) {
+    const dot = fromUri.lastIndexOf('.');
+    if (dot > 0) {
+      const extension = fromUri.slice(dot).replace(/[^A-Za-z0-9.]/g, '');
+      if (extension.length > 1) return extension;
+    }
+  }
+  return DEFAULT_EXTENSION_BY_TYPE[entry.type] ?? '.bin';
 }
 
 function safeBaseName(value: string): string | null {
