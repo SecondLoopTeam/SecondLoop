@@ -28,7 +28,7 @@ ux_close()
 | `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 绿（拦截图已实测） |
 | `flows/keyboard-modal-cycle.json` | 键盘：阻断弹窗 Esc 关闭 | 待复验（凭据缺失时弹窗被设置框遮住） |
 | `flows/mobile-composer.json` | 手机宽度：胶囊展开、输入、左滑平移画布 | 绿（8/8） |
-| `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run |
+| `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run（见下） |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 
@@ -53,3 +53,12 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 ## 压测不进剧本
 
 `ux_stress` 的三种模式（空提交 / 超长输入 / 连点）不是 `ux_run_flow` 的动作，只能单独调。跑之前先想清楚它会不会写进真实状态：设置弹窗的字段是**输入即保存**的，`long-input` 和 `empty-submit` 会把 Base URL 与已存密钥一起改掉。要压测这一屏，先备份 `GET /api/settings`，压完用 `PUT /api/settings`（`{role, protocol, baseUrl, defaultModel}`，不传 `apiKey` 表示保留）写回去——密钥若已被清空则只能重新填。
+
+## 待拍板聚焦为什么还没跑通
+
+`App.tsx` 的 `focusNextApproval` 会在点徽标时切到该 Run 并选中 `artifactNodeId`，机制在代码里是通的。但本地拿不到可点的目标：
+
+1. 顶栏徽标按设计过滤掉已中止/失败的 Run，而运行列表仍给失败的 Run #111 标「1 处待拍板」——两处口径不一致，徽标被禁用。
+2. 用 mock 桩重跑模板时两个步骤都命中产物缓存，`pendingApprovals` 恒为 0，也不会产生新的待审产物。
+
+要跑通这条，需要一个「跑到一半停下来等审」的 Run：把模板的 brief 文案改掉（绕过缓存）再运行，且让 agentic 的封面步骤真的走到审校点。
