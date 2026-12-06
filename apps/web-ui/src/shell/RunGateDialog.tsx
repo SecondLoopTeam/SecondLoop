@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 
 /**
  * The pre-run gate.
@@ -31,11 +32,14 @@ export function RunGateDialog(props: RunGateDialogProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [props.onCancel]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
 
   const blocked = props.gate.kind === 'blocked';
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
       <div
+        ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="run-gate-title"

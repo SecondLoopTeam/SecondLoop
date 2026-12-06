@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import type { DeliverableEntry } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { formatBytes } from '@secondloop/ui-canvas';
 
 /**
@@ -39,10 +40,13 @@ export function DeliverablesOverlay(props: DeliverablesOverlayProps) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [props.onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="deliverables-title"
