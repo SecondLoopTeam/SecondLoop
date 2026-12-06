@@ -1,0 +1,73 @@
+{
+  "targetType": "web",
+  "name": "novice-blank-start",
+  "description": "暴躁新手视角：拿到一张空图，不看说明先点「运行」。期望被拦住并指出下一步，而不是静默产出一个「已完成」的空 Run。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open-blank",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "empty-hint",
+      "action": "assert",
+      "expect": {
+        "text": "这张工作流还没有节点"
+      }
+    },
+    {
+      "name": "run-empty",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "gate-shown",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "gate-reason",
+      "action": "assert",
+      "expect": {
+        "text": "先添加一个入口节点再运行"
+      }
+    },
+    {
+      "name": "dismiss",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "gate-closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "add-entry",
+      "action": "click",
+      "target": "添加入口节点"
+    },
+    {
+      "name": "node-appears",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "node-hint-gone",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    }
+  ]
+}

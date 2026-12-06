@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Icon } from '../icons/Icon.js';
 
 /**
@@ -21,6 +22,16 @@ export interface RunGateDialogProps {
 }
 
 export function RunGateDialog(props: RunGateDialogProps) {
+  // Esc cancels, like every other modal here. A keyboard operator who could open this
+  // dialog from 运行 but not dismiss it was stuck behind it.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') props.onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [props.onCancel]);
+
   const blocked = props.gate.kind === 'blocked';
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
@@ -42,7 +53,7 @@ export function RunGateDialog(props: RunGateDialogProps) {
             </h1>
             <p className="mt-0.5 font-body-sm text-body-sm text-text-secondary">
               {blocked
-                ? '存在阻断性连线，先修好再运行。'
+                ? '存在阻断性问题，先修好再运行。'
                 : '这些不会阻止运行，但会影响产出质量。'}
             </p>
           </div>

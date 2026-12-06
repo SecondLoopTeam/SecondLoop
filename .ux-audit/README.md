@@ -25,6 +25,9 @@ ux_close()
 | `flows/deliverables-drawer.json` | 交付物抽屉与真实扩展名/MIME | 绿（7/7） |
 | `flows/focus-audit.json` | 焦点样式专项探针 | **红**：画布节点与连线的焦点环探针不认 |
 | `flows/run-with-mock-provider.json` | 起一次完整 Run 到终态 | 需先接 mock，见下 |
+| `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 绿（拦截图已实测） |
+| `flows/keyboard-modal-cycle.json` | 键盘：阻断弹窗 Esc 关闭 | 待复验（凭据缺失时弹窗被设置框遮住） |
+| `flows/mobile-composer.json` | 手机宽度：胶囊展开与输入 | 待复验 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 
@@ -45,3 +48,7 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 1. 每个剧本自己设 `viewport`，不要依赖上一个剧本留下的视口。
 2. 断言用页面上稳定出现的文案（顶栏、标题），不要断言会随数据变化的数字。
 3. 涉及真实生成、下载落盘、删除的步骤不要写进剧本。
+
+## 压测不进剧本
+
+`ux_stress` 的三种模式（空提交 / 超长输入 / 连点）不是 `ux_run_flow` 的动作，只能单独调。跑之前先想清楚它会不会写进真实状态：设置弹窗的字段是**输入即保存**的，`long-input` 和 `empty-submit` 会把 Base URL 与已存密钥一起改掉。要压测这一屏，先备份 `GET /api/settings`，压完用 `PUT /api/settings`（`{role, protocol, baseUrl, defaultModel}`，不传 `apiKey` 表示保留）写回去——密钥若已被清空则只能重新填。

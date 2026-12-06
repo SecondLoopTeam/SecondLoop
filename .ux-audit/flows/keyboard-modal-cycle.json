@@ -1,0 +1,56 @@
+{
+  "targetType": "web",
+  "name": "keyboard-modal-cycle",
+  "description": "纯键盘用户：从「运行」打开阻断弹窗，Tab 能在弹窗内移动焦点，Esc 能关掉弹窗并把焦点还给画布。已知缺口：焦点不会被锁在弹窗内（Tab 会跑到顶栏的主题按钮上）。",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "http://127.0.0.1:5174/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "open-gate",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "gate",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "gate-title",
+      "action": "assert",
+      "expect": {
+        "text": "这张图现在还不能运行"
+      }
+    },
+    {
+      "name": "esc",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "back-to-canvas",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    }
+  ]
+}

@@ -387,7 +387,13 @@ export function nodeTypeState(graph: GraphIR, nodeId: string): TypeMatchState {
  * make that path unreachable.
  */
 export function canRun(graph: GraphIR): { ok: boolean; reasons: string[] } {
-  const reasons = validateGraph(graph).map((issue) => issue.message);
+  // An empty graph is a legitimate draft, so `validateGraph` says nothing about it — but it
+  // is not a runnable graph. Without this the run gate opened, the run finished instantly
+  // with zero nodes, and the top bar reported 已完成, which reads as "it worked".
+  const reasons =
+    graph.nodes.length === 0
+      ? ['这张工作流还没有节点，先添加一个入口节点再运行']
+      : validateGraph(graph).map((issue) => issue.message);
   for (const diagnostic of validateTypes(graph)) {
     if (diagnostic.state === 'incompatible') reasons.push(diagnostic.message);
   }
