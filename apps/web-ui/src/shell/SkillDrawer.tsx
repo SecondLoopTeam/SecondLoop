@@ -91,7 +91,10 @@ export function SkillDrawer(props: SkillDrawerProps) {
   const summary = props.summary;
 
   return (
-    <aside className="z-30 flex h-full w-[360px] shrink-0 flex-col border-l border-border bg-surface">
+    <aside
+      aria-label="技能详情"
+      className="z-30 flex h-full w-[360px] shrink-0 flex-col border-l border-border bg-surface"
+    >
       <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-space-lg py-space-md">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
@@ -106,7 +109,7 @@ export function SkillDrawer(props: SkillDrawerProps) {
         </div>
         <button
           type="button"
-          aria-label="关闭"
+          aria-label="关闭技能详情"
           onClick={props.onClose}
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
         >

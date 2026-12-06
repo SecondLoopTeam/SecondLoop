@@ -100,7 +100,10 @@ export function StepInspector(props: StepInspectorProps) {
   }, [node, skills]);
 
   return (
-    <aside className="z-30 flex h-full w-[340px] shrink-0 flex-col border-l border-border bg-surface">
+    <aside
+      aria-label="步骤检查器"
+      className="z-30 flex h-full w-[340px] shrink-0 flex-col border-l border-border bg-surface"
+    >
       <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-space-lg py-space-md">
         <div className="min-w-0">
           <input
