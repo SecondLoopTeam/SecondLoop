@@ -64,17 +64,16 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 新建的产物卡若类型对不上上游，卡片立刻标「不匹配」，底部差异面板同时列出后果
 （实测：`image 产物无法被接受 json 的端口读取`），可以「放弃」或「应用到画布」二选一。
 
-## 待拍板聚焦为什么还没跑通
+## 待拍板徽标聚焦：已跑通（复现步骤）
 
-`App.tsx` 的 `focusNextApproval` 会在点徽标时切到该 Run 并选中 `artifactNodeId`，机制在代码里是通的。但本地拿不到可点的目标：
+实测：选中 Run #118（已完成）后点顶栏「1 处待拍板」，界面切到 Run #121 · 待拍板，并选中产出待审产物的 Note 卡，卡片展开「采纳放行／全屏审校／驳回重跑／下载」。
 
-1. 顶栏徽标按设计过滤掉已中止/失败的 Run，而运行列表仍给失败的 Run #111 标「1 处待拍板」——两处口径不一致，徽标被禁用。
-2. 用 mock 桩重跑模板时两个步骤都命中产物缓存，`pendingApprovals` 恒为 0，也不会产生新的待审产物。
+要造出这个状态，三个条件缺一不可：
 
-要跑通这条，需要一个 `requiresApproval: true` 的产物节点**成功**产出——检查点在
-`interpreter.ts:327` 只在产物成功且该节点要求审校时才发。实测：笔记步骤用 mock 能成功
-（13 ms，产物进缓存），但封面是 agentic 步骤，mock 给不出工具调用，步骤直接失败，于是
-永远走不到检查点。本地要造出待拍板，必须有一条真实可用的模型通道。
+1. 产物节点带 `requiresApproval: true`。模板图的三个产物节点都是 `false`，直接跑永远不会停。本地可直接改草稿：
+   `update workbench_drafts set graph = jsonb_set(graph,'{nodes}',(select jsonb_agg(case when n->>'id'='note' then n || '{"requiresApproval": true}'::jsonb else n end) from jsonb_array_elements(graph->'nodes') n)) where graph_id='xhs-card-pipeline';`
+2. 该步骤必须**真的重算**。命中产物缓存时 `interpreter.ts` 在检查点之前就 return 了（源码注释写明了这一点），所以改了 brief 还要点「应用到画布」，让输入哈希变化。
+3. agentic 步骤要能被桩应答，见下一节。
 
 ## mock 桩必须会流式
 
