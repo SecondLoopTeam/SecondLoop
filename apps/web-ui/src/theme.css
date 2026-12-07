@@ -32,6 +32,8 @@
   --sl-accent: #2563eb;
   --sl-accent-soft: #dbe1ff;
   --sl-accent-ink: #1d4ed8;
+  --sl-accent-solid: #2563eb;
+  --sl-accent-solid-hover: #1d4ed8;
   --sl-success: #006e2d;
   --sl-warning: #a65900;
   --sl-warning-soft: #ffdcc3;
@@ -57,6 +59,8 @@
   --sl-accent: #3b82f6;
   --sl-accent-soft: #1e293b;
   --sl-accent-ink: #93c5fd;
+  --sl-accent-solid: #2563eb;
+  --sl-accent-solid-hover: #1d4ed8;
   --sl-success: #22c55e;
   --sl-warning: #f59e0b;
   --sl-warning-soft: #111827;
@@ -175,6 +179,8 @@
   --color-accent: var(--sl-accent);
   --color-accent-soft: var(--sl-accent-soft);
   --color-accent-ink: var(--sl-accent-ink);
+  --color-accent-solid: var(--sl-accent-solid);
+  --color-accent-solid-hover: var(--sl-accent-solid-hover);
   --color-success: var(--sl-success);
   --color-warning: var(--sl-warning);
   --color-warning-soft: var(--sl-warning-soft);

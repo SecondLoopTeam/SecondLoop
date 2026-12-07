@@ -356,7 +356,7 @@ export function StepInspector(props: StepInspectorProps) {
                 props.onConverse(conversation.trim(), scope);
                 setConversation('');
               }}
-              className="h-7 rounded-lg bg-accent px-3 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              className="h-7 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               发送
             </button>

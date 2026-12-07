@@ -346,7 +346,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             <div className="grid grid-cols-2 gap-1">
               <button
                 type="button"
-                className="h-6 rounded bg-accent text-label-sm text-white hover:opacity-90"
+                className="h-6 rounded bg-accent-solid text-label-sm text-white hover:bg-accent-solid-hover"
                 onClick={() => decide('approve')}
               >
                 采纳放行

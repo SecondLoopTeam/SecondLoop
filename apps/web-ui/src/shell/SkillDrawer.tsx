@@ -259,7 +259,7 @@ export function SkillDrawer(props: SkillDrawerProps) {
         <button
           type="button"
           onClick={props.onForkVariant}
-          className="h-7 flex-1 rounded-lg bg-accent px-2 font-label-md text-label-md text-white hover:opacity-90"
+          className="h-7 flex-1 rounded-lg bg-accent-solid px-2 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
         >
           派生本图变体并改指令
         </button>

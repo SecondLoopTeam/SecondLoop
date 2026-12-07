@@ -1926,7 +1926,7 @@ export function App() {
             {defaultGraphId === null ? null : (
               <button
                 type="button"
-                className="flex h-11 items-center gap-1.5 rounded-lg bg-accent px-3.5 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40 md:h-8"
+                className="flex h-11 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40 md:h-8"
                 onClick={() => void handleOpenDefaultGraph()}
               >
                 返回默认工作流
@@ -1961,7 +1961,7 @@ export function App() {
           </p>
           <button
             type="button"
-            className="mt-space-md flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+            className="mt-space-md flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             onClick={() => void handleBootstrap()}
             disabled={bootstrapping}
           >
@@ -2128,7 +2128,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => void handleAddStarterNode()}
-                  className="mt-space-md h-9 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90"
+                  className="mt-space-md h-9 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
                 >
                   添加入口节点
                 </button>

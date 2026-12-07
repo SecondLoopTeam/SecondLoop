@@ -88,7 +88,7 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
                 destructive
                   ? 'flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5 text-left font-label-md text-label-md text-danger hover:bg-danger-soft/60 disabled:opacity-40'
                   : action.kind === 'agent_adapt'
-                    ? 'flex items-center gap-1.5 rounded-lg bg-accent px-2 py-1.5 text-left font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40'
+                    ? 'flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40'
                     : 'flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-left font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40'
               }
             >

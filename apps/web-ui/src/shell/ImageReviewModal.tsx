@@ -239,7 +239,7 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
                 props.onClose();
               }}
               disabled={props.busy}
-              className="h-8 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              className="h-8 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               {props.manual ? '使用替换图并放行' : '采纳当前方案并放行'}
             </button>

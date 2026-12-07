@@ -95,7 +95,7 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
           <span className="min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[300px]">
             {props.value === '' ? '输入自然语言，对话修改整个工作流…' : props.value}
           </span>
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-white">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-solid text-white hover:bg-accent-solid-hover">
             <Icon name="arrow_upward" size={15} />
           </span>
         </button>
@@ -161,7 +161,7 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
           type="submit"
           aria-label="发送"
           disabled={props.busy || props.value.trim() === ''}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white hover:opacity-90 disabled:opacity-40"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-solid text-white hover:bg-accent-solid-hover disabled:opacity-40"
         >
           <Icon name="arrow_upward" size={15} />
         </button>

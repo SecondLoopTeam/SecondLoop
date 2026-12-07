@@ -65,7 +65,7 @@ function BarButton(props: {
   const base =
     'flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 md:h-7 md:min-w-0 md:justify-start';
   const look = primary
-    ? 'bg-accent text-white hover:opacity-90'
+    ? 'bg-accent-solid text-white hover:bg-accent-solid-hover'
     : plain
       ? 'text-text-secondary hover:bg-surface-sunken hover:text-text-primary'
       : 'border border-border bg-surface text-text-primary hover:bg-surface-sunken';
@@ -81,7 +81,7 @@ export function TopBar(props: TopBarProps) {
     <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:overflow-hidden lg:py-0">
       <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:flex-none">
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent text-white">
+          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white">
             <Icon name="hub" size={14} />
           </span>
           <span className="hidden font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary sm:inline">
