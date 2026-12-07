@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import type { ArtifactPreviewResponse, GraphIR, RunView } from '@secondloop/core';
 import { ImageReviewModal } from './ImageReviewModal.js';
 import { TextReviewModal } from './TextReviewModal.js';
@@ -32,7 +32,9 @@ export interface ReviewModalProps {
   run: RunView | null;
   graph: GraphIR;
   previews: Record<string, ArtifactPreviewResponse>;
+  previewErrors: Record<string, string>;
   onLoadPreview(nodeId: string): void;
+  onRetryPreview(nodeId: string): void;
   onDecision(
     nodeId: string,
     decision: 'approve' | 'reject' | 'branch_select',
@@ -50,9 +52,18 @@ export interface ReviewModalProps {
 }
 
 export function ReviewModal(props: ReviewModalProps) {
-  const { nodeId, graph, run } = props;
+  const { nodeId, graph, run, previews, previewErrors, onLoadPreview, onRetryPreview } = props;
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   const runtime = run?.nodes.find((candidate) => candidate.nodeId === nodeId);
+  const preview = previews[nodeId];
+  const previewError = previewErrors[nodeId];
+  const isTextArtifact =
+    node?.nodeType === 'artifact' && REVIEWABLE_AS_TEXT.has(node.dataType.media);
+  const isImageArtifact = node?.nodeType === 'artifact' && node.dataType.media === 'image';
+  const currentArtifactId = run?.nodes.find((candidate) => candidate.nodeId === nodeId)?.artifact
+    ?.artifactId;
+  const requestedText = useRef<Set<string>>(new Set());
+  const requestedImages = useRef<Set<string>>(new Set());
 
   // Esc closes every review modal: they are full-screen and the close button is a corner
   // away from where the operator is reading.
@@ -65,13 +76,25 @@ export function ReviewModal(props: ReviewModalProps) {
   }, [props.onClose]);
 
   useEffect(() => {
-    if (node?.nodeType !== 'artifact') return;
     // JSON is reviewed as text: its preview already carries the decoded body, and the
     // key-fields view on the card is a summary, not something an operator can edit against.
-    if (!REVIEWABLE_AS_TEXT.has(node.dataType.media)) return;
-    if (props.previews[nodeId]?.text !== undefined) return;
-    props.onLoadPreview(nodeId);
-  }, [node, nodeId, props]);
+    if (!isTextArtifact) return;
+    if (preview?.text !== undefined) return;
+    if (previewError !== undefined) return;
+    if (currentArtifactId === undefined) return;
+    const key = `${run?.runId ?? ''}:${currentArtifactId}`;
+    if (requestedText.current.has(key)) return;
+    requestedText.current.add(key);
+    onLoadPreview(nodeId);
+  }, [
+    currentArtifactId,
+    isTextArtifact,
+    nodeId,
+    preview?.text,
+    previewError,
+    onLoadPreview,
+    run?.runId,
+  ]);
 
   /*
    * An image branch reviews by comparison, so every candidate needs its picture. Only text
@@ -80,7 +103,7 @@ export function ReviewModal(props: ReviewModalProps) {
    * cannot see. Guarded on `url` so the effect settles once each candidate has loaded.
    */
   useEffect(() => {
-    if (node?.nodeType !== 'artifact' || node.dataType.media !== 'image') return;
+    if (!isImageArtifact) return;
     const producer = graph.edges
       .filter((edge) => edge.target === nodeId)
       .map((edge) => edge.source);
@@ -90,14 +113,20 @@ export function ReviewModal(props: ReviewModalProps) {
         (edge) => edge.target === sibling.id && producer.includes(edge.source),
       );
       if (!sharesProducer) continue;
-      if (props.previews[sibling.id]?.url !== undefined) continue;
-      props.onLoadPreview(sibling.id);
+      if (previews[sibling.id]?.url !== undefined) continue;
+      if (previewErrors[sibling.id] !== undefined) continue;
+      const siblingArtifactId = run?.nodes.find((node) => node.nodeId === sibling.id)?.artifact
+        ?.artifactId;
+      if (siblingArtifactId === undefined) continue;
+      const key = `${run?.runId ?? ''}:${siblingArtifactId}`;
+      if (requestedImages.current.has(key)) continue;
+      requestedImages.current.add(key);
+      onLoadPreview(sibling.id);
     }
-  }, [graph, node, nodeId, props]);
+  }, [graph, isImageArtifact, nodeId, previews, previewErrors, onLoadPreview, run]);
 
   if (node === undefined || node.nodeType !== 'artifact') return null;
 
-  const preview = props.previews[nodeId];
   const manual = runtime?.artifact?.origin === 'manual';
 
   if (node.dataType.media === 'image') {
@@ -214,6 +243,13 @@ export function ReviewModal(props: ReviewModalProps) {
         label={node.label}
         text={preview?.text ?? ''}
         manual={manual}
+        previewError={previewErrors[nodeId]}
+        onRetryPreview={() => {
+          if (currentArtifactId !== undefined) {
+            requestedText.current.add(`${run?.runId ?? ''}:${currentArtifactId}`);
+          }
+          onRetryPreview(nodeId);
+        }}
         upstream={upstream}
         sharedSettings={props.sharedSettings}
         completed={runtime?.state === 'succeeded' && !runtime.awaitingApproval}

@@ -146,11 +146,13 @@ export function agentMutate(request: AgentMutateRequest): Promise<AgentMutateRes
   return sendJson<AgentMutateResponse>('/workbench/agent', 'POST', request);
 }
 
-export function getArtifactPreview(artifactId: string): Promise<ArtifactPreviewResponse> {
-  return sendJson<ArtifactPreviewResponse>(
-    `/artifacts/${encodeURIComponent(artifactId)}/preview`,
-    'GET',
-  );
+export async function getArtifactPreview(artifactId: string): Promise<ArtifactPreviewResponse> {
+  const response = await fetch(`${BASE}/artifacts/${encodeURIComponent(artifactId)}/preview`, {
+    headers: headers(false),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()) as ArtifactPreviewResponse;
 }
 
 export function listSkills(): Promise<SkillSummary[]> {

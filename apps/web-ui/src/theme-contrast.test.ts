@@ -63,6 +63,24 @@ describe('role badge contrast', () => {
   });
 });
 
+describe('pending approval badge contrast', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it('keeps the disabled light badge at or above 4.8:1', () => {
+    const light = tokenBlock(css, ':root');
+    expect(
+      contrast(token(light, '--sl-text-muted'), token(light, '--sl-surface-sunken')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it('keeps the disabled dark badge at or above 4.8:1', () => {
+    const dark = tokenBlock(css, '.dark');
+    expect(
+      contrast(token(dark, '--sl-text-muted'), token(dark, '--sl-surface-sunken')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+});
+
 describe('artifact badge classes', () => {
   const card = readFileSync(
     new URL('../../../packages/ui-canvas/src/ArtifactCard.tsx', import.meta.url),
@@ -78,5 +96,21 @@ describe('artifact badge classes', () => {
       expect(line).toContain('text-accent-ink');
       expect(line).not.toMatch(/text-accent(?!-ink)/);
     }
+  });
+});
+
+describe('pending approval button classes', () => {
+  const topBar = readFileSync(
+    new URL('./shell/TopBar.tsx', import.meta.url),
+    'utf8',
+  );
+
+  it('keeps the disabled badge on the tested surface and ink without fading it', () => {
+    const badge = topBar
+      .split('\n')
+      .find((line) => line.includes('disabled:bg-surface-sunken'));
+    expect(badge).toBeDefined();
+    expect(badge).toContain('disabled:text-text-muted');
+    expect(badge).not.toContain('disabled:opacity-');
   });
 });

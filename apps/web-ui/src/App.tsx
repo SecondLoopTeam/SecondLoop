@@ -110,6 +110,11 @@ import { TracePanel } from './TracePanel.js';
 import { useRunView } from './useRunView.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import { alignedRunStatus, deliverablesRefreshKey } from './run-refresh.js';
+import {
+  emptyPreviewCache,
+  previewCacheReducer,
+  previewFailureMessage,
+} from './preview-cache.js';
 
 /**
  * The workbench shell.
@@ -186,8 +191,26 @@ export function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [agentNodeId, setAgentNodeId] = useState<string | null>(null);
   const [traceNodeId, setTraceNodeId] = useState<string | null>(null);
-  const [previews, setPreviews] = useState<Record<string, ArtifactPreviewResponse>>({});
-  const [previewErrors, setPreviewErrors] = useState<Record<string, string>>({});
+  const [previewCache, dispatchPreviewCache] = useReducer(
+    previewCacheReducer,
+    emptyPreviewCache,
+  );
+  const { artifactIds: previewArtifactIds, errors: cachedPreviewErrors } = previewCache;
+  /*
+   * A preview belongs to one run. Switching runs must drop both the bodies and their
+   * errors, and a response that lands after the switch must not repopulate the new run's
+   * cache with the old run's artifact.
+   */
+  const activeRunIdRef = useRef(selectedRunId);
+  const previewSeqRef = useRef(0);
+  const previewReqSeqRef = useRef<Record<string, number>>({});
+  const runArtifactIdsRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    activeRunIdRef.current = selectedRunId;
+    previewReqSeqRef.current = {};
+    runArtifactIdsRef.current = {};
+    dispatchPreviewCache({ type: 'runChanged' });
+  }, [selectedRunId]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [agentReply, setAgentReply] = useState<AgentReply | null>(null);
@@ -551,6 +574,44 @@ export function App() {
   // resolves. Acting on it would post decisions to the run the operator just left.
   const run = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
   const runId = run?.runId ?? null;
+
+  /*
+   * A preview is only current for the artifact it was requested for. A same-run refresh can
+   * replace an artifact id (single-node rerun, reject-and-rerun, manual save); the old body
+   * and error must disappear with it rather than covering the new artifact.
+   */
+  const runArtifactIds = useMemo(() => {
+    const ids: Record<string, string> = {};
+    for (const node of run?.nodes ?? []) {
+      if (node.artifact?.artifactId !== undefined) ids[node.nodeId] = node.artifact.artifactId;
+    }
+    return ids;
+  }, [run]);
+  useEffect(() => {
+    runArtifactIdsRef.current = runArtifactIds;
+  }, [runArtifactIds]);
+
+  const previews = useMemo(() => {
+    const current: Record<string, ArtifactPreviewResponse> = {};
+    for (const [nodeId, body] of Object.entries(previewCache.previews)) {
+      const artifactId = runArtifactIds[nodeId];
+      if (artifactId !== undefined && previewArtifactIds[nodeId] === artifactId) {
+        current[nodeId] = body;
+      }
+    }
+    return current;
+  }, [previewCache.previews, previewArtifactIds, runArtifactIds]);
+
+  const previewErrors = useMemo(() => {
+    const current: Record<string, string> = {};
+    for (const [nodeId, message] of Object.entries(cachedPreviewErrors)) {
+      const artifactId = runArtifactIds[nodeId];
+      if (artifactId !== undefined && previewArtifactIds[nodeId] === artifactId) {
+        current[nodeId] = message;
+      }
+    }
+    return current;
+  }, [cachedPreviewErrors, previewArtifactIds, runArtifactIds]);
 
   const reportError = useCallback((cause: unknown) => {
     setShellError(cause instanceof Error ? cause.message : String(cause));
@@ -1020,20 +1081,31 @@ export function App() {
         artifactIdOverride ??
         run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return;
+      const requestRunId = activeRunIdRef.current;
+      const seq = ++previewSeqRef.current;
+      previewReqSeqRef.current[nodeId] = seq;
+      runArtifactIdsRef.current = { ...runArtifactIdsRef.current, [nodeId]: artifactId };
+      // A retry starts from a clean error slot, so the card can leave its failed body and
+      // show the loading state again. The card's request guard prevents a duplicate fetch.
+      dispatchPreviewCache({ type: 'loadStarted', nodeId, artifactId, seq });
       getArtifactPreview(artifactId)
         .then((result) => {
-          setPreviews((current) => ({ ...current, [nodeId]: result }));
-          // A stale failure would otherwise outlive the artifact it described: the card skips
-          // loading a preview while an error is recorded, so it never gets the chance to.
-          setPreviewErrors((current) => {
-            if (current[nodeId] === undefined) return current;
-            const next = { ...current };
-            delete next[nodeId];
-            return next;
-          });
+          if (activeRunIdRef.current !== requestRunId) return;
+          if (previewReqSeqRef.current[nodeId] !== seq) return;
+          if (runArtifactIdsRef.current[nodeId] !== artifactId) return;
+          dispatchPreviewCache({ type: 'loaded', nodeId, artifactId, seq, preview: result });
         })
         .catch((cause: unknown) => {
-          setPreviewErrors((current) => ({ ...current, [nodeId]: messageOf(cause) }));
+          if (activeRunIdRef.current !== requestRunId) return;
+          if (previewReqSeqRef.current[nodeId] !== seq) return;
+          if (runArtifactIdsRef.current[nodeId] !== artifactId) return;
+          dispatchPreviewCache({
+            type: 'failed',
+            nodeId,
+            artifactId,
+            seq,
+            message: previewFailureMessage(cause),
+          });
         });
     },
     [run],
@@ -1434,17 +1506,8 @@ export function App() {
           sizeBytes: file.size,
           mimeType: file.type === '' ? 'application/octet-stream' : file.type,
         });
-        setPreviews((current) => {
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
-        setPreviewErrors((current) => {
-          if (current[nodeId] === undefined) return current;
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
+        delete previewReqSeqRef.current[nodeId];
+        dispatchPreviewCache({ type: 'forget', nodeId });
         // The replacement changes which row the node resolves to, and that row is what both
         // the preview and the review modal read from. Previewing with the id this closure
         // still holds asks for the row that was just superseded, so the view is fetched first
@@ -1480,17 +1543,8 @@ export function App() {
       const write = (async () => {
       try {
         await restoreArtifactVersion(artifactId);
-        setPreviews((current) => {
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
-        setPreviewErrors((current) => {
-          if (current[nodeId] === undefined) return current;
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
+        delete previewReqSeqRef.current[nodeId];
+        dispatchPreviewCache({ type: 'forget', nodeId });
         // Same reason as the replace path: restoring deletes the manual row, and both the
         // modal's "manual" flag and the artifact id to preview live in the refreshed view.
         const refreshed = await refreshRun();
@@ -1544,17 +1598,8 @@ export function App() {
           mimeType: 'text/markdown',
         });
         delete textDrafts.current[nodeId];
-        setPreviews((current) => {
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
-        setPreviewErrors((current) => {
-          if (current[nodeId] === undefined) return current;
-          const next = { ...current };
-          delete next[nodeId];
-          return next;
-        });
+        delete previewReqSeqRef.current[nodeId];
+        dispatchPreviewCache({ type: 'forget', nodeId });
         handleLoadPreview(nodeId);
       } catch (cause) {
         reportError(cause);
@@ -1963,7 +2008,9 @@ export function App() {
     value === null ? '未运行' : formatRunLabel(value, RUN_STATUS_LABELS);
 
   const busy = preview.status !== 'idle';
-  const runAllowed = graph !== null && canRun(graph) && errors.length === 0;
+  // Only type-incompatible errors disable the button; structural blocks go through
+  // `RunGateDialog` so the operator can read the reason and act on it.
+  const runAllowed = graph !== null && errors.length === 0;
 
   return (
     // `relative` is load-bearing: the step drawer and the trace panel anchor to this box,
@@ -2276,7 +2323,9 @@ export function App() {
           run={run}
           graph={graph}
           previews={previews}
+          previewErrors={previewErrors}
           onLoadPreview={handleLoadPreview}
+          onRetryPreview={(nodeId) => handleLoadPreview(nodeId)}
           onDecision={handleCardDecision}
           onReplace={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
           onRestore={(nodeId) => void handleRestoreArtifact(nodeId)}

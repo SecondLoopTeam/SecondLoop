@@ -1,7 +1,7 @@
 {
   "targetType": "web",
   "name": "deliverables-drawer",
-  "description": "交付物抽屉：打开后能看到本 Run 的产物，且扩展名与真实格式一致（JPEG 的封面就该叫 .jpg）。不点下载——下载会触发浏览器文件落地，不适合放进自动剧本。",
+  "description": "交付物抽屉：打开后能看到本 Run 的产物。封面断言只锁「Cover image.」前缀，真实模型产出的 .jpg 与 mock 桩产出的 .png 都能通过；0 交付物时 Note.json 与封面断言都会失败。不点下载——下载会触发浏览器文件落地，不适合放进自动剧本。",
   "steps": [
     { "name": "desktop", "action": "viewport", "viewport": "desktop" },
     { "name": "open", "action": "goto", "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline" },
@@ -9,6 +9,6 @@
     { "name": "open-drawer", "action": "click", "target": "交付物" },
     { "name": "drawer-open", "action": "wait", "ms": 800 },
     { "name": "note-listed", "action": "assert", "expect": { "text": "Note.json" } },
-    { "name": "cover-is-jpeg", "action": "assert", "expect": { "text": "Cover image.jpg" } }
+    { "name": "cover-listed", "action": "assert", "expect": { "text": "Cover image." } }
   ]
 }

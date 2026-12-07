@@ -390,10 +390,18 @@ export function canRun(graph: GraphIR): { ok: boolean; reasons: string[] } {
   // An empty graph is a legitimate draft, so `validateGraph` says nothing about it — but it
   // is not a runnable graph. Without this the run gate opened, the run finished instantly
   // with zero nodes, and the top bar reported 已完成, which reads as "it worked".
+  //
+  // The same holds for a graph that has an entry artifact but no step: there is nothing to
+  // execute, so the run would finish with zero deliverables while claiming success.
   const reasons =
     graph.nodes.length === 0
       ? ['这张工作流还没有节点，先添加一个入口节点再运行']
-      : validateGraph(graph).map((issue) => issue.message);
+      : [
+          ...(graph.nodes.some((node) => isStepNode(node))
+            ? []
+            : ['这张工作流还没有可执行的步骤，先添加一个处理步骤再运行']),
+          ...validateGraph(graph).map((issue) => issue.message),
+        ];
   for (const diagnostic of validateTypes(graph)) {
     if (diagnostic.state === 'incompatible') reasons.push(diagnostic.message);
   }
