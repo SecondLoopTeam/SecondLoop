@@ -108,6 +108,8 @@ import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { TracePanel } from './TracePanel.js';
 import { useRunView } from './useRunView.js';
+import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
+import { alignedRunStatus, deliverablesRefreshKey } from './run-refresh.js';
 
 /**
  * The workbench shell.
@@ -247,6 +249,7 @@ export function App() {
     window.history.replaceState(null, '', url);
   }, []);
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
+  const [defaultGraphId, setDefaultGraphId] = useState<string | null>(null);
   const [workflowTemplates, setWorkflowTemplates] = useState<WorkflowTemplate[]>([]);
   const [workflowMenuOpen, setWorkflowMenuOpen] = useState(false);
   const [runMenuOpen, setRunMenuOpen] = useState(false);
@@ -423,12 +426,19 @@ export function App() {
       .then((result) => {
         if (!active) return;
         setWorkflows(result.workflows);
+        setDefaultGraphId(result.activeGraphId);
         // The URL wins when it names a workflow that still exists: a deep link or a reload
         // is an explicit request for that draft. Falling back to the server's "most
         // recently updated" answer is right only when the URL says nothing.
         const requested = readGraphIdFromUrl();
-        const known = requested !== null && result.workflows.some((w) => w.graphId === requested);
-        chooseGraphId(known ? requested : result.activeGraphId);
+        const resolution = resolveInitialGraph(
+          requested,
+          result.workflows,
+          result.activeGraphId,
+        );
+        // A deleted id is not a request for "whatever is newest": keep it so the shell can
+        // say the workflow is gone and offer the default/new actions explicitly.
+        if (!resolution.requestedMissing) chooseGraphId(resolution.graphId);
       })
       .catch((cause: unknown) => {
         if (active) setShellError(messageOf(cause));
@@ -478,11 +488,16 @@ export function App() {
   /*
    * The deliverables of the run on screen.
    *
-   * Fetched when the run changes, not when the overlay opens: the top bar prints this count
-   * as a badge, so loading it lazily left the button reading "交付物 (0)" on every run that
-   * had actually produced something — the number only appeared after the operator clicked
-   * through to the list, which is the one moment they no longer need telling.
+   * Fetched when the selected run changes and again when that run reaches a terminal state,
+   * not when the overlay opens: the top bar prints this count as a badge, so loading it
+   * lazily left the button reading "交付物 (0)" on every run that had actually produced
+   * something. The status passed here is aligned to `selectedRunId` so the previous run's
+   * terminal state cannot suppress the refetch for a newly selected run.
    */
+  const deliverablesKey = deliverablesRefreshKey(
+    selectedRunId,
+    alignedRunStatus(fetchedRun, selectedRunId),
+  );
   useEffect(() => {
     if (selectedRunId === null) {
       setDeliverables([]);
@@ -502,7 +517,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [selectedRunId]);
+  }, [deliverablesKey, selectedRunId]);
 
   // The skill drawer's body is fetched on open, not with the palette: the palette is loaded
   // on every page and the bodies are large.
@@ -1101,6 +1116,27 @@ export function App() {
     [reportError, workbench],
   );
 
+  const adoptRecoveredWorkbench = useCallback(
+    (state: { revision: number; canUndo: boolean; canRedo: boolean }) => {
+      dispatch(resetPreviewFromWorkbench(state));
+      setShellError(null);
+      setSelectedRunId(null);
+      setSelectedNodeId(null);
+      setTraceNodeId(null);
+    },
+    [],
+  );
+
+  const handleOpenDefaultGraph = useCallback(async () => {
+    if (defaultGraphId === null) return;
+    chooseGraphId(defaultGraphId);
+    try {
+      adoptRecoveredWorkbench(await workbench.reload());
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [adoptRecoveredWorkbench, chooseGraphId, defaultGraphId, reportError, workbench]);
+
   const refreshWorkflows = useCallback(async () => {
     const result = await listWorkflows();
     setWorkflows(result.workflows);
@@ -1113,13 +1149,13 @@ export function App() {
       const created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
       await refreshWorkflows();
       chooseGraphId(created.workflow.graphId);
-      await workbench.reload();
+      adoptRecoveredWorkbench(await workbench.reload());
     } catch (cause) {
       reportError(cause);
     } finally {
       setBootstrapping(false);
     }
-  }, [refreshWorkflows, reportError, workbench]);
+  }, [adoptRecoveredWorkbench, refreshWorkflows, reportError, workbench]);
 
   const handleRenameWorkflow = useCallback(
     async (graphId: string, name: string) => {
@@ -1831,6 +1867,45 @@ export function App() {
    * pipeline, because an operator who has never used this needs an example more than a
    * blank grid.
    */
+  if (workbench.missing && activeGraphId !== null) {
+    return (
+      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
+          <h1 className="font-headline-sm text-headline-sm text-text-primary">
+            该工作流不存在或已被删除
+          </h1>
+          <p className="mt-1.5 font-body-md text-body-md leading-relaxed text-text-secondary">
+            链接里的工作流可能已被删除，或地址已经过期。可以回到默认工作流，或新建一个。
+          </p>
+          <div className="mt-space-md flex flex-wrap items-center gap-2">
+            {defaultGraphId === null ? null : (
+              <button
+                type="button"
+                className="flex h-11 items-center gap-1.5 rounded-lg bg-accent px-3.5 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40 md:h-8"
+                onClick={() => void handleOpenDefaultGraph()}
+              >
+                返回默认工作流
+              </button>
+            )}
+            <button
+              type="button"
+              className="flex h-11 items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40 md:h-8"
+              onClick={() => void handleCreateWorkflow()}
+              disabled={bootstrapping}
+            >
+              {bootstrapping ? '创建中…' : '新建工作流'}
+            </button>
+          </div>
+          {shellError === null ? null : (
+            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+              {shellError}
+            </p>
+          )}
+        </div>
+      </main>
+    );
+  }
+
   if (workbench.missing) {
     return (
       <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">

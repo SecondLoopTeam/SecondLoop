@@ -24,12 +24,12 @@ export interface CanvasFloatingBarProps {
 
 export function ZoomCluster(props: CanvasFloatingBarProps) {
   return (
-    <div className="absolute bottom-3 left-3 z-30 flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface px-1 floating-shadow">
+    <div className="absolute bottom-3 left-3 z-30 flex h-auto min-h-11 items-center gap-0.5 rounded-lg border border-border bg-surface px-1 floating-shadow md:h-8 md:min-h-0">
       <button
         type="button"
         aria-label="缩小"
         onClick={props.onZoomOut}
-        className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
       >
         <Icon name="remove" size={15} />
       </button>
@@ -38,7 +38,7 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="放大"
         onClick={props.onZoomIn}
-        className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
       >
         <Icon name="add" size={15} />
       </button>
@@ -47,7 +47,7 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="适应画布"
         onClick={props.onFitView}
-        className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
       >
         <Icon name="fit_screen" size={15} />
       </button>
@@ -55,7 +55,7 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="重新排布"
         onClick={props.onTidy}
-        className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
       >
         <Icon name="auto_fix_high" size={15} />
       </button>
@@ -82,20 +82,20 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
   if (!props.expanded) {
     return (
       <div
-        className="absolute bottom-16 left-1/2 md:bottom-3 z-30 -translate-x-1/2"
+        className="absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
       >
         <button
           type="button"
           onClick={props.onToggle}
-          className="flex h-10 items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow"
+          className="flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto"
         >
-          <Icon name="auto_awesome" size={18} className="text-accent" />
-          <span className="min-w-[300px] text-left font-body-md text-body-md text-text-secondary">
+          <Icon name="auto_awesome" size={18} className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[300px]">
             {props.value === '' ? '输入自然语言，对话修改整个工作流…' : props.value}
           </span>
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-white">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-white">
             <Icon name="arrow_upward" size={15} />
           </span>
         </button>
@@ -105,7 +105,7 @@ export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
   }
 
   return (
-    <div className="absolute bottom-16 left-1/2 md:bottom-3 z-30 w-[520px] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface floating-shadow">
+    <div className="absolute bottom-16 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-[520px] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface floating-shadow lg:bottom-3">
       <header className="flex h-9 items-center justify-between border-b border-border/60 bg-surface-sunken/40 px-3">
         <div className="flex items-center gap-1.5">
           <Icon name="auto_awesome" size={16} className="text-accent" />

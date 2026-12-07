@@ -257,7 +257,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             </button>
           ) : null}
           {role === null ? null : (
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent">
+            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent-ink">
               {role}
             </span>
           )}
@@ -407,7 +407,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
         {manual ? (
           <div className="flex items-center justify-end">
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent">
+            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
               手动改稿
             </span>
           </div>
