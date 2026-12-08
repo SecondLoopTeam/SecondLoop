@@ -11,7 +11,13 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "outputs": []
+      "outputs": [],
+      "passThroughEnv": [
+        "SECONDLOOP_TEST_DATABASE_URL",
+        "SECONDLOOP_TEST_INNGEST_URL",
+        "SECONDLOOP_TEST_INNGEST_SIGNING_KEY",
+        "SECONDLOOP_TEST_INNGEST_EVENT_KEY"
+      ]
     },
     "lint": {
       "outputs": []

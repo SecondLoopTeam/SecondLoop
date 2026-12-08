@@ -26,6 +26,8 @@ const MIGRATIONS = [
   '0001_sandbox_results.sql',
   '0002_workbench_drafts.sql',
   '0003_bipartite_workbench.sql',
+  '0004_multi_workflow.sql',
+  '0005_rerun_base_run.sql',
 ];
 
 export interface TestDatabase {
@@ -76,10 +78,13 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 }
 
 /**
- * Each migration is guarded by the table it is responsible for, so applying an
- * already-applied file is a no-op rather than an error.
+ * Each migration is guarded by what it is responsible for, so applying an
+ * already-applied file is a no-op rather than an error. Most files create a table;
+ * a file that only adds a column to an existing table is guarded by that column.
  */
-const MIGRATION_GUARDS: Record<string, string> = {
+type MigrationGuard = string | { table: string; column: string };
+
+const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0000_lonely_umar.sql': 'runs',
   '0001_sandbox_results.sql': 'sandbox_results',
   '0002_workbench_drafts.sql': 'workbench_drafts',
@@ -87,18 +92,30 @@ const MIGRATION_GUARDS: Record<string, string> = {
   // "does this table exist", and the ALTERs in this file are idempotent only on a fresh
   // database — which is what the guard makes them.
   '0003_bipartite_workbench.sql': 'workbench_undo',
+  '0004_multi_workflow.sql': 'provider_credentials',
+  // 0005 only adds `runs.base_run_id`, and `runs` exists since 0000, so its guard is
+  // the column rather than the table.
+  '0005_rerun_base_run.sql': { table: 'runs', column: 'base_run_id' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
   const guard = MIGRATION_GUARDS[fileName];
   if (guard === undefined) {
-    throw new Error(`migration ${fileName} has no guard table; add it to MIGRATION_GUARDS`);
+    throw new Error(`migration ${fileName} has no guard; add it to MIGRATION_GUARDS`);
   }
 
-  const existing = await client`
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = ${guard}
-  `;
+  const existing =
+    typeof guard === 'string'
+      ? await client`
+          select 1 from information_schema.tables
+          where table_schema = 'public' and table_name = ${guard}
+        `
+      : await client`
+          select 1 from information_schema.columns
+          where table_schema = 'public'
+            and table_name = ${guard.table}
+            and column_name = ${guard.column}
+        `;
   if (existing.length > 0) return;
 
   const raw = await readFile(join(MIGRATIONS_DIR, fileName), 'utf8');

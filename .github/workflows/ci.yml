@@ -8,6 +8,25 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      SECONDLOOP_TEST_DATABASE_URL: postgresql://secondloop:secondloop@127.0.0.1:55432/secondloop
+      SECONDLOOP_TEST_INNGEST_URL: http://127.0.0.1:8288
+      SECONDLOOP_TEST_INNGEST_SIGNING_KEY: a1b2c3d4e5f60718293a4b5c6d7e8f90
+      SECONDLOOP_TEST_INNGEST_EVENT_KEY: localdev-event-key
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: secondloop
+          POSTGRES_PASSWORD: secondloop
+          POSTGRES_DB: secondloop
+        ports:
+          - '55432:5432'
+        options: >-
+          --health-cmd "pg_isready -U secondloop -d secondloop"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -20,5 +39,38 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: packages/core zero Node dependency gate
         run: pnpm run check:core-purity
+      - name: Build sandbox image
+        run: |
+          pnpm --filter @secondloop/sandbox-image run bundle
+          docker build -f apps/sandbox-image/Dockerfile -t secondloop-sandbox:dev .
+      - name: Start Inngest
+        run: |
+          docker run -d --name inngest --network host \
+            inngest/inngest:v1.53.0 \
+            inngest start --host 0.0.0.0 --port 8288 \
+              --postgres-uri "$SECONDLOOP_TEST_DATABASE_URL" \
+              --signing-key "$SECONDLOOP_TEST_INNGEST_SIGNING_KEY" \
+              --event-key "$SECONDLOOP_TEST_INNGEST_EVENT_KEY" \
+              --no-ui
+      - name: Wait for Inngest
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            if ! docker inspect --format '{{.State.Running}}' inngest 2>/dev/null | grep -q true; then
+              echo "Inngest container exited before becoming healthy" >&2
+              docker logs inngest || true
+              exit 1
+            fi
+            if curl -fsS --max-time 2 "$SECONDLOOP_TEST_INNGEST_URL/health" >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Inngest did not become healthy within 30s" >&2
+          docker logs inngest || true
+          exit 1
       - run: pnpm run typecheck
       - run: pnpm run test
+      - name: Stop Inngest
+        if: always()
+        run: docker rm -f inngest || true
