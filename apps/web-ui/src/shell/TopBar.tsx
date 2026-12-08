@@ -63,9 +63,9 @@ function BarButton(props: {
 }) {
   const { children, onClick, title, disabled = false, primary = false, plain = false } = props;
   const base =
-    'flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50';
+    'flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 md:h-7 md:min-w-0 md:justify-start';
   const look = primary
-    ? 'bg-accent text-white hover:opacity-90'
+    ? 'bg-accent-solid text-white hover:bg-accent-solid-hover'
     : plain
       ? 'text-text-secondary hover:bg-surface-sunken hover:text-text-primary'
       : 'border border-border bg-surface text-text-primary hover:bg-surface-sunken';
@@ -79,9 +79,9 @@ function BarButton(props: {
 export function TopBar(props: TopBarProps) {
   return (
     <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:overflow-hidden lg:py-0">
-      <div className="flex min-w-0 shrink-0 flex-nowrap items-center gap-2">
+      <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:flex-none">
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent text-white">
+          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white">
             <Icon name="hub" size={14} />
           </span>
           <span className="hidden font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary sm:inline">
@@ -92,7 +92,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenWorkflowMenu}
-          className="flex h-7 min-w-[104px] shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+          className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[104px] md:flex-none md:shrink-0"
         >
           <Icon name="account_tree" size={14} className="text-text-secondary" />
           <span className="min-w-0 max-w-[168px] truncate">{props.workflowName}</span>
@@ -101,15 +101,17 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenRunMenu}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-none md:shrink-0"
         >
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_TONE_DOT[props.runTone]}`} />
-          <span className="whitespace-nowrap font-mono-md text-xs">{props.runLabel}</span>
+          <span className="min-w-0 truncate whitespace-nowrap font-mono-md text-xs" title={props.runLabel}>
+            {props.runLabel}
+          </span>
           <Icon name="expand_more" size={14} className="text-text-secondary" />
         </button>
       </div>
 
-      <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+      <div className="flex w-full flex-wrap items-center justify-end gap-1.5 md:ml-auto md:w-auto md:flex-nowrap md:shrink-0">
         <div className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm md:flex">
           <span className="flex items-center gap-1 whitespace-nowrap text-warning">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
@@ -140,7 +142,7 @@ export function TopBar(props: TopBarProps) {
           type="button"
           onClick={props.onFocusApprovals}
           disabled={props.pendingApprovals === 0}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 disabled:cursor-default disabled:border-border disabled:bg-surface-sunken disabled:text-text-muted"
+          className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 disabled:cursor-default disabled:border-border disabled:bg-surface-sunken disabled:text-text-muted md:h-7 md:min-w-0 md:justify-start"
         >
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full bg-warning ${
@@ -177,7 +179,7 @@ export function TopBar(props: TopBarProps) {
           type="button"
           aria-label={props.isDark ? '切换到明色' : '切换到暗色'}
           onClick={props.onToggleTheme}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95 md:h-7 md:w-7"
         >
           <Icon name={props.isDark ? 'light_mode' : 'dark_mode'} size={15} />
         </button>
@@ -186,7 +188,7 @@ export function TopBar(props: TopBarProps) {
           type="button"
           aria-label="设置"
           onClick={props.onOpenSettings}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-text-secondary transition-all duration-150 hover:bg-surface-sunken hover:text-text-primary active:scale-95 md:h-7 md:w-7"
         >
           <Icon name="settings" size={15} />
         </button>

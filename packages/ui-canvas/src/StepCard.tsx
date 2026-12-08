@@ -268,7 +268,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             />
             <button
               type="submit"
-              className="h-6 rounded bg-accent px-2 text-label-sm text-white hover:opacity-90"
+              className="h-6 rounded bg-accent-solid px-2 text-label-sm text-white hover:bg-accent-solid-hover"
             >
               发送
             </button>

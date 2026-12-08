@@ -22,11 +22,11 @@ ux_close()
 | `flows/smoke-navigation.json` | 画布加载、设置弹窗开合、Esc 关闭 | 绿（9/9） |
 | `flows/responsive-overlap-guard.json` | 桌面/平板/手机三档 overlap 探针 | 绿（6/6） |
 | `flows/keyboard-only.json` | 纯键盘 Tab 走查 + Esc 关模态 | 绿（14/14） |
-| `flows/deliverables-drawer.json` | 交付物抽屉与真实扩展名/MIME | 绿（7/7） |
+| `flows/deliverables-drawer.json` | 交付物抽屉：`Note.json` + `Cover image.` 前缀（`.jpg`/`.png` 均可） | 绿（7/7） |
 | `flows/focus-audit.json` | 焦点样式专项探针 | **红**：画布节点与连线的焦点环探针不认 |
 | `flows/run-with-mock-provider.json` | 起一次完整 Run 到终态 | 需先接 mock，见下 |
-| `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 绿（拦截图已实测） |
-| `flows/keyboard-modal-cycle.json` | 键盘：阻断弹窗 Esc 关闭 | 待复验（凭据缺失时弹窗被设置框遮住） |
+| `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 需换成当前库里的空白图 ID（剧本里的旧图已删除） |
+| `flows/keyboard-modal-cycle.json` | 键盘：入口图的结构阻断弹窗、Tab 循环、Esc 关闭 | 指向当前库里的入口图 `59222746-ce8e-41b4-ae59-e067bfc21608`；图被清理时换一张只有入口节点的工作流，不要改断言 |
 | `flows/mobile-composer.json` | 手机宽度：胶囊展开、输入、左滑平移画布 | 绿（8/8） |
 | `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run（见下） |
 | `flows/run-history-pagination.json` | 运行历史「加载更早」翻页 | 绿：追加在列表末尾，按钮与末行重叠已修 |
@@ -42,9 +42,13 @@ ux_close()
 node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 ```
 
-然后在工作台的 设置 → Agent 模型 / 生图渠道 里把 Base URL 改成 `http://127.0.0.1:4599/v1`（API Key 随便填），再跑 `run-with-mock-provider.json`。
+然后在工作台的 设置 → **Agent 模型 / 快速文本模型 / 生图渠道** 三处都把 Base URL 改成 `http://127.0.0.1:4599/v1`（API Key 随便填），再跑 `run-with-mock-provider.json`。**快速文本模型也要指过来**：标题、摘要等 `fast_text` 步骤不走 Agent 通道，漏改这一处会让它们仍然调用真实模型。
 
-它替代不了什么：桩只会返回一段固定 JSON，**agentic 步骤（需要工具调用的那些）仍然会走真实模型**，所以 mock 运行只适合验证「链路能走完、交付物能落盘」，不适合验证生成质量；跑完记得把 Base URL 改回去。
+它替代不了什么：桩只会返回一段固定 JSON，**agentic 步骤（需要工具调用的那些）仍然会走真实模型**，所以 mock 运行只适合验证「链路能走完、交付物能落盘」，不适合验证生成质量；跑完记得把三处 Base URL 都改回去。
+
+`run-with-mock-provider.json` 不满足于页面上出现「已完成」「交付物」这类既有文案——那在 0 产物时也会通过。它跑完会打开交付物抽屉，断言本次 Run 的 `Note.json` 与 `Cover image.png` 条目真的存在（桩返回 1×1 PNG，服务端按字节嗅探为 `.png`）；`deliverables-drawer.json` 只锁 `Cover image.` 前缀，所以真实模型产出的 `.jpg` 与桩的 `.png` 都能通过，抽屉为空时两条剧本都会红。
+
+`novice-blank-start.json` 仍写死旧图 ID `d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2`，该工作流已随验收残留清理被删除。它需要一张当前库里的空图；跑之前把 URL 换成自己的空图 ID，不要改剧本里的断言来迁就环境。`keyboard-modal-cycle.json` 已改指当前库里的入口图 `59222746-ce8e-41b4-ae59-e067bfc21608`（1 个入口节点、0 条边），断言的是结构阻断弹窗而非类型错误弹窗；这张图若被清理，同样换一张只有入口节点的工作流即可。
 
 ## 加新剧本的规矩
 

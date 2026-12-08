@@ -3,7 +3,12 @@ import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApprovalDecision, DataTypeSpec, MediaKind } from '@secondloop/core';
 import { checkpointScope, useDecisionKeys } from './approval-key.js';
-import { artifactPreviewView, isManualArtifact } from './artifact-preview.js';
+import {
+  artifactPreviewView,
+  isManualArtifact,
+  isPreviewLoading,
+  withRetryParam,
+} from './artifact-preview.js';
 import type { ArtifactPreviewView } from './artifact-preview.js';
 import { describeSkipReason } from './run-state.js';
 import { useCanvasRuntime } from './canvas-context.js';
@@ -90,12 +95,19 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   // file size the envelope already carries.
   const wantsPreview = data.media === 'markdown' || data.media === 'text' || data.media === 'json';
   const artifactId = node?.artifact?.artifactId;
+  const requestedPreview = useRef<string | null>(null);
+  useEffect(() => {
+    requestedPreview.current = null;
+  }, [runId]);
   useEffect(() => {
     if (!wantsPreview) return;
     if (artifactId === undefined) return;
+    const key = `${runId ?? ''}:${artifactId}`;
+    if (requestedPreview.current === key) return;
     if (preview !== undefined || previewErrors[id] !== undefined) return;
+    requestedPreview.current = key;
     onLoadPreview(id);
-  }, [wantsPreview, artifactId, preview, previewErrors, id, onLoadPreview]);
+  }, [wantsPreview, artifactId, preview, previewErrors, id, onLoadPreview, runId]);
 
   const view = useMemo(
     () =>
@@ -106,7 +118,12 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         ...(node?.artifact?.summary === undefined ? {} : { summary: node.artifact.summary }),
         preview: preview ?? null,
         previewError: previewErrors[id] ?? null,
-        loading: wantsPreview && node?.artifact !== undefined && preview === undefined,
+        loading: isPreviewLoading({
+          wantsPreview,
+          hasArtifact: node?.artifact !== undefined,
+          preview,
+          previewError: previewErrors[id],
+        }),
         textLines: lod === 'detail' ? 12 : lod === 'standard' ? 5 : 2,
       }),
     [data.media, node?.artifact, node?.artifactUrl, preview, previewErrors, id, wantsPreview, lod],
@@ -257,7 +274,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             </button>
           ) : null}
           {role === null ? null : (
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent">
+            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent-ink">
               {role}
             </span>
           )}
@@ -307,7 +324,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         {data.entry ? (
           <SourceInputField id={id} data={data} runtime={runtime} />
         ) : (
-          <ArtifactBody view={view} label={data.label} />
+          <ArtifactBody view={view} label={data.label} onRetry={() => onLoadPreview(id)} />
         )}
 
         {isWaiting ? (
@@ -329,7 +346,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             <div className="grid grid-cols-2 gap-1">
               <button
                 type="button"
-                className="h-6 rounded bg-accent text-label-sm text-white hover:opacity-90"
+                className="h-6 rounded bg-accent-solid text-label-sm text-white hover:bg-accent-solid-hover"
                 onClick={() => decide('approve')}
               >
                 采纳放行
@@ -407,7 +424,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
         {manual ? (
           <div className="flex items-center justify-end">
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent">
+            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
               手动改稿
             </span>
           </div>
@@ -431,8 +448,12 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
  * audio is a player, and a PDF is an attachment row with its size. The design draws each of
  * these, so an unrendered kind would be a visible gap rather than a graceful degradation.
  */
-function ArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
-  const { view, label } = props;
+function ArtifactBody(props: {
+  view: ArtifactPreviewView;
+  label: string;
+  onRetry(): void;
+}) {
+  const { view, label, onRetry } = props;
 
   if (view.loading) {
     return (
@@ -445,20 +466,21 @@ function ArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
   if (view.error !== undefined) {
     return (
       <div className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger">
-        {describeRunError(view.error)}
+        <p>{describeRunError(view.error)}</p>
+        <button
+          type="button"
+          className="nodrag nopan mt-1 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+          onClick={onRetry}
+        >
+          重试
+        </button>
       </div>
     );
   }
 
   switch (view.kind) {
     case 'image':
-      return (
-        <div className="aspect-[3/4] w-full overflow-hidden rounded-lg border border-border bg-surface-sunken">
-          {view.imageUrl === undefined ? null : (
-            <img alt={label} className="h-full w-full object-cover" src={view.imageUrl} />
-          )}
-        </div>
-      );
+      return <ImageArtifactBody view={view} label={label} />;
     case 'video':
       return (
         <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface-sunken">
@@ -513,6 +535,59 @@ function ArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
         </div>
       );
   }
+}
+
+/**
+ * An image that can say it failed.
+ *
+ * A signed storage URL can answer 404 or 500 long after the card first rendered (the row
+ * behind it was replaced or deleted), and an `<img>` with no `onError` just stays broken.
+ * The retry reuses the same URL plus a cache-busting parameter so the browser asks again.
+ */
+function ImageArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
+  const { view, label } = props;
+  const [imageFailed, setImageFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    setImageFailed(false);
+    setRetryNonce(0);
+  }, [view.imageUrl]);
+
+  if (view.imageUrl === undefined) {
+    return (
+      <div className="aspect-[3/4] w-full overflow-hidden rounded-lg border border-border bg-surface-sunken" />
+    );
+  }
+
+  if (imageFailed) {
+    return (
+      <div className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-danger/40 bg-danger-soft/50 px-2 text-center">
+        <p className="font-body-sm text-body-sm leading-snug text-danger">图片加载失败，请重试</p>
+        <button
+          type="button"
+          className="nodrag nopan h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+          onClick={() => {
+            setImageFailed(false);
+            setRetryNonce((value) => value + 1);
+          }}
+        >
+          重试
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="aspect-[3/4] w-full overflow-hidden rounded-lg border border-border bg-surface-sunken">
+      <img
+        alt={label}
+        className="h-full w-full object-cover"
+        src={withRetryParam(view.imageUrl, retryNonce)}
+        onError={() => setImageFailed(true)}
+      />
+    </div>
+  );
 }
 
 /**

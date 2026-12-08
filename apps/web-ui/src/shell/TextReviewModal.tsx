@@ -26,6 +26,10 @@ export interface TextReviewModalProps {
   text: string;
   /** True when the artifact is already a human-edited version. */
   manual: boolean;
+  /** A failed preview request; the body could not be read. */
+  previewError?: string;
+  /** Retry the failed preview request. */
+  onRetryPreview?(): void;
   /** The upstream material and shared settings this step read, for the reference column. */
   upstream: ReadonlyArray<{ label: string; value: string }>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
@@ -140,6 +144,21 @@ export function TextReviewModal(props: TextReviewModalProps) {
 
         <div className="flex min-h-0 flex-1 gap-space-lg overflow-hidden px-space-xl py-space-lg">
           <div className="flex min-w-0 flex-1 flex-col gap-space-sm">
+            {props.previewError === undefined ? null : (
+              <div className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger">
+                <p className="font-label-sm text-label-sm">预览读取失败</p>
+                <p className="mt-0.5 leading-snug">{props.previewError}</p>
+                {props.onRetryPreview === undefined ? null : (
+                  <button
+                    type="button"
+                    onClick={props.onRetryPreview}
+                    className="mt-1.5 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+                  >
+                    重试
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <span className="font-label-sm text-label-sm text-text-secondary">
                 {raw ? '原始文本' : '可读字段'}
@@ -254,7 +273,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
                     props.onSaveOnly();
                   }}
                   disabled={props.busy || !changed}
-                  className="h-7 rounded-lg bg-accent px-3 font-label-sm text-label-sm text-white hover:opacity-90 disabled:opacity-40"
+                  className="h-7 rounded-lg bg-accent-solid px-3 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
                 >
                   保存手动版本（不重跑 AI）
                 </button>
@@ -324,7 +343,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
                   props.onApprove();
                   props.onClose();
                 }}
-                className="h-8 rounded-lg bg-accent px-4 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+                className="h-8 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
               >
                 {changed ? '保存修改并放行' : '采纳并放行'}
               </button>

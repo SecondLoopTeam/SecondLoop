@@ -90,7 +90,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
       <button
         type="button"
         onClick={onToggle}
-        className="absolute left-3 top-3 z-30 flex h-7 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary floating-shadow transition-all duration-150 hover:bg-surface-sunken active:scale-95"
+        className="absolute left-3 top-3 z-30 flex h-11 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary floating-shadow transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7"
       >
         <Icon name="dashboard" size={15} className="text-text-secondary" />
         <span>共享设定 · {props.count}</span>

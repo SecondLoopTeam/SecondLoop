@@ -24,13 +24,17 @@
 @import './theme.css';
 
 /*
- * Layer order, declared before the library's stylesheet gets a chance to define its own.
+ * Layer order.
  *
- * `@xyflow/react/dist/style.css` ships inside `@layer xyflow`. A layer declared later wins
- * over one declared earlier, so `xyflow` has to sit *before* `components` for the
- * workbench's token rules to outrank the library's. Left to itself the library's canvas
- * background paints `#141414` under a light workbench whenever the OS prefers dark,
- * because it resolves its colour from `prefers-color-scheme` rather than from `.dark`.
+ * Tailwind emits its own `@layer theme, base, components, utilities` before this file. A
+ * later statement cannot move `xyflow` in front of `components`: a name that is already
+ * ordered stays put, and a new one is appended. The library's rules therefore still outrank
+ * `components`, which is why rules that must beat React Flow's own reset — the canvas focus
+ * ring below — are unlayered.
+ *
+ * The canvas background still works from `components`: the library resolves
+ * `var(--xy-background-color, …)` but never declares that variable itself, so setting it
+ * here reaches the library's winning `background-color` rule.
  */
 @layer theme, base, xyflow, components, utilities;
 
@@ -170,14 +174,38 @@
     color: inherit;
   }
 
-  /* Cards are focusable (tabindex on the node wrapper); without a ring a keyboard operator
-     cannot tell which card the next key will act on. */
-  .react-flow__node:focus,
-  .react-flow__node:focus-visible,
-  .react-flow__edge:focus,
-  .react-flow__edge:focus-visible {
-    outline: 2px solid var(--sl-accent);
-    outline-offset: 2px;
-    border-radius: 10px;
-  }
+}
+
+/*
+ * Keyboard focus on the canvas.
+ *
+ * These rules are deliberately unlayered. Tailwind's own `@layer theme, base, components,
+ * utilities` declaration is emitted before this file, so the later `xyflow` name is appended
+ * after `components` rather than before it — putting the ring in `components` lost to React
+ * Flow's `.react-flow__node.selectable:focus { outline: none }` no matter the selector's
+ * specificity. Unlayered rules outrank every layer, which is what makes the ring survive the
+ * library's reset.
+ *
+ * `:focus-visible` keeps the ring for keyboard operators without painting a blue box on
+ * every mouse click. The edge also strokes its path: an outline on an SVG `<g>` is reported
+ * by `getComputedStyle` but is not painted by every browser, while the path stroke always is.
+ */
+.react-flow__node:focus-visible {
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.react-flow__edge:focus-visible {
+  outline: 2px solid var(--sl-accent);
+  outline-offset: 2px;
+  border-radius: 10px;
+}
+
+.react-flow__edge:focus-visible .react-flow__edge-path {
+  /* The edge's stroke and width arrive as inline style from `graph-to-flow`; focus has to
+     outrank inline style to be visible at all. */
+  stroke: var(--sl-accent) !important;
+  stroke-width: 3 !important;
+  filter: drop-shadow(0 0 2px var(--sl-accent));
 }

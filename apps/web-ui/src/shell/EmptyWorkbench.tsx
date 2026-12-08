@@ -43,7 +43,7 @@ export function EmptyWorkbench(props: EmptyWorkbenchProps) {
     <div className="dot-grid-canvas flex flex-1 items-center justify-center overflow-y-auto p-space-xl">
       <div className="w-full max-w-[620px]">
         <div className="mb-space-lg flex flex-col items-center gap-2 text-center">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent text-white">
+          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent-solid text-white">
             <Icon name="hub" size={24} />
           </span>
           <h1 className="font-headline-lg text-headline-lg text-text-primary">新建一个工作流</h1>
@@ -68,7 +68,7 @@ export function EmptyWorkbench(props: EmptyWorkbenchProps) {
               type="button"
               disabled={props.busy || instruction.trim() === ''}
               onClick={() => props.onCreateFromPrompt(instruction.trim())}
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               <Icon name="auto_awesome" size={15} />
               <span>{props.busy ? '生成中…' : '生成工作流'}</span>
@@ -84,7 +84,7 @@ export function EmptyWorkbench(props: EmptyWorkbenchProps) {
             <button
               type="button"
               onClick={props.onOpenSettings}
-              className="h-7 shrink-0 rounded-lg bg-accent px-2.5 font-label-sm text-label-sm text-white hover:opacity-90"
+              className="h-7 shrink-0 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
             >
               去配置
             </button>

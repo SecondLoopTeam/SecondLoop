@@ -93,7 +93,7 @@ export function FileReviewModal(props: FileReviewModalProps) {
           type="button"
           disabled={props.busy || !props.completed}
           onClick={props.onApprove}
-          className="h-8 rounded-lg bg-accent px-3 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+          className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
         >
           采纳放行
         </button>

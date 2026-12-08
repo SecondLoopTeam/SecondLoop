@@ -81,7 +81,7 @@ export function RunGateDialog(props: RunGateDialogProps) {
             <button
               type="button"
               onClick={props.onShowOnCanvas}
-              className="h-8 rounded-lg bg-accent px-3 font-label-md text-label-md text-white hover:opacity-90"
+              className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
             >
               在画布上指给我看
             </button>
@@ -90,7 +90,7 @@ export function RunGateDialog(props: RunGateDialogProps) {
               type="button"
               onClick={props.onRunAnyway}
               disabled={props.starting}
-              className="h-8 rounded-lg bg-accent px-3 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               {props.starting ? '启动中…' : '仍然运行'}
             </button>

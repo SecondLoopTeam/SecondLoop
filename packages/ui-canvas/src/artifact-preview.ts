@@ -123,7 +123,7 @@ export function artifactPreviewView(params: {
   const base: ArtifactPreviewView = {
     kind,
     sizeLabel: formatBytes(sizeBytes),
-    loading,
+    loading: previewError == null && loading,
     fromCache,
     ...(artifactUrl === undefined || artifactUrl === '' ? {} : { downloadUrl: artifactUrl }),
     ...(previewError == null ? {} : { error: previewError }),
@@ -158,6 +158,40 @@ export function artifactPreviewView(params: {
           : { lines: textHead(preview.text, params.textLines ?? 5) }),
       };
   }
+}
+
+/**
+ * Whether a card is still waiting for a preview that may arrive.
+ *
+ * A recorded failure is terminal for that request: the card must show the error and its
+ * retry action, not keep the "读取中…" body forever.
+ */
+export function isPreviewLoading(params: {
+  wantsPreview: boolean;
+  hasArtifact: boolean;
+  preview: ArtifactPreviewResponse | null | undefined;
+  previewError: string | null | undefined;
+}): boolean {
+  return (
+    params.wantsPreview &&
+    params.hasArtifact &&
+    params.preview == null &&
+    params.previewError == null
+  );
+}
+
+/**
+ * Bypass the browser's image cache on a retry.
+ *
+ * The signed URL only signs `key` and `expires`, so an extra query parameter keeps the HMAC
+ * valid while giving `<img>` a source it has not already failed to decode.
+ */
+export function withRetryParam(
+  url: string | undefined,
+  retryNonce: number,
+): string | undefined {
+  if (url === undefined || retryNonce === 0) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}retry=${String(retryNonce)}`;
 }
 
 /** A manual artifact is one a human edited or adopted rather than one a step wrote. */

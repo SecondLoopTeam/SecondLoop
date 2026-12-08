@@ -149,7 +149,7 @@ export function DeliverablesOverlay(props: DeliverablesOverlayProps) {
               type="button"
               onClick={props.onDownloadZip}
               disabled={props.deliverables.length === 0}
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               <Icon name="download" size={14} />
               <span>一键下载全部（ZIP）</span>

@@ -393,7 +393,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       type="button"
                       onClick={() => props.onSave(role, draft)}
                       disabled={props.busy}
-                      className="h-6 rounded-lg bg-accent px-2.5 font-label-sm text-label-sm text-white hover:opacity-90 disabled:opacity-40"
+                      className="h-6 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
                     >
                       保存
                     </button>
@@ -460,7 +460,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
               type="button"
               onClick={() => props.onSaveAll(drafts)}
               disabled={props.busy}
-              className="h-8 rounded-lg bg-accent px-3 font-label-md text-label-md text-accent-foreground transition-colors hover:bg-accent-hover disabled:opacity-40"
+              className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
             >
               {props.firstRun ? '保存并开始使用' : '保存'}
             </button>
