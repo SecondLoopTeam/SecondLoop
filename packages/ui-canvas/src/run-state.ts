@@ -47,6 +47,21 @@ export interface NodeStream {
   /** Set from `artifact_edited`: a human rewrote the artifact by hand. */
   edited: boolean;
   usage?: NodeUsage;
+  /**
+   * The waiting checkpoint's structured payload, when one exists.
+   *
+   * Carries the `request_human_login` fields so a step card can offer "打开登录窗口" without
+   * a second round trip; cleared by the first terminal event that resolves the checkpoint.
+   */
+  checkpoint?: {
+    checkpointKind?: string;
+    browserSessionId?: string;
+    profileKey?: string;
+    reason?: string;
+    loginUrl?: string;
+    currentUrl?: string;
+    suspended?: boolean;
+  };
 }
 
 export interface NodeRuntime {
@@ -192,13 +207,14 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     }
 
     case 'checkpoint_waiting':
-      return { ...stream, lastSeq: event.seq, waiting: true };
+      return { ...stream, lastSeq: event.seq, waiting: true, checkpoint: readCheckpoint(event.payload) };
 
     case 'artifact_ready':
       return {
         ...stream,
         lastSeq: event.seq,
         waiting: false,
+        checkpoint: undefined,
         fromCache: event.payload['fromCache'] === true,
         ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
       };
@@ -212,8 +228,21 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'node_failed':
     case 'node_aborted':
     case 'node_skipped':
-      return { ...stream, lastSeq: event.seq, waiting: false };
+      return { ...stream, lastSeq: event.seq, waiting: false, checkpoint: undefined };
   }
+}
+
+/** Read the checkpoint payload into the card-facing shape, dropping unknown fields. */
+function readCheckpoint(payload: Record<string, unknown>): NodeStream['checkpoint'] {
+  const checkpoint: NonNullable<NodeStream['checkpoint']> = {};
+  if (typeof payload['checkpointKind'] === 'string') checkpoint.checkpointKind = payload['checkpointKind'];
+  if (typeof payload['browserSessionId'] === 'string') checkpoint.browserSessionId = payload['browserSessionId'];
+  if (typeof payload['profileKey'] === 'string') checkpoint.profileKey = payload['profileKey'];
+  if (typeof payload['reason'] === 'string') checkpoint.reason = payload['reason'];
+  if (typeof payload['loginUrl'] === 'string') checkpoint.loginUrl = payload['loginUrl'];
+  if (typeof payload['currentUrl'] === 'string') checkpoint.currentUrl = payload['currentUrl'];
+  if (payload['suspended'] === true) checkpoint.suspended = true;
+  return Object.keys(checkpoint).length === 0 ? undefined : checkpoint;
 }
 
 /**

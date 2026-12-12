@@ -328,6 +328,11 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             // how a deployment without an image model avoids advertising one.
             SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
             SECONDLOOP_CONTROL_URL: `${base}/api/internal/control`,
+            // Browser tools, when the step declared them. These carry no Cookie, storage or
+            // CDP endpoint — only the authenticated semantic tool surface. A plain node gets
+            // empty strings and is therefore byte-for-byte the same container env as before.
+            SECONDLOOP_BROWSER_MCP_URL: params.browserMcpUrl ?? '',
+            SECONDLOOP_BROWSER_MCP_TOKEN: params.browserMcpToken ?? '',
           },
           user: containerUser,
           memoryMb: options.limits.memoryMb,

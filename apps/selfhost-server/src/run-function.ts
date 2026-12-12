@@ -207,6 +207,17 @@ export function createRunFunction(deps: Dependencies) {
           // or hold a session after the run has given up on it.
           await step.run(`kill:${context.planned.node.id}:${context.attempt}`, async () => {
             await deps.sandbox.killJob(job.jobId);
+            // The browser container is a separate runtime from the sandbox: killing the job
+            // alone left it holding a concurrency slot and its memory until the idle reaper.
+            await deps.browserGateway
+              ?.releaseJobSession(
+                deps.config.workspaceId,
+                context.runId,
+                context.planned.node.id,
+                context.attempt,
+                'node_timeout',
+              )
+              .catch(() => undefined);
           });
           return { status: 'timed_out', error: `node ${context.planned.node.id} timed out` };
         }

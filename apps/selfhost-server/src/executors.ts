@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { loadSkillManifest, renderSystemMessage } from '@secondloop/skill-runner';
+import {
+  loadSkillManifest,
+  parseSkillManifest,
+  renderSystemMessage,
+} from '@secondloop/skill-runner';
 import type {
   ArtifactEnvelope,
   ArtifactNode,
@@ -9,7 +13,12 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
-import { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES, runBuiltinTransform } from '@secondloop/core';
+import {
+  MEDIA_EXTENSIONS,
+  MEDIA_MIME_TYPES,
+  runBuiltinTransform,
+  skillDeclaresBrowserTools,
+} from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 
@@ -324,8 +333,7 @@ async function readArtifactValue(
 export async function startSandboxStep(
   deps: Dependencies,
   context: NodeExecutionContext,
-): Promise<{ jobId: string; sandboxSessionId?: string }> {
-  const step = context.planned.node;
+): Promise<{ jobId: string; sandboxSessionId?: string }> {  const step = context.planned.node;
   const attempt = context.attempt;
   const budget = budgetFor(context);
 
@@ -340,6 +348,10 @@ export async function startSandboxStep(
   // A private variant has no directory on disk, so its body is materialised into the job's
   // skill folder by the adapter from this markdown rather than from `skills/<id>`.
   const variant = step.skillRef?.variant;
+
+  // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
+  // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
+  const browserMcp = await maybeIssueBrowserMcp(deps, context);
 
   const dispatched = await deps.sandbox.dispatchSkillJob({
     runId: context.runId,
@@ -365,6 +377,7 @@ export async function startSandboxStep(
     // secret, or the callback from the first container would fail verification.
     callbackSecret: `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`,
     lifecycleMode: 'ephemeral',
+    ...(browserMcp === undefined ? {} : browserMcp),
   });
 
   await deps.repository.recordActiveJob(context.runId, step.id, attempt, dispatched.jobId);
@@ -374,6 +387,86 @@ export async function startSandboxStep(
     ...(dispatched.sandboxSessionId === undefined
       ? {}
       : { sandboxSessionId: dispatched.sandboxSessionId }),
+  };
+}
+
+/**
+ * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
+ * tools. Returns undefined for every non-browser step, so their container env stays identical.
+ *
+ * The allowlist comes from the named browser profile (or the step's own `allowedDomains`), and
+ * the token itself carries no Cookie, storage or CDP endpoint — only the semantic tool surface.
+ */
+async function maybeIssueBrowserMcp(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+): Promise<{ browserMcpUrl: string; browserMcpToken: string } | undefined> {
+  const gateway = deps.browserGateway;
+  if (gateway === undefined) return undefined;
+  const step = context.planned.node;
+  const skillId = step.skillRef?.skillId;
+  if (skillId === undefined) return undefined;
+
+  // A draft-private variant carries its own SKILL.md, and its `allowedTools` is what the
+  // harness will actually filter against. Reading only the public file made a variant that
+  // added browser tools look like it never asked for them.
+  const variant = step.skillRef?.variant;
+  let allowedTools: readonly string[] | undefined;
+  if (variant !== undefined) {
+    try {
+      allowedTools = parseSkillManifest(variant.skillMarkdown, `${skillId}/SKILL.md`).frontmatter
+        .allowedTools;
+    } catch {
+      allowedTools = undefined;
+    }
+  }
+  if (allowedTools === undefined) {
+    const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId)).catch(() => null);
+    if (manifest === null) return undefined;
+    allowedTools = manifest.frontmatter.allowedTools;
+  }
+  if (!skillDeclaresBrowserTools(allowedTools)) return undefined;
+
+  const config = context.planned.effectiveConfig;
+  const rawProfileKey = config['browserProfileKey'];
+  // An empty string is "no profile", not a profile named "": treating it as a key skipped the
+  // `allowedDomains` fallback below and issued a token with no domains at all.
+  const profileKey =
+    typeof rawProfileKey === 'string' && rawProfileKey.trim() !== ''
+      ? rawProfileKey.trim()
+      : undefined;
+  let allowedDomains: string[] = [];
+  if (profileKey !== undefined && deps.browserProfileStore !== undefined) {
+    const profile = await deps.browserProfileStore.getProfile(
+      deps.config.workspaceId,
+      deps.config.actorId,
+      profileKey,
+    );
+    allowedDomains = profile?.allowedDomains ?? [];
+  } else {
+    const declared = config['allowedDomains'];
+    if (Array.isArray(declared)) {
+      allowedDomains = declared.filter((value): value is string => typeof value === 'string');
+    } else if (typeof declared === 'string') {
+      allowedDomains = declared.split(',').map((value) => value.trim()).filter((value) => value !== '');
+    }
+  }
+
+  const issued = gateway.issueToken({
+    actorId: deps.config.actorId,
+    workspaceId: deps.config.workspaceId,
+    runId: context.runId,
+    nodeId: step.id,
+    attempt: context.attempt,
+    ...(profileKey === undefined ? {} : { profileKey }),
+    allowedDomains,
+    // Align the token's life with the node's budget: a token that expires mid-step turns a
+    // long browser step into a 401 storm, and one that outlives the step is a needless window.
+    ttlSec: budgetFor(context).timeoutSec,
+  });
+  return {
+    browserMcpUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/browser/mcp`,
+    browserMcpToken: issued.token,
   };
 }
 

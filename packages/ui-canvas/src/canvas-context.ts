@@ -48,6 +48,8 @@ export interface CanvasActions {
   onOpenAgent(nodeId: string): void;
   /** Opens the full-screen review modal for an artifact awaiting a decision. */
   onOpenReview(nodeId: string): void;
+  /** Opens the Live View login drawer for a step parked on a `browser_login` checkpoint. */
+  onOpenLogin(nodeId: string): void;
   onSelectNode(nodeId: string | null): void;
   /**
    * A type edit is a server round-trip, never a local `graph` write: the resulting

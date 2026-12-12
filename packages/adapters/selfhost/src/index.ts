@@ -37,6 +37,7 @@ export {
   demuxDockerStream,
   DockerApiError,
   type ContainerMount,
+  type ContainerRuntimeInfo,
   type ContainerSpec,
   type ContainerState,
   type DockerEngine,
@@ -45,6 +46,40 @@ export {
 export { deriveSecret, equalText, hmacSha256Base64Url, hmacSha256Hex } from './signing.js';
 
 export { decryptSecret, encryptSecret } from './credential-crypto.js';
+
+export { decryptWithOptions, encryptWithOptions, type SecretCryptoOptions } from './credential-crypto.js';
+
+export {
+  createSelfhostBrowserProfileStore,
+  type SelfhostBrowserProfileStore,
+  type SelfhostBrowserProfileStoreOptions,
+} from './browser-profile-store.js';
+
+export {
+  createSelfhostBrowserProvider,
+  type SelfhostBrowserProvider,
+  type SelfhostBrowserProviderOptions,
+} from './browser-provider.js';
+
+export {
+  createLiveViewBridge,
+  createLiveViewTicketAuthority,
+  liveViewHeaders,
+  renderLiveViewHtml,
+  renderLiveViewResponse,
+  type LiveViewBridge,
+  type LiveViewFrameSink,
+  type LiveViewTicketAuthority,
+  type LiveViewTicketClaims,
+} from './browser-live-view.js';
+
+export {
+  createBrowserMcpGateway,
+  type BrowserMcpGateway,
+  type BrowserMcpGatewayOptions,
+  type BrowserMcpTokenClaims,
+  type IssueBrowserMcpTokenParams,
+} from './browser-mcp-gateway.js';
 
 export {
   createCredentialResolver,

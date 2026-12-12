@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type {
   AdvancedParams,
+  BrowserProfileSummary,
   ProviderProtocol,
   ProviderRole,
   ProviderSettingsView,
@@ -9,6 +10,8 @@ import type {
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import type { ThemePreference } from '../theme.js';
+import { BrowserProfilesTab } from './BrowserProfilesTab.js';
+import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
 /**
  * The credentials dialog.
@@ -44,6 +47,16 @@ export interface SettingsDialogProps {
   firstRun: boolean;
   busy: boolean;
   error: string | null;
+  /** Browser login profiles shown by the 「账号连接」 tab. */
+  browserProfiles: BrowserProfileSummary[];
+  onReloadBrowserProfiles(): void | Promise<void>;
+  /**
+   * Which tab to show when the dialog opens.
+   *
+   * `StepInspector`'s 「+ 新建连接」 sends the operator here to add a browser account, so
+   * landing on 「模型与生图凭据」 made them hunt for the right tab.
+   */
+  initialTab?: 'models' | 'accounts';
 }
 
 export interface SettingsDraft {
@@ -119,13 +132,30 @@ const FIELD_CLASS =
 export function SettingsDialog(props: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef);
+  // Escape closes the settings dialog only while it owns the key. A Live View modal opened
+  // from the 账号连接 tab pushes its own scope on top, so one Escape closes just that modal and
+  // runs its release instead of tearing down the whole dialog underneath it.
+  //
+  // The effect must run exactly once, on mount. Its dependency list is deliberately empty and
+  // the callback lives in a ref: the parent re-renders every five seconds (the runs poll) with a
+  // fresh inline `onClose`, and a `[onClose]` dependency made this effect pop-then-push
+  // `settings-dialog` back to the TOP of the scope stack — so five seconds after the Live View
+  // opened, one Escape closed the whole settings dialog.
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
   useEffect(() => {
+    const release = pushEscapeScope(SETTINGS_ESCAPE_SCOPE);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') props.onClose();
+      if (event.key !== 'Escape') return;
+      if (!isTopEscapeScope(SETTINGS_ESCAPE_SCOPE)) return;
+      onCloseRef.current();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [props.onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      release();
+    };
+  }, []);
 
   const [drafts, setDrafts] = useState<Record<ProviderRole, SettingsDraft>>(() => ({
     agent: draftFrom(props.settings.agent),
@@ -137,6 +167,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
     fast_text: false,
     image: false,
   });
+  const [tab, setTab] = useState<'models' | 'accounts'>(props.initialTab ?? 'models');
+
+  // The dialog can already be open when a caller asks for a specific tab (the operator clicks
+  // 「+ 新建连接」 on a step card), so the request has to be honoured after mount too.
+  useEffect(() => {
+    if (props.initialTab !== undefined) setTab(props.initialTab);
+  }, [props.initialTab]);
 
   const patch = (role: ProviderRole, next: Partial<SettingsDraft>) => {
     setDrafts((current) => ({ ...current, [role]: { ...current[role], ...next } }));
@@ -188,6 +225,32 @@ export function SettingsDialog(props: SettingsDialogProps) {
         </header>
 
         <div className="flex max-h-[calc(100vh-180px)] flex-col gap-space-sm overflow-y-auto px-space-xl py-space-lg">
+          <div className="mb-space-sm grid grid-cols-2 rounded-lg border border-border bg-surface-sunken p-0.5">
+            {(
+              [
+                ['models', '模型与生图凭据'],
+                ['accounts', '账号连接'],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setTab(value)}
+                className={
+                  tab === value
+                    ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
+                    : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary'
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'accounts' ? (
+            <BrowserProfilesTab profiles={props.browserProfiles} onReload={props.onReloadBrowserProfiles} />
+          ) : (
+            <>
           {(['agent', 'fast_text', 'image'] as const).map((role) => {
             const copy = ROLE_COPY[role];
             const draft = drafts[role];
@@ -442,11 +505,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
               {props.error}
             </p>
           )}
+            </>
+          )}
         </div>
 
         <footer className="flex items-center justify-between border-t border-border bg-surface-sunken/40 px-space-xl py-space-md">
           <span className="font-body-sm text-body-sm text-text-secondary">
-            {props.firstRun ? '还没有可用的 Agent 模型凭据' : '保存后立即生效，无需重启'}
+            {tab === 'accounts'
+              ? '账号连接登录态加密保存在服务端，前端不接触 Cookie'
+              : props.firstRun
+                ? '还没有可用的 Agent 模型凭据'
+                : '保存后立即生效，无需重启'}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -454,16 +523,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
               onClick={props.onClose}
               className="h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
             >
-              取消
+              {tab === 'accounts' ? '关闭' : '取消'}
             </button>
-            <button
-              type="button"
-              onClick={() => props.onSaveAll(drafts)}
-              disabled={props.busy}
-              className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
-            >
-              {props.firstRun ? '保存并开始使用' : '保存'}
-            </button>
+            {tab === 'models' ? (
+              <button
+                type="button"
+                onClick={() => props.onSaveAll(drafts)}
+                disabled={props.busy}
+                className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+              >
+                {props.firstRun ? '保存并开始使用' : '保存'}
+              </button>
+            ) : null}
           </div>
         </footer>
       </div>

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { decryptSecret, encryptSecret } from '../src/credential-crypto.js';
+import {
+  decryptSecret,
+  decryptWithOptions,
+  encryptSecret,
+  encryptWithOptions,
+} from '../src/credential-crypto.js';
 
 /**
  * At-rest encryption of provider API keys.
@@ -42,5 +47,20 @@ describe('credential-crypto', () => {
 
   it('rejects a value that is not a v1 ciphertext', () => {
     expect(() => decryptSecret(ROOT, 'not-a-ciphertext')).toThrow(/v1 ciphertext/u);
+  });
+
+  /**
+   * A few hundred bytes of gzip expand into gigabytes. `gunzipSync` without a ceiling turned
+   * a compressed row into a decompression bomb; the limit is what makes the row's own size cap
+   * mean anything.
+   */
+  it('refuses a compressed plaintext that expands past the output ceiling', () => {
+    const bomb = 'a'.repeat(4 * 1024 * 1024);
+    const encoded = encryptWithOptions(ROOT, bomb, { purpose: 'test', compress: true });
+    expect(() =>
+      decryptWithOptions(ROOT, encoded, { purpose: 'test', maxOutputLength: 64 * 1024 }),
+    ).toThrow();
+    // The same value still round-trips under the default ceiling.
+    expect(decryptWithOptions(ROOT, encoded, { purpose: 'test' })).toHaveLength(bomb.length);
   });
 });

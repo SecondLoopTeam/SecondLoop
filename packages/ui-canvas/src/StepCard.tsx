@@ -59,6 +59,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
   const source = sourceOf(data.kind, data.variantBase !== undefined);
+  // A `request_human_login` checkpoint parks the step until the operator completes a live
+  // login. Its payload travels on the stream, so the card can offer the drawer directly.
+  const checkpoint = stream?.checkpoint;
+  const browserLogin = checkpoint?.checkpointKind === 'browser_login';
   // Live first, run view second. The stream only ever carries a step's own events, and the
   // cost lands on the *artifact's* `artifact_ready` — so right after a refresh, when there is
   // no live frame, the number has to come from the run view or the card reads as free.
@@ -156,6 +160,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             <span className="truncate">
               {stream?.tools.at(-1)?.name ?? '正在执行…'}
             </span>
+          </div>
+        ) : null}
+
+        {browserLogin ? (
+          <div className="nodrag nopan rounded border border-warning/50 bg-warning-soft/60 px-1.5 py-1 font-label-sm text-label-sm text-warning">
+            <div className="font-label-md text-label-md">需要登录验证</div>
+            <p className="mt-0.5 break-words leading-snug text-text-secondary">
+              {checkpoint?.reason ?? '该站点需要登录后才能继续'}
+            </p>
+            <button
+              type="button"
+              className="mt-1 h-6 w-full rounded bg-accent-solid text-label-sm text-white hover:bg-accent-solid-hover"
+              onClick={() => runtime.onOpenLogin(id)}
+            >
+              打开登录窗口
+            </button>
           </div>
         ) : null}
 

@@ -515,6 +515,20 @@ export interface PendingApproval {
   attempt: number;
   /** The artifact node whose card the operator should be looking at. */
   artifactNodeId: string;
+  /**
+   * Discriminates a workflow approval from a `request_human_login` browser checkpoint. Absent
+   * means the ordinary artifact checkpoint; `'browser_login'` means the operator must complete a
+   * login through the Live View drawer instead of the review modal.
+   */
+  checkpointKind?: 'browser_login';
+  /** Everything the login drawer needs; present only when `checkpointKind === 'browser_login'`. */
+  browserSessionId?: string;
+  profileKey?: string;
+  reason?: string;
+  loginUrl?: string;
+  currentUrl?: string;
+  /** `true` when the online wait elapsed and the container was released (path B). */
+  suspended?: boolean;
 }
 
 export interface ListPendingApprovalsResponse {

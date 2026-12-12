@@ -53,6 +53,12 @@ export interface ServerConfig extends SelfhostConfig {
   sandboxNetwork: string;
   /** Docker Engine socket the sandbox adapter talks to. */
   dockerSocketPath: string;
+  /** Browser runtime image tag (built from apps/browser-image). */
+  browserImage: string;
+  /** Global concurrent browser-session ceiling. */
+  browserMaxConcurrency: number;
+  /** Dedicated Docker network the browser container lives on (isolates it from Skill sandboxes). */
+  browserNetwork: string;
   /** Lifetime of one sandbox job's model-proxy token. */
   proxyTokenTtlSec: number;
   /** Fallback per-node timeout; a step's own budget wins when it declares one. */
@@ -117,6 +123,12 @@ export function loadConfig(): ServerConfig {
     imageModel: process.env.SECONDLOOP_IMAGE_MODEL ?? 'gpt-image-2',
     sandboxNetwork: process.env.SECONDLOOP_SANDBOX_NETWORK ?? '',
     dockerSocketPath: process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock',
+    browserImage: process.env.SECONDLOOP_BROWSER_IMAGE ?? 'secondloop-browser-image:dev',
+    browserMaxConcurrency: optionalNumber('SECONDLOOP_BROWSER_MAX_CONCURRENCY', 2),
+    // A dedicated network keeps the browser off the Skill sandbox's network. Empty falls back
+    // to the engine default (bridge), which is fine for a single-operator dev box but shared
+    // with sandbox containers — production should leave this set so the two never touch.
+    browserNetwork: process.env.SECONDLOOP_BROWSER_NETWORK ?? 'secondloop-browser-net',
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
     // How long one node may run before it is treated as timed out. A step can override it
     // with its own budget; this is the fallback for steps that declare none.

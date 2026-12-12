@@ -1,0 +1,36 @@
+/**
+ * Which modal owns the Escape key right now.
+ *
+ * `SettingsDialog` and the Live View modal that opens inside it both listen for Escape on
+ * `window`, and the settings dialog registers first — so a single Escape closed the whole
+ * settings dialog and unmounted the Live View before its `onCancel` could release the browser
+ * container. The leaked container then held a concurrency slot for the rest of its session
+ * lifetime, and every later "去登录" answered 500.
+ *
+ * A tiny LIFO stack fixes the ordering without either component knowing about the other: the
+ * innermost scope is the top of the stack, and only the top scope reacts.
+ */
+const stack: string[] = [];
+
+/** Register a scope; returns the disposer to call on unmount. */
+export function pushEscapeScope(id: string): () => void {
+  stack.push(id);
+  return () => {
+    const index = stack.lastIndexOf(id);
+    if (index >= 0) stack.splice(index, 1);
+  };
+}
+
+/** True when `id` is the innermost open scope and therefore owns Escape. */
+export function isTopEscapeScope(id: string): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === id;
+}
+
+/** Test seam: how many scopes are currently open. */
+export function escapeScopeDepth(): number {
+  return stack.length;
+}
+
+export const SETTINGS_ESCAPE_SCOPE = 'settings-dialog';
+export const LIVE_VIEW_ESCAPE_SCOPE = 'browser-live-view';
+export const LOGIN_DRAWER_ESCAPE_SCOPE = 'browser-login-drawer';

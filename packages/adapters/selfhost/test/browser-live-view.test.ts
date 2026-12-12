@@ -1,0 +1,132 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createLiveViewTicketAuthority,
+  liveViewHeaders,
+  renderLiveViewHtml,
+  renderLiveViewResponse,
+} from '../src/browser-live-view.js';
+
+/**
+ * Pure tests for the Live View ticket and the embed `frame-ancestors` policy.
+ *
+ * These do not need a browser: the ticket is an HMAC over claims and the embed page is a
+ * string, so the security properties (single-use, expiry, tenant binding, CSP header) are
+ * fully checkable in-process.
+ */
+
+const SECRET = 'contract-root-secret';
+
+describe('live view ticket authority', () => {
+  it('verifies without consuming, then consumes exactly once', () => {
+    const authority = createLiveViewTicketAuthority({ signingSecret: SECRET });
+    const { ticket } = authority.mint({
+      sessionId: 's1',
+      actorId: 'a1',
+      workspaceId: 'w1',
+      interactive: true,
+      ttlSec: 60,
+    });
+    // verify does not burn the ticket
+    expect(authority.verify(ticket, { sessionId: 's1' }).sessionId).toBe('s1');
+    expect(authority.verify(ticket, { sessionId: 's1' }).sessionId).toBe('s1');
+    expect(authority.consume(ticket, { actorId: 'a1', workspaceId: 'w1' }).sessionId).toBe('s1');
+    expect(() => authority.consume(ticket, { actorId: 'a1', workspaceId: 'w1' })).toThrow(/already consumed/);
+  });
+
+  it('rejects a forged ticket, an expired ticket and a cross-tenant use', () => {
+    const authority = createLiveViewTicketAuthority({ signingSecret: SECRET });
+    expect(() => authority.consume('slvl.not.valid')).toThrow();
+
+    const live = authority.mint({ sessionId: 's3', actorId: 'a3', workspaceId: 'w3', interactive: true });
+    // Cross-tenant binding is refused before the ticket is consumed.
+    expect(() => authority.consume(live.ticket, { actorId: 'intruder', workspaceId: 'w3' })).toThrow(/actor mismatch/);
+    expect(() => authority.consume(live.ticket, { actorId: 'a3', workspaceId: 'other' })).toThrow(/workspace mismatch/);
+    expect(() => authority.consume(live.ticket, { sessionId: 'other' })).toThrow(/different session/);
+
+    // Expiry: advance the clock past the TTL, then verification must refuse.
+    vi.useFakeTimers();
+    try {
+      const shortLived = authority.mint({ sessionId: 's4', actorId: 'a4', workspaceId: 'w4', interactive: true, ttlSec: 30 });
+      vi.advanceTimersByTime(60_000);
+      expect(() => authority.verify(shortLived.ticket, {})).toThrow(/expired/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps the TTL at ten minutes', () => {
+    const authority = createLiveViewTicketAuthority({ signingSecret: SECRET });
+    const { ticket } = authority.mint({
+      sessionId: 's',
+      actorId: 'a',
+      workspaceId: 'w',
+      interactive: true,
+      ttlSec: 99_999,
+    });
+    const claims = authority.verify(ticket, {});
+    const ttlSec = claims.expiresAtSec - Math.floor(Date.now() / 1000);
+    expect(ttlSec).toBeLessThanOrEqual(600);
+  });
+});
+
+describe('live view embed client', () => {
+  const html = renderLiveViewHtml({
+    sessionId: 's1',
+    castPath: '/api/browser/sessions/s1/cast',
+    ticket: 'tkt',
+  });
+
+  it('does not reconnect on a timer with a ticket that is already consumed', () => {
+    // The old client retried every 600ms with a one-time ticket, which can only ever 401 and
+    // floods the server. The operator gets a hint and the header's refresh button instead.
+    expect(html).not.toContain('setTimeout(connect,600)');
+    expect(html).toContain('刷新');
+  });
+
+  it('reports the socket state to the parent frame', () => {
+    expect(html).toContain('secondloop-live-view');
+    expect(html).toContain("post('connected')");
+    expect(html).toContain("post('disconnected')");
+  });
+
+  it('forwards one committed CJK word, not two', () => {
+    // `input` and `compositionend` both fire for an IME commit; tracking the composition keeps
+    // exactly one of them from inserting the text.
+    expect(html).toContain('compositionstart');
+    expect(html).toContain('e.isComposing');
+    expect(html).toContain('composing=false');
+  });
+
+  it('treats Ctrl as a chord modifier in the CDP key dispatch', () => {
+    const source = readFileSync(new URL('../src/browser-live-view.ts', import.meta.url), 'utf8');
+    // Alt | Ctrl | Meta. The mask used to be 0b101, which dropped Ctrl and sent Ctrl+A/C/V as
+    // literal characters.
+    expect(source).toContain('(modifiers & 0b111) === 0');
+    expect(source).not.toContain('(modifiers & 0b101) === 0');
+  });
+});
+
+describe('live view embed response', () => {
+  it('sets frame-ancestors, SAMEORIGIN and no-store', () => {
+    const headers = liveViewHeaders();
+    expect(headers['Content-Security-Policy']).toContain("frame-ancestors 'self'");
+    expect(headers['X-Frame-Options']).toBe('SAMEORIGIN');
+    expect(headers['Cache-Control']).toBe('no-store');
+  });
+
+  it('returns a Response carrying the CSP header and a WebSocket cast client', () => {
+    const response = renderLiveViewResponse({
+      sessionId: 's1',
+      castPath: '/api/browser/sessions/s1/cast',
+      ticket: 'tkt',
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'self'");
+    return response.text().then((html) => {
+      expect(html).toContain('/api/browser/sessions/s1/cast?ticket=tkt');
+      expect(html).toContain('new WebSocket');
+      expect(html).toContain('<canvas');
+    });
+  });
+});

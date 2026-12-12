@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { GraphMutation, StepNode } from '@secondloop/core';
+import type { BrowserProfileSummary, GraphMutation, StepNode } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import type { SkillOption } from '@secondloop/ui-canvas';
 import { SOURCE_LABEL, configFields, stepSource } from '@secondloop/ui-canvas';
@@ -46,6 +46,12 @@ export interface StepInspectorProps {
   /** Whether a run is in flight, which is what makes "只改本次结果" selectable. */
   runtimeAvailable: boolean;
   busy: boolean;
+  /** Browser login profiles the step can bind for a browser-capable skill. */
+  browserProfiles?: BrowserProfileSummary[];
+  /** True when the step's skill declares the controlled browser tools. */
+  browserCapable?: boolean;
+  /** Opens 设置 → 账号连接 so a missing profile can be created inline. */
+  onCreateProfile?: () => void;
 }
 
 const MODE_LABEL = {
@@ -99,6 +105,13 @@ export function StepInspector(props: StepInspectorProps) {
     const schema = skills.find((entry) => entry.skillId === node.skillRef?.skillId)?.configSchema;
     return configFields(node, schema ?? []);
   }, [node, skills]);
+
+  const setBrowserProfile = (value: string) => {
+    const nextConfig: Record<string, unknown> = { ...node.config };
+    if (value === '') delete nextConfig['browserProfileKey'];
+    else nextConfig['browserProfileKey'] = value;
+    props.onPropose(patchStep(node.id, { config: nextConfig }), '选择浏览器账号');
+  };
 
   const instructionSummary = useMemo(() => {
     if (node.kind === 'light') {
@@ -281,6 +294,43 @@ export function StepInspector(props: StepInspectorProps) {
                 </button>
               </div>
             </section>
+
+            {props.browserCapable === true ? (
+              <section className="border-t border-border/60 pt-space-md">
+                <div className="mb-space-sm flex items-center justify-between gap-2">
+                  <h3 className="font-label-sm text-label-sm text-text-secondary">
+                    浏览器账号（Profile）
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={props.onCreateProfile}
+                    className="h-6 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-accent hover:bg-surface-sunken"
+                  >
+                    + 新建连接
+                  </button>
+                </div>
+                <select
+                  className={INPUT_CLASS}
+                  value={
+                    typeof node.config['browserProfileKey'] === 'string'
+                      ? (node.config['browserProfileKey'] as string)
+                      : ''
+                  }
+                  onChange={(event) => setBrowserProfile(event.target.value)}
+                >
+                  <option value="">不登录（匿名浏览）</option>
+                  {(props.browserProfiles ?? []).map((profile) => (
+                    <option key={profile.id} value={profile.profileKey}>
+                      {profile.displayName}（{profile.profileKey}）
+                      {profile.status === 'active' ? ' · 已连接' : ''}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 font-body-sm text-body-sm leading-snug text-text-muted">
+                  选择后会以该账号的登录态浏览；目标站点必须在其允许域名内。
+                </p>
+              </section>
+            ) : null}
 
             {fields.length === 0 ? null : (
               <section className="border-t border-border/60 pt-space-md">

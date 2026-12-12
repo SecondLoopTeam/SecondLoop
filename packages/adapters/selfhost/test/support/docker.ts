@@ -64,3 +64,33 @@ export async function probeDocker(): Promise<DockerProbe> {
 export function sandboxImage(): string {
   return process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop-sandbox:dev';
 }
+
+/**
+ * Image tag built by `apps/browser-image`. Same rule as {@link sandboxImage}: the default must
+ * match the documented `docker build -t secondloop-browser-image:dev .` command.
+ */
+export function browserImage(): string {
+  return process.env.SECONDLOOP_BROWSER_IMAGE ?? 'secondloop-browser-image:dev';
+}
+
+/**
+ * Docker plus the browser image, for the browser suites.
+ *
+ * A missing browser image is a skip rather than a failure for the same reason a missing
+ * sandbox image is: the suite is opt-in by building the image, and a developer without it
+ * should still see the rest of the package go green.
+ */
+export async function probeBrowserDocker(): Promise<DockerProbe> {
+  const probe = await probeDocker();
+  if (!probe.available || probe.engine === undefined) return probe;
+  const imageReady = await probe.engine.imageExists(browserImage()).catch(() => false);
+  if (!imageReady) {
+    return {
+      ...probe,
+      available: false,
+      imageReady: false,
+      reason: `browser image ${browserImage()} not present (build apps/browser-image)`,
+    };
+  }
+  return { ...probe, imageReady: true };
+}
