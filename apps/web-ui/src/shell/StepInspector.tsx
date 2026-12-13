@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GraphMutation, StepNode } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import type { SkillOption } from '@secondloop/ui-canvas';
-import { SOURCE_LABEL, configFields, stepSource } from '@secondloop/ui-canvas';
+import { ChatTextarea, SOURCE_LABEL, configFields, stepSource } from '@secondloop/ui-canvas';
 
 /**
  * One step's edits, as the mutation batch the control plane understands.
@@ -45,7 +45,12 @@ export interface StepInspectorProps {
   onConverse(instruction: string, mode: 'design' | 'runtime'): void;
   /** Whether a run is in flight, which is what makes "只改本次结果" selectable. */
   runtimeAvailable: boolean;
+  /** Whether a single-node turn is in flight. */
   busy: boolean;
+  /** The last single-node turn's failure, shown under the input so it is not swallowed. */
+  error?: string | null;
+  /** The last single-node turn's success/explanation note (steering sent, or "nothing to change"). */
+  notice?: string | null;
 }
 
 const MODE_LABEL = {
@@ -109,6 +114,13 @@ export function StepInspector(props: StepInspectorProps) {
     const skill = skills.find((entry) => entry.skillId === node.skillRef?.skillId);
     return skill === undefined ? '（该技能没有提供说明）' : `${skill.name} · ${skill.executionTier}`;
   }, [node, skills]);
+
+  const sendConversation = (): void => {
+    const text = conversation.trim();
+    if (text === '' || props.busy) return;
+    props.onConverse(text, scope);
+    setConversation('');
+  };
 
   return (
     <aside
@@ -341,24 +353,37 @@ export function StepInspector(props: StepInspectorProps) {
               只改本次结果
             </button>
           </div>
-          <textarea
+          <ChatTextarea
             rows={2}
             value={conversation}
-            onChange={(event) => setConversation(event.target.value)}
+            onChange={setConversation}
+            onSubmit={sendConversation}
+            maxHeight={140}
+            disabled={props.busy}
             placeholder="描述你想如何修改此节点…"
             className={TEXTAREA_CLASS}
           />
-          <div className="mt-1.5 flex justify-end">
+          {props.error === undefined || props.error === null ? null : (
+            <p className="mt-1.5 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-danger">
+              {props.error}
+            </p>
+          )}
+          {props.notice === undefined || props.notice === null ? null : (
+            <p className="mt-1.5 rounded-lg bg-success/10 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-success">
+              {props.notice}
+            </p>
+          )}
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <span className="font-label-sm text-label-sm text-text-muted">
+              {props.busy ? '正在提交，请稍候…' : 'Enter 发送 · Shift+Enter 换行'}
+            </span>
             <button
               type="button"
               disabled={props.busy || conversation.trim() === ''}
-              onClick={() => {
-                props.onConverse(conversation.trim(), scope);
-                setConversation('');
-              }}
+              onClick={sendConversation}
               className="h-7 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
-              发送
+              {props.busy ? '发送中…' : '发送'}
             </button>
           </div>
         </section>

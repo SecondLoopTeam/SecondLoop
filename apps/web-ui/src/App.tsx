@@ -10,6 +10,7 @@ import type {
   DeliverableEntry,
   GraphIR,
   GraphMutation,
+  MutateWorkbenchResponse,
   ProviderRole,
   RunHistoryEntry,
   RunSummary,
@@ -93,7 +94,8 @@ import { DraftIsolationBanner } from './shell/DiffAndDraft.js';
 import { DiffPreviewPanel } from './shell/DiffAndDraft.js';
 import { LinkingRepairOverlay } from './shell/DiffAndDraft.js';
 import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
-import { MetaAgentCapsule, ZoomCluster } from './shell/CanvasFloating.js';
+import { ZoomCluster } from './shell/CanvasFloating.js';
+import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { planStepEdit } from '@secondloop/ui-canvas';
 import { StepInspector } from './shell/StepInspector.js';
 import { SkillDrawer } from './shell/SkillDrawer.js';
@@ -109,6 +111,11 @@ import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-gr
 import { TracePanel } from './TracePanel.js';
 import { useRunView } from './useRunView.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
+import {
+  PROPOSAL_CONFLICT_MESSAGE,
+  needsNodeLayout,
+  proposalBaseRevision,
+} from './apply-helpers.js';
 import { alignedRunStatus, deliverablesRefreshKey } from './run-refresh.js';
 import {
   emptyPreviewCache,
@@ -213,16 +220,10 @@ export function App() {
   }, [selectedRunId]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsError, setSkillsError] = useState<string | null>(null);
-  const [agentReply, setAgentReply] = useState<AgentReply | null>(null);
-  /**
-   * The instruction behind the current preview.
-   *
-   * "Widen the scope" re-asks the *same* instruction at graph scope; without keeping it,
-   * the widen button would have to guess what the operator originally asked for.
-   */
-  const [lastAgent, setLastAgent] = useState<string | null>(null);
   const [agentPending, setAgentPending] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
+  /** A one-line success/explanation note from the last single-node turn, shown in the inspector. */
+  const [agentNotice, setAgentNotice] = useState<string | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [decisionPending, setDecisionPending] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
@@ -231,9 +232,6 @@ export function App() {
   const lastStartAtRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
-  const [agentMessages, setAgentMessages] = useState<
-    { role: 'user' | 'assistant'; text: string }[]
-  >([]);
   /**
    * The pre-run gate.
    *
@@ -299,8 +297,16 @@ export function App() {
    * on, so the card id is the handle and the diagnostic is looked up from it.
    */
   const [edgeWarningNodeId, setEdgeWarningNodeId] = useState<string | null>(null);
-  const [metaExpanded, setMetaExpanded] = useState(false);
-  const [metaInput, setMetaInput] = useState('');
+  const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  // The canvas is a flex sibling of the docked panel, so its width shrinks when the panel
+  // opens and grows when it closes. Refit on the next frame so the graph is never left
+  // clipped under the panel (a fix for the 1440px "apply with panel open" clipping).
+  const panelOpenRef = useRef(agentPanelOpen);
+  useEffect(() => {
+    if (panelOpenRef.current === agentPanelOpen) return;
+    panelOpenRef.current = agentPanelOpen;
+    setFitViewKey((value) => value + 1);
+  }, [agentPanelOpen]);
   const [zoom, setZoom] = useState(1);
   const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
@@ -714,6 +720,71 @@ export function App() {
     [preview.revision, reloadAfterConflict],
   );
 
+  /**
+   * Layout + persist + adopt the graph a write returned.
+   *
+   * Shared by `applyPreview` (the bottom diff panel) and `applyProposalDirect` (a proposal
+   * card's "直接应用到画布") so a freshly generated batch is laid out the same way from either
+   * entry point instead of stacking new nodes at (0,0). Drop positions from a manual drag win
+   * over the computed layout; only nodes with neither a drop point nor an existing position
+   * are laid out, and the layout write rides a `pushUndo:false` save so it costs no undo step.
+   */
+  const commitAppliedBatch = useCallback(
+    async (result: MutateWorkbenchResponse): Promise<void> => {
+      if (result.revision === undefined) {
+        // A dry run that came back without a revision means the batch did not land; the
+        // preview stays open so the operator can retry rather than silently losing it.
+        dispatch({ type: 'applyFailed', error: 'the server did not commit this batch' });
+        return;
+      }
+      const dropped = pendingDropPositions.current;
+      pendingDropPositions.current = {};
+      const introduced: CanvasPositions = {};
+      for (const [id, point] of Object.entries(dropped)) {
+        if (result.graph.nodes.some((node) => node.id === id)) introduced[id] = point;
+      }
+      const known = workbench.positions;
+      const needsLayout = needsNodeLayout(
+        result.diff.addedNodes.map((node) => node.id),
+        known,
+        introduced,
+      );
+      const basePositions: CanvasPositions | undefined =
+        Object.keys(introduced).length === 0 ? undefined : { ...known, ...introduced };
+      let positions = basePositions;
+      let revision = result.revision;
+      if (needsLayout) {
+        try {
+          const laid = relaxOverlaps(await layoutGraph(result.graph));
+          positions = { ...laid, ...introduced };
+          const saved = await saveWorkbench({
+            graph: result.graph,
+            blackboard: result.blackboard,
+            positions,
+            baseRevision: revision,
+            pushUndo: false,
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          revision = saved.revision;
+        } catch {
+          // A failed layout write is best-effort: the batch is still applied, just at default
+          // positions the operator can drag or Tidy Up.
+          positions = basePositions;
+        }
+      }
+      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo, positions);
+      dispatch({
+        type: 'applied',
+        revision,
+        canUndo: result.canUndo,
+        canRedo: result.canRedo,
+        diff: result.diff,
+      });
+      if (needsLayout) setFitViewKey((value) => value + 1);
+    },
+    [workbench],
+  );
+
   const applyPreview = useCallback(async () => {
     if (preview.preview === null) return;
     dispatch({ type: 'applyStarted' });
@@ -724,34 +795,7 @@ export function App() {
         label: preview.preview.label,
         ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
       });
-      if (result.revision === undefined) {
-        // A dry run that came back without a revision means the batch did not land; the
-        // preview stays open so the operator can retry rather than silently losing it.
-        dispatch({ type: 'applyFailed', error: 'the server did not commit this batch' });
-        return;
-      }
-      // Fold in any drop positions the batch introduced, so a freshly-built card shows up
-      // where it was dropped rather than waiting for the next layout pass. Only ids the new
-      // graph actually contains are kept: a create whose preview was cancelled never adds
-      // its node, and its stale drop point must not leak a position for a node that is gone.
-      const dropped = pendingDropPositions.current;
-      pendingDropPositions.current = {};
-      const introduced: CanvasPositions = {};
-      for (const [id, point] of Object.entries(dropped)) {
-        if (result.graph.nodes.some((node) => node.id === id)) introduced[id] = point;
-      }
-      const settledPositions =
-        Object.keys(introduced).length === 0
-          ? undefined
-          : { ...workbench.positions, ...introduced };
-      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo, settledPositions);
-      dispatch({
-        type: 'applied',
-        revision: result.revision,
-        canUndo: result.canUndo,
-        canRedo: result.canRedo,
-        diff: result.diff,
-      });
+      await commitAppliedBatch(result);
     } catch (cause) {
       if (cause instanceof ApiRequestError && cause.status === 409) {
         await reloadAfterConflict();
@@ -759,7 +803,50 @@ export function App() {
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [preview.preview, workbench, reloadAfterConflict]);
+  }, [preview.preview, commitAppliedBatch, reloadAfterConflict]);
+
+  /**
+   * Apply a validated agent proposal straight to the canvas.
+   *
+   * Uses the proposal's own `baseRevision` — the revision the tool validated against — so a
+   * manual edit made while the conversation was open is **not** silently overwritten: the
+   * server rejects the now-stale base with a 409 and the operator is told to re-preview on
+   * the latest draft (or ask the agent again). Falling back to `preview.revision` only
+   * happens when the proposal carried none.
+   */
+  const applyProposalDirect = useCallback(
+    async (
+      mutations: GraphMutation[],
+      baseRevision: number,
+    ): Promise<{ ok: boolean; message?: string }> => {
+      dispatch({ type: 'applyStarted' });
+      try {
+        const result = await mutateWorkbench({
+          mutations,
+          baseRevision: proposalBaseRevision(baseRevision, preview.revision),
+          label: '应用 Agent 建议的修改',
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        });
+        if (result.revision === undefined) {
+          dispatch({ type: 'applyFailed', error: '服务器没有提交这次改动，请重试' });
+          return { ok: false, message: '服务器没有提交这次改动，请重试。' };
+        }
+        await commitAppliedBatch(result);
+        return { ok: true };
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return {
+            ok: false,
+            message: PROPOSAL_CONFLICT_MESSAGE,
+          };
+        }
+        dispatch({ type: 'applyFailed', error: messageOf(cause) });
+        return { ok: false, message: messageOf(cause) };
+      }
+    },
+    [preview.revision, commitAppliedBatch, reloadAfterConflict],
+  );
 
   const handleUndo = useCallback(async () => {
     dispatch({ type: 'applyStarted' });
@@ -1180,7 +1267,10 @@ export function App() {
       setSelectedNodeId(null);
       setTraceNodeId(null);
       try {
-        await workbench.reload();
+        // Reset the preview machine to the freshly loaded draft. Without this, switching to
+        // another workflow left `preview.revision` at the old graph's number, so the next
+        // agent turn or edit carried a stale base and the server answered 409.
+        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
       } catch (cause) {
         reportError(cause);
       }
@@ -1248,7 +1338,7 @@ export function App() {
         setWorkflows(result.workflows);
         if (result.activeGraphId !== null && result.activeGraphId !== activeGraphId) {
           chooseGraphId(result.activeGraphId);
-          await workbench.reload();
+          dispatch(resetPreviewFromWorkbench(await workbench.reload()));
         }
       } catch (cause) {
         reportError(cause);
@@ -1269,7 +1359,7 @@ export function App() {
         });
         await refreshWorkflows();
         chooseGraphId(created.workflow.graphId);
-        await workbench.reload();
+        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
       } catch (cause) {
         reportError(cause);
       } finally {
@@ -1314,6 +1404,15 @@ export function App() {
         return;
       }
       workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
+      // Keep `preview.revision` in step with what the server just wrote. Without this the
+      // next agent turn (or any edit) still carried the pre-insert revision and 409'd.
+      dispatch({
+        type: 'applied',
+        revision: result.revision,
+        canUndo: result.canUndo,
+        canRedo: result.canRedo,
+        diff: result.diff,
+      });
     } catch (cause) {
       reportError(cause);
     }
@@ -1331,7 +1430,7 @@ export function App() {
         const created = await createWorkflow({ name, seed: 'template', templateId });
         await refreshWorkflows();
         chooseGraphId(created.workflow.graphId);
-        await workbench.reload();
+        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
       } catch (cause) {
         reportError(cause);
       } finally {
@@ -1729,8 +1828,7 @@ export function App() {
     ) => {
       setAgentPending(true);
       setAgentError(null);
-      setAgentReply(null);
-      setLastAgent(instruction);
+      setAgentNotice(null);
       try {
         const reply = await agentMutate({
           scope,
@@ -1741,26 +1839,19 @@ export function App() {
           // workflow that is. Without it the proposal describes another graph.
           ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
         });
-        setAgentReply(reply);
         // A runtime reply is a steering instruction, not a draft edit: it must never be
-        // routed into the preview machine, or Apply would write an empty batch.
+        // routed into the preview machine, or Apply would write an empty batch. Show the
+        // confirmation in the inspector instead of silently dropping it.
         if (reply.steering !== undefined) {
-          setAgentMessages((current) => [
-            ...current,
-            {
-              id: `assistant-${String(current.length)}`,
-              role: 'assistant',
-              text: `Steering ${reply.steering?.nodeId ?? 'the node'} on run ${reply.steering?.runId ?? ''}: ${reply.steering?.instruction ?? instruction}`,
-            },
-          ]);
+          setAgentNotice(`已向节点「${reply.steering.nodeId}」发送本次运行的纠偏指令。`);
           return;
         }
-        setAgentMessages((current) => [
-          ...current,
-          { id: `assistant-${String(current.length)}`, role: 'assistant', text: reply.summary },
-        ]);
         if (reply.mutations.length > 0) {
           await propose(reply.mutations, `${mode} agent edit`, reply);
+        } else {
+          // The agent answered with an explanation rather than a change (e.g. "nothing to
+          // fix"). Surface it so the turn does not look like it did nothing.
+          setAgentNotice(reply.summary);
         }
       } catch (cause) {
         if (cause instanceof ApiRequestError && cause.status === 409) {
@@ -1773,17 +1864,6 @@ export function App() {
       }
     },
     [preview.revision, propose, reloadAfterConflict, runId],
-  );
-
-  const handleGraphAgentSubmit = useCallback(
-    async (text: string) => {
-      setAgentMessages((current) => [
-        ...current,
-        { id: `user-${String(current.length)}`, role: 'user', text },
-      ]);
-      await submitAgent({ kind: 'graph' }, text, 'design');
-    },
-    [submitAgent],
   );
 
   /**
@@ -2037,8 +2117,16 @@ export function App() {
         canRun={runAllowed}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
-        onOpenWorkflowMenu={() => setWorkflowMenuOpen((open) => !open)}
-        onOpenRunMenu={() => setRunMenuOpen((open) => !open)}
+        onOpenWorkflowMenu={() => {
+          // On a phone the agent drawer and this dropdown can both sit at the bottom edge;
+          // close the drawer so "新建工作流" is never intercepted by it.
+          setAgentPanelOpen(false);
+          setWorkflowMenuOpen((open) => !open);
+        }}
+        onOpenRunMenu={() => {
+          setAgentPanelOpen(false);
+          setRunMenuOpen((open) => !open);
+        }}
         onRun={() => void handleStartRun(false)}
         onStop={() => void handleStopRun()}
         onFocusApprovals={focusNextApproval}
@@ -2069,7 +2157,7 @@ export function App() {
 
         <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
           {workflowMenuOpen ? (
-            <div className="absolute left-3 top-3 z-50">
+            <div className="absolute left-3 top-3 z-[60]">
               <WorkflowMenu
                 workflows={workflows}
                 activeGraphId={activeGraphId}
@@ -2088,7 +2176,7 @@ export function App() {
             </div>
           ) : null}
           {runMenuOpen ? (
-            <div className="absolute right-3 top-3 z-50">
+            <div className="absolute right-3 top-3 z-[60]">
               <RunHistoryMenu
                 runs={runHistory}
                 activeRunId={selectedRunId}
@@ -2117,6 +2205,41 @@ export function App() {
               </button>
             </div>
           )}
+
+          {/* A version conflict is not a failure: the shell already reloaded the newer
+              draft, so it is reported as "someone else moved first, try again" rather than
+              as an error the operator has to diagnose. */}
+          {preview.conflict === null ? null : (
+            <div className="absolute left-1/2 top-[104px] z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning shadow-lg">
+              <Icon name="info" size={15} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                工作流已被更新（版本冲突），已自动刷新到最新草稿，请直接重试。
+              </span>
+              <button
+                type="button"
+                className="shrink-0 underline"
+                onClick={() => dispatch({ type: 'clearConflict' })}
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
+          {/* `previewFailed` clears the preview, so the error cannot live inside the
+              (now unmounted) diff panel — it would never be seen. Surface it here. */}
+          {preview.error !== null && preview.preview === null ? (
+            <div className="absolute left-1/2 top-[104px] z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger shadow-lg">
+              <Icon name="error" size={15} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">本次改动没有成功：{preview.error}</span>
+              <button
+                type="button"
+                className="shrink-0 underline"
+                onClick={() => dispatch({ type: 'cancelled' })}
+              >
+                关闭
+              </button>
+            </div>
+          ) : null}
 
           {isBlankGraph ? (
             <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-space-lg">
@@ -2157,7 +2280,15 @@ export function App() {
                 onConnectEdge={handleConnectEdge}
                 onCreateNode={handleCreateNodeFromDrop}
                 skills={skillOptions(skills)}
-                onSelectNode={setSelectedNodeId}
+                onSelectNode={(nodeId) => {
+                  setSelectedNodeId(nodeId);
+                  // A single-node notice belongs to the node it was produced for.
+                  setAgentNotice(null);
+                  setAgentError(null);
+                  // The inspector docks on the same right edge as the agent panel; opening
+                  // one must not leave the other showing underneath it.
+                  if (nodeId !== null) setAgentPanelOpen(false);
+                }}
                 onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
                 onAbort={(nodeId) => void withNode(nodeId, abortNode)}
                 onSteer={(nodeId, instruction) =>
@@ -2207,22 +2338,6 @@ export function App() {
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
-
-              <MetaAgentCapsule
-                messages={agentMessages}
-                value={metaInput}
-                onChange={setMetaInput}
-                onSubmit={() => {
-                  const text = metaInput.trim();
-                  if (text === '') return;
-                  setMetaInput('');
-                  void handleGraphAgentSubmit(text);
-                }}
-                busy={agentPending}
-                expanded={metaExpanded}
-                onToggle={() => setMetaExpanded((open) => !open)}
-                replySummary={agentReply?.summary ?? null}
-              />
             </>
 
           {preview.preview === null ? null : (
@@ -2234,6 +2349,12 @@ export function App() {
               error={preview.error}
               onApply={() => void applyPreview()}
               onDiscard={() => dispatch({ type: 'cancelled' })}
+              onOpenConversation={() => {
+                // A second way back to the conversation when the diff sheet would otherwise
+                // sit on top of the collapsed agent capsule on a phone.
+                setSelectedNodeId(null);
+                setAgentPanelOpen(true);
+              }}
             />
           )}
 
@@ -2242,11 +2363,30 @@ export function App() {
           )}
         </section>
 
+        <WorkflowAgentPanel
+          key={activeGraphId ?? 'default'}
+          activeGraphId={activeGraphId}
+          open={agentPanelOpen}
+          onOpen={() => {
+            setSelectedNodeId(null);
+            setAgentPanelOpen(true);
+          }}
+          onClose={() => setAgentPanelOpen(false)}
+          settingsReady={settings?.ready.agent ?? false}
+          onOpenSettings={() => setSettingsOpen(true)}
+          busyCanvas={preview.status !== 'idle'}
+          hasOpenPreview={preview.preview !== null}
+          onPreviewProposal={(mutations, summary) => void propose(mutations, summary)}
+          onApplyProposal={applyProposalDirect}
+        />
+
         {selectedStep === undefined ? null : (
           <StepInspector
             node={selectedStep}
             skills={skillOptions(skills)}
-            busy={busy}
+            busy={agentPending}
+            error={agentError}
+            notice={agentNotice}
             runtimeAvailable={run?.status === 'running'}
             onClose={() => setSelectedNodeId(null)}
             onPropose={(mutations, label) => void propose(mutations, label)}

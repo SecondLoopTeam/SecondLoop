@@ -140,6 +140,11 @@ export type { CanvasProps } from './Canvas.js';
 export { linkingMutation } from './linking.js';
 export type { ApprovalSubmission } from './approval-key.js';
 
+export { autoGrowTextarea, isImeComposing, shouldSendOnEnter } from './chat-input.js';
+export type { ComposerKeyEvent } from './chat-input.js';
+export { ChatTextarea } from './ChatTextarea.js';
+export type { ChatTextareaProps } from './ChatTextarea.js';
+
 export { StreamProgress } from './StreamProgress.js';
 export type { StreamProgressProps } from './StreamProgress.js';
 

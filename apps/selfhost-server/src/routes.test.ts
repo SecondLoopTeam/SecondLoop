@@ -185,7 +185,7 @@ describe('GET /workbench', () => {
  * for the buggy version.
  */
 describe('draft-writing routes', () => {
-  function harness() {
+  function harness(options?: { invokeFastNode?: () => Promise<unknown> }) {
     const loaded: string[] = [];
     const deps = {
       config: {
@@ -197,7 +197,10 @@ describe('draft-writing routes', () => {
       },
       db: emptyDb(),
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
-      llmGateway: { invokeFastNode: async () => ({ outputText: '{"summary":"","mutations":[]}' }) },
+      llmGateway: {
+        invokeFastNode:
+          options?.invokeFastNode ?? (async () => ({ outputText: '{"summary":"","mutations":[]}' })),
+      },
       workflows: {
         latest: async () => ({ graphId: 'graph-most-recent' }),
         list: async () => [],
@@ -307,6 +310,30 @@ describe('draft-writing routes', () => {
     await expect(response.json()).resolves.toEqual({ error: 'scope required' });
     // Nothing was read: the request never reached the draft, so no model call was paid for.
     expect(loaded).toEqual([]);
+  });
+
+  it('returns a pure-Chinese message for a 5xx, never the raw upstream body', async () => {
+    const { app } = harness({
+      invokeFastNode: async () => {
+        throw new Error('llm upstream responded 500: {"error":"stub upstream failure"}');
+      },
+    });
+
+    const response = await app.request(
+      post('/workbench/agent', {
+        scope: { kind: 'graph' },
+        instruction: '加一个封面步骤',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+
+    expect(response.status).toBe(500);
+    const body = (await response.json()) as { error: string; message: string };
+    expect(body.error).toBe('agent_failed');
+    expect(body.message).toMatch(/暂时不可用|稍后重试/u);
+    // The old behaviour leaked the English message and the JSON body verbatim.
+    expect(body.message).not.toMatch(/llm upstream|Internal Server|APICallError|\{/u);
   });
 });
 

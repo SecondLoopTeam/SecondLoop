@@ -75,7 +75,7 @@ const ROLE_COPY: Record<
   }
 > = {
   agent: {
-    title: 'Agent 模型（必填 · 复杂步骤与对话改图）',
+    title: 'Agent 模型（必填 · 复杂步骤与对话修改工作流）',
     icon: 'chat',
     optional: false,
     modelLabel: '默认模型',

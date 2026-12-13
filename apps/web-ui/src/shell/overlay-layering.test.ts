@@ -1,0 +1,46 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Mobile overlay layering contracts from the UX audit (no DOM library in this package, so
+ * these lock the class/structure decisions at the source level):
+ *  - the collapsed agent capsule must out-rank the bottom diff sheet (z-40) and sit in the
+ *    top safe area so a phone user can always get back to the conversation;
+ *  - the diff sheet offers a 「回到对话」 shortcut as a redundant path back;
+ *  - the top-bar workflow/run dropdowns must out-rank the z-50 mobile agent drawer, and
+ *    opening either must collapse the drawer so 「新建工作流」 is never intercepted.
+ */
+function read(relative: string): string {
+  return readFileSync(new URL(relative, import.meta.url), 'utf8');
+}
+
+describe('mobile overlay layering', () => {
+  it('moves the agent capsule above the diff sheet when a preview is open', () => {
+    const trigger = read('./CanvasFloating.tsx');
+    expect(trigger).toContain('hasOpenPreview');
+    expect(trigger).toContain('z-[45]');
+    expect(trigger).toContain('top-24');
+  });
+
+  it('offers a 回到对话 shortcut on the diff sheet', () => {
+    const diff = read('./DiffAndDraft.tsx');
+    expect(diff).toContain('回到对话');
+    expect(diff).toContain('onOpenConversation');
+  });
+
+  it('raises the top-bar dropdowns above the mobile agent drawer', () => {
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    // Two menu wrappers (workflow + run history) now use z-[60].
+    expect((app.match(/z-\[60\]/gu) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('collapses the agent drawer when a top-bar menu is opened', () => {
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    expect(app).toMatch(
+      /onOpenWorkflowMenu=\{\(\) => \{[\s\S]*?setAgentPanelOpen\(false\);[\s\S]*?setWorkflowMenuOpen/u,
+    );
+    expect(app).toMatch(
+      /onOpenRunMenu=\{\(\) => \{[\s\S]*?setAgentPanelOpen\(false\);[\s\S]*?setRunMenuOpen/u,
+    );
+  });
+});

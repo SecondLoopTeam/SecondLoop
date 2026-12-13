@@ -30,6 +30,26 @@ function isRole(value: unknown): value is ProviderRole {
   return typeof value === 'string' && (ROLES as readonly string[]).includes(value);
 }
 
+/**
+ * Keep only the sampling knobs the agent may legitimately tune.
+ *
+ * Stored `advancedParams` is later folded into an outbound model request, so a hand-edited
+ * row must not be able to smuggle in `stream`, `tools` or `messages` keys. Filtering at the
+ * write path keeps the bad data out of the database in the first place.
+ */
+function sanitizeAdvancedParams(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return {};
+  const record = value as Record<string, unknown>;
+  const safe: Record<string, unknown> = {};
+  if (typeof record['temperature'] === 'number' && Number.isFinite(record['temperature'])) {
+    safe['temperature'] = record['temperature'];
+  }
+  if (typeof record['reasoningEffort'] === 'string') {
+    safe['reasoningEffort'] = record['reasoningEffort'];
+  }
+  return safe;
+}
+
 /** The resolver's view, narrowed to the wire contract. */
 function toView(described: {
   protocol: ProviderSettingsView['protocol'];
@@ -267,7 +287,7 @@ export function registerSettingsRoutes(api: Hono, deps: Dependencies): void {
       ...(typeof body.inheritAgent === 'boolean' ? { inheritAgent: body.inheritAgent } : {}),
       ...(body.advancedParams === undefined
         ? {}
-        : { advancedParams: body.advancedParams as Record<string, unknown> }),
+        : { advancedParams: sanitizeAdvancedParams(body.advancedParams) }),
     });
 
     return c.json({ settings: await readSettings(resolver) });

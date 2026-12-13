@@ -352,6 +352,12 @@ async function main() {
       '--external:inngest',
       '--external:postgres',
       '--external:drizzle-orm',
+      // Some CJS-only transitive deps of `ai` (e.g. @vercel/oidc's token-util) call
+      // `require('path')`. Left as-is, the ESM bundle crashes at boot with
+      // `Dynamic require of "path" is not supported`. This banner gives the bundle a real
+      // `require` via createRequire so those calls resolve. Keep it byte-identical to the
+      // `bundle` script in apps/selfhost-server/package.json so Docker and dev agree.
+      '--banner:js=import { createRequire as __secondloopCreateRequire } from \'node:module\'; const require = __secondloopCreateRequire(import.meta.url);',
       // Without this, esbuild stops watching as soon as its stdin closes — which happens
       // immediately under a spawned pipe — and edits silently stop rebuilding.
       '--watch=forever',

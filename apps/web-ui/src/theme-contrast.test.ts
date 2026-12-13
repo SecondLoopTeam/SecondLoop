@@ -168,6 +168,7 @@ describe('primary button classes', () => {
     './shell/FileReviewModal.tsx',
     './shell/EdgeWarningPanel.tsx',
     './shell/SettingsDialog.tsx',
+    './shell/WorkflowAgentPanelBody.tsx',
     '../../../packages/ui-canvas/src/StepCard.tsx',
     '../../../packages/ui-canvas/src/ArtifactCard.tsx',
   ].map((source) => ({
@@ -200,7 +201,7 @@ describe('primary button classes', () => {
     expect(topBar).not.toContain("'bg-accent text-white hover:opacity-90'");
   });
 
-  it('keeps both meta-agent capsule send controls on the solid fill', () => {
+  it('keeps the workflow-agent trigger capsule on the solid fill', () => {
     const floating = readFileSync(
       new URL('./shell/CanvasFloating.tsx', import.meta.url),
       'utf8',
@@ -208,7 +209,7 @@ describe('primary button classes', () => {
     const solidLines = floating
       .split('\n')
       .filter((line) => line.includes('bg-accent-solid'));
-    expect(solidLines).toHaveLength(2);
+    expect(solidLines).toHaveLength(1);
     for (const line of solidLines) {
       expect(line).toContain('text-white');
       expect(line).toContain('hover:bg-accent-solid-hover');
