@@ -136,9 +136,14 @@ export function dropNodePosition(
   };
 }
 
-/** The card sizes the centring uses, which mirror the width set on each card component. */
-export const STEP_NODE_SIZE = { width: 176, height: 96 };
-export const ARTIFACT_NODE_SIZE = { width: 200, height: 120 };
+/**
+ * The card sizes the centring uses, which mirror the width set on each card component.
+ *
+ * Re-exported from `node-size` rather than declared here: the drop gesture, the layout and
+ * the overlap pass must agree on one number per card kind, and a second copy of it is a
+ * card that lands half off its own drop point.
+ */
+export { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE } from './node-size.js';
 
 /**
  * Build the step + edge a drag off an artifact produces.

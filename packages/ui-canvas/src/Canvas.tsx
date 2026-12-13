@@ -40,6 +40,7 @@ import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
+import type { NodeSize, NodeSizeMap } from './node-size.js';import { hasOverlappingCards, relaxOverlaps } from './physics.js';
 import type { SkillOption } from './skill-variant.js';
 
 /**
@@ -95,6 +96,14 @@ export interface CanvasProps extends CanvasActions {
    * otherwise leaves cards outside the viewport.
    */
   fitViewKey?: number;
+  /**
+   * The rendered size of every card, measured or estimated.
+   *
+   * The layout and overlap passes run in the shell (they are graph-level commands), but
+   * only React Flow knows how tall a card actually drew. Reporting the map up lets Tidy Up
+   * and a batch apply use the real boxes instead of a fixed 260×160 guess.
+   */
+  onNodeSizesChange?(sizes: NodeSizeMap): void;
 }
 
 const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepCard };
@@ -144,6 +153,7 @@ function CanvasSurface(props: CanvasProps) {
     onUploadSourceAsset,
     onLoadPreview,
     onOpenEdgeWarning,
+    onNodeSizesChange,
   } = props;
 
   const derived = useMemo(
@@ -176,11 +186,86 @@ function CanvasSurface(props: CanvasProps) {
   );
   const streams = useMemo(() => deriveNodeStreams(events), [events]);
 
+  /**
+   * A fingerprint of every card React Flow has measured.
+   *
+   * Sizes, not positions: a drag changes the node list on every frame while every box stays
+   * the same, so this string is what lets the two effects below skip that work. The graph id
+   * is part of it because a graph switch replaces every node and must re-report even when the
+   * new cards happen to measure the same.
+   */
+  const measuredSignature = useMemo(
+    () => `${graph.graphId}|${measuredSignatureOf(nodes)}`,
+    [graph.graphId, nodes],
+  );
+  const measuredCount = useMemo(() => countMeasured(nodes), [nodes]);
+  const dragging = useMemo(() => nodes.some((node) => node.dragging === true), [nodes]);
+
+  /** The rendered node list, for the effects that must read it without depending on it. */
+  const nodesRef = useRef(nodes);
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
+
+  /**
+   * The boxes React Flow has actually measured, rebuilt only when one of them changed.
+   *
+   * The shell receives measurements and nothing else: an estimate mixed in here would be
+   * indistinguishable from a measurement downstream, and Tidy Up would then be positioning
+   * cards from numbers nobody ever drew.
+   */
+  const measuredSizesRef = useRef<{ signature: string; sizes: NodeSizeMap }>({
+    signature: '',
+    sizes: new Map(),
+  });
+  useEffect(() => {
+    if (measuredSizesRef.current.signature === measuredSignature) return;
+    const sizes = new Map<string, NodeSize>();
+    for (const node of nodes) {
+      const size = measuredSizeOf(node);
+      if (size !== null) sizes.set(node.id, size);
+    }
+    measuredSizesRef.current = { signature: measuredSignature, sizes };
+    onNodeSizesChange?.(sizes);
+  }, [nodes, measuredSignature, onNodeSizesChange]);
+
+  /**
+   * One gentle overlap fix-up per graph, once the cards have been measured.
+   *
+   * ELK and the estimate lay out a graph before any card exists, so a card that draws taller
+   * than its estimate can land on its neighbour. This is the correction, and it is
+   * deliberately narrow: it runs at most once per graph identity, never while a card is
+   * being dragged, and only when the measured boxes actually overlap — so it cannot undo a
+   * hand-placed layout or fight a drag.
+   */
+  const autoRelaxedForRef = useRef<GraphIR | null>(null);
+  useEffect(() => {
+    if (autoRelaxedForRef.current === graph) return;
+    if (nodes.length === 0 || measuredCount < nodes.length) return;
+    if (dragging) return;
+    const frame = requestAnimationFrame(() => {
+      if (autoRelaxedForRef.current === graph) return;
+      autoRelaxedForRef.current = graph;
+      const sizes = measuredSizesRef.current.sizes;
+      // The positions the cards are *drawn* at, not the persisted map: right after a batch
+      // apply the saved positions can still be empty while every card is already on screen,
+      // and relaxing an empty map would decide there is nothing to do.
+      const current = flowNodesToPositions(nodesRef.current);
+      if (!hasOverlappingCards(current, { nodeSizes: sizes })) return;
+      onPositionsChange(relaxOverlaps(current, { nodeSizes: sizes }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [graph, measuredSignature, measuredCount, dragging, onPositionsChange]);
+
   // The full node list, not just the dragged ones: `onPositionsChange` replaces the
   // position map, so reporting a partial map would erase every other card's position.
   const handleDragStop = useCallback(() => {
+    // The operator just placed these cards by hand, so the automatic fix-up has had its
+    // chance for this graph: re-running it here would slide the cards out from under the
+    // pointer that moved them.
+    autoRelaxedForRef.current = graph;
     onPositionsChange(flowNodesToPositions(nodes));
-  }, [nodes, onPositionsChange]);
+  }, [graph, nodes, onPositionsChange]);
 
   /**
    * The local pre-check.
@@ -429,6 +514,50 @@ function CanvasSurface(props: CanvasProps) {
       )}
     </CanvasRuntimeContext.Provider>
   );
+}
+
+/**
+ * The box React Flow measured for a card, or `null` while it has not measured one.
+ *
+ * A zero dimension is React Flow's "not measured yet", not a collapsed card, so it is
+ * reported as absent rather than handed to the shell as a real size.
+ */
+function measuredSizeOf(node: FlowNode): NodeSize | null {
+  const measured = node.measured;
+  if (
+    measured?.width === undefined ||
+    measured.width <= 0 ||
+    measured.height === undefined ||
+    measured.height <= 0
+  ) {
+    return null;
+  }
+  return { width: measured.width, height: measured.height };
+}
+
+/**
+ * A fingerprint of the current measurements, order-independent.
+ *
+ * Comparing this string is what keeps a drag cheap: the node list is rebuilt on every frame
+ * of a drag, but the boxes are not, so the size map is rebuilt only when a box changed.
+ */
+function measuredSignatureOf(nodes: readonly FlowNode[]): string {
+  const parts: string[] = [];
+  for (const node of nodes) {
+    const size = measuredSizeOf(node);
+    if (size === null) continue;
+    parts.push(`${node.id}:${String(size.width)}x${String(size.height)}`);
+  }
+  parts.sort();
+  return parts.join('|');
+}
+
+function countMeasured(nodes: readonly FlowNode[]): number {
+  let count = 0;
+  for (const node of nodes) {
+    if (measuredSizeOf(node) !== null) count += 1;
+  }
+  return count;
 }
 
 /** Client coordinates of a release, whether the gesture was a mouse or a touch. */

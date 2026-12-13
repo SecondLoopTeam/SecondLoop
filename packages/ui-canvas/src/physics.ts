@@ -1,14 +1,25 @@
 import type { CanvasPositions } from '@secondloop/core';
 import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH } from './layout.js';
+import type { NodeSize } from './node-size.js';
 
 /**
  * Spring relaxation over the positions the layout produced.
  *
  * The layered layout optimises graph structure, not rendered geometry: it is handed a node
  * size and a spacing constant that are its own contract, while the canvas draws cards at
- * whatever size `ArtifactCard` happens to be. Keeping this pass separate from the layout
- * means the canvas can promise that no two cards touch without re-running ELK and without
- * changing what ELK is asked to optimise.
+ * whatever size the card components happen to be. Keeping this pass separate from the
+ * layout means the canvas can promise that no two cards touch without re-running ELK and
+ * without changing what ELK is asked to optimise.
+ *
+ * Every pair is measured against *its own two boxes*. A single shared width and height was
+ * what let a 276×320 image card overlap the step card beside it: the pair was cleared by a
+ * gap computed for a 260×160 card, and the tall card's extra 160px hung over its neighbour.
+ *
+ * **The position map holds top-left corners**, not centres. Every distance below is
+ * therefore computed between derived centres: comparing two top-left corners as if they
+ * were centres is off by half the height difference, which under-reported the overlap of a
+ * tall card over a short one by up to `(h1 - h2) / 2` and also pulled apart pairs ELK had
+ * already spaced correctly.
  *
  * It is a fix-up, not a second layout algorithm: pairs that are already clear are left
  * exactly where they were, so it can never disagree with the layout about anything the
@@ -19,26 +30,54 @@ import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH } from './layout.js';
 export const MIN_NODE_GAP = 48;
 
 /**
- * One card width. A lone overlapping pair never needs more than half a card plus the gap
- * (154), so this only binds on a cluster, and it stays below one layer pitch — a card plus
- * the 140 the layout reserves between layers — so no card can drift into the next column
- * and be read as belonging to the wrong step.
+ * How far relaxation may move one card from where the layout put it.
+ *
+ * One card of the tallest kind on the canvas (the 276×320 image artifact awaiting a
+ * decision) needs 184px of travel to clear another of its own kind, and a cluster of them
+ * needs the extra headroom; a fixed 260 capped that and left tall stacks visibly on top of
+ * each other. It still stays below one layer pitch — a 276-wide card plus the 140 the layout
+ * reserves between layers, 416 — so no card can drift into the next column and be read as
+ * belonging to the wrong step.
  */
-export const MAX_NODE_DISPLACEMENT = DEFAULT_NODE_WIDTH;
+export const MAX_NODE_DISPLACEMENT = 320;
 
 /** Relaxation is a fix-up pass, not a solver: it gives up instead of grinding. */
 const MAX_RELAXATION_PASSES = 40;
 
-/** Half a pixel of residual overlap is invisible on screen, so another pass could only burn time. */
-const RELAXATION_EPSILON = 0.5;
+/**
+ * Half a pixel of residual overlap is invisible on screen, so another pass could only burn
+ * time. Exported because it is the pass's accuracy contract: a caller checking the result
+ * must allow this much slack, and no more.
+ */
+export const RELAXATION_EPSILON = 0.5;
 
 interface RelaxationNode {
   id: string;
+  /** Top-left corner, as `CanvasPositions` stores it. */
   x: number;
   y: number;
+  width: number;
+  height: number;
   /** Where the layout put the card, kept so every move clamps against the original. */
   originX: number;
   originY: number;
+  /** Centre of the box the layout placed; the axis and the side are chosen from these. */
+  originCx: number;
+  originCy: number;
+}
+
+export interface RelaxOverlapOptions {
+  /** Per-node boxes; a node with no entry is treated as the layout's default box. */
+  nodeSizes?: ReadonlyMap<string, NodeSize>;
+}
+
+/** Centre of a card's current box, derived from its top-left corner. */
+function centerX(node: RelaxationNode): number {
+  return node.x + node.width / 2;
+}
+
+function centerY(node: RelaxationNode): number {
+  return node.y + node.height / 2;
 }
 
 /**
@@ -57,15 +96,35 @@ function compareReadingOrder(a: RelaxationNode, b: RelaxationNode): number {
  * value on either axis means they already have daylight between them: cards can be close in
  * x and far apart in y without touching, and pushing those would be drift with no defect
  * behind it.
+ *
+ * Two boxes are clear once their *centres* are half of both widths (or heights) plus the gap
+ * apart — the size of the pair, not the size of a card in general.
  */
 function penetration(
   first: RelaxationNode,
   second: RelaxationNode,
 ): { horizontal: number; vertical: number } {
   return {
-    horizontal: DEFAULT_NODE_WIDTH + MIN_NODE_GAP - Math.abs(second.x - first.x),
-    vertical: DEFAULT_NODE_HEIGHT + MIN_NODE_GAP - Math.abs(second.y - first.y),
+    horizontal:
+      (first.width + second.width) / 2 + MIN_NODE_GAP - Math.abs(centerX(second) - centerX(first)),
+    vertical:
+      (first.height + second.height) / 2 + MIN_NODE_GAP - Math.abs(centerY(second) - centerY(first)),
   };
+}
+
+/** Whether any two cards are still inside each other's boxes plus the gap. */
+export function hasOverlappingCards(
+  positions: CanvasPositions,
+  options: RelaxOverlapOptions = {},
+): boolean {
+  const nodes = buildNodes(positions, options.nodeSizes);
+  for (let first = 0; first < nodes.length; first += 1) {
+    for (let second = first + 1; second < nodes.length; second += 1) {
+      const { horizontal, vertical } = penetration(nodes[first]!, nodes[second]!);
+      if (horizontal > RELAXATION_EPSILON && vertical > RELAXATION_EPSILON) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -105,8 +164,13 @@ function shiftWithinClamp(node: RelaxationNode, axis: 'x' | 'y', delta: number):
  */
 function separationAxis(first: RelaxationNode, second: RelaxationNode): 'x' | 'y' {
   const horizontal =
-    DEFAULT_NODE_WIDTH + MIN_NODE_GAP - Math.abs(second.originX - first.originX);
-  const vertical = DEFAULT_NODE_HEIGHT + MIN_NODE_GAP - Math.abs(second.originY - first.originY);
+    (first.width + second.width) / 2 +
+    MIN_NODE_GAP -
+    Math.abs(second.originCx - first.originCx);
+  const vertical =
+    (first.height + second.height) / 2 +
+    MIN_NODE_GAP -
+    Math.abs(second.originCy - first.originCy);
   return horizontal <= vertical ? 'x' : 'y';
 }
 
@@ -129,7 +193,7 @@ function separatePair(first: RelaxationNode, second: RelaxationNode): void {
   const overlap = axis === 'x' ? horizontal : vertical;
 
   const firstLeads =
-    axis === 'x' ? first.originX <= second.originX : first.originY <= second.originY;
+    axis === 'x' ? first.originCx <= second.originCx : first.originCy <= second.originCy;
   const leading = firstLeads ? first : second;
   const trailing = firstLeads ? second : first;
 
@@ -142,6 +206,29 @@ function separatePair(first: RelaxationNode, second: RelaxationNode): void {
 
   const retried = shiftWithinClamp(leading, axis, -shortfall);
   shiftWithinClamp(trailing, axis, shortfall - retried);
+}
+
+/** The position map plus each card's box, which is the pass's whole input. */
+function buildNodes(
+  positions: CanvasPositions,
+  nodeSizes: ReadonlyMap<string, NodeSize> | undefined,
+): RelaxationNode[] {
+  return Object.entries(positions).map(([id, point]) => {
+    const size = nodeSizes?.get(id);
+    const width = size?.width ?? DEFAULT_NODE_WIDTH;
+    const height = size?.height ?? DEFAULT_NODE_HEIGHT;
+    return {
+      id,
+      x: point.x,
+      y: point.y,
+      width,
+      height,
+      originX: point.x,
+      originY: point.y,
+      originCx: point.x + width / 2,
+      originCy: point.y + height / 2,
+    };
+  });
 }
 
 /**
@@ -158,14 +245,11 @@ function separatePair(first: RelaxationNode, second: RelaxationNode): void {
  * The ids are already the map keys, so the position map is the whole input: a separate id
  * list would only create a second place for the two to disagree about which cards exist.
  */
-export function relaxOverlaps(positions: CanvasPositions): CanvasPositions {
-  const nodes = Object.entries(positions).map(([id, point]) => ({
-    id,
-    x: point.x,
-    y: point.y,
-    originX: point.x,
-    originY: point.y,
-  }));
+export function relaxOverlaps(
+  positions: CanvasPositions,
+  options: RelaxOverlapOptions = {},
+): CanvasPositions {
+  const nodes = buildNodes(positions, options.nodeSizes);
   nodes.sort(compareReadingOrder);
 
   for (let pass = 0; pass < MAX_RELAXATION_PASSES; pass += 1) {

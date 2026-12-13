@@ -1,0 +1,21 @@
+{
+  "targetType": "web",
+  "name": "flow-node-ui-cards",
+  "description": "流程图节点卡重设计回归：加载模板图，校验新卡片的角色标签（入口/交付物）、步骤徽标（公共）、媒体类型徽标（文档/JSON/图片）、步骤悬浮操作条（重跑下游）、产物悬浮操作条（切换类型）均存在，且标题未被省略号腰斩（truncation 探针零发现）。",
+  "viewport": "desktop",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=xhs-card-pipeline" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "entry-pill", "action": "assert", "expect": { "text": "入口" } },
+    { "name": "deliverable-pill", "action": "assert", "expect": { "text": "交付物" } },
+    { "name": "public-pill", "action": "assert", "expect": { "text": "公共" } },
+    { "name": "md-badge", "action": "assert", "expect": { "text": "文档" } },
+    { "name": "json-badge", "action": "assert", "expect": { "text": "JSON" } },
+    { "name": "img-badge", "action": "assert", "expect": { "text": "图片" } },
+    { "name": "artifact-bar", "action": "assert", "expect": { "text": "切换类型" } },
+    { "name": "step-bar", "action": "assert", "expect": { "text": "重跑下游" } },
+    { "name": "label-brief", "action": "assert", "expect": { "text": "Topic brief" } },
+    { "name": "label-cover", "action": "assert", "expect": { "text": "Render the cover" } },
+    { "name": "trunc-guard", "action": "assert", "probe": ["truncation"] }
+  ]
+}

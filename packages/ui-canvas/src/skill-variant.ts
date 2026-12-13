@@ -50,6 +50,19 @@ export const SOURCE_LABEL: Record<StepSource, string> = {
   light: '轻量步骤',
 };
 
+/**
+ * The same three sources, in the two characters the card's corner badge has room for.
+ *
+ * The card answers one question — "where does this definition live" — and the drawer
+ * spells it out with `SOURCE_LABEL`. A badge wide enough for four characters pushed the
+ * step title out of the head, which is the one thing the card is for.
+ */
+export const SOURCE_BADGE: Record<StepSource, string> = {
+  public: '公共',
+  variant: '定制',
+  light: '轻量',
+};
+
 export interface StepEditDraft {
   label?: string;
   config?: Record<string, unknown>;
