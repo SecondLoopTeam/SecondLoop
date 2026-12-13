@@ -23,6 +23,11 @@ import {
 } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
+import {
+  GRAPH_MUTATION_HARD_RULES,
+  GRAPH_MUTATION_SHAPES,
+  NODE_SCOPED_MUTATION_KINDS,
+} from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
 
 /**
@@ -223,21 +228,10 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
     '}',
     '',
     'Mutation shapes you may use:',
-    '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?}}}',
-    '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion"},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":600}}}',
-    '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{...}}}',
-    '- {"kind":"removeNode","nodeId":"..."}',
-    '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
-    '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
-    '- {"kind":"connect","edge":{"source","target","slot","kind"?}}',
-    '- {"kind":"disconnect","edgeId":"..."}',
-    '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
+    ...GRAPH_MUTATION_SHAPES,
     '',
     'Hard rules:',
-    '1. An edge must run between an artifact and a step, never step-to-step or artifact-to-artifact.',
-    '2. `slot` must be a port the receiving step actually declares.',
-    '3. Do not change any node outside your scope.',
-    '4. Do not invent a skill id that is not in the palette.',
+    ...GRAPH_MUTATION_HARD_RULES,
     '',
     SKILL_AUTHORING_RULES,
     '',
@@ -310,16 +304,7 @@ export function sanitizeMutations(
     // the blackboard — are rejected regardless of their fields. Checked before the
     // add-node branch below so a node edit can never widen `allowed` or the draft itself.
     if (scope !== undefined && scope.kind === 'node') {
-      const nodeKinds = new Set<string>([
-        'updateStep',
-        'updateArtifactType',
-        'setApproval',
-        'setSourceInput',
-        'forkSkillVariant',
-        'promoteVariantToSkill',
-        'exportLightToSkill',
-      ]);
-      if (!nodeKinds.has(kind)) continue;
+      if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) continue;
       const target = (mutation as { nodeId?: unknown }).nodeId;
       if (typeof target !== 'string' || target !== scope.nodeId) continue;
     }
