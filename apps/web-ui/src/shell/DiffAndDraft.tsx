@@ -38,6 +38,9 @@ export interface DiffPreviewPanelProps {
   label: string;
   onApply(): void;
   onDiscard(): void;
+  /** Optional shortcut back to the agent conversation (used when the diff sheet would sit
+   *  over the collapsed agent capsule on a phone). */
+  onOpenConversation?(): void;
   busy: boolean;
   error: string | null;
 }
@@ -128,13 +131,24 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
       </div>
 
       <footer className="flex items-center justify-between border-t border-border/60 px-space-lg py-space-sm">
-        <button
-          type="button"
-          onClick={props.onDiscard}
-          className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
-        >
-          放弃
-        </button>
+        <div className="flex items-center gap-2">
+          {props.onOpenConversation === undefined ? null : (
+            <button
+              type="button"
+              onClick={props.onOpenConversation}
+              className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+            >
+              回到对话
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={props.onDiscard}
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+          >
+            放弃
+          </button>
+        </div>
         <button
           type="button"
           onClick={props.onApply}

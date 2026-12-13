@@ -6,6 +6,7 @@ import type { StepFlowNode } from './graph-to-flow.js';
 import { describeSkipReason, formatCost, formatDuration } from './run-state.js';
 import { SOURCE_LABEL, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
+import { ChatTextarea } from './ChatTextarea.js';
 import { describeRunError } from './error-text.js';
 
 /**
@@ -253,22 +254,25 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
         {lod !== 'overview' && steering ? (
           <form
-            className="nodrag nopan flex items-center gap-1"
+            className="nodrag nopan nowheel flex items-center gap-1"
             onSubmit={(event) => {
               event.preventDefault();
               submitSteer();
             }}
           >
-            <input
+            <ChatTextarea
               value={instruction}
-              onChange={(event) => setInstruction(event.target.value)}
+              onChange={setInstruction}
+              onSubmit={submitSteer}
               placeholder="软纠偏指令"
-              aria-label="软纠偏指令"
-              className="h-6 min-w-0 flex-1 rounded border border-border bg-surface-raised px-1.5 text-label-sm"
+              ariaLabel="软纠偏指令"
+              maxHeight={72}
+              className="min-h-6 min-w-0 flex-1 resize-none rounded border border-border bg-surface-raised px-1.5 py-0.5 text-label-sm"
             />
             <button
               type="submit"
-              className="h-6 rounded bg-accent-solid px-2 text-label-sm text-white hover:bg-accent-solid-hover"
+              disabled={instruction.trim() === ''}
+              className="h-6 rounded bg-accent-solid px-2 text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
               发送
             </button>

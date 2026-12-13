@@ -61,6 +61,7 @@ export type PreviewAction =
   | { type: 'cancelled' }
   | { type: 'undone'; revision: number; canUndo: boolean; canRedo: boolean; diff: GraphDiff }
   | { type: 'conflicted'; revision: number; error: string; canUndo?: boolean; canRedo?: boolean }
+  | { type: 'clearConflict' }
   | { type: 'dismissDiff' };
 
 export function initialPreviewState(
@@ -153,6 +154,11 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
 
     case 'dismissDiff':
       return { ...state, lastDiff: null };
+
+    case 'clearConflict':
+      // The conflict banner is informational; dismissing it must not touch the draft,
+      // the preview, or the revision the operator is about to retry from.
+      return { ...state, conflict: null };
   }
 }
 

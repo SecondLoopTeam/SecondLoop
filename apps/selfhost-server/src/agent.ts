@@ -88,7 +88,7 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
   }
 
   const parsed = parseAgentReply(reply.outputText);
-  const mutations = sanitizeMutations(parsed.mutations, params.graph);
+  const mutations = sanitizeMutations(parsed.mutations, params.graph, params.scope);
   const conflicts = collectConflicts(params.graph, mutations, params.scope);
 
   return {
@@ -142,7 +142,7 @@ function neighbourArtifactOf(graph: GraphIR, step: StepNode): string {
     ?.target ?? '';
 }
 
-function describeNode(node: StepNode | ArtifactNode): string {
+export function describeNode(node: StepNode | ArtifactNode): string {
   if (isArtifactNode(node)) {
     const { media, cardinality, semanticTag, requiredFields } = node.dataType;
     const parts = [`artifact "${node.id}" (${node.label})`, `${media}/${cardinality}`];
@@ -288,8 +288,11 @@ function parseAgentReply(raw: string): ParsedReply {
  *
  * Scope filtering happens here rather than in the prompt alone: a model that ignores its
  * instructions must not be able to widen its own authority.
+ *
+ * Exported so the streaming chat endpoint reuses this exact filter instead of writing a
+ * second definition of "which proposals are in scope".
  */
-function sanitizeMutations(
+export function sanitizeMutations(
   mutations: readonly GraphMutation[],
   graph: GraphIR,
   scope?: AgentScope,
@@ -302,6 +305,25 @@ function sanitizeMutations(
     const kind = (mutation as { kind?: unknown }).kind;
     if (typeof kind !== 'string') continue;
 
+    // A node-scoped edit uses an explicit allow-list: only single-node change verbs that
+    // name exactly this node survive. Graph-level verbs — add/remove nodes, rewire, edit
+    // the blackboard — are rejected regardless of their fields. Checked before the
+    // add-node branch below so a node edit can never widen `allowed` or the draft itself.
+    if (scope !== undefined && scope.kind === 'node') {
+      const nodeKinds = new Set<string>([
+        'updateStep',
+        'updateArtifactType',
+        'setApproval',
+        'setSourceInput',
+        'forkSkillVariant',
+        'promoteVariantToSkill',
+        'exportLightToSkill',
+      ]);
+      if (!nodeKinds.has(kind)) continue;
+      const target = (mutation as { nodeId?: unknown }).nodeId;
+      if (typeof target !== 'string' || target !== scope.nodeId) continue;
+    }
+
     // A proposal may build its own context: on a blank canvas the nodes and the edges
     // between them all arrive in one list, and a `connect` names ids that only the
     // preceding `addArtifact`/`addStep` in *this* proposal created. Checking every edge
@@ -310,15 +332,6 @@ function sanitizeMutations(
     if (kind === 'addArtifact' || kind === 'addStep') {
       const added = (mutation as { node?: { id?: unknown } }).node?.id;
       if (typeof added === 'string') allowed.add(added);
-    }
-
-    if (scope !== undefined && scope.kind === 'node') {
-      const target = (mutation as { nodeId?: unknown }).nodeId;
-      // A node-scoped edit may only name its own node. `connect` and `disconnect` are
-      // rejected outright: they are inherently graph-scoped, and allowing them would be
-      // the silent neighbour edit the plan forbids.
-      if (kind === 'connect' || kind === 'disconnect') continue;
-      if (typeof target === 'string' && target !== scope.nodeId) continue;
     }
 
     if (kind === 'removeNode' || kind === 'updateArtifactType' || kind === 'updateStep') {
@@ -350,8 +363,11 @@ function sanitizeMutations(
  * the resulting graph, then names every incompatible connection the proposal would create,
  * so the operator can choose to widen the scope instead of discovering the damage at run
  * time.
+ *
+ * Exported alongside `sanitizeMutations` so the streaming chat tool previews the same
+ * conflicts the one-shot agent reports.
  */
-function collectConflicts(
+export function collectConflicts(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
   scope: AgentScope,

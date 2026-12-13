@@ -35,6 +35,55 @@ const PNG = Buffer.from(
   'base64',
 );
 
+/**
+ * A tiny, *legal* workflow the streaming agent can propose.
+ *
+ * The tool that receives it (`propose_workflow_changes`) validates against the live draft,
+ * so this has to be a genuinely well-formed bipartite graph — a fixed fake that only looked
+ * like JSON would land as a red validation card instead of a happy preview. Ids are prefixed
+ * `ux-` so they do not collide with a real workflow's ids.
+ */
+const WORKFLOW_PROPOSAL = {
+  summary: '搭一条极简图文流水线：先定选题，再写文案，最后产出成稿。',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'ux-brief',
+        nodeType: 'artifact',
+        label: '选题简报',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '冷萃咖啡液' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'ux-write',
+        nodeType: 'step',
+        label: '写文案',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: '把简报写成小红书文案' },
+        inputs: [
+          { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'ux-note', nodeType: 'artifact', label: '成稿', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'ux-brief', target: 'ux-write', slot: 'brief' } },
+    { kind: 'connect', edge: { source: 'ux-write', target: 'ux-note', slot: 'note' } },
+  ],
+};
+
 function readBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -103,6 +152,44 @@ function assistantToolRounds(messages) {
   ).length;
 }
 
+/**
+ * Decide one assistant turn for a tool-bearing request.
+ *
+ * Two very different callers send `tools`:
+ * - a sandbox agentic step (image / manifest writer) that needs `generate_image` then
+ *   `write_file`, and
+ * - the workbench's streaming chat agent, whose tool set contains `inspect_workflow`.
+ * The tool names are the only reliable discriminator, so both the tool call *and* the prose
+ * are chosen here rather than in the route.
+ */
+function mockTurn(parsed, round) {
+  const names = (parsed.tools ?? []).map((tool) => tool?.function?.name);
+  const isWorkflowAgent = names.includes('inspect_workflow');
+
+  if (isWorkflowAgent) {
+    if (round === 0) {
+      return {
+        toolCall: { id: 'call_inspect_1', type: 'function', function: { name: 'inspect_workflow', arguments: '{}' } },
+        content: '我先看看当前工作流的节点和连线，再给你一个方案。',
+      };
+    }
+    if (round === 1) {
+      return {
+        toolCall: {
+          id: 'call_propose_1',
+          type: 'function',
+          function: { name: 'propose_workflow_changes', arguments: JSON.stringify(WORKFLOW_PROPOSAL) },
+        },
+        content: '',
+      };
+    }
+    return { toolCall: null, content: '方案已经提交好了，你可以在下面的卡片里预览差异，或直接应用到画布。' };
+  }
+
+  const toolCall = agentToolCall(parsed, round);
+  return { toolCall, content: toolCall === null ? '封面与清单都已写好。' : '' };
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://127.0.0.1:${PORT}`);
   const raw = request.method === 'POST' ? await readBody(request) : '';
@@ -135,14 +222,14 @@ const server = createServer(async (request, response) => {
     }
     const wantsStream = parsed.stream === true;
     const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
-    const toolCall = hasTools ? agentToolCall(parsed, assistantToolRounds(parsed.messages)) : null;
+    const turn = hasTools ? mockTurn(parsed, assistantToolRounds(parsed.messages)) : null;
 
-    if (hasTools) {
-      const finish = toolCall === null ? 'stop' : 'tool_calls';
+    if (hasTools && turn !== null) {
+      const finish = turn.toolCall === null ? 'stop' : 'tool_calls';
       const message =
-        toolCall === null
-          ? { role: 'assistant', content: '封面与清单都已写好。' }
-          : { role: 'assistant', content: '', tool_calls: [toolCall] };
+        turn.toolCall === null
+          ? { role: 'assistant', content: turn.content }
+          : { role: 'assistant', content: turn.content, tool_calls: [turn.toolCall] };
       if (wantsStream) {
         response.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
@@ -157,13 +244,13 @@ const server = createServer(async (request, response) => {
             model: 'ux-mock',
             choices: [{ index: 0, delta, finish_reason: finishReason }],
           })}\n\n`;
-        const delta =
-          toolCall === null
-            ? { role: 'assistant', content: message.content }
-            : {
-                role: 'assistant',
-                tool_calls: [{ index: 0, ...toolCall }],
-              };
+        const delta = turn.toolCall === null
+          ? { role: 'assistant', content: turn.content }
+          : {
+              role: 'assistant',
+              ...(turn.content === '' ? {} : { content: turn.content }),
+              tool_calls: [{ index: 0, ...turn.toolCall }],
+            };
         response.write(chunk(delta, null));
         response.write(chunk({}, finish));
         response.write('data: [DONE]\n\n');

@@ -218,15 +218,51 @@ function CanvasSurface(props: CanvasProps) {
    * over the background, which is the signal to open the picker rather than give up.
    */
   const { screenToFlowPosition, fitView } = useReactFlow();
-  // Re-frame the whole graph when the shell asks for it. Deferred by a tick so the new
-  // positions are in the store before React Flow measures them.
+  // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
+  // docked agent panel finishes collapsing/expanding the canvas width.
+  const flowWrapRef = useRef<HTMLDivElement>(null);
+  const fitPendingRef = useRef(false);
+  // Re-frame the whole graph when the shell asks for it. Deferred by two animation frames
+  // so both the new node positions *and* the container width (which changes when the
+  // right-hand panel opens/closes) are settled before React Flow measures them — fitting a
+  // frame too early used the stale, wider width and clipped the right-hand nodes under the
+  // panel.
   useEffect(() => {
     if (props.fitViewKey === undefined) return;
-    const timer = window.setTimeout(() => {
-      void fitView({ padding: 0.2, duration: 200 });
-    }, 0);
-    return () => window.clearTimeout(timer);
+    fitPendingRef.current = true;
+    let first = 0;
+    let second = 0;
+    first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => {
+        if (fitPendingRef.current) void fitView({ padding: 0.2, duration: 200 });
+      });
+    });
+    // Stop honouring late resize events shortly after; otherwise a later window resize
+    // would keep snapping the view back to the whole graph.
+    const settle = window.setTimeout(() => {
+      fitPendingRef.current = false;
+    }, 400);
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+      window.clearTimeout(settle);
+    };
   }, [props.fitViewKey, fitView]);
+
+  // While a fit is pending, refit whenever the canvas width changes (panel open/close), so
+  // the frame is computed against the width the nodes are actually drawn into.
+  useEffect(() => {
+    const element = flowWrapRef.current;
+    if (element === null || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (!fitPendingRef.current) return;
+      requestAnimationFrame(() => {
+        if (fitPendingRef.current) void fitView({ padding: 0.2, duration: 0 });
+      });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [fitView]);
   const dragOrigin = useRef<{
     nodeId: string;
     direction: NodeCreationDirection;
@@ -347,6 +383,7 @@ function CanvasSurface(props: CanvasProps) {
 
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
+      <div ref={flowWrapRef} className="h-full w-full">
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -378,6 +415,7 @@ function CanvasSurface(props: CanvasProps) {
          */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
+      </div>
       {pendingCreate === null ? null : (
         <NodeCreatorPopover
           direction={pendingCreate.direction}

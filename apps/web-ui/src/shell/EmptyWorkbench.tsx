@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { WorkflowTemplate } from '@secondloop/core';
+import { ChatTextarea } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 
 /**
@@ -53,20 +54,27 @@ export function EmptyWorkbench(props: EmptyWorkbenchProps) {
         </div>
 
         <div className="rounded-xl border border-border bg-surface p-space-md floating-shadow">
-          <textarea
+          <ChatTextarea
             value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
+            onChange={setInstruction}
+            onSubmit={() => {
+              const text = instruction.trim();
+              if (text === '' || props.busy) return;
+              props.onCreateFromPrompt(text);
+            }}
             rows={3}
+            maxHeight={200}
+            disabled={props.busy || props.blocked}
             placeholder="例如：把这段访谈整理成三条短视频脚本，每条都配一句封面标题。"
             className="w-full resize-none rounded-lg border border-border bg-surface-raised p-2.5 font-body-md text-body-md leading-relaxed text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
           />
           <div className="mt-2 flex items-center justify-between gap-space-sm">
             <span className="font-body-sm text-body-sm text-text-muted">
-              生成后可继续用自然语言改图，也可以手动拖线。
+              生成后可继续用自然语言修改工作流，也可以手动拖线。
             </span>
             <button
               type="button"
-              disabled={props.busy || instruction.trim() === ''}
+              disabled={props.busy || props.blocked || instruction.trim() === ''}
               onClick={() => props.onCreateFromPrompt(instruction.trim())}
               className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >

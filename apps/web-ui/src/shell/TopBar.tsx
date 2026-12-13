@@ -158,7 +158,7 @@ export function TopBar(props: TopBarProps) {
           <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
           <span className="hidden lg:inline">Tidy Up</span>
         </BarButton>
-        <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次改图">
+        <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />
           <span className="hidden lg:inline">撤销</span>
         </BarButton>

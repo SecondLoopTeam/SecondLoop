@@ -1,7 +1,7 @@
 {
   "targetType": "web",
   "name": "mobile-composer",
-  "description": "手机宽度（390）下的输入条与画布手势：胶囊展开成改图输入框、能输入、左滑能平移画布。软键盘遮挡无头浏览器复现不了，需真机补测。",
+  "description": "手机宽度（390）下的输入条与画布手势：胶囊展开成修改工作流输入框（底部约 65% 视口高度的抽屉，上方仍露出画布与顶栏）、能输入、收起后可左滑平移画布。软键盘遮挡无头浏览器复现不了，需真机补测。",
   "steps": [
     {
       "name": "mobile",
@@ -21,7 +21,7 @@
     {
       "name": "expand",
       "action": "click",
-      "target": "输入自然语言"
+      "target": "修改工作流"
     },
     {
       "name": "composer",
@@ -31,13 +31,23 @@
     {
       "name": "type",
       "action": "fill",
-      "target": "输入自然语言，对话修改整个工作流…",
+      "target": "用自然语言描述你想怎么改这个工作流…",
       "value": "把封面换成暖色调"
     },
     {
       "name": "typed",
       "action": "wait",
       "ms": 400
+    },
+    {
+      "name": "collapse",
+      "action": "click",
+      "target": "收起面板"
+    },
+    {
+      "name": "collapsed",
+      "action": "wait",
+      "ms": 300
     },
     {
       "name": "pan-canvas",

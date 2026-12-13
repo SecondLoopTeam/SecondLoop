@@ -69,15 +69,20 @@ function headers(json: boolean): HeadersInit {
   };
 }
 
-async function failure(response: Response): Promise<ApiRequestError> {
-  let body: { error?: string } = {};
+export async function parseFailure(response: Response): Promise<ApiRequestError> {
+  let body: { error?: string; message?: string } = {};
   try {
-    body = (await response.json()) as { error?: string };
+    body = (await response.json()) as { error?: string; message?: string };
   } catch {
     // A proxy or a crash can answer with a non-JSON body; the status is still the fact
     // that matters, so the message falls back to it rather than throwing a parse error.
   }
-  return new ApiRequestError(response.status, { error: body.error ?? response.statusText });
+  // Prefer the human-readable `message` the control plane now attaches (e.g. a 500 from the
+  // agent endpoint), but fall back to the stable `error` code so callers that branch on it
+  // (nothing_to_undo / revision_conflict) keep working.
+  return new ApiRequestError(response.status, {
+    error: body.message ?? body.error ?? response.statusText,
+  });
 }
 
 async function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {
@@ -86,7 +91,7 @@ async function sendJson<T>(path: string, method: string, body?: unknown): Promis
     headers: headers(body !== undefined),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) throw await parseFailure(response);
   return (await response.json()) as T;
 }
 
@@ -96,7 +101,7 @@ async function send(path: string, method: string, body?: unknown): Promise<void>
     headers: headers(body !== undefined),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) throw await parseFailure(response);
 }
 
 /**
@@ -151,7 +156,7 @@ export async function getArtifactPreview(artifactId: string): Promise<ArtifactPr
     headers: headers(false),
     cache: 'no-store',
   });
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) throw await parseFailure(response);
   return (await response.json()) as ArtifactPreviewResponse;
 }
 

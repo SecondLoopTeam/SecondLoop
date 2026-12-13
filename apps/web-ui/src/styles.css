@@ -209,3 +209,53 @@
   stroke-width: 3 !important;
   filter: drop-shadow(0 0 2px var(--sl-accent));
 }
+
+/*
+ * Markdown rendered inside the workflow agent's chat bubbles.
+ *
+ * react-markdown emits bare HTML elements; Tailwind's preflight strips their default
+ * margins and list markers. These rules restore just enough structure for a streamed answer
+ * to read well (lists, emphasis, inline and block code) while pulling every colour from the
+ * semantic tokens, so it stays legible in both themes.
+ */
+@layer components {
+  .agent-md {
+    font-size: 13px;
+    line-height: 19px;
+    word-break: break-word;
+  }
+  .agent-md > :first-child { margin-top: 0; }
+  .agent-md > :last-child { margin-bottom: 0; }
+  .agent-md p { margin: 0 0 6px; }
+  .agent-md ul { list-style: disc; margin: 0 0 6px; padding-left: 1.15rem; }
+  .agent-md ol { list-style: decimal; margin: 0 0 6px; padding-left: 1.15rem; }
+  .agent-md li { margin: 1px 0; }
+  .agent-md strong { font-weight: 600; color: var(--sl-text-primary); }
+  .agent-md em { font-style: italic; }
+  .agent-md a { color: var(--sl-accent); text-decoration: underline; }
+  .agent-md code {
+    font-family: 'JetBrains Mono Variable', ui-monospace, monospace;
+    font-size: 12px;
+    background: var(--sl-surface-sunken);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .agent-md pre {
+    background: var(--sl-surface-sunken);
+    padding: 8px;
+    border-radius: 8px;
+    overflow-x: auto;
+    margin: 0 0 6px;
+  }
+  .agent-md pre code { background: transparent; padding: 0; }
+  .agent-md h1, .agent-md h2, .agent-md h3 { font-weight: 600; margin: 8px 0 4px; }
+  .agent-md h1 { font-size: 15px; }
+  .agent-md h2 { font-size: 14px; }
+  .agent-md h3 { font-size: 13px; }
+  .agent-md blockquote {
+    border-left: 3px solid var(--sl-border);
+    padding-left: 8px;
+    color: var(--sl-text-secondary);
+    margin: 0 0 6px;
+  }
+}

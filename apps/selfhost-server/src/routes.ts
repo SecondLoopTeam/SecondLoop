@@ -66,6 +66,7 @@ import { listRunHistory } from './run-history.js';
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
+import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
 
 /**
  * The control-plane HTTP surface.
@@ -211,7 +212,18 @@ export function createApiRoutes(deps: Dependencies): Hono {
       if (error instanceof RevisionConflict) {
         return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
       }
-      throw error;
+      // Any other failure (a model that timed out, an upstream that 401'd, a gateway that
+      // threw) used to escape as Hono's plain-text 500, so the browser saw a status with no
+      // body to explain it. Answer structured JSON here so the client has a message to show.
+      return c.json(
+        {
+          error: 'agent_failed',
+          // Reuse the same humanizer as the streaming path so a node-scoped 5xx/401/429 or a
+          // dropped connection reads as one plain Chinese sentence, never a raw upstream body.
+          message: humanizeAgentError(error),
+        },
+        500,
+      );
     }
   });
 
@@ -892,6 +904,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   registerApprovalRoutes(api, deps);
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);
+  registerAgentChat(api, deps);
 
   return api;
 }

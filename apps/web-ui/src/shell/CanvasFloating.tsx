@@ -1,17 +1,18 @@
-import { useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 
 /**
  * The floating pieces over the canvas.
  *
  * Three separate widgets, deliberately not one toolbar: the zoom cluster is bottom-left, the
- * Meta-Agent capsule is bottom-centre, and the minimap is bottom-right. They stay put while
- * the canvas pans, because an operator reaching for "fit to view" should not have to find it
- * again after every drag.
+ * "修改工作流" agent trigger is bottom-centre, and the minimap is bottom-right. They stay put
+ * while the canvas pans, because an operator reaching for "fit to view" should not have to
+ * find it again after every drag.
  *
- * The Meta-Agent is collapsed to a single-line capsule by default. That is a subtraction
- * rule, not a style choice: the transcript is where a conversation lives, and a permanent
- * transcript panel would take a third of the canvas away from the graph it is editing.
+ * The trigger is a single compact capsule by default. That is a subtraction rule, not a
+ * style choice: the conversation lives in the docked panel, and a permanent transcript over
+ * the canvas would take a third of the graph away from the thing it is editing. When the
+ * panel is collapsed but the agent is still streaming, the capsule carries a pulsing dot so
+ * a background turn is never invisible.
  */
 
 export interface CanvasFloatingBarProps {
@@ -63,109 +64,58 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
   );
 }
 
-export interface MetaAgentCapsuleProps {
-  /** The transcript, shown only once the capsule is expanded. */
-  messages: ReadonlyArray<{ role: 'user' | 'assistant'; text: string }>;
-  value: string;
-  onChange(value: string): void;
-  onSubmit(): void;
-  busy: boolean;
-  expanded: boolean;
-  onToggle(): void;
-  /** The preview's one-line summary, shown above the input after a dry run. */
-  replySummary: string | null;
+export interface WorkflowAgentTriggerProps {
+  /** True while the panel is collapsed but the agent is still streaming a turn. */
+  running: boolean;
+  /**
+   * True while a diff preview is open. The diff is a bottom sheet with a higher stack order
+   * than this capsule, so on a phone it would cover the capsule and trap the user out of the
+   * conversation. When set, move the capsule to the top safe area (below the top bar) with a
+   * stack order above the diff, so it stays visible and clickable.
+   */
+  hasOpenPreview?: boolean;
+  onOpen(): void;
 }
 
-export function MetaAgentCapsule(props: MetaAgentCapsuleProps) {
-  const [hovered, setHovered] = useState(false);
-
-  if (!props.expanded) {
-    return (
-      <div
-        className="absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none"
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
-      >
-        <button
-          type="button"
-          onClick={props.onToggle}
-          className="flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto"
-        >
-          <Icon name="auto_awesome" size={18} className="shrink-0 text-accent" />
-          <span className="min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[300px]">
-            {props.value === '' ? '输入自然语言，对话修改整个工作流…' : props.value}
-          </span>
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-solid text-white hover:bg-accent-solid-hover">
-            <Icon name="arrow_upward" size={15} />
-          </span>
-        </button>
-        {hovered ? null : null}
-      </div>
-    );
-  }
-
+/**
+ * The collapsed entry point to the workflow agent.
+ *
+ * Its whole job is to be small and always reachable. Everything else — the transcript, the
+ * composer, the proposal cards — lives in the docked panel this opens.
+ */
+export function WorkflowAgentTrigger(props: WorkflowAgentTriggerProps) {
+  const overPreview = props.hasOpenPreview === true;
+  const wrapperClass = overPreview
+    ? // Top-right safe area, clear of the bottom diff sheet and of the top bar, above z-40.
+      'absolute right-3 top-24 z-[45] w-auto max-w-[calc(100vw-24px)]'
+    : 'absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none';
   return (
-    <div className="absolute bottom-16 left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-[520px] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-surface floating-shadow lg:bottom-3">
-      <header className="flex h-9 items-center justify-between border-b border-border/60 bg-surface-sunken/40 px-3">
-        <div className="flex items-center gap-1.5">
-          <Icon name="auto_awesome" size={16} className="text-accent" />
-          <span className="font-title-md text-title-md text-text-primary">改图</span>
-        </div>
-        <button
-          type="button"
-          aria-label="收起"
-          onClick={props.onToggle}
-          className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
-        >
-          <Icon name="expand_more" size={16} />
-        </button>
-      </header>
-
-      {props.messages.length > 0 ? (
-        <div className="max-h-48 space-y-2 overflow-y-auto px-3 py-2">
-          {props.messages.map((message, index) => (
-            <div
-              key={`${String(index)}-${message.role}`}
-              className={
-                message.role === 'user'
-                  ? 'ml-8 rounded-lg bg-accent-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-text-primary'
-                  : 'mr-8 rounded-lg bg-surface-sunken px-2.5 py-1.5 font-body-sm text-body-sm text-text-primary'
-              }
-            >
-              {message.text}
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {props.replySummary === null ? null : (
-        <div className="border-t border-border/60 bg-warning-soft/30 px-3 py-1.5 font-body-sm text-body-sm text-warning">
-          {props.replySummary}
-        </div>
-      )}
-
-      <form
-        className="flex items-center gap-2 p-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          props.onSubmit();
-        }}
+    <div className={wrapperClass}>
+      <button
+        type="button"
+        onClick={props.onOpen}
+        className="flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto"
       >
-        <input
-          value={props.value}
-          onChange={(event) => props.onChange(event.target.value)}
-          placeholder="输入自然语言，对话修改整个工作流…"
-          className="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface-raised px-3 font-body-md text-body-md text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
-        />
-        <button
-          type="submit"
-          aria-label="发送"
-          disabled={props.busy || props.value.trim() === ''}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-solid text-white hover:bg-accent-solid-hover disabled:opacity-40"
+        <Icon name="auto_awesome" size={18} className="shrink-0 text-accent" />
+        <span
+          className={
+            overPreview
+              ? 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary'
+              : 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[260px]'
+          }
         >
+          {props.running ? '正在修改工作流…' : '修改工作流'}
+        </span>
+        {props.running ? (
+          <span
+            className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-accent"
+            aria-label="Agent 正在运行"
+          />
+        ) : null}
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-solid text-white hover:bg-accent-solid-hover">
           <Icon name="arrow_upward" size={15} />
-        </button>
-      </form>
+        </span>
+      </button>
     </div>
   );
 }
