@@ -14,8 +14,18 @@ import {
   proposeWorkflowChanges,
   registerAgentChat,
   safeAdvancedParams,
+  buildSystemPrompt,
+  createWorkflowAgentTools,
+  prepareAgentStep,
+  validateMutationStructure,
+  AGENT_FINAL_STEP,
   type ChatSnapshot,
 } from './agent-chat.js';
+import {
+  GRAPH_MUTATION_EXAMPLE,
+  GRAPH_MUTATION_KINDS,
+  GRAPH_MUTATION_SHAPES,
+} from './graph-mutation-contract.js';
 
 /**
  * The streaming agent's two halves are tested separately.
@@ -124,10 +134,28 @@ describe('list_skills', () => {
       },
     ];
     const result = listSkillsForAgent(skills) as {
-      skills: Array<{ name: string; inputs: Array<{ slot: string }> }>;
+      skills: Array<{
+        name: string;
+        skillVersion: string;
+        inputs: Array<Record<string, unknown>>;
+        outputs: Array<Record<string, unknown>>;
+      }>;
     };
     expect(result.skills[0]?.name).toBe('xhs-note-writer');
-    expect(result.skills[0]?.inputs[0]?.slot).toBe('brief');
+    expect(result.skills[0]?.skillVersion).toBe('1.0.0');
+    // Ports must be full PortSpec objects the model can copy verbatim into a step.
+    expect(result.skills[0]?.inputs[0]).toEqual({
+      slot: 'brief',
+      label: 'Brief',
+      required: true,
+      dataType: { media: 'markdown', cardinality: 'single' },
+    });
+    expect(result.skills[0]?.outputs[0]).toEqual({
+      slot: 'note',
+      label: 'Note',
+      required: true,
+      dataType: { media: 'json', cardinality: 'single' },
+    });
   });
 });
 
@@ -205,6 +233,213 @@ describe('propose_workflow_changes', () => {
     const result = inspectWorkflow(nodeScope) as { scope: { kind: string; nodeId?: string } };
     expect(result.scope.kind).toBe('node');
     expect(result.scope.nodeId).toBe('write-note');
+  });
+});
+
+describe('GraphMutation contract is in the prompt and the tool description', () => {
+  it('the system prompt spells out the exact kinds and node/edge shapes', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    for (const keyword of ['kind', 'addArtifact', 'addStep', 'nodeType', 'connect', 'edge']) {
+      expect(prompt).toContain(keyword);
+    }
+    // The wrong field name and the right one must BOTH be present (not "or").
+    expect(prompt).toContain('artifactType');
+    expect(prompt).toContain('dataType');
+  });
+
+  it('documented shapes cover every declared kind', () => {
+    const shapes = GRAPH_MUTATION_SHAPES.join('\n');
+    for (const kind of GRAPH_MUTATION_KINDS) {
+      expect(shapes).toContain(`"kind":"${kind}"`);
+    }
+  });
+
+  it('the propose_workflow_changes description repeats the contract', () => {
+    const tools = createWorkflowAgentTools(snapshot()) as Record<
+      string,
+      { description: string }
+    >;
+    const description = tools['propose_workflow_changes']?.description ?? '';
+    for (const keyword of ['kind', 'addArtifact', 'addStep', 'nodeType', 'connect', 'edge']) {
+      expect(description).toContain(keyword);
+    }
+  });
+
+  it('the documented minimal example is a clean, self-contained build', () => {
+    const result = proposeWorkflowChanges(snapshot(), '最小示例', GRAPH_MUTATION_EXAMPLE);
+    expect(result.ok).toBe(true);
+    expect(result.addedNodes).toEqual(['topic', 'write-copy', 'copy']);
+    expect(result.addedEdges?.length).toBe(2);
+  });
+});
+
+describe('structural validation names the exact defect', () => {
+  const cases: Array<[string, unknown[], RegExp]> = [
+    ['op instead of kind', [{ op: 'addArtifact' }], /第 1 条.*缺少必填字段 "kind".*op/u],
+    ['type instead of kind', [{ type: 'addStep' }], /第 1 条.*kind.*type/u],
+    ['addStep without node', [{ kind: 'addStep', id: 's1' }], /第 1 条 addStep 必须包含 node 对象/u],
+    ['connect without edge', [{ kind: 'connect' }], /第 1 条 connect 必须包含 edge 对象/u],
+    [
+      'unknown kind',
+      [{ kind: 'addNode' }],
+      /第 1 条的 kind "addNode" 不合法.*addArtifact/u,
+    ],
+    [
+      'flattened node (nodeType on top level)',
+      [{ kind: 'addArtifact', id: 'a1', nodeType: 'artifact' }],
+      /第 1 条 addArtifact 必须包含 node 对象/u,
+    ],
+  ];
+
+  it.each(cases)('reports %s without leaking a JS error or a false 越权', (_label, mutations, pattern) => {
+    const result = proposeWorkflowChanges(snapshot(), 'x', mutations);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(pattern);
+    // The old behaviour: a raw TypeError or the misleading "mutations 为空或越权".
+    expect(result.error).not.toMatch(/Cannot read propert|mutations 为空|越权/u);
+  });
+
+  it('rejects a graph-level verb submitted under a node scope with a clear message', () => {
+    const nodeScope = snapshot({ scope: { kind: 'node', nodeId: 'write-note', mode: 'design' } });
+    const result = proposeWorkflowChanges(nodeScope, '越权', [
+      { kind: 'setBlackboard', entries: { topic: 'x' } },
+    ]);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/单节点模式/u);
+    expect(result.mutations).toBeUndefined();
+  });
+
+  it('never leaks a raw TypeError when a node is missing its contract fields', () => {
+    // A step without `inputs`/`outputs`/`budget` used to slip to `validateGraph`; the
+    // shallow structural check must name the missing field in Chinese, never leak a JS error.
+    const broken = [
+      {
+        kind: 'addStep',
+        node: {
+          id: 's1',
+          nodeType: 'step',
+          label: 'x',
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+        },
+      },
+    ];
+    const result = proposeWorkflowChanges(snapshot(), 'x', broken);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/addStep 的 node\.(inputs|outputs) 必须是数组/u);
+    expect(result.error).not.toMatch(/Cannot read propert/u);
+  });
+
+  // One fully-valid sample per legal kind. Every one must pass the structural check.
+  const VALID_BY_KIND: Record<string, unknown> = {
+    addArtifact: {
+      kind: 'addArtifact',
+      node: {
+        id: 'a1',
+        nodeType: 'artifact',
+        label: 'A',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    },
+    addStep: {
+      kind: 'addStep',
+      node: {
+        id: 's1',
+        nodeType: 'step',
+        label: 'S',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+        inputs: [
+          { slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    connect: { kind: 'connect', edge: { source: 'a1', target: 's1', slot: 'in' } },
+    updateStep: { kind: 'updateStep', nodeId: 's1', patch: { label: 'new' } },
+    updateArtifactType: {
+      kind: 'updateArtifactType',
+      nodeId: 'a1',
+      dataType: { media: 'image', cardinality: 'single' },
+    },
+    setApproval: { kind: 'setApproval', nodeId: 'a1', requiresApproval: true, deliverable: false },
+    setSourceInput: { kind: 'setSourceInput', nodeId: 'a1', value: 'x' },
+    setBlackboard: { kind: 'setBlackboard', entries: { topic: 'x' } },
+    disconnect: { kind: 'disconnect', edgeId: 'e1' },
+    removeNode: { kind: 'removeNode', nodeId: 'a1' },
+    forkSkillVariant: { kind: 'forkSkillVariant', nodeId: 's1', skillMarkdown: '# skill' },
+    promoteVariantToSkill: { kind: 'promoteVariantToSkill', nodeId: 's1', targetSkillId: 'public' },
+    exportLightToSkill: { kind: 'exportLightToSkill', nodeId: 's1', targetSkillId: 'public' },
+  };
+
+  it('accepts all 13 legal kinds', () => {
+    expect(Object.keys(VALID_BY_KIND).sort()).toEqual([...GRAPH_MUTATION_KINDS].sort());
+    for (const kind of GRAPH_MUTATION_KINDS) {
+      expect(validateMutationStructure([VALID_BY_KIND[kind]], { kind: 'graph' })).toBeNull();
+    }
+  });
+
+  const NEGATIVE_CASES: Array<[string, unknown[], RegExp]> = [
+    [
+      'addArtifact uses artifactType instead of dataType',
+      [{ kind: 'addArtifact', node: { id: 'a1', nodeType: 'artifact', label: 'A', artifactType: 'markdown' } }],
+      /不要使用 artifactType.*node\.dataType/u,
+    ],
+    [
+      'addArtifact dataType missing cardinality',
+      [{ kind: 'addArtifact', node: { id: 'a1', nodeType: 'artifact', label: 'A', dataType: { media: 'markdown' } } }],
+      /addArtifact 的 node\.dataType 必须是/u,
+    ],
+    [
+      'addStep bad node.kind',
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'agent', inputs: [], outputs: [], budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } } }],
+      /addStep 的 node\.kind 必须是 "skill" 或 "light"/u,
+    ],
+    [
+      'addStep inputs not an array',
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: {}, outputs: [], budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } } }],
+      /addStep 的 node\.inputs 必须是数组/u,
+    ],
+    [
+      'addStep budget empty',
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: [], outputs: [], budget: {} } }],
+      /addStep 的 node\.budget 必须包含有限数字/u,
+    ],
+    ['updateStep missing patch', [{ kind: 'updateStep', nodeId: 's1' }], /updateStep 必须包含 patch 对象/u],
+    ['setApproval non-boolean', [{ kind: 'setApproval', nodeId: 'a1', requiresApproval: 'yes' }], /setApproval 必须包含布尔字段 requiresApproval/u],
+    ['forkSkillVariant missing skillMarkdown', [{ kind: 'forkSkillVariant', nodeId: 's1' }], /forkSkillVariant 必须包含非空字符串 skillMarkdown/u],
+    [
+      'promoteVariantToSkill missing targetSkillId',
+      [{ kind: 'promoteVariantToSkill', nodeId: 's1' }],
+      /promoteVariantToSkill 必须包含非空字符串 targetSkillId/u,
+    ],
+    [
+      'exportLightToSkill missing targetSkillId',
+      [{ kind: 'exportLightToSkill', nodeId: 's1' }],
+      /exportLightToSkill 必须包含非空字符串 targetSkillId/u,
+    ],
+  ];
+
+  it.each(NEGATIVE_CASES)('rejects %s with a specific message', (_label, mutations, pattern) => {
+    const error = validateMutationStructure(mutations, { kind: 'graph' });
+    expect(error).not.toBeNull();
+    expect(error ?? '').toMatch(pattern);
+  });
+});
+
+describe('step budget forces a closing summary', () => {
+  it('disables tools on the final step only', () => {
+    for (let step = 0; step < AGENT_FINAL_STEP; step += 1) {
+      expect(prepareAgentStep(step)).toBeUndefined();
+    }
+    expect(prepareAgentStep(AGENT_FINAL_STEP)).toEqual({ toolChoice: 'none' });
+    expect(prepareAgentStep(AGENT_FINAL_STEP + 1)).toEqual({ toolChoice: 'none' });
   });
 });
 
@@ -671,6 +906,68 @@ describe('multi-step tool-calling self-correction', () => {
       // …and the corrected proposal succeeded within the same turn.
       expect(text).toContain('"ok":true');
       expect(text).toContain('已完成校验并提交方案');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('last-step wrap-up is not a silent tool-calls stop', () => {
+  it('sets tool_choice:none on the final step and streams a closing summary', async () => {
+    const seenToolChoice: string[] = [];
+    let toolRounds = 0;
+
+    const server = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => chunks.push(chunk));
+      request.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          tool_choice?: string;
+        };
+        const choice = body.tool_choice ?? 'auto';
+        seenToolChoice.push(choice);
+        response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+
+        if (choice === 'none') {
+          // Final step: the model must answer in prose, exactly what prepareStep forces.
+          const chunk = (delta: object, finish: string | null): string =>
+            `data: ${JSON.stringify({
+              id: 'chatcmpl-stub',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'ux-mock',
+              choices: [{ index: 0, delta, finish_reason: finish }],
+            })}\n\n`;
+          response.write(chunk({ role: 'assistant', content: '已整理好方案，共新增 3 个节点与 2 条连线。' }, null));
+          response.write(chunk({}, 'stop'));
+          response.write('data: [DONE]\n\n');
+          response.end();
+          return;
+        }
+
+        // Otherwise keep calling a real tool to burn the step budget.
+        writeToolCallChunk(response, `call_${String(toolRounds)}`, 'inspect_workflow', {});
+        toolRounds += 1;
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const deps = makeDeps({ verified: true, baseUrl: `http://127.0.0.1:${String(port)}/v1`, apiKey: 'k' });
+    const api = new Hono();
+    registerAgentChat(api, deps);
+
+    try {
+      const response = await api.request(
+        chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }),
+      );
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      // Every non-final step allows tools (auto); only the final step disables them.
+      expect(seenToolChoice).toEqual([...Array<string>(AGENT_FINAL_STEP).fill('auto'), 'none']);
+      expect(toolRounds).toBe(AGENT_FINAL_STEP);
+      // …and the turn ended with Chinese prose instead of a bare tool-calls stop.
+      expect(text).toContain('已整理好方案');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -9,12 +9,21 @@ import type {
   GraphMutation,
   SkillSummary,
 } from '@secondloop/core';
-import { applyMutations, validateGraph, validateTypes } from '@secondloop/core';
+import { applyMutations, MutationError, validateGraph, validateTypes } from '@secondloop/core';
 import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
-import { collectConflicts, describeNode, sanitizeMutations } from './agent.js';
+import { collectConflicts, describeNode, MEDIA_KINDS, sanitizeMutations } from './agent.js';
+import {
+  GRAPH_MUTATION_HARD_RULES,
+  GRAPH_MUTATION_KINDS,
+  GRAPH_MUTATION_SHAPES,
+  MUTATION_KINDS_REQUIRING_NODE_ID,
+  NODE_SCOPED_MUTATION_KINDS,
+  renderGraphMutationExample,
+} from './graph-mutation-contract.js';
+import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { resolveGraphId } from './workbench-routes.js';
 
 /**
@@ -76,21 +85,26 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
 
 /** The `list_skills` tool body. */
 export function listSkillsForAgent(skills: readonly SkillSummary[]): Record<string, unknown> {
+  // Return each port as a full `PortSpec` (`slot`/`label`/`required`/`dataType`) rather than
+  // the old flat `{ slot, media, cardinality }`. The prompt tells the model to copy these
+  // ports straight into a step's `inputs`/`outputs`; a flat shape produced ports with no
+  // `dataType`, so `validateTypes` crashed (or, unconnected, the draft silently saved and
+  // the next `describeNode` crashed). `skillVersion` defaults to `1.0.0` because
+  // `SkillSummary` carries no version field.
+  const toPort = (port: SkillSummary['inputs'][number]): Record<string, unknown> => ({
+    slot: port.slot,
+    label: port.label,
+    required: port.required,
+    dataType: { media: port.dataType.media, cardinality: port.dataType.cardinality },
+  });
   return {
     skills: skills.map((skill) => ({
       name: skill.name,
       description: skill.description,
       executionTier: skill.executionTier,
-      inputs: skill.inputs.map((port) => ({
-        slot: port.slot,
-        media: port.dataType.media,
-        cardinality: port.dataType.cardinality,
-      })),
-      outputs: skill.outputs.map((port) => ({
-        slot: port.slot,
-        media: port.dataType.media,
-        cardinality: port.dataType.cardinality,
-      })),
+      skillVersion: '1.0.0',
+      inputs: skill.inputs.map(toPort),
+      outputs: skill.outputs.map(toPort),
       configKeys: skill.configSchema.map((field) => field.key),
     })),
   };
@@ -118,6 +132,173 @@ function scopeNodeIds(snapshot: ChatSnapshot, graph: GraphIR): Set<string> {
     : new Set(graph.nodes.map((node) => node.id));
 }
 
+const ALLOWED_MUTATION_KINDS = GRAPH_MUTATION_KINDS.join(', ');
+const VALID_MEDIA_KINDS = new Set<string>(MEDIA_KINDS);
+const VALID_CARDINALITIES = new Set<string>(['single', 'list']);
+
+/** A `DataTypeSpec` needs a real `media` and `cardinality`; the rest are optional. */
+function isValidDataType(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const dataType = value as Record<string, unknown>;
+  return (
+    typeof dataType['media'] === 'string' &&
+    VALID_MEDIA_KINDS.has(dataType['media']) &&
+    typeof dataType['cardinality'] === 'string' &&
+    VALID_CARDINALITIES.has(dataType['cardinality'])
+  );
+}
+
+/** A `PortSpec` needs a non-empty `slot` and a valid `dataType`; `label`/`required` optional here. */
+function isValidPort(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const port = value as Record<string, unknown>;
+  return typeof port['slot'] === 'string' && port['slot'] !== '' && isValidDataType(port['dataType']);
+}
+
+/** Matches `validateStepNode`'s budget floor so a `{}` budget cannot slip through. */
+function isValidBudget(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const budget = value as Record<string, unknown>;
+  return (
+    Number.isFinite(budget['maxSteps']) &&
+    (budget['maxSteps'] as number) >= 1 &&
+    Number.isFinite(budget['maxTokens']) &&
+    (budget['maxTokens'] as number) >= 0 &&
+    Number.isFinite(budget['timeoutSec']) &&
+    (budget['timeoutSec'] as number) >= 1
+  );
+}
+
+/**
+ * Explicit structural check on the *raw* JSON a model submitted, run before sanitising.
+ *
+ * `sanitizeMutations` silently drops anything malformed, which is right once the input is
+ * known to be well shaped but lies to the model when it is not: the model sent `op` /
+ * `type` / a flattened node, got back "mutations 为空或越权", and had no idea what to fix.
+ * This walks the batch and returns the first concrete, actionable Chinese correction, so
+ * the model's next attempt targets the real mistake instead of guessing again.
+ *
+ * It is also the guard that keeps a *partly* filled node from reaching `validateGraph` /
+ * `describeNode`, where a missing `dataType` / `budget` / `outputs` used to either crash or
+ * be silently accepted (`ok: true`). The shallow field checks below mirror the required
+ * fields of `packages/core/src/contracts/mutation.ts` and never reject an optional one.
+ *
+ * Returns `null` when every entry is structurally plausible; semantic problems (unknown
+ * id, incompatible type, out-of-scope) stay the job of sanitise + apply + validate.
+ */
+export function validateMutationStructure(
+  rawMutations: readonly unknown[],
+  scope: AgentScope,
+): string | null {
+  for (const [index, mutation] of rawMutations.entries()) {
+    const position = index + 1;
+    if (typeof mutation !== 'object' || mutation === null || Array.isArray(mutation)) {
+      return `第 ${position} 条不是一个对象。每条 mutation 必须形如 { "kind": "...", ... }，允许的 kind 为：${ALLOWED_MUTATION_KINDS}。`;
+    }
+    const record = mutation as Record<string, unknown>;
+    const kind = record['kind'];
+    if (typeof kind !== 'string' || kind === '') {
+      const wrongField = ['op', 'type', 'action'].find((key) => record[key] !== undefined);
+      return `第 ${position} 条缺少必填字段 "kind"${
+        wrongField === undefined ? '' : `（请勿使用 ${wrongField}）`
+      }，允许的 kind 为：${ALLOWED_MUTATION_KINDS}。`;
+    }
+    if (!(GRAPH_MUTATION_KINDS as readonly string[]).includes(kind)) {
+      return `第 ${position} 条的 kind "${kind}" 不合法，允许的 kind 为：${ALLOWED_MUTATION_KINDS}。`;
+    }
+    // A node-scoped edit must not touch the graph around that node. Say so plainly instead
+    // of letting the sanitizer silently drop the mutation and reporting "越权".
+    if (scope.kind === 'node' && !NODE_SCOPED_MUTATION_KINDS.has(kind)) {
+      return `单节点模式下仅允许修改当前节点「${scope.nodeId}」，不能提交图级的 "${kind}" 操作。允许的 kind 为：${[...NODE_SCOPED_MUTATION_KINDS].join(', ')}。`;
+    }
+    if (kind === 'addArtifact' || kind === 'addStep') {
+      const expected = kind === 'addArtifact' ? 'artifact' : 'step';
+      const node = record['node'];
+      if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+        return `第 ${position} 条 ${kind} 必须包含 node 对象：{ kind: "${kind}", node: { id, nodeType: "${expected}", ... } }；字段不能平铺在顶层。`;
+      }
+      const nodeRecord = node as Record<string, unknown>;
+      if (nodeRecord['nodeType'] !== expected) {
+        return `第 ${position} 条 ${kind} 的 node.nodeType 必须是 "${expected}"（当前为 ${JSON.stringify(nodeRecord['nodeType'] ?? null)}）；请把字段放进 node 对象并设置 nodeType。`;
+      }
+      if (typeof nodeRecord['id'] !== 'string' || nodeRecord['id'] === '') {
+        return `第 ${position} 条 ${kind} 的 node.id 必须是非空字符串。`;
+      }
+      if (kind === 'addArtifact') {
+        if (nodeRecord['artifactType'] !== undefined && nodeRecord['dataType'] === undefined) {
+          return `第 ${position} 条 addArtifact 不要使用 artifactType，请改用 node.dataType：{ media, cardinality }。`;
+        }
+        if (!isValidDataType(nodeRecord['dataType'])) {
+          return `第 ${position} 条 addArtifact 的 node.dataType 必须是 { media(∈ ${MEDIA_KINDS.join('|')}), cardinality(∈ single|list) }。`;
+        }
+      }
+      if (kind === 'addStep') {
+        const stepKind = nodeRecord['kind'];
+        if (stepKind !== 'skill' && stepKind !== 'light') {
+          return `第 ${position} 条 addStep 的 node.kind 必须是 "skill" 或 "light"（当前为 ${JSON.stringify(stepKind ?? null)}）。`;
+        }
+        for (const side of ['inputs', 'outputs'] as const) {
+          const ports = nodeRecord[side];
+          if (!Array.isArray(ports)) {
+            return `第 ${position} 条 addStep 的 node.${side} 必须是数组。`;
+          }
+          for (const [portIndex, port] of ports.entries()) {
+            if (!isValidPort(port)) {
+              return `第 ${position} 条 addStep 的 node.${side}[${portIndex}] 必须是完整端口：{ slot, label, required, dataType: { media, cardinality } }。`;
+            }
+          }
+        }
+        if (!isValidBudget(nodeRecord['budget'])) {
+          return `第 ${position} 条 addStep 的 node.budget 必须包含有限数字 maxSteps/maxTokens/timeoutSec（maxSteps≥1、timeoutSec≥1、maxTokens≥0）。`;
+        }
+      }
+    }
+    if (kind === 'connect') {
+      const edge = record['edge'];
+      if (typeof edge !== 'object' || edge === null || Array.isArray(edge)) {
+        return `第 ${position} 条 connect 必须包含 edge 对象：{ kind: "connect", edge: { source, target, slot } }。`;
+      }
+      const edgeRecord = edge as Record<string, unknown>;
+      for (const field of ['source', 'target', 'slot'] as const) {
+        if (typeof edgeRecord[field] !== 'string' || edgeRecord[field] === '') {
+          return `第 ${position} 条 connect 的 edge.${field} 必须是非空字符串；正确格式为 { kind: "connect", edge: { source: "<节点id>", target: "<节点id>", slot: "<接收方端口>" } }。`;
+        }
+      }
+    }
+    if (MUTATION_KINDS_REQUIRING_NODE_ID.has(kind)) {
+      if (typeof record['nodeId'] !== 'string' || record['nodeId'] === '') {
+        return `第 ${position} 条 ${kind} 必须包含字符串 nodeId。`;
+      }
+    }
+    if (kind === 'updateArtifactType' && !isValidDataType(record['dataType'])) {
+      return `第 ${position} 条 updateArtifactType 必须包含合法的 dataType：{ media, cardinality }（不要用 artifactType）。`;
+    }
+    if (kind === 'updateStep') {
+      const patch = record['patch'];
+      if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
+        return `第 ${position} 条 updateStep 必须包含 patch 对象：{ kind: "updateStep", nodeId: "...", patch: { label?, skillId?, lightPrompt?, ... } }；不要平铺字段。`;
+      }
+    }
+    if (kind === 'setApproval' && typeof record['requiresApproval'] !== 'boolean') {
+      return `第 ${position} 条 setApproval 必须包含布尔字段 requiresApproval。`;
+    }
+    if (kind === 'forkSkillVariant') {
+      if (typeof record['skillMarkdown'] !== 'string' || record['skillMarkdown'] === '') {
+        return `第 ${position} 条 forkSkillVariant 必须包含非空字符串 skillMarkdown。`;
+      }
+    }
+    if (kind === 'promoteVariantToSkill' || kind === 'exportLightToSkill') {
+      if (typeof record['targetSkillId'] !== 'string' || record['targetSkillId'] === '') {
+        return `第 ${position} 条 ${kind} 必须包含非空字符串 targetSkillId。`;
+      }
+    }
+    if (kind === 'disconnect' && (typeof record['edgeId'] !== 'string' || record['edgeId'] === '')) {
+      return `第 ${position} 条 disconnect 必须包含字符串 edgeId。`;
+    }
+  }
+  return null;
+}
+
 /**
  * Validate a model-submitted proposal with the real graph primitives.
  *
@@ -128,9 +309,17 @@ function scopeNodeIds(snapshot: ChatSnapshot, graph: GraphIR): Set<string> {
 export function proposeWorkflowChanges(
   snapshot: ChatSnapshot,
   summary: string,
-  rawMutations: readonly GraphMutation[],
+  rawMutations: readonly unknown[],
 ): ProposeToolResult {
-  const sanitized = sanitizeMutations(rawMutations, snapshot.graph, snapshot.scope);
+  // Structural shape check first: a batch of `{ op }`, `{ type }` or flattened nodes used
+  // to be silently dropped and reported as "mutations 为空或越权", which sent the model
+  // guessing the same wrong shape again. Name the exact defect instead.
+  const structuralError = validateMutationStructure(rawMutations, snapshot.scope);
+  if (structuralError !== null) {
+    return { ok: false, error: structuralError };
+  }
+
+  const sanitized = sanitizeMutations(rawMutations as readonly GraphMutation[], snapshot.graph, snapshot.scope);
   if (sanitized.length === 0) {
     return {
       ok: false,
@@ -138,74 +327,100 @@ export function proposeWorkflowChanges(
     };
   }
 
-  let applied;
   try {
     // Structural validation is postponed so its issues can be returned to the model rather
-    // than thrown away as a 500.
-    applied = applyMutations(snapshot.graph, sanitized, { validate: false });
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+    // than thrown away as a 500. Everything downstream of `applyMutations` — including the
+    // `validateGraph` / `validateTypes` reads — stays inside the try: a node that slipped
+    // past the shape check with a missing `budget` or `outputs` would otherwise throw a raw
+    // `TypeError` ("Cannot read properties of undefined …") out of `validateGraph` and
+    // become an English 500. Here it becomes a clear Chinese correction instead.
+    const applied = applyMutations(snapshot.graph, sanitized, { validate: false });
 
-  const issues = validateGraph(applied.graph).map((issue) => issue.message);
-  const diagnostics = validateTypes(applied.graph);
-  const scopeIds = scopeNodeIds(snapshot, applied.graph);
+    const issues = validateGraph(applied.graph).map((issue) => issue.message);
+    const diagnostics = validateTypes(applied.graph);
+    const scopeIds = scopeNodeIds(snapshot, applied.graph);
 
-  // An incompatible connection *inside* the edited scope is the proposal's own mistake, so
-  // it must go back to the model. Damage flung onto an out-of-scope neighbour is reported as
-  // a conflict and left for the operator to decide (widen the scope vs. abandon).
-  const inScopeIncompatible = diagnostics.filter((diagnostic) => {
-    if (diagnostic.state !== 'incompatible') return false;
-    const edge = applied.graph.edges.find((candidate) => candidate.id === diagnostic.edgeId);
-    if (edge === undefined) return true;
-    return scopeIds.has(edge.source) && scopeIds.has(edge.target);
-  });
+    // An incompatible connection *inside* the edited scope is the proposal's own mistake, so
+    // it must go back to the model. Damage flung onto an out-of-scope neighbour is reported
+    // as a conflict and left for the operator to decide (widen the scope vs. abandon).
+    const inScopeIncompatible = diagnostics.filter((diagnostic) => {
+      if (diagnostic.state !== 'incompatible') return false;
+      const edge = applied.graph.edges.find((candidate) => candidate.id === diagnostic.edgeId);
+      if (edge === undefined) return true;
+      return scopeIds.has(edge.source) && scopeIds.has(edge.target);
+    });
 
-  if (issues.length > 0 || inScopeIncompatible.length > 0) {
+    if (issues.length > 0 || inScopeIncompatible.length > 0) {
+      return {
+        ok: false,
+        error: '方案未通过校验，请修正后重新提交。',
+        issues,
+        diagnostics: inScopeIncompatible.map((diagnostic) => ({
+          state: diagnostic.state,
+          layer: diagnostic.layer,
+          message: diagnostic.message,
+          edgeId: diagnostic.edgeId,
+        })),
+      };
+    }
+
+    const conflicts = collectConflicts(snapshot.graph, sanitized, snapshot.scope);
+    const diff = applied.diff;
     return {
-      ok: false,
-      error: '方案未通过校验，请修正后重新提交。',
-      issues,
-      diagnostics: inScopeIncompatible.map((diagnostic) => ({
+      ok: true,
+      summary,
+      mutations: sanitized,
+      addedNodes: diff.addedNodes.map((node) => node.id),
+      removedNodes: [...diff.removedNodeIds],
+      updatedNodes: diff.modifiedNodes.map((node) => node.nodeId),
+      addedEdges: diff.addedEdges.map((edge) => edge.id),
+      removedEdges: [...diff.removedEdgeIds],
+      conflicts,
+      diagnostics: diagnostics.map((diagnostic) => ({
         state: diagnostic.state,
         layer: diagnostic.layer,
         message: diagnostic.message,
         edgeId: diagnostic.edgeId,
       })),
+      baseRevision: snapshot.revision,
+    };
+  } catch (error) {
+    // A `MutationError` is our own, actionable message ("node already exists", …): hand it
+    // back so the model can fix it. Anything else is an unexpected runtime fault — never
+    // leak a raw English `TypeError` to the model or the browser; log a sanitised record and
+    // return a clear Chinese correction.
+    if (error instanceof MutationError) {
+      return { ok: false, error: error.message };
+    }
+    console.warn('[agent-chat] propose_workflow_changes 结构不合法', {
+      name: error instanceof Error ? error.name : typeof error,
+    });
+    return {
+      ok: false,
+      error: '修改方案结构不合法，请按 GraphMutation 契约核对 kind、node、edge 等字段的名称与类型后重新提交。',
     };
   }
-
-  const conflicts = collectConflicts(snapshot.graph, sanitized, snapshot.scope);
-  const diff = applied.diff;
-  return {
-    ok: true,
-    summary,
-    mutations: sanitized,
-    addedNodes: diff.addedNodes.map((node) => node.id),
-    removedNodes: [...diff.removedNodeIds],
-    updatedNodes: diff.modifiedNodes.map((node) => node.nodeId),
-    addedEdges: diff.addedEdges.map((edge) => edge.id),
-    removedEdges: [...diff.removedEdgeIds],
-    conflicts,
-    diagnostics: diagnostics.map((diagnostic) => ({
-      state: diagnostic.state,
-      layer: diagnostic.layer,
-      message: diagnostic.message,
-      edgeId: diagnostic.edgeId,
-    })),
-    baseRevision: snapshot.revision,
-  };
 }
 
 /**
  * The tools the model may call.
  *
- * `propose_workflow_changes` accepts the mutations as loosely-typed JSON on purpose: the
- * authoritative validation is `sanitizeMutations` + `applyMutations`, and re-declaring the
- * whole `GraphMutation` union as a zod schema here would be a second source of truth that
- * drifts from the type the rest of the app compiles against.
+ * `propose_workflow_changes` keeps `mutations` loose at the *schema* level on purpose. A
+ * faithful JSON Schema of the whole `GraphMutation` union needs `oneOf` /
+ * `discriminatedUnion`, which OpenAI-compatible gateways (DeepSeek, aggregation hubs) often
+ * reject with a 400 "invalid tool schema". A plain object with an optional `kind` stays
+ * 100% compatible while the description and the system prompt carry the exact contract,
+ * and the real shape is enforced afterwards by `validateMutationStructure` +
+ * `sanitizeMutations` + `applyMutations` — so a wrong shape still comes back as an
+ * actionable Chinese error, not a red card.
  */
 export function createWorkflowAgentTools(snapshot: ChatSnapshot): ToolSet {
+  const proposeDescription = [
+    '提交一份工作流修改方案（GraphMutation 数组）。工具会立即校验，若不合格会返回具体的中文纠错，请据此修正后重提。',
+    `每条 mutation 必须有字符串 kind，合法值：${GRAPH_MUTATION_KINDS.join(', ')}（勿用 op/type/action）。`,
+    '字段结构、节点/端口规则与端到端最小示例见系统提示中的「GraphMutation 契约」，务必严格遵守；addArtifact 用 node.dataType，addStep 的节点字段放在 node 内并带 nodeType，connect 用 edge.source/target/slot。',
+  ].join('\n');
+
   return {
     inspect_workflow: tool({
       description:
@@ -219,14 +434,26 @@ export function createWorkflowAgentTools(snapshot: ChatSnapshot): ToolSet {
       execute: async () => listSkillsForAgent(snapshot.skills),
     }),
     propose_workflow_changes: tool({
-      description:
-        '提交一份工作流修改方案。mutations 使用 GraphMutation 结构（addArtifact/addStep/connect/updateStep/removeNode 等）。工具会立即校验；若校验不通过会返回具体错误，请据此修正后再次提交。',
+      description: proposeDescription,
       inputSchema: z.object({
         summary: z.string().describe('一句话说明这次改了什么，用操作者的语言。'),
-        mutations: z.array(z.unknown()).describe('GraphMutation 数组。'),
+        mutations: z
+          .array(
+            z
+              .object({
+                kind: z
+                  .string()
+                  .optional()
+                  .describe(
+                    `GraphMutation 的 kind，必须是：${GRAPH_MUTATION_KINDS.join(', ')} 之一（完整字段见工具描述与系统提示）。`,
+                  ),
+              })
+              .passthrough(),
+          )
+          .describe('GraphMutation 数组，每条结构见工具描述与系统提示。'),
       }),
       execute: async (input: { summary: string; mutations: unknown[] }) =>
-        proposeWorkflowChanges(snapshot, input.summary, input.mutations as GraphMutation[]),
+        proposeWorkflowChanges(snapshot, input.summary, input.mutations),
     }),
   };
 }
@@ -372,7 +599,7 @@ export function parseAgentScope(value: unknown): AgentScope | undefined | 'inval
   return 'invalid';
 }
 
-function buildSystemPrompt(scope: AgentScope): string {
+export function buildSystemPrompt(scope: AgentScope): string {
   const scopeLine =
     scope.kind === 'node'
       ? `本次仅限修改节点「${scope.nodeId}」本身（标签、类型、配置、端口、指令）；严禁新增/删除节点、改黑板或改连线。`
@@ -380,11 +607,33 @@ function buildSystemPrompt(scope: AgentScope): string {
   return [
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
-    '你可以调用工具查看工作流（inspect_workflow）、查询技能（list_skills），并通过 propose_workflow_changes 提交修改方案。',
-    '修改流程：先 inspect_workflow 了解现有节点与连线（必要时 list_skills 查端口契约），再 propose_workflow_changes 提交。',
-    '如果 propose_workflow_changes 返回校验错误，请阅读错误、修正 mutations 后再次提交；不要假装已经应用。',
-    '连线只能在 artifact 与 step 之间，slot 必须是接收方 step 声明的端口，技能 id 必须来自 list_skills。',
+    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
+    '修改流程：先 inspect_workflow 了解现状，需要技能时再 list_skills 查端口，然后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
+    '',
+    '## GraphMutation 契约（严格按此提交，字段名不可自造）',
+    `每条 mutation 必须有字符串 kind，允许的 kind 只有：${GRAPH_MUTATION_KINDS.join(', ')}。`,
+    '不要使用 op / type / action 等字段名。',
+    '',
+    '合法的 mutation 结构：',
+    ...GRAPH_MUTATION_SHAPES,
+    '',
+    '节点与端口要点：',
+    '- artifact 的载体是 node.dataType = { media, cardinality }；media ∈ markdown|text|json|image|audio|video|bundle，cardinality ∈ single|list。没有 artifactType 这种字段。',
+    '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
+    '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
+    '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
+    '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',
+    '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
+    '- 单节点模式下只能用 updateStep / updateArtifactType / setApproval / setSourceInput 等单节点修改，不能新增/删除节点或改连线。',
+    '',
+    '端到端最小示例（一条完整合法方案，可直接套用）：',
+    renderGraphMutationExample(),
+    '',
+    'Hard rules:',
+    ...GRAPH_MUTATION_HARD_RULES,
+    '',
+    SKILL_AUTHORING_RULES,
   ].join('\n');
 }
 
@@ -394,6 +643,40 @@ export interface AgentChatParams {
   scope?: unknown;
   messages: unknown;
 }
+
+/**
+ * Hard ceiling on model steps for one chat turn.
+ *
+ * Five was too tight: a model that needs inspect → propose → (repair → propose) → summary
+ * hit the ceiling at step 5 with `finishReason: "tool-calls"`, leaving only red tool cards
+ * and no prose. Eight leaves room for two more repair rounds.
+ */
+export const AGENT_MAX_STEPS = 8;
+
+/** The final, 0-indexed step: index 7 when `AGENT_MAX_STEPS` is 8. */
+export const AGENT_FINAL_STEP = AGENT_MAX_STEPS - 1;
+
+/**
+ * Disable tools on the last step so the model must spend it writing a closing summary.
+ *
+ * Without this a model that kept calling tools simply ran out of budget: the run ended on
+ * `finishReason: "tool-calls"` with no text, so the operator saw failed cards and no
+ * explanation. Exported as a pure function so the behaviour is testable without a model.
+ */
+export function prepareAgentStep(stepNumber: number): { toolChoice: 'none' } | undefined {
+  return stepNumber >= AGENT_FINAL_STEP ? { toolChoice: 'none' } : undefined;
+}
+
+/**
+ * Appended to the system prompt on the forced final step.
+ *
+ * `toolChoice: 'none'` stops new tool calls, but a model that was mid-tool-loop can still
+ * answer with an empty or cryptic turn when the tools vanish. This one line tells it what
+ * the step is (the last one) and what to do instead (summarise in Simplified Chinese), so
+ * the turn reliably ends with readable prose.
+ */
+export const FINAL_STEP_HINT =
+  '注意：本轮是本次对话的最后一步，且已禁用工具调用。请不要再请求任何工具，直接用简体中文总结已完成的进展、已提交方案的校验结果，或说明仍未解决的阻塞原因。';
 
 /**
  * Build and return the UI-message stream for one chat turn.
@@ -493,14 +776,23 @@ export async function streamAgentChat(
     scope: scope ?? { kind: 'graph' },
   };
 
+  const systemPrompt = buildSystemPrompt(snapshot.scope);
   const result = streamText({
     model: buildModel(resolved),
-    system: buildSystemPrompt(snapshot.scope),
+    system: systemPrompt,
     messages: modelMessages,
     tools: createWorkflowAgentTools(snapshot),
-    // Five steps is enough for inspect → propose → (repair → propose) → summary while still
-    // bounding a model that keeps retrying a broken proposal.
-    stopWhen: stepCountIs(5),
+    // Eight steps: inspect → propose → (repair → propose) → (repair → propose) → summary,
+    // still bounded for a model stuck in a retry loop.
+    stopWhen: stepCountIs(AGENT_MAX_STEPS),
+    // On the final step, force a text summary instead of another tool call, so a model that
+    // kept calling tools ends with prose rather than a `finishReason: "tool-calls"` dead stop.
+    // The system override repeats the full prompt (an override replaces it) plus the hint.
+    prepareStep: ({ stepNumber }) => {
+      const step = prepareAgentStep(stepNumber);
+      if (step === undefined) return undefined;
+      return { ...step, system: `${systemPrompt}\n\n${FINAL_STEP_HINT}` };
+    },
     abortSignal: signal,
     // One retry absorbs a single network blip without making a hard 5xx
     //（or a bad key) wait ~10s through the SDK's default backoff before failing.
