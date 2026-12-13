@@ -84,8 +84,27 @@ export type StepFlowData = {
   budget: NodeBudget;
   inputPorts: readonly PortSpec[];
   outputPorts: readonly PortSpec[];
+  /**
+   * The step's named forks, one per `branch` out-edge, when it has more than one.
+   *
+   * Empty for a step with a single (or no) branch out-edge: one branch is not a fork, so it
+   * keeps the plain right-hand handle and looks like any other connection. A fork draws one
+   * pill per outcome instead, and each pill carries the handle its edge binds to.
+   */
+  branchOutputs: readonly BranchOutput[];
   ghost: boolean;
 };
+
+export type BranchTone = 'success' | 'danger' | 'neutral';
+
+/** One named fork handle, as the step card draws it. */
+export interface BranchOutput {
+  /** The `sourceHandle` id the branch edge binds to. */
+  handleId: string;
+  /** The outcome name: the edge's condition, or its port slot when it has none. */
+  label: string;
+  tone: BranchTone;
+}
 
 export type FlowNodeData = ArtifactFlowData | StepFlowData;
 
@@ -384,7 +403,12 @@ function artifactData(
   };
 }
 
-function stepData(node: StepNode, typeState: TypeMatchState, ghost: boolean): StepFlowData {
+function stepData(
+  node: StepNode,
+  typeState: TypeMatchState,
+  ghost: boolean,
+  branchOutputs: readonly BranchOutput[] = [],
+): StepFlowData {
   return {
     nodeType: 'step',
     label: node.label,
@@ -403,8 +427,83 @@ function stepData(node: StepNode, typeState: TypeMatchState, ghost: boolean): St
     budget: node.budget,
     inputPorts: node.inputs,
     outputPorts: node.outputs,
+    branchOutputs,
     ghost,
   };
+}
+
+/**
+ * The source handle a branch edge binds to.
+ *
+ * Derived from the edge id rather than from its position in the fork: an edge that is
+ * re-ordered by an edit must keep the same handle, or the line jumps to another pill for no
+ * reason the operator can see.
+ */
+export function branchHandleId(edgeId: string): string {
+  return `branch:${edgeId}`;
+}
+
+/**
+ * The fork's tones, in the order the design draws them: the first outcome reads as the good
+ * one, the second as the refusing one, and anything beyond that has no meaning left to
+ * colour — a third branch is simply another outcome, so it takes the neutral tone.
+ */
+const BRANCH_TONES: readonly BranchTone[] = ['success', 'danger', 'neutral'];
+
+/**
+ * Named handles per step, and the handle each branch edge binds to.
+ *
+ * A step with one branch out-edge is not a fork and is left out entirely: giving it a
+ * `sourceHandle` would move a plain connection off the card's single right-hand handle for
+ * no gain.
+ */
+function branchEdgesBySource(edges: readonly BipartiteEdge[]): Map<string, BipartiteEdge[]> {
+  const bySource = new Map<string, BipartiteEdge[]>();
+  for (const edge of edges) {
+    if (edge.kind !== 'branch') continue;
+    const list = bySource.get(edge.source);
+    if (list === undefined) bySource.set(edge.source, [edge]);
+    else list.push(edge);
+  }
+  return bySource;
+}
+
+/**
+ * How many named fork handles each step draws, for the callers that only need the count.
+ *
+ * The layout uses it to reserve the extra rows a fork takes: a step with two or more branch
+ * out-edges is taller than its head, and sizing it as if it were not is how a fork's pills
+ * ended up under the card below it. Same rule as `branchFork`, so the two cannot disagree.
+ */
+export function branchCountByStep(graph: GraphIR): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const [source, list] of branchEdgesBySource(graph.edges)) {
+    if (list.length >= 2) counts.set(source, list.length);
+  }
+  return counts;
+}
+
+function branchFork(edges: readonly BipartiteEdge[]): {
+  outputs: Map<string, BranchOutput[]>;
+  handles: Map<string, string>;
+} {
+  const bySource = branchEdgesBySource(edges);
+
+  const outputs = new Map<string, BranchOutput[]>();
+  const handles = new Map<string, string>();
+  for (const [source, list] of bySource) {
+    if (list.length < 2) continue;
+    outputs.set(
+      source,
+      list.map((edge, index) => ({
+        handleId: branchHandleId(edge.id),
+        label: edge.condition ?? edge.slot,
+        tone: BRANCH_TONES[Math.min(index, BRANCH_TONES.length - 1)] ?? 'neutral',
+      })),
+    );
+    for (const edge of list) handles.set(edge.id, branchHandleId(edge.id));
+  }
+  return { outputs, handles };
 }
 
 export interface GraphToFlowOptions {
@@ -433,6 +532,21 @@ export function graphToFlow(
   const addedEdgeIds = new Set((highlight?.addedEdges ?? []).map((edge) => edge.id));
   const modifiedEdges = new Set(highlight?.modifiedEdgeIds ?? []);
   const blockedEdges = new Set(options.blockedEdgeIds ?? []);
+  const previewEdges = highlight?.addedEdges ?? [];
+  const removedEdgeIds = new Set((highlight?.removedEdges ?? []).map((edge) => edge.id));
+  // The fork is computed over the saved edges *and* the ones a pending batch would add, so
+  // a preview draws the same pills the applied graph will. Edges the batch would *remove*
+  // are dropped first: a pending diff that deletes one arm of a fork must not keep the
+  // fork's handle for it, or the card would draw a pill whose edge is on its way out and
+  // the remaining edge would still bind to a handle the applied graph will not have.
+  const fork = branchFork(
+    [
+      ...graph.edges,
+      ...previewEdges.filter(
+        (edge) => !graph.edges.some((existing) => existing.id === edge.id),
+      ),
+    ].filter((edge) => !removedEdgeIds.has(edge.id)),
+  );
 
   const nodes: FlowNode[] = graph.nodes.map((node, index) => {
     const position = positions[node.id] ?? fallbackPosition(index);
@@ -458,7 +572,7 @@ export function graphToFlow(
       return flow;
     }
 
-    const data = stepData(node, typeState, false);
+    const data = stepData(node, typeState, false, fork.outputs.get(node.id) ?? []);
     const flow: StepFlowNode = {
       id: node.id,
       type: STEP_NODE_TYPE,
@@ -477,7 +591,6 @@ export function graphToFlow(
    * definition knows nothing about a node that is not in it yet, so every added card would
    * render green regardless of what the batch would wire it to.
    */
-  const previewEdges = highlight?.addedEdges ?? [];
   const previewNodes = highlight?.addedNodes ?? [];
   for (const node of previewNodes) {
     // After an apply the diff is kept as the highlight, so the node it added is now in the
@@ -501,7 +614,7 @@ export function graphToFlow(
         id: node.id,
         type: STEP_NODE_TYPE,
         position,
-        data: stepData(node, typeState, false),
+        data: stepData(node, typeState, false, fork.outputs.get(node.id) ?? []),
         className: 'slc-node--added',
         draggable: false,
         connectable: false,
@@ -578,12 +691,14 @@ export function graphToFlow(
     // the diff classes have to be merged into it rather than spread over it — the latter
     // silently dropped the highlight and left the edge looking untouched.
     const presentation = edgePresentation(edge, compared.state, blockedEdges.has(edge.id));
+    const sourceHandle = fork.handles.get(edge.id);
     return {
       id: edge.id,
       source: edge.source,
       target: edge.target,
       type: 'default',
       data,
+      ...(sourceHandle === undefined ? {} : { sourceHandle }),
       ...presentation,
       ...(className.length === 0
         ? {}
@@ -603,11 +718,13 @@ export function graphToFlow(
     if (graph.edges.some((existing) => existing.id === edge.id)) continue;
     const compared = edgeTypeState(graph, edge, highlight?.addedNodes ?? []);
     const presentation = edgePresentation(edge, compared.state, false);
+    const sourceHandle = fork.handles.get(edge.id);
     edges.push({
       id: edge.id,
       source: edge.source,
       target: edge.target,
       type: 'default',
+      ...(sourceHandle === undefined ? {} : { sourceHandle }),
       data: {
         kind: edge.kind,
         direction: edge.direction,

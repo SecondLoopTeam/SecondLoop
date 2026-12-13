@@ -9,6 +9,8 @@
 export {
   ARTIFACT_NODE_TYPE,
   STEP_NODE_TYPE,
+  branchCountByStep,
+  branchHandleId,
   edgeTypeState,
   emptyHighlight,
   flowNodesToPositions,
@@ -18,6 +20,8 @@ export {
 export type {
   ArtifactFlowData,
   ArtifactFlowNode,
+  BranchOutput,
+  BranchTone,
   FlowEdge,
   FlowEdgeData,
   FlowHighlight,
@@ -70,6 +74,7 @@ export type {
 } from './node-creation.js';
 
 export {
+  SOURCE_BADGE,
   SOURCE_LABEL,
   canPublish,
   configFields,
@@ -102,7 +107,19 @@ export type { ArtifactPreviewView, JsonField, PreviewKind } from './artifact-pre
 export { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, layoutGraph } from './layout.js';
 export type { LayoutGraphOptions } from './layout.js';
 
-export { relaxOverlaps } from './physics.js';
+export {
+  FOLDED_ARTIFACT_SIZE,
+  estimateNodeSize,
+  resolveNodeSize,
+  resolveNodeSizes,
+} from './node-size.js';
+export type { NodeSize, NodeSizeMap, NodeSizeRuntime } from './node-size.js';
+
+export { hasOverlappingCards, relaxOverlaps } from './physics.js';
+export type { RelaxOverlapOptions } from './physics.js';
+
+export { CardIcon, CARD_GLYPHS } from './icons.js';
+export type { CardGlyph, CardIconName, CardIconProps } from './icons.js';
 
 export { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom } from './lod.js';
 export type { LodTier } from './lod.js';

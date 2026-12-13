@@ -38,6 +38,9 @@ import {
   linkingMutation,
   previewReducer,
   relaxOverlaps,
+  resolveNodeSizes,
+  branchCountByStep,
+  runtimesFromRunView,
   buildArtifactFromStep,
   buildStepFromSkill,
   useRunStream,
@@ -52,6 +55,8 @@ import type {
   LinkingAction,
   NodeCreationChoice,
   NodeCreationDirection,
+  NodeSizeMap,
+  NodeSizeRuntime,
   PendingPreview,
   SkillOption,
 } from '@secondloop/ui-canvas';
@@ -249,6 +254,17 @@ export function App() {
 
   const theme = useTheme();
 
+  /*
+   * The card boxes React Flow last measured, reported up from the canvas.
+   *
+   * Held in a ref rather than state: it is read by Tidy Up and by the layout a batch apply
+   * runs, neither of which should re-render the shell once per measurement.
+   */
+  const measuredNodeSizes = useRef<NodeSizeMap>(new Map());
+  const handleNodeSizesChange = useCallback((sizes: NodeSizeMap) => {
+    measuredNodeSizes.current = sizes;
+  }, []);
+
   /** Which workflow the canvas is showing; `null` means "the newest", resolved by the server. */
   const [activeGraphId, setActiveGraphId] = useState<string | null>(() => readGraphIdFromUrl());
   /**
@@ -261,6 +277,9 @@ export function App() {
   const chooseGraphId = useCallback((graphId: string | null) => {
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
+    // Measurements belong to the graph that produced them: node ids are only unique within
+    // a graph, so a same-id card in the next workflow would inherit a size it never drew.
+    measuredNodeSizes.current = new Map();
     // Keep the URL in step so a reload or a shared link opens the same workflow. `replace`
     // rather than `push`: switching workflows is not a navigation the back button should
     // walk back through one at a time.
@@ -581,6 +600,25 @@ export function App() {
   const run = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
   const runId = run?.runId ?? null;
 
+  /**
+   * The run state and fork counts the size estimate reads, keyed by node id.
+   *
+   * A step with named branch handles draws taller than its head, so its fork count has to
+   * travel with its runtime state; a size computed without it reserved the head's height and
+   * let the pills sit under the card below.
+   */
+  const sizeRuntimesFor = useCallback(
+    (target: GraphIR): Record<string, NodeSizeRuntime> => {
+      const merged: Record<string, NodeSizeRuntime> =
+        run === null ? {} : { ...runtimesFromRunView(run) };
+      for (const [nodeId, count] of branchCountByStep(target)) {
+        merged[nodeId] = { ...merged[nodeId], branchCount: count };
+      }
+      return merged;
+    },
+    [run],
+  );
+
   /*
    * A preview is only current for the artifact it was requested for. A same-run refresh can
    * replace an artifact id (single-node rerun, reject-and-rerun, manual save); the old body
@@ -755,7 +793,16 @@ export function App() {
       let revision = result.revision;
       if (needsLayout) {
         try {
-          const laid = relaxOverlaps(await layoutGraph(result.graph));
+          // Use each card's real box where the canvas has measured one, so a tall image card
+          // is not laid out in the 260×160 box ELK used to be given for every node.
+          const nodeSizes = resolveNodeSizes(
+            result.graph.nodes,
+            measuredNodeSizes.current,
+            sizeRuntimesFor(result.graph),
+          );
+          const laid = relaxOverlaps(await layoutGraph(result.graph, { nodeSizes }), {
+            nodeSizes,
+          });
           positions = { ...laid, ...introduced };
           const saved = await saveWorkbench({
             graph: result.graph,
@@ -782,7 +829,7 @@ export function App() {
       });
       if (needsLayout) setFitViewKey((value) => value + 1);
     },
-    [workbench],
+    [workbench, sizeRuntimesFor],
   );
 
   const applyPreview = useCallback(async () => {
@@ -1025,7 +1072,12 @@ export function App() {
       // the *largest* layout change the operator can make, and writing it only to memory
       // meant the one gesture most worth keeping was the one guaranteed to be lost on
       // refresh.
-      handlePositionsChange(relaxOverlaps(await layoutGraph(graph)));
+      const nodeSizes = resolveNodeSizes(
+        graph.nodes,
+        measuredNodeSizes.current,
+        sizeRuntimesFor(graph),
+      );
+      handlePositionsChange(relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes }));
       // The whole point of Tidy Up is to see the new layout; without this the cards that
       // moved right simply leave the viewport.
       setFitViewKey((value) => value + 1);
@@ -1034,7 +1086,7 @@ export function App() {
     } finally {
       setTidying(false);
     }
-  }, [graph, handlePositionsChange, reportError]);
+  }, [graph, handlePositionsChange, reportError, sizeRuntimesFor]);
 
   const withNode = useCallback(
     async (nodeId: string, action: (targetRunId: string, targetNodeId: string) => Promise<void>) => {
@@ -2304,6 +2356,7 @@ export function App() {
                 onEditSourceInput={handleEditSourceInput}
                 onUploadSourceAsset={handleUploadSourceAsset}
                 onLoadPreview={handleLoadPreview}
+                onNodeSizesChange={handleNodeSizesChange}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
                 onError={(error) => {
                   // React Flow reports a zero-sized parent once on the first paint, before

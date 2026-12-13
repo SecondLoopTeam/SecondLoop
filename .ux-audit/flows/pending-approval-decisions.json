@@ -1,6 +1,6 @@
 {
   "name": "待拍板决策",
-  "description": "前置（手工）：产物节点 requiresApproval=true 且该步骤输入已变，跑一次得到「待拍板」Run。剧本覆盖：全屏审校开合、驳回重跑、采纳放行。",
+  "description": "前置（手工）：产物节点 requiresApproval=true 且该步骤输入已变，跑一次得到「待拍板」Run。剧本覆盖：审校开合、驳回重跑、采纳放行。注意：本次节点卡重设计后，待拍板卡内的审校按钮可见文案由「全屏审校」改为「审校」（该按钮已移除重复的 aria-label，可见名与可访问名统一为「审校」），故点击目标已同步为「审校」。",
   "steps": [
     {
       "name": "open-graph",
@@ -15,7 +15,7 @@
     {
       "name": "fullscreen-review",
       "action": "click",
-      "target": "全屏审校"
+      "target": "审校"
     },
     {
       "name": "modal",

@@ -335,3 +335,76 @@ describe('graphToFlow', () => {
     expect(positions.gone).toBeUndefined();
   });
 });
+
+describe('multi-branch handles', () => {
+  // A step whose forks are named outcomes: the card draws one pill per branch, and each
+  // pill owns the source handle its edge binds to, so two lines never leave one dot.
+  function forked(): GraphIR {
+    return graph({
+      nodes: [
+        step('review', {
+          inputs: [port('draft', { media: 'markdown', cardinality: 'single' })],
+          outputs: [
+            port('approved', { media: 'markdown', cardinality: 'single' }),
+            port('rejected', { media: 'markdown', cardinality: 'single' }),
+          ],
+        }),
+        artifact('ok', { media: 'markdown', cardinality: 'single' }),
+        artifact('no', { media: 'markdown', cardinality: 'single' }),
+      ],
+      edges: [
+        { id: 'e1', source: 'review', target: 'ok', slot: 'approved', kind: 'branch', direction: 'step_to_artifact', condition: '审核通过' },
+        { id: 'e2', source: 'review', target: 'no', slot: 'rejected', kind: 'branch', direction: 'step_to_artifact', condition: '退回重写' },
+      ],
+    });
+  }
+
+  it('gives every named outcome its own handle and passes them to the step card', () => {
+    const { nodes } = graphToFlow(forked(), {});
+    const review = nodes.find((node) => node.id === 'review');
+    const outputs = review !== undefined && review.type === STEP_NODE_TYPE ? review.data.branchOutputs : [];
+    expect(outputs).toEqual([
+      { handleId: 'branch:e1', label: '审核通过', tone: 'success' },
+      { handleId: 'branch:e2', label: '退回重写', tone: 'danger' },
+    ]);
+  });
+
+  it('binds each branch edge to the handle of its own outcome', () => {
+    const { edges } = graphToFlow(forked(), {});
+    const byId = new Map(edges.map((entry) => [entry.id, entry]));
+    expect(byId.get('e1')?.sourceHandle).toBe('branch:e1');
+    expect(byId.get('e2')?.sourceHandle).toBe('branch:e2');
+  });
+
+  it('leaves a step with a single branch out-edge on the plain right-hand handle', () => {
+    const g = graph({
+      nodes: [
+        step('review', {
+          outputs: [port('approved', { media: 'markdown', cardinality: 'single' })],
+        }),
+        artifact('ok', { media: 'markdown', cardinality: 'single' }),
+      ],
+      edges: [
+        { id: 'only', source: 'review', target: 'ok', slot: 'approved', kind: 'branch', direction: 'step_to_artifact' },
+      ],
+    });
+    const { nodes, edges } = graphToFlow(g, {});
+    const review = nodes.find((node) => node.id === 'review');
+    expect(review !== undefined && review.type === STEP_NODE_TYPE ? review.data.branchOutputs : null).toEqual([]);
+    expect(edges[0]?.sourceHandle).toBeUndefined();
+  });
+
+  it('drops the fork handle of a branch edge a pending diff would remove', () => {
+    const g = forked();
+    const { nodes, edges } = graphToFlow(g, {}, {
+      highlight: { ...emptyHighlight(), removedEdges: [g.edges[1]!] },
+    });
+    const review = nodes.find((node) => node.id === 'review');
+    // One arm of the fork is on its way out, so the card must not keep drawing a fork: the
+    // remaining edge has to fall back to the plain handle the applied graph will have.
+    expect(review !== undefined && review.type === STEP_NODE_TYPE ? review.data.branchOutputs : null).toEqual([]);
+    const byId = new Map(edges.map((entry) => [entry.id, entry]));
+    expect(byId.get('e1')?.sourceHandle).toBeUndefined();
+    expect(byId.get('e2')?.data?.ghost).toBe(true);
+  });
+});

@@ -87,15 +87,25 @@ describe('artifact badge classes', () => {
     'utf8',
   );
 
-  it('uses the accessible ink token on both accent-soft badges', () => {
+  /**
+   * The card grew a type-switcher, so there are now more accent-soft badges than the two
+   * the original guard counted. The rule it protects is unchanged — an accent-soft badge is
+   * only legible on `text-accent-ink` — so the guard checks every badge instead of a count.
+   */
+  it('keeps every accent-soft badge on the accessible ink token', () => {
     const badgeLines = card
       .split('\n')
       .filter((line) => line.includes('bg-accent-soft '));
-    expect(badgeLines).toHaveLength(2);
+    expect(badgeLines.length).toBeGreaterThanOrEqual(2);
     for (const line of badgeLines) {
       expect(line).toContain('text-accent-ink');
       expect(line).not.toMatch(/text-accent(?!-ink)/);
     }
+  });
+
+  it('still draws the entry role and the manual-edit badge', () => {
+    expect(card).toContain("role === '入口'");
+    expect(card).toContain('手动改稿');
   });
 });
 
@@ -230,6 +240,127 @@ describe('primary button classes', () => {
           (line) => /bg-accent(?![\w-])/.test(line) && line.includes('text-white'),
         );
       expect(legacy, source).toEqual([]);
+    }
+  });
+});
+
+/**
+ * The status surfaces the redesigned cards draw, and the solid danger fill the retry button
+ * pairs with white. Every one of these pairs is small text on a soft ground or white on a
+ * solid fill, so the AA threshold applies to all of them.
+ */
+const MIN_STATUS_RATIO = 4.5;
+
+describe('status soft tokens', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root', ['--sl-danger-ink', '--sl-danger-soft']],
+    ['light', ':root', ['--sl-warning-ink', '--sl-warning-soft']],
+    ['light', ':root', ['--sl-success-ink', '--sl-success-soft']],
+    ['light', ':root', ['--sl-skip-ink', '--sl-skip-soft']],
+    ['light', ':root', ['--sl-accent-ink', '--sl-accent-soft']],
+    ['dark', '.dark', ['--sl-danger-ink', '--sl-danger-soft']],
+    ['dark', '.dark', ['--sl-warning-ink', '--sl-warning-soft']],
+    ['dark', '.dark', ['--sl-success-ink', '--sl-success-soft']],
+    ['dark', '.dark', ['--sl-skip-ink', '--sl-skip-soft']],
+    ['dark', '.dark', ['--sl-accent-ink', '--sl-accent-soft']],
+  ])('keeps %s ink legible on its soft ground (%s)', (_theme, selector, [ink, soft]) => {
+    const block = tokenBlock(css, selector);
+    expect(contrast(token(block, ink!), token(block, soft!))).toBeGreaterThanOrEqual(
+      MIN_STATUS_RATIO,
+    );
+  });
+
+  it('repaints the dark soft grounds instead of reusing one placeholder value', () => {
+    const dark = tokenBlock(css, '.dark');
+    expect(token(dark, '--sl-danger-soft')).toBe('#2c1518');
+    expect(token(dark, '--sl-warning-soft')).toBe('#2a1f10');
+    expect(token(dark, '--sl-success-soft')).toBe('#0d261a');
+  });
+});
+
+describe('solid danger button', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps white on the %s solid danger fill at or above 4.5:1', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(contrast('#ffffff', token(block, '--sl-danger-solid'))).toBeGreaterThanOrEqual(
+      MIN_STATUS_RATIO,
+    );
+  });
+
+  it('keeps the light warning ink at the design value that clears AA', () => {
+    const light = tokenBlock(css, ':root');
+    // #a65900 measured 4.02:1 on #ffdcc3 — the one P1 the dynamic UX audit found. The
+    // design's own ink for that pill (#6e3900) is 7.24:1, and it is also legible on white
+    // for the failure copy that shares the token.
+    expect(token(light, '--sl-warning-ink')).toBe('#6e3900');
+    expect(contrast('#6e3900', '#ffffff')).toBeGreaterThanOrEqual(MIN_STATUS_RATIO);
+  });
+
+  it('maps the new card tokens into Tailwind theme variables', () => {
+    const theme = tokenBlock(css, '@theme inline');
+    for (const name of [
+      '--color-border-step: var(--sl-border-step);',
+      '--color-success-soft: var(--sl-success-soft);',
+      '--color-warning-ink: var(--sl-warning-ink);',
+      '--color-danger-ink: var(--sl-danger-ink);',
+      '--color-danger-solid: var(--sl-danger-solid);',
+      '--color-skip-ink: var(--sl-skip-ink);',
+    ]) {
+      expect(theme).toContain(name);
+    }
+  });
+});
+
+/**
+ * A white label on a plain danger fill is the combination the audit measured at 3.76:1 in
+ * the dark theme. The solid token exists for exactly that pairing (`--sl-danger-solid`), so
+ * the components must never reach for `bg-danger` with white text again.
+ */
+describe('danger fill button classes', () => {
+  const sources = [
+    './App.tsx',
+    './shell/DeliverablesOverlay.tsx',
+    './shell/StepInspector.tsx',
+    './shell/ImageReviewModal.tsx',
+    './shell/RunGateDialog.tsx',
+    './shell/DiffAndDraft.tsx',
+    './shell/TextReviewModal.tsx',
+    './shell/SkillDrawer.tsx',
+    './shell/EmptyWorkbench.tsx',
+    './shell/FileReviewModal.tsx',
+    './shell/EdgeWarningPanel.tsx',
+    './shell/SettingsDialog.tsx',
+    './shell/WorkflowAgentPanelBody.tsx',
+    '../../../packages/ui-canvas/src/StepCard.tsx',
+    '../../../packages/ui-canvas/src/ArtifactCard.tsx',
+  ];
+
+  it('never pairs a plain bg-danger with a white label', () => {
+    for (const source of sources) {
+      const text = readFileSync(new URL(source, import.meta.url), 'utf8');
+      const offenders = text
+        .split('\n')
+        .filter((line) => /bg-danger(?![\w-])/.test(line) && line.includes('text-white'));
+      expect(offenders, source).toEqual([]);
+    }
+  });
+
+  it('paints the solid danger fill for the retry buttons', () => {
+    for (const source of [
+      '../../../packages/ui-canvas/src/StepCard.tsx',
+      '../../../packages/ui-canvas/src/ArtifactCard.tsx',
+    ]) {
+      const text = readFileSync(new URL(source, import.meta.url), 'utf8');
+      const solid = text
+        .split('\n')
+        .filter((line) => line.includes('bg-danger-solid') && line.includes('text-white'));
+      expect(solid.length, source).toBeGreaterThan(0);
     }
   });
 });

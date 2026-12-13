@@ -13,9 +13,54 @@ import type { ArtifactPreviewView } from './artifact-preview.js';
 import { describeSkipReason } from './run-state.js';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { ArtifactFlowData, ArtifactFlowNode } from './graph-to-flow.js';
+import type { LodTier } from './lod.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
 import { describeRunError } from './error-text.js';
+import { isImeComposing } from './chat-input.js';
+import { stopControlClick } from './card-events.js';
+import { CardIcon } from './icons.js';
+import type { CardIconName } from './icons.js';
+
+/**
+ * The clamp class per preview height. Literal class names, because Tailwind only emits the
+ * utilities it can see in the source — a template like `line-clamp-${n}` produces nothing.
+ */
+const TEXT_CLAMP: Record<number, string> = {
+  2: 'line-clamp-2',
+  3: 'line-clamp-3',
+  4: 'line-clamp-4',
+  6: 'line-clamp-6',
+};
+
+/**
+ * How much text the preview request keeps. The card clamps to `previewLines(lod)` with CSS,
+ * and a head that was already cut to the clamp could never report that it overflowed.
+ */
+const PREVIEW_TEXT_LINES = 12;
+
+/** The preview height the design gives each zoom tier. */
+function previewLines(lod: LodTier): number {
+  if (lod === 'overview') return 2;
+  if (lod === 'detail') return 6;
+  return 4;
+}
+
+/**
+ * How the card's format chip names each kind: what the artifact *reads like*, not the
+ * internal media kind. A markdown artifact is a 文档 to the reader; the node-creator still
+ * calls the kind Markdown, because there the operator is choosing a format rather than
+ * reading one.
+ */
+const FORMAT_LABEL: Record<MediaKind, string> = {
+  markdown: '文档',
+  text: '文本',
+  json: 'JSON',
+  image: '图片',
+  audio: '音频',
+  video: '视频',
+  bundle: '文件包',
+};
 
 /**
  * An artifact, drawn as a card whose body *is* the artifact.
@@ -23,14 +68,20 @@ import { describeRunError } from './error-text.js';
  * Two things the design fixes and this component must not drift from:
  *
  * 1. The card is the *white* half of the bipartite pair — a plain surface with a hairline
- *    border and a 4px radius, against the step card's grey badge shape with an 8px radius.
+ *    border and an 8px radius, against the step card's grey badge shape with a 12px radius.
  *    That contrast is the whole visual grammar of "data versus work".
- * 2. The role label in the head is Chinese and carries no English technical shorthand. The
- *    format and the provenance ("cache hit", "hand-edited") sit below the body, where they
- *    read as annotations on the content rather than as status of the node.
+ * 2. The role label is Chinese, and only a *special* role gets one. A middle artifact of a
+ *    pipeline is just an artifact; stamping every card with a role badge turned the canvas
+ *    into a wall of pills that all said nothing.
+ *
+ * The body is a reading of the artifact — three wrapped lines of prose, three JSON keys, a
+ * 16:10 frame — never a one-line truncation: a truncated Chinese sentence tells the
+ * operator nothing about whether the step produced what they asked for.
  */
 
-function statusOf(state: string): 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' {
+type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad';
+
+function statusOf(state: string): Status {
   switch (state) {
     case 'running':
       return 'busy';
@@ -46,29 +97,21 @@ function statusOf(state: string): 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' {
   }
 }
 
-/** Status dot, as the design draws it: one dot, four meanings, never a word. */
-const DOT_CLASS: Record<ReturnType<typeof statusOf>, string> = {
-  idle: 'bg-text-muted',
-  busy: 'bg-accent animate-pulse',
-  waiting: 'bg-warning animate-pulse',
-  ok: 'bg-success',
-  bad: 'bg-danger',
-};
-
 export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
-  const { id, data } = props;
+  const { id, data, selected } = props;
   const runtime = useCanvasRuntime();
-  const { runId, lod, runtimes, previews, previewErrors, onLoadPreview } = runtime;
+  const { runId, lod, runtimes, previews, previewErrors, streams, onLoadPreview } = runtime;
   const node = runtimes[id];
+  const stream = streams[id];
   const preview = previews[id];
-  const [editingType, setEditingType] = useState(false);
+  const [switchingType, setSwitchingType] = useState(false);
 
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
   const attempt = node?.attempt ?? 0;
   /*
-   * A *branch loser* is folded away, as the design draws it: a muted card whose header
-   * still names it ("方案 B · 已剪枝") and whose one action is "展开找回".
+   * A *branch loser* is folded away, as the design draws it: a muted capsule whose title
+   * still names it ("备选视觉方案 B") and whose one action is "展开".
    *
    * Only a rejected candidate folds. The other two skip reasons must not: `not_reachable`
    * means "outside this run's scope" (a single-node re-run leaves every other card there),
@@ -80,9 +123,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
    * `branch_select`: "where did the option I did not pick go?". Deleting it made the graph
    * look like the branch never existed.
    */
-  // A rejected branch candidate keeps its artifact — it had to exist for the operator to
-  // compare — so unlike a pruned node it is not `skipped`. It still has to fold away, or
-  // the canvas keeps showing two "live" covers when only one was chosen.
   const foldedReason =
     node?.branchOutcome === 'rejected' ||
     (state === 'skipped' &&
@@ -124,9 +164,22 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           preview,
           previewError: previewErrors[id],
         }),
-        textLines: lod === 'detail' ? 12 : lod === 'standard' ? 5 : 2,
+        // A generous head, not the LOD's line count: the card clamps with CSS so it can
+        // tell whether the text actually overflows (and only then fade its last line).
+        textLines: PREVIEW_TEXT_LINES,
+        fromCache: stream?.fromCache === true,
       }),
-    [data.media, node?.artifact, node?.artifactUrl, preview, previewErrors, id, wantsPreview, lod],
+    [
+      data.media,
+      node?.artifact,
+      node?.artifactUrl,
+      preview,
+      previewErrors,
+      id,
+      wantsPreview,
+      lod,
+      stream?.fromCache,
+    ],
   );
 
   const decide = useCallback(
@@ -142,6 +195,34 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     [id, keyFor, runtime],
   );
 
+  /*
+   * The type switcher closes on an outside press or Escape. It is a popover rather than a
+   * section of the card, so nothing else dismisses it — and a switcher left open over the
+   * canvas would swallow the next click that was meant for the card underneath.
+   */
+  const switcherRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!switchingType) return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (switcherRef.current?.contains(target) === true) return;
+      // The floating bar's 切换类型 is the same switch but lives outside this subtree, so it
+      // is recognised by its marker rather than by ancestry.
+      if (target.closest('[data-type-switcher-trigger]') !== null) return;
+      setSwitchingType(false);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setSwitchingType(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [switchingType]);
+
   const applyType = useCallback(
     (patch: Partial<DataTypeSpec>) => {
       const next: DataTypeSpec = {
@@ -152,7 +233,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         ...patch,
       };
       runtime.onEditArtifactType(id, next);
-      setEditingType(false);
+      setSwitchingType(false);
     },
     [data, id, runtime],
   );
@@ -169,68 +250,81 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
   /*
    * The border carries the run state, and only one thing at a time: a card that is both
-   * failed and type-incompatible must not paint two outlines. State wins, because it is what
-   * the operator can act on right now; the type problem is already drawn on the edge.
+   * failed and type-incompatible must not paint two outlines. Selection outranks state —
+   * it is what the operator just did — and state outranks the type problem, which the edge
+   * already draws in full.
    */
-  const borderClass =
-    status === 'bad'
-      ? 'border-danger'
-      : status === 'waiting'
-        ? 'border-2 border-warning ring-2 ring-warning/15'
-        : status === 'busy'
-          ? 'border-2 border-accent ring-2 ring-accent/15'
-          : data.typeState === 'incompatible'
-            ? 'border-danger'
-            : data.typeState === 'warning'
-              ? 'border-warning'
-              : 'border-border';
+  const surface = selected
+    ? 'border-2 border-accent ring-4 ring-accent/15'
+    : isWaiting
+      ? 'border-2 border-warning ring-4 ring-warning/15'
+      : status === 'bad'
+        ? 'border border-danger/50'
+        : data.typeState === 'incompatible'
+          ? 'border border-danger/60'
+          : data.typeState === 'warning'
+            ? 'border border-warning/60'
+            : 'border border-border';
 
   if (foldedReason && !expandedPruned) {
     return (
       <article
-        className="relative w-[200px] rounded-lg border border-dashed border-text-muted bg-surface-sunken/60 opacity-70"
+        className="group relative w-[256px] rounded-full border border-dashed border-border-step bg-surface-sunken/70 px-3 py-1.5"
         data-node-id={id}
         data-node-kind="artifact"
         data-lod={lod}
         data-pruned="true"
-        aria-label={`${data.label} — 已剪枝`}
+        aria-label={`${data.label} — 已跳过`}
+        onClick={stopControlClick}
       >
         <Handle
           type="target"
           position={Position.Left}
-          className="!h-3 !w-3 !rounded-full !border-2 !border-outline !bg-surface"
+          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
         />
         <Handle
           type="source"
           position={Position.Right}
-          className="!h-3 !w-3 !rounded-full !border-2 !border-outline !bg-surface"
+          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
         />
-        <div className="flex items-center justify-between gap-space-sm p-space-sm">
-          <div className="min-w-0">
-            <div className="truncate font-title-md text-title-md text-text-secondary" title={data.label}>
-              {data.label} · 已剪枝
-            </div>
-            <div className="truncate font-body-sm text-body-sm text-text-muted">
-              {node?.skipReason === undefined ? '已剪枝 · 落选分支' : describeSkipReason(node.skipReason)}
-            </div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <CardIcon name="call_split" size={14} className="shrink-0 text-skip-ink" />
+            <span
+              className="truncate font-body-sm text-body-sm text-skip-ink"
+              title={data.label}
+            >
+              {data.label}
+            </span>
           </div>
-          <button
-            type="button"
-            className="nodrag nopan h-6 shrink-0 rounded border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-            onClick={() => setExpandedPruned(true)}
-          >
-            展开找回
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="rounded-[4px] bg-skip-soft px-1.5 py-0.5 font-label-sm text-label-sm text-skip-ink">
+              已跳过
+            </span>
+            <button
+              type="button"
+              className="nodrag nopan font-label-sm text-label-sm text-accent hover:underline"
+              onClick={() => setExpandedPruned(true)}
+            >
+              展开
+            </button>
+          </div>
         </div>
       </article>
     );
   }
 
+  const canDownload = view.downloadUrl !== undefined;
+  const floatingBarVisible = selected
+    ? 'opacity-100'
+    : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
+  const mediaBadge = mediaCornerBadge(data);
+
   return (
     <article
       className={[
-        'relative w-[200px] rounded-lg border bg-card-artifact floating-shadow',
-        borderClass,
+        'group relative w-[276px] rounded-[8px] bg-card-artifact',
+        surface,
         data.ghost ? 'border-dashed opacity-40' : '',
       ]
         .filter((name) => name.length > 0)
@@ -240,102 +334,150 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       data-lod={lod}
       data-type-state={data.typeState}
       aria-label={`${data.label} — ${MEDIA_LABEL[data.media]}`}
+      onClick={stopControlClick}
     >
       <Handle
         type="target"
         position={Position.Left}
-        className="!h-3 !w-3 !rounded-full !border-2 !border-success !bg-surface"
-      />
-      <Handle
-        type="source"
-        position={Position.Right}
-        className="!h-3 !w-3 !rounded-full !border-2 !border-success !bg-surface"
+        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
       />
 
-      <header className="flex h-8 items-center justify-between gap-1 rounded-t-lg border-b border-border/60 bg-surface-sunken/40 px-space-sm">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className={`h-2 w-2 shrink-0 rounded-full ${DOT_CLASS[status]}`} aria-hidden="true" />
-          <span className="line-clamp-2 break-words font-title-md text-title-md text-text-primary" title={data.label}>
-            {data.label}
-          </span>
+      {/*
+       * The floating action bar, hidden until the card is hovered or selected.
+       *
+       * `bottom-full` + `pb-2` keeps the bar and the card inside one element subtree, so the
+       * pointer crossing the gap never leaves `group-hover` and the bar cannot vanish from
+       * under the cursor on the way to a button.
+       */}
+      {lod === 'overview' ? null : (
+        <div
+          className={`nodrag nopan absolute bottom-full left-0 z-20 pb-2 transition-opacity ${floatingBarVisible}`}
+        >
+          <div className="floating-shadow flex items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
+            {data.entry ? null : (
+              <>
+                <FloatingAction
+                  icon="open_in_full"
+                  label="全屏审校"
+                  onClick={() => runtime.onOpenReview(id)}
+                />
+                <FloatingDivider />
+              </>
+            )}
+            <FloatingAction
+              icon="download"
+              label="下载"
+              disabled={!canDownload}
+              onClick={() => openArtifactDownload(view.downloadUrl)}
+            />
+            <FloatingDivider />
+            <FloatingAction
+              icon="swap_horiz"
+              label="切换类型"
+              onClick={() => setSwitchingType((open) => !open)}
+            />
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {data.typeState === 'warning' || data.typeState === 'incompatible' ? (
+      )}
+
+      <div className="px-3 pb-3 pt-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {role === null ? null : (
+              <span
+                className={`inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${rolePillClass(role)}`}
+              >
+                {roleIcon(role) === null ? (
+                  <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+                ) : (
+                  <CardIcon name={roleIcon(role) as CardIconName} size={13} />
+                )}
+                {role}
+              </span>
+            )}
+            {data.typeState === 'valid' ? null : (
+              <button
+                type="button"
+                className={`nodrag nopan inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${
+                  data.typeState === 'incompatible'
+                    ? 'border-danger/30 bg-danger-soft text-danger-ink'
+                    : 'border-warning/40 bg-warning-soft text-warning-ink'
+                }`}
+                title={data.typeState === 'incompatible' ? '类型不匹配，查看修复方式' : '字段需核对，查看差异'}
+                onClick={() => runtime.onOpenEdgeWarning?.(id)}
+              >
+                <CardIcon name="warning" size={13} />
+                {data.typeState === 'incompatible' ? '不匹配' : '告警'}
+              </button>
+            )}
+          </div>
+          <div className="relative shrink-0" ref={switcherRef}>
             <button
               type="button"
-              className="nodrag nopan flex h-5 items-center gap-0.5 rounded border border-warning/50 bg-warning/10 px-1 font-label-sm text-label-sm text-warning"
-              title={data.typeState === 'incompatible' ? '类型不匹配' : '字段需核对'}
-              onClick={() => runtime.onOpenEdgeWarning?.(id)}
+              data-type-switcher-trigger="true"
+              aria-expanded={switchingType}
+              className="nodrag nopan rounded-[4px] border border-border-step bg-surface-sunken px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary hover:text-accent"
+              title="切换产物类型"
+              onClick={() => setSwitchingType((open) => !open)}
             >
-              <svg viewBox="0 -960 960 960" width={11} height={11} aria-hidden="true" className="fill-current">
-                <path d="M480-280q17 0 28.5-11.5T520-320q0-17-11.5-28.5T480-360q-17 0-28.5 11.5T440-320q0 17 11.5 28.5T480-280Zm-40-160h80v-240h-80v240Zm40 360q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z" />
-              </svg>
-              <span>{data.typeState === 'incompatible' ? '不匹配' : '告警'}</span>
+              {FORMAT_LABEL[data.media]}
+              {data.cardinality === 'list' ? ' · 多份' : ''}
             </button>
-          ) : null}
-          {role === null ? null : (
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent-ink">
-              {role}
-            </span>
-          )}
+            {switchingType ? (
+              <TypeSwitcher
+                media={data.media}
+                cardinality={data.cardinality}
+                onApply={applyType}
+              />
+            ) : null}
+          </div>
         </div>
-      </header>
 
-      <div className="flex flex-wrap items-center gap-1 px-space-sm pt-space-sm">
-        <button
-          type="button"
-          className="nodrag nopan cursor-pointer text-body-sm font-body-sm text-text-secondary hover:text-accent"
-          onClick={() => setEditingType((open) => !open)}
-          title="修改产物类型（写时派生）"
+        <h3
+          className={`mt-1.5 break-words font-title-md text-title-md leading-snug text-text-primary ${
+            lod === 'overview' ? 'line-clamp-1' : 'line-clamp-2'
+          }`}
+          title={data.label}
         >
-          {MEDIA_LABEL[data.media]}
-          {data.cardinality === 'list' ? ' · 多份' : ''}
-        </button>
-        {editingType ? (
-          <span className="nodrag nopan flex items-center gap-1">
-            <select
-              aria-label="产物格式"
-              className="h-6 rounded border border-border bg-surface-raised px-1 text-label-sm"
-              value={data.media}
-              onChange={(event) => applyType({ media: event.target.value as MediaKind })}
-            >
-              {MEDIA_OPTIONS.map((media) => (
-                <option key={media} value={media}>
-                  {MEDIA_LABEL[media]}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="产物数量"
-              className="h-6 rounded border border-border bg-surface-raised px-1 text-label-sm"
-              value={data.cardinality}
-              onChange={(event) =>
-                applyType({ cardinality: event.target.value as DataTypeSpec['cardinality'] })
-              }
-            >
-              <option value="single">单份</option>
-              <option value="list">多份</option>
-            </select>
-          </span>
-        ) : null}
-      </div>
+          {data.label}
+        </h3>
 
-      <div className="space-y-space-sm p-space-sm">
-        {data.entry ? (
-          <SourceInputField id={id} data={data} runtime={runtime} />
-        ) : (
-          <ArtifactBody view={view} label={data.label} onRetry={() => onLoadPreview(id)} />
+        {data.typeState === 'valid' || lod === 'overview' ? null : (
+          <p
+            className={`mt-1.5 font-body-sm text-body-sm leading-snug ${
+              data.typeState === 'incompatible' ? 'text-danger-ink' : 'text-warning-ink'
+            }`}
+          >
+            {data.typeState === 'incompatible'
+              ? '上游输出的字段类型与这个产物不兼容，点上方「不匹配」查看修复方式。'
+              : '上游输出的字段需要核对，点上方「告警」查看差异。'}
+          </p>
         )}
 
-        {isWaiting ? (
-          <div className="nodrag nopan space-y-1.5">
+        <div className="mt-2">
+          {data.entry ? (
+            <SourceInputField id={id} data={data} runtime={runtime} lod={lod} />
+          ) : (
+            <ArtifactBody
+              view={view}
+              label={data.label}
+              badge={mediaBadge}
+              lines={previewLines(lod)}
+              onRetry={() => onLoadPreview(id)}
+              {...(lod === 'overview' ? {} : { onOpen: () => runtime.onOpenReview(id) })}
+            />
+          )}
+        </div>
+
+        {isWaiting && lod !== 'overview' ? (
+          <div className="nodrag nopan mt-2 space-y-1.5">
             {node?.branchCandidates !== undefined && node.branchCandidates.length > 0 ? (
               <div className="flex flex-wrap gap-1">
                 {node.branchCandidates.map((candidate) => (
                   <button
                     key={candidate}
                     type="button"
-                    className="h-6 flex-1 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                    className="h-7 flex-1 rounded-[4px] border border-border-step bg-surface-sunken font-label-sm text-label-sm text-text-primary hover:bg-card-artifact"
                     onClick={() => decide('branch_select', candidate)}
                   >
                     选此方案
@@ -343,77 +485,66 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 ))}
               </div>
             ) : null}
-            <div className="grid grid-cols-2 gap-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className="h-6 rounded bg-accent-solid text-label-sm text-white hover:bg-accent-solid-hover"
+                className="h-7 flex-1 rounded-[4px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
                 onClick={() => decide('approve')}
               >
                 采纳放行
               </button>
+              {/*
+                * Its readable name is its visible label. It used to carry
+                * `aria-label="全屏审校"` to match the floating bar's button, which gave the
+                * card two controls with one accessible name — a strict-mode locator
+                * conflict, and a name that did not match the text a sighted operator reads.
+                */}
               <button
                 type="button"
-                className="h-6 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                className="h-7 rounded-[4px] border border-border-step bg-card-artifact px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
                 onClick={() => runtime.onOpenReview(id)}
               >
-                全屏审校
+                审校
               </button>
               <button
                 type="button"
-                className="h-6 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
+                className="h-7 rounded-[4px] border border-border-step bg-card-artifact px-2.5 font-label-md text-label-md text-danger-ink hover:bg-danger-soft"
                 onClick={() => decide('reject', undefined, '请重做这一版')}
               >
-                驳回重跑
-              </button>
-              <button
-                type="button"
-                className="h-6 rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
-                disabled={view.downloadUrl === undefined}
-                onClick={() => {
-                  if (view.downloadUrl !== undefined) globalThis.open(view.downloadUrl, '_blank');
-                }}
-              >
-                下载
+                驳回
               </button>
             </div>
           </div>
         ) : null}
 
-        {!isWaiting && status === 'ok' ? (
-          <div className="nodrag nopan">
-            <button
-              type="button"
-              className="h-6 w-full rounded border border-border bg-surface-raised text-label-sm text-text-primary hover:bg-surface-sunken"
-              onClick={() => runtime.onOpenReview(id)}
-            >
-              审校
-            </button>
-          </div>
-        ) : null}
-
-        {status === 'bad' && node?.error !== undefined ? (
-          <div className="rounded bg-danger-soft/60 px-1.5 py-1 font-body-sm text-body-sm leading-snug text-danger">
-            {describeRunError(node.error)}
-          </div>
-        ) : null}
-
         {status === 'bad' ? (
-          <button
-            type="button"
-            className="nodrag nopan flex h-6 w-full items-center justify-center gap-1 rounded bg-danger text-label-sm text-white hover:opacity-90"
-            onClick={() => runtime.onRerun(id, 'single')}
-          >
-            重试
-          </button>
+          <div className="mt-2 space-y-1.5">
+            <p className="rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
+              {node?.error === undefined ? '这个产物没有生成成功' : describeRunError(node.error)}
+            </p>
+            {lod === 'overview' ? null : (
+              <button
+                type="button"
+                className="nodrag nopan flex h-7 w-full items-center justify-center gap-1 rounded-[4px] bg-danger-solid font-label-md text-label-md text-white hover:opacity-90"
+                onClick={() => runtime.onRerun(id, 'single')}
+              >
+                <CardIcon name="refresh" size={14} />
+                重试
+              </button>
+            )}
+          </div>
         ) : null}
 
         {foldedReason ? (
-          <div className="nodrag nopan rounded border border-dashed border-text-muted px-1.5 py-1 font-body-sm text-body-sm text-text-muted">
+          <div className="nodrag nopan mt-2 rounded-[4px] border border-dashed border-border-step px-2 py-1 font-body-sm text-body-sm text-skip-ink">
             <div className="flex items-center justify-between gap-1">
-              <span>已剪枝{node?.skipReason === undefined ? '' : `：${describeSkipReason(node.skipReason)}`}</span>
+              <span>
+                已跳过
+                {node?.skipReason === undefined ? '' : `：${describeSkipReason(node.skipReason)}`}
+              </span>
               <button
                 type="button"
-                className="shrink-0 rounded border border-border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+                className="shrink-0 rounded-[4px] border border-border-step bg-card-artifact px-1.5 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
                 onClick={() => setExpandedPruned(false)}
               >
                 收起
@@ -422,21 +553,149 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           </div>
         ) : null}
 
-        {manual ? (
-          <div className="flex items-center justify-end">
-            <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
+        {lod === 'overview' ? null : manual ? (
+          <div className="mt-1.5 flex items-center justify-end">
+            <span className="rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
               手动改稿
             </span>
           </div>
         ) : view.fromCache ? (
-          <div className="flex items-center justify-end">
-            <span className="rounded border border-dashed border-text-muted px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
-              缓存命中
-            </span>
+          <div className="mt-1.5 flex items-center justify-end gap-1 text-success-ink">
+            <CardIcon name="bolt" size={13} />
+            <span className="font-mono-sm text-mono-sm">缓存命中</span>
           </div>
         ) : null}
       </div>
+
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
+      />
     </article>
+  );
+}
+
+/** The role badge's ground and ink: a special role is the only thing allowed to be loud. */
+function rolePillClass(role: string): string {
+  if (role === '入口') return 'border-accent/30 bg-accent-soft text-accent-ink';
+  if (role === '交付物') return 'border-success/30 bg-success-soft text-success-ink';
+  return 'border-warning/30 bg-warning-soft text-warning-ink';
+}
+
+function roleIcon(role: string): CardIconName | null {
+  if (role === '入口') return 'login';
+  if (role === '交付物') return 'inventory_2';
+  // 待拍板 is a state, not a kind of artifact: a dot says "look here" without naming a
+  // category the card does not have.
+  return null;
+}
+
+/**
+ * The corner stamp on a media frame: the source aspect ratio and whether there is more than
+ * one image. Both are things the operator cannot read off a cropped `object-cover` frame,
+ * and neither is worth a line of its own.
+ */
+function mediaCornerBadge(data: ArtifactFlowData): string | null {
+  const parts = [
+    data.aspectRatio === undefined ? null : `原图 ${data.aspectRatio}`,
+    data.cardinality === 'list' ? '多份' : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length === 0 ? null : parts.join(' · ');
+}
+
+/**
+ * Open an artifact download in a new tab, without handing it the opener.
+ *
+ * The URL is a server-signed path today, but it arrives through the run view and the card
+ * must not be the place where a `javascript:` or `data:` URL gets executed: only an
+ * http(s) URL or a same-origin path is opened, and the new tab never gets `window.opener`.
+ */
+function openArtifactDownload(url: string | undefined): void {
+  if (url === undefined) return;
+  const allowed = url.startsWith('/') || /^https?:\/\//iu.test(url);
+  if (!allowed) return;
+  globalThis.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function FloatingAction(props: {
+  icon: CardIconName;
+  label: string;
+  disabled?: boolean;
+  onClick(): void;
+}) {
+  const { icon, label, disabled = false, onClick } = props;
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      className="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+      onClick={onClick}
+    >
+      <CardIcon name={icon} size={13} />
+      {label}
+    </button>
+  );
+}
+
+function FloatingDivider() {
+  return <span className="h-3 w-px bg-border-step" aria-hidden="true" />;
+}
+
+/**
+ * The media/cardinality switcher, as a popover rather than a permanently open `<select>`.
+ *
+ * A select inside every card put a form control on the canvas and let one click rewrite an
+ * artifact's type from a control that looked like a label. The switcher keeps the same edit
+ * and the same mutation, but it is behind a deliberate click and it closes again.
+ */
+function TypeSwitcher(props: {
+  media: MediaKind;
+  cardinality: DataTypeSpec['cardinality'];
+  onApply(patch: Partial<DataTypeSpec>): void;
+}) {
+  const { media, cardinality, onApply } = props;
+  return (
+    <div
+      className="floating-shadow nodrag nopan absolute right-0 top-full z-30 mt-1 w-[220px] space-y-1.5 rounded-[4px] border border-border-step bg-surface p-1.5"
+      role="group"
+      aria-label="产物类型"
+    >
+      <div className="flex flex-wrap gap-1">
+        {MEDIA_OPTIONS.map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={option === media}
+            className={`rounded-[4px] px-1.5 py-0.5 font-label-sm text-label-sm ${
+              option === media
+                ? 'bg-accent-soft text-accent-ink'
+                : 'bg-card-artifact text-text-secondary hover:text-text-primary'
+            }`}
+            onClick={() => onApply({ media: option })}
+          >
+            {FORMAT_LABEL[option]}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-1">
+        {(['single', 'list'] as const).map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={option === cardinality}
+            className={`rounded-[4px] px-1.5 py-0.5 font-label-sm text-label-sm ${
+              option === cardinality
+                ? 'bg-accent-soft text-accent-ink'
+                : 'bg-card-artifact text-text-secondary hover:text-text-primary'
+            }`}
+            onClick={() => onApply({ cardinality: option })}
+          >
+            {option === 'single' ? '单份' : '多份'}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -447,17 +706,33 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
  * JSON shows its keys, an image is the image, a video is its first frame with a play badge,
  * audio is a player, and a PDF is an attachment row with its size. The design draws each of
  * these, so an unrendered kind would be a visible gap rather than a graceful degradation.
+ *
+ * `onOpen` makes the reading itself the way into the full-screen review: the body is what
+ * the operator is looking at, so it is what they click to look closer.
  */
 function ArtifactBody(props: {
   view: ArtifactPreviewView;
   label: string;
+  /** The media frame's corner stamp: source ratio and whether there is more than one. */
+  badge: string | null;
+  /** How many lines of prose this zoom tier shows. */
+  lines: number;
   onRetry(): void;
+  onOpen?(): void;
 }) {
-  const { view, label, onRetry } = props;
+  const { view, label, badge, lines, onRetry, onOpen } = props;
+  const openProps =
+    onOpen === undefined
+      ? {}
+      : {
+          onClick: onOpen,
+          title: '打开全屏审校',
+          className: 'nodrag nopan cursor-pointer',
+        };
 
   if (view.loading) {
     return (
-      <div className="flex h-10 items-center justify-center rounded-lg border border-border/60 bg-surface-sunken/70 font-body-sm text-body-sm text-text-secondary">
+      <div className="flex h-10 items-center justify-center rounded-[4px] border border-border-step/60 bg-surface-sunken font-body-sm text-body-sm text-text-secondary">
         读取中…
       </div>
     );
@@ -465,12 +740,15 @@ function ArtifactBody(props: {
 
   if (view.error !== undefined) {
     return (
-      <div className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger">
+      <div className="rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
         <p>{describeRunError(view.error)}</p>
         <button
           type="button"
-          className="nodrag nopan mt-1 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
-          onClick={onRetry}
+          className="nodrag nopan mt-1 h-6 rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
+          onClick={(event) => {
+            event.stopPropagation();
+            onRetry();
+          }}
         >
           重试
         </button>
@@ -480,21 +758,35 @@ function ArtifactBody(props: {
 
   switch (view.kind) {
     case 'image':
-      return <ImageArtifactBody view={view} label={label} />;
+      return (
+        <ImageArtifactBody
+          view={view}
+          label={label}
+          badge={badge}
+          onRetry={onRetry}
+          {...openProps}
+        />
+      );
     case 'video':
       return (
-        <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-border bg-surface-sunken">
+        <div
+          className={`relative aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken ${
+            openProps.className ?? ''
+          }`}
+          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
+        >
           {view.mediaUrl === undefined ? null : (
             <video className="h-full w-full object-cover" src={view.mediaUrl} muted playsInline />
           )}
           <span className="absolute inset-0 flex items-center justify-center text-2xl text-white/80">
             ▶
           </span>
+          <MediaBadge text={badge} />
         </div>
       );
     case 'audio':
       return (
-        <div className="rounded-lg border border-border bg-surface-sunken px-2 py-1.5">
+        <div className="rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1.5">
           {view.mediaUrl === undefined ? null : (
             <audio className="w-full" src={view.mediaUrl} controls />
           )}
@@ -502,39 +794,95 @@ function ArtifactBody(props: {
       );
     case 'file':
       return (
-        <div className="flex items-center gap-1.5 rounded-lg border border-border/60 bg-surface-sunken/60 px-2 py-1 font-label-sm text-label-sm text-text-primary">
-          <span className="shrink-0 font-mono-sm text-mono-sm text-danger">PDF</span>
+        <div className="flex items-center gap-1.5 rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1 font-label-sm text-label-sm text-text-primary">
+          <CardIcon name="description" size={14} className="shrink-0 text-accent" />
           <span className="truncate">{view.fileName ?? label}</span>
-          <span className="shrink-0 text-text-secondary">{view.sizeLabel}</span>
+          <span className="shrink-0 font-mono-sm text-mono-sm text-text-secondary">
+            {view.sizeLabel}
+          </span>
         </div>
       );
     case 'json':
       return (
-        <div className="space-y-0.5 rounded-lg border border-border/50 bg-surface-sunken/70 p-space-sm font-body-sm text-body-sm">
-          {(view.jsonFields ?? []).map((field) => (
-            <div key={field.key} className="flex gap-1">
-              <span className="shrink-0 text-text-secondary">{field.key}：</span>
-              <span className="truncate text-text-primary">{field.value}</span>
-            </div>
-          ))}
-          {(view.lines ?? []).map((line, index) => (
-            <p key={`${String(index)}-${line}`} className="truncate">
-              {line}
-            </p>
-          ))}
+        <div
+          className={`space-y-1 rounded-[4px] border border-border-step/50 bg-surface-sunken p-2 font-mono-sm text-mono-sm ${
+            openProps.className ?? ''
+          }`}
+          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
+        >
+          {(view.jsonFields ?? []).length === 0
+            ? (view.lines ?? []).slice(0, 3).map((line, index) => (
+                <p key={`${String(index)}-${line}`} className="truncate">
+                  {line}
+                </p>
+              ))
+            : (view.jsonFields ?? []).slice(0, 3).map((field, index) => (
+                <div
+                  key={field.key}
+                  className={`flex items-baseline justify-between gap-2 ${
+                    index === 0 ? '' : 'border-t border-border-step/40 pt-1'
+                  }`}
+                >
+                  <span className="shrink-0 text-text-secondary">{field.key}</span>
+                  <span className="min-w-0 truncate text-right text-text-primary">
+                    {field.value}
+                  </span>
+                </div>
+              ))}
         </div>
       );
     default:
       return (
-        <div className="rounded-lg border border-border/60 bg-surface-sunken/40 p-space-sm font-body-sm leading-relaxed text-text-primary">
-          {(view.lines ?? []).map((line, index) => (
-            <p key={`${String(index)}-${line}`} className="truncate">
-              {line}
-            </p>
-          ))}
+        <div
+          className={`rounded-[4px] bg-surface-sunken/60 p-2 font-body-sm text-body-sm leading-relaxed text-text-primary ${
+            openProps.className ?? ''
+          }`}
+          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
+        >
+          <TextPreview text={(view.lines ?? []).join('\n')} lines={lines} />
         </div>
       );
   }
+}
+
+/**
+ * A prose preview that fades only when there is more text than it shows.
+ *
+ * The height comes from a `line-clamp` class rather than from `lines × 18px`: a single long
+ * Chinese paragraph wraps into more visual lines than the string has newlines, so the old
+ * arithmetic both under- and over-counted. The fade is applied after measuring the element,
+ * because fading a three-line preview that fits in four lines made its last line look
+ * washed out for no reason.
+ */
+function TextPreview(props: { text: string; lines: number }) {
+  const { text, lines } = props;
+  // A span, not a paragraph: the entry card puts this preview inside its edit button, and
+  // a `<p>` inside a `<button>` is not valid content. `line-clamp-*` sets its own display,
+  // so the element is a block box either way.
+  const ref = useRef<HTMLSpanElement>(null);
+  const [overflowing, setOverflowing] = useState(false);
+
+  useEffect(() => {
+    const element = ref.current;
+    if (element === null) return;
+    const measure = (): void => setOverflowing(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [text, lines]);
+
+  return (
+    <span
+      ref={ref}
+      className={`overflow-hidden whitespace-pre-line break-words ${
+        TEXT_CLAMP[lines] ?? 'line-clamp-4'
+      } ${overflowing ? 'card-text-fade' : ''}`}
+    >
+      {text}
+    </span>
+  );
 }
 
 /**
@@ -543,9 +891,21 @@ function ArtifactBody(props: {
  * A signed storage URL can answer 404 or 500 long after the card first rendered (the row
  * behind it was replaced or deleted), and an `<img>` with no `onError` just stays broken.
  * The retry reuses the same URL plus a cache-busting parameter so the browser asks again.
+ *
+ * The frame is 16:10 and capped: the design's old 3:4 portrait column made one cover image
+ * three times as tall as the step that produced it and pushed every card below it off the
+ * screen.
  */
-function ImageArtifactBody(props: { view: ArtifactPreviewView; label: string }) {
-  const { view, label } = props;
+function ImageArtifactBody(props: {
+  view: ArtifactPreviewView;
+  label: string;
+  badge: string | null;
+  onRetry(): void;
+  onClick?(): void;
+  title?: string;
+  className?: string;
+}) {
+  const { view, label, badge, onRetry, onClick, title, className } = props;
   const [imageFailed, setImageFailed] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -556,20 +916,24 @@ function ImageArtifactBody(props: { view: ArtifactPreviewView; label: string }) 
 
   if (view.imageUrl === undefined) {
     return (
-      <div className="aspect-[3/4] w-full overflow-hidden rounded-lg border border-border bg-surface-sunken" />
+      <div className="aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken" />
     );
   }
 
   if (imageFailed) {
     return (
-      <div className="flex aspect-[3/4] w-full flex-col items-center justify-center gap-1.5 overflow-hidden rounded-lg border border-danger/40 bg-danger-soft/50 px-2 text-center">
-        <p className="font-body-sm text-body-sm leading-snug text-danger">图片加载失败，请重试</p>
+      <div className="flex aspect-[16/10] max-h-[156px] w-full flex-col items-center justify-center gap-1.5 overflow-hidden rounded-[4px] border border-danger/40 bg-danger-soft px-2 text-center">
+        <p className="font-body-sm text-body-sm leading-snug text-danger-ink">
+          图片加载失败，请重试
+        </p>
         <button
           type="button"
-          className="nodrag nopan h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
-          onClick={() => {
+          className="nodrag nopan h-6 rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
+          onClick={(event) => {
+            event.stopPropagation();
             setImageFailed(false);
             setRetryNonce((value) => value + 1);
+            onRetry();
           }}
         >
           重试
@@ -579,14 +943,36 @@ function ImageArtifactBody(props: { view: ArtifactPreviewView; label: string }) 
   }
 
   return (
-    <div className="aspect-[3/4] w-full overflow-hidden rounded-lg border border-border bg-surface-sunken">
+    <div
+      className={`relative aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken ${
+        className ?? ''
+      }`}
+      {...(onClick === undefined ? {} : { onClick, title })}
+    >
       <img
         alt={label}
         className="h-full w-full object-cover"
         src={withRetryParam(view.imageUrl, retryNonce)}
         onError={() => setImageFailed(true)}
       />
+      <MediaBadge text={badge} />
     </div>
+  );
+}
+
+/**
+ * The corner stamp on a media frame.
+ *
+ * Both halves are facts the crop destroys — the source ratio and the count — so the frame
+ * carries them, and nothing else on the card does. `bg-text-primary` inverts with the theme
+ * for free, which is what keeps the stamp legible on a photo in either mode.
+ */
+function MediaBadge(props: { text: string | null }) {
+  if (props.text === null) return null;
+  return (
+    <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-[4px] bg-text-primary/85 px-1.5 py-0.5 font-mono-sm text-mono-sm text-card-artifact backdrop-blur-sm">
+      {props.text}
+    </span>
   );
 }
 
@@ -598,18 +984,24 @@ function ImageArtifactBody(props: { view: ArtifactPreviewView; label: string }) 
  * ran on an empty brief, and the model answered `{"error": "no topic"}` while the canvas
  * showed a perfectly wired graph.
  *
- * Editing is committed on blur and on Enter rather than on each keystroke: every commit is a
- * graph mutation with its own revision and undo entry, so per-keystroke writes would bury
- * the undo stack under one entry per character.
+ * The editor is *behind* a click. A permanently open `<textarea>` made the entry card three
+ * times the height of every other card on the canvas, and the card is a card first: it shows
+ * what the run will start with, and clicking that preview opens the editor. Editing is
+ * committed on blur and on Enter rather than on each keystroke: every commit is a graph
+ * mutation with its own revision and undo entry, so per-keystroke writes would bury the undo
+ * stack under one entry per character.
  */
 function SourceInputField(props: {
   id: string;
   data: ArtifactFlowData;
   runtime: CanvasActions;
+  /** Zoom tier: the upload row is chrome, and chrome is not drawn at overview zoom. */
+  lod: LodTier;
 }) {
-  const { id, data, runtime } = props;
+  const { id, data, runtime, lod } = props;
   const stored = typeof data.sourceInput?.value === 'string' ? data.sourceInput.value : '';
   const [draft, setDraft] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   // The stored reference is a URI, so the card can only name the file. Showing it matters:
@@ -621,15 +1013,16 @@ function SourceInputField(props: {
 
   const commit = (next: string): void => {
     setDraft(null);
+    setEditing(false);
     if (next === stored) return;
     runtime.onEditSourceInput(id, { value: next });
   };
 
   return (
     <div
-      className={`nodrag nopan rounded-lg border ${
-        dragging ? 'border-accent bg-accent-soft/40' : 'border-border/60 bg-surface-sunken/50'
-      } px-2 py-1.5`}
+      className={`nodrag nopan rounded-[4px] border ${
+        dragging ? 'border-accent bg-accent-soft' : 'border-border-step bg-surface-sunken/50'
+      }`}
       onDragOver={(event) => {
         event.preventDefault();
         setDragging(true);
@@ -646,24 +1039,69 @@ function SourceInputField(props: {
       }}
       data-source-input="true"
     >
-      <textarea
-        className="h-14 w-full resize-none bg-transparent font-body-sm text-body-sm leading-snug text-text-primary outline-none placeholder:text-text-muted"
-        placeholder="写一句话，或把文件拖进来"
-        value={draft ?? stored}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={(event) => commit(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault();
-            commit(event.currentTarget.value);
-          }
-          if (event.key === 'Escape') setDraft(null);
-        }}
-      />
+      {editing ? (
+        <textarea
+          className="nowheel h-16 w-full resize-none rounded-[4px] bg-transparent px-2 py-1.5 font-body-sm text-body-sm leading-snug text-text-primary outline-none placeholder:text-text-muted"
+          placeholder="写一句话，或把文件拖进来"
+          value={draft ?? stored}
+          autoFocus
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={(event) => commit(event.target.value)}
+          onKeyDown={(event) => {
+            // `isImeComposing` keeps a Chinese/Japanese/Korean candidate pick from
+            // committing a half-typed brief: that Enter belongs to the IME, not to us.
+            if (event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) {
+              event.preventDefault();
+              commit(event.currentTarget.value);
+            }
+            if (event.key === 'Escape') {
+              // Escape belongs to this editor while it is open; letting it bubble closed the
+              // inspector (or the review modal) behind the card.
+              event.stopPropagation();
+              setDraft(null);
+              setEditing(false);
+            }
+          }}
+        />
+      ) : stored.trim().length === 0 && attachedName === undefined ? (
+        <button
+          type="button"
+          className={`flex w-full items-center justify-center gap-1 rounded-[4px] border border-dashed px-2 py-3 font-body-sm text-body-sm text-text-muted hover:text-text-secondary ${
+            dragging ? 'border-accent bg-accent-soft' : 'border-border-step'
+          }`}
+          onClick={() => setEditing(true)}
+        >
+          点击填写内容或拖入文件
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="block w-full px-2 py-1.5 text-left"
+          onClick={() => setEditing(true)}
+        >
+          {stored.trim().length === 0 ? null : (
+            <div className="font-body-sm text-body-sm leading-relaxed text-text-primary">
+              <TextPreview text={stored} lines={3} />
+            </div>
+          )}
+          {attachedName === undefined ? null : (
+            <span className="mt-1 flex items-center gap-1.5 rounded-[4px] border border-border-step/60 bg-card-artifact px-1.5 py-0.5">
+              <CardIcon name="description" size={14} className="shrink-0 text-accent" />
+              <span className="truncate font-mono-sm text-mono-sm text-text-secondary">
+                {attachedName}
+              </span>
+            </span>
+          )}
+        </button>
+      )}
 
-      <div className="mt-1 flex items-center justify-between gap-1 border-t border-border/40 pt-1">
+      <div
+        className={`flex items-center justify-between gap-1 border-t border-border-step/60 px-2 py-1 ${
+          lod === 'overview' ? 'hidden' : ''
+        }`}
+      >
         <span className="truncate font-label-sm text-label-sm text-text-muted">
-          {attachedName === undefined ? '拖拽或点击上传参考文件' : attachedName}
+          拖拽或点击上传参考文件
         </span>
         <input
           ref={fileInput}
@@ -678,11 +1116,9 @@ function SourceInputField(props: {
         <button
           type="button"
           onClick={() => fileInput.current?.click()}
-          className="nodrag nopan flex h-5 shrink-0 items-center gap-1 rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
+          className="nodrag nopan flex h-5 shrink-0 items-center gap-1 rounded-[4px] border border-border-step bg-card-artifact px-1.5 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
         >
-          <svg viewBox="0 -960 960 960" width={12} height={12} aria-hidden="true" className="fill-current">
-            <path d="M440-200h80v-167l64 64 56-57-160-160-160 160 57 57 63-64v167ZM240-80q-33 0-56.5-23.5T160-160v-640q0-33 23.5-56.5T240-880h320l240 240v480q0 33-23.5 56.5T720-80H240Zm280-520v-200H240v640h480v-440H520ZM240-800v200-200 640-640Z" />
-          </svg>
+          <CardIcon name="upload_file" size={12} />
           <span>上传</span>
         </button>
       </div>
