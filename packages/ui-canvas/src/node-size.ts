@@ -16,7 +16,7 @@ import { isArtifactNode } from '@secondloop/core';
  *    on top of each other before the first measurement lands.
  *
  * The width is not estimated from content: it is fixed by the card components
- * (`w-[256px]` / `w-[276px]`), so a wrong width would be a bug in the card, not in the
+ * (`w-[232px]` / `w-[276px]`), so a wrong width would be a bug in the card, not in the
  * layout.
  */
 
@@ -28,26 +28,26 @@ export interface NodeSize {
 /** Sizes keyed by node id — what `Canvas` reads off React Flow and hands to the shell. */
 export type NodeSizeMap = ReadonlyMap<string, NodeSize>;
 
-/** The step card's width and its idle box. Mirrors `w-[256px]` in `StepCard`. */
-export const STEP_NODE_SIZE: NodeSize = { width: 256, height: 112 };
+/** The step card's width and its idle capsule box. Mirrors `w-[232px]` / `h-[68px]` in `StepCard`. */
+export const STEP_NODE_SIZE: NodeSize = { width: 232, height: 68 };
 
 /** The artifact card's width and its text-body box. Mirrors `w-[276px]` in `ArtifactCard`. */
-export const ARTIFACT_NODE_SIZE: NodeSize = { width: 276, height: 156 };
+export const ARTIFACT_NODE_SIZE: NodeSize = { width: 276, height: 168 };
 
-/** A folded (pruned / branch-loser) artifact is a single capsule row, not a card. */
-export const FOLDED_ARTIFACT_SIZE: NodeSize = { width: 256, height: 56 };
+/** A folded (pruned / branch-loser) artifact is a single `h-[44px]` capsule row, not a card. */
+export const FOLDED_ARTIFACT_SIZE: NodeSize = { width: 276, height: 44 };
 
-const STEP_IDLE_HEIGHT = 108;
-const STEP_RUNNING_HEIGHT = 168;
-const STEP_FAILED_HEIGHT = 196;
-const STEP_BRANCH_HEIGHT = 196;
-/** One extra named-handle row, matching the 14px pill plus its 12px gap. */
-const BRANCH_ROW_HEIGHT = 26;
+const STEP_IDLE_HEIGHT = 68;
+const STEP_RUNNING_HEIGHT = 196;
+const STEP_FAILED_HEIGHT = 184;
+const STEP_BRANCH_HEIGHT = 168;
+/** One extra named-handle row, matching the 22px pill plus its 8px gap. */
+const BRANCH_ROW_HEIGHT = 30;
 
-const ARTIFACT_TEXT_HEIGHT = 196;
-const ARTIFACT_MEDIA_HEIGHT = 268;
+const ARTIFACT_TEXT_HEIGHT = 188;
+const ARTIFACT_MEDIA_HEIGHT = 252;
 /** A media artifact awaiting a decision also carries the decision bar. */
-const ARTIFACT_APPROVAL_MEDIA_HEIGHT = 320;
+const ARTIFACT_APPROVAL_MEDIA_HEIGHT = 300;
 
 const MEDIA_BODY: ReadonlySet<MediaKind> = new Set<MediaKind>(['image', 'video']);
 

@@ -43,7 +43,7 @@ describe('estimateNodeSize', () => {
   it('models a text artifact and an idle step at their declared widths', () => {
     expect(estimateNodeSize(artifact()).width).toBe(ARTIFACT_NODE_SIZE.width);
     expect(estimateNodeSize(step()).width).toBe(STEP_NODE_SIZE.width);
-    expect(estimateNodeSize(step()).height).toBe(108);
+    expect(estimateNodeSize(step()).height).toBe(68);
   });
 
   it('gives an image artifact room for a 16:10 frame, and more when it waits for a decision', () => {
@@ -67,7 +67,7 @@ describe('estimateNodeSize', () => {
       estimateNodeSize(step()).height,
     );
     expect(estimateNodeSize(step(), { state: 'failed' }).height).toBeGreaterThan(
-      estimateNodeSize(step(), { state: 'running' }).height,
+      estimateNodeSize(step()).height,
     );
   });
 

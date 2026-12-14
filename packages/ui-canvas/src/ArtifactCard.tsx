@@ -67,9 +67,10 @@ const FORMAT_LABEL: Record<MediaKind, string> = {
  *
  * Two things the design fixes and this component must not drift from:
  *
- * 1. The card is the *white* half of the bipartite pair — a plain surface with a hairline
- *    border and an 8px radius, against the step card's grey badge shape with a 12px radius.
- *    That contrast is the whole visual grammar of "data versus work".
+ * 1. The card is the *white* half of the bipartite pair — a plain sheet with a hairline
+ *    border and a sharp 6px radius plus a 2px role-coloured top edge, against the step
+ *    card's soft 24/20px blue capsule. That contrast is the whole visual grammar of
+ *    "data versus work".
  * 2. The role label is Chinese, and only a *special* role gets one. A middle artifact of a
  *    pipeline is just an artifact; stamping every card with a role badge turned the canvas
  *    into a wall of pills that all said nothing.
@@ -208,8 +209,11 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       if (!(target instanceof Element)) return;
       if (switcherRef.current?.contains(target) === true) return;
       // The floating bar's 切换类型 is the same switch but lives outside this subtree, so it
-      // is recognised by its marker rather than by ancestry.
-      if (target.closest('[data-type-switcher-trigger]') !== null) return;
+      // is recognised by its marker rather than by ancestry. The marker carries this card's
+      // id: a trigger that belongs to a *different* card must fall through and close this
+      // switcher, otherwise pressing card B's trigger would leave card A's popover open.
+      const trigger = target.closest('[data-type-switcher-trigger]');
+      if (trigger !== null && trigger.getAttribute('data-type-switcher-trigger') === id) return;
       setSwitchingType(false);
     };
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -221,7 +225,13 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [switchingType]);
+  }, [switchingType, id]);
+
+  // Overview zoom unmounts the footer and the floating bar, so a popover left open there
+  // would be an orphan with nothing to anchor it. Reset the switch on crossing into it.
+  useEffect(() => {
+    if (lod === 'overview') setSwitchingType(false);
+  }, [lod]);
 
   const applyType = useCallback(
     (patch: Partial<DataTypeSpec>) => {
@@ -247,6 +257,9 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         : null;
   const isWaiting = node?.awaitingApproval === true || state === 'waiting_approval';
   const manual = isManualArtifact(node?.artifact);
+  // A header badge row exists only for a special role or a type problem; when it is absent
+  // the title is the first element and must not carry the gap the badge row would need.
+  const showHeader = role !== null || data.typeState !== 'valid';
 
   /*
    * The border carries the run state, and only one thing at a time: a card that is both
@@ -257,7 +270,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const surface = selected
     ? 'border-2 border-accent ring-4 ring-accent/15'
     : isWaiting
-      ? 'border-2 border-warning ring-4 ring-warning/15'
+      ? 'border border-warning ring-4 ring-warning/15'
       : status === 'bad'
         ? 'border border-danger/50'
         : data.typeState === 'incompatible'
@@ -266,10 +279,30 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             ? 'border border-warning/60'
             : 'border border-border';
 
+  /*
+   * The 2px top edge names the card's role at a glance, the way a folder tab does. It sits
+   * over the 1px frame so it never breaks the corner clip: a waiting decision takes amber,
+   * a type mismatch red, an entry brand blue, a deliverable green, and a plain middle
+   * artifact stays neutral. Selection still outranks it, because it is the live action.
+   */
+  const topAccent = selected
+    ? ''
+    : isWaiting || role === '待拍板' || data.typeState === 'warning'
+      ? 'border-t-2 border-t-warning'
+      : status === 'bad'
+        ? 'border-t-2 border-t-danger'
+        : data.typeState === 'incompatible'
+          ? 'border-t-2 border-t-danger'
+          : role === '入口'
+            ? 'border-t-2 border-t-accent'
+            : role === '交付物'
+              ? 'border-t-2 border-t-success'
+              : 'border-t-2 border-t-border';
+
   if (foldedReason && !expandedPruned) {
     return (
       <article
-        className="group relative w-[256px] rounded-full border border-dashed border-border-step bg-surface-sunken/70 px-3 py-1.5"
+        className="group relative flex h-[44px] w-[276px] items-center rounded-[8px] border border-dashed border-border-step bg-surface-sunken/70 px-3"
         data-node-id={id}
         data-node-kind="artifact"
         data-lod={lod}
@@ -287,7 +320,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           position={Position.Right}
           className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
         />
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex w-full items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             <CardIcon name="call_split" size={14} className="shrink-0 text-skip-ink" />
             <span
@@ -323,8 +356,9 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   return (
     <article
       className={[
-        'group relative w-[276px] rounded-[8px] bg-card-artifact',
+        'group relative w-[276px] rounded-[6px] bg-card-artifact',
         surface,
+        topAccent,
         data.ghost ? 'border-dashed opacity-40' : '',
       ]
         .filter((name) => name.length > 0)
@@ -374,6 +408,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             <FloatingAction
               icon="swap_horiz"
               label="切换类型"
+              triggerId={id}
               onClick={() => setSwitchingType((open) => !open)}
             />
           </div>
@@ -381,7 +416,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       )}
 
       <div className="px-3 pb-3 pt-2.5">
-        <div className="flex items-start justify-between gap-2">
+        {showHeader ? (
           <div className="flex min-w-0 flex-wrap items-center gap-1">
             {role === null ? null : (
               <span
@@ -411,30 +446,10 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               </button>
             )}
           </div>
-          <div className="relative shrink-0" ref={switcherRef}>
-            <button
-              type="button"
-              data-type-switcher-trigger="true"
-              aria-expanded={switchingType}
-              className="nodrag nopan rounded-[4px] border border-border-step bg-surface-sunken px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary hover:text-accent"
-              title="切换产物类型"
-              onClick={() => setSwitchingType((open) => !open)}
-            >
-              {FORMAT_LABEL[data.media]}
-              {data.cardinality === 'list' ? ' · 多份' : ''}
-            </button>
-            {switchingType ? (
-              <TypeSwitcher
-                media={data.media}
-                cardinality={data.cardinality}
-                onApply={applyType}
-              />
-            ) : null}
-          </div>
-        </div>
+        ) : null}
 
         <h3
-          className={`mt-1.5 break-words font-title-md text-title-md leading-snug text-text-primary ${
+          className={`${showHeader ? 'mt-1.5 ' : ''}break-words font-title-md text-title-md leading-snug text-text-primary ${
             lod === 'overview' ? 'line-clamp-1' : 'line-clamp-2'
           }`}
           title={data.label}
@@ -553,19 +568,46 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           </div>
         ) : null}
 
-        {lod === 'overview' ? null : manual ? (
-          <div className="mt-1.5 flex items-center justify-end">
-            <span className="rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
-              手动改稿
-            </span>
-          </div>
-        ) : view.fromCache ? (
-          <div className="mt-1.5 flex items-center justify-end gap-1 text-success-ink">
-            <CardIcon name="bolt" size={13} />
-            <span className="font-mono-sm text-mono-sm">缓存命中</span>
-          </div>
-        ) : null}
       </div>
+
+      {/*
+       * The footer strip: the media format word on the left (the same switch the floating bar
+       * opens, so it stays a deliberate click away), a restrained status slip on the right. It
+       * is the one place the "what is this file" word lives now — pulled out of the card head
+       * so the two card kinds no longer share a top-right badge. Hidden at overview zoom to
+       * keep the bird's-eye map clean.
+       */}
+      {lod === 'overview' ? null : (
+        <footer className="flex items-center justify-between gap-2 rounded-b-[5px] border-t border-border-footer bg-card-footer px-3 py-1.5">
+          <div className="relative" ref={switcherRef}>
+            <button
+              type="button"
+              data-type-switcher-trigger={id}
+              aria-expanded={switchingType}
+              className="nodrag nopan font-mono-sm text-mono-sm text-text-secondary hover:text-accent"
+              title="切换产物类型"
+              onClick={() => setSwitchingType((open) => !open)}
+            >
+              {FORMAT_LABEL[data.media]}
+              {data.cardinality === 'list' ? ' · 多份' : ''}
+            </button>
+            {switchingType ? (
+              <TypeSwitcher media={data.media} cardinality={data.cardinality} onApply={applyType} />
+            ) : null}
+          </div>
+          <div className="flex items-center gap-1">
+            {manual ? (
+              <span className="inline-flex items-center rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
+                手动改稿
+              </span>
+            ) : view.fromCache ? (
+              <span className="inline-flex items-center gap-0.5 font-mono-sm text-mono-sm font-medium text-success-ink">
+                <CardIcon name="bolt" size={12} />缓存命中
+              </span>
+            ) : null}
+          </div>
+        </footer>
+      )}
 
       <Handle
         type="source"
@@ -613,7 +655,13 @@ function mediaCornerBadge(data: ArtifactFlowData): string | null {
  */
 function openArtifactDownload(url: string | undefined): void {
   if (url === undefined) return;
-  const allowed = url.startsWith('/') || /^https?:\/\//iu.test(url);
+  /*
+   * Only a single-slash same-origin path or an explicit http(s) URL. `startsWith('/')` alone
+   * also let a protocol-relative `//evil.example` through, which the browser resolves against
+   * the page's scheme and hands to a third-party host — the same opener risk the guard means
+   * to close.
+   */
+  const allowed = /^\/(?![\/\\])/u.test(url) || /^https?:\/\//iu.test(url);
   if (!allowed) return;
   globalThis.open(url, '_blank', 'noopener,noreferrer');
 }
@@ -622,13 +670,16 @@ function FloatingAction(props: {
   icon: CardIconName;
   label: string;
   disabled?: boolean;
+  /** Marks the trigger (carrying this card's id) so a press on it does not close the switch. */
+  triggerId?: string;
   onClick(): void;
 }) {
-  const { icon, label, disabled = false, onClick } = props;
+  const { icon, label, disabled = false, triggerId, onClick } = props;
   return (
     <button
       type="button"
       disabled={disabled}
+      {...(triggerId === undefined ? {} : { 'data-type-switcher-trigger': triggerId })}
       className="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
       onClick={onClick}
     >
@@ -657,7 +708,7 @@ function TypeSwitcher(props: {
   const { media, cardinality, onApply } = props;
   return (
     <div
-      className="floating-shadow nodrag nopan absolute right-0 top-full z-30 mt-1 w-[220px] space-y-1.5 rounded-[4px] border border-border-step bg-surface p-1.5"
+      className="floating-shadow nodrag nopan absolute bottom-full left-0 z-30 mb-1 w-[220px] space-y-1.5 rounded-[4px] border border-border-step bg-surface p-1.5"
       role="group"
       aria-label="产物类型"
     >
