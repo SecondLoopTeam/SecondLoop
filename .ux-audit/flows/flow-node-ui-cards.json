@@ -1,21 +1,95 @@
 {
   "targetType": "web",
   "name": "flow-node-ui-cards",
-  "description": "流程图节点卡重设计回归：加载模板图，校验新卡片的角色标签（入口/交付物）、步骤徽标（公共）、媒体类型徽标（文档/JSON/图片）、步骤悬浮操作条（重跑下游）、产物悬浮操作条（切换类型）均存在，且标题未被省略号腰斩（truncation 探针零发现）。",
+  "description": "方向 A 节点视觉差异化回归：加载模板图，校验 步骤胶囊副文案（含「公共」来源词，空闲为「公共 · 就绪」）、产物画框的角色标签（入口/交付物）与页脚媒体短词（文档/JSON/图片）、步骤悬浮操作条（重跑下游）、产物悬浮操作条（切换类型）均存在，且标题未被省略号腰斩（truncation 探针零发现）。注：方向 A 把「公共」从步骤右上角徽标移入单行副文案、把媒体短词从卡头移入产物页脚栏，故断言按同一文案保持有效。",
   "viewport": "desktop",
   "steps": [
-    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=xhs-card-pipeline" },
-    { "name": "settle", "action": "wait", "ms": 2600 },
-    { "name": "entry-pill", "action": "assert", "expect": { "text": "入口" } },
-    { "name": "deliverable-pill", "action": "assert", "expect": { "text": "交付物" } },
-    { "name": "public-pill", "action": "assert", "expect": { "text": "公共" } },
-    { "name": "md-badge", "action": "assert", "expect": { "text": "文档" } },
-    { "name": "json-badge", "action": "assert", "expect": { "text": "JSON" } },
-    { "name": "img-badge", "action": "assert", "expect": { "text": "图片" } },
-    { "name": "artifact-bar", "action": "assert", "expect": { "text": "切换类型" } },
-    { "name": "step-bar", "action": "assert", "expect": { "text": "重跑下游" } },
-    { "name": "label-brief", "action": "assert", "expect": { "text": "Topic brief" } },
-    { "name": "label-cover", "action": "assert", "expect": { "text": "Render the cover" } },
-    { "name": "trunc-guard", "action": "assert", "probe": ["truncation"] }
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "entry-pill",
+      "action": "assert",
+      "expect": {
+        "text": "入口"
+      }
+    },
+    {
+      "name": "deliverable-pill",
+      "action": "assert",
+      "expect": {
+        "text": "交付物"
+      }
+    },
+    {
+      "name": "public-subtitle",
+      "action": "assert",
+      "expect": {
+        "text": "公共"
+      }
+    },
+    {
+      "name": "footer-word-md",
+      "action": "assert",
+      "expect": {
+        "text": "文档"
+      }
+    },
+    {
+      "name": "footer-word-json",
+      "action": "assert",
+      "expect": {
+        "text": "JSON"
+      }
+    },
+    {
+      "name": "footer-word-img",
+      "action": "assert",
+      "expect": {
+        "text": "图片"
+      }
+    },
+    {
+      "name": "artifact-bar",
+      "action": "assert",
+      "expect": {
+        "text": "切换类型"
+      }
+    },
+    {
+      "name": "step-bar",
+      "action": "assert",
+      "expect": {
+        "text": "重跑下游"
+      }
+    },
+    {
+      "name": "label-brief",
+      "action": "assert",
+      "expect": {
+        "text": "Topic brief"
+      }
+    },
+    {
+      "name": "label-cover",
+      "action": "assert",
+      "expect": {
+        "text": "Render the cover"
+      }
+    },
+    {
+      "name": "trunc-guard",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    }
   ]
 }

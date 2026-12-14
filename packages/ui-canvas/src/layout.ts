@@ -11,7 +11,7 @@ import type { NodeSize } from './node-size.js';
  * feeding either one to the layered algorithm inverts the layering it should produce.
  *
  * Every node is handed its *own* box. A single width and height for the whole graph was
- * the bug behind the cards piling up: a 276×320 image card and a 256×112 step card were
+ * the bug behind the cards piling up: a 276×320 image card and a 232×68 step card were
  * both given 260×160, so ELK reserved less vertical room than the tall card drew into.
  */
 

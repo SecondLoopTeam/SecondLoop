@@ -364,3 +364,91 @@ describe('danger fill button classes', () => {
     }
   });
 });
+
+/**
+ * Direction A's surfaces: the blue step capsule, its solid 36px action disc, the failed-step
+ * ground, the artifact footer strip and the solid danger fill. Every pair here is small text
+ * on a tinted ground or a white glyph on a solid disc, so AA applies to all of them.
+ */
+const MIN_CARD_RATIO = 4.5;
+
+describe('direction A card contrast', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps %s secondary text legible on the step capsule and the footer', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-text-secondary'), token(block, '--sl-card-step')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    expect(
+      contrast(token(block, '--sl-text-secondary'), token(block, '--sl-card-footer')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps %s danger ink legible on the failed-step ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-danger-ink'), token(block, '--sl-step-fail-bg')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps white legible on the %s solid step/danger discs', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    for (const name of ['--sl-step-icon-bg', '--sl-step-icon-ok', '--sl-danger-solid']) {
+      expect(contrast('#ffffff', token(block, name))).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    }
+  });
+
+  it('maps the direction A card tokens into Tailwind theme variables', () => {
+    const theme = tokenBlock(css, '@theme inline');
+    for (const name of [
+      '--color-step-icon-bg: var(--sl-step-icon-bg);',
+      '--color-step-icon-ok: var(--sl-step-icon-ok);',
+      '--color-step-fail-bg: var(--sl-step-fail-bg);',
+      '--color-step-fail-border: var(--sl-step-fail-border);',
+      '--color-card-footer: var(--sl-card-footer);',
+      '--color-border-footer: var(--sl-border-footer);',
+    ]) {
+      expect(theme).toContain(name);
+    }
+  });
+});
+
+describe('direction A hardening', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it('disables the running halo animation under prefers-reduced-motion', () => {
+    const start = css.indexOf('@media (prefers-reduced-motion: reduce)');
+    expect(start).toBeGreaterThan(-1);
+    const block = css.slice(start);
+    expect(block).toContain('.animate-step-pulse');
+    expect(block).toContain('animation: none;');
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s waiting subtitle legible on the step capsule', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-warning-ink'), token(block, '--sl-card-step')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it('paints the waiting step subtitle with the accessible warning ink token', () => {
+    const step = readFileSync(
+      new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
+      'utf8',
+    );
+    expect(step).toContain('text-warning-ink font-medium');
+  });
+});

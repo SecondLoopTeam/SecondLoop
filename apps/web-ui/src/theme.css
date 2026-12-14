@@ -23,12 +23,24 @@
   --sl-surface-raised: #ffffff;
   --sl-surface-sunken: #f2f3ff;
   --sl-card-artifact: #ffffff;
-  --sl-card-step: #f1f5f9;
+  --sl-card-step: #edf3ff;
+  --sl-card-footer: #f8fafc;
   --sl-border: #c3c6d7;
   --sl-border-subtle: #c3c6d7;
   /* The step card's hairline. A touch cooler and lighter than `--sl-border`, which the
-     artifact card keeps: the two cards must not read as the same object. */
-  --sl-border-step: #cbd5e1;
+     artifact card keeps: the two cards must not read as the same object. Direction A's
+     blue-tinted capsule ground needs a blue hairline to match. */
+  --sl-border-step: #bfd4ff;
+  /* The step card's 36px solid action disc, and its completed-state twin. White glyphs sit
+     on both, so each is pinned for AA against #ffffff in the contrast test. */
+  --sl-step-icon-bg: #2563eb;
+  --sl-step-icon-ok: #006e2d;
+  /* The failed step capsule: a soft red ground with its own border, distinct from the
+     danger-soft error box that sits inside it. */
+  --sl-step-fail-bg: #fff1f2;
+  --sl-step-fail-border: #fecdd3;
+  /* The artifact card's near-white footer strip and its top hairline. */
+  --sl-border-footer: #e2e8f0;
   --sl-text-primary: #131b2e;
   --sl-text-secondary: #434655;
   --sl-text-muted: #676a7a;
@@ -47,7 +59,9 @@
   --sl-warning-ink: #6e3900;
   --sl-danger: #ba1a1a;
   --sl-danger-soft: #ffdad6;
-  --sl-danger-ink: #ba1a1a;
+  /* Pressed deep from #ba1a1a: the failure copy and the failed-step pill sit on tinted
+     grounds in both themes, and the extra headroom keeps the small text clear of AA. */
+  --sl-danger-ink: #991b1b;
   /* The solid danger fill a white label sits on: 6.46:1 against #ffffff. */
   --sl-danger-solid: #ba1a1a;
   /* The folded "已跳过" capsule: 8.04:1 on its own soft ground. */
@@ -64,10 +78,16 @@
   --sl-surface-raised: #1e293b;
   --sl-surface-sunken: #0f172a;
   --sl-card-artifact: #151c2c;
-  --sl-card-step: #1e293b;
+  --sl-card-step: #132038;
+  --sl-card-footer: #111827;
   --sl-border: #263147;
   --sl-border-subtle: #1e293b;
-  --sl-border-step: #334155;
+  --sl-border-step: #2a436e;
+  --sl-step-icon-bg: #2563eb;
+  --sl-step-icon-ok: #15803d;
+  --sl-step-fail-bg: #2c1518;
+  --sl-step-fail-border: #7f1d1d;
+  --sl-border-footer: #263147;
   --sl-text-primary: #f1f5f9;
   --sl-text-secondary: #aebccd;
   --sl-text-muted: #8a97a8;
@@ -194,9 +214,15 @@
   --color-surface-sunken: var(--sl-surface-sunken);
   --color-card-artifact: var(--sl-card-artifact);
   --color-card-step: var(--sl-card-step);
+  --color-card-footer: var(--sl-card-footer);
   --color-border: var(--sl-border);
   --color-border-subtle: var(--sl-border-subtle);
   --color-border-step: var(--sl-border-step);
+  --color-border-footer: var(--sl-border-footer);
+  --color-step-icon-bg: var(--sl-step-icon-bg);
+  --color-step-icon-ok: var(--sl-step-icon-ok);
+  --color-step-fail-bg: var(--sl-step-fail-bg);
+  --color-step-fail-border: var(--sl-step-fail-border);
   --color-text-primary: var(--sl-text-primary);
   --color-text-secondary: var(--sl-text-secondary);
   --color-text-muted: var(--sl-text-muted);
@@ -225,6 +251,34 @@
   background-color: var(--sl-canvas-bg);
   background-image: radial-gradient(var(--sl-canvas-dot) 1px, transparent 1px);
   background-size: 16px 16px;
+}
+
+/*
+ * The running step's pulsing halo, drawn from the accent token rather than a literal so it
+ * tracks the theme. `color-mix` fades the token itself; the design's own rgba shadow could
+ * not do that in either theme without a second copy of the accent value.
+ */
+@keyframes sl-step-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--sl-accent) 35%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--sl-accent) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--sl-accent) 0%, transparent);
+  }
+}
+
+.animate-step-pulse {
+  animation: sl-step-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Respect the user's motion preference: the running step's halo becomes a still ring. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-step-pulse {
+    animation: none;
+  }
 }
 
 /* The screens' one shared elevation: floating panels, not cards. */

@@ -168,3 +168,45 @@ describe('branch handles across zoom tiers', () => {
     expect(labels(standard, '退回重写')).toBe(1);
   });
 });
+
+describe('direction A interaction regressions', () => {
+  // `fetch failed` renders copy without the word 重试, so a `>重试<` count isolates the button.
+  const failedRuntime = (lod: LodTier): CanvasRuntimeValue =>
+    runtime(lod, {
+      runtimes: {
+        n1: { state: 'failed', attempt: 0, error: 'fetch failed', awaitingApproval: false, branchCandidates: [] },
+      },
+    });
+
+  it('hides the failed step retry button at overview zoom', () => {
+    const overview = render(React.createElement(StepCard, props(stepData())), failedRuntime('overview'));
+    const standard = render(React.createElement(StepCard, props(stepData())), failedRuntime('standard'));
+
+    expect(labels(overview, '重试')).toBe(0);
+    expect(labels(standard, '重试')).toBe(1);
+  });
+
+  it('does not repeat the cache-hit lightning as a literal glyph, and tags the switch with the node id', () => {
+    const cacheStream = {
+      attempt: 0,
+      text: '',
+      tools: [],
+      waiting: false,
+      lastSeq: 0,
+      fromCache: true,
+      edited: false,
+    };
+    const cached = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', { streams: { n1: cacheStream } }),
+    );
+
+    // The bolt is drawn as <CardIcon name="bolt" />; a second literal ⚡ would double it.
+    expect(cached).toContain('缓存命中');
+    expect(cached).not.toContain('\u26a1');
+    // Both the footer button and the floating bar trigger carry this card's id, so a press on
+    // another card's trigger can be told apart and closes this switcher.
+    expect(cached).toContain('data-type-switcher-trigger="n1"');
+    expect(cached).not.toContain('data-type-switcher-trigger="true"');
+  });
+});
