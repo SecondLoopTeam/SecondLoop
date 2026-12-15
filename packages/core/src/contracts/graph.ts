@@ -94,10 +94,53 @@ export interface ArtifactNode {
   /** Explicitly marked as a final deliverable. Never inferred from graph shape. */
   deliverable?: boolean;
   /** Only meaningful on an entry artifact (one with no incoming edge). */
-  sourceInput?: {
-    value?: unknown;
-    assetUri?: string;
-  };
+  sourceInput?: SourceInput;
+}
+
+/**
+ * One file attached to an entry's source input.
+ *
+ * An entry card is more than a text box: an operator may attach supporting files (a brief,
+ * a reference image, a data sheet) alongside the typed text. Each attachment is described
+ * here and its bytes live behind `assetUri`; `id`, `name`, `mimeType` and `sizeBytes` are
+ * display/packaging metadata, not part of the artifact's identity.
+ */
+export interface SourceAttachment {
+  /** Stable within the source input; lets the UI add/remove one without renumbering. */
+  id?: string;
+  assetUri: string;
+  name?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+/**
+ * The value an entry artifact starts a run with.
+ *
+ * `attachments` is the modern multi-file shape. `assetUri` is the pre-M1.5 single-file form,
+ * kept so an old draft restored from jsonb still reads back as one attachment. New code must
+ * go through {@link sourceInputAttachments} rather than counting the two fields separately,
+ * or a graph that carries both would double-count a single file.
+ */
+export interface SourceInput {
+  value?: unknown;
+  /** @deprecated single legacy attachment; prefer `attachments`. */
+  assetUri?: string;
+  attachments?: SourceAttachment[];
+}
+
+/**
+ * Read a source input's attachments regardless of which shape wrote them.
+ *
+ * `attachments` wins when present (an explicit list is the authority). Otherwise a lone
+ * `assetUri` is reported as a one-element list, so every consumer — hashing, packaging, the
+ * UI — sees the same "zero or more files" model without branching on legacy drafts.
+ */
+export function sourceInputAttachments(input: SourceInput | undefined): SourceAttachment[] {
+  if (input === undefined) return [];
+  if (input.attachments !== undefined) return input.attachments;
+  if (input.assetUri !== undefined) return [{ assetUri: input.assetUri }];
+  return [];
 }
 
 /** The three deterministic glue actions a light step may perform. */

@@ -59,6 +59,8 @@ export interface ServerConfig extends SelfhostConfig {
   browserMaxConcurrency: number;
   /** Dedicated Docker network the browser container lives on (isolates it from Skill sandboxes). */
   browserNetwork: string;
+  /** How long a `browser_login` checkpoint waits for a human before releasing the container. */
+  browserHumanLoginWaitSec: number;
   /** Lifetime of one sandbox job's model-proxy token. */
   proxyTokenTtlSec: number;
   /** Fallback per-node timeout; a step's own budget wins when it declares one. */
@@ -129,6 +131,10 @@ export function loadConfig(): ServerConfig {
     // to the engine default (bridge), which is fine for a single-operator dev box but shared
     // with sandbox containers — production should leave this set so the two never touch.
     browserNetwork: process.env.SECONDLOOP_BROWSER_NETWORK ?? 'secondloop-browser-net',
+    // The window a `browser_login` checkpoint waits for a person. Used as the gateway's wait
+    // and echoed to the canvas as `waitTimeoutSec`/`deadlineAt` so the drawer's countdown
+    // matches the backend's real deadline instead of a hard-coded guess.
+    browserHumanLoginWaitSec: optionalNumber('SECONDLOOP_BROWSER_HUMAN_LOGIN_WAIT_SEC', 300),
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
     // How long one node may run before it is treated as timed out. A step can override it
     // with its own budget; this is the fallback for steps that declare none.

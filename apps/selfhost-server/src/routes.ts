@@ -39,6 +39,7 @@ import type {
   UndoWorkbenchRequest,
   UndoWorkbenchResponse,
   WorkbenchState,
+  SourceInput,
 } from '@secondloop/core';
 import {
   MEDIA_EXTENSIONS,
@@ -46,6 +47,7 @@ import {
   canRun,
   isArtifactNode,
   pickArtifactRow,
+  sourceInputAttachments,
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
@@ -67,6 +69,8 @@ import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
 import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
+import { buildZip } from './zip.js';
+import type { ZipEntry } from './zip.js';
 
 /**
  * The control-plane HTTP surface.
@@ -1081,17 +1085,64 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // Every binary media kind gets one, not just `image`: an audio or video deliverable that
     // only had a storage URI could be listed but never played, and a `bundle` (PDF included)
     // could never be opened — both gates the canvas already renders a slot for.
+    const browserUrlFor = async (storageUri: string): Promise<string | undefined> =>
+      deps.storage
+        .getDownloadUrl(storageUri.slice('sl://local/'.length))
+        // The signature covers key+expiry, not the host, so the URL can be handed to
+        // the browser as a path: it then resolves against whichever origin served the
+        // SPA. The absolute form names the *sandbox-facing* host (e.g. app:3080),
+        // which no browser can resolve.
+        .then((url) => new URL(url).pathname + new URL(url).search)
+        .catch(() => undefined);
+
     const artifactUrl =
       primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
         ? undefined
-        : await deps.storage
-            .getDownloadUrl(primary.storageUri.slice('sl://local/'.length))
-            // The signature covers key+expiry, not the host, so the URL can be handed to
-            // the browser as a path: it then resolves against whichever origin served the
-            // SPA. The absolute form names the *sandbox-facing* host (e.g. app:3080),
-            // which no browser can resolve.
-            .then((url) => new URL(url).pathname + new URL(url).search)
-            .catch(() => undefined);
+        : await browserUrlFor(primary.storageUri);
+
+    // Every fetchable file of the *version being shown* (same origin + attempt), so a
+    // list-cardinality product — several artifact rows sharing one node — can be drawn as an
+    // album. `artifactUrl` stays the single-value compatibility field a simple card reads.
+    const versionRows =
+      primary === undefined
+        ? []
+        : artifactRows
+            .filter(
+              (entry) =>
+                entry.nodeId === node.id &&
+                entry.origin === (primary.origin ?? 'run') &&
+                entry.attempt === primary.attempt,
+            )
+            .map(toEnvelope)
+            .filter((entry) => BROWSER_FETCHABLE_MEDIA.has(entry.type));
+    const resolvedRowUrls = await Promise.all(
+      versionRows.map(async (entry) => ({ entry, url: await browserUrlFor(entry.storageUri) })),
+    );
+    const fetchableRows = resolvedRowUrls.filter(
+      (row): row is { entry: ArtifactEnvelope; url: string } => row.url !== undefined,
+    );
+    const mediaUrls =
+      fetchableRows.length > 0
+        ? fetchableRows.map((row) => row.url)
+        : artifactUrl === undefined
+          ? undefined
+          : [artifactUrl];
+    const items =
+      fetchableRows.length > 0
+        ? fetchableRows.map((row) => ({
+            url: row.url,
+            ...(row.entry.summary === '' ? {} : { name: row.entry.summary }),
+            mimeType: MEDIA_MIME_TYPES[row.entry.type],
+            sizeBytes: row.entry.sizeBytes,
+          }))
+        : undefined;
+
+    // A cache hit still ends `succeeded`, so "缓存命中" cannot be inferred from state. The
+    // `artifact_ready` event carries `fromCache: true`; a step node borrows the flag from the
+    // artifacts it produced because its terminal event lands under the artifact's id.
+    const fromCache =
+      cachedArtifactIdFromEvents(events, node.id) !== undefined ||
+      producedIds.some((id) => cachedArtifactIdFromEvents(events, id) !== undefined);
 
     // The node's own `node_succeeded` event is where the executor's usage report landed.
     // Read from the log rather than from a live stream so a refresh keeps showing what the
@@ -1119,6 +1170,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(error === undefined ? {} : { error }),
       ...(primary === undefined ? {} : { artifact: primary }),
       ...(artifactUrl === undefined ? {} : { artifactUrl }),
+      ...(mediaUrls === undefined ? {} : { mediaUrls }),
+      ...(items === undefined ? {} : { items }),
+      ...(fromCache ? { fromCache: true } : {}),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
@@ -1290,7 +1344,7 @@ function readUsageReport(payload: Record<string, unknown> | undefined): UsageRep
  */
 export function applyEntryInputs(
   graph: GraphIR,
-  entryInputs: Record<string, { value?: unknown; assetUri?: string }> | undefined,
+  entryInputs: Record<string, SourceInput> | undefined,
 ): GraphIR {
   if (entryInputs === undefined) return graph;
   const produced = new Set(
@@ -1305,14 +1359,41 @@ export function applyEntryInputs(
     if (input === undefined) return node;
     return {
       ...node,
-      sourceInput: {
-        ...(input.value === undefined ? {} : { value: input.value }),
-        ...(input.assetUri === undefined ? {} : { assetUri: input.assetUri }),
-      },
+      sourceInput: mergeEntryInput(node.sourceInput, input),
     };
   });
 
   return { ...graph, nodes };
+}
+
+/**
+ * Merge a per-run entry-input patch over a node's declared source input.
+ *
+ * Mirrors `setSourceInput`'s patch semantics: a caller that only supplies the text must not
+ * wipe the draft's attachments, and one that supplies attachments must not wipe the text.
+ * Kept local (not imported from core's private mutation helper) because this operates on the
+ * frozen run snapshot rather than on a draft mutation, but the rules must not drift.
+ */
+function mergeEntryInput(existing: SourceInput | undefined, patch: SourceInput): SourceInput {
+  const next: SourceInput = { ...(existing ?? {}) };
+  const hadLegacy = next.assetUri !== undefined;
+  if (patch.value !== undefined) next.value = patch.value;
+  if (patch.attachments !== undefined) {
+    const base = hadLegacy ? sourceInputAttachments(existing) : [];
+    const byUri = new Map<string, { assetUri: string }>();
+    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
+    for (const attachment of patch.attachments) byUri.set(attachment.assetUri, attachment);
+    next.attachments = [...byUri.values()];
+    delete next.assetUri;
+  } else if (patch.assetUri !== undefined) {
+    const base = sourceInputAttachments(existing);
+    const byUri = new Map<string, { assetUri: string }>();
+    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
+    byUri.set(patch.assetUri, { assetUri: patch.assetUri });
+    next.attachments = [...byUri.values()];
+    delete next.assetUri;
+  }
+  return next;
 }
 
 
@@ -1345,10 +1426,10 @@ async function seedEntryArtifacts(
     const input = node.sourceInput;
     if (input === undefined) continue;
 
-    const body = await encodeEntryBody(deps, node.dataType.media, input.value, input.assetUri);
+    const body = await encodeEntryBody(deps, node.dataType.media, input);
     if (body === null) continue;
 
-    const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[node.dataType.media]}`;
+    const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[body.type]}`;
     const storageUri = await deps.storage.putObject(key, body.bytes, body.contentType);
 
     await deps.recordArtifact({
@@ -1358,9 +1439,10 @@ async function seedEntryArtifacts(
       attempt: 1,
       // An entry has no upstream, so its identity is its own content. The blackboard hash is
       // deliberately not folded in: editing a blackboard entry should not stale the value a
-      // human typed straight into a card.
+      // human typed straight into a card. A multi-attachment entry's bytes are the packed
+      // bundle, so this hash covers the text and every attachment in one value.
       inputHash: createHash('sha256').update(new Uint8Array(body.bytes)).digest('hex'),
-      type: node.dataType.media,
+      type: body.type,
       summary: body.summary,
       storageUri,
       sizeBytes: body.bytes.byteLength,
@@ -1369,45 +1451,133 @@ async function seedEntryArtifacts(
   }
 }
 
+/** A short, safe file name for an attachment stored inside the entry bundle. */
+function sanitizeAttachmentName(name: string | undefined, index: number, attachmentAssetUri: string): string {
+  const base = name?.trim();
+  if (base !== undefined && base !== '') {
+    // Strip any directory part and unsafe characters; the archive name becomes a path. Keep
+    // the original extension so a downstream unzip still sees the right file type.
+    const leaf = base.split(/[\\/]/u).pop() ?? base;
+    const safe = leaf.replace(/[^\p{L}\p{N}._-]+/gu, '_');
+    if (safe !== '' && safe !== '.' && safe !== '..') return safe;
+  }
+  const ext = attachmentAssetUri.includes('.') ? attachmentAssetUri.split('.').pop() : undefined;
+  return `attachment-${index}${ext === undefined ? '' : `.${ext}`}`;
+}
+
+/** Text-like media that can be packed as an inline body inside an entry bundle. */
+function inlineTextExtension(type: MediaKind): string {
+  return type === 'json' ? MEDIA_EXTENSIONS.json : type === 'text' ? MEDIA_EXTENSIONS.text : MEDIA_EXTENSIONS.markdown;
+}
 
 /**
- * The bytes and summary an entry artifact contributes.
+ * The bytes, summary and effective media a run's entry artifact contributes.
  *
- * Text-like media are stored as their own text. An uploaded file arrives as an `assetUri` and
- * its bytes are copied through untouched. A binary entry with no uploaded file has nothing to
- * store, so it is skipped rather than written as `[object Object]`.
+ * Three shapes, in order:
+ *
+ * - **No attachments**: text-like media are stored as their own text; a lone legacy
+ *   `assetUri` is copied through untouched; a binary slot with neither is skipped rather than
+ *   written as `[object Object]`. Unchanged from before.
+ * - **One attachment, no text**: the classic "drag one image onto the entry card" case, kept
+ *   byte-for-byte with the legacy single-file path so an image step still receives an `image`
+ *   artifact, not a zip.
+ * - **Text plus files, or several files**: packed into one store-only ZIP (the typed text as a
+ *   `content.*` entry, each readable attachment under `attachments/`), reported as a `bundle`.
+ *   This is what lets an entry carry a brief *and* reference files a downstream agentic step
+ *   can unpack from its input slot; the artifact's `inputHash` covers the whole archive, so a
+ *   change to any attached byte misses the cache.
  */
 export async function encodeEntryBody(
   deps: Dependencies,
   type: MediaKind,
-  value: unknown,
-  assetUri: string | undefined,
-): Promise<{ bytes: ArrayBuffer; contentType: string; summary: string } | null> {
+  input: SourceInput,
+): Promise<{
+  bytes: ArrayBuffer;
+  contentType: string;
+  summary: string;
+  type: MediaKind;
+} | null> {
+  const attachments = sourceInputAttachments(input);
   const inlineText =
-    typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value, null, 2);
-  const summary = inlineText.trim() !== '' ? inlineText.slice(0, 200) : `uploaded ${type} entry`;
+    typeof input.value === 'string'
+      ? input.value
+      : input.value === undefined
+        ? ''
+        : JSON.stringify(input.value, null, 2);
+  const summary =
+    inlineText.trim() !== ''
+      ? inlineText.slice(0, 200)
+      : attachments.length > 0
+        ? `entry with ${String(attachments.length)} attachment${attachments.length === 1 ? '' : 's'}`
+        : `uploaded ${type} entry`;
 
-  if (assetUri !== undefined && assetUri.startsWith('sl://local/')) {
+  const legacySingleFile =
+    attachments.length <= 1 && inlineText.trim() === '' && attachments[0] !== undefined;
+
+  // The classic single-file entry: preserve the declared media so an image/audio/video step
+  // receives a directly usable artifact rather than a zip it never asked for.
+  if (legacySingleFile && attachments[0]!.assetUri.startsWith('sl://local/')) {
     const stored = await deps.storage
-      .readObject(assetUri.slice('sl://local/'.length))
+      .readObject(attachments[0]!.assetUri.slice('sl://local/'.length))
       .catch(() => null);
     if (stored === null) return null;
-    // Copied into a fresh buffer: `putObject` takes an ArrayBuffer, and handing it a view could
-    // give it a larger backing store than the bytes it represents.
     const bytes = new ArrayBuffer(stored.byteLength);
     new Uint8Array(bytes).set(stored);
-    return { bytes, contentType: MEDIA_MIME_TYPES[type], summary };
+    return { bytes, contentType: MEDIA_MIME_TYPES[type], summary, type };
   }
 
-  // No uploaded file: an image/audio/video/bundle slot has no correct inline byte sequence, so
-  // it is skipped rather than filled with `[object Object]`.
-  if (type === 'image' || type === 'audio' || type === 'video' || type === 'bundle') return null;
-  if (inlineText.trim() === '') return null;
-  return {
-    bytes: new TextEncoder().encode(inlineText).buffer as ArrayBuffer,
-    contentType: MEDIA_MIME_TYPES[type],
-    summary,
-  };
+  // No attachments at all: store the typed text (or skip a binary slot with nothing to store).
+  if (attachments.length === 0) {
+    if (type === 'image' || type === 'audio' || type === 'video' || type === 'bundle') return null;
+    if (inlineText.trim() === '') return null;
+    return {
+      bytes: new TextEncoder().encode(inlineText).buffer as ArrayBuffer,
+      contentType: MEDIA_MIME_TYPES[type],
+      summary,
+      type,
+    };
+  }
+
+  // Multi-attachment (or text + file): pack everything into one store-only zip.
+  const entries: ZipEntry[] = [];
+  if (inlineText.trim() !== '') {
+    entries.push({
+      name: `content.${inlineTextExtension(type)}`,
+      bytes: new TextEncoder().encode(inlineText),
+    });
+  }
+  let readCount = 0;
+  let index = 0;
+  for (const attachment of attachments) {
+    if (!attachment.assetUri.startsWith('sl://local/')) continue;
+    const stored = await deps.storage
+      .readObject(attachment.assetUri.slice('sl://local/'.length))
+      .catch(() => null);
+    if (stored === null) continue;
+    entries.push({
+      name: `attachments/${sanitizeAttachmentName(attachment.name, index, attachment.assetUri)}`,
+      bytes: new Uint8Array(stored),
+    });
+    readCount += 1;
+    index += 1;
+  }
+  // No attachment bytes could be read. Fall back to whatever text there is rather than shipping
+  // an archive that silently lost every file: a text-only entry stays a plain text artifact, and
+  // a binary entry with nothing readable has nothing to store.
+  if (readCount === 0) {
+    if (type === 'image' || type === 'audio' || type === 'video' || type === 'bundle') return null;
+    if (inlineText.trim() === '') return null;
+    return {
+      bytes: new TextEncoder().encode(inlineText).buffer as ArrayBuffer,
+      contentType: MEDIA_MIME_TYPES[type],
+      summary,
+      type,
+    };
+  }
+  const zip = buildZip(entries);
+  const bytes = new ArrayBuffer(zip.byteLength);
+  new Uint8Array(bytes).set(zip);
+  return { bytes, contentType: MEDIA_MIME_TYPES.bundle, summary, type: 'bundle' };
 }
 
 

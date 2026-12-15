@@ -9,6 +9,7 @@ import type {
   WorkbenchState,
 } from '@secondloop/core';
 import {
+  MEDIA_MIME_TYPES,
   applyMutations,
   canRun,
   computeBlackboardContentHash,
@@ -282,6 +283,13 @@ export async function artifactPreview(
     media: row.type,
     url,
     sizeBytes: row.sizeBytes,
+    // A single stored object is still a one-element media list: the album/`mediaUrls` field a
+    // multi-file product uses is always present so the client has one shape to read. A richer
+    // list (a bundle unpacked into images) can fill `items` without changing `url`.
+    mediaUrls: url === '' ? [] : [url],
+    ...(url === ''
+      ? {}
+      : { items: [{ url, mimeType: MEDIA_MIME_TYPES[row.type], sizeBytes: row.sizeBytes }] }),
   };
 
   if (row.type === 'image' || row.type === 'video' || row.type === 'audio' || row.type === 'bundle') {

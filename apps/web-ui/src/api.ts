@@ -490,3 +490,21 @@ export function resumeBrowserCheckpoint(
     { attempt },
   );
 }
+
+/**
+ * Abandon a browser-login checkpoint ("放弃等待").
+ *
+ * Releases the live browser container / wait for Path A and records a rejecting decision for
+ * Path B, so the checkpoint leaves `pendingApprovals` and the step card stops asking to log in.
+ */
+export function abortBrowserCheckpoint(
+  runId: string,
+  nodeId: string,
+  attempt?: number,
+): Promise<{ ok: boolean }> {
+  return sendJson<{ ok: boolean }>(
+    `/browser/checkpoints/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}/abort`,
+    'POST',
+    attempt === undefined ? {} : { attempt },
+  );
+}

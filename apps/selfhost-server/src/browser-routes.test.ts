@@ -65,6 +65,9 @@ interface RouteHarness {
   triggered: string[];
   released: string[];
   inserted: () => number;
+  published: CanvasStreamEvent[];
+  browserReleased: string[];
+  abortedJobs: string[];
 }
 
 function harness(options: {
@@ -79,6 +82,9 @@ function harness(options: {
 }): RouteHarness {
   const triggered: string[] = [];
   const released: string[] = [];
+  const published: CanvasStreamEvent[] = [];
+  const browserReleased: string[] = [];
+  const abortedJobs: string[] = [];
   let insertCalls = 0;
   const insertWins = options.insertWins ?? 1;
 
@@ -115,7 +121,32 @@ function harness(options: {
     config: { workspaceId: WORKSPACE, signingSecret: 'secret' },
     db,
     auth: { verifyRequest: async () => ({ actorId: 'actor-1', workspaceId: WORKSPACE }) },
-    eventBus: { replayAfterSeq: async () => options.events ?? [] },
+    eventBus: {
+      replayAfterSeq: async () => options.events ?? [],
+      publish: async (_runId: string, event: CanvasStreamEvent) => {
+        published.push(event);
+      },
+    },
+    repository: {
+      getActiveJobId: async () => 'job-1',
+    },
+    sandbox: {
+      abortJob: async (jobId: string) => {
+        abortedJobs.push(jobId);
+      },
+    },
+    browserGateway: {
+      releaseJobSession: async (
+        _workspaceId: string,
+        _runId: string,
+        _nodeId: string,
+        _attempt: number,
+        reason: string,
+      ) => {
+        browserReleased.push(reason);
+        return true;
+      },
+    },
     durableRunner: {
       runner: {
         triggerRun: async (params: { runId: string }) => {
@@ -187,7 +218,7 @@ function harness(options: {
     },
   } as unknown as Dependencies;
 
-  return { deps, triggered, released, inserted: () => insertCalls };
+  return { deps, triggered, released, inserted: () => insertCalls, published, browserReleased, abortedJobs };
 }
 
 async function resume(
@@ -423,5 +454,55 @@ describe('Live View WebSocket upgrade', () => {
     // The listener is still serving: the URIError did not reach the process.
     const response = await fetch(`http://127.0.0.1:${String(port)}/anything`);
     expect(await response.text()).toBe('alive');
+  });
+});
+
+async function abortCheckpoint(
+  routes: ReturnType<typeof createBrowserRoutes>,
+  body: Record<string, unknown> = { attempt: 1 },
+): Promise<Response> {
+  return routes.api.request(
+    new Request('http://127.0.0.1/checkpoints/run-1/step-1/abort', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+describe('POST /checkpoints/:runId/:nodeId/abort', () => {
+  it('refuses another workspace', async () => {
+    const state = harness({
+      runWorkspaceId: 'ws-other',
+      events: [checkpoint('run-1', 'step-1')],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(403);
+    expect(state.browserReleased).toHaveLength(0);
+  });
+
+  it('refuses when there is no pending browser-login checkpoint', async () => {
+    const state = harness({ events: [] });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+  });
+
+  it('releases the session, aborts the job and clears the checkpoint', async () => {
+    // Path A: the session is still waiting (not suspended).
+    const state = harness({ events: [checkpoint('run-1', 'step-1', false)] });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.browserReleased).toEqual(['login_aborted_by_operator']);
+    expect(state.abortedJobs).toEqual(['job-1']);
+    // A terminal event is what clears the step card.
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(true);
+  });
+
+  it('clears a suspended checkpoint without a live session', async () => {
+    // Path B: already suspended.
+    const state = harness({ events: [checkpoint('run-1', 'step-1', true)] });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(true);
   });
 });

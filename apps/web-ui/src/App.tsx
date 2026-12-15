@@ -404,7 +404,10 @@ export function App() {
 
   const stream = useRunStream(selectedRunId, { token: operatorToken() });
   const { run: fetchedRun, refresh: refreshRun } = useRunView(selectedRunId, stream.events);
-  const streams = useMemo(() => deriveNodeStreams(stream.events), [stream.events]);
+  const streams = useMemo(
+    () => deriveNodeStreams(stream.events, workbench.graph ?? undefined),
+    [stream.events, workbench.graph],
+  );
 
   // The draft's revision seeds the preview machine once, on load. Seeding it on every
   // render would reset an open preview the moment anything else changed.

@@ -1,6 +1,7 @@
 import type {
   ArtifactEnvelope,
   CanvasStreamEvent,
+  GraphIR,
   RunNodeState,
   RunView,
   UsageReport,
@@ -60,6 +61,10 @@ export interface NodeStream {
     reason?: string;
     loginUrl?: string;
     currentUrl?: string;
+    stepLabel?: string;
+    profileDisplayName?: string;
+    waitTimeoutSec?: number;
+    deadlineAt?: string;
     suspended?: boolean;
   };
 }
@@ -127,9 +132,19 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
 
 export function deriveNodeStreams(
   events: readonly CanvasStreamEvent[],
+  graph?: GraphIR,
 ): Record<string, NodeStream> {
   const streams: Record<string, NodeStream> = {};
   const lastSeqByNode: Record<string, number> = {};
+  // Which step produces which artifact. A step's own terminal event lands on the *artifact* it
+  // fills, so a browser-login checkpoint parked on the step would otherwise never learn that
+  // the step finished. The map lets an `artifact_ready` clear its producer's checkpoint.
+  const producerByArtifact = new Map<string, string>();
+  if (graph !== undefined) {
+    for (const edge of graph.edges) {
+      if (edge.direction === 'step_to_artifact') producerByArtifact.set(edge.target, edge.source);
+    }
+  }
 
   for (const event of events) {
     const seen = lastSeqByNode[event.nodeId];
@@ -152,6 +167,16 @@ export function deriveNodeStreams(
         ? { ...current, attempt: event.attempt, text: '', tools: [], fromCache: false, edited: false }
         : current;
     streams[event.nodeId] = applyEvent(base, event);
+
+    // The artifact finished: also clear the producing step's checkpoint, because the step's
+    // own "I am done" event is this artifact_ready under the artifact's id, not one under the
+    // step's. Without this a browser-login badge on the step lingered forever after success.
+    if (event.kind === 'artifact_ready') {
+      const producer = producerByArtifact.get(event.nodeId);
+      if (producer !== undefined && streams[producer]?.checkpoint !== undefined) {
+        streams[producer] = { ...streams[producer]!, waiting: false, checkpoint: undefined };
+      }
+    }
   }
 
   return streams;
@@ -241,6 +266,10 @@ function readCheckpoint(payload: Record<string, unknown>): NodeStream['checkpoin
   if (typeof payload['reason'] === 'string') checkpoint.reason = payload['reason'];
   if (typeof payload['loginUrl'] === 'string') checkpoint.loginUrl = payload['loginUrl'];
   if (typeof payload['currentUrl'] === 'string') checkpoint.currentUrl = payload['currentUrl'];
+  if (typeof payload['stepLabel'] === 'string') checkpoint.stepLabel = payload['stepLabel'];
+  if (typeof payload['profileDisplayName'] === 'string') checkpoint.profileDisplayName = payload['profileDisplayName'];
+  if (typeof payload['waitTimeoutSec'] === 'number') checkpoint.waitTimeoutSec = payload['waitTimeoutSec'];
+  if (typeof payload['deadlineAt'] === 'string') checkpoint.deadlineAt = payload['deadlineAt'];
   if (payload['suspended'] === true) checkpoint.suspended = true;
   return Object.keys(checkpoint).length === 0 ? undefined : checkpoint;
 }

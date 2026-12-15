@@ -333,3 +333,70 @@ describe('type surface', () => {
     expect(message.role).toBe('user');
   });
 });
+
+/**
+ * The step ceiling: a tool that never satisfies the model must not burn the whole budget.
+ *
+ * `maxSteps` is enforced in the harness's `beforeToolCall` hook, so the overflow call is
+ * blocked *before* it runs and the agent is aborted — the run stops promptly instead of
+ * looping until the sandbox wall-clock timeout.
+ */
+describe('maxSteps enforcement', () => {
+  function toolCallStreamFn(): { fn: StreamFn; calls: () => number } {
+    let calls = 0;
+    const fn = (() => {
+      calls += 1;
+      const message = {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'toolCall' as const,
+            id: `call-${String(calls)}`,
+            name: 'read_file',
+            arguments: { path: '/workspace/input/index.json' },
+          },
+        ],
+        api: 'faux',
+        provider: 'faux',
+        model: 'faux-1',
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse' as const,
+        timestamp: Date.now(),
+      };
+      return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+    }) as unknown as StreamFn;
+    return { fn, calls: () => calls };
+  }
+
+  const dummyTool = {
+    name: 'read_file',
+    label: 'Read',
+    description: 'returns ok',
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }], details: undefined }),
+  };
+
+  it('aborts a runaway tool loop at maxSteps with a readable error', async () => {
+    const { fn, calls } = toolCallStreamFn();
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fn,
+      extraTools: [dummyTool as never],
+      maxSteps: 2,
+    });
+
+    await expect(harness.run('loop forever')).rejects.toThrow(
+      /步骤执行超过安全步数上限（2 步），已自动停止以防止死循环/u,
+    );
+    // Two tool calls were allowed; the third was blocked before it ran, so the model was
+    // asked at most three times and the loop did not run away.
+    expect(calls()).toBeLessThanOrEqual(3);
+  });
+});

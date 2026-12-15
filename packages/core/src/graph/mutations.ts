@@ -6,8 +6,11 @@ import type {
   LightTransformOp,
   PortSpec,
   SkillVariantOverride,
+  SourceAttachment,
+  SourceInput,
   StepNode,
 } from '../contracts/graph.js';
+import { sourceInputAttachments } from '../contracts/graph.js';
 import type { GraphDiff, GraphMutation } from '../contracts/mutation.js';
 import { DEFAULT_STEP_BUDGET, isArtifactNode, isStepNode, validateGraph } from './topology.js';
 
@@ -398,10 +401,7 @@ function applyOne(
       }
       const after: ArtifactNode = {
         ...node,
-        sourceInput: {
-          ...(mutation.value === undefined ? {} : { value: mutation.value }),
-          ...(mutation.assetUri === undefined ? {} : { assetUri: mutation.assetUri }),
-        },
+        sourceInput: mergeSourceInput(node.sourceInput, mutation),
       };
       return {
         nodes: nodes.map((candidate) => (candidate.id === node.id ? after : candidate)),
@@ -428,6 +428,54 @@ function applyOne(
       );
     }
   }
+}
+
+/**
+ * Merge a `setSourceInput` mutation into an entry's existing source input.
+ *
+ * The mutation is a *patch*, not a whole-object overwrite: a UI that edits just the text must
+ * not silently wipe the attachments, and one that adds/removes a file must not wipe the text.
+ * Rules, in order:
+ *
+ * - `value`, when present, replaces the text; the existing attachment list is kept.
+ * - `attachments`, when present, is the new authoritative list (adds/removes are expressed as
+ *   the full array by the caller); `value` is kept. The legacy single `assetUri` is folded in
+ *   first so a draft that still carries only `assetUri` is not lost by the first list edit.
+ * - legacy `assetUri`, when present *without* `attachments`, is merged into the attachment list
+ *   rather than overwriting it; a file with the same `assetUri` is replaced, not duplicated.
+ *
+ * Either way the two attachment shapes never coexist on the result: once anything touches the
+ * files, the stored form is the modern `attachments` array and the deprecated `assetUri` is
+ * dropped, so {@link sourceInputAttachments} cannot double-count a file.
+ */
+function mergeSourceInput(
+  existing: SourceInput | undefined,
+  mutation: Extract<GraphMutation, { kind: 'setSourceInput' }>,
+): SourceInput {
+  const next: SourceInput = { ...(existing ?? {}) };
+  const hadLegacy = next.assetUri !== undefined;
+
+  if (mutation.value !== undefined) next.value = mutation.value;
+
+  if (mutation.attachments !== undefined) {
+    // Start from the legacy file when the draft has never been converted, so an explicit list
+    // update does not drop a single legacy attachment that was already there.
+    const base = hadLegacy ? sourceInputAttachments(existing) : [];
+    const byUri = new Map<string, SourceAttachment>();
+    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
+    for (const attachment of mutation.attachments) byUri.set(attachment.assetUri, attachment);
+    next.attachments = [...byUri.values()];
+    delete next.assetUri;
+  } else if (mutation.assetUri !== undefined) {
+    const base = sourceInputAttachments(existing);
+    const byUri = new Map<string, SourceAttachment>();
+    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
+    byUri.set(mutation.assetUri, { assetUri: mutation.assetUri });
+    next.attachments = [...byUri.values()];
+    delete next.assetUri;
+  }
+
+  return next;
 }
 
 function requireArtifact(

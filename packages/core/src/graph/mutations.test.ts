@@ -631,3 +631,99 @@ describe('setSourceInput', () => {
     ).toThrow(/is not an entry/);
   });
 });
+
+/**
+ * An entry input is a *patch*: text and files are edited independently.
+ *
+ * Before this, `setSourceInput` rebuilt `sourceInput` from the mutation alone, so editing the
+ * text silently dropped every attachment and updating a file wiped the text. These cases pin
+ * the merge rules down: text and a multi-file list survive each other's edits.
+ */
+describe('setSourceInput multi-attachment merge', () => {
+  function entryGraph(): GraphIR {
+    return {
+      graphId: 'graph-entry',
+      version: 1,
+      nodes: [{ id: 'a-topic', nodeType: 'artifact', label: 'Topic', dataType: { ...MD } }],
+      edges: [],
+      blackboardSchemaVersion: 1,
+    };
+  }
+
+  const first = { id: 'att-1', assetUri: 'sl://local/uploads/one.png', name: 'one.png', mimeType: 'image/png', sizeBytes: 100 };
+  const second = { id: 'att-2', assetUri: 'sl://local/uploads/two.pdf', name: 'two.pdf', mimeType: 'application/pdf', sizeBytes: 200 };
+
+  it('keeps text and all files across add, remove and text edits', () => {
+    // Set text plus two attachments.
+    let graph = applyMutations(entryGraph(), [
+      { kind: 'setSourceInput', nodeId: 'a-topic', value: '第一版文案', attachments: [first, second] },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(graph, 'a-topic').sourceInput).toEqual({
+      value: '第一版文案',
+      attachments: [first, second],
+    });
+
+    // Remove one attachment by sending the remaining list; the text must survive.
+    graph = applyMutations(graph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', attachments: [first] },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(graph, 'a-topic').sourceInput).toEqual({
+      value: '第一版文案',
+      attachments: [first],
+    });
+
+    // Edit only the text; the remaining attachment must survive.
+    graph = applyMutations(graph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', value: '第二版文案' },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(graph, 'a-topic').sourceInput).toEqual({
+      value: '第二版文案',
+      attachments: [first],
+    });
+  });
+
+  it('folds a legacy assetUri into the attachment list without touching the text', () => {
+    let graph = applyMutations(entryGraph(), [
+      { kind: 'setSourceInput', nodeId: 'a-topic', value: '保留文本', assetUri: 'sl://local/uploads/legacy.png' },
+    ]).graph;
+    // The legacy single file is materialised as a one-element list, text kept.
+    expect(nodeOf<ArtifactNode>(graph, 'a-topic').sourceInput).toEqual({
+      value: '保留文本',
+      attachments: [{ assetUri: 'sl://local/uploads/legacy.png' }],
+    });
+
+    // Adding another file keeps the legacy one rather than replacing it.
+    graph = applyMutations(graph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', assetUri: 'sl://local/uploads/extra.png' },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(graph, 'a-topic').sourceInput).toEqual({
+      value: '保留文本',
+      attachments: [
+        { assetUri: 'sl://local/uploads/legacy.png' },
+        { assetUri: 'sl://local/uploads/extra.png' },
+      ],
+    });
+  });
+
+  it('preserves a legacy assetUri when only the value is edited', () => {
+    const graph: GraphIR = {
+      ...entryGraph(),
+      nodes: [
+        {
+          id: 'a-topic',
+          nodeType: 'artifact',
+          label: 'Topic',
+          dataType: { ...MD },
+          sourceInput: { value: '旧文本', assetUri: 'sl://local/uploads/legacy.png' },
+        },
+      ],
+    };
+    const next = applyMutations(graph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', value: '新文本' },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(next, 'a-topic').sourceInput).toEqual({
+      value: '新文本',
+      assetUri: 'sl://local/uploads/legacy.png',
+    });
+  });
+});

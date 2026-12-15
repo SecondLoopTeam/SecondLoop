@@ -27,9 +27,13 @@ export type {
   RerunScope,
   SandboxResultStatus,
   SkillVariantOverride,
+  SourceAttachment,
+  SourceInput,
   StepNode,
   UsageReport,
 } from './graph.js';
+
+export { sourceInputAttachments } from './graph.js';
 
 export { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES } from './mutation.js';
 export type {

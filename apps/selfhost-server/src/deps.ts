@@ -218,6 +218,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     provider: browserProvider,
     signingSecret: config.signingSecret,
     profileStore: browserProfileStore,
+    // Keep the gateway's wait window in step with the value the canvas is told about, so the
+    // drawer's countdown reaches zero exactly when the container is released.
+    humanLoginWaitMs: config.browserHumanLoginWaitSec * 1000,
     onCheckpointWaiting: async (checkpoint) => {
       // Publish a real canvas `checkpoint_waiting` event so the top-bar badge and the step
       // card learn about the login wall without polling. The event is kept per-run in the
@@ -236,12 +239,25 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         if (!stepExists) return;
 
         let loginUrl: string | undefined;
+        let profileDisplayName: string | undefined;
         if (checkpoint.profileKey !== undefined) {
           const profile = await browserProfileStore
             .getProfile(config.workspaceId, config.actorId, checkpoint.profileKey)
             .catch(() => null);
           loginUrl = profile?.startUrl;
+          profileDisplayName = profile?.displayName;
         }
+
+        // The step's label is what the login drawer's heading shows; the step node always
+        // exists because this handler bails above when it does not.
+        const stepNode = graph?.nodes.find((node) => node.id === stepNodeId);
+        const stepLabel = stepNode?.label;
+
+        // The wait window and its deadline. A suspended re-publish happens *after* the window
+        // elapsed, so its deadline is not meaningful; only the initial (path A) publish
+        // carries a live countdown.
+        const waitTimeoutSec = config.browserHumanLoginWaitSec;
+        const deadlineAt = new Date(Date.now() + waitTimeoutSec * 1000).toISOString();
 
         // The interpreter owns its own in-run seq counter and is suspended inside the sandbox
         // wait while this fires, so publish at max+1 the same way the abort routes do; the
@@ -262,7 +278,11 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
             reason: checkpoint.reason,
             ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
             ...(loginUrl === undefined ? {} : { loginUrl }),
-            ...(checkpoint.suspended === true ? { suspended: true } : {}),
+            ...(stepLabel === undefined ? {} : { stepLabel }),
+            ...(profileDisplayName === undefined ? {} : { profileDisplayName }),
+            ...(checkpoint.suspended === true
+              ? { suspended: true }
+              : { waitTimeoutSec, deadlineAt }),
           },
         });
       } catch (error) {

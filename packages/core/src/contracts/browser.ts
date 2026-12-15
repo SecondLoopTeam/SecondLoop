@@ -148,6 +148,14 @@ export interface BrowserLoginCheckpoint {
   currentUrl?: string;
   /** The profile's configured login entry URL, so the drawer can show "去登录" guidance. */
   loginUrl?: string;
+  /** Human-friendly name of the step the checkpoint belongs to, for the drawer's heading. */
+  stepLabel?: string;
+  /** The profile's display name, so the operator knows which account to log into. */
+  profileDisplayName?: string;
+  /** How long the backend will wait for a human login before releasing the container, in seconds. */
+  waitTimeoutSec?: number;
+  /** ISO timestamp of when that wait window closes, so the drawer can count down precisely. */
+  deadlineAt?: string;
   /** `true` once the online wait window elapsed and the browser container was released; the
    * checkpoint then stays pending until the operator logs in later and resumes the step. */
   suspended?: boolean;

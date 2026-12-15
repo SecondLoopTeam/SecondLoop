@@ -85,6 +85,13 @@ export interface SelfhostLlmGatewayOptions {
   resolveCredentials?: () => Promise<LlmCredentialSnapshot | null>;
   /** Injected for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
+  /**
+   * Base delay between automatic upstream retries, in milliseconds.
+   *
+   * A transient 5xx or a dropped connection is retried up to two times with a short jittered
+   * backoff. Tests set this to `0` so the retry path does not slow the suite.
+   */
+  retryDelayMs?: number;
 }
 
 export interface SelfhostLlmGateway extends LlmGatewayPort {
@@ -109,6 +116,58 @@ export function createSelfhostLlmGateway(
 ): SelfhostLlmGateway {
   const fetchImpl = options.fetchImpl ?? fetch;
   const tokenSecret = deriveSecret(options.signingSecret, 'sandbox-proxy-token');
+  const retryBaseDelayMs = options.retryDelayMs ?? 250;
+  const MAX_UPSTREAM_RETRIES = 2;
+  // Logical model-proxy requests per (run, node, attempt). Each tool-loop iteration issues
+  // one, so this is the gateway-side twin of the container's own `maxSteps` guard. Counted
+  // per logical request, not per network retry: a transient 5xx retried twice still costs one
+  // step, and the caller's allowance is `maxSteps + 1` to leave room for one manifest repair.
+  const proxyRequestCounts = new Map<string, number>();
+
+  /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
+  function isTransientStatus(status: number): boolean {
+    return status === 429 || status === 502 || status === 503 || status === 504;
+  }
+
+  function isAbortError(error: unknown): boolean {
+    return error instanceof Error && error.name === 'AbortError';
+  }
+
+  function retryDelay(attempt: number): Promise<void> {
+    const base = retryBaseDelayMs * (attempt + 1);
+    // Full jitter on top of the linear base; with `retryDelayMs: 0` this is a no-op, which is
+    // how tests run the retry path without waiting.
+    const delay = base === 0 ? 0 : base + Math.floor(Math.random() * base);
+    return delay === 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  /**
+   * Fetch an upstream request, silently retrying transient failures *before* any bytes are
+   * relayed downstream.
+   *
+   * A network error (a fetch `TypeError`) or a transient status (429/502/503/504) is retried
+   * up to twice with a short jittered backoff. An `AbortError` from the caller's
+   * `AbortSignal.timeout` is never retried — the budget is spent, retrying would only extend
+   * it. A 400/401/403/404 is returned as-is so the caller fails fast with the real status.
+   * The response body of a retried status is cancelled so the connection is freed.
+   */
+  async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 0; attempt <= MAX_UPSTREAM_RETRIES; attempt += 1) {
+      try {
+        const response = await fetchImpl(url, init);
+        if (response.ok || !isTransientStatus(response.status) || attempt === MAX_UPSTREAM_RETRIES) {
+          return response;
+        }
+        await response.body?.cancel().catch(() => undefined);
+      } catch (error) {
+        if (isAbortError(error) || attempt === MAX_UPSTREAM_RETRIES) throw error;
+        // Any non-abort throw out of fetch is a network-level failure; fall through to retry.
+      }
+      await retryDelay(attempt);
+    }
+    // Unreachable: the loop returns or throws on its last iteration.
+    throw new Error('upstream request failed after retries');
+  }
 
   function signPayload(encodedPayload: string): string {
     return hmacSha256Base64Url(tokenSecret, encodedPayload);
@@ -192,7 +251,7 @@ export function createSelfhostLlmGateway(
         ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
         : creds.advancedParams;
 
-      const response = await fetchImpl(upstreamUrl('chat/completions', baseUrl), {
+      const response = await fetchWithRetry(upstreamUrl('chat/completions', baseUrl), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -274,7 +333,22 @@ export function createSelfhostLlmGateway(
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
       const creds = await effective();
 
-      const upstream = await fetchImpl(upstreamUrl('chat/completions', creds.baseUrl), {
+      // Gateway-side step backstop. The container already stops its own tool loop at
+      // `maxSteps`; this catches a harness that ignored it (or an older image that never got
+      // the env). One extra request is allowed so a single manifest self-repair turn still
+      // works before the ceiling bites.
+      const requestKey = `${claims.runId}#${claims.nodeId}#${String(claims.attempt)}`;
+      const used = (proxyRequestCounts.get(requestKey) ?? 0) + 1;
+      proxyRequestCounts.set(requestKey, used);
+      if (used > claims.budget.maxSteps + 1) {
+        return sseResponse(async function* overBudget() {
+          yield {
+            error: `步骤执行超过安全步数上限（${String(claims.budget.maxSteps)} 步），已自动停止以防止死循环`,
+          };
+        });
+      }
+
+      const upstream = await fetchWithRetry(upstreamUrl('chat/completions', creds.baseUrl), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',

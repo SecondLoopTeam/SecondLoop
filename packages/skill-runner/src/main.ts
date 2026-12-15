@@ -29,6 +29,9 @@ const IMAGE_MODEL_REF = process.env.SECONDLOOP_IMAGE_MODEL_REF ?? '';
 const CONTROL_URL = process.env.SECONDLOOP_CONTROL_URL ?? '';
 const BROWSER_MCP_URL = process.env.SECONDLOOP_BROWSER_MCP_URL ?? '';
 const BROWSER_MCP_TOKEN = process.env.SECONDLOOP_BROWSER_MCP_TOKEN ?? '';
+// The per-node step ceiling the control plane injected. Absent/empty means "no container-side
+// limit" (older deployments); the gateway still enforces its own backstop.
+const MAX_STEPS = Number(process.env.SECONDLOOP_MAX_STEPS ?? '') || undefined;
 /**
  * How long one browser MCP call may take.
  *
@@ -97,6 +100,7 @@ async function main(): Promise<void> {
       streamFn,
       ...(extraTools.length === 0 ? {} : { extraTools }),
       ...(mcpConnections.length === 0 ? {} : { mcpConnections }),
+      ...(MAX_STEPS === undefined ? {} : { maxSteps: MAX_STEPS }),
     });
   } catch (error) {
     // Nothing owns the MCP transports yet, so close them here rather than leak the HTTP/SSE

@@ -8,6 +8,7 @@ import type {
   MediaKind,
   PortSpec,
   RerunScope,
+  SourceAttachment,
   StepNode,
   UsageReport,
 } from '../contracts/graph.js';
@@ -40,6 +41,27 @@ export interface RunNodeView {
   artifact?: ArtifactEnvelope;
   /** Short-lived URL the canvas can load directly for an image artifact. */
   artifactUrl?: string;
+  /**
+   * Every media URL for this node's artifact, so a multi-image (list/bundle) product can be
+   * shown as an album. A single-media artifact has exactly one entry, equal to `artifactUrl`;
+   * `artifactUrl` is kept as the compatibility field a single-image card still reads.
+   */
+  mediaUrls?: string[];
+  /**
+   * Named media items when the artifact is a multi-file/list product.
+   *
+   * Carries what a plain URL cannot — a human file name, MIME type and size — which the Wave
+   * 2B album needs to label each image without a second round trip. Absent for single media.
+   */
+  items?: { url: string; name?: string; mimeType?: string; sizeBytes?: number }[];
+  /**
+   * Whether this node's artifact was served from the cache instead of recomputed.
+   *
+   * This cannot be inferred from `state` (a cache hit still ends `succeeded`), so it has to
+   * be read off the event stream; without it the "缓存命中" badge vanished after a refresh
+   * even though the run had clearly not re-executed the step.
+   */
+  fromCache?: boolean;
   /** Why the node did not run, when `state === 'skipped'`. */
   skipReason?: string;
   error?: string;
@@ -261,7 +283,10 @@ export interface StartRunRequest {
    * make every run overwrite the last one's input in the draft's undo history. The value is
    * merged into the frozen snapshot for this run only.
    */
-  entryInputs?: Record<string, { value?: unknown; assetUri?: string }>;
+  entryInputs?: Record<
+    string,
+    { value?: unknown; assetUri?: string; attachments?: SourceAttachment[] }
+  >;
 }
 
 export interface StartRunResponse {
@@ -331,6 +356,16 @@ export interface ArtifactPreviewResponse {
   /** Signed download URL, always present. */
   url: string;
   sizeBytes: number;
+  /**
+   * Every media URL for this artifact, for a multi-file/list product.
+   *
+   * A single-media artifact has exactly one entry equal to `url`; `url` is kept as the
+   * compatibility field so a single-image card is unaffected. The Wave 2B album reads this
+   * to render every image rather than only the first.
+   */
+  mediaUrls?: string[];
+  /** Named media items when the artifact is a multi-file/list product. */
+  items?: { url: string; name?: string; mimeType?: string; sizeBytes?: number }[];
 }
 
 /** A new node a canvas gesture or an agent asked for. */
@@ -527,6 +562,14 @@ export interface PendingApproval {
   reason?: string;
   loginUrl?: string;
   currentUrl?: string;
+  /** Human-friendly name of the step the checkpoint belongs to. */
+  stepLabel?: string;
+  /** The profile's display name, so the operator knows which account to log into. */
+  profileDisplayName?: string;
+  /** How long the backend will wait for a human login before releasing the container, in seconds. */
+  waitTimeoutSec?: number;
+  /** ISO timestamp of when that wait window closes, for a precise countdown. */
+  deadlineAt?: string;
   /** `true` when the online wait elapsed and the container was released (path B). */
   suspended?: boolean;
 }

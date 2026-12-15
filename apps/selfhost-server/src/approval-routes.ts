@@ -163,6 +163,18 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
             ...(typeof mark.payload['currentUrl'] === 'string'
               ? { currentUrl: mark.payload['currentUrl'] }
               : {}),
+            ...(typeof mark.payload['stepLabel'] === 'string'
+              ? { stepLabel: mark.payload['stepLabel'] }
+              : {}),
+            ...(typeof mark.payload['profileDisplayName'] === 'string'
+              ? { profileDisplayName: mark.payload['profileDisplayName'] }
+              : {}),
+            ...(typeof mark.payload['waitTimeoutSec'] === 'number'
+              ? { waitTimeoutSec: mark.payload['waitTimeoutSec'] }
+              : {}),
+            ...(typeof mark.payload['deadlineAt'] === 'string'
+              ? { deadlineAt: mark.payload['deadlineAt'] }
+              : {}),
             ...(suspended ? { suspended: true } : {}),
           });
           continue;

@@ -427,6 +427,99 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     return c.json({ ok: true, runId: nextRunId });
   });
 
+  // --- Abandon a browser-login checkpoint. Two paths, one exit. ---
+  //
+  // Path A (session still waiting): release the browser container and let the tool's wait
+  // resolve, so the operator is not stuck behind a login wall they have given up on.
+  // Path B (already suspended): the container is gone; the record below is what clears it.
+  // Either way a rejecting decision row removes the checkpoint from `pendingApprovals` and a
+  // `node_aborted` event clears the step card, so nothing is left looking live.
+  api.post('/checkpoints/:runId/:nodeId/abort', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const identity = guard.identity as Identity;
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+
+    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'run not found' }, 404);
+    if (row.workspaceId !== identity.workspaceId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const graph = row.graphSnapshot as GraphIR;
+    const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+    if (node === undefined) return c.json({ error: 'node not found' }, 404);
+    if (node.nodeType !== 'step') {
+      return c.json({ error: 'node is not a step' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { attempt?: unknown };
+    const requestedAttempt = typeof body.attempt === 'number' ? body.attempt : undefined;
+
+    // The checkpoint must exist, or any authenticated caller could conjure an abort onto an
+    // arbitrary step. Same guard the resume route uses.
+    const events = await deps.eventBus.replayAfterSeq(runId, 0);
+    const checkpoint = events
+      .filter(
+        (event) =>
+          event.kind === 'checkpoint_waiting' &&
+          event.nodeId === nodeId &&
+          (requestedAttempt === undefined || event.attempt === requestedAttempt) &&
+          event.payload['checkpointKind'] === 'browser_login',
+      )
+      .sort((a, b) => b.seq - a.seq)[0];
+    if (checkpoint === undefined) {
+      return c.json({ error: 'no pending browser-login checkpoint for this node' }, 409);
+    }
+    const attempt = checkpoint.attempt;
+    const suspended = checkpoint.payload['suspended'] === true;
+
+    // Path A: release the live container so the tool's wait resolves now. Path B: no live
+    // session, but calling this is harmless and also covers a session that outlived its
+    // suspension.
+    await deps.browserGateway
+      ?.releaseJobSession(identity.workspaceId, runId, nodeId, attempt, 'login_aborted_by_operator')
+      .catch(() => undefined);
+    // A still-running sandbox job would otherwise keep burning tokens after the operator
+    // gave up; abort it so the callback reports the step stopped rather than a success.
+    const jobId = await deps.repository.getActiveJobId(runId, nodeId).catch(() => null);
+    if (jobId !== null) {
+      await deps.sandbox.abortJob(jobId).catch(() => undefined);
+    }
+
+    // A rejecting decision row is what removes the checkpoint from `pendingApprovals`: the
+    // list treats any decision on `(nodeId, attempt)` as answered. Written once; a retry or a
+    // second operator gets the same key and no error.
+    await deps.db
+      .insert(approvals)
+      .values({
+        runId,
+        nodeId,
+        attempt,
+        decision: 'reject',
+        actorId: identity.actorId,
+        idempotencyKey: `browser-abort-${runId}-${nodeId}-${String(attempt)}`,
+      })
+      .onConflictDoNothing();
+
+    // Clear the step card: a terminal `node_aborted` is what the card reads to drop its
+    // "需要登录" state. Skipped for a suspended checkpoint whose run already ended (it has its
+    // own terminal event), but publishing again is idempotent and keeps the reason visible.
+    const seq = events.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
+    await deps.eventBus.publish(runId, {
+      runId,
+      nodeId,
+      attempt,
+      seq,
+      ts: Date.now(),
+      kind: 'node_aborted',
+      payload: { reason: suspended ? 'login_aborted_by_operator' : 'login_abandoned' },
+    });
+
+    return c.json({ ok: true });
+  });
+
   api.post('/sessions/:id/complete-login', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
