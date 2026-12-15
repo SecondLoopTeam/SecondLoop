@@ -56,7 +56,7 @@ describe('browser login UI wiring', () => {
   const profiles = source('./BrowserProfilesTab.tsx');
   const drawer = source('./BrowserLoginDrawer.tsx');
   const modal = source('./BrowserLiveViewModal.tsx');
-  const inspector = source('./StepInspector.tsx');
+  const inspector = source('./NodeDetailDrawer.tsx');
   const settings = source('./SettingsDialog.tsx');
   const api = source('../api.ts');
 

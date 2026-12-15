@@ -63,7 +63,16 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     messages: initialMessages,
   });
 
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(props.seedInstruction ?? '');
+
+  // Re-seed the composer whenever the shell hands over a fresh repair instruction. Keyed on
+  // the nonce so re-sending the same sentence still refreshes the field.
+  useEffect(() => {
+    if (props.seedInstruction !== undefined && props.seedInstruction !== '') {
+      setInput(props.seedInstruction);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.seedNonce]);
   const [appliedIds, setAppliedIds] = useState<Record<string, boolean>>(() =>
     loadApplied(activeGraphId),
   );

@@ -1,0 +1,1532 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  ArtifactNode,
+  ArtifactPreviewResponse,
+  BrowserProfileSummary,
+  CanvasStreamEvent,
+  GraphIR,
+  GraphMutation,
+  GraphNode,
+  LightTransformOp,
+  RunView,
+  SkillSummary,
+  SourceAttachment,
+  StepNode,
+} from '@secondloop/core';
+import { sourceInputAttachments } from '@secondloop/core';
+import {
+  SOURCE_BADGE,
+  artifactPreviewView,
+  canPublish,
+  configFields,
+  describeRunError,
+  formatBytes,
+  parseConfigValue,
+  stepSource,
+} from '@secondloop/ui-canvas';
+import type { NodeRuntime, NodeStream, SkillOption } from '@secondloop/ui-canvas';
+import { getNodeTrace, getSkill } from '../api.js';
+import { Icon } from '../icons/Icon.js';
+import {
+  DEFAULT_TRANSFORM_OP,
+  STEP_STATUS_LABEL,
+  TRANSFORM_OPS,
+  TRANSFORM_OP_LABEL,
+  attachmentName,
+  buildTraceTimeline,
+  consumerStepsOf,
+  downstreamArtifactsOf,
+  formatDurationZh,
+  isArtifact,
+  isStep,
+  producerStepOf,
+  producedArtifactIdsOf,
+  stepPurpose,
+  stepStatusKey,
+  upstreamArtifactsOf,
+  usageLine,
+  type StepStatusKey,
+  type TimelineEntry,
+} from './node-detail-helpers.js';
+
+/**
+ * The unified, single-layer 400px node drawer.
+ *
+ * One right-hand column, one skeleton. It replaces the old 340px inspector plus the 360px
+ * skill drawer that used to sit side by side and squeeze the canvas by 700px, and it folds
+ * the trace panel's one useful view (a human timeline) into the step's "执行记录" tab.
+ *
+ * The caller mounts it as `key={node.id}` so every local form state — the step name, the
+ * prompt draft, the skill body, the parameter drafts, the entry text — resets atomically
+ * when the operator switches nodes. That is the "zero bleed" contract: no field can carry
+ * an old node's value into a new node's drawer.
+ */
+
+export type DrawerTab = 'overview' | 'settings' | 'history';
+
+export interface NodeDetailDrawerProps {
+  node: GraphNode;
+  graph: GraphIR;
+  run: RunView | null;
+  events: readonly CanvasStreamEvent[];
+  runtimes: Readonly<Record<string, NodeRuntime>>;
+  streams: Readonly<Record<string, NodeStream>>;
+  skills: readonly SkillSummary[];
+  skillOptions: readonly SkillOption[];
+  browserProfiles: readonly BrowserProfileSummary[];
+  previews: Readonly<Record<string, ArtifactPreviewResponse>>;
+  previewErrors: Readonly<Record<string, string>>;
+  initialTab?: DrawerTab;
+  /** A single-node agent turn is in flight. */
+  busy?: boolean;
+  error?: string | null;
+  notice?: string | null;
+  onClose(): void;
+  onSelectNode(nodeId: string, tab?: DrawerTab): void;
+  onPropose(mutations: GraphMutation[], label: string): void;
+  onConverse(instruction: string, mode: 'design' | 'runtime'): void;
+  onOpenReview(nodeId: string): void;
+  onOpenLogin(nodeId: string): void;
+  onCreateProfile(): void;
+  onRerun(nodeId: string, scope: 'single' | 'downstream'): void;
+  onSteer(nodeId: string, instruction: string): void;
+  onAbort(nodeId: string): void;
+  onLoadPreview(nodeId: string): void;
+  onReplaceArtifact(nodeId: string, file: File): void;
+  onRestoreArtifact(nodeId: string): void;
+  onUploadSourceAsset(nodeId: string, file: File): Promise<void>;
+}
+
+export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
+  const { node } = props;
+  return (
+    <aside
+      aria-label="节点详情"
+      data-node-drawer="true"
+      data-node-id={node.id}
+      data-node-kind={node.nodeType}
+      className="z-30 flex h-full w-[400px] shrink-0 flex-col border-l border-border bg-surface"
+    >
+      {node.nodeType === 'step' ? (
+        <StepDrawer {...props} node={node} />
+      ) : isEntryNode(props.graph, node) ? (
+        <EntryDrawer {...props} node={node} />
+      ) : (
+        <ArtifactDrawer {...props} node={node} />
+      )}
+    </aside>
+  );
+}
+
+/** An entry artifact is one with no incoming edge; it is where a run starts. */
+export function isEntryNode(graph: GraphIR, node: ArtifactNode): boolean {
+  return !graph.edges.some((edge) => edge.target === node.id);
+}
+
+/* ------------------------------------------------------------------ *
+ * Shared chrome
+ * ------------------------------------------------------------------ */
+
+function CloseButton(props: { onClose(): void }) {
+  return (
+    <button
+      type="button"
+      aria-label="关闭抽屉"
+      onClick={props.onClose}
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+    >
+      <Icon name="close" size={18} />
+    </button>
+  );
+}
+
+function Badge(props: { children: React.ReactNode; tone?: 'accent' | 'neutral' | 'success' | 'warning' }) {
+  const tone = props.tone ?? 'neutral';
+  const cls =
+    tone === 'accent'
+      ? 'bg-accent-soft text-accent-ink'
+      : tone === 'success'
+        ? 'bg-success-soft text-success-ink'
+        : tone === 'warning'
+          ? 'bg-warning-soft text-warning-ink'
+          : 'bg-surface-sunken text-text-secondary';
+  return (
+    <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${cls}`}>
+      {props.children}
+    </span>
+  );
+}
+
+const STATUS_TONE: Record<StepStatusKey, 'neutral' | 'accent' | 'success' | 'warning' | 'danger'> = {
+  ready: 'neutral',
+  running: 'accent',
+  waiting_approval: 'warning',
+  needs_login: 'warning',
+  succeeded: 'success',
+  failed: 'danger',
+  skipped: 'neutral',
+};
+
+function StatusPill(props: { status: StepStatusKey }) {
+  const tone = STATUS_TONE[props.status];
+  const cls =
+    tone === 'accent'
+      ? 'bg-accent-soft text-accent-ink'
+      : tone === 'success'
+        ? 'bg-success-soft text-success-ink'
+        : tone === 'warning'
+          ? 'bg-warning-soft text-warning-ink'
+          : tone === 'danger'
+            ? 'bg-danger-soft text-danger-ink'
+            : 'bg-surface-sunken text-text-secondary';
+  const dot =
+    tone === 'accent'
+      ? 'bg-accent'
+      : tone === 'success'
+        ? 'bg-success'
+        : tone === 'warning'
+          ? 'bg-warning'
+          : tone === 'danger'
+            ? 'bg-danger'
+            : 'bg-text-muted';
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-label-sm text-label-sm ${cls}`}>
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} aria-hidden="true" />
+      {STEP_STATUS_LABEL[props.status]}
+    </span>
+  );
+}
+
+function Tabs(props: { active: DrawerTab; onChange(tab: DrawerTab): void }) {
+  const items: { key: DrawerTab; label: string }[] = [
+    { key: 'overview', label: '概览与运行' },
+    { key: 'settings', label: '设置与指令' },
+    { key: 'history', label: '执行记录' },
+  ];
+  return (
+    <nav
+      role="tablist"
+      data-drawer-tabs="true"
+      className="flex shrink-0 items-center gap-space-lg border-b border-border px-space-lg"
+    >
+      {items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          role="tab"
+          aria-selected={props.active === item.key}
+          data-tab={item.key}
+          onClick={() => props.onChange(item.key)}
+          className={`-mb-px border-b-2 py-2.5 font-label-md text-label-md transition-colors ${
+            props.active === item.key
+              ? 'border-accent text-accent'
+              : 'border-transparent text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          {item.label}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+const INPUT_CLASS =
+  'h-[30px] w-full rounded-lg border border-border bg-surface-raised px-2.5 font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
+
+const TEXTAREA_CLASS =
+  'w-full resize-none rounded-lg border border-border bg-surface-raised p-2.5 font-body-sm text-body-sm leading-relaxed text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
+
+const PRIMARY_BTN =
+  'flex h-8 items-center justify-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40';
+
+const SECONDARY_BTN =
+  'flex h-8 items-center justify-center gap-1 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40';
+
+/* ------------------------------------------------------------------ *
+ * Step drawer
+ * ------------------------------------------------------------------ */
+
+function stepIcon(node: StepNode) {
+  if (node.kind === 'light') return node.lightSpec?.mode === 'builtin_transform' ? 'tune' : 'bolt';
+  return 'auto_awesome';
+}
+
+function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
+  const { node, graph, run, runtimes, streams, skills } = props;
+  const [tab, setTab] = useState<DrawerTab>(props.initialTab ?? 'overview');
+
+  const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
+  const stream = streams[node.id];
+  const loginWaiting = stream?.checkpoint?.checkpointKind === 'browser_login';
+  const status = stepStatusKey(runNode?.state, { loginWaiting });
+  const usage = stream?.usage ?? runNode?.usage;
+  const skill = skills.find((entry) => entry.name === node.skillRef?.skillId);
+  const source = stepSource(node);
+
+  return (
+    <>
+      <StepHeader node={node} source={source} status={status} onClose={props.onClose} onPropose={props.onPropose} />
+      <Tabs active={tab} onChange={setTab} />
+      <div className="min-h-0 flex-1 overflow-y-auto p-space-lg" data-drawer-panel={tab}>
+        {tab === 'overview' ? (
+          <StepOverview
+            {...props}
+            node={node}
+            status={status}
+            loginWaiting={loginWaiting}
+            usage={usage}
+            stream={stream}
+            runNodeError={runNode?.error}
+            runAvailable={run !== null}
+          />
+        ) : tab === 'settings' ? (
+          <StepSettings {...props} node={node} skill={skill} />
+        ) : (
+          <StepHistory node={node} graph={graph} run={run} liveEvents={props.events} />
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-space-sm border-t border-border bg-surface px-space-lg py-space-md">
+        <button
+          type="button"
+          className={`${PRIMARY_BTN} flex-1`}
+          disabled={run === null}
+          onClick={() => props.onRerun(node.id, 'single')}
+        >
+          单步重跑
+        </button>
+        <button
+          type="button"
+          className={`${SECONDARY_BTN} flex-1`}
+          disabled={run === null}
+          onClick={() => props.onRerun(node.id, 'downstream')}
+        >
+          重跑下游
+        </button>
+      </div>
+    </>
+  );
+}
+
+function StepHeader(props: {
+  node: StepNode;
+  source: ReturnType<typeof stepSource>;
+  status: StepStatusKey;
+  onClose(): void;
+  onPropose(mutations: GraphMutation[], label: string): void;
+}) {
+  const { node, onPropose } = props;
+  const [name, setName] = useState(node.label);
+  const commit = (): void => {
+    const next = name.trim();
+    if (next === '' || next === node.label) {
+      setName(node.label);
+      return;
+    }
+    onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { label: next } }], '重命名步骤');
+  };
+  return (
+    <div className="shrink-0 border-b border-border/60 px-space-lg pb-space-md pt-space-lg">
+      <div className="flex items-start gap-2.5">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+          <Icon name={stepIcon(node)} size={17} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <textarea
+            aria-label="步骤名称"
+            rows={2}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                event.currentTarget.blur();
+              }
+            }}
+            className="h-[42px] w-full resize-none break-words rounded border border-transparent px-1 py-0.5 font-title-md text-title-md text-text-primary hover:border-border focus:border-accent focus:bg-surface-raised focus:outline-none"
+          />
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <Badge tone={props.source === 'light' ? 'neutral' : props.source === 'variant' ? 'accent' : 'neutral'}>
+              {SOURCE_BADGE[props.source]}
+            </Badge>
+            <StatusPill status={props.status} />
+          </div>
+        </div>
+        <CloseButton onClose={props.onClose} />
+      </div>
+    </div>
+  );
+}
+
+function StepOverview(
+  props: NodeDetailDrawerProps & {
+    node: StepNode;
+    status: StepStatusKey;
+    loginWaiting: boolean;
+    usage: { durationMs?: number; tokens?: number; estimatedCostUsdMicros?: number } | undefined;
+    stream: NodeStream | undefined;
+    runNodeError: string | undefined;
+    runAvailable: boolean;
+  },
+) {
+  const { node, graph, status, usage, stream } = props;
+  const inputs = upstreamArtifactsOf(graph, node.id);
+  const outputs = downstreamArtifactsOf(graph, node.id);
+  const [steer, setSteer] = useState('');
+  const skill = props.skills.find((entry) => entry.name === node.skillRef?.skillId);
+  const usageText = usageLine(usage);
+  // A step's model deltas can be stamped against the artifact it fills, not the step id,
+  // so the live transcript is the step's own text plus every artifact it produces.
+  const streamText = [
+    stream?.text ?? '',
+    ...producedArtifactIdsOf(graph, node.id).map((artifactId) => props.streams[artifactId]?.text ?? ''),
+  ]
+    .join('')
+    .trim();
+
+  const sendSteer = (): void => {
+    const text = steer.trim();
+    if (text === '') return;
+    props.onSteer(node.id, text);
+    setSteer('');
+  };
+
+  return (
+    <div className="space-y-space-lg">
+      <p className="font-body-md text-body-md leading-relaxed text-text-secondary">
+        {stepPurpose(node, skill)}
+      </p>
+
+      <div className="space-y-space-sm">
+        <div className="flex items-start gap-2">
+          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">输入</span>
+          <div className="flex flex-wrap gap-1.5">
+            {inputs.length === 0 ? (
+              <span className="font-body-sm text-body-sm text-text-muted">无上游输入</span>
+            ) : (
+              inputs.map((artifact) => (
+                <button
+                  key={artifact.id}
+                  type="button"
+                  data-jump-node={artifact.id}
+                  onClick={() => props.onSelectNode(artifact.id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-1 font-label-sm text-label-sm text-text-primary transition-colors hover:border-accent hover:text-accent"
+                >
+                  <Icon name="description" size={13} className="text-text-secondary" />
+                  <span className="max-w-[160px] truncate">{artifact.label}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+        <div className="flex items-start gap-2">
+          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">产出</span>
+          <div className="flex flex-wrap gap-1.5">
+            {outputs.length === 0 ? (
+              <span className="font-body-sm text-body-sm text-text-muted">未声明产出</span>
+            ) : (
+              outputs.map((artifact) => (
+                <button
+                  key={artifact.id}
+                  type="button"
+                  data-jump-node={artifact.id}
+                  onClick={() => props.onSelectNode(artifact.id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-warning/40 bg-warning-soft px-2.5 py-1 font-label-sm text-label-sm text-warning-ink transition-colors hover:border-warning"
+                >
+                  <Icon name="description" size={13} />
+                  <span className="max-w-[160px] truncate">{artifact.label}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {status === 'running' ? (
+        <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
+          <div className="flex items-center justify-between border-b border-border px-space-md py-2">
+            <span className="flex items-center gap-1.5 font-label-md text-label-md text-text-primary">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-60" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+              </span>
+              运行输出
+            </span>
+            <button
+              type="button"
+              className="font-label-sm text-label-sm text-danger-ink hover:underline"
+              onClick={() => props.onAbort(node.id)}
+            >
+              中止
+            </button>
+          </div>
+          <div
+            data-stream-output="true"
+            className="max-h-[160px] overflow-y-auto whitespace-pre-wrap break-words p-space-md font-body-sm text-body-sm leading-relaxed text-text-primary"
+          >
+            {streamText !== '' ? streamText : '正在执行…'}
+          </div>
+          <form
+            className="flex items-center gap-1.5 border-t border-border bg-surface px-space-md py-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              sendSteer();
+            }}
+          >
+            <input
+              value={steer}
+              onChange={(event) => setSteer(event.target.value)}
+              placeholder="插话纠偏：告诉这一步要改什么"
+              className={INPUT_CLASS}
+            />
+            <button type="submit" className={PRIMARY_BTN} disabled={steer.trim() === ''}>
+              纠偏
+            </button>
+          </form>
+        </div>
+      ) : null}
+
+      {status === 'needs_login' ? (
+        <div className="rounded-xl border border-warning/40 bg-warning-soft/60 p-space-md">
+          <div className="flex items-center gap-1.5 font-label-md text-label-md text-warning-ink">
+            <Icon name="verified_user" size={15} />
+            需要登录验证
+          </div>
+          <p className="mt-1 font-body-sm text-body-sm leading-snug text-text-secondary">
+            {stream?.checkpoint?.reason ?? '该站点需要登录后才能继续这一步。'}
+          </p>
+          <button
+            type="button"
+            className={`${PRIMARY_BTN} mt-2 w-full`}
+            onClick={() => props.onOpenLogin(node.id)}
+          >
+            打开登录窗口
+          </button>
+        </div>
+      ) : null}
+
+      {status === 'failed' ? (
+        <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md">
+          <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
+            {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
+          </p>
+          <button
+            type="button"
+            className={`${PRIMARY_BTN} w-full`}
+            disabled={!props.runAvailable}
+            onClick={() => props.onRerun(node.id, 'single')}
+          >
+            重试此步骤
+          </button>
+        </div>
+      ) : null}
+
+      {status === 'succeeded' && usageText !== '' ? (
+        <div
+          data-usage-line="true"
+          className="flex items-center justify-between rounded-lg bg-surface-sunken px-3 py-2 font-label-sm text-label-sm text-text-secondary"
+        >
+          <span>{usageText}</span>
+          <span className="text-text-muted">最近一次运行</span>
+        </div>
+      ) : null}
+
+      {status === 'succeeded' && usageText === '' ? (
+        <p className="font-body-sm text-body-sm text-text-muted" data-usage-line="true">
+          本次运行已完成，暂无耗时与费用统计。
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
+  const { node } = props;
+  return node.kind === 'light' ? <LightSettings {...props} node={node} /> : <SkillSettings {...props} node={node} />;
+}
+
+function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
+  const { node, onPropose } = props;
+  const mode = node.lightSpec?.mode ?? 'inline_prompt';
+  const [prompt, setPrompt] = useState(node.lightSpec?.prompt ?? '');
+  const op = node.lightSpec?.transformOp ?? DEFAULT_TRANSFORM_OP;
+
+  return (
+    <div className="space-y-space-lg">
+      <section className="space-y-1.5">
+        <label className="block font-label-md text-label-md text-text-primary">处理方式</label>
+        <div className="grid grid-cols-2 rounded-lg border border-border bg-surface-sunken p-0.5">
+          {(
+            [
+              ['inline_prompt', '单轮提示词'],
+              ['builtin_transform', '内置变换'],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() =>
+                onPropose(
+                  value === 'inline_prompt'
+                    ? [{ kind: 'updateStep', nodeId: node.id, patch: { lightPrompt: prompt } }]
+                    : [{ kind: 'updateStep', nodeId: node.id, patch: { transformOp: op } }],
+                  '切换处理方式',
+                )
+              }
+              className={
+                mode === value
+                  ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
+                  : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary'
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="font-body-sm text-body-sm leading-snug text-text-muted">
+          单轮提示词用一条轻量指令处理输入；内置变换无需模型，直接做提取字段、合并输入或格式转换。
+        </p>
+      </section>
+
+      {mode === 'builtin_transform' ? (
+        <section className="space-y-1.5">
+          <label className="block font-label-md text-label-md text-text-primary">变换类型</label>
+          <select
+            className={INPUT_CLASS}
+            value={TRANSFORM_OP_LABEL[op]}
+            onChange={(event) => {
+              const next =
+                TRANSFORM_OPS.find((value) => TRANSFORM_OP_LABEL[value] === event.target.value) ??
+                DEFAULT_TRANSFORM_OP;
+              onPropose(
+                [{ kind: 'updateStep', nodeId: node.id, patch: { transformOp: next as LightTransformOp } }],
+                '修改内置变换',
+              );
+            }}
+          >
+            {TRANSFORM_OPS.map((value) => (
+              <option key={value} value={TRANSFORM_OP_LABEL[value]}>
+                {TRANSFORM_OP_LABEL[value]}
+              </option>
+            ))}
+          </select>
+        </section>
+      ) : (
+        <section className="space-y-1.5">
+          <label className="block font-label-md text-label-md text-text-primary">执行提示词</label>
+          <textarea
+            rows={5}
+            value={prompt}
+            onChange={(event) => setPrompt(event.target.value)}
+            onBlur={() => {
+              if (prompt === (node.lightSpec?.prompt ?? '')) return;
+              onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { lightPrompt: prompt } }], '编辑执行提示词');
+            }}
+            placeholder="这一步要做什么…"
+            className={TEXTAREA_CLASS}
+          />
+        </section>
+      )}
+
+      <ConverseBlock {...props} node={node} />
+    </div>
+  );
+}
+
+function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
+  const { node, onPropose, skills } = props;
+  const variant = node.skillRef?.variant;
+  const [body, setBody] = useState(variant?.skillMarkdown ?? '');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const skillId = node.skillRef?.skillId;
+
+  // Load the public body when the step has not forked its own copy, so the editor starts
+  // from the real instruction instead of an empty box.
+  useEffect(() => {
+    if (variant !== undefined || skillId === undefined) return;
+    let active = true;
+    setLoading(true);
+    setLoadError(null);
+    getSkill(skillId)
+      .then((detail) => {
+        if (active) setBody(detail.body);
+      })
+      .catch((cause: unknown) => {
+        if (active) setLoadError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [variant, skillId]);
+
+  const fields = configFields(node, props.skill?.configSchema ?? []);
+  const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const field of fields) {
+      initial[field.key] = field.value === undefined || field.value === null ? '' : String(field.value);
+    }
+    return initial;
+  });
+  const [fieldError, setFieldError] = useState<string | null>(null);
+
+  const commitField = (key: string, type: 'string' | 'number' | 'boolean' | 'array' | 'object'): void => {
+    const raw = drafts[key] ?? '';
+    const parsed = parseConfigValue(raw, type);
+    if (!parsed.ok) {
+      setFieldError(`「${key}」的值格式不正确`);
+      return;
+    }
+    setFieldError(null);
+    const nextConfig = { ...node.config, [key]: parsed.value };
+    onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '修改技能参数');
+  };
+
+  const browserCapable = (props.skill?.allowedTools ?? []).some((tool) =>
+    /browser|navigate|goto|click|extract/i.test(tool),
+  );
+  const selectedProfile =
+    typeof node.config['browserProfileKey'] === 'string'
+      ? (node.config['browserProfileKey'] as string)
+      : '';
+  // A profile the operator saved and later deleted must not leave a blank select: fall back
+  // to the anonymous option rather than showing an empty, unselectable value.
+  const profileMissing =
+    selectedProfile !== '' && !props.browserProfiles.some((profile) => profile.profileKey === selectedProfile);
+
+  return (
+    <div className="space-y-space-lg">
+      <section className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <label className="block font-label-md text-label-md text-text-primary">步骤指令</label>
+          <span className="font-label-sm text-label-sm text-text-muted">
+            {variant !== undefined ? '本图定制指令' : '公共技能原文'}
+          </span>
+        </div>
+        {loading ? (
+          <p className="font-body-sm text-body-sm text-text-muted">读取技能正文…</p>
+        ) : null}
+        {loadError === null ? null : (
+          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+            {loadError}
+          </p>
+        )}
+        <textarea
+          rows={6}
+          value={body}
+          onChange={(event) => setBody(event.target.value)}
+          placeholder="这一步的指令 / 提示词…"
+          className={TEXTAREA_CLASS}
+        />
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            className={PRIMARY_BTN}
+            onClick={() =>
+              onPropose(
+                [{ kind: 'forkSkillVariant', nodeId: node.id, skillMarkdown: body }],
+                '保存为本图定制指令',
+              )
+            }
+          >
+            保存为本图定制指令
+          </button>
+          {variant !== undefined ? (
+            <button
+              type="button"
+              className={SECONDARY_BTN}
+              onClick={() =>
+                onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { variant: null } }], '恢复使用公共原版')
+              }
+            >
+              恢复使用公共原版
+            </button>
+          ) : null}
+          {canPublish(node) ? (
+            <button
+              type="button"
+              className={SECONDARY_BTN}
+              onClick={() =>
+                onPropose(
+                  [{ kind: 'promoteVariantToSkill', nodeId: node.id, targetSkillId: skillId ?? node.id }],
+                  '发布为公共技能',
+                )
+              }
+            >
+              发布为公共技能
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      <section className="space-y-1.5">
+        <label className="block font-label-md text-label-md text-text-primary">更换技能</label>
+        <select
+          className={INPUT_CLASS}
+          value={skillId ?? ''}
+          onChange={(event) =>
+            onPropose(
+              [{ kind: 'updateStep', nodeId: node.id, patch: { skillId: event.target.value } }],
+              '更换技能',
+            )
+          }
+        >
+          {props.skillOptions.map((option) => (
+            <option key={option.skillId} value={option.skillId}>
+              {option.name}
+              {option.description === undefined ? '' : ` · ${option.description}`}
+            </option>
+          ))}
+        </select>
+      </section>
+
+      {fields.length === 0 ? null : (
+        <section className="space-y-2">
+          <label className="block font-label-md text-label-md text-text-primary">技能参数</label>
+          {fieldError === null ? null : (
+            <p className="font-label-sm text-label-sm text-danger-ink">{fieldError}</p>
+          )}
+          <div className="space-y-space-sm">
+            {fields.map((field) => (
+              <div key={field.key} className="flex flex-col gap-0.5">
+                <label className="font-label-sm text-label-sm text-text-secondary">{field.label}</label>
+                <input
+                  className={INPUT_CLASS}
+                  value={drafts[field.key] ?? ''}
+                  onChange={(event) =>
+                    setDrafts((current) => ({ ...current, [field.key]: event.target.value }))
+                  }
+                  onBlur={() => commitField(field.key, field.type)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') commitField(field.key, field.type);
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {browserCapable ? (
+        <section className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label className="block font-label-md text-label-md text-text-primary">网站账号连接</label>
+            <button
+              type="button"
+              onClick={props.onCreateProfile}
+              className="font-label-sm text-label-sm text-accent hover:underline"
+            >
+              + 新建连接
+            </button>
+          </div>
+          <select
+            className={INPUT_CLASS}
+            value={profileMissing ? '' : selectedProfile}
+            onChange={(event) => {
+              const nextConfig = { ...node.config };
+              if (event.target.value === '') delete nextConfig['browserProfileKey'];
+              else nextConfig['browserProfileKey'] = event.target.value;
+              onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '选择网站账号');
+            }}
+          >
+            <option value="">不登录（匿名浏览）</option>
+            {props.browserProfiles.map((profile) => (
+              <option key={profile.id} value={profile.profileKey}>
+                {profile.displayName} · {profileStatusLabel(profile.status)}
+              </option>
+            ))}
+          </select>
+          {profileMissing ? (
+            <p className="font-label-sm text-label-sm text-warning-ink">
+              原选择的账号已被删除，已回退为匿名浏览，请重新选择。
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      <ConverseBlock {...props} node={node} />
+    </div>
+  );
+}
+
+function profileStatusLabel(status: string): string {
+  if (status === 'active') return '已连接';
+  if (status === 'needs_login') return '需登录';
+  if (status === 'expired') return '需重新登录';
+  return '未连接';
+}
+
+function ConverseBlock(props: NodeDetailDrawerProps & { node: StepNode }) {
+  const { node } = props;
+  const [instruction, setInstruction] = useState('');
+  const send = (): void => {
+    const text = instruction.trim();
+    if (text === '' || props.busy === true) return;
+    props.onConverse(text, 'design');
+    setInstruction('');
+  };
+  return (
+    <section className="space-y-1.5 border-t border-border/60 pt-space-md">
+      <label className="block font-label-md text-label-md text-text-primary">让助手微调此步骤</label>
+      <textarea
+        rows={2}
+        value={instruction}
+        onChange={(event) => setInstruction(event.target.value)}
+        placeholder="描述你想如何修改这一步…"
+        className={TEXTAREA_CLASS}
+      />
+      {props.error === undefined || props.error === null ? null : (
+        <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+          {props.error}
+        </p>
+      )}
+      {props.notice === undefined || props.notice === null ? null : (
+        <p className="rounded-lg bg-success-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-success-ink">
+          {props.notice}
+        </p>
+      )}
+      <div className="flex items-center justify-end">
+        <button
+          type="button"
+          className={PRIMARY_BTN}
+          disabled={props.busy === true || instruction.trim() === ''}
+          onClick={send}
+        >
+          {props.busy === true ? '发送中…' : '发送'}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function StepHistory(props: {
+  node: StepNode;
+  graph: GraphIR;
+  run: RunView | null;
+  liveEvents: readonly CanvasStreamEvent[];
+}) {
+  const { node, graph, run } = props;
+  const runId = run?.runId ?? null;
+  const [fetched, setFetched] = useState<CanvasStreamEvent[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const producedIds = useMemo(() => producedArtifactIdsOf(graph, node.id), [graph, node.id]);
+  const relevantIds = useMemo(() => new Set([node.id, ...producedIds]), [node.id, producedIds]);
+
+  useEffect(() => {
+    if (runId === null) {
+      setFetched([]);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(null);
+    getNodeTrace(runId, node.id)
+      .then((trace) => {
+        if (active) setFetched(trace.events);
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [runId, node.id]);
+
+  const timeline = useMemo(() => {
+    const bySeq = new Map<number, CanvasStreamEvent>();
+    for (const event of fetched) bySeq.set(event.seq, event);
+    for (const event of props.liveEvents) {
+      if (relevantIds.has(event.nodeId)) bySeq.set(event.seq, event);
+    }
+    return buildTraceTimeline([...bySeq.values()]);
+  }, [fetched, props.liveEvents, relevantIds]);
+
+  return <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />;
+}
+
+function TimelineView(props: {
+  loading: boolean;
+  error: string | null;
+  entries: readonly TimelineEntry[];
+  hasRun: boolean;
+}) {
+  if (props.loading) {
+    return <p className="font-body-sm text-body-sm text-text-muted">正在读取执行记录…</p>;
+  }
+  if (props.error !== null) {
+    return (
+      <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+        {props.error}
+      </p>
+    );
+  }
+  if (props.entries.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-1 py-space-xl text-center">
+        <Icon name="history" size={22} className="text-text-muted" />
+        <p className="font-body-sm text-body-sm text-text-muted">
+          {props.hasRun ? '这个节点还没有执行记录。' : '暂无执行记录，运行工作流后可在此查看执行过程'}
+        </p>
+      </div>
+    );
+  }
+  return (
+    <ol className="space-y-2" data-trace-timeline="true">
+      {props.entries.map((entry) => (
+        <li key={entry.seq} className="flex items-start gap-2">
+          <span
+            className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
+              entry.tone === 'success'
+                ? 'bg-success'
+                : entry.tone === 'error'
+                  ? 'bg-danger'
+                  : entry.tone === 'wait'
+                    ? 'bg-warning'
+                    : 'bg-accent'
+            }`}
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1">
+            <p className="font-body-sm text-body-sm text-text-primary">{entry.title}</p>
+            {entry.detail === undefined ? null : (
+              <p className="mt-0.5 break-words font-label-sm text-label-sm text-text-muted">
+                {entry.detail}
+              </p>
+            )}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * Artifact drawer
+ * ------------------------------------------------------------------ */
+
+function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
+  const { node, graph, run, previews, previewErrors, onLoadPreview } = props;
+  const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
+  const preview = previews[node.id];
+  const previewError = previewErrors[node.id];
+  const producer = producerStepOf(graph, node.id);
+  const manual = runNode?.artifact?.origin === 'manual';
+  const fromCache = runNode?.fromCache === true;
+  const [copied, setCopied] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const wantsPreview = node.dataType.media === 'markdown' || node.dataType.media === 'text' || node.dataType.media === 'json';
+
+  useEffect(() => {
+    if (!wantsPreview) return;
+    if (runNode?.artifact?.artifactId === undefined) return;
+    if (preview !== undefined || previewError !== undefined) return;
+    onLoadPreview(node.id);
+  }, [wantsPreview, runNode?.artifact?.artifactId, preview, previewError, node.id, onLoadPreview]);
+
+  const view = artifactPreviewView({
+    media: node.dataType.media,
+    sizeBytes: runNode?.artifact?.sizeBytes ?? 0,
+    ...(runNode?.artifactUrl === undefined ? {} : { artifactUrl: runNode.artifactUrl }),
+    ...(runNode?.artifact?.summary === undefined ? {} : { summary: runNode.artifact.summary }),
+    preview: preview ?? null,
+    previewError: previewError ?? null,
+    loading: wantsPreview && runNode?.artifact !== undefined && preview === undefined && previewError === undefined,
+    textLines: 40,
+    fromCache,
+  });
+
+  const copy = (): void => {
+    const value =
+      preview?.text ??
+      (preview?.json === undefined ? undefined : JSON.stringify(preview.json, null, 2)) ??
+      runNode?.artifact?.summary ??
+      '';
+    if (value === '') return;
+    void navigator.clipboard?.writeText(value).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <>
+      <div className="shrink-0 border-b border-border/60 px-space-lg pb-space-md pt-space-lg">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+              <Icon name="description" size={18} />
+            </div>
+            <h2 className="min-w-0 break-words font-headline-sm text-headline-sm text-text-primary">{node.label}</h2>
+          </div>
+          <CloseButton onClose={props.onClose} />
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {node.requiresApproval === true ? (
+            <Badge tone="warning">
+              <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
+              待拍板
+            </Badge>
+          ) : null}
+          {node.deliverable === true ? <Badge tone="accent">最终交付物</Badge> : null}
+          {manual ? <Badge tone="neutral">已手动改稿</Badge> : null}
+          {fromCache ? (
+            <Badge tone="success">
+              <Icon name="bolt" size={12} />
+              缓存命中
+            </Badge>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-space-md overflow-y-auto px-space-lg py-space-md">
+        {producer === undefined ? null : (
+          <div className="flex items-center justify-between rounded-lg border border-border/60 bg-surface px-space-md py-2">
+            <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+              由「{producer.label}」生成
+            </span>
+            <button
+              type="button"
+              data-jump-trace={producer.id}
+              onClick={() => props.onSelectNode(producer.id, 'history')}
+              className="ml-2 flex shrink-0 items-center gap-0.5 font-label-md text-label-md text-accent hover:underline"
+            >
+              查看过程
+              <Icon name="chevron_right" size={15} />
+            </button>
+          </div>
+        )}
+
+        <ArtifactPreviewBody view={view} label={node.label} mediaUrls={runNode?.mediaUrls} artifactUrl={runNode?.artifactUrl} />
+
+        <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border bg-surface" data-role-toggles="true">
+          <ApprovalToggle
+            label="设成审批点（跑完先让我确认）"
+            checked={node.requiresApproval === true}
+            onChange={() =>
+              props.onPropose(
+                [
+                  {
+                    kind: 'setApproval',
+                    nodeId: node.id,
+                    requiresApproval: node.requiresApproval !== true,
+                  },
+                ],
+                node.requiresApproval === true ? '取消审批点' : '设为审批点',
+              )
+            }
+          />
+          <ApprovalToggle
+            label="标成最终交付物"
+            checked={node.deliverable === true}
+            onChange={() =>
+              props.onPropose(
+                [
+                  {
+                    kind: 'setApproval',
+                    nodeId: node.id,
+                    requiresApproval: node.requiresApproval === true,
+                    deliverable: node.deliverable !== true,
+                  },
+                ],
+                node.deliverable === true ? '取消交付物' : '标成最终交付物',
+              )
+            }
+          />
+        </div>
+      </div>
+
+      <div className="shrink-0 space-y-space-sm border-t border-border bg-surface px-space-lg py-space-md">
+        <button
+          type="button"
+          className={`${PRIMARY_BTN} w-full`}
+          onClick={() => props.onOpenReview(node.id)}
+        >
+          <Icon name="fact_check" size={16} />
+          展开审校 / 编辑
+        </button>
+      </div>
+      <div className="grid shrink-0 grid-cols-4 gap-1.5 border-t border-border px-space-lg py-space-md" data-artifact-actions="true">
+        <button
+          type="button"
+          onClick={copy}
+          className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+        >
+          {copied ? '已复制' : '复制'}
+        </button>
+        <button
+          type="button"
+          disabled={runNode?.artifactUrl === undefined}
+          onClick={() => {
+            if (runNode?.artifactUrl !== undefined) globalThis.open(runNode.artifactUrl, '_blank', 'noopener,noreferrer');
+          }}
+          className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
+        >
+          下载
+        </button>
+        <button
+          type="button"
+          disabled={runNode?.artifact === undefined}
+          onClick={() => fileInput.current?.click()}
+          className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
+        >
+          替换文件
+        </button>
+        <button
+          type="button"
+          disabled={!manual}
+          onClick={() => props.onRestoreArtifact(node.id)}
+          className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
+        >
+          恢复 AI 原稿
+        </button>
+        <input
+          ref={fileInput}
+          type="file"
+          className="hidden"
+          data-artifact-replace-input="true"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (file !== undefined) props.onReplaceArtifact(node.id, file);
+            event.target.value = '';
+          }}
+        />
+      </div>
+    </>
+  );
+}
+
+/** A labelled on/off switch for an artifact's role flags; `setApproval` writes it live. */
+function ApprovalToggle(props: { label: string; checked: boolean; onChange(): void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={props.checked}
+      onClick={props.onChange}
+      className="flex w-full items-center justify-between px-space-md py-2.5 text-left hover:bg-surface-sunken"
+    >
+      <span className="font-body-md text-body-md text-text-primary">{props.label}</span>
+      <span
+        className={`flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 ${
+          props.checked ? 'justify-end bg-accent-solid' : 'justify-start border border-border bg-surface-sunken'
+        }`}
+      >
+        <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
+      </span>
+    </button>
+  );
+}
+
+function ArtifactPreviewBody(props: {  view: ReturnType<typeof artifactPreviewView>;
+  label: string;
+  mediaUrls: readonly string[] | undefined;
+  artifactUrl: string | undefined;
+}) {
+  const { view, label } = props;
+  if (view.loading) {
+    return <div className="flex h-24 items-center justify-center rounded-xl border border-border bg-surface-sunken font-body-sm text-body-sm text-text-muted">读取内容中…</div>;
+  }
+  if (view.error !== undefined) {
+    return (
+      <div className="rounded-xl border border-danger/40 bg-danger-soft px-3 py-2 font-body-sm text-body-sm text-danger-ink">
+        {describeRunError(view.error)}
+      </div>
+    );
+  }
+  switch (view.kind) {
+    case 'image': {
+      const urls = props.mediaUrls !== undefined && props.mediaUrls.length > 0 ? props.mediaUrls : view.imageUrl === undefined ? [] : [view.imageUrl];
+      return (
+        <div className="space-y-2">
+          <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
+            {urls.length === 0 ? (
+              <div className="flex h-40 items-center justify-center text-text-muted">暂无图片</div>
+            ) : (
+              <img alt={label} className="max-h-[280px] w-full object-contain" src={urls[0]} />
+            )}
+          </div>
+          {urls.length > 1 ? (
+            <p className="font-label-sm text-label-sm text-text-muted">共 {urls.length} 张图片</p>
+          ) : null}
+        </div>
+      );
+    }
+    case 'video':
+      return (
+        <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
+          {view.mediaUrl === undefined ? (
+            <div className="flex h-40 items-center justify-center text-text-muted">暂无视频</div>
+          ) : (
+            <video className="max-h-[280px] w-full object-contain" src={view.mediaUrl} controls preload="metadata" />
+          )}
+        </div>
+      );
+    case 'audio':
+      return (
+        <div className="rounded-xl border border-border bg-surface-sunken p-3">
+          {view.mediaUrl === undefined ? null : <audio className="w-full" src={view.mediaUrl} controls />}
+        </div>
+      );
+    case 'file':
+      return (
+        <div className="flex items-center gap-2 rounded-xl border border-border bg-surface-sunken px-3 py-2">
+          <Icon name="picture_as_pdf" size={18} className="shrink-0 text-accent" />
+          <span className="min-w-0 flex-1 truncate font-body-sm text-body-sm text-text-primary">{view.fileName ?? label}</span>
+          <span className="shrink-0 font-mono-sm text-mono-sm text-text-secondary">{view.sizeLabel}</span>
+        </div>
+      );
+    case 'json':
+      return (
+        <div className="space-y-1 rounded-xl border border-border bg-surface-sunken p-3 font-mono-sm text-mono-sm">
+          {(view.jsonFields ?? []).length === 0
+            ? (view.lines ?? []).map((line, index) => (
+                <p key={`${String(index)}`} className="break-words">
+                  {line}
+                </p>
+              ))
+            : (view.jsonFields ?? []).map((field) => (
+                <div key={field.key} className="flex items-baseline justify-between gap-2 border-b border-border/40 py-1 last:border-b-0">
+                  <span className="shrink-0 text-text-secondary">{field.key}</span>
+                  <span className="min-w-0 truncate text-right text-text-primary">{field.value}</span>
+                </div>
+              ))}
+        </div>
+      );
+    default:
+      return (
+        <div className="whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-sunken p-3 font-body-md text-body-md leading-relaxed text-text-primary">
+          {(view.lines ?? []).join('\n').trim() === '' ? (
+            <span className="text-text-muted">暂无内容</span>
+          ) : (
+            (view.lines ?? []).join('\n')
+          )}
+        </div>
+      );
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Entry drawer
+ * ------------------------------------------------------------------ */
+
+function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
+  const { node, onPropose } = props;
+  const attachments = sourceInputAttachments(node.sourceInput);
+  const storedText = typeof node.sourceInput?.value === 'string' ? node.sourceInput.value : '';
+  const [text, setText] = useState(storedText);
+  const [dragging, setDragging] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const commitText = (next: string): void => {
+    if (next === storedText) return;
+    // A value-only patch keeps the attachment list: the mutation is a merge, not an overwrite.
+    onPropose([{ kind: 'setSourceInput', nodeId: node.id, value: next }], `编辑入口 ${node.label}`);
+  };
+
+  const removeAttachment = (target: SourceAttachment): void => {
+    const remaining = attachments.filter((attachment) => attachment.assetUri !== target.assetUri);
+    // Sending the remaining list (without a value) removes exactly that file and leaves the
+    // text untouched — the two halves of an entry are independent.
+    onPropose(
+      [{ kind: 'setSourceInput', nodeId: node.id, attachments: remaining }],
+      `删除入口附件 ${attachmentName(target)}`,
+    );
+  };
+
+  const upload = (files: FileList | null): void => {
+    if (files === null) return;
+    for (const file of Array.from(files)) void props.onUploadSourceAsset(node.id, file);
+  };
+
+  return (
+    <>
+      <div className="shrink-0 border-b border-border/60 px-space-lg pb-space-md pt-space-lg">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
+              <Icon name="assignment" size={18} />
+            </div>
+            <h2 className="min-w-0 break-words font-headline-sm text-headline-sm text-text-primary">{node.label}</h2>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setEditorOpen(true)}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+            >
+              <Icon name="edit_document" size={14} />
+              放大编辑
+            </button>
+            <CloseButton onClose={props.onClose} />
+          </div>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <Badge tone="accent">入口</Badge>
+          <Badge tone="neutral">{mediaLabel(node)}</Badge>
+          {attachments.length > 0 ? <Badge tone="neutral">附件 {attachments.length}</Badge> : null}
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-space-md overflow-y-auto px-space-lg py-space-md">
+        <section className="space-y-1.5">
+          <label className="block font-label-md text-label-md text-text-primary">入口文本</label>
+          <textarea
+            rows={6}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            onBlur={() => commitText(text)}
+            placeholder="写一句话，描述你希望产出什么…"
+            data-entry-textarea="true"
+            className={TEXTAREA_CLASS}
+          />
+        </section>
+
+        <section className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label className="block font-label-md text-label-md text-text-primary">附件</label>
+            <span className="font-mono-sm text-mono-sm text-text-muted">{attachments.length}</span>
+          </div>
+          {attachments.length === 0 ? null : (
+            <ul className="space-y-1.5" data-entry-attachments="true">
+              {attachments.map((attachment) => (
+                <li
+                  key={attachment.assetUri}
+                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2 py-1.5"
+                >
+                  <Icon name="description" size={14} className="shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate font-body-sm text-body-sm text-text-primary">
+                    {attachmentName(attachment)}
+                  </span>
+                  <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
+                    {attachment.sizeBytes === undefined ? '' : formatBytes(attachment.sizeBytes)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`删除附件 ${attachmentName(attachment)}`}
+                    data-remove-attachment={attachment.assetUri}
+                    onClick={() => removeAttachment(attachment)}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger"
+                  >
+                    <Icon name="delete" size={13} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div
+            onDragOver={(event) => {
+              event.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(event) => {
+              event.preventDefault();
+              setDragging(false);
+              upload(event.dataTransfer.files);
+            }}
+            className={`flex flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-3 py-4 text-center ${
+              dragging ? 'border-accent bg-accent-soft' : 'border-border'
+            }`}
+          >
+            <Icon name="upload_file" size={18} className="text-text-muted" />
+            <p className="font-body-sm text-body-sm text-text-muted">
+              拖拽文件到这里，或
+              <button type="button" onClick={() => fileInput.current?.click()} className="ml-1 text-accent hover:underline">
+                点击选择
+              </button>
+            </p>
+            <p className="font-label-sm text-label-sm text-text-muted">支持一次添加多个附件</p>
+            <input
+              ref={fileInput}
+              type="file"
+              multiple
+              className="hidden"
+              data-entry-upload-input="true"
+              onChange={(event) => {
+                upload(event.target.files);
+                event.target.value = '';
+              }}
+            />
+          </div>
+        </section>
+      </div>
+
+      {editorOpen ? (
+        <EntryBigEditor
+          initial={text}
+          onClose={() => setEditorOpen(false)}
+          onSave={(next) => {
+            setText(next);
+            commitText(next);
+            setEditorOpen(false);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function mediaLabel(node: ArtifactNode): string {
+  const map: Record<string, string> = {
+    markdown: '文本',
+    text: '文本',
+    json: 'JSON',
+    image: '图片',
+    audio: '音频',
+    video: '视频',
+    bundle: '文件包',
+  };
+  return map[node.dataType.media] ?? '文本';
+}
+
+function EntryBigEditor(props: { initial: string; onClose(): void; onSave(next: string): void }) {
+  const [draft, setDraft] = useState(props.initial);
+  const dirty = draft !== props.initial;
+  const requestClose = (): void => {
+    if (dirty && typeof window !== 'undefined' && !window.confirm('有未保存的修改，确定关闭吗？')) return;
+    props.onClose();
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') requestClose();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  });
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4" data-entry-big-editor="true">
+      <div className="modal-shadow flex max-h-[80vh] w-full max-w-[640px] flex-col rounded-xl border border-border bg-surface">
+        <div className="flex items-center justify-between border-b border-border/60 px-space-lg py-space-md">
+          <h2 className="font-headline-sm text-headline-sm text-text-primary">放大编辑入口文本</h2>
+          <CloseButton onClose={requestClose} />
+        </div>
+        <div className="min-h-0 flex-1 p-space-lg">
+          <textarea
+            autoFocus
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            className="h-[48vh] w-full resize-none rounded-lg border border-border bg-surface-raised p-3 font-body-md text-body-md leading-relaxed text-text-primary focus:border-accent focus:outline-none"
+          />
+        </div>
+        <div className="flex items-center justify-end gap-2 border-t border-border px-space-lg py-space-md">
+          <button type="button" className={SECONDARY_BTN} onClick={requestClose}>
+            取消
+          </button>
+          <button type="button" className={PRIMARY_BTN} onClick={() => props.onSave(draft)}>
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

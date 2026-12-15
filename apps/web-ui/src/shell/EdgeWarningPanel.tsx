@@ -1,4 +1,5 @@
 import type { BrokenLink, LinkingAction, LinkingActionKind } from '@secondloop/ui-canvas';
+import { linkingMutation } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 
 /**
@@ -38,14 +39,26 @@ export interface EdgeWarningPanelProps {
   link: BrokenLink;
   busy?: boolean;
   onAction(action: LinkingAction): void;
+  /**
+   * Hand the broken edge to the workflow agent with a pre-filled Chinese repair instruction.
+   *
+   * The panel used to render four actions (`agent_adapt`, `replace_skill`, `escalate_tier`,
+   * `insert_adapter`) that only closed it — every one of them needs a proposal the agent
+   * must make, so a button that fired nothing was a lie. They collapse into this one honest
+   * handoff; the two quick repairs below are the only actions the client can perform itself.
+   */
+  onAskAgent(instruction: string): void;
   onClose(): void;
 }
 
 export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
   const { link } = props;
-  const ordered = [...link.actions].sort(
-    (a, b) => ACTION_ORDER.indexOf(a.kind) - ACTION_ORDER.indexOf(b.kind),
-  );
+  // Only the actions that map to a real mutation survive: `disconnect` and
+  // `sync_neighbour_type`. The rest become the single "交给助手修复" handoff.
+  const ordered = [...link.actions]
+    .filter((action) => linkingMutation(action) !== null)
+    .sort((a, b) => ACTION_ORDER.indexOf(a.kind) - ACTION_ORDER.indexOf(b.kind));
+  const repairInstruction = `这条连线有问题：${link.message}。请帮我修复，让上游产出的类型能满足下游步骤需要的字段（可以给我一个私有的技能变体或调整端口），不要改动公共技能。`;
 
   return (
     <aside
@@ -87,9 +100,7 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
               className={
                 destructive
                   ? 'flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5 text-left font-label-md text-label-md text-danger hover:bg-danger-soft/60 disabled:opacity-40'
-                  : action.kind === 'agent_adapt'
-                    ? 'flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40'
-                    : 'flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-left font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40'
+                  : 'flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-left font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40'
               }
             >
               <Icon name={iconFor(action.kind)} size={14} />
@@ -97,6 +108,15 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
             </button>
           );
         })}
+        <button
+          type="button"
+          disabled={props.busy === true}
+          onClick={() => props.onAskAgent(repairInstruction)}
+          className="flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+        >
+          <Icon name="auto_fix_high" size={14} />
+          <span className="truncate">交给助手修复</span>
+        </button>
       </div>
     </aside>
   );

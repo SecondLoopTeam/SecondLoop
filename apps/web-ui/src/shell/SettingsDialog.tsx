@@ -53,7 +53,7 @@ export interface SettingsDialogProps {
   /**
    * Which tab to show when the dialog opens.
    *
-   * `StepInspector`'s 「+ 新建连接」 sends the operator here to add a browser account, so
+   * The node drawer's 「+ 新建连接」 sends the operator here to add a browser account, so
    * landing on 「模型与生图凭据」 made them hunt for the right tab.
    */
   initialTab?: 'models' | 'accounts';

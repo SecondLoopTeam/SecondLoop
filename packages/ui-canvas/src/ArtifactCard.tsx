@@ -2,6 +2,7 @@ import { Handle, Position } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApprovalDecision, DataTypeSpec, MediaKind } from '@secondloop/core';
+import { sourceInputAttachments } from '@secondloop/core';
 import { checkpointScope, useDecisionKeys } from './approval-key.js';
 import {
   artifactPreviewView,
@@ -17,7 +18,6 @@ import type { LodTier } from './lod.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
 import { describeRunError } from './error-text.js';
-import { isImeComposing } from './chat-input.js';
 import { stopControlClick } from './card-events.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
@@ -1051,23 +1051,18 @@ function SourceInputField(props: {
 }) {
   const { id, data, runtime, lod } = props;
   const stored = typeof data.sourceInput?.value === 'string' ? data.sourceInput.value : '';
-  const [draft, setDraft] = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  // The stored reference is a URI, so the card can only name the file. Showing it matters:
-  // without it an operator who uploaded a file sees an empty textarea and uploads again.
-  const attachedName =
-    data.sourceInput?.assetUri === undefined
-      ? undefined
-      : (data.sourceInput.assetUri.split('/').pop() ?? data.sourceInput.assetUri);
-
-  const commit = (next: string): void => {
-    setDraft(null);
-    setEditing(false);
-    if (next === stored) return;
-    runtime.onEditSourceInput(id, { value: next });
-  };
+  // An entry may carry several supporting files. The card shows the text summary plus each
+  // file's readable name, so a multi-attachment entry reads correctly at a glance instead of
+  // collapsing to one hard-coded filename. Deeper editing lives in the 400px drawer.
+  const attachments = sourceInputAttachments(data.sourceInput);
+  const attachedNames = attachments.map(
+    (attachment) =>
+      attachment.name ??
+      attachment.assetUri.split('/').at(-1) ??
+      attachment.assetUri,
+  );
 
   return (
     <div
@@ -1082,45 +1077,20 @@ function SourceInputField(props: {
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
-        const file = event.dataTransfer.files[0];
-        if (file === undefined) return;
-        // A file entry is stored as an asset reference; the bytes go through the signed
-        // upload target first, exactly like a replaced artifact.
-        void runtime.onUploadSourceAsset?.(id, file);
+        // Upload every dropped file: an entry can hold several attachments.
+        for (const file of Array.from(event.dataTransfer.files)) {
+          void runtime.onUploadSourceAsset?.(id, file);
+        }
       }}
       data-source-input="true"
     >
-      {editing ? (
-        <textarea
-          className="nowheel h-16 w-full resize-none rounded-[4px] bg-transparent px-2 py-1.5 font-body-sm text-body-sm leading-snug text-text-primary outline-none placeholder:text-text-muted"
-          placeholder="写一句话，或把文件拖进来"
-          value={draft ?? stored}
-          autoFocus
-          onChange={(event) => setDraft(event.target.value)}
-          onBlur={(event) => commit(event.target.value)}
-          onKeyDown={(event) => {
-            // `isImeComposing` keeps a Chinese/Japanese/Korean candidate pick from
-            // committing a half-typed brief: that Enter belongs to the IME, not to us.
-            if (event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) {
-              event.preventDefault();
-              commit(event.currentTarget.value);
-            }
-            if (event.key === 'Escape') {
-              // Escape belongs to this editor while it is open; letting it bubble closed the
-              // inspector (or the review modal) behind the card.
-              event.stopPropagation();
-              setDraft(null);
-              setEditing(false);
-            }
-          }}
-        />
-      ) : stored.trim().length === 0 && attachedName === undefined ? (
+      {stored.trim().length === 0 && attachments.length === 0 ? (
         <button
           type="button"
           className={`flex w-full items-center justify-center gap-1 rounded-[4px] border border-dashed px-2 py-3 font-body-sm text-body-sm text-text-muted hover:text-text-secondary ${
             dragging ? 'border-accent bg-accent-soft' : 'border-border-step'
           }`}
-          onClick={() => setEditing(true)}
+          onClick={() => runtime.onSelectNode(id)}
         >
           点击填写内容或拖入文件
         </button>
@@ -1128,20 +1098,32 @@ function SourceInputField(props: {
         <button
           type="button"
           className="block w-full px-2 py-1.5 text-left"
-          onClick={() => setEditing(true)}
+          onClick={() => runtime.onSelectNode(id)}
         >
           {stored.trim().length === 0 ? null : (
             <div className="font-body-sm text-body-sm leading-relaxed text-text-primary">
               <TextPreview text={stored} lines={3} />
             </div>
           )}
-          {attachedName === undefined ? null : (
-            <span className="mt-1 flex items-center gap-1.5 rounded-[4px] border border-border-step/60 bg-card-artifact px-1.5 py-0.5">
-              <CardIcon name="description" size={14} className="shrink-0 text-accent" />
-              <span className="truncate font-mono-sm text-mono-sm text-text-secondary">
-                {attachedName}
-              </span>
-            </span>
+          {attachedNames.length === 0 ? null : (
+            <div className="mt-1 space-y-0.5" data-entry-attachments={attachedNames.length}>
+              {attachedNames.slice(0, 2).map((name) => (
+                <span
+                  key={name}
+                  className="flex items-center gap-1.5 rounded-[4px] border border-border-step/60 bg-card-artifact px-1.5 py-0.5"
+                >
+                  <CardIcon name="description" size={14} className="shrink-0 text-accent" />
+                  <span className="truncate font-mono-sm text-mono-sm text-text-secondary">
+                    {name}
+                  </span>
+                </span>
+              ))}
+              {attachedNames.length > 2 ? (
+                <span className="font-label-sm text-label-sm text-text-muted">
+                  等共 {attachedNames.length} 个附件
+                </span>
+              ) : null}
+            </div>
           )}
         </button>
       )}
@@ -1157,10 +1139,12 @@ function SourceInputField(props: {
         <input
           ref={fileInput}
           type="file"
+          multiple
           className="hidden"
           onChange={(event) => {
-            const file = event.target.files?.[0];
-            if (file !== undefined) void runtime.onUploadSourceAsset?.(id, file);
+            for (const file of Array.from(event.target.files ?? [])) {
+              void runtime.onUploadSourceAsset?.(id, file);
+            }
             event.target.value = '';
           }}
         />

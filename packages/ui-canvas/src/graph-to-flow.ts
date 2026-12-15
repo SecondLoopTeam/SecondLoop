@@ -16,6 +16,7 @@ import type {
   MediaKind,
   NodeBudget,
   PortSpec,
+  SourceAttachment,
   StepNode,
   TypeMatchState,
 } from '@secondloop/core';
@@ -63,7 +64,7 @@ export type ArtifactFlowData = {
    * its editor; without it the input looked empty on every reload even though the run was
    * using the stored value.
    */
-  sourceInput?: { value?: unknown; assetUri?: string };
+  sourceInput?: { value?: unknown; assetUri?: string; attachments?: SourceAttachment[] };
   /** Rendered only to show what a pending diff would delete. */
   ghost: boolean;
 };
