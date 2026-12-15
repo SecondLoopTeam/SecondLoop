@@ -34,3 +34,11 @@ export function escapeScopeDepth(): number {
 export const SETTINGS_ESCAPE_SCOPE = 'settings-dialog';
 export const LIVE_VIEW_ESCAPE_SCOPE = 'browser-live-view';
 export const LOGIN_DRAWER_ESCAPE_SCOPE = 'browser-login-drawer';
+/**
+ * The centered review / edit modals (text, JSON, image, file, media).
+ *
+ * They out-rank the top-bar menus (`z-[60]`) visually, so they must also own Escape before
+ * anything underneath them. A single shared scope is enough: only one review modal is ever
+ * mounted at a time (they are keyed off `reviewNodeId`), and the draft guard is per-modal.
+ */
+export const REVIEW_MODAL_ESCAPE_SCOPE = 'review-modal';

@@ -4,6 +4,7 @@ import { ApiRequestError } from '@secondloop/ui-canvas';
 import { describeBrowserError } from './browser-errors.js';
 import {
   LIVE_VIEW_ESCAPE_SCOPE,
+  REVIEW_MODAL_ESCAPE_SCOPE,
   SETTINGS_ESCAPE_SCOPE,
   escapeScopeDepth,
   isTopEscapeScope,
@@ -133,6 +134,50 @@ describe('Escape scope survives the five-second parent re-render (UX P1)', () =>
   });
 });
 
+describe('review modal escape scope (Wave 2B)', () => {
+  it('owns Escape while open and hands it back on close, LIFO', () => {
+    expect(escapeScopeDepth()).toBe(0);
+    const releaseSettings = pushEscapeScope(SETTINGS_ESCAPE_SCOPE);
+    const releaseReview = pushEscapeScope(REVIEW_MODAL_ESCAPE_SCOPE);
+    try {
+      // The review modal is innermost, so it — not the settings dialog — owns Escape.
+      expect(isTopEscapeScope(REVIEW_MODAL_ESCAPE_SCOPE)).toBe(true);
+      expect(isTopEscapeScope(SETTINGS_ESCAPE_SCOPE)).toBe(false);
+    } finally {
+      releaseReview();
+    }
+    try {
+      expect(isTopEscapeScope(SETTINGS_ESCAPE_SCOPE)).toBe(true);
+    } finally {
+      releaseSettings();
+    }
+    expect(escapeScopeDepth()).toBe(0);
+  });
+
+  it('keeps the review modal below the browser live view when both are mounted', () => {
+    const releaseReview = pushEscapeScope(REVIEW_MODAL_ESCAPE_SCOPE);
+    const releaseLiveView = pushEscapeScope(LIVE_VIEW_ESCAPE_SCOPE);
+    try {
+      // The live view out-ranks the review modal, so Escape closes it first.
+      expect(isTopEscapeScope(LIVE_VIEW_ESCAPE_SCOPE)).toBe(true);
+      expect(isTopEscapeScope(REVIEW_MODAL_ESCAPE_SCOPE)).toBe(false);
+    } finally {
+      releaseLiveView();
+      releaseReview();
+    }
+  });
+});
+
+describe('review modal draft guard (Wave 2B)', () => {
+  it('asks before discarding an uncommitted draft', () => {
+    const shell = source('./ReviewModalShell.tsx');
+    expect(shell).toContain('REVIEW_MODAL_ESCAPE_SCOPE');
+    expect(shell).toContain('有未保存的修改，确定放弃并关闭吗？');
+    expect(shell).toContain('放弃并关闭');
+    expect(shell).toContain('继续编辑');
+  });
+});
+
 describe('Live View frame keeps its 16:10 ratio in a short viewport (UX P2-2)', () => {
   it('constrains both max width and max height of the iframe container', () => {
     const modal = source('./BrowserLiveViewModal.tsx');
@@ -156,7 +201,7 @@ describe('browser login UI wiring after the rework', () => {
     expect(settings).toContain('pushEscapeScope(SETTINGS_ESCAPE_SCOPE)');
     expect(modal).toContain('isTopEscapeScope(LIVE_VIEW_ESCAPE_SCOPE)');
     expect(modal).toContain('pushEscapeScope(LIVE_VIEW_ESCAPE_SCOPE)');
-    expect(modal).toContain('onCancel()');
+    expect(modal).toContain('onCancelRef.current');
   });
 
   it('releases an owned session when the tab or drawer unmounts', () => {

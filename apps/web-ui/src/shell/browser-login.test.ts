@@ -91,8 +91,8 @@ describe('browser login UI wiring', () => {
     // The countdown is a handshake ticket, not a login deadline: the visible state is the
     // socket's, and a refresh is offered when the socket is gone.
     expect(modal).toContain('连接已断开');
-    expect(modal).toContain('一键刷新重连');
-    expect(modal).toContain('刷新');
+    expect(modal).toContain('重新连接');
+    expect(modal).toContain('刷新重连');
   });
 
   it('adds an 账号连接 tab to the settings dialog', () => {

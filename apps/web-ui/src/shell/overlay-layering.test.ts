@@ -44,3 +44,22 @@ describe('mobile overlay layering', () => {
     );
   });
 });
+/**
+ * Wave 2B layering: the centered review modals and the browser login / live view modal must
+ * sit above the top-bar menus (z-[60]). Review modals are z-[65]; the live view is z-[75] and
+ * therefore out-ranks settings, the menus and the review modals as the innermost surface.
+ */
+describe('Wave 2B modal layering', () => {
+  it('draws the centered review modals above the top-bar menus', () => {
+    expect(read('./ReviewModalShell.tsx')).toContain('z-[65]');
+  });
+
+  it('draws the browser live view above settings, menus and review modals', () => {
+    expect(read('./BrowserLiveViewModal.tsx')).toContain('z-[75]');
+  });
+
+  it('keeps the top-bar menus at z-[60], below both', () => {
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    expect((app.match(/z-\[60\]/gu) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+});

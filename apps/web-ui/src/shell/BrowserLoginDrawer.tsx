@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
 import {
+  abortBrowserCheckpoint,
   completeBrowserLogin,
   issueBrowserLiveViewTicket,
   releaseBrowserSession,
@@ -24,8 +26,10 @@ import { LOGIN_DRAWER_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './
  *   interactive login session for the profile, save the state, then ask the control plane to
  *   re-run the step, which injects the just-saved login state.
  *
- * Either way the operator only ever sees the remote page inside the iframe; the drawer never
- * touches a cookie or a CDP endpoint.
+ * Reconnect degrades A→B automatically: if the original session's Live View ticket 404s, the
+ * drawer opens a fresh login session for the same profile instead of framing a dead link.
+ * "放弃等待" is a real action: it calls `abortBrowserCheckpoint`, releases whatever container
+ * this drawer owns, and tells the shell to refresh the run and the pending-approval badge.
  */
 export interface BrowserLoginDrawerProps {
   runId: string;
@@ -37,22 +41,57 @@ export interface BrowserLoginDrawerProps {
   reason?: string;
   loginUrl?: string;
   currentUrl?: string;
+  /** The step's human label, for the top context strip. */
+  stepLabel?: string;
+  /** The profile's display name, so the operator knows which account to log into. */
+  profileDisplayName?: string;
+  /** How long the backend waits for a human login, in seconds. */
+  waitTimeoutSec?: number;
+  /** ISO timestamp of when that wait window closes. */
+  deadlineAt?: string;
   suspended?: boolean;
   onClose(): void;
   /** Called after a successful path-B resume, with the id of the new run. */
   onResumed?(newRunId: string): void;
   /** Called after a path-A in-place resume so the shell can refresh the run. */
   onInPlaceResumed?(): void;
+  /** Called after "放弃等待" so the shell can refresh the run and pending approvals. */
+  onAborted?(): void;
+}
+
+/** Map a raw checkpoint reason to a natural Chinese sentence (never leak English "login required"). */
+function chineseReason(reason: string | undefined): string {
+  if (reason === undefined || reason.trim() === '') {
+    return '该站点出现登录墙 / 二次验证 / 人机验证，请在此完成登录后继续运行。';
+  }
+  const lowered = reason.toLowerCase();
+  if (lowered.includes('login required') || lowered.includes('login_required')) {
+    return '该站点要求登录后继续，请在此完成登录。';
+  }
+  return reason;
+}
+
+function domainOf(url: string | undefined): string | undefined {
+  if (url === undefined) return undefined;
+  try {
+    return new URL(url).host;
+  } catch {
+    return undefined;
+  }
 }
 
 export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
   const [session, setSession] = useState<BrowserLoginSession | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmAbort, setConfirmAbort] = useState(false);
+  const [aborting, setAborting] = useState(false);
   // True when this drawer started its own container, which therefore must be released on
   // cancel. A path-A session belongs to the run and must survive a cancel.
   const ownsSession = useRef(false);
   const started = useRef(false);
+  const prepDialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(prepDialogRef);
   /**
    * The live session id, mirrored into a ref so the unmount effect can release it.
    *
@@ -73,6 +112,14 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       }
     };
   }, []);
+
+  // Freeze the deadline at mount: falling back to now + waitTimeoutSec (min 5 minutes) keeps a
+  // stable countdown for a checkpoint that did not carry an explicit deadline.
+  const deadlineRef = useRef<string>(
+    props.deadlineAt !== undefined
+      ? props.deadlineAt
+      : new Date(Date.now() + (props.waitTimeoutSec ?? 300) * 1000).toISOString(),
+  );
 
   const resolveSession = useCallback(async () => {
     setError(null);
@@ -114,20 +161,39 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     void resolveSession();
   }, [resolveSession]);
 
-  const refreshTicket = useCallback(async () => {
-    if (session === null) return;
+  /**
+   * Reconnect: re-issue a Live View ticket for the current session, degrading to a fresh
+   * Path B login session for the same profile when the original session has been released
+   * (a 404 from `issueBrowserLiveViewTicket`).
+   */
+  const reconnect = useCallback(async () => {
+    if (session === null) {
+      void resolveSession();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
       sessionIdRef.current = refreshed.sessionId;
       setSession(refreshed);
-    } catch (cause) {
-      setError(describeBrowserError(cause));
+    } catch {
+      if (props.profileKey === undefined) {
+        setError('原登录会话已失效，且缺少账号信息，无法重新连接；请关闭后重新发起登录。');
+        return;
+      }
+      try {
+        const opened = await startBrowserLoginSession(props.profileKey);
+        ownsSession.current = true;
+        sessionIdRef.current = opened.sessionId;
+        setSession(opened);
+      } catch (cause) {
+        setError(describeBrowserError(cause));
+      }
     } finally {
       setBusy(false);
     }
-  }, [session]);
+  }, [session, props.profileKey, resolveSession]);
 
   const save = useCallback(async () => {
     if (session === null || props.profileKey === undefined) {
@@ -165,6 +231,27 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     props.onClose();
   }, [props.onClose]);
 
+  /** "放弃等待": really release the checkpoint and the container, then refresh + close. */
+  const doAbort = useCallback(async () => {
+    setAborting(true);
+    try {
+      await abortBrowserCheckpoint(props.runId, props.nodeId, props.attempt);
+    } catch (cause) {
+      setError(describeBrowserError(cause));
+      setAborting(false);
+      setConfirmAbort(false);
+      return;
+    }
+    const owned = ownsSession.current ? sessionIdRef.current : null;
+    sessionIdRef.current = null;
+    ownsSession.current = false;
+    if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
+    setAborting(false);
+    setConfirmAbort(false);
+    props.onAborted?.();
+    props.onClose();
+  }, [props]);
+
   // The preparing overlay is a modal too: Escape closes it (and releases anything it started).
   // Registered only while that overlay is shown, and against a ref so a re-render with a new
   // `cancel` identity cannot re-order the scope stack.
@@ -189,8 +276,14 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
 
   if (session === null) {
     return (
-      <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
-        <div className="w-full max-w-[420px] rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow">
+      <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+        <div
+          ref={prepDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label="准备登录窗口"
+          className="w-full max-w-[420px] rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow"
+        >
           <div className="mb-2 flex items-center justify-center gap-1.5 text-accent">
             <Icon name="verified_user" size={18} />
             <span className="font-title-md text-title-md text-text-primary">准备登录窗口</span>
@@ -227,21 +320,66 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
   }
 
   return (
-    <BrowserLiveViewModal
-      title="工作流运行中需要登录"
-      guidance={
-        props.reason !== undefined
-          ? `${props.reason}${props.currentUrl !== undefined ? `（当前页面：${props.currentUrl}）` : ''}`
-          : '该站点出现登录墙 / 二次验证 / 人机验证，请在此完成登录后继续运行。'
-      }
-      embedUrl={session.embedUrl}
-      expiresAt={session.expiresAt}
-      busy={busy}
-      error={error}
-      savingLabel="我已完成登录，继续运行"
-      onRefreshTicket={() => void refreshTicket()}
-      onSave={() => void save()}
-      onCancel={cancel}
-    />
+    <>
+      <BrowserLiveViewModal
+        title="请登录目标网站以继续运行"
+        {...(props.stepLabel === undefined ? {} : { stepLabel: props.stepLabel })}
+        accountLabel={props.profileDisplayName ?? props.profileKey ?? '临时会话'}
+        {...(domainOf(props.currentUrl ?? props.loginUrl) === undefined
+          ? {}
+          : { domain: domainOf(props.currentUrl ?? props.loginUrl) })}
+        {...(props.currentUrl === undefined && props.loginUrl === undefined
+          ? {}
+          : { addressUrl: props.currentUrl ?? props.loginUrl })}
+        guidance={
+          props.currentUrl !== undefined
+            ? `${chineseReason(props.reason)}（当前页面：${props.currentUrl}）`
+            : chineseReason(props.reason)
+        }
+        embedUrl={session.embedUrl}
+        deadlineAt={deadlineRef.current}
+        busy={busy}
+        error={error}
+        savingLabel="我已完成登录，继续运行"
+        onRefresh={() => void reconnect()}
+        onAbort={() => setConfirmAbort(true)}
+        onSave={() => void save()}
+        onCancel={cancel}
+      />
+
+      {confirmAbort ? (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="确认放弃等待"
+            className="w-full max-w-[380px] rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow"
+          >
+            <p className="font-title-md text-title-md text-text-primary">确定放弃本次登录等待？</p>
+            <p className="mt-1 font-body-sm text-body-sm text-text-secondary">
+              放弃后将释放浏览器会话并结束该断点，本次步骤会被中止。若只是想暂时关闭窗口，请用「取消」。
+            </p>
+            <div className="mt-3 flex justify-center gap-2">
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => setConfirmAbort(false)}
+                className="h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={aborting}
+                onClick={() => void doAbort()}
+                className="h-8 rounded-lg bg-danger-solid px-3 font-label-md text-label-md text-white hover:opacity-90 disabled:opacity-40"
+              >
+                {aborting ? '正在放弃…' : '确认放弃等待'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }

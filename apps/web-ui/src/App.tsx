@@ -1732,24 +1732,35 @@ export function App() {
       if (text === undefined) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return Promise.resolve();
+      // Save in the artifact's own media kind: a JSON body must go back as `json`/`.json`, a
+      // plain text body as `text`/`.txt`, and only markdown as `markdown`/`.md`. Hardcoding
+      // markdown turned every edited JSON or text artifact into a markdown row.
+      const foundNode = graph?.nodes.find((candidate) => candidate.id === nodeId);
+      const media = foundNode !== undefined && foundNode.nodeType === 'artifact' ? foundNode.dataType.media : undefined;
+      const spec =
+        media === 'json'
+          ? { fileName: `${nodeId}.json`, contentType: 'application/json', type: 'json' as const }
+          : media === 'text'
+            ? { fileName: `${nodeId}.txt`, contentType: 'text/plain', type: 'text' as const }
+            : { fileName: `${nodeId}.md`, contentType: 'text/markdown', type: 'markdown' as const };
       const write = (async () => {
       try {
         const bytes = new TextEncoder().encode(text);
         const target = await createUploadTarget({
-          fileName: `${nodeId}.md`,
-          contentType: 'text/markdown',
+          fileName: spec.fileName,
+          contentType: spec.contentType,
         });
         await fetch(target.uploadUrl, {
           method: 'PUT',
-          headers: { 'content-type': 'text/markdown' },
+          headers: { 'content-type': spec.contentType },
           body: bytes,
         });
         await saveArtifactVersion(artifactId, {
           storageUri: target.storageUri,
-          type: 'markdown',
+          type: spec.type,
           summary: text.split('\n')[0]?.slice(0, 80) ?? '',
           sizeBytes: bytes.byteLength,
-          mimeType: 'text/markdown',
+          mimeType: spec.contentType,
         });
         delete textDrafts.current[nodeId];
         delete previewReqSeqRef.current[nodeId];
@@ -1765,7 +1776,7 @@ export function App() {
       });
       return write;
     },
-    [handleLoadPreview, reportError, run],
+    [graph, handleLoadPreview, reportError, run],
   );
 
   const openReview = useCallback(
@@ -1846,6 +1857,43 @@ export function App() {
     },
     [pendingApprovals, selectedRunId],
   );
+
+  /** Re-read the pending-approval badge after a checkpoint is resolved elsewhere (abort/login). */
+  const refreshPendingApprovals = useCallback(async () => {
+    try {
+      const pending = await listPendingApprovals(activeGraphId ?? undefined);
+      setPendingApprovals(pending.approvals);
+    } catch {
+      // A transient poll failure is not worth a toast; the poll retries on its own.
+    }
+  }, [activeGraphId]);
+
+  /**
+   * Close the login drawer once its checkpoint leaves the pending list.
+   *
+   * The checkpoint can be resolved elsewhere: the operator finishes the login, the wait times
+   * out, or the whole run ends. The drawer must not linger over a step that no longer needs a
+   * login. The `seen` ref keeps it from closing during the gap before the first pending poll
+   * for a drawer that was just opened lands.
+   */
+  const loginDrawerSeenRef = useRef(false);
+  useEffect(() => {
+    if (loginDrawer === null) {
+      loginDrawerSeenRef.current = false;
+      return;
+    }
+    const present = pendingApprovals.some(
+      (entry) =>
+        entry.runId === loginDrawer.runId &&
+        entry.nodeId === loginDrawer.nodeId &&
+        entry.checkpointKind === 'browser_login',
+    );
+    if (present) {
+      loginDrawerSeenRef.current = true;
+      return;
+    }
+    if (loginDrawerSeenRef.current) setLoginDrawer(null);
+  }, [pendingApprovals, loginDrawer]);
 
   const loadMoreRuns = useCallback(async () => {
     if (runCursor === null) return;
@@ -2200,7 +2248,8 @@ export function App() {
         }
         warnings={warnings.length}
         errors={errors.length}
-        pendingApprovals={pendingApprovals.length}
+        pendingApprovals={pendingApprovals.filter((entry) => entry.checkpointKind !== 'browser_login').length}
+        pendingLogins={pendingApprovals.filter((entry) => entry.checkpointKind === 'browser_login').length}
         deliverableCount={deliverables.length}
         canRun={runAllowed}
         isRunning={run?.status === 'running' || starting}
@@ -2573,11 +2622,30 @@ export function App() {
           {...(loginDrawer.reason === undefined ? {} : { reason: loginDrawer.reason })}
           {...(loginDrawer.loginUrl === undefined ? {} : { loginUrl: loginDrawer.loginUrl })}
           {...(loginDrawer.currentUrl === undefined ? {} : { currentUrl: loginDrawer.currentUrl })}
+          {...(loginDrawer.stepLabel === undefined ? {} : { stepLabel: loginDrawer.stepLabel })}
+          {...(loginDrawer.profileDisplayName === undefined
+            ? {}
+            : { profileDisplayName: loginDrawer.profileDisplayName })}
+          {...(loginDrawer.waitTimeoutSec === undefined
+            ? {}
+            : { waitTimeoutSec: loginDrawer.waitTimeoutSec })}
+          {...(loginDrawer.deadlineAt === undefined ? {} : { deadlineAt: loginDrawer.deadlineAt })}
           {...(loginDrawer.suspended === true ? { suspended: true } : {})}
           onClose={closeLoginDrawer}
           onInPlaceResumed={() => refreshRun()}
-          onResumed={() => {
+          onAborted={() => {
+            void refreshRun();
+            void refreshPendingApprovals();
+            void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
+              .then((page) => setRuns(page.runs))
+              .catch(() => undefined);
+          }}
+          onResumed={(newRunId) => {
+            // Path B re-ran the step into a *new* run; jump the shell onto it so the operator
+            // sees the rerun progress instead of being left on the finished old run.
+            setSelectedRunId(newRunId);
             void reloadBrowserProfiles();
+            void refreshPendingApprovals();
             void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
               .then((page) => setRuns(page.runs))
               .catch(() => undefined);

@@ -427,13 +427,15 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       ) : (
         <BrowserLiveViewModal
           title={`登录「${login.displayName}」`}
+          accountLabel={login.displayName}
           guidance="在此窗口内完成该站点的登录（账号密码 / OAuth / 二次验证 / 人机验证），完成后点击「保存登录态」。"
           embedUrl={session.embedUrl}
-          expiresAt={session.expiresAt}
+          deadlineAt={session.expiresAt}
           busy={loginBusy}
           error={loginError}
           savingLabel="保存登录态"
-          onRefreshTicket={() => void refreshTicket()}
+          onRefresh={() => void refreshTicket()}
+          onAbort={cancelLogin}
           onSave={() => void saveLogin()}
           onCancel={cancelLogin}
         />

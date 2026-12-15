@@ -837,7 +837,12 @@ function ArtifactBody(props: {
       );
     case 'audio':
       return (
-        <div className="rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1.5">
+        <div
+          className={`rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1.5 ${
+            openProps.className ?? ''
+          }`}
+          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
+        >
           {view.mediaUrl === undefined ? null : (
             <audio className="w-full" src={view.mediaUrl} controls />
           )}

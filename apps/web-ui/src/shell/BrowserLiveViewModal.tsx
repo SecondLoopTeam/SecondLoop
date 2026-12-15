@@ -1,49 +1,72 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { LIVE_VIEW_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
 /**
- * The interactive Live View modal.
+ * The centered Live View modal for a `browser_login` checkpoint.
  *
  * The iframe loads the control-plane embed page, which proxies CDP screencast/input over a
- * one-time WebSocket ticket. The browser UI never sees a CDP URL or a cookie. Because the
- * WS upgrade consumes the ticket, a reload of the iframe (or a ticket that times out) needs a
- * fresh one — the countdown surfaces that and `onRefreshTicket` mints a new embed URL.
+ * one-time WebSocket ticket. The browser UI never sees a CDP URL or a cookie. The top strip
+ * carries the task context the operator needs to log into the *right* account for the *right*
+ * step (step name, account, domain) plus the amber wait countdown and the connection capsule;
+ * the body is the 16:10 remote viewport; the footer keeps the privacy note and the confirm
+ * action.
  *
- * The countdown is *not* a login deadline. The ticket only authorises the WebSocket handshake;
- * once the socket is up, the remote login session stays alive for its own (much longer)
- * lifetime. Treating "ticket expired" as "login window expired" locked the 保存登录态 button
- * after sixty seconds and made any 2FA or OAuth flow unfinishable. The embed page reports the
- * socket state over `postMessage`, and only a *disconnected* viewer asks for a refresh.
- *
- * Nothing here persists login material: the operator types credentials into the remote page
- * on the iframe; only "保存登录态" asks the control plane to export and encrypt-save.
+ * The countdown is the human login wait (`deadlineAt` from the checkpoint), not the ticket
+ * clock — the ticket only authorises the handshake, and the session outlives it. When the
+ * socket reports a disconnect or the wait elapses, a re-connect overlay offers 重新连接 / 放弃
+ * 等待 without ever framing a dead 404 as a hard error.
  */
 export interface BrowserLiveViewModalProps {
   title: string;
+  stepLabel?: string;
+  /** Account display name, or 临时会话 for an anonymous profile. */
+  accountLabel: string;
+  /** The target site's host, e.g. xiaohongshu.com. */
+  domain?: string;
+  /** The address shown in the read-only bar. */
+  addressUrl?: string;
   guidance: string;
   embedUrl: string;
-  expiresAt: string;
+  /** ISO absolute deadline for the human login wait. */
+  deadlineAt: string;
   busy: boolean;
   error: string | null;
   savingLabel: string;
-  onRefreshTicket(): void;
+  onRefresh(): void;
+  onAbort(): void;
   onSave(): void;
   onCancel(): void;
 }
 
-function secondsLeft(expiresAt: string, now: number): number {
-  const at = Date.parse(expiresAt);
+function secondsLeft(deadlineAt: string, now: number): number {
+  const at = Date.parse(deadlineAt);
   if (Number.isNaN(at)) return 0;
   return Math.max(0, Math.round((at - now) / 1000));
 }
+
+function formatCountdown(totalSeconds: number): string {
+  const mins = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+  const secs = String(totalSeconds % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+/** The human login-wait countdown: a fixed mm:ss plus its expired flag. */
+export function loginCountdown(
+  deadlineAt: string,
+  now: number,
+): { seconds: number; text: string; timedOut: boolean } {
+  const seconds = secondsLeft(deadlineAt, now);
+  return { seconds, text: formatCountdown(seconds), timedOut: seconds <= 0 };
+}
+
+type ConnectionState = 'connecting' | 'connected' | 'disconnected' | 'timeout';
 
 export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef);
   const [now, setNow] = useState(() => Date.now());
-  /** Socket state reported by the embed page; `null` until it says anything. */
   const [connected, setConnected] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -51,8 +74,6 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
     return () => clearInterval(timer);
   }, []);
 
-  // The embed page posts on open/close so this modal knows whether the viewer is live. Without
-  // it the only signal available was the ticket clock, which says nothing about the socket.
   useEffect(() => {
     setConnected(null);
     const onMessage = (event: MessageEvent) => {
@@ -66,12 +87,9 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
     return () => window.removeEventListener('message', onMessage);
   }, [props.embedUrl]);
 
-  // Escape ownership: while this modal is open it is the innermost scope, so the settings
-  // dialog behind it must not act on the same key. One Escape closes only this modal and runs
-  // `onCancel`, which releases the session.
-  //
-  // Mount/unmount only: the callback is held in a ref and the dependency list is empty so a
-  // parent re-render (the five-second runs poll) cannot re-order the scope stack.
+  // Escape ownership: while this modal is open it is the innermost scope, so nothing behind
+  // it acts on the same key. Mount-only (callback in a ref) so a parent re-render cannot
+  // re-order the scope stack and hand Escape to the wrong dialog.
   const onCancelRef = useRef(props.onCancel);
   onCancelRef.current = props.onCancel;
   useEffect(() => {
@@ -89,88 +107,146 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
     };
   }, []);
 
-  const remaining = useMemo(() => secondsLeft(props.expiresAt, now), [props.expiresAt, now]);
-  const ticketExpired = remaining <= 0;
-  // Only a viewer we know is disconnected (or one that never connected before its ticket
-  // expired) needs the refresh overlay. A live socket keeps working past the ticket clock.
-  const disconnected = connected === false || (connected === null && ticketExpired);
+  const countdown = loginCountdown(props.deadlineAt, now);
+  const timedOut = countdown.timedOut;
+  const state: ConnectionState = timedOut
+    ? 'timeout'
+    : connected === true
+      ? 'connected'
+      : connected === false
+        ? 'disconnected'
+        : 'connecting';
+  const needsReconnect = state === 'disconnected' || state === 'timeout';
 
   const refresh = useCallback(() => {
     setConnected(null);
-    props.onRefreshTicket();
-  }, [props.onRefreshTicket]);
+    props.onRefresh();
+  }, [props.onRefresh]);
+
+  const statePill =
+    state === 'connected'
+      ? { text: '已连接', cls: 'bg-success-soft text-success-ink', dot: 'bg-success' }
+      : state === 'disconnected'
+        ? { text: '连接已断开', cls: 'bg-danger-soft text-danger-ink', dot: 'bg-danger' }
+        : state === 'timeout'
+          ? { text: '等待已超时', cls: 'bg-danger-soft text-danger-ink', dot: 'bg-danger' }
+          : { text: '连接中', cls: 'bg-surface-sunken text-text-secondary', dot: 'bg-warning' };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={props.title}
-        className="flex max-h-[calc(100vh-2rem)] w-full max-w-[1180px] flex-col overflow-hidden rounded-xl border border-border bg-surface modal-shadow"
+        className="flex max-h-[calc(100vh-2rem)] w-full max-w-[1040px] flex-col overflow-hidden rounded-full border border-border bg-surface modal-shadow"
       >
-        <header className="flex items-start justify-between gap-space-md border-b border-border px-space-xl py-space-md">
-          <div className="flex min-w-0 flex-col gap-1">
-            <h2 className="font-title-md text-title-md text-text-primary">{props.title}</h2>
-            <p className="font-body-sm text-body-sm text-text-secondary">{props.guidance}</p>
+        {/* 1. Top task-context strip */}
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-sunken/70 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-soft/60 text-accent">
+              <Icon name="hub" size={18} />
+            </div>
+            <div className="flex min-w-0 flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1
+                  className="truncate font-title-md text-title-md text-text-primary"
+                  title={props.guidance}
+                >
+                  {props.title}
+                </h1>
+                {props.stepLabel === undefined ? null : (
+                  <span className="inline-flex shrink-0 items-center rounded-lg border border-border bg-surface px-2 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                    步骤：{props.stepLabel}
+                  </span>
+                )}
+                <span className="inline-flex shrink-0 items-center rounded-lg border border-border bg-surface px-2 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                  账号：{props.accountLabel}
+                  {props.domain === undefined ? '' : ` · ${props.domain}`}
+                </span>
+              </div>
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <span
-              className={`inline-flex h-6 items-center gap-1.5 rounded-lg px-2 font-mono-sm text-mono-sm ${
-                disconnected ? 'bg-danger-soft/50 text-danger' : 'bg-surface-sunken text-text-secondary'
+            <div
+              className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-mono-md text-mono-md ${
+                timedOut ? 'bg-danger-soft text-danger-ink' : 'bg-warning-soft text-warning-ink'
               }`}
-              title="票据只用于建立 WebSocket 连接；连接建立后登录窗口仍可继续使用"
             >
-              <span className={`h-1.5 w-1.5 rounded-full ${disconnected ? 'bg-danger' : 'bg-success'}`} />
-              {connected === true
-                ? '已连接'
-                : disconnected
-                  ? '连接已断开'
-                  : `连接中 ${String(remaining)}s`}
-            </span>
+              <Icon name="history" size={14} />
+              <span>{timedOut ? '等待已超时' : `剩余 ${countdown.text}`}</span>
+            </div>
+            <div
+              className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-label-md text-label-md ${statePill.cls}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${statePill.dot}`} />
+              <span>{statePill.text}</span>
+            </div>
             <button
               type="button"
-              aria-label="刷新票据"
               onClick={refresh}
-              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken"
             >
-              <Icon name="refresh" size={14} className="text-accent" />
-              刷新
+              <Icon name="refresh" size={15} />
+              <span>刷新重连</span>
+            </button>
+            <button
+              type="button"
+              onClick={props.onAbort}
+              className="h-7 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+            >
+              放弃等待
             </button>
             <button
               type="button"
               aria-label="关闭"
               onClick={props.onCancel}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
             >
               <Icon name="close" size={18} />
             </button>
           </div>
         </header>
 
-        {/*
-          The remote viewport is 1280×800 (16:10). A fixed short box letterboxed it and left
-          ~250px of dead space on each side at 1440 wide, shrinking the actual page to about
-          670px. Capping BOTH dimensions from the same height (`max-w` derived from
-          `100vh-14rem`) keeps the ratio exact at 1440×900 and at a short 1280×800, where a
-          height-only cap still came out about 2.05:1 and kept the side bars.
-        */}
-        <div className="relative flex w-full items-center justify-center overflow-hidden bg-[#0b0f14]">
-          <div
-            className="relative mx-auto aspect-[16/10] w-full max-h-[calc(100vh-14rem)] max-w-[calc((100vh-14rem)*16/10)]"
-          >
-            {disconnected ? (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#0b0f14]/90 text-center">
+        {/* 2. Body: read-only address bar + 16:10 remote viewport */}
+        <div className="flex min-h-0 flex-col overflow-hidden bg-surface-sunken/40 p-3">
+          <div className="flex shrink-0 items-center justify-between gap-3 rounded-t-xl border border-b-0 border-border bg-surface-sunken/60 px-3.5 py-2">
+            <div className="flex h-7 flex-1 items-center gap-2 rounded-lg border border-border bg-surface px-2.5">
+              <Icon name="verified_user" size={14} className="text-success" />
+              <span className="truncate font-mono-md text-mono-md text-text-secondary select-all">
+                {props.addressUrl ?? props.guidance}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 rounded-lg bg-accent-soft/40 px-2.5 py-1 font-label-sm text-label-sm text-accent-ink">
+              <Icon name="edit" size={14} />
+              <span>点击或输入即可直接操作此网页，完成扫码或账号密码登录</span>
+            </div>
+          </div>
+
+          <div className="relative mx-auto aspect-[16/10] w-full max-h-[calc(100vh-14rem)] max-w-[calc((100vh-14rem)*16/10)] overflow-hidden rounded-b-xl border border-border bg-[#0b0f14]">
+            {needsReconnect ? (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#0b0f14]/90 px-6 text-center">
                 <p className="font-body-md text-body-md text-white/80">
-                  登录窗口连接已断开（一次性票据已失效），为安全起见连接已结束。
+                  {state === 'timeout'
+                    ? '等待登录已超时，浏览器会话可能已释放。可重新连接沿用该账号继续登录，或放弃等待。'
+                    : '登录窗口连接已断开（一次性票据已失效）。可重新连接恢复远程画面，或放弃等待。'}
                 </p>
-                <button
-                  type="button"
-                  onClick={refresh}
-                  className="h-8 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
-                >
-                  一键刷新重连
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={refresh}
+                    className="h-8 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+                  >
+                    重新连接
+                  </button>
+                  <button
+                    type="button"
+                    onClick={props.onAbort}
+                    className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10"
+                  >
+                    放弃等待
+                  </button>
+                </div>
               </div>
             ) : null}
             <iframe
@@ -184,31 +260,36 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
         </div>
 
         {props.error === null ? null : (
-          <p className="mx-space-xl mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+          <p className="mx-4 mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
             {props.error}
           </p>
         )}
 
-        <footer className="flex items-center justify-between gap-space-md border-t border-border bg-surface-sunken/40 px-space-xl py-space-md">
-          <span className="font-body-sm text-body-sm text-text-muted">
-            请在此窗口内完成该站点的账号密码 / OAuth / 二次验证 / 人机验证。登录态仅加密保存在服务端，前端不会接触任何 Cookie。
-          </span>
-          <div className="flex shrink-0 items-center gap-2">
+        {/* 3. Footer: privacy note + cancel + confirm */}
+        <footer className="flex shrink-0 items-center justify-between gap-space-md border-t border-border bg-surface px-4 py-3">
+          <div className="flex items-center gap-2 text-text-secondary">
+            <Icon name="verified_user" size={17} className="text-success" />
+            <span className="font-body-sm text-body-sm">
+              登录态仅加密保存在服务端，前端不会接触任何 Cookie
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
               onClick={props.onCancel}
-              className="h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+              className="h-8 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
             >
               取消
             </button>
             <button
               type="button"
               onClick={props.onSave}
-              // Saving reads the *session*, not the ticket: it stays available for as long as
-              // the session is alive, even after the handshake ticket's sixty seconds are up.
+              // Saving reads the *session*, not the ticket: it stays available while the
+              // session is alive, even after the handshake ticket's clock.
               disabled={props.busy}
-              className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
             >
+              <Icon name="check_circle" size={16} />
               {props.busy ? '保存中…' : props.savingLabel}
             </button>
           </div>

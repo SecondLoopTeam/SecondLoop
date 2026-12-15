@@ -2,29 +2,18 @@ import { useEffect, useRef } from 'react';
 import type { ArtifactPreviewResponse, GraphIR, RunView } from '@secondloop/core';
 import { ImageReviewModal } from './ImageReviewModal.js';
 import { TextReviewModal } from './TextReviewModal.js';
+import { JsonReviewModal } from './JsonReviewModal.js';
 import { FileReviewModal } from './FileReviewModal.js';
+import { MediaReviewModal } from './MediaReviewModal.js';
 import { artifactPreviewView } from '@secondloop/ui-canvas';
-
-/**
- * Media whose full-screen review is "read the body and edit it".
- *
- * JSON belongs here: a note or a brief is a JSON document in this pipeline, and the card's
- * key-fields view is a summary. Leaving it out meant the card offered a 全屏审校 button that
- * did nothing at all — the dispatcher fell through every branch and returned `null`, so the
- * click was swallowed with no error and no modal.
- */
-const REVIEWABLE_AS_TEXT: ReadonlySet<string> = new Set(['markdown', 'text', 'json']);
 
 /**
  * Which review modal an artifact gets.
  *
- * The choice is by *media*, not by node type or by a flag: an image artifact is reviewed by
- * looking at pictures and a text artifact by reading and editing words, and there is no
- * third kind. Anything that is neither (a bundle, an audio clip) has no review modal at all —
- * the card's own buttons are the whole interface for those, because "approve this MP3" needs
- * no larger surface than the card.
- *
- * Keeping the dispatch in one small component means neither modal knows the other exists.
+ * The choice is by *media*: an image is reviewed by looking at pictures, a structured JSON by
+ * its field form, a paragraph by reading and editing words, a file by the browser's viewer,
+ * and audio/video by a player. Every branch reuses the shared shell and footer, so the frame,
+ * paddings and the approval bar are identical across all six.
  */
 
 export interface ReviewModalProps {
@@ -51,34 +40,50 @@ export interface ReviewModalProps {
   sharedSettings: Array<{ key: string; value: string }>;
 }
 
+/** Media whose body is fetched as text and reviewed by reading / editing. */
+const TEXT_MEDIA: ReadonlySet<string> = new Set(['markdown', 'text']);
+
 export function ReviewModal(props: ReviewModalProps) {
   const { nodeId, graph, run, previews, previewErrors, onLoadPreview, onRetryPreview } = props;
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   const runtime = run?.nodes.find((candidate) => candidate.nodeId === nodeId);
   const preview = previews[nodeId];
   const previewError = previewErrors[nodeId];
-  const isTextArtifact =
-    node?.nodeType === 'artifact' && REVIEWABLE_AS_TEXT.has(node.dataType.media);
-  const isImageArtifact = node?.nodeType === 'artifact' && node.dataType.media === 'image';
-  const currentArtifactId = run?.nodes.find((candidate) => candidate.nodeId === nodeId)?.artifact
-    ?.artifactId;
+  const media = node?.nodeType === 'artifact' ? node.dataType.media : undefined;
+  const isTextArtifact = node?.nodeType === 'artifact' && media !== undefined && TEXT_MEDIA.has(media);
+  const isJsonArtifact = node?.nodeType === 'artifact' && media === 'json';
+  const isImageArtifact = node?.nodeType === 'artifact' && media === 'image';
+  const currentArtifactId = runtime?.artifact?.artifactId;
+
+  const waitingApproval =
+    runtime?.state === 'waiting_approval' || runtime?.awaitingApproval !== undefined;
+
+  /*
+   * The reference column reads two hops upstream: the target artifact is written by a step,
+   * and that step's own inputs are the artifacts worth checking the rewrite against. Reading
+   * only the direct producer (a step node) is why the old column always said "尚未读取正文".
+   */
+  const producerStepIds = graph.edges
+    .filter((edge) => edge.target === nodeId)
+    .map((edge) => edge.source);
+  const upstreamNodeIds = graph.edges
+    .filter((edge) => producerStepIds.includes(edge.target))
+    .map((edge) => edge.source);
+  const upstreamArtifacts = graph.nodes.filter(
+    (candidate) => candidate.nodeType === 'artifact' && upstreamNodeIds.includes(candidate.id),
+  );
+  const producerLabels = producerStepIds
+    .map((id) => graph.nodes.find((candidate) => candidate.id === id)?.label)
+    .filter((label): label is string => label !== undefined && label !== '');
+  const sourceLabel = producerLabels.length === 0 ? undefined : `由「${producerLabels.join('、')}」生成`;
+
   const requestedText = useRef<Set<string>>(new Set());
   const requestedImages = useRef<Set<string>>(new Set());
+  const requestedUpstream = useRef<Set<string>>(new Set());
 
-  // Esc closes every review modal: they are full-screen and the close button is a corner
-  // away from where the operator is reading.
+  const wantFetch = isTextArtifact || isJsonArtifact;
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') props.onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [props.onClose]);
-
-  useEffect(() => {
-    // JSON is reviewed as text: its preview already carries the decoded body, and the
-    // key-fields view on the card is a summary, not something an operator can edit against.
-    if (!isTextArtifact) return;
+    if (!wantFetch) return;
     if (preview?.text !== undefined) return;
     if (previewError !== undefined) return;
     if (currentArtifactId === undefined) return;
@@ -86,31 +91,18 @@ export function ReviewModal(props: ReviewModalProps) {
     if (requestedText.current.has(key)) return;
     requestedText.current.add(key);
     onLoadPreview(nodeId);
-  }, [
-    currentArtifactId,
-    isTextArtifact,
-    nodeId,
-    preview?.text,
-    previewError,
-    onLoadPreview,
-    run?.runId,
-  ]);
+  }, [currentArtifactId, wantFetch, nodeId, preview?.text, previewError, onLoadPreview, run?.runId]);
 
   /*
-   * An image branch reviews by comparison, so every candidate needs its picture. Only text
-   * previews used to be fetched, which left the losing candidates as blank panels reading
-   * "暂无图片" beside the one real image — the operator cannot pick between what they
-   * cannot see. Guarded on `url` so the effect settles once each candidate has loaded.
+   * An image branch reviews by comparison, so every candidate needs its picture. Guarded on
+   * `url` so the effect settles once each candidate has loaded.
    */
   useEffect(() => {
     if (!isImageArtifact) return;
-    const producer = graph.edges
-      .filter((edge) => edge.target === nodeId)
-      .map((edge) => edge.source);
     for (const sibling of graph.nodes) {
       if (sibling.nodeType !== 'artifact' || sibling.dataType.media !== 'image') continue;
       const sharesProducer = graph.edges.some(
-        (edge) => edge.target === sibling.id && producer.includes(edge.source),
+        (edge) => edge.target === sibling.id && producerStepIds.includes(edge.source),
       );
       if (!sharesProducer) continue;
       if (previews[sibling.id]?.url !== undefined) continue;
@@ -123,29 +115,63 @@ export function ReviewModal(props: ReviewModalProps) {
       requestedImages.current.add(key);
       onLoadPreview(sibling.id);
     }
-  }, [graph, isImageArtifact, nodeId, previews, previewErrors, onLoadPreview, run]);
+  }, [graph, isImageArtifact, nodeId, previews, previewErrors, onLoadPreview, run, producerStepIds]);
+
+  /*
+   * Fetch the two-hop upstream artifacts' bodies / thumbnails so the reference column has
+   * something to show. Text and JSON carry a `text`; images carry a `url` used as a thumbnail.
+   */
+  useEffect(() => {
+    for (const upstream of upstreamArtifacts) {
+      const upstreamPreview = previews[upstream.id];
+      if (upstreamPreview !== undefined) continue;
+      if (previewErrors[upstream.id] !== undefined) continue;
+      const upstreamArtifactId = run?.nodes.find((entry) => entry.nodeId === upstream.id)?.artifact
+        ?.artifactId;
+      if (upstreamArtifactId === undefined) continue;
+      const key = `${run?.runId ?? ''}:${upstreamArtifactId}`;
+      if (requestedUpstream.current.has(key)) continue;
+      requestedUpstream.current.add(key);
+      onLoadPreview(upstream.id);
+    }
+  }, [upstreamArtifacts, previews, previewErrors, onLoadPreview, run]);
 
   if (node === undefined || node.nodeType !== 'artifact') return null;
 
   const manual = runtime?.artifact?.origin === 'manual';
+  const approve = (targetId: string) =>
+    props.onDecision(targetId, 'approve', {
+      idempotencyKey: `review-approve-${targetId}-${String(Date.now())}`,
+    });
+  const reject = (targetId: string, instruction: string) =>
+    props.onDecision(targetId, 'reject', {
+      idempotencyKey: `review-reject-${targetId}-${String(Date.now())}`,
+      revisionInstruction: instruction,
+    });
 
-  if (node.dataType.media === 'image') {
-    /*
-     * Every sibling artifact of the same *label family* is a candidate. That is the fork
-     * rule the graph already uses: branches produce artifacts that share a step and differ
-     * by candidate id, so the alternatives are the artifacts whose producing step matches.
-     */
-    const producer = graph.edges
-      .filter((edge) => edge.target === nodeId)
-      .map((edge) => edge.source);
+  const upstream = upstreamArtifacts.map((candidate) => {
+    const candidatePreview = previews[candidate.id];
+    const isImage = candidate.nodeType === 'artifact' && candidate.dataType.media === 'image';
+    return {
+      label: candidate.label,
+      value: isImage
+        ? '上游视觉素材'
+        : candidatePreview?.text?.slice(0, 240) ??
+          (candidatePreview?.json === undefined
+            ? '（尚未读取正文）'
+            : JSON.stringify(candidatePreview.json).slice(0, 240)),
+      ...(isImage && candidatePreview?.url !== undefined
+        ? { thumbnailUrl: candidatePreview.url }
+        : {}),
+    };
+  });
 
+  if (media === 'image') {
     const siblings = graph.nodes.filter(
       (candidate) =>
         candidate.nodeType === 'artifact' &&
         candidate.dataType.media === 'image' &&
-        graph.edges.some(
-          (edge) => edge.target === candidate.id && producer.includes(edge.source),
-        ),
+        graph.edges.some((edge) => edge.target === candidate.id && producerStepIds.includes(edge.source)),
     );
     const candidates = (siblings.length === 0 ? [node] : siblings).map((candidate) => {
       const candidateRuntime = run?.nodes.find((entry) => entry.nodeId === candidate.id);
@@ -164,23 +190,18 @@ export function ReviewModal(props: ReviewModalProps) {
         candidates={candidates}
         activeNodeId={nodeId}
         manual={manual}
+        waitingApproval={waitingApproval}
+        {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onSelect={(id) => {
-          if (id !== nodeId) props.onDecision(id, 'branch_select', {
-            idempotencyKey: `review-select-${id}-${String(Date.now())}`,
-            selectedBranchNodeId: id,
-          });
+          if (id !== nodeId) {
+            props.onDecision(id, 'branch_select', {
+              idempotencyKey: `review-select-${id}-${String(Date.now())}`,
+              selectedBranchNodeId: id,
+            });
+          }
         }}
-        onApprove={(id) =>
-          props.onDecision(id, 'approve', {
-            idempotencyKey: `review-approve-${id}-${String(Date.now())}`,
-          })
-        }
-        onReject={(id, instruction) =>
-          props.onDecision(id, 'reject', {
-            idempotencyKey: `review-reject-${id}-${String(Date.now())}`,
-            revisionInstruction: instruction === '' ? '请重做这一版' : instruction,
-          })
-        }
+        onApprove={(id) => approve(id)}
+        onReject={(id, instruction) => reject(id, instruction)}
         onReplace={props.onReplace}
         onRestore={props.onRestore}
         onClose={props.onClose}
@@ -189,14 +210,37 @@ export function ReviewModal(props: ReviewModalProps) {
     );
   }
 
-  /*
-   * A file artifact (a PDF today) reviews in the browser's own viewer. It has no text to
-   * edit and no group of pictures to compare, so the only faithful preview is the document
-   * itself.
-   */
+  if (media === 'audio' || media === 'video') {
+    const mediaView = artifactPreviewView({
+      media,
+      sizeBytes: preview?.sizeBytes ?? runtime?.artifact?.sizeBytes ?? 0,
+      ...(runtime?.artifactUrl === undefined ? {} : { artifactUrl: runtime.artifactUrl }),
+      ...(preview === undefined ? {} : { preview }),
+    });
+    return (
+      <MediaReviewModal
+        label={node.label}
+        media={media}
+        url={mediaView.mediaUrl ?? preview?.url}
+        {...(mediaView.fileName === undefined ? {} : { fileName: mediaView.fileName })}
+        sizeLabel={mediaView.sizeLabel}
+        manual={manual}
+        waitingApproval={waitingApproval}
+        {...(sourceLabel === undefined ? {} : { sourceLabel })}
+        busy={props.busy}
+        onApprove={() => approve(nodeId)}
+        onReject={(instruction) => reject(nodeId, instruction)}
+        onReplace={(file) => props.onReplace(nodeId, file)}
+        onRestore={() => props.onRestore(nodeId)}
+        onClose={props.onClose}
+      />
+    );
+  }
+
   const fileView = artifactPreviewView({
-    media: node.dataType.media,
+    media: media ?? 'bundle',
     sizeBytes: preview?.sizeBytes ?? runtime?.artifact?.sizeBytes ?? 0,
+    ...(runtime?.artifactUrl === undefined ? {} : { artifactUrl: runtime.artifactUrl }),
     ...(runtime?.artifact?.summary === undefined ? {} : { summary: runtime.artifact.summary }),
     ...(preview === undefined ? {} : { preview }),
   });
@@ -204,46 +248,30 @@ export function ReviewModal(props: ReviewModalProps) {
     return (
       <FileReviewModal
         label={node.label}
-        url={preview?.url}
+        url={preview?.url ?? runtime?.artifactUrl}
         fileName={fileView.fileName ?? node.label}
         sizeLabel={fileView.sizeLabel}
         manual={manual}
-        completed={runtime?.state === 'succeeded' && !runtime.awaitingApproval}
+        waitingApproval={waitingApproval}
+        {...(sourceLabel === undefined ? {} : { sourceLabel })}
         busy={props.busy}
-        onApprove={() =>
-          props.onDecision(nodeId, 'approve', {
-            idempotencyKey: `review-approve-${nodeId}-${String(Date.now())}`,
-          })
-        }
-        onReject={() =>
-          props.onDecision(nodeId, 'reject', {
-            idempotencyKey: `review-reject-${nodeId}-${String(Date.now())}`,
-            revisionInstruction: '请重做这一版',
-          })
-        }
+        onApprove={() => approve(nodeId)}
+        onReject={(instruction) => reject(nodeId, instruction)}
+        onReplace={(file) => props.onReplace(nodeId, file)}
+        onRestore={() => props.onRestore(nodeId)}
         onClose={props.onClose}
       />
     );
   }
 
-  if (REVIEWABLE_AS_TEXT.has(node.dataType.media)) {
-    // The upstream material a text review is judged against: the artifacts feeding this
-    // step, flattened to label plus a short body.
-    const upstream = graph.edges
-      .filter((edge) => edge.target === nodeId)
-      .map((edge) => graph.nodes.find((candidate) => candidate.id === edge.source))
-      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== undefined)
-      .map((candidate) => ({
-        label: candidate.label,
-        value: props.previews[candidate.id]?.text?.slice(0, 240) ?? '（尚未读取正文）',
-      }));
-
+  if (isJsonArtifact) {
     return (
-      <TextReviewModal
+      <JsonReviewModal
         label={node.label}
-        text={preview?.text ?? ''}
+        text={preview?.text ?? (preview?.json === undefined ? '' : JSON.stringify(preview.json, null, 2))}
         manual={manual}
-        previewError={previewErrors[nodeId]}
+        waitingApproval={waitingApproval}
+        {...(previewError === undefined ? {} : { previewError })}
         onRetryPreview={() => {
           if (currentArtifactId !== undefined) {
             requestedText.current.add(`${run?.runId ?? ''}:${currentArtifactId}`);
@@ -252,19 +280,38 @@ export function ReviewModal(props: ReviewModalProps) {
         }}
         upstream={upstream}
         sharedSettings={props.sharedSettings}
-        completed={runtime?.state === 'succeeded' && !runtime.awaitingApproval}
+        {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onChange={(text) => props.onChange(nodeId, text)}
-        onApprove={() =>
-          props.onDecision(nodeId, 'approve', {
-            idempotencyKey: `review-approve-${nodeId}-${String(Date.now())}`,
-          })
-        }
-        onReject={() =>
-          props.onDecision(nodeId, 'reject', {
-            idempotencyKey: `review-reject-${nodeId}-${String(Date.now())}`,
-            revisionInstruction: '请重做这一版',
-          })
-        }
+        onApprove={() => approve(nodeId)}
+        onReject={(instruction) => reject(nodeId, instruction)}
+        onSaveOnly={() => props.onSaveOnly(nodeId)}
+        onRestore={() => props.onRestore(nodeId)}
+        onClose={props.onClose}
+        busy={props.busy}
+      />
+    );
+  }
+
+  if (isTextArtifact) {
+    return (
+      <TextReviewModal
+        label={node.label}
+        text={preview?.text ?? ''}
+        manual={manual}
+        waitingApproval={waitingApproval}
+        {...(previewError === undefined ? {} : { previewError })}
+        onRetryPreview={() => {
+          if (currentArtifactId !== undefined) {
+            requestedText.current.add(`${run?.runId ?? ''}:${currentArtifactId}`);
+          }
+          onRetryPreview(nodeId);
+        }}
+        upstream={upstream}
+        sharedSettings={props.sharedSettings}
+        {...(sourceLabel === undefined ? {} : { sourceLabel })}
+        onChange={(text) => props.onChange(nodeId, text)}
+        onApprove={() => approve(nodeId)}
+        onReject={(instruction) => reject(nodeId, instruction)}
         onSaveOnly={() => props.onSaveOnly(nodeId)}
         onRestore={() => props.onRestore(nodeId)}
         onClose={props.onClose}
