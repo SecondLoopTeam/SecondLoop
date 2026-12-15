@@ -77,6 +77,10 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
   useEffect(() => {
     setConnected(null);
     const onMessage = (event: MessageEvent) => {
+      // Same-origin only: the live view iframe posts from the control plane's own origin.
+      // Accepting a message from any other window would let a third-party page flip the
+      // connection pill (or anything else keyed off this channel).
+      if (event.origin !== window.location.origin) return;
       const data = event.data as { type?: unknown; status?: unknown } | null;
       if (data === null || typeof data !== 'object') return;
       if (data.type !== 'secondloop-live-view') return;
@@ -223,9 +227,9 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
             </div>
           </div>
 
-          <div className="relative mx-auto aspect-[16/10] w-full max-h-[calc(100vh-14rem)] max-w-[calc((100vh-14rem)*16/10)] overflow-hidden rounded-b-xl border border-border bg-[#0b0f14]">
+          <div className="relative mx-auto aspect-[16/10] w-full max-h-[calc(100vh-230px)] max-w-[calc((100vh-230px)*1.6)] overflow-hidden rounded-b-xl border border-border bg-live-view-bg">
             {needsReconnect ? (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#0b0f14]/90 px-6 text-center">
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center">
                 <p className="font-body-md text-body-md text-white/80">
                   {state === 'timeout'
                     ? '等待登录已超时，浏览器会话可能已释放。可重新连接沿用该账号继续登录，或放弃等待。'

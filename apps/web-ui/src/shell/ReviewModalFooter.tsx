@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { openSafeUrl } from './safe-url.js';
 
 /**
  * The single sticky footer every media review modal reuses.
@@ -29,6 +30,8 @@ export interface ReviewModalFooterProps {
   canSave: boolean;
   /** There is an uncommitted local draft. */
   changed: boolean;
+  /** The draft cannot be persisted (e.g. malformed JSON): block save and approve. */
+  invalid?: boolean;
   /** A signed download URL, shown in the resolved state when the media is not editable. */
   downloadUrl?: string;
   onApprove(): void;
@@ -71,7 +74,7 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
           {props.canSave ? (
             <button
               type="button"
-              disabled={props.busy || !props.changed}
+              disabled={props.busy || props.invalid === true || !props.changed}
               onClick={() => props.onSaveAndApprove?.()}
               className={`h-9 rounded-lg border px-3.5 font-label-md text-label-md transition-colors disabled:opacity-40 ${
                 props.changed
@@ -84,7 +87,7 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
           ) : null}
           <button
             type="button"
-            disabled={props.busy}
+            disabled={props.busy || props.invalid === true}
             onClick={props.onApprove}
             className="h-9 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
           >
@@ -113,7 +116,7 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
       <button
         key="save"
         type="button"
-        disabled={props.busy || !props.changed}
+        disabled={props.busy || props.invalid === true || !props.changed}
         onClick={() => props.onSaveOnly?.()}
         className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
       >
@@ -126,12 +129,7 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
       <button
         key="download"
         type="button"
-        onClick={() => {
-          const url = props.downloadUrl;
-          if (url === undefined) return;
-          if (!/^\/(?![/\\])/u.test(url) && !/^https?:\/\//iu.test(url)) return;
-          globalThis.open(url, '_blank', 'noopener,noreferrer');
-        }}
+        onClick={() => openSafeUrl(props.downloadUrl)}
         className="flex h-8 items-center gap-1 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
       >
         <Icon name="download" size={15} />

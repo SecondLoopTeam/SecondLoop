@@ -34,6 +34,10 @@ export function escapeScopeDepth(): number {
 export const SETTINGS_ESCAPE_SCOPE = 'settings-dialog';
 export const LIVE_VIEW_ESCAPE_SCOPE = 'browser-live-view';
 export const LOGIN_DRAWER_ESCAPE_SCOPE = 'browser-login-drawer';
+/** The entry big-text editor opened from the drawer: Escape closes it before the drawer. */
+export const ENTRY_BIG_EDITOR_ESCAPE_SCOPE = 'entry-big-editor';
+/** The "确定放弃等待？" confirmation stacked above the login live view: Escape cancels it only. */
+export const LOGIN_CONFIRM_ESCAPE_SCOPE = 'browser-login-confirm';
 /**
  * The centered review / edit modals (text, JSON, image, file, media).
  *

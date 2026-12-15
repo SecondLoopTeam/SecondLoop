@@ -475,8 +475,42 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const attempt = checkpoint.attempt;
     const suspended = checkpoint.payload['suspended'] === true;
 
-    // Path A: release the live container so the tool's wait resolves now. Path B: no live
-    // session, but calling this is harmless and also covers a session that outlived its
+    // A terminal event for this attempt means the checkpoint was already resolved (resumed,
+    // finished or aborted). A late `abort` must not kill a container that is already running
+    // the resumed step, nor append a second `node_aborted`.
+    const terminal = events.find(
+      (event) =>
+        event.nodeId === nodeId &&
+        event.attempt === attempt &&
+        (event.kind === 'artifact_ready' || event.kind === 'node_aborted'),
+    );
+    if (terminal !== undefined) {
+      return c.json({ error: 'this checkpoint has already been resolved', code: 'already_resolved' }, 409);
+    }
+
+    // Atomic decision gate. `ON CONFLICT DO NOTHING RETURNING` is the same race guard the
+    // resume route uses: only the first caller to claim `(runId, nodeId, attempt)` proceeds to
+    // release sessions and abort jobs; a concurrent resume or a double-click gets 409 instead
+    // of having its live container killed out from under it.
+    const inserted = await deps.db
+      .insert(approvals)
+      .values({
+        runId,
+        nodeId,
+        attempt,
+        decision: 'reject',
+        actorId: identity.actorId,
+        idempotencyKey: `browser-abort-${runId}-${nodeId}-${String(attempt)}`,
+      })
+      .onConflictDoNothing()
+      .returning({ idempotencyKey: approvals.idempotencyKey });
+    if (inserted.length === 0) {
+      return c.json({ error: 'this checkpoint has already been decided', code: 'already_decided' }, 409);
+    }
+
+    // Path A: release the live container so the tool's wait resolves as `aborted` (not a
+    // deferred `suspended_for_later`, which would re-publish a waiting checkpoint). Path B: no
+    // live session, but calling this is harmless and also covers a session that outlived its
     // suspension.
     await deps.browserGateway
       ?.releaseJobSession(identity.workspaceId, runId, nodeId, attempt, 'login_aborted_by_operator')
@@ -488,25 +522,13 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       await deps.sandbox.abortJob(jobId).catch(() => undefined);
     }
 
-    // A rejecting decision row is what removes the checkpoint from `pendingApprovals`: the
-    // list treats any decision on `(nodeId, attempt)` as answered. Written once; a retry or a
-    // second operator gets the same key and no error.
-    await deps.db
-      .insert(approvals)
-      .values({
-        runId,
-        nodeId,
-        attempt,
-        decision: 'reject',
-        actorId: identity.actorId,
-        idempotencyKey: `browser-abort-${runId}-${nodeId}-${String(attempt)}`,
-      })
-      .onConflictDoNothing();
-
-    // Clear the step card: a terminal `node_aborted` is what the card reads to drop its
-    // "需要登录" state. Skipped for a suspended checkpoint whose run already ended (it has its
-    // own terminal event), but publishing again is idempotent and keeps the reason visible.
-    const seq = events.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
+    // Clear the step card with a terminal `node_aborted`. Re-read the event log first: the
+    // snapshot taken before releasing the session may already be stale (the tool can publish a
+    // checkpoint from its wake-up path), and publishing onto a taken `seq` is dropped by the
+    // event bus's `ON CONFLICT DO NOTHING`. Always publish at `max(seq) + 1` of the *latest*
+    // log.
+    const latest = await deps.eventBus.replayAfterSeq(runId, 0).catch(() => events);
+    const seq = latest.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
     await deps.eventBus.publish(runId, {
       runId,
       nodeId,

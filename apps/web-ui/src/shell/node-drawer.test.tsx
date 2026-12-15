@@ -77,7 +77,7 @@ const skill: SkillSummary = {
   uri: 'skill://xhs',
   name: 'xhs',
   description: '把卖点改写成小红书口语化正文',
-  allowedTools: ['browser_navigate'],
+  allowedTools: ['browser_goto'],
   executionTier: 'fast',
   inputs: [],
   outputs: [],

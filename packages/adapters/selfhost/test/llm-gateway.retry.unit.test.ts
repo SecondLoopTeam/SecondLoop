@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createSelfhostLlmGateway } from '../src/llm-gateway.js';
 
 /**
@@ -37,6 +37,24 @@ function makeGateway(fetchImpl: typeof fetch) {
     fetchImpl,
     // The whole point: run the retry path instantly.
     retryDelayMs: 0,
+  });
+}
+
+async function tokenFor(gateway: ReturnType<typeof makeGateway>, maxSteps: number) {
+  return gateway.issueSandboxProxyToken({
+    actorId: 'a',
+    runId: 'run-x',
+    nodeId: 'node-y',
+    attempt: 1,
+    budget: { maxSteps, maxTokens: 100, timeoutSec: 30 },
+  });
+}
+
+function proxyRequest(token: string): Request {
+  return new Request('http://control/api/llm/proxy', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
   });
 }
 
@@ -107,25 +125,7 @@ describe('invokeFastNode upstream retry', () => {
 });
 
 describe('handleProxyRequest step backstop', () => {
-  async function tokenFor(gateway: ReturnType<typeof makeGateway>, maxSteps: number) {
-    return gateway.issueSandboxProxyToken({
-      actorId: 'a',
-      runId: 'run-x',
-      nodeId: 'node-y',
-      attempt: 1,
-      budget: { maxSteps, maxTokens: 100, timeoutSec: 30 },
-    });
-  }
-
-  function proxyRequest(token: string): Request {
-    return new Request('http://control/api/llm/proxy', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}` },
-      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
-    });
-  }
-
-  it('rejects once the per-(run,node,attempt) request count exceeds maxSteps + 1', async () => {
+  it('rejects once the per-(run,node,attempt) request count exceeds maxSteps + 2', async () => {
     let calls = 0;
     const fetchImpl = (async () => {
       calls += 1;
@@ -134,15 +134,96 @@ describe('handleProxyRequest step backstop', () => {
     const gateway = makeGateway(fetchImpl);
     const token = await tokenFor(gateway, 2);
 
-    // maxSteps 2 allows 3 logical requests; the 4th is refused before any upstream call.
-    for (let index = 0; index < 3; index += 1) {
+    // maxSteps 2 allows 4 logical requests (2 tool rounds + final answer + one self-repair);
+    // the 5th is refused before any upstream call.
+    for (let index = 0; index < 4; index += 1) {
       const response = await gateway.handleProxyRequest(proxyRequest(token));
       await response.text();
     }
-    const fourth = await gateway.handleProxyRequest(proxyRequest(token));
-    const body = await fourth.text();
+    const fifth = await gateway.handleProxyRequest(proxyRequest(token));
+    const body = await fifth.text();
     expect(body).toContain('步骤执行超过安全步数上限');
+    expect(calls).toBe(4);
+  });
+
+  it('reclaims an expired counter so a fresh token for the same step starts at zero', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      let calls = 0;
+      const fetchImpl = (async () => {
+        calls += 1;
+        return okSse('ok');
+      }) as unknown as typeof fetch;
+      const gateway = makeGateway(fetchImpl);
+      const first = await tokenFor(gateway, 1);
+      // maxSteps 1 allows 3; spend all three so the counter is at the ceiling.
+      for (let index = 0; index < 3; index += 1) {
+        await (await gateway.handleProxyRequest(proxyRequest(first))).text();
+      }
+      // Past the token TTL the old counter entry is expired and must be reclaimed.
+      vi.setSystemTime(new Date('2030-01-01T00:02:00.000Z'));
+      const fresh = await tokenFor(gateway, 1);
+      const response = await gateway.handleProxyRequest(proxyRequest(fresh));
+      const body = await response.text();
+      expect(body).not.toContain('步骤执行超过安全步数上限');
+      expect(body).toContain('"delta":"ok"');
+      expect(calls).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('handleProxyRequest error handling', () => {
+  it('returns an SSE error frame on a persistent network failure', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl);
+    const token = await gateway.issueSandboxProxyToken({
+      actorId: 'a',
+      runId: 'run-n',
+      nodeId: 'node-n',
+      attempt: 1,
+      budget: { maxSteps: 3, maxTokens: 100, timeoutSec: 30 },
+    });
+    const response = await gateway.handleProxyRequest(
+      new Request('http://control/api/llm/proxy', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain('upstream request failed');
+    // One try plus the two silent retries.
     expect(calls).toBe(3);
+  });
+
+  it('does not retry an aborted / timed-out upstream request', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      const error = new Error('The operation was aborted due to timeout');
+      error.name = 'TimeoutError';
+      throw error;
+    }) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl);
+    await expect(
+      gateway.invokeFastNode({
+        actorId: 'a',
+        modelRef: '',
+        role: 'agent',
+        messages: [{ role: 'user', content: 'hi' }],
+        budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 1 },
+        onDelta: async () => {},
+      }),
+    ).rejects.toThrow(/timeout|aborted/iu);
+    expect(calls).toBe(1);
   });
 
   it('retries a transient 502 before relaying', async () => {

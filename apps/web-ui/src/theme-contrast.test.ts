@@ -115,13 +115,12 @@ describe('pending approval button classes', () => {
     'utf8',
   );
 
-  it('keeps the disabled badge on the tested surface and ink without fading it', () => {
-    const badge = topBar
-      .split('\n')
-      .find((line) => line.includes('disabled:bg-surface-sunken'));
-    expect(badge).toBeDefined();
-    expect(badge).toContain('disabled:text-text-muted');
-    expect(badge).not.toContain('disabled:opacity-');
+  it('hides the pending button when nothing is pending and pulses it when there is', () => {
+    // A zero-count button rendered as an empty gray dot; it is omitted entirely now, so no
+    // blank control sits in the bar, and the dot pulses only when it counts something.
+    expect(topBar).toContain('props.pendingApprovals > 0 || props.pendingLogins > 0 ? (');
+    expect(topBar).toContain('animate-pulse');
+    expect(topBar).not.toContain('opacity-40');
   });
 });
 

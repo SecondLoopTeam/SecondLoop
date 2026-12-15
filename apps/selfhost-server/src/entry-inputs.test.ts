@@ -207,3 +207,46 @@ describe('encodeEntryBody multi-attachment bundle', () => {
     expect(Buffer.from(a!.bytes).toString('hex')).not.toBe(Buffer.from(b!.bytes).toString('hex'));
   });
 });
+
+describe('encodeEntryBody zip robustness (F-11)', () => {
+  it('deduplicates same-named attachments instead of overwriting in the archive', async () => {
+    const { deps } = storageWithBytes({
+      'uploads/a/draft.pdf': new Uint8Array([37, 80, 68, 70]),
+      'uploads/b/draft.pdf': new Uint8Array([37, 80, 68, 70]),
+    });
+    const body = await encodeEntryBody(deps, 'markdown', {
+      value: 'brief',
+      attachments: [
+        { assetUri: 'sl://local/uploads/a/draft.pdf', name: 'draft.pdf' },
+        { assetUri: 'sl://local/uploads/b/draft.pdf', name: 'draft.pdf' },
+      ],
+    });
+    const names = zipEntryNames(new Uint8Array(body?.bytes as ArrayBuffer));
+    expect(names).toContain('attachments/draft.pdf');
+    expect(names).toContain('attachments/draft (2).pdf');
+  });
+
+  it('derives the fallback extension from the file name, not a dotted directory', async () => {
+    const { deps } = storageWithBytes({ 'uploads/foo.bar/attachment': new Uint8Array([1, 2]) });
+    const body = await encodeEntryBody(deps, 'markdown', {
+      value: 'brief',
+      attachments: [{ assetUri: 'sl://local/uploads/foo.bar/attachment' }],
+    });
+    const names = zipEntryNames(new Uint8Array(body?.bytes as ArrayBuffer));
+    expect(names).toContain('attachments/attachment-0');
+    expect(names.some((name) => name.includes('.bar/'))).toBe(false);
+  });
+
+  it('refuses an oversized bundle and falls back to the typed text', async () => {
+    const huge = { byteLength: 70 * 1024 * 1024 } as unknown as Uint8Array;
+    const deps = {
+      storage: { readObject: async () => huge },
+    } as unknown as Parameters<typeof encodeEntryBody>[0];
+    const body = await encodeEntryBody(deps, 'markdown', {
+      value: 'still here',
+      attachments: [{ assetUri: 'sl://local/uploads/big.bin', name: 'big.bin' }],
+    });
+    expect(body?.type).toBe('markdown');
+    expect(new TextDecoder().decode(body?.bytes)).toBe('still here');
+  });
+});

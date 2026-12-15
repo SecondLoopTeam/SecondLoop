@@ -439,8 +439,10 @@ function applyOne(
  *
  * - `value`, when present, replaces the text; the existing attachment list is kept.
  * - `attachments`, when present, is the new authoritative list (adds/removes are expressed as
- *   the full array by the caller); `value` is kept. The legacy single `assetUri` is folded in
- *   first so a draft that still carries only `assetUri` is not lost by the first list edit.
+ *   the full array by the caller); `value` is kept. An explicit list replaces the stored
+ *   attachments outright — a legacy single `assetUri` is *not* folded back in, because that
+ *   resurrected a file the operator had just deleted (sending `attachments: []` emptied the
+ *   list, the fold re-added the old URI, and the first delete looked ignored).
  * - legacy `assetUri`, when present *without* `attachments`, is merged into the attachment list
  *   rather than overwriting it; a file with the same `assetUri` is replaced, not duplicated.
  *
@@ -448,21 +450,17 @@ function applyOne(
  * files, the stored form is the modern `attachments` array and the deprecated `assetUri` is
  * dropped, so {@link sourceInputAttachments} cannot double-count a file.
  */
-function mergeSourceInput(
+export function mergeSourceInput(
   existing: SourceInput | undefined,
   mutation: Extract<GraphMutation, { kind: 'setSourceInput' }>,
 ): SourceInput {
   const next: SourceInput = { ...(existing ?? {}) };
-  const hadLegacy = next.assetUri !== undefined;
 
   if (mutation.value !== undefined) next.value = mutation.value;
 
   if (mutation.attachments !== undefined) {
-    // Start from the legacy file when the draft has never been converted, so an explicit list
-    // update does not drop a single legacy attachment that was already there.
-    const base = hadLegacy ? sourceInputAttachments(existing) : [];
+    // An explicit list is authoritative: keep only what the caller sent (deduped by URI).
     const byUri = new Map<string, SourceAttachment>();
-    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
     for (const attachment of mutation.attachments) byUri.set(attachment.assetUri, attachment);
     next.attachments = [...byUri.values()];
     delete next.assetUri;

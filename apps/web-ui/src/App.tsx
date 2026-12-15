@@ -23,7 +23,7 @@ import type {
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
-import { canRun, validateTypes } from '@secondloop/core';
+import { canRun, sourceInputAttachments, validateTypes } from '@secondloop/core';
 import {
   ApiRequestError,
   Canvas,
@@ -126,6 +126,41 @@ import {
   previewCacheReducer,
   previewFailureMessage,
 } from './preview-cache.js';
+
+/**
+ * PUT bytes to a signed upload target, failing loudly on a rejected upload.
+ *
+ * `fetch` only rejects on a transport failure; a 413 (too large), 415 (wrong type) or 403
+ * (expired signature) resolves with `ok === false`. Without this check the caller went on to
+ * persist a `storageUri` that was never written, leaving a broken artifact nobody could
+ * preview or run. The error is mapped to a clear Chinese message so the operator knows what
+ * to do rather than seeing a raw status code.
+ */
+async function uploadStorageBytes(
+  target: string,
+  body: BodyInit,
+  contentType: string,
+): Promise<void> {
+  const response = await fetch(target, {
+    method: 'PUT',
+    headers: { 'content-type': contentType },
+    body,
+  });
+  if (response.ok) return;
+  const detail = await response.text().catch(() => '');
+  if (response.status === 413) {
+    throw new Error('文件过大，超过上传大小上限（最大 64MB），请压缩后重试');
+  }
+  if (response.status === 415) {
+    throw new Error('文件类型不受支持（HTTP 415），请更换文件后重试');
+  }
+  if (response.status === 403) {
+    throw new Error('上传凭证已过期或无效（HTTP 403），请重试');
+  }
+  throw new Error(
+    `上传失败（HTTP ${String(response.status)}）${detail.trim() === '' ? '' : `：${detail.trim().slice(0, 120)}`}`,
+  );
+}
 
 /**
  * The workbench shell.
@@ -1501,15 +1536,9 @@ export function App() {
   const handleUploadReference = useCallback(
     async (file: File) => {
       try {
-        const target = await createUploadTarget({
-          fileName: file.name,
-          contentType: file.type === '' ? 'application/octet-stream' : file.type,
-        });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
-          body: file,
-        });
+        const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+        const target = await createUploadTarget({ fileName: file.name, contentType });
+        await uploadStorageBytes(target.uploadUrl, file, contentType);
         const base: BlackboardSnapshot = blackboard ?? {
           entries: {},
           assetUris: {},
@@ -1642,15 +1671,9 @@ export function App() {
       const artifactId = artifact?.artifactId;
       if (artifactId === undefined) return;
       try {
-        const target = await createUploadTarget({
-          fileName: file.name,
-          contentType: file.type === '' ? 'application/octet-stream' : file.type,
-        });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
-          body: file,
-        });
+        const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+        const target = await createUploadTarget({ fileName: file.name, contentType });
+        await uploadStorageBytes(target.uploadUrl, file, contentType);
         await saveArtifactVersion(artifactId, {
           storageUri: target.storageUri,
           // Preserve the artifact's media kind: replacing a PDF must not turn it into an
@@ -1750,11 +1773,7 @@ export function App() {
           fileName: spec.fileName,
           contentType: spec.contentType,
         });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': spec.contentType },
-          body: bytes,
-        });
+        await uploadStorageBytes(target.uploadUrl, bytes, spec.contentType);
         await saveArtifactVersion(artifactId, {
           storageUri: target.storageUri,
           type: spec.type,
@@ -1910,35 +1929,53 @@ export function App() {
   }, [activeGraphId, reportError, runCursor]);
 
   const handleEditSourceInput = useCallback(
-    (nodeId: string, input: { value?: unknown; assetUri?: string }) => {
+    (nodeId: string, input: { value?: unknown; attachments?: { assetUri: string; name?: string; mimeType?: string; sizeBytes?: number }[] }) => {
       void propose([{ kind: 'setSourceInput', nodeId, ...input }], `entry ${nodeId}`);
     },
     [propose],
   );
 
   /**
-   * Store a dragged file as an entry's input.
+   * Upload one or more files and add them to an entry in a single graph edit.
    *
-   * The bytes go through the same signed upload target a replaced artifact uses, and only
-   * the resulting `sl://` URI is written to the node — the graph must stay small enough to
-   * hash and diff, so it never carries content.
+   * A multi-select or multi-file drop used to call `propose` once per file, each with the
+   * same stale `baseRevision` — every save after the first lost the 409 race. Upload every
+   * byte first, collect the full metadata (name, MIME, size) so the drawer lists real file
+   * names, then merge all of them into one `setSourceInput` submit. Bytes still never enter
+   * the graph: only the resulting `sl://` URIs are recorded.
    */
   const handleUploadSourceAsset = useCallback(
-    async (nodeId: string, file: File) => {
-      const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+    async (nodeId: string, files: File[]) => {
       try {
-        const target = await createUploadTarget({ fileName: file.name, contentType });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': contentType },
-          body: file,
-        });
-        await propose([{ kind: 'setSourceInput', nodeId, assetUri: target.storageUri }], `entry ${nodeId}`);
+        const uploaded: { assetUri: string; name: string; mimeType: string; sizeBytes: number }[] = [];
+        for (const file of files) {
+          const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+          const target = await createUploadTarget({ fileName: file.name, contentType });
+          await uploadStorageBytes(target.uploadUrl, file, contentType);
+          uploaded.push({
+            assetUri: target.storageUri,
+            name: file.name,
+            mimeType: contentType,
+            sizeBytes: file.size,
+          });
+        }
+        if (uploaded.length === 0) return;
+        const node = graph?.nodes.find((candidate) => candidate.id === nodeId);
+        const existing =
+          node !== undefined && node.nodeType === 'artifact'
+            ? sourceInputAttachments(node.sourceInput)
+            : [];
+        const byUri = new Map(existing.map((attachment) => [attachment.assetUri, attachment]));
+        for (const attachment of uploaded) byUri.set(attachment.assetUri, attachment);
+        await propose(
+          [{ kind: 'setSourceInput', nodeId, attachments: [...byUri.values()] }],
+          `entry ${nodeId}`,
+        );
       } catch (cause) {
         reportError(cause);
       }
     },
-    [propose, reportError],
+    [graph, propose, reportError],
   );
 
   const handleEditArtifactType = useCallback(
@@ -2586,7 +2623,7 @@ export function App() {
             onLoadPreview={(nodeId) => handleLoadPreview(nodeId)}
             onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
             onRestoreArtifact={(nodeId) => void handleRestoreArtifact(nodeId)}
-            onUploadSourceAsset={(nodeId, file) => handleUploadSourceAsset(nodeId, file)}
+            onUploadSourceAsset={handleUploadSourceAsset}
           />
         )}
       </div>

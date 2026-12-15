@@ -107,7 +107,7 @@ interface GatewaySession {
 }
 
 interface PendingLogin {
-  resolve: (result: { status: 'resumed' | 'suspended_for_later'; currentUrl?: string; message: string }) => void;
+  resolve: (result: { status: 'resumed' | 'suspended_for_later' | 'aborted'; currentUrl?: string; message: string }) => void;
   timer: ReturnType<typeof setTimeout>;
   currentUrl?: string;
 }
@@ -331,7 +331,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   }
 
   function waitForHumanLogin(sessionId: string, currentUrl: string | undefined): Promise<{
-    status: 'resumed' | 'suspended_for_later';
+    status: 'resumed' | 'suspended_for_later' | 'aborted';
     currentUrl?: string;
     message: string;
   }> {
@@ -385,11 +385,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       // timeout is shorter than the wait window). Waking restores `active` and restarts the
       // idle clock.
       await provider.setSessionStatus(session.sessionId, 'awaiting_human_login');
-      let outcome: { status: 'resumed' | 'suspended_for_later'; currentUrl?: string; message: string };
+      let outcome: { status: 'resumed' | 'suspended_for_later' | 'aborted'; currentUrl?: string; message: string };
       try {
         outcome = await waitForHumanLogin(session.sessionId, currentUrl);
       } finally {
-        await provider.setSessionStatus(session.sessionId, 'active');
+        // A release (operator abort or timeout) may already have torn the session down.
+        await provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
       }
       // If nobody came online in the window the container was released; re-publish the
       // checkpoint marked `suspended` so the badge keeps it pending until a later resume
@@ -626,9 +627,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (pending !== undefined) {
           clearTimeout(pending.timer);
           pendingLogins.delete(session.sessionId);
+          // An explicit operator abort is a terminal answer, not "try again later": resolving
+          // it as `suspended_for_later` would let the step re-publish a `checkpoint_waiting
+          // {suspended:true}` event right after the abort route cleared the checkpoint.
+          const aborted = reason === 'login_aborted_by_operator';
           pending.resolve({
-            status: 'suspended_for_later',
-            message: 'The browser session was released; log in later and resume the step.',
+            status: aborted ? 'aborted' : 'suspended_for_later',
+            message: aborted
+              ? 'The operator abandoned the login wait; the browser session was released.'
+              : 'The browser session was released; log in later and resume the step.',
           });
         }
         await provider.releaseSession(session.sessionId, reason).catch(() => undefined);

@@ -140,3 +140,43 @@ describe('LocalStorage signed endpoints', () => {
     expect(onDisk).toBe('nested');
   });
 });
+
+describe('LocalStorage same-origin safety headers (F-01)', () => {
+  async function serve(key: string, contentType: string, bytes: Uint8Array): Promise<Response> {
+    await storage.putObject(key, bytes.slice().buffer, contentType);
+    const url = await storage.getDownloadUrl(key);
+    return storage.handleHttpRequest(new Request(url));
+  }
+
+  it('always sends nosniff and a script-neutering CSP sandbox', async () => {
+    const response = await serve('safety/plain.png', 'image/png', new Uint8Array([1, 2, 3]));
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = response.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain('sandbox');
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain('object-src \'none\'');
+  });
+
+  it('forces an attachment disposition for active HTML / SVG content even without download=1', async () => {
+    for (const [key, type] of [
+      ['safety/evil.html', 'text/html; charset=utf-8'],
+      ['safety/evil.svg', 'image/svg+xml'],
+      ['safety/evil.xhtml', 'application/xhtml+xml'],
+    ] as const) {
+      const response = await serve(key, type, new TextEncoder().encode('<script>alert(1)</script>'));
+      const disposition = response.headers.get('content-disposition') ?? '';
+      expect(disposition.toLowerCase()).toContain('attachment');
+    }
+  });
+
+  it('serves a safe image inline (no forced attachment)', async () => {
+    const response = await serve('safety/ok.png', 'image/png', new Uint8Array([1, 2, 3]));
+    expect(response.headers.get('content-disposition')).toBeNull();
+  });
+
+  it('still forces attachment when ?download=1 is requested', async () => {
+    const url = await storage.getDownloadUrl('safety/plain.png');
+    const response = await storage.handleHttpRequest(new Request(`${url}&download=1&name=a.png`));
+    expect((response.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+  });
+});

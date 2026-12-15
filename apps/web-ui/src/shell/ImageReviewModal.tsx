@@ -92,7 +92,10 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
             props.onApprove(props.activeNodeId);
             props.onClose();
           }}
-          onReject={(instruction) => props.onReject(props.activeNodeId, instruction)}
+          onReject={(instruction) => {
+            props.onReject(props.activeNodeId, instruction);
+            props.onClose();
+          }}
           onRestore={() => {
             props.onRestore(props.activeNodeId);
             props.onClose();

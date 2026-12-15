@@ -70,7 +70,7 @@ export interface CanvasActions {
    * Separate from `onEditSourceInput` because it has to talk to the upload target before the
    * mutation can be written: the node only ever carries a storage URI, never bytes.
    */
-  onUploadSourceAsset(nodeId: string, file: File): Promise<void>;
+  onUploadSourceAsset(nodeId: string, files: File[]): Promise<void>;
   /** Fetches the artifact body the card previews; the shell caches it. */
   onLoadPreview(nodeId: string): void;
   /**

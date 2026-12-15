@@ -1082,10 +1082,9 @@ function SourceInputField(props: {
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
-        // Upload every dropped file: an entry can hold several attachments.
-        for (const file of Array.from(event.dataTransfer.files)) {
-          void runtime.onUploadSourceAsset?.(id, file);
-        }
+        // Upload every dropped file in one batch: an entry can hold several attachments.
+        const dropped = Array.from(event.dataTransfer.files);
+        if (dropped.length > 0) void runtime.onUploadSourceAsset?.(id, dropped);
       }}
       data-source-input="true"
     >
@@ -1147,9 +1146,8 @@ function SourceInputField(props: {
           multiple
           className="hidden"
           onChange={(event) => {
-            for (const file of Array.from(event.target.files ?? [])) {
-              void runtime.onUploadSourceAsset?.(id, file);
-            }
+            const picked = Array.from(event.target.files ?? []);
+            if (picked.length > 0) void runtime.onUploadSourceAsset?.(id, picked);
             event.target.value = '';
           }}
         />

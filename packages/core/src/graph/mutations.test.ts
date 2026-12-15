@@ -705,6 +705,38 @@ describe('setSourceInput multi-attachment merge', () => {
     });
   });
 
+  it('does not resurrect a deleted legacy assetUri on an explicit attachments list (F-05)', () => {
+    const legacyGraph: GraphIR = {
+      ...entryGraph(),
+      nodes: [
+        {
+          id: 'a-topic',
+          nodeType: 'artifact',
+          label: 'Topic',
+          dataType: { ...MD },
+          sourceInput: { value: '旧文本', assetUri: 'sl://local/uploads/legacy.png' },
+        },
+      ],
+    };
+    // Deleting the only file sends `attachments: []`; the old legacy URI must stay gone.
+    const emptied = applyMutations(legacyGraph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', attachments: [] },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(emptied, 'a-topic').sourceInput).toEqual({
+      value: '旧文本',
+      attachments: [],
+    });
+
+    // An explicit non-empty list is authoritative too: the legacy URI is not folded back in.
+    const replaced = applyMutations(legacyGraph, [
+      { kind: 'setSourceInput', nodeId: 'a-topic', attachments: [first] },
+    ]).graph;
+    expect(nodeOf<ArtifactNode>(replaced, 'a-topic').sourceInput).toEqual({
+      value: '旧文本',
+      attachments: [first],
+    });
+  });
+
   it('preserves a legacy assetUri when only the value is edited', () => {
     const graph: GraphIR = {
       ...entryGraph(),

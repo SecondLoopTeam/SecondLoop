@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
+import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
 
 /**
  * The centered text / markdown review.
@@ -107,6 +108,20 @@ export function TextReviewModal(props: TextReviewModalProps) {
     commit();
     props.onSaveOnly();
   }, [commit, props]);
+  /*
+   * Two different "undo" intents share this affordance:
+   * - already a manual version → delete it on the server (`onRestore`) and close;
+   * - only a local unsaved edit → reset the draft in place. Deleting a server row here would
+   *   wipe a saved manual version the operator still wanted, and closing would hide the text.
+   */
+  const handleRestore = useCallback(() => {
+    if (props.manual) {
+      props.onRestore();
+      props.onClose();
+      return;
+    }
+    setDraft(props.text);
+  }, [props]);
 
   return (
     <ReviewModalShell
@@ -167,10 +182,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
           {props.manual || changed ? (
             <button
               type="button"
-              onClick={() => {
-                props.onRestore();
-                props.onClose();
-              }}
+              onClick={handleRestore}
               className="flex h-8 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken"
             >
               <Icon name="history" size={14} />
@@ -187,13 +199,13 @@ export function TextReviewModal(props: TextReviewModalProps) {
           canSave
           changed={changed}
           onApprove={handleApprove}
-          onReject={props.onReject}
-          onSaveAndApprove={handleApprove}
-          onSaveOnly={handleSaveOnly}
-          onRestore={() => {
-            props.onRestore();
+          onReject={(instruction) => {
+            props.onReject(instruction);
             props.onClose();
           }}
+          onSaveAndApprove={handleApprove}
+          onSaveOnly={handleSaveOnly}
+          onRestore={handleRestore}
           onClose={props.onClose}
         />
       }
@@ -256,62 +268,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
         )}
       </main>
 
-      <aside className="flex h-full w-[35%] flex-col gap-space-lg overflow-y-auto border-l border-border bg-surface-sunken/60 p-space-xl">
-        {props.upstream.length === 0 ? null : (
-          <section className="space-y-space-sm">
-            <h3 className="font-label-md text-label-md text-text-secondary">上游参考资料</h3>
-            {props.upstream.map((entry) => (
-              <div
-                key={entry.label}
-                className="rounded-xl border border-border/80 bg-surface p-3"
-              >
-                <div className="flex items-center gap-2.5">
-                  {entry.thumbnailUrl === undefined ? null : (
-                    <img
-                      alt=""
-                      src={entry.thumbnailUrl}
-                      className="h-[74px] w-14 shrink-0 rounded-lg border border-border/60 object-cover"
-                    />
-                  )}
-                  <div className="min-w-0">
-                    <div className="truncate font-title-md text-title-md text-text-primary">
-                      {entry.label}
-                    </div>
-                    <div className="mt-0.5 line-clamp-3 font-body-sm text-body-sm text-text-secondary">
-                      {entry.value}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </section>
-        )}
-
-        <section className="space-y-space-sm">
-          <h3 className="font-label-md text-label-md text-text-secondary">共享设定</h3>
-          <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/80 bg-surface">
-            {props.sharedSettings.length === 0 ? (
-              <p className="px-3.5 py-2.5 font-body-sm text-body-sm text-text-muted">
-                没有共享设定。
-              </p>
-            ) : (
-              props.sharedSettings.map((entry) => (
-                <div
-                  key={entry.key}
-                  className="flex items-start justify-between gap-3 px-3.5 py-2.5"
-                >
-                  <span className="shrink-0 font-body-sm text-body-sm text-text-secondary">
-                    {entry.key}
-                  </span>
-                  <span className="text-right font-body-sm text-body-sm text-text-primary">
-                    {entry.value}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      </aside>
+      <ReviewReferenceSidebar upstream={props.upstream} sharedSettings={props.sharedSettings} />
     </ReviewModalShell>
   );
 }

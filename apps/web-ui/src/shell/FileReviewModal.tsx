@@ -2,16 +2,16 @@ import { useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
+import { isInlineRenderableFile, isSafeArtifactUrl, openSafeUrl } from './safe-url.js';
 
 /**
  * The centered document review for a file artifact (a PDF today).
  *
- * The other media review by content — text by reading, images by looking. A PDF has neither;
- * the honest preview is the browser's own viewer, so the body is a large `<iframe>` and the
- * decision controls are the shared footer. This replaces the old full-screen layout that had a
- * reversed `disabled` flag: it gated 「采纳放行」 on `!completed`, which locked the button in the
- * exact state (a node awaiting approval) where the operator needed it. The shared footer keys
- * the decision on `waitingApproval`, so both 「采纳放行」 and 「打回重做」 are live while waiting.
+ * Only a PDF is framed inline: the browser's PDF viewer runs no script, so a same-origin iframe
+ * is safe. Every other upload — an HTML page, an SVG, an unknown binary — is shown as a file
+ * information card with an explicit download button, because framing arbitrary uploaded content
+ * from the same origin as the SPA is a storage-XSS hole. This replaces the old full-screen
+ * layout that had a reversed `disabled` flag locking 「采纳放行」 in the waiting state.
  */
 export interface FileReviewModalProps {
   label: string;
@@ -19,6 +19,8 @@ export interface FileReviewModalProps {
   url: string | undefined;
   fileName: string;
   sizeLabel: string | undefined;
+  /** The document's MIME type, when the preview carries it; drives the inline-PDF decision. */
+  mimeType?: string;
   manual: boolean;
   waitingApproval: boolean;
   sourceLabel?: string;
@@ -32,6 +34,8 @@ export interface FileReviewModalProps {
 
 export function FileReviewModal(props: FileReviewModalProps) {
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const safeUrl = isSafeArtifactUrl(props.url) ? props.url : undefined;
+  const inline = safeUrl !== undefined && isInlineRenderableFile(props.mimeType, props.fileName);
   return (
     <ReviewModalShell
       icon="description"
@@ -61,15 +65,10 @@ export function FileReviewModal(props: FileReviewModalProps) {
             {props.fileName}
             {props.sizeLabel === undefined ? '' : ` · ${props.sizeLabel}`}
           </span>
-          {props.url === undefined ? null : (
+          {safeUrl === undefined ? null : (
             <button
               type="button"
-              onClick={() => {
-                const url = props.url;
-                if (url === undefined) return;
-                if (!/^\/(?![/\\])/u.test(url) && !/^https?:\/\//iu.test(url)) return;
-                globalThis.open(url, '_blank', 'noopener,noreferrer');
-              }}
+              onClick={() => openSafeUrl(safeUrl)}
               className="flex h-8 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken"
             >
               <Icon name="download" size={14} />
@@ -107,9 +106,15 @@ export function FileReviewModal(props: FileReviewModalProps) {
           manual={props.manual}
           canSave={false}
           changed={false}
-          downloadUrl={props.url}
-          onApprove={props.onApprove}
-          onReject={props.onReject}
+          {...(safeUrl === undefined ? {} : { downloadUrl: safeUrl })}
+          onApprove={() => {
+            props.onApprove();
+            props.onClose();
+          }}
+          onReject={(instruction) => {
+            props.onReject(instruction);
+            props.onClose();
+          }}
           onSaveAndApprove={undefined}
           onRestore={props.onRestore}
           onClose={props.onClose}
@@ -117,16 +122,39 @@ export function FileReviewModal(props: FileReviewModalProps) {
       }
     >
       <div className="h-full w-full overflow-hidden bg-surface-sunken/40 p-space-lg">
-        {props.url === undefined ? (
-          <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border font-body-md text-body-md text-text-secondary">
-            尚未读取文件正文
-          </div>
-        ) : (
+        {inline && safeUrl !== undefined ? (
           <iframe
             title={props.label}
-            src={props.url}
+            src={safeUrl}
             className="h-full w-full rounded-xl border border-border bg-surface"
           />
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-space-md rounded-xl border border-dashed border-border p-space-lg text-center">
+            <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-surface-sunken text-text-secondary">
+              <Icon name="description" size={28} />
+            </span>
+            <div className="min-w-0">
+              <p className="truncate font-title-md text-title-md text-text-primary">{props.fileName}</p>
+              <p className="mt-1 font-body-sm text-body-sm text-text-secondary">
+                {props.sizeLabel === undefined ? '此文件不支持在应用内预览' : props.sizeLabel}
+              </p>
+              {inline ? null : (
+                <p className="mt-1 font-body-sm text-body-sm text-text-muted">
+                  出于安全考虑，非 PDF 文件仅供下载查看。
+                </p>
+              )}
+            </div>
+            {safeUrl === undefined ? null : (
+              <button
+                type="button"
+                onClick={() => openSafeUrl(safeUrl)}
+                className="flex h-9 items-center gap-1.5 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+              >
+                <Icon name="download" size={16} />
+                下载文件
+              </button>
+            )}
+          </div>
         )}
       </div>
     </ReviewModalShell>

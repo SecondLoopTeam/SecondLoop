@@ -8,6 +8,7 @@ import type {
   UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
+import type { MediaKind } from '@secondloop/core';
 import {
   MEDIA_MIME_TYPES,
   applyMutations,
@@ -17,6 +18,8 @@ import {
   validateTypes,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { and, asc, eq } from 'drizzle-orm';
+import { artifacts } from '@secondloop/db/schema';
 import { listSkills } from './skills.js';
 import { proposeMutations } from './agent.js';
 
@@ -278,6 +281,62 @@ export async function artifactPreview(
     .then((signed) => new URL(signed).pathname + new URL(signed).search)
     .catch(() => '');
 
+  /*
+   * A list/bundle artifact is several stored objects that the run view aggregates by
+   * `(runId, nodeId, origin, attempt)`. This single-row preview has to answer the same album
+   * question, or opening the review modal on a multi-image product shows only the first
+   * picture. Read every current-version sibling row in write order and map each to a signed
+   * URL — the requested row's URL stays first so `url` still names the body the caller asked
+   * for.
+   */
+  const siblings = await deps.db
+    .select()
+    .from(artifacts)
+    .where(
+      and(
+        eq(artifacts.runId, row.runId),
+        eq(artifacts.nodeId, row.nodeId),
+        eq(artifacts.origin, row.origin ?? 'run'),
+        eq(artifacts.attempt, row.attempt),
+      ),
+    )
+    .orderBy(asc(artifacts.createdAt))
+    .catch(() => []);
+
+  const mediaItems: { url: string; name?: string; mimeType?: string; sizeBytes?: number }[] = [];
+  for (const sibling of siblings) {
+    if (sibling.id === row.artifactId) continue;
+    const siblingUrl = await deps.storage
+      .getDownloadUrl(sibling.storageUri.slice('sl://local/'.length))
+      .then((signed) => new URL(signed).pathname + new URL(signed).search)
+      .catch(() => '');
+    if (siblingUrl === '') continue;
+    const siblingType = sibling.type as MediaKind;
+    mediaItems.push({
+      url: siblingUrl,
+      name: sibling.storageUri.slice(sibling.storageUri.lastIndexOf('/') + 1),
+      mimeType: MEDIA_MIME_TYPES[siblingType] ?? 'application/octet-stream',
+      sizeBytes: sibling.sizeBytes,
+    });
+  }
+  // The requested artifact is always the first album entry, whether or not siblings exist.
+  const mediaUrls: string[] =
+    url === ''
+      ? mediaItems.map((item) => item.url)
+      : [url, ...mediaItems.map((item) => item.url).filter((candidate) => candidate !== url)];
+  const items =
+    url === ''
+      ? mediaItems
+      : [
+          {
+            url,
+            name: row.storageUri.slice(row.storageUri.lastIndexOf('/') + 1),
+            mimeType: MEDIA_MIME_TYPES[row.type] ?? 'application/octet-stream',
+            sizeBytes: row.sizeBytes,
+          },
+          ...mediaItems.filter((item) => item.url !== url),
+        ];
+
   const base: ArtifactPreviewResponse = {
     artifactId: row.artifactId,
     media: row.type,
@@ -286,10 +345,8 @@ export async function artifactPreview(
     // A single stored object is still a one-element media list: the album/`mediaUrls` field a
     // multi-file product uses is always present so the client has one shape to read. A richer
     // list (a bundle unpacked into images) can fill `items` without changing `url`.
-    mediaUrls: url === '' ? [] : [url],
-    ...(url === ''
-      ? {}
-      : { items: [{ url, mimeType: MEDIA_MIME_TYPES[row.type], sizeBytes: row.sizeBytes }] }),
+    mediaUrls,
+    ...(mediaUrls.length === 0 ? {} : { items }),
   };
 
   if (row.type === 'image' || row.type === 'video' || row.type === 'audio' || row.type === 'bundle') {

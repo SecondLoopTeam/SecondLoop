@@ -46,6 +46,7 @@ import {
   MEDIA_MIME_TYPES,
   canRun,
   isArtifactNode,
+  mergeSourceInput,
   pickArtifactRow,
   sourceInputAttachments,
   validateGraph,
@@ -1359,43 +1360,12 @@ export function applyEntryInputs(
     if (input === undefined) return node;
     return {
       ...node,
-      sourceInput: mergeEntryInput(node.sourceInput, input),
+      sourceInput: mergeSourceInput(node.sourceInput, { kind: 'setSourceInput', nodeId: node.id, ...input }),
     };
   });
 
   return { ...graph, nodes };
 }
-
-/**
- * Merge a per-run entry-input patch over a node's declared source input.
- *
- * Mirrors `setSourceInput`'s patch semantics: a caller that only supplies the text must not
- * wipe the draft's attachments, and one that supplies attachments must not wipe the text.
- * Kept local (not imported from core's private mutation helper) because this operates on the
- * frozen run snapshot rather than on a draft mutation, but the rules must not drift.
- */
-function mergeEntryInput(existing: SourceInput | undefined, patch: SourceInput): SourceInput {
-  const next: SourceInput = { ...(existing ?? {}) };
-  const hadLegacy = next.assetUri !== undefined;
-  if (patch.value !== undefined) next.value = patch.value;
-  if (patch.attachments !== undefined) {
-    const base = hadLegacy ? sourceInputAttachments(existing) : [];
-    const byUri = new Map<string, { assetUri: string }>();
-    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
-    for (const attachment of patch.attachments) byUri.set(attachment.assetUri, attachment);
-    next.attachments = [...byUri.values()];
-    delete next.assetUri;
-  } else if (patch.assetUri !== undefined) {
-    const base = sourceInputAttachments(existing);
-    const byUri = new Map<string, { assetUri: string }>();
-    for (const attachment of base) byUri.set(attachment.assetUri, attachment);
-    byUri.set(patch.assetUri, { assetUri: patch.assetUri });
-    next.attachments = [...byUri.values()];
-    delete next.assetUri;
-  }
-  return next;
-}
-
 
 /**
  * Turn every entry artifact's `sourceInput` into a stored artifact.
@@ -1461,9 +1431,36 @@ function sanitizeAttachmentName(name: string | undefined, index: number, attachm
     const safe = leaf.replace(/[^\p{L}\p{N}._-]+/gu, '_');
     if (safe !== '' && safe !== '.' && safe !== '..') return safe;
   }
-  const ext = attachmentAssetUri.includes('.') ? attachmentAssetUri.split('.').pop() : undefined;
+  // The fallback extension must come from the *file name* (the last path segment), not the
+  // whole URI: a directory with a dot (`foo.bar/attachment`) would otherwise yield `/` in the
+  // extension. Keep it to a short alphanumeric run so a weird URI cannot smuggle one in.
+  const leaf = attachmentAssetUri.slice(attachmentAssetUri.lastIndexOf('/') + 1);
+  const dot = leaf.lastIndexOf('.');
+  const rawExt = dot > 0 ? leaf.slice(dot + 1) : undefined;
+  const ext = rawExt !== undefined && /^[a-zA-Z0-9]{1,8}$/u.test(rawExt) ? rawExt : undefined;
   return `attachment-${index}${ext === undefined ? '' : `.${ext}`}`;
 }
+
+/** Append ` (n)` before the extension until the name is unique within the archive. */
+function dedupeAttachmentName(name: string, used: Set<string>): string {
+  if (!used.has(name)) {
+    used.add(name);
+    return name;
+  }
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  for (let n = 2; ; n += 1) {
+    const candidate = `${stem} (${String(n)})${ext}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+/** Cap for a single entry's packed attachments; bounds the temporary memory a bundle can use. */
+const MAX_ENTRY_BUNDLE_BYTES = 64 * 1024 * 1024;
 
 /** Text-like media that can be packed as an inline body inside an entry bundle. */
 function inlineTextExtension(type: MediaKind): string {
@@ -1548,14 +1545,35 @@ export async function encodeEntryBody(
   }
   let readCount = 0;
   let index = 0;
+  let totalBytes = 0;
+  const usedNames = new Set<string>();
+  if (inlineText.trim() !== '') {
+    usedNames.add(`content.${inlineTextExtension(type)}`);
+  }
   for (const attachment of attachments) {
     if (!attachment.assetUri.startsWith('sl://local/')) continue;
     const stored = await deps.storage
       .readObject(attachment.assetUri.slice('sl://local/'.length))
       .catch(() => null);
     if (stored === null) continue;
+    totalBytes += stored.byteLength;
+    if (totalBytes > MAX_ENTRY_BUNDLE_BYTES) {
+      // Refuse an unbounded bundle rather than reading gigabytes into memory (buildZip peaks
+      // at ~3x). The typed text still survives as a plain artifact, matching the other
+      // "could not pack the attachments" fallbacks below.
+      if (type === 'image' || type === 'audio' || type === 'video' || type === 'bundle') return null;
+      if (inlineText.trim() === '') return null;
+      return {
+        bytes: new TextEncoder().encode(inlineText).buffer as ArrayBuffer,
+        contentType: MEDIA_MIME_TYPES[type],
+        summary,
+        type,
+      };
+    }
+    const baseName = sanitizeAttachmentName(attachment.name, index, attachment.assetUri);
+    const name = dedupeAttachmentName(baseName, usedNames);
     entries.push({
-      name: `attachments/${sanitizeAttachmentName(attachment.name, index, attachment.assetUri)}`,
+      name: `attachments/${name}`,
       bytes: new Uint8Array(stored),
     });
     readCount += 1;

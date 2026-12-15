@@ -181,11 +181,12 @@ describe('review modal draft guard (Wave 2B)', () => {
 describe('Live View frame keeps its 16:10 ratio in a short viewport (UX P2-2)', () => {
   it('constrains both max width and max height of the iframe container', () => {
     const modal = source('./BrowserLiveViewModal.tsx');
-    // Only `max-h` left ~250px of letterboxing per side at 1440x900 and still 2.05:1 at
-    // 1280x800; the width cap derived from the same height makes the ratio hold in both.
+    // 230px of chrome leaves the 16:10 frame comfortably inside a 1280x800 viewport (>=24px
+    // margin top and bottom) instead of touching the edges; the width cap derived from the
+    // same height keeps the 1.6 ratio in both 1440x900 and 1280x800.
     expect(modal).toContain('aspect-[16/10]');
-    expect(modal).toContain('max-h-[calc(100vh-14rem)]');
-    expect(modal).toContain('max-w-[calc((100vh-14rem)*16/10)]');
+    expect(modal).toContain('max-h-[calc(100vh-230px)]');
+    expect(modal).toContain('max-w-[calc((100vh-230px)*1.6)]');
     expect(modal).toContain('mx-auto');
   });
 });

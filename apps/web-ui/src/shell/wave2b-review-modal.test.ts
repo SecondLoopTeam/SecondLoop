@@ -26,10 +26,12 @@ describe('text review reads two hops upstream', () => {
   });
 
   it('hides the upstream group when there is no upstream reference', () => {
-    // The reference section must render only when it has entries; a step with no upstream
-    // shows only the shared-settings group, not an empty placeholder.
-    expect(textModal).toContain('props.upstream.length === 0 ? null : (');
-    expect(jsonModal).toContain('props.upstream.length === 0 ? null : (');
+    // The reference column is shared by text and JSON; it renders the upstream group only
+    // when it has entries and never an empty placeholder.
+    const sidebar = source('./ReviewReferenceSidebar.tsx');
+    expect(sidebar).toContain('props.upstream.length === 0 ? null : (');
+    expect(textModal).toContain('ReviewReferenceSidebar');
+    expect(jsonModal).toContain('ReviewReferenceSidebar');
   });
 });
 

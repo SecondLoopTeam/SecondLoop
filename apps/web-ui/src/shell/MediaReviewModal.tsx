@@ -108,8 +108,14 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
           canSave={false}
           changed={false}
           downloadUrl={props.url}
-          onApprove={props.onApprove}
-          onReject={props.onReject}
+          onApprove={() => {
+            props.onApprove();
+            props.onClose();
+          }}
+          onReject={(instruction) => {
+            props.onReject(instruction);
+            props.onClose();
+          }}
           onRestore={props.onRestore}
           onClose={props.onClose}
         />

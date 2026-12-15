@@ -12,7 +12,12 @@ import {
 } from '../api.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { describeBrowserError } from './browser-errors.js';
-import { LOGIN_DRAWER_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
+import {
+  LOGIN_CONFIRM_ESCAPE_SCOPE,
+  LOGIN_DRAWER_ESCAPE_SCOPE,
+  isTopEscapeScope,
+  pushEscapeScope,
+} from './modal-escape-scope.js';
 
 /**
  * The canvas login drawer for a `browser_login` checkpoint.
@@ -113,12 +118,15 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     };
   }, []);
 
-  // Freeze the deadline at mount: falling back to now + waitTimeoutSec (min 5 minutes) keeps a
-  // stable countdown for a checkpoint that did not carry an explicit deadline.
-  const deadlineRef = useRef<string>(
-    props.deadlineAt !== undefined
-      ? props.deadlineAt
-      : new Date(Date.now() + (props.waitTimeoutSec ?? 300) * 1000).toISOString(),
+  // The countdown deadline is reactive, not frozen at mount: a timed-out session that is
+  // reconnected (path A) or degraded to a fresh login session (path B) gets a brand-new wait
+  // window, so the timeout overlay must clear instead of staying pinned to the old deadline.
+  const renewedDeadline = useCallback(
+    () => new Date(Date.now() + (props.waitTimeoutSec ?? 300) * 1000).toISOString(),
+    [props.waitTimeoutSec],
+  );
+  const [deadlineAt, setDeadlineAt] = useState<string>(() =>
+    props.deadlineAt !== undefined ? props.deadlineAt : renewedDeadline(),
   );
 
   const resolveSession = useCallback(async () => {
@@ -147,13 +155,14 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         return;
       }
       sessionIdRef.current = opened.sessionId;
+      setDeadlineAt(renewedDeadline());
       setSession(opened);
     } catch (cause) {
       setError(describeBrowserError(cause));
     } finally {
       setBusy(false);
     }
-  }, [props.browserSessionId, props.profileKey, props.suspended]);
+  }, [props.browserSessionId, props.profileKey, props.suspended, renewedDeadline]);
 
   useEffect(() => {
     if (started.current) return;
@@ -167,7 +176,26 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
    * (a 404 from `issueBrowserLiveViewTicket`).
    */
   const reconnect = useCallback(async () => {
-    if (session === null) {
+    // The "确定放弃等待？" confirmation is its own modal layer. Register a LIFO scope while it
+  // is open so one Escape dismisses only the confirmation and leaves the login window behind
+  // — without this, Escape reached the Live View's own handler and closed the whole login.
+  useEffect(() => {
+    if (!confirmAbort) return;
+    const release = pushEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!isTopEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE)) return;
+      event.preventDefault();
+      if (!aborting) setConfirmAbort(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      release();
+    };
+  }, [confirmAbort, aborting]);
+
+  if (session === null) {
       void resolveSession();
       return;
     }
@@ -176,6 +204,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
       sessionIdRef.current = refreshed.sessionId;
+      setDeadlineAt(renewedDeadline());
       setSession(refreshed);
     } catch {
       if (props.profileKey === undefined) {
@@ -185,7 +214,14 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       try {
         const opened = await startBrowserLoginSession(props.profileKey);
         ownsSession.current = true;
+        // The drawer may have been closed while the new session was being started: release it
+        // instead of leaking a container nobody can see or cancel.
+        if (unmountedRef.current) {
+          void releaseBrowserSession(opened.sessionId).catch(() => undefined);
+          return;
+        }
         sessionIdRef.current = opened.sessionId;
+        setDeadlineAt(renewedDeadline());
         setSession(opened);
       } catch (cause) {
         setError(describeBrowserError(cause));
@@ -193,7 +229,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     } finally {
       setBusy(false);
     }
-  }, [session, props.profileKey, resolveSession]);
+  }, [session, props.profileKey, resolveSession, renewedDeadline]);
 
   const save = useCallback(async () => {
     if (session === null || props.profileKey === undefined) {
@@ -337,7 +373,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
             : chineseReason(props.reason)
         }
         embedUrl={session.embedUrl}
-        deadlineAt={deadlineRef.current}
+        deadlineAt={deadlineAt}
         busy={busy}
         error={error}
         savingLabel="我已完成登录，继续运行"

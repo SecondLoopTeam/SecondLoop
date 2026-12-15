@@ -316,3 +316,41 @@ describe('browser MCP gateway failure handling', () => {
     await expect(gateway.releaseJobSession('ws-2', 'run-1', 'node-1', 1, 'step_finished')).resolves.toBe(false);
   });
 });
+
+describe('abandoning a human login does not resurrect a suspended checkpoint (F-02)', () => {
+  it('resolves the pending wait as aborted and never re-publishes checkpoint_waiting', async () => {
+    const calls = newCalls();
+    const checkpoints: unknown[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+
+    const pending = callTool(gateway, token, 'request_human_login', { reason: 'login wall' });
+    // Give the tool a tick to create the session and publish its waiting checkpoint.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+
+    await expect(
+      gateway.releaseJobSession('ws-1', 'run-1', 'node-1', 1, 'login_aborted_by_operator'),
+    ).resolves.toBe(true);
+
+    const { text } = await toolText(await pending);
+    expect(text).toContain('aborted');
+    expect(text).not.toContain('suspended_for_later');
+    // Only the original waiting checkpoint exists — no `{ suspicious }` / `suspended: true` one.
+    expect(checkpoints).toHaveLength(1);
+  });
+});

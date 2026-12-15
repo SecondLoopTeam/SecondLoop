@@ -204,6 +204,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     status,
     skipped,
     steering,
+    browserLogin,
     usageLine,
     errorText,
     data.label,

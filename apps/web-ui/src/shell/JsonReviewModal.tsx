@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
+import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
 
 /**
  * The structured-JSON review.
@@ -88,6 +89,18 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
     commit();
     props.onSaveOnly();
   };
+  /*
+   * Local unsaved edits reset in place; only an already-saved manual version asks the server
+   * to delete its row. Conflating the two wiped a saved manual version on the first undo.
+   */
+  const handleRestore = () => {
+    if (props.manual) {
+      props.onRestore();
+      props.onClose();
+      return;
+    }
+    setDraft(props.text);
+  };
 
   const entries = showForm
     ? Array.isArray(parsed.value)
@@ -146,10 +159,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
           {props.manual || changed ? (
             <button
               type="button"
-              onClick={() => {
-                props.onRestore();
-                props.onClose();
-              }}
+              onClick={handleRestore}
               className="flex h-8 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken"
             >
               <Icon name="history" size={14} />
@@ -165,14 +175,15 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
           manual={props.manual}
           canSave
           changed={changed && parsed.ok}
+          invalid={!parsed.ok}
           onApprove={handleApprove}
-          onReject={props.onReject}
-          onSaveAndApprove={handleApprove}
-          onSaveOnly={handleSaveOnly}
-          onRestore={() => {
-            props.onRestore();
+          onReject={(instruction) => {
+            props.onReject(instruction);
             props.onClose();
           }}
+          onSaveAndApprove={handleApprove}
+          onSaveOnly={handleSaveOnly}
+          onRestore={handleRestore}
           onClose={props.onClose}
         />
       }
@@ -259,56 +270,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
         )}
       </main>
 
-      <aside className="flex h-full w-[35%] flex-col gap-space-lg overflow-y-auto border-l border-border bg-surface-sunken/60 p-space-xl">
-        {props.upstream.length === 0 ? null : (
-          <section className="space-y-space-sm">
-            <h3 className="font-label-md text-label-md text-text-secondary">上游参考资料</h3>
-            {props.upstream.map((entry) => (
-              <div key={entry.label} className="rounded-xl border border-border/80 bg-surface p-3">
-                <div className="flex items-center gap-2.5">
-                  {entry.thumbnailUrl === undefined ? null : (
-                    <img
-                      alt=""
-                      src={entry.thumbnailUrl}
-                      className="h-[74px] w-14 shrink-0 rounded-lg border border-border/60 object-cover"
-                    />
-                  )}
-                  <div className="min-w-0">
-                    <div className="truncate font-title-md text-title-md text-text-primary">
-                      {entry.label}
-                    </div>
-                    <div className="mt-0.5 line-clamp-3 font-body-sm text-body-sm text-text-secondary">
-                      {entry.value}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </section>
-        )}
-
-        <section className="space-y-space-sm">
-          <h3 className="font-label-md text-label-md text-text-secondary">共享设定</h3>
-          <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/80 bg-surface">
-            {props.sharedSettings.length === 0 ? (
-              <p className="px-3.5 py-2.5 font-body-sm text-body-sm text-text-muted">
-                没有共享设定。
-              </p>
-            ) : (
-              props.sharedSettings.map((entry) => (
-                <div key={entry.key} className="flex items-start justify-between gap-3 px-3.5 py-2.5">
-                  <span className="shrink-0 font-body-sm text-body-sm text-text-secondary">
-                    {entry.key}
-                  </span>
-                  <span className="text-right font-body-sm text-body-sm text-text-primary">
-                    {entry.value}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      </aside>
+      <ReviewReferenceSidebar upstream={props.upstream} sharedSettings={props.sharedSettings} />
     </ReviewModalShell>
   );
 }

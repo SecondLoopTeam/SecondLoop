@@ -506,3 +506,64 @@ describe('POST /checkpoints/:runId/:nodeId/abort', () => {
     expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(true);
   });
 });
+
+describe('POST /checkpoints/:runId/:nodeId/abort — atomic gate and stale-seq guard (F-02)', () => {
+  it('does not kill the container when the checkpoint was already decided', async () => {
+    // Another writer (a concurrent resume) won the approvals insert; this late abort must
+    // get 409 and leave the live session untouched.
+    const state = harness({ events: [checkpoint('run-1', 'step-1', false)], insertWins: 0 });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+    expect(state.browserReleased).toHaveLength(0);
+    expect(state.abortedJobs).toHaveLength(0);
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(false);
+  });
+
+  it('refuses to abort a step that already reached a terminal event', async () => {
+    const terminal = {
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      seq: 2,
+      ts: 2,
+      kind: 'artifact_ready',
+      payload: {},
+    } as unknown as CanvasStreamEvent;
+    const state = harness({ events: [checkpoint('run-1', 'step-1', false), terminal] });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+    expect(state.browserReleased).toHaveLength(0);
+    expect(state.abortedJobs).toHaveLength(0);
+  });
+
+  it('publishes node_aborted at the latest max(seq) + 1, not the stale snapshot', async () => {
+    const events: CanvasStreamEvent[] = [checkpoint('run-1', 'step-1', false)];
+    const state = harness({ events });
+    // While the session is being released the tool wakes and publishes a checkpoint at seq 2.
+    const gateway = state.deps.browserGateway as {
+      releaseJobSession(...args: unknown[]): Promise<boolean>;
+    };
+    const release = gateway.releaseJobSession.bind(gateway);
+    gateway.releaseJobSession = async (...args: unknown[]) => {
+      events.push({
+        runId: 'run-1',
+        nodeId: 'step-1',
+        attempt: 1,
+        seq: 2,
+        ts: 2,
+        kind: 'checkpoint_waiting',
+        payload: {
+          checkpointKind: 'browser_login',
+          browserSessionId: 'sess-1',
+          suspended: true,
+        },
+      } as CanvasStreamEvent);
+      return release(...args);
+    };
+
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    const aborted = state.published.find((event) => event.kind === 'node_aborted');
+    expect(aborted?.seq).toBe(3);
+  });
+});

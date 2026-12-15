@@ -31,7 +31,14 @@ const BROWSER_MCP_URL = process.env.SECONDLOOP_BROWSER_MCP_URL ?? '';
 const BROWSER_MCP_TOKEN = process.env.SECONDLOOP_BROWSER_MCP_TOKEN ?? '';
 // The per-node step ceiling the control plane injected. Absent/empty means "no container-side
 // limit" (older deployments); the gateway still enforces its own backstop.
-const MAX_STEPS = Number(process.env.SECONDLOOP_MAX_STEPS ?? '') || undefined;
+// Accept only a positive integer: `Number('')` is 0 and a negative would trip the guard on
+// the very first tool call, so anything else falls back to "no container-side ceiling".
+const MAX_STEPS = (() => {
+  const raw = process.env.SECONDLOOP_MAX_STEPS;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+})();
 /**
  * How long one browser MCP call may take.
  *

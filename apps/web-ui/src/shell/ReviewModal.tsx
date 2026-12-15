@@ -175,11 +175,32 @@ export function ReviewModal(props: ReviewModalProps) {
     );
     const candidates = (siblings.length === 0 ? [node] : siblings).map((candidate) => {
       const candidateRuntime = run?.nodes.find((entry) => entry.nodeId === candidate.id);
+      const basePreview = props.previews[candidate.id] ?? null;
+      /*
+       * A `list` artifact's full album lives on the run view (`mediaUrls`/`items`). The
+       * single-row preview endpoint only describes one stored object, so fold the run view's
+       * collection into the preview the album reads — otherwise a real multi-image product
+       * shows only its first picture in the review modal.
+       */
+      const runtimeMediaUrls = candidateRuntime?.mediaUrls;
+      const preview =
+        runtimeMediaUrls !== undefined && runtimeMediaUrls.length > 0
+          ? {
+              ...(basePreview ?? {
+                artifactId: candidateRuntime?.artifact?.artifactId ?? candidate.id,
+                media: 'image' as const,
+                url: runtimeMediaUrls[0] ?? '',
+                sizeBytes: candidateRuntime?.artifact?.sizeBytes ?? 0,
+              }),
+              mediaUrls: runtimeMediaUrls,
+              ...(candidateRuntime?.items === undefined ? {} : { items: candidateRuntime.items }),
+            }
+          : basePreview;
       return {
         nodeId: candidate.id,
         label: candidate.label,
         artifact: candidateRuntime?.artifact ?? null,
-        preview: props.previews[candidate.id] ?? null,
+        preview,
         current: candidateRuntime?.artifact !== null && candidateRuntime?.artifact !== undefined,
       };
     });
@@ -251,6 +272,7 @@ export function ReviewModal(props: ReviewModalProps) {
         url={preview?.url ?? runtime?.artifactUrl}
         fileName={fileView.fileName ?? node.label}
         sizeLabel={fileView.sizeLabel}
+        {...(preview?.items?.[0]?.mimeType === undefined ? {} : { mimeType: preview.items[0].mimeType })}
         manual={manual}
         waitingApproval={waitingApproval}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}

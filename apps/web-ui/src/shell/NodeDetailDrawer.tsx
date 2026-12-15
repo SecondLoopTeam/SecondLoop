@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArtifactNode,
   ArtifactPreviewResponse,
@@ -13,7 +13,10 @@ import type {
   SourceAttachment,
   StepNode,
 } from '@secondloop/core';
-import { sourceInputAttachments } from '@secondloop/core';
+import {
+  skillDeclaresBrowserTools,
+  sourceInputAttachments,
+} from '@secondloop/core';
 import {
   SOURCE_BADGE,
   artifactPreviewView,
@@ -27,6 +30,12 @@ import {
 import type { NodeRuntime, NodeStream, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
 import { Icon } from '../icons/Icon.js';
+import { openSafeUrl } from './safe-url.js';
+import {
+  ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
+  isTopEscapeScope,
+  pushEscapeScope,
+} from './modal-escape-scope.js';
 import {
   DEFAULT_TRANSFORM_OP,
   STEP_STATUS_LABEL,
@@ -94,7 +103,7 @@ export interface NodeDetailDrawerProps {
   onLoadPreview(nodeId: string): void;
   onReplaceArtifact(nodeId: string, file: File): void;
   onRestoreArtifact(nodeId: string): void;
-  onUploadSourceAsset(nodeId: string, file: File): Promise<void>;
+  onUploadSourceAsset(nodeId: string, files: File[]): Promise<void>;
 }
 
 export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
@@ -231,10 +240,10 @@ function Tabs(props: { active: DrawerTab; onChange(tab: DrawerTab): void }) {
 }
 
 const INPUT_CLASS =
-  'h-[30px] w-full rounded-lg border border-border bg-surface-raised px-2.5 font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
+  'h-[30px] w-full rounded-lg border border-text-muted/50 bg-surface-raised px-2.5 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
 
 const TEXTAREA_CLASS =
-  'w-full resize-none rounded-lg border border-border bg-surface-raised p-2.5 font-body-sm text-body-sm leading-relaxed text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
+  'w-full resize-none rounded-lg border border-text-muted/50 bg-surface-raised p-2.5 font-body-sm text-body-sm leading-relaxed text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
 
 const PRIMARY_BTN =
   'flex h-8 items-center justify-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40';
@@ -316,6 +325,10 @@ function StepHeader(props: {
 }) {
   const { node, onPropose } = props;
   const [name, setName] = useState(node.label);
+  // A rename from elsewhere (undo/redo, the assistant) must not leave the old text in the box.
+  useEffect(() => {
+    setName(node.label);
+  }, [node.id, node.label]);
   const commit = (): void => {
     const next = name.trim();
     if (next === '' || next === node.label) {
@@ -549,6 +562,10 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
   const { node, onPropose } = props;
   const mode = node.lightSpec?.mode ?? 'inline_prompt';
   const [prompt, setPrompt] = useState(node.lightSpec?.prompt ?? '');
+  // Follow external rewrites (undo/redo, the assistant) for this node's prompt.
+  useEffect(() => {
+    setPrompt(node.lightSpec?.prompt ?? '');
+  }, [node.id, node.lightSpec?.prompt]);
   const op = node.lightSpec?.transformOp ?? DEFAULT_TRANSFORM_OP;
 
   return (
@@ -664,14 +681,23 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   }, [variant, skillId]);
 
   const fields = configFields(node, props.skill?.configSchema ?? []);
-  const [drafts, setDrafts] = useState<Record<string, string>>(() => {
+  const initialDrafts = (): Record<string, string> => {
     const initial: Record<string, string> = {};
     for (const field of fields) {
       initial[field.key] = field.value === undefined || field.value === null ? '' : String(field.value);
     }
     return initial;
-  });
+  };
+  const [drafts, setDrafts] = useState<Record<string, string>>(initialDrafts);
   const [fieldError, setFieldError] = useState<string | null>(null);
+  // Switching this step to a different skill replaces its `configSchema`; stale draft values
+  // keyed to the old schema must be dropped in favour of the new skill's values.
+  const schemaKey = `${node.id}|${node.skillRef?.skillId ?? ''}|${fields.map((field) => field.key).join(',')}`;
+  useEffect(() => {
+    setDrafts(initialDrafts());
+    setFieldError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [schemaKey]);
 
   const commitField = (key: string, type: 'string' | 'number' | 'boolean' | 'array' | 'object'): void => {
     const raw = drafts[key] ?? '';
@@ -685,9 +711,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
     onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '修改技能参数');
   };
 
-  const browserCapable = (props.skill?.allowedTools ?? []).some((tool) =>
-    /browser|navigate|goto|click|extract/i.test(tool),
-  );
+  const browserCapable = skillDeclaresBrowserTools(props.skill?.allowedTools ?? []);
   const selectedProfile =
     typeof node.config['browserProfileKey'] === 'string'
       ? (node.config['browserProfileKey'] as string)
@@ -1017,6 +1041,17 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
   const preview = previews[node.id];
   const previewError = previewErrors[node.id];
+  // Text / markdown / JSON artifacts have no `artifactUrl` (only binary media do), so the
+  // download button falls back to the signed preview URL with `?download=1`, or a Blob of
+  // the body that is already on screen. Without this the button stayed disabled for every
+  // text-like artifact.
+  const previewUrl = preview?.url;
+  const downloadUrl =
+    runNode?.artifactUrl !== undefined
+      ? runNode.artifactUrl
+      : previewUrl !== undefined && previewUrl !== ''
+        ? `${previewUrl}${previewUrl.includes('?') ? '&' : '?'}download=1&name=${encodeURIComponent(node.label)}`
+        : undefined;
   const producer = producerStepOf(graph, node.id);
   const manual = runNode?.artifact?.origin === 'manual';
   const fromCache = runNode?.fromCache === true;
@@ -1024,12 +1059,32 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const wantsPreview = node.dataType.media === 'markdown' || node.dataType.media === 'text' || node.dataType.media === 'json';
 
+  /*
+   * Fetch the body at most once per artifact.
+   *
+   * The preview dispatcher clears the error slot whenever a request starts, so an effect that
+   * only guards on "no body and no error yet" keeps seeing an empty slot: every render would
+   * fire another fetch, whose dispatch clears the error again, driving React into an infinite
+   * "Maximum update depth exceeded" loop the moment the drawer and a review modal are both
+   * subscribed to the same preview (the JSON / text branch — a media kind that has no preview
+   * of its own never trips it). A ref keyed by run + artifact is the same guard the canvas card
+   * uses, and it collapses the fetch to one call per artifact while still letting a manual
+   * retry (which calls `onLoadPreview` directly) through.
+   */
+  const requestedPreview = useRef<string | null>(null);
+  useEffect(() => {
+    requestedPreview.current = null;
+  }, [run?.runId]);
   useEffect(() => {
     if (!wantsPreview) return;
-    if (runNode?.artifact?.artifactId === undefined) return;
+    const artifactId = runNode?.artifact?.artifactId;
+    if (artifactId === undefined) return;
     if (preview !== undefined || previewError !== undefined) return;
+    const key = `${run?.runId ?? ''}:${artifactId}`;
+    if (requestedPreview.current === key) return;
+    requestedPreview.current = key;
     onLoadPreview(node.id);
-  }, [wantsPreview, runNode?.artifact?.artifactId, preview, previewError, node.id, onLoadPreview]);
+  }, [wantsPreview, runNode?.artifact?.artifactId, preview, previewError, node.id, onLoadPreview, run?.runId]);
 
   const view = artifactPreviewView({
     media: node.dataType.media,
@@ -1163,9 +1218,21 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         </button>
         <button
           type="button"
-          disabled={runNode?.artifactUrl === undefined}
+          disabled={downloadUrl === undefined && preview?.text === undefined}
           onClick={() => {
-            if (runNode?.artifactUrl !== undefined) globalThis.open(runNode.artifactUrl, '_blank', 'noopener,noreferrer');
+            if (downloadUrl !== undefined) {
+              openSafeUrl(downloadUrl);
+              return;
+            }
+            if (preview?.text !== undefined) {
+              const blob = new Blob([preview.text], { type: 'text/plain;charset=utf-8' });
+              const href = URL.createObjectURL(blob);
+              const anchor = document.createElement('a');
+              anchor.href = href;
+              anchor.download = `${node.label}.txt`;
+              anchor.click();
+              URL.revokeObjectURL(href);
+            }
           }}
           className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
         >
@@ -1322,6 +1389,10 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   const attachments = sourceInputAttachments(node.sourceInput);
   const storedText = typeof node.sourceInput?.value === 'string' ? node.sourceInput.value : '';
   const [text, setText] = useState(storedText);
+  // External undo/redo or an assistant rewrite of the entry value updates the local box.
+  useEffect(() => {
+    setText(storedText);
+  }, [node.id, storedText]);
   const [dragging, setDragging] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -1344,7 +1415,8 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
 
   const upload = (files: FileList | null): void => {
     if (files === null) return;
-    for (const file of Array.from(files)) void props.onUploadSourceAsset(node.id, file);
+    const list = Array.from(files);
+    if (list.length > 0) void props.onUploadSourceAsset(node.id, list);
   };
 
   return (
@@ -1492,19 +1564,31 @@ function mediaLabel(node: ArtifactNode): string {
 function EntryBigEditor(props: { initial: string; onClose(): void; onSave(next: string): void }) {
   const [draft, setDraft] = useState(props.initial);
   const dirty = draft !== props.initial;
-  const requestClose = (): void => {
+  const requestCloseRef = useRef((): void => undefined);
+  requestCloseRef.current = (): void => {
     if (dirty && typeof window !== 'undefined' && !window.confirm('有未保存的修改，确定关闭吗？')) return;
     props.onClose();
   };
+  const requestClose = useCallback(() => requestCloseRef.current(), []);
+  // Registered in the shared LIFO scope so Escape closes only this editor (and never reaches
+  // the drawer behind it), and with a proper dependency array rather than re-binding a
+  // listener on every render.
   useEffect(() => {
+    const release = pushEscapeScope(ENTRY_BIG_EDITOR_ESCAPE_SCOPE);
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') requestClose();
+      if (event.key !== 'Escape') return;
+      if (!isTopEscapeScope(ENTRY_BIG_EDITOR_ESCAPE_SCOPE)) return;
+      event.preventDefault();
+      requestClose();
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  });
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      release();
+    };
+  }, [requestClose]);
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4" data-entry-big-editor="true">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-text-primary/25 p-4" data-entry-big-editor="true">
       <div className="modal-shadow flex max-h-[80vh] w-full max-w-[640px] flex-col rounded-xl border border-border bg-surface">
         <div className="flex items-center justify-between border-b border-border/60 px-space-lg py-space-md">
           <h2 className="font-headline-sm text-headline-sm text-text-primary">放大编辑入口文本</h2>

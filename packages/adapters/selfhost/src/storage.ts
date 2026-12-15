@@ -248,15 +248,24 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
     const bytes = await readFile(path);
     const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
+    const contentType = storedType.trim() === '' ? 'application/octet-stream' : storedType.trim();
     const headers: Record<string, string> = {
       'content-length': String(info.size),
-      'content-type': storedType.trim() === '' ? 'application/octet-stream' : storedType.trim(),
+      'content-type': contentType,
+      // Every object served from the control plane lives on the *same origin* as the SPA, so an
+      // uploaded HTML/SVG that renders inline would run script with access to the operator
+      // token. `nosniff` stops a browser from re-interpreting the declared type, and the
+      // sandbox CSP neuters any script an inline document might still attempt.
+      'x-content-type-options': 'nosniff',
+      'content-security-policy':
+        "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'none'",
     };
 
-    // `?download=1` turns the same signed URL into a save-as. Without it the browser
-    // renders inline, which is what the canvas wants for a preview but not what an
-    // operator wants when they click "download" on a deliverable.
-    if (url.searchParams.get('download') === '1') {
+    // High-risk active content is never rendered inline: force a save-as even when the caller
+    // did not ask for one, so opening an uploaded `.html`/`.svg` cannot execute same-origin.
+    const download = url.searchParams.get('download') === '1';
+    const forcedAttachment = isDangerousContentType(contentType);
+    if (download || forcedAttachment) {
       const name = (url.searchParams.get('name') ?? '').trim() || key.split('/').pop() || 'download';
       // The name comes from a graph label, which is arbitrary Unicode. HTTP headers are
       // ASCII-only, so the plain `filename` fallback is transliterated to a safe subset and
@@ -276,6 +285,26 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
 /** Object key space shared by `putObject` and the signed endpoints. */
 export function storageUriFor(key: string): string {
   return `sl://local/${key}`;
+}
+
+/**
+ * Content types that can execute script (or embed script) in a document context.
+ *
+ * Normalizes away any `; charset=…` parameters and lowercases, because a browser's sniffing
+ * decision is made on the bare type. Anything here is downloaded, never rendered inline: the
+ * object endpoint is same-origin with the SPA, so inline rendering would be storage XSS.
+ */
+export function isDangerousContentType(contentType: string): boolean {
+  const bare = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return (
+    bare === 'text/html' ||
+    bare === 'application/xhtml+xml' ||
+    bare === 'image/svg+xml' ||
+    bare === 'text/javascript' ||
+    bare === 'application/javascript' ||
+    bare === 'text/xml' ||
+    bare === 'application/xml'
+  );
 }
 
 async function readStream(stream: ReadableStream): Promise<Uint8Array> {

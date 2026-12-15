@@ -222,3 +222,43 @@ describe('Wave 2B browser login renders', () => {
     expect(markup).toContain('准备登录窗口');
   });
 });
+
+describe('FileReviewModal frames only safe PDFs (F-01)', () => {
+  const base = {
+    label: '报告',
+    url: 'https://x/storage/object',
+    fileName: 'report.pdf',
+    sizeLabel: '1.0 MB',
+    manual: false,
+    waitingApproval: true,
+    busy: false,
+    onApprove: noop,
+    onReject: noop,
+    onClose: noop,
+  };
+
+  it('renders an inline iframe only for a PDF', () => {
+    const pdf = renderToStaticMarkup(<FileReviewModal {...base} mimeType="application/pdf" />);
+    expect(pdf).toContain('<iframe');
+
+    for (const [fileName, mimeType] of [
+      ['evil.html', 'text/html'],
+      ['evil.svg', 'image/svg+xml'],
+      ['download.bin', 'application/octet-stream'],
+    ] as const) {
+      const markup = renderToStaticMarkup(
+        <FileReviewModal {...base} fileName={fileName} mimeType={mimeType} />,
+      );
+      expect(markup).not.toContain('<iframe');
+      expect(markup).toContain('下载文件');
+    }
+  });
+
+  it('rejects an unsafe URL protocol and renders no iframe or download link', () => {
+    const markup = renderToStaticMarkup(
+      <FileReviewModal {...base} mimeType="application/pdf" url="javascript:alert(1)" />,
+    );
+    expect(markup).not.toContain('<iframe');
+    expect(markup).not.toContain('javascript:alert(1)');
+  });
+});
