@@ -75,6 +75,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const status = statusOf(state);
   const source = sourceOf(data.kind, data.variantBase !== undefined);
   const sourceBadge = SOURCE_BADGE[source];
+  // A `request_human_login` checkpoint parks the step until the operator completes a live
+  // login. Its payload travels on the stream, so the card can offer the drawer directly.
+  const checkpoint = stream?.checkpoint;
+  const browserLogin = checkpoint?.checkpointKind === 'browser_login';
   // Live first, run view second. The stream only ever carries a step's own events, and the
   // cost lands on the *artifact's* `artifact_ready` — so right after a refresh, when there is
   // no live frame, the number has to come from the run view or the card reads as free.
@@ -119,7 +123,12 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   // forked, or a skipped note). Both keep the capsule family; only the radius tightens from
   // 24px to 20px so the opened card reads as a heavier sibling, not a different object.
   const expandedCard =
-    status === 'busy' || status === 'bad' || forked || skipped || errorText !== undefined;
+    status === 'busy' ||
+    status === 'bad' ||
+    forked ||
+    skipped ||
+    errorText !== undefined ||
+    browserLogin;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
@@ -132,7 +141,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : status === 'busy'
         ? { text: `${sourceBadge} · 运行中`, className: 'text-accent-ink font-medium' }
         : status === 'waiting'
-          ? { text: `${sourceBadge} · 待确认`, className: 'text-warning-ink font-medium' }
+          ? {
+              text: browserLogin ? `${sourceBadge} · 需要登录` : `${sourceBadge} · 待确认`,
+              className: 'text-warning-ink font-medium',
+            }
           : status === 'ok'
             ? {
                 text: usageLine === '' ? `${sourceBadge} · 已完成` : `${sourceBadge} · ${usageLine}`,
@@ -260,6 +272,16 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               label="查看详情"
               onClick={() => runtime.onSelectNode(id)}
             />
+            {browserLogin ? (
+              <>
+                <FloatingDivider />
+                <FloatingAction
+                  icon="login"
+                  label="打开登录窗口"
+                  onClick={() => runtime.onOpenLogin(id)}
+                />
+              </>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -379,6 +401,23 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         <p className="line-clamp-3 rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
           {errorText}
         </p>
+      ) : null}
+
+      {browserLogin ? (
+        <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
+          <div className="font-label-md text-label-md font-medium text-warning-ink">需要登录</div>
+          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
+            {checkpoint?.reason ?? '该站点需要登录后才能继续'}
+          </p>
+          <button
+            type="button"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            onClick={() => runtime.onOpenLogin(id)}
+          >
+            <CardIcon name="login" size={14} />
+            打开登录窗口
+          </button>
+        </div>
       ) : null}
 
       {skipped ? (

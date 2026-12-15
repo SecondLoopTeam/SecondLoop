@@ -58,6 +58,23 @@ export interface ContainerSpec {
    * both. The deployer knows which one it is, so it is passed in rather than assumed.
    */
   network?: string;
+  /** Overrides the image's CMD (the entrypoint is still the image's ENTRYPOINT). */
+  cmd?: string[];
+  /**
+   * `/dev/shm` size in MiB (`HostConfig.ShmSize`). Chromium needs far more than Docker's
+   * 64 MiB default and crashes without it; absent leaves the daemon default in place so the
+   * Skill sandbox stays byte-identical.
+   */
+  shmSizeMb?: number;
+  /** Container ports to publish, e.g. `['9223/tcp']`. */
+  exposedPorts?: string[];
+  /**
+   * Host bindings per port. A binding with no `hostPort` lets Docker pick a free one, which
+   * is what a dev machine wants so it never collides with an already-used port.
+   */
+  portBindings?: Record<string, { hostIp: string; hostPort?: number }>;
+  /** Discovery/cleanup labels, e.g. `{ 'secondloop.role': 'browser-session' }`. */
+  labels?: Record<string, string>;
 }
 
 export interface ContainerState {
@@ -65,10 +82,22 @@ export interface ContainerState {
   exitCode: number | null;
 }
 
+/** Runtime facts read back from `GET /containers/{id}/json` after a container is running. */
+export interface ContainerRuntimeInfo {
+  /** First attached network's IP, or null when it is not on a network. */
+  ipAddress: string | null;
+  /** Container port (`9223/tcp`) -> its host bindings. */
+  ports: Record<string, Array<{ hostIp: string; hostPort: number }>>;
+}
+
 export interface DockerEngine {
   ping(): Promise<boolean>;
   /** True when the image is present locally; used to fail a sandbox test with a reason. */
   imageExists(image: string): Promise<boolean>;
+  /** True when a Docker network with the given name exists. */
+  networkExists(name: string): Promise<boolean>;
+  /** Create a bridge network. Idempotent at the API level via CheckDuplicate. */
+  createNetwork(name: string): Promise<void>;
   createContainer(name: string, spec: ContainerSpec): Promise<string>;
   startContainer(id: string): Promise<void>;
   /** SIGTERM, then SIGKILL after the grace period. Missing/stopped containers are a no-op. */
@@ -76,6 +105,10 @@ export interface DockerEngine {
   killContainer(id: string): Promise<void>;
   removeContainer(id: string): Promise<boolean>;
   inspectState(id: string): Promise<ContainerState | null>;
+  /** Container IP and published host ports, for a browser container the control plane dials. */
+  inspectRuntime(id: string): Promise<ContainerRuntimeInfo | null>;
+  /** Ids of containers carrying `label` (any `key=value` string). Used to reap orphans. */
+  listContainersByLabel(label: string): Promise<string[]>;
   /** Demultiplexed stdout+stderr, decoded as UTF-8. */
   logs(id: string): Promise<string>;
 }
@@ -144,12 +177,45 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
       return response.status === 200;
     },
 
+    async networkExists(name: string): Promise<boolean> {
+      const response = await call('GET', `/networks/${encodeURIComponent(name)}`);
+      return response.status === 200;
+    },
+
+    async createNetwork(name: string): Promise<void> {
+      const response = await call('POST', '/networks/create', {
+        Name: name,
+        Driver: 'bridge',
+        CheckDuplicate: true,
+      });
+      if (response.status !== 201 && response.status !== 200) throw failure('network create', response);
+    },
+
     async createContainer(name: string, spec: ContainerSpec): Promise<string> {
+      // Exposed ports and their host bindings live at the top level / HostConfig respectively,
+      // and every configured binding implies its exposed port, so merge both sources.
+      const exposedPorts: Record<string, Record<string, never>> = {};
+      for (const port of spec.exposedPorts ?? []) exposedPorts[port] = {};
+      const portBindings: Record<string, Array<{ HostIp: string; HostPort: string }>> = {};
+      for (const [port, binding] of Object.entries(spec.portBindings ?? {})) {
+        exposedPorts[port] = {};
+        portBindings[port] = [
+          {
+            HostIp: binding.hostIp,
+            // Empty string tells Docker to allocate an ephemeral host port.
+            HostPort: binding.hostPort === undefined ? '' : String(binding.hostPort),
+          },
+        ];
+      }
+
       const response = await call('POST', `/containers/create?name=${encodeURIComponent(name)}`, {
         Image: spec.image,
         Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
         WorkingDir: spec.workspaceDir,
         User: spec.user,
+        ...(spec.cmd === undefined ? {} : { Cmd: spec.cmd }),
+        ...(Object.keys(exposedPorts).length === 0 ? {} : { ExposedPorts: exposedPorts }),
+        ...(spec.labels === undefined ? {} : { Labels: spec.labels }),
         AttachStdout: true,
         AttachStderr: true,
         HostConfig: {
@@ -161,6 +227,9 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
           Memory: spec.memoryMb * 1024 * 1024,
           NanoCpus: Math.round(spec.cpus * 1_000_000_000),
           PidsLimit: spec.pidsLimit,
+          // Chromium needs a large /dev/shm; the skill sandbox must keep the daemon default.
+          ...(spec.shmSizeMb === undefined ? {} : { ShmSize: spec.shmSizeMb * 1024 * 1024 }),
+          ...(Object.keys(portBindings).length === 0 ? {} : { PortBindings: portBindings }),
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges:true'],
           NetworkMode: spec.network ?? 'bridge',
@@ -221,6 +290,55 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
         running: parsed.State?.Running === true,
         exitCode: typeof parsed.State?.ExitCode === 'number' ? parsed.State.ExitCode : null,
       };
+    },
+
+    async inspectRuntime(id: string): Promise<ContainerRuntimeInfo | null> {
+      const response = await call('GET', `/containers/${encodeURIComponent(id)}/json`);
+      if (response.status === 404) return null;
+      if (response.status !== 200) throw failure('inspect', response);
+      const parsed = JSON.parse(response.body.toString('utf8')) as {
+        NetworkSettings?: {
+          IPAddress?: unknown;
+          Networks?: Record<string, { IPAddress?: unknown }>;
+          Ports?: Record<string, Array<{ HostIp?: unknown; HostPort?: unknown }> | null>;
+        };
+      };
+      const settings = parsed.NetworkSettings ?? {};
+      let ipAddress: string | null = null;
+      if (typeof settings.IPAddress === 'string' && settings.IPAddress !== '') {
+        ipAddress = settings.IPAddress;
+      } else if (settings.Networks !== undefined) {
+        for (const network of Object.values(settings.Networks)) {
+          if (typeof network.IPAddress === 'string' && network.IPAddress !== '') {
+            ipAddress = network.IPAddress;
+            break;
+          }
+        }
+      }
+
+      const ports: Record<string, Array<{ hostIp: string; hostPort: number }>> = {};
+      for (const [port, bindings] of Object.entries(settings.Ports ?? {})) {
+        if (bindings === null) continue;
+        const resolved = bindings
+          .map((entry) => ({
+            hostIp: typeof entry.HostIp === 'string' ? entry.HostIp : '',
+            hostPort: typeof entry.HostPort === 'string' ? Number(entry.HostPort) : 0,
+          }))
+          .filter((entry) => Number.isFinite(entry.hostPort) && entry.hostPort > 0);
+        if (resolved.length > 0) ports[port] = resolved;
+      }
+
+      return { ipAddress, ports };
+    },
+
+    async listContainersByLabel(label: string): Promise<string[]> {
+      const filters = encodeURIComponent(JSON.stringify({ label: [label] }));
+      const response = await call('GET', `/containers/json?all=1&filters=${filters}`);
+      if (response.status !== 200) throw failure('list', response);
+      const parsed = JSON.parse(response.body.toString('utf8')) as Array<{ Id?: unknown }>;
+      return parsed
+        .map((entry) => entry.Id)
+        .filter((id): id is string => typeof id === 'string' && id !== '');
     },
 
     async logs(id: string): Promise<string> {

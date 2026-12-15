@@ -28,6 +28,7 @@ const MIGRATIONS = [
   '0003_bipartite_workbench.sql',
   '0004_multi_workflow.sql',
   '0005_rerun_base_run.sql',
+  '0006_browser_profiles.sql',
 ];
 
 export interface TestDatabase {
@@ -96,6 +97,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0005 only adds `runs.base_run_id`, and `runs` exists since 0000, so its guard is
   // the column rather than the table.
   '0005_rerun_base_run.sql': { table: 'runs', column: 'base_run_id' },
+  // 0006 creates `browser_profiles` and `browser_sessions` together; guarding on the first
+  // table means a second run skips the whole file once either has been created.
+  '0006_browser_profiles.sql': 'browser_profiles',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

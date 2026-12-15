@@ -302,3 +302,92 @@ export const providerCredentials = pgTable(
   },
   (table) => [primaryKey({ columns: [table.workspaceId, table.provider] })],
 );
+
+/**
+ * A third-party website's browser login profile, one per (workspace, ownerActor, profileKey).
+ *
+ * Kept strictly separate from `artifacts`: cookies and web storage are authentication
+ * credentials, never workflow deliverables or cacheable canvas previews. `ownerActorId` is the
+ * operator's `RequestIdentity.actorId` on selfhost and the BetterAuth user id on cloud (M2),
+ * so keying by the triple bridges both deployments without a schema rewrite.
+ */
+export const browserProfiles = pgTable(
+  'browser_profiles',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    ownerActorId: text('owner_actor_id').notNull(),
+    /** Stable slug referenced by workflows/skills, e.g. "github-research" or "x-main". */
+    profileKey: text('profile_key').notNull(),
+    displayName: text('display_name').notNull(),
+    startUrl: text('start_url').notNull(),
+    /** Domain allowlist enforced on every navigation and redirect. */
+    allowedDomains: jsonb('allowed_domains').$type<string[]>().notNull().default([]),
+    /** pending_login | active | expired | revoked */
+    status: text('status').notNull().default('pending_login'),
+    /**
+     * Self-describing AES-256-GCM ciphertext of `SerializedBrowserState`
+     * (`v2-gz:<iv>:<ciphertext>:<authTag>`). Null while pending login, revoked, or offloaded
+     * to encrypted object storage (`stateStorageUri`).
+     */
+    encryptedStateBlob: text('encrypted_state_blob'),
+    /** Optional encrypted blob URI (e.g. R2 in M2 when state exceeds the DB threshold). */
+    stateStorageUri: text('state_storage_uri'),
+    /** Optional managed cloud provider profile id (Hyperbrowser / Browserbase / Steel Cloud). */
+    remoteProfileRef: text('remote_profile_ref'),
+    /** Monotonic CAS token to prevent lost updates during concurrent re-logins. */
+    stateVersion: integer('state_version').notNull().default(0),
+    lastVerifiedAt: timestamp('last_verified_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('browser_profiles_owner_key_idx').on(
+      table.workspaceId,
+      table.ownerActorId,
+      table.profileKey,
+    ),
+    index('browser_profiles_workspace_owner_idx').on(table.workspaceId, table.ownerActorId),
+  ],
+);
+
+/**
+ * Ephemeral browser runtime sessions (settings pre-login and workflow automation runs alike).
+ *
+ * Tracks provider handles, human-login pause state and wall-clock expiry so orphaned
+ * containers or cloud sessions can always be reaped deterministically.
+ */
+export const browserSessions = pgTable(
+  'browser_sessions',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    ownerActorId: text('owner_actor_id').notNull(),
+    profileId: text('profile_id'),
+    /** Null for settings-page pre-login; populated for workflow step executions. */
+    runId: text('run_id'),
+    nodeId: text('node_id'),
+    attempt: integer('attempt'),
+    /** automation | human_login */
+    mode: text('mode').notNull(),
+    /** creating | active | awaiting_human_login | releasing | closed | failed */
+    status: text('status').notNull(),
+    /** selfhost_playwright | cloud_hyperbrowser | cloud_browserbase | cloud_steel */
+    providerKind: text('provider_kind').notNull(),
+    /** Container id (selfhost) or remote provider session id (cloud). Never exposed to Skill. */
+    providerSessionRef: text('provider_session_ref').notNull(),
+    allowedDomains: jsonb('allowed_domains').$type<string[]>().notNull().default([]),
+    /** Optional reason / current URL while parked in `awaiting_human_login`. */
+    checkpointMeta: jsonb('checkpoint_meta'),
+    lastActivityAt: timestamp('last_activity_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('browser_sessions_workspace_status_idx').on(table.workspaceId, table.status),
+    index('browser_sessions_run_node_idx').on(table.runId, table.nodeId, table.attempt),
+    index('browser_sessions_expires_idx').on(table.status, table.expiresAt),
+  ],
+);

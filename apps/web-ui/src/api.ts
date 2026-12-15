@@ -36,6 +36,7 @@ import type {
   UndoWorkbenchResponse,
   WorkbenchState,
   ListWorkflowTemplatesResponse,
+  BrowserProfileSummary,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 
@@ -399,3 +400,93 @@ export function isRevisionConflict(error: unknown): boolean {
 }
 
 export type { GraphDiff, GraphMutation };
+
+// ---------------------------------------------------------------------------
+// Browser Use: profiles, settings pre-login and the canvas login drawer
+// ---------------------------------------------------------------------------
+
+export interface CreateBrowserProfileRequest {
+  profileKey: string;
+  displayName: string;
+  startUrl: string;
+  allowedDomains: string[];
+}
+
+/** A short-lived Live View session: the iframe URL and its expiry. */
+export interface BrowserLoginSession {
+  sessionId: string;
+  embedUrl: string;
+  expiresAt: string;
+}
+
+export function listBrowserProfiles(): Promise<{ profiles: BrowserProfileSummary[] }> {
+  return sendJson<{ profiles: BrowserProfileSummary[] }>('/browser/profiles', 'GET');
+}
+
+export function createBrowserProfile(
+  request: CreateBrowserProfileRequest,
+): Promise<{ profile: BrowserProfileSummary }> {
+  return sendJson<{ profile: BrowserProfileSummary }>('/browser/profiles', 'POST', request);
+}
+
+export function updateBrowserProfile(
+  profileKey: string,
+  request: { displayName?: string; startUrl?: string; allowedDomains?: string[] },
+): Promise<{ profile: BrowserProfileSummary }> {
+  return sendJson<{ profile: BrowserProfileSummary }>(
+    `/browser/profiles/${encodeURIComponent(profileKey)}`,
+    'PUT',
+    request,
+  );
+}
+
+export function deleteBrowserProfile(profileKey: string): Promise<void> {
+  return send(`/browser/profiles/${encodeURIComponent(profileKey)}`, 'DELETE');
+}
+
+/** Open a settings-page pre-login session for a profile (starts a fresh browser container). */
+export function startBrowserLoginSession(profileKey: string): Promise<BrowserLoginSession> {
+  return sendJson<BrowserLoginSession>(
+    `/browser/profiles/${encodeURIComponent(profileKey)}/login-session`,
+    'POST',
+    {},
+  );
+}
+
+/** Issue a Live View ticket for an already-open session (path A: online in-place login). */
+export function issueBrowserLiveViewTicket(sessionId: string): Promise<BrowserLoginSession> {
+  return sendJson<BrowserLoginSession>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/live-view-ticket`,
+    'POST',
+    {},
+  );
+}
+
+/** Export 4/4 state, encrypt-save it, and resume a waiting tool or release the container. */
+export function completeBrowserLogin(
+  sessionId: string,
+  profileKey: string,
+): Promise<{ status: string; resumed: boolean; lastVerifiedAt?: string }> {
+  return sendJson<{ status: string; resumed: boolean; lastVerifiedAt?: string }>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/complete-login`,
+    'POST',
+    { profileKey },
+  );
+}
+
+export function releaseBrowserSession(sessionId: string): Promise<void> {
+  return send(`/browser/sessions/${encodeURIComponent(sessionId)}/release`, 'POST', {});
+}
+
+/** Wake a suspended browser-login checkpoint: record the resolution and re-run the step. */
+export function resumeBrowserCheckpoint(
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<{ ok: boolean; runId: string }> {
+  return sendJson<{ ok: boolean; runId: string }>(
+    `/browser/checkpoints/${encodeURIComponent(runId)}/${encodeURIComponent(nodeId)}/resume`,
+    'POST',
+    { attempt },
+  );
+}

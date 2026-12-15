@@ -43,6 +43,13 @@
 			"when": 1796220800000,
 			"tag": "0005_rerun_base_run",
 			"breakpoints": true
+		},
+		{
+			"idx": 6,
+			"version": "7",
+			"when": 1796224400000,
+			"tag": "0006_browser_profiles",
+			"breakpoints": true
 		}
 	]
 }

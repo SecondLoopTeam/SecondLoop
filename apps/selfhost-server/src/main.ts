@@ -8,6 +8,7 @@ import { serve as inngestServe } from 'inngest/hono';
 import { loadConfig } from './config.js';
 import { createDependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
+import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
 
 /**
@@ -56,6 +57,12 @@ async function main(): Promise<void> {
   );
 
   app.route('/api', createApiRoutes(deps));
+
+  // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
+  // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with
+  // a job-scoped token rather than the operator identity.
+  const browserRoutes = createBrowserRoutes(deps);
+  app.route('/api/browser', browserRoutes.api);
 
   // `serveOrigin` is what inngest stores as this app's callback base. Without it the SDK
   // derives the origin from the incoming register request's Host header, which in a
@@ -120,6 +127,10 @@ async function main(): Promise<void> {
   const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
     console.log(`secondloop control plane listening on http://127.0.0.1:${info.port}`);
   });
+
+  // The Live View WebSocket shares the HTTP listener: its upgrade is consumed here only for
+  // `/api/browser/sessions/:id/cast`, everything else is left untouched.
+  browserRoutes.attachWebSocket(server as unknown as import('node:http').Server);
 
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`received ${signal}, shutting down`);

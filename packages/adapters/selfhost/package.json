@@ -19,9 +19,11 @@
     "@secondloop/db": "workspace:*",
     "drizzle-orm": "0.45.4",
     "inngest": "4.27.0",
+    "playwright-core": "1.55.0",
     "postgres": "4.2.0"
   },
   "devDependencies": {
+    "@earendil-works/pi-mcp": "1.7.0",
     "@secondloop/adapter-tests": "workspace:*",
     "typescript": "5.9.3",
     "vitest": "5.1.2"

@@ -27,6 +27,16 @@ export {
   describePassthroughMeteringPortContract,
 } from './metering.suite.js';
 
+export type { BrowserProfileStoreFixture } from './browser-profile-store.suite.js';
+export { describeBrowserProfileStoreContract } from './browser-profile-store.suite.js';
+
+export type {
+  BrowserProviderContractFixture,
+  BrowserProviderContractOptions,
+  LiveLoginState,
+} from './browser-provider.suite.js';
+export { describeBrowserProviderContract } from './browser-provider.suite.js';
+
 export {
   FAKE_UPSTREAM_API_KEY,
   contentDigest,

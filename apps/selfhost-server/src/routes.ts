@@ -589,6 +589,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
     for (const live of liveJobs) {
       await deps.sandbox.abortJob(live.jobId).catch(() => undefined);
       await deps.sandbox.killJob(live.jobId).catch(() => undefined);
+      // The browser container outlives the sandbox job; release it now instead of leaving it
+      // to hold a concurrency slot until the idle reaper notices.
+      await deps.browserGateway
+        ?.releaseJobSession(
+          deps.config.workspaceId,
+          runId,
+          live.nodeId,
+          live.attempt,
+          'run_aborted',
+        )
+        .catch(() => undefined);
       seq += 1;
       alreadyAborted.add(live.nodeId);
       await deps.eventBus.publish(runId, {
@@ -683,6 +694,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     await deps.sandbox.abortJob(jobId);
     await deps.sandbox.killJob(jobId);
+    // Attempt 0 means "whatever attempt this node is running": the event log's attempt count
+    // can lag the live job, and leaking the container is worse than a permissive match.
+    await deps.browserGateway
+      ?.releaseJobSession(deps.config.workspaceId, runId, nodeId, 0, 'node_aborted')
+      .catch(() => undefined);
     const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
     const seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
     const nodeAttempts = priorEvents
@@ -892,6 +908,19 @@ export function createApiRoutes(deps: Dependencies): Hono {
           }),
       ...(body.error === undefined ? {} : { error: body.error }),
     });
+
+    // The step is over, so its browser container has no more work: release it here rather
+    // than leaving it to the idle reaper. Two consecutive browser steps otherwise hit the
+    // global concurrency ceiling with containers nobody is using.
+    await deps.browserGateway
+      ?.releaseJobSession(
+        deps.config.workspaceId,
+        body.runId,
+        body.nodeId,
+        body.attempt,
+        'step_finished',
+      )
+      .catch(() => undefined);
 
     return c.json({ ok: true });
   });

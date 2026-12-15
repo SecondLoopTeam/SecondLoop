@@ -1,0 +1,418 @@
+/**
+ * Browser automation contracts shared by every adapter (self-hosted Chromium,
+ * future managed cloud browsers) and by the control plane.
+ *
+ * Pure TypeScript only: no Node builtins, no third-party SDKs. `scripts/check-core-purity.mjs`
+ * enforces this because the cloud control plane runs on workerd. Everything here is either a
+ * closed union, an interface, or a small pure function over Web-standard globals.
+ *
+ * Trust boundary reminder: `SerializedBrowserState` is decrypted login material. It lives
+ * only in the trusted control plane / gateway memory. It must never reach a Skill sandbox,
+ * the browser UI, or a log line.
+ */
+
+// ---------------------------------------------------------------------------
+// Closed status / mode unions
+// ---------------------------------------------------------------------------
+
+export type BrowserProfileStatus = 'pending_login' | 'active' | 'expired' | 'revoked';
+
+export type BrowserSessionMode = 'automation' | 'human_login';
+
+export type BrowserSessionStatus =
+  | 'creating'
+  | 'active'
+  | 'awaiting_human_login'
+  | 'releasing'
+  | 'closed'
+  | 'failed';
+
+/**
+ * Which backend produced a session. Kept on the handle so the control plane and the metering
+ * layer can tell a self-hosted container from a managed-cloud session without downcasting.
+ */
+export type BrowserProviderKind =
+  | 'selfhost_playwright'
+  | 'cloud_hyperbrowser'
+  | 'cloud_browserbase'
+  | 'cloud_steel';
+
+// ---------------------------------------------------------------------------
+// Serialized 4/4 state
+// ---------------------------------------------------------------------------
+
+/**
+ * The full browser login snapshot: HttpOnly cookies, `localStorage`, `sessionStorage` and
+ * IndexedDB (including custom `keyPath` stores).
+ *
+ * `storageState` mirrors Playwright's `storageState({ indexedDB: true })` payload exactly so
+ * it can be handed to `browser.newContext({ storageState })` without a translation layer.
+ * `sessionStorage` is not part of that payload by spec, so it is captured separately per
+ * origin and reinjected through an init script on restore.
+ */
+export interface SerializedBrowserState {
+  schemaVersion: 1;
+  /** Playwright `storageState({ indexedDB: true })` structured payload. */
+  storageState: {
+    cookies: Array<Record<string, unknown>>;
+    origins: Array<{
+      origin: string;
+      localStorage?: Array<{ name: string; value: string }>;
+      indexedDB?: Array<Record<string, unknown>>;
+    }>;
+  };
+  /** Keys are full origins, e.g. "https://app.example.com", not bare hostnames. */
+  sessionStorageByOrigin: Record<string, Record<string, string>>;
+  capturedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Profiles / sessions / live view / snapshots
+// ---------------------------------------------------------------------------
+
+export interface BrowserProfileSummary {
+  id: string;
+  workspaceId: string;
+  ownerActorId: string;
+  profileKey: string;
+  displayName: string;
+  startUrl: string;
+  /** Exact domain or `*.example.com` subdomain rule; enforced on every navigation. */
+  allowedDomains: string[];
+  status: BrowserProfileStatus;
+  /** Managed-cloud profile id, when the backend persists state remotely. */
+  remoteProfileRef?: string;
+  stateVersion: number;
+  lastVerifiedAt?: string;
+  expiresAt?: string;
+  updatedAt: string;
+}
+
+export interface BrowserSessionHandle {
+  sessionId: string;
+  providerKind: BrowserProviderKind;
+  workspaceId: string;
+  ownerActorId: string;
+  profileId?: string;
+  mode: BrowserSessionMode;
+  status: BrowserSessionStatus;
+  allowedDomains: string[];
+  viewport: { width: number; height: number };
+  /** Container id or remote session id. Audit/billing only — never handed to a Skill. */
+  providerSessionRef: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface BrowserLiveViewTicket {
+  ticket: string;
+  sessionId: string;
+  /** Same-origin iframe URL, e.g. `/api/browser/sessions/:id/live-view?ticket=...`. */
+  embedUrl: string;
+  expiresAt: string;
+  interactive: boolean;
+}
+
+/** Structured page snapshot returned by the `browser_snapshot` tool. */
+export interface BrowserPageSnapshot {
+  url: string;
+  title: string;
+  /** Readable text / accessibility summary, bounded to the per-tool output budget. */
+  accessibilityTree: string;
+  /** Interactive elements carrying stable temporary refs (e1, e2, …). */
+  elements: Array<{
+    ref: string;
+    role: string;
+    name: string;
+    tag: string;
+    inputType?: string;
+  }>;
+  /** Optional viewport screenshot, base64-encoded. */
+  screenshotBase64?: string;
+}
+
+/**
+ * The structured payload the gateway publishes as a `checkpoint_waiting` event when the page
+ * hits a login wall, 2FA prompt or CAPTCHA and the Skill calls `request_human_login`.
+ */
+export interface BrowserLoginCheckpoint {
+  checkpointKind: 'browser_login';
+  browserSessionId: string;
+  /** Run / step node / attempt the checkpoint belongs to, so the control plane can publish
+   * a canvas `checkpoint_waiting` event against the right card. */
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  profileKey?: string;
+  reason: string;
+  currentUrl?: string;
+  /** The profile's configured login entry URL, so the drawer can show "去登录" guidance. */
+  loginUrl?: string;
+  /** `true` once the online wait window elapsed and the browser container was released; the
+   * checkpoint then stays pending until the operator logs in later and resumes the step. */
+  suspended?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Pure validation helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Strip brackets and any port, lowercase, and drop a trailing root dot. A hostname is
+ * otherwise compared verbatim, so `App.Example.com.` and `app.example.com` agree.
+ */
+export function normalizeHostname(host: string): string {
+  let value = host.trim().toLowerCase();
+  if (value.startsWith('[')) {
+    // Bracketed IPv6 literal, e.g. "[::1]" or "[::1]:9222".
+    const end = value.indexOf(']');
+    value = end >= 0 ? value.slice(1, end) : value.slice(1);
+  } else {
+    // A single colon followed only by digits is host:port; leave an unbracketed IPv6 literal
+    // (two or more colons) intact so it can still be recognised as an IP.
+    const colonCount = value.split(':').length - 1;
+    if (colonCount === 1) {
+      const colon = value.indexOf(':');
+      if (/^\d+$/u.test(value.slice(colon + 1))) value = value.slice(0, colon);
+    }
+  }
+  if (value.endsWith('.')) value = value.slice(0, -1);
+  return value;
+}
+
+/**
+ * Allowlist match. A plain entry (`example.com`) matches only the apex; a wildcard entry
+ * (`*.example.com`) matches any subdomain but not the apex — the same semantics CSP applies,
+ * so an operator who wants both lists both.
+ */
+export function matchesAllowedDomain(host: string, allowedDomains: readonly string[]): boolean {
+  const target = normalizeHostname(host);
+  if (target === '') return false;
+  for (const raw of allowedDomains) {
+    const entry = normalizeHostname(raw);
+    if (entry === '') continue;
+    if (entry.startsWith('*.')) {
+      const suffix = entry.slice(2);
+      if (suffix === '') continue;
+      if (target.endsWith(`.${suffix}`)) return true;
+    } else if (target === entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ipv4InBlockedRange(octets: readonly number[]): boolean {
+  const [a = 0, b = 0] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10/8
+  if (a === 127) return true; // loopback 127/8
+  if (a === 169 && b === 254) return true; // link-local incl. 169.254.169.254 metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
+  if (a === 192 && b === 168) return true; // 192.168/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64/10 CGNAT
+  return false;
+}
+
+/** True for a dotted IPv4 literal inside a loopback/private/link-local block. */
+export function isBlockedIpv4Literal(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/u.test(part)) return false;
+    const value = Number(part);
+    if (value < 0 || value > 255) return false;
+    octets.push(value);
+  }
+  return ipv4InBlockedRange(octets);
+}
+
+/**
+ * Expand an IPv6 literal (any legal form, including `::` compression, a dotted IPv4 tail and
+ * a `%zone` suffix) into its 16 bytes. Returns `null` for anything that is not a literal.
+ *
+ * Expanding first is what makes the mapped/compressed forms comparable: `::1`, `0:0:0:0:0:0:0:1`
+ * and `::ffff:127.0.0.1` all have to reach the same verdict as the plain forms, and a
+ * string-prefix check cannot do that.
+ */
+function ipv6Bytes(host: string): number[] | null {
+  let value = host;
+  const zone = value.indexOf('%');
+  if (zone >= 0) value = value.slice(0, zone);
+  if (!value.includes(':')) return null;
+
+  // A dotted IPv4 tail (`::ffff:169.254.169.254`) is written as two hex groups internally.
+  const lastColon = value.lastIndexOf(':');
+  const tail = value.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(tail)) return null;
+    const octets = tail.split('.').map((part) => Number(part));
+    if (octets.some((octet) => octet > 255)) return null;
+    const high = (((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16);
+    const low = (((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16);
+    value = `${value.slice(0, lastColon + 1)}${high}:${low}`;
+  }
+
+  const halves = value.split('::');
+  if (halves.length > 2) return null;
+  const head = (halves[0] ?? '') === '' ? [] : (halves[0] as string).split(':');
+  const tailGroups = halves.length === 2 ? ((halves[1] ?? '') === '' ? [] : (halves[1] as string).split(':')) : [];
+  let groups: string[];
+  if (halves.length === 1) {
+    if (head.length !== 8) return null;
+    groups = head;
+  } else {
+    const fill = 8 - head.length - tailGroups.length;
+    if (fill < 0) return null;
+    groups = [...head, ...Array.from({ length: fill }, () => '0'), ...tailGroups];
+  }
+  const bytes: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/u.test(group)) return null;
+    const parsed = Number.parseInt(group, 16);
+    bytes.push((parsed >> 8) & 0xff, parsed & 0xff);
+  }
+  return bytes.length === 16 ? bytes : null;
+}
+
+/**
+ * True for an IPv6 literal inside a loopback/private/link-local block, including the
+ * IPv4-mapped (`::ffff:a.b.c.d`) and deprecated IPv4-compatible (`::a.b.c.d`) forms that
+ * Chromium still dials. Skipping the mapped form was a real SSRF hole: `[::ffff:169.254.169.254]`
+ * reached the metadata endpoint while every lexical check said "public".
+ */
+function isBlockedIpv6Literal(host: string): boolean {
+  if (!host.includes(':')) return false;
+  const bytes = ipv6Bytes(host);
+  if (bytes === null) return false;
+  const at = (index: number): number => bytes[index] ?? 0;
+
+  // IPv4-mapped `::ffff:a.b.c.d` — the mapped IPv4 decides.
+  if (bytes.slice(0, 10).every((byte) => byte === 0) && at(10) === 0xff && at(11) === 0xff) {
+    return ipv4InBlockedRange([at(12), at(13), at(14), at(15)]);
+  }
+  // IPv4-compatible `::a.b.c.d` (and `::` / `::1` as the all-zero edge of that family).
+  if (bytes.slice(0, 12).every((byte) => byte === 0)) {
+    if (at(12) === 0 && at(13) === 0 && at(14) === 0 && at(15) <= 1) return true;
+    return ipv4InBlockedRange([at(12), at(13), at(14), at(15)]);
+  }
+  if ((at(0) & 0xfe) === 0xfc) return true; // fc00::/7 unique-local
+  if (at(0) === 0xfe && (at(1) & 0xc0) === 0x80) return true; // fe80::/10 link-local
+  return false;
+}
+
+const BLOCKED_INTERNAL_HOSTNAMES = new Set([
+  'localhost',
+  'host.docker.internal',
+  'gateway.docker.internal',
+  'app',
+  'postgres',
+  'inngest',
+]);
+
+/** Suffixes that only ever name something inside a private network or a dev machine. */
+const BLOCKED_INTERNAL_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa'];
+
+/**
+ * Lexical SSRF pre-check for a hostname.
+ *
+ * This catches literal loopback/private IPs and internal service names before any socket is
+ * opened. It is NOT sufficient on its own: a public hostname can resolve to a private
+ * address (DNS rebinding), so the gateway must repeat this check against the DNS-resolved IP
+ * inside Playwright's request interception. Kept in core so self-hosted and cloud adapters
+ * share one definition of "obviously internal".
+ *
+ * A single-label host (`redis`, `secondloop-postgres-1`) is always blocked: no public site is
+ * named that way, so it can only be a container/service name resolved by the Docker network.
+ * Enumerating the six names this deployment happens to use was the bug — every other service
+ * in the compose file was reachable.
+ */
+export function isBlockedHostLikelyInternal(host: string): boolean {
+  const normalized = normalizeHostname(host);
+  if (normalized === '') return true;
+  if (BLOCKED_INTERNAL_HOSTNAMES.has(normalized)) return true;
+  if (BLOCKED_INTERNAL_SUFFIXES.some((suffix) => normalized.endsWith(suffix))) return true;
+  if (isBlockedIpv4Literal(normalized) || isBlockedIpv6Literal(normalized)) return true;
+  // No dot and no colon: a bare service name on some network, never a public FQDN.
+  if (!normalized.includes('.') && !normalized.includes(':')) return true;
+  return false;
+}
+
+/**
+ * The controlled browser tools a Skill declares to be browser-capable.
+ *
+ * Shared so the control plane (token issuance) and the web UI ("this step needs a login")
+ * cannot drift apart: a tool added here becomes browser-capable in both places at once.
+ */
+export const BROWSER_TOOL_NAMES: readonly string[] = [
+  'browser_goto',
+  'browser_snapshot',
+  'browser_click',
+  'browser_fill',
+  'browser_extract',
+  'request_human_login',
+];
+
+/** True when a Skill's declared tools include any controlled browser tool. */
+export function skillDeclaresBrowserTools(allowedTools: readonly string[]): boolean {
+  return allowedTools.some(
+    (tool) => BROWSER_TOOL_NAMES.includes(tool) || tool.startsWith('mcp__browser'),
+  );
+}
+
+export type BrowserNavigationDecision =
+  | { allowed: true; url: string; host: string }
+  | {
+      allowed: false;
+      reason: 'invalid_url' | 'forbidden_protocol' | 'blocked_host' | 'domain_not_allowed';
+      url: string;
+    };
+
+/**
+ * The single navigation gate the gateway runs before every `goto` and again on each redirect.
+ *
+ * Order matters: protocol first (so `file:///etc/passwd` never reaches host logic), then the
+ * lexical internal-host block, then the operator's domain allowlist. Any http(s) host that
+ * survives all three is a legitimate target.
+ */
+export function evaluateBrowserNavigation(
+  rawUrl: string,
+  allowedDomains: readonly string[],
+): BrowserNavigationDecision {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { allowed: false, reason: 'invalid_url', url: rawUrl };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { allowed: false, reason: 'forbidden_protocol', url: rawUrl };
+  }
+  const host = normalizeHostname(parsed.hostname);
+  if (isBlockedHostLikelyInternal(host)) {
+    return { allowed: false, reason: 'blocked_host', url: rawUrl };
+  }
+  if (!matchesAllowedDomain(host, allowedDomains)) {
+    return { allowed: false, reason: 'domain_not_allowed', url: rawUrl };
+  }
+  return { allowed: true, url: rawUrl, host };
+}
+
+/**
+ * Structural type guard for a decrypted snapshot. Used by stores before handing state to a
+ * browser context so a corrupt row fails loudly instead of launching an empty context that
+ * silently loses the login.
+ */
+export function isSerializedBrowserState(value: unknown): value is SerializedBrowserState {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  if (record.schemaVersion !== 1) return false;
+  const storageState = record.storageState;
+  if (typeof storageState !== 'object' || storageState === null) return false;
+  const state = storageState as Record<string, unknown>;
+  if (!Array.isArray(state.cookies) || !Array.isArray(state.origins)) return false;
+  const byOrigin = record.sessionStorageByOrigin;
+  if (typeof byOrigin !== 'object' || byOrigin === null || Array.isArray(byOrigin)) return false;
+  return typeof record.capturedAt === 'string';
+}

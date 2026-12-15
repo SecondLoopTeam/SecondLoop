@@ -5,12 +5,14 @@ import type {
   ApprovalDecision,
   ArtifactPreviewResponse,
   BlackboardSnapshot,
+  BrowserProfileSummary,
   CanvasPositions,
   DataTypeSpec,
   DeliverableEntry,
   GraphIR,
   GraphMutation,
   MutateWorkbenchResponse,
+  PendingApproval,
   ProviderRole,
   RunHistoryEntry,
   RunSummary,
@@ -23,7 +25,7 @@ import type {
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
-import { canRun, validateTypes } from '@secondloop/core';
+import { canRun, skillDeclaresBrowserTools, validateTypes } from '@secondloop/core';
 import {
   ApiRequestError,
   Canvas,
@@ -72,6 +74,7 @@ import {
   getSkill,
   getWorkbench,
   listDeliverables,
+  listBrowserProfiles,
   listPendingApprovals,
   listRuns,
   listSkills,
@@ -105,6 +108,7 @@ import { planStepEdit } from '@secondloop/ui-canvas';
 import { StepInspector } from './shell/StepInspector.js';
 import { SkillDrawer } from './shell/SkillDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
+import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunGateDialog } from './shell/RunGateDialog.js';
@@ -165,6 +169,17 @@ const RUN_STATUS_LABELS: Record<string, string> = {
 
 /** Long enough to swallow a burst of keystrokes, short enough to feel saved. */
 const BLACKBOARD_DEBOUNCE_MS = 600;
+
+/**
+ * The controlled browser tools a skill declares to be browser-capable.
+ *
+ * Shared with the control plane (which issues the MCP token on the same predicate) so a tool
+ * added on one side cannot make the canvas disagree about whether a step needs a login.
+ */
+function skillIsBrowserCapable(skill: SkillSummary | undefined): boolean {
+  if (skill === undefined) return false;
+  return skillDeclaresBrowserTools(skill.allowedTools);
+}
 
 /**
  * How long a card drag settles before its layout is written.
@@ -296,12 +311,19 @@ export function App() {
   const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
   const [runCursor, setRunCursor] = useState<string | null>(null);
 
-  const [pendingApprovals, setPendingApprovals] = useState<
-    Array<{ runId: string; nodeId: string; artifactNodeId: string }>
-  >([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+
+  /** Browser login profiles, shared by the settings tab and the step's profile picker. */
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileSummary[]>([]);
+  /** The login drawer's target, when a `browser_login` checkpoint is being answered. */
+  const [loginDrawer, setLoginDrawer] = useState<PendingApproval | null>(null);
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Which settings tab a caller asked for; cleared when the dialog closes. */
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'accounts' | undefined>(
+    undefined,
+  );
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [testState, setTestState] = useState<
@@ -438,6 +460,22 @@ export function App() {
       active = false;
     };
   }, []);
+
+  // Browser login profiles are small and shared by the settings tab and the step drawer's
+  // profile picker, so they are loaded once and re-read after any create/login/delete.
+  const reloadBrowserProfiles = useCallback(async () => {
+    try {
+      const result = await listBrowserProfiles();
+      setBrowserProfiles(result.profiles);
+    } catch {
+      // A missing browser capability (503) or a transient failure just leaves the list empty;
+      // the settings tab still explains what to do, and a run does not depend on this list.
+      setBrowserProfiles([]);
+    }
+  }, []);
+  useEffect(() => {
+    void reloadBrowserProfiles();
+  }, [reloadBrowserProfiles]);
 
   // Follow the newest run, but never override a selection made by hand.
   useEffect(() => {
@@ -1802,7 +1840,47 @@ export function App() {
     if (next === undefined) return;
     if (next.runId !== selectedRunId) setSelectedRunId(next.runId);
     setSelectedNodeId(next.artifactNodeId);
+    // A browser-login checkpoint is answered by the drawer, not the review modal.
+    if (next.checkpointKind === 'browser_login') setLoginDrawer(next);
   }, [pendingApprovals, selectedRunId]);
+
+  /** Open the login drawer for a step card that shows the "需要登录验证" prompt. */
+  /**
+   * Stable `onClose` callbacks for the dialogs that register an Escape scope.
+   *
+   * Passing an inline arrow made the reference change on every parent render — and this
+   * component re-renders every five seconds while a run is open (the runs poll). A dialog whose
+   * Escape effect depended on `onClose` re-ran, popped and re-pushed its scope, and ended up
+   * above the Live View modal nested inside it; one Escape then closed the whole settings
+   * dialog instead of just the login window. The callbacks are therefore memoised, and the
+   * dialogs also pin their effect to mount-only, so either fix alone would be enough.
+   */
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    setSettingsInitialTab(undefined);
+  }, []);
+
+  const closeLoginDrawer = useCallback(() => {
+    setLoginDrawer(null);
+  }, []);
+
+  const openLoginForNode = useCallback(
+    (nodeId: string) => {
+      const candidates = pendingApprovals.filter(
+        (entry) => entry.nodeId === nodeId && entry.checkpointKind === 'browser_login',
+      );
+      // The same step can be parked in several runs at once; the card the operator clicked
+      // belongs to the run on screen, so prefer that one instead of an arbitrary older run.
+      const match =
+        candidates.find((entry) => entry.runId === selectedRunId) ?? candidates[0];
+      if (match === undefined) {
+        setShellError('该登录断点已结束或尚未同步，请稍后在待办中重试');
+        return;
+      }
+      setLoginDrawer(match);
+    },
+    [pendingApprovals, selectedRunId],
+  );
 
   const loadMoreRuns = useCallback(async () => {
     if (runCursor === null) return;
@@ -2019,6 +2097,12 @@ export function App() {
       : (graph.nodes.find(
           (node): node is StepNode => node.id === selectedNodeId && node.nodeType === 'step',
         ) ?? undefined);
+
+  const selectedStepBrowserCapable = skillIsBrowserCapable(
+    selectedStep?.skillRef === undefined
+      ? undefined
+      : skills.find((skill) => skill.name === selectedStep.skillRef?.skillId),
+  );
 
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
@@ -2352,6 +2436,7 @@ export function App() {
                 onOpenTrace={setTraceNodeId}
                 onOpenAgent={setAgentNodeId}
                 onOpenReview={openReview}
+                onOpenLogin={openLoginForNode}
                 onEditArtifactType={handleEditArtifactType}
                 onEditSourceInput={handleEditSourceInput}
                 onUploadSourceAsset={handleUploadSourceAsset}
@@ -2441,6 +2526,13 @@ export function App() {
             error={agentError}
             notice={agentNotice}
             runtimeAvailable={run?.status === 'running'}
+            browserProfiles={browserProfiles}
+            browserCapable={selectedStepBrowserCapable}
+            onCreateProfile={() => {
+              // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
+              setSettingsInitialTab('accounts');
+              setSettingsOpen(true);
+            }}
             onClose={() => setSelectedNodeId(null)}
             onPropose={(mutations, label) => void propose(mutations, label)}
             onOpenDetail={() => setSkillDrawer({ skillId: selectedStep.skillRef?.skillId ?? selectedStep.id, nodeId: selectedStep.id })}
@@ -2503,12 +2595,39 @@ export function App() {
           onSaveAll={(drafts) => void handleSaveAllSettings(drafts)}
           onTest={(role, draft) => void handleTestSettings(role, draft)}
           testState={testState}
-          onClose={() => setSettingsOpen(false)}
+          onClose={closeSettings}
           firstRun={!settings.ready.agent}
           busy={settingsBusy}
           error={settingsError}
+          browserProfiles={browserProfiles}
+          onReloadBrowserProfiles={reloadBrowserProfiles}
+          {...(settingsInitialTab === undefined ? {} : { initialTab: settingsInitialTab })}
         />
       ) : null}
+
+      {loginDrawer === null ? null : (
+        <BrowserLoginDrawer
+          runId={loginDrawer.runId}
+          nodeId={loginDrawer.nodeId}
+          attempt={loginDrawer.attempt}
+          {...(loginDrawer.browserSessionId === undefined
+            ? {}
+            : { browserSessionId: loginDrawer.browserSessionId })}
+          {...(loginDrawer.profileKey === undefined ? {} : { profileKey: loginDrawer.profileKey })}
+          {...(loginDrawer.reason === undefined ? {} : { reason: loginDrawer.reason })}
+          {...(loginDrawer.loginUrl === undefined ? {} : { loginUrl: loginDrawer.loginUrl })}
+          {...(loginDrawer.currentUrl === undefined ? {} : { currentUrl: loginDrawer.currentUrl })}
+          {...(loginDrawer.suspended === true ? { suspended: true } : {})}
+          onClose={closeLoginDrawer}
+          onInPlaceResumed={() => refreshRun()}
+          onResumed={() => {
+            void reloadBrowserProfiles();
+            void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
+              .then((page) => setRuns(page.runs))
+              .catch(() => undefined);
+          }}
+        />
+      )}
 
       {reviewNodeId === null ? null : (
         <ReviewModal
