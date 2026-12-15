@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 产物审校与改稿</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#007230",
+            "primary-container": "#2563eb",
+            "on-primary-fixed": "#00174b",
+            "on-tertiary-container": "#ffede1",
+            "outline": "#737686",
+            "surface-container": "#eaedff",
+            "tertiary-fixed": "#ffdcc3",
+            "surface-container-high": "#e2e7ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-secondary": "#ffffff",
+            "on-surface": "#131b2e",
+            "inverse-on-surface": "#eef0ff",
+            "tertiary-container": "#a65900",
+            "on-secondary-fixed": "#002109",
+            "error": "#ba1a1a",
+            "inverse-primary": "#b4c5ff",
+            "on-error-container": "#93000a",
+            "tertiary": "#824500",
+            "surface-tint": "#0053db",
+            "secondary": "#006e2d",
+            "surface-bright": "#faf8ff",
+            "on-tertiary": "#ffffff",
+            "background": "#faf8ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-container-highest": "#dae2fd",
+            "secondary-fixed": "#7ffc97",
+            "surface-variant": "#dae2fd",
+            "on-error": "#ffffff",
+            "on-primary-container": "#eeefff",
+            "on-primary": "#ffffff",
+            "outline-variant": "#c3c6d7",
+            "on-background": "#131b2e",
+            "surface-container-low": "#f2f3ff",
+            "primary": "#004ac6",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface": "#faf8ff",
+            "secondary-container": "#7cf994",
+            "primary-fixed": "#dbe1ff",
+            "on-surface-variant": "#434655",
+            "secondary-fixed-dim": "#62df7d",
+            "on-secondary-fixed-variant": "#005320",
+            "error-container": "#ffdad6",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-container-lowest": "#ffffff",
+            "surface-dim": "#d2d9f4",
+            "inverse-surface": "#283044"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+    }
+    .dot-grid-dark {
+      background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    /* Custom subtle scrollbar for dark modal */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #334155;
+    }
+  </style>
+</head>
+<body class="w-screen h-screen overflow-hidden relative select-none">
+<!-- 底层虚化暗色工作台画布 (#0b0f17) -->
+<div class="absolute inset-0 bg-[#0b0f17] dot-grid-dark overflow-hidden pointer-events-none">
+<!-- 若隐若现的暗色节点轮廓 -->
+<div class="absolute top-12 left-16 w-64 h-36 rounded-xl border border-[#1e293b]/70 bg-[#111827]/40 p-4">
+<div class="h-3 w-24 rounded bg-[#1e293b]/80 mb-3"></div>
+<div class="h-2 w-40 rounded bg-[#1e293b]/50 mb-2"></div>
+<div class="h-2 w-32 rounded bg-[#1e293b]/50"></div>
+</div>
+<div class="absolute top-28 left-[380px] w-72 h-40 rounded-xl border border-[#1e293b]/70 bg-[#111827]/40 p-4">
+<div class="h-3 w-28 rounded bg-[#1e293b]/80 mb-3"></div>
+<div class="h-2 w-48 rounded bg-[#1e293b]/50 mb-2"></div>
+<div class="h-2 w-36 rounded bg-[#1e293b]/50"></div>
+</div>
+<div class="absolute bottom-24 right-20 w-72 h-40 rounded-xl border border-[#1e293b]/70 bg-[#111827]/40 p-4">
+<div class="h-3 w-32 rounded bg-[#1e293b]/80 mb-3"></div>
+<div class="h-2 w-44 rounded bg-[#1e293b]/50 mb-2"></div>
+<div class="h-2 w-28 rounded bg-[#1e293b]/50"></div>
+</div>
+<!-- 节点连接线示意 -->
+<svg class="absolute inset-0 w-full h-full opacity-25" xmlns="http://www.w3.org/2000/svg">
+<path d="M 320 120 C 350 120, 350 160, 380 160" fill="none" stroke="#334155" stroke-width="1.5"></path>
+<path d="M 668 180 C 780 180, 820 560, 920 560" fill="none" stroke="#334155" stroke-width="1.5"></path>
+</svg>
+</div>
+<!-- 半透明遮罩 backdrop-blur -->
+<div class="absolute inset-0 bg-[#0b0f17]/70 backdrop-blur-sm flex items-center justify-center p-6">
+<!-- 居中大弹窗容器 (#111827, 1px 描边 #263147, 圆角 12px) -->
+<div class="w-full max-w-[1160px] h-[720px] bg-[#111827] border border-[#263147] rounded-[12px] shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden">
+<!-- 1. 弹窗顶栏 (底部分隔线 #263147) -->
+<header class="h-14 px-5 border-b border-[#263147] flex items-center justify-between shrink-0 bg-[#111827]">
+<!-- 左侧：蓝色文档图标、标题、状态徽标、分隔竖线、来源文字 -->
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-7 h-7 rounded-[6px] bg-[#172554] border border-[#2a436e] flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[#60a5fa] text-[18px]">description</span>
+</div>
+<h1 class="text-[15px] font-semibold text-[#f1f5f9] tracking-tight truncate">小红书首图文案</h1>
+<!-- 琥珀色徽标「待拍板」 -->
+<span class="inline-flex items-center gap-1.5 h-5 px-2 rounded-[4px] bg-[#2a1f10] text-[#fbbf24] text-[11px] font-medium shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24]"></span>
+            待拍板
+          </span>
+<!-- 中性徽标「已手动改稿」 -->
+<span class="inline-flex items-center h-5 px-2 rounded-[4px] bg-[#1e293b] text-[#aebccd] text-[11px] font-medium shrink-0">
+            已手动改稿
+          </span>
+<!-- 分隔竖线 -->
+<div class="h-3.5 w-[1px] bg-[#263147] mx-0.5 shrink-0"></div>
+<!-- 来源文字 -->
+<span class="text-[12px] text-[#8a97a8] truncate">由「小红书爆款图文改写」生成</span>
+</div>
+<!-- 右侧：分段模式切换、恢复 AI 原稿、关闭按钮 -->
+<div class="flex items-center gap-2.5 shrink-0">
+<!-- 分段模式切换 -->
+<div class="inline-flex items-center p-0.5 rounded-[6px] bg-[#0f172a] border border-[#263147]">
+<button class="px-2.5 py-1 rounded-[4px] text-[12px] font-medium bg-[#1e293b] text-[#f1f5f9] transition-colors" id="btn-mode-read" onclick="switchMode('read')" type="button">
+              可读排版
+            </button>
+<button class="px-2.5 py-1 rounded-[4px] text-[12px] font-medium text-[#8a97a8] hover:text-[#aebccd] transition-colors" id="btn-mode-edit" onclick="switchMode('edit')" type="button">
+              原文编辑
+            </button>
+</div>
+<!-- 次按钮「恢复 AI 原稿」 -->
+<button class="h-7 px-2.5 rounded-[4px] bg-[#1e293b] border border-[#263147] text-[#aebccd] hover:text-[#f1f5f9] hover:border-[#334155] text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">history</span>
+            恢复 AI 原稿
+          </button>
+<!-- 关闭按钮「×」 -->
+<button aria-label="关闭弹窗" class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#8a97a8] hover:text-[#f1f5f9] hover:bg-[#1e293b] transition-colors text-[18px] leading-none" type="button">
+            ×
+          </button>
+</div>
+</header>
+<!-- 2. 弹窗主体（清晰双栏） -->
+<div class="flex-1 flex min-h-0 overflow-hidden">
+<!-- 左侧主审校/改稿区（约 65% 宽度，#111827 底色） -->
+<main class="w-[65%] h-full bg-[#111827] overflow-y-auto px-10 py-8 select-text">
+<div class="max-w-[640px] mx-auto space-y-6" id="read-view">
+<!-- 文章标题 -->
+<h2 class="text-[22px] font-semibold text-[#f1f5f9] leading-[1.35] tracking-tight">
+              通勤党救命！冰箱放一夜的冷萃咖啡
+            </h2>
+<!-- 分段正文 (行距 1.75) -->
+<div class="space-y-4 text-[14px] text-[#cbd5e1] leading-[1.75]">
+<p>
+                早八人真的没时间手冲，睡前把冷萃包丢进冷水壶，放进冰箱冷藏一夜，早上出门直接倒进随行杯带走。
+              </p>
+<p>
+                中深烘拼配豆萃出来的口感非常干净，几乎没有涩味，尾韵带一点点黑巧克力的回甘，加冰牛奶就是一杯零失误的冰拿铁！
+              </p>
+</div>
+<!-- 话题标签胶囊 -->
+<div class="pt-2 flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-[#172554] border border-[#2a436e] text-[#93c5fd] text-[12px] font-medium">
+                #冷萃咖啡
+              </span>
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-[#172554] border border-[#2a436e] text-[#93c5fd] text-[12px] font-medium">
+                #早八人日常
+              </span>
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-[#172554] border border-[#2a436e] text-[#93c5fd] text-[12px] font-medium">
+                #冰美式替代
+              </span>
+</div>
+</div>
+<!-- 原文编辑视图 (默认隐藏，点击切换) -->
+<div class="hidden max-w-[640px] mx-auto h-full flex flex-col" id="edit-view">
+<textarea class="w-full flex-1 bg-[#0f172a] border border-[#263147] rounded-[8px] p-4 text-[14px] text-[#f1f5f9] leading-[1.75] focus:outline-none focus:border-[#2563eb] resize-none">通勤党救命！冰箱放一夜的冷萃咖啡
+
+早八人真的没时间手冲，睡前把冷萃包丢进冷水壶，放进冰箱冷藏一夜，早上出门直接倒进随行杯带走。
+
+中深烘拼配豆萃出来的口感非常干净，几乎没有涩味，尾韵带一点点黑巧克力的回甘，加冰牛奶就是一杯零失误的冰拿铁！
+
+#冷萃咖啡 #早八人日常 #冰美式替代</textarea>
+</div>
+</main>
+<!-- 右侧对照参考栏（约 35% 宽度，下沉表面 #0f172a，左描边 #263147） -->
+<aside class="w-[35%] h-full bg-[#0f172a] border-l border-[#263147] overflow-y-auto p-5 space-y-6">
+<!-- 分组一「上游参考资料」 -->
+<section class="space-y-2.5">
+<h3 class="text-[11px] font-medium text-[#8a97a8] tracking-wide">上游参考资料</h3>
+<!-- 「竞品卖点摘要」折叠卡片 -->
+<div class="rounded-[8px] bg-[#151c2c] border border-[#263147] overflow-hidden">
+<button class="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#1e293b]/40 transition-colors" onclick="toggleAccordion()" type="button">
+<span class="text-[13px] font-medium text-[#f1f5f9]">竞品卖点摘要</span>
+<span class="material-symbols-outlined text-[#8a97a8] text-[18px] transition-transform" id="accordion-icon">expand_less</span>
+</button>
+<div class="px-3.5 pb-3 pt-1 border-t border-[#263147]/60 space-y-2 text-[12px] text-[#aebccd] leading-[1.6]" id="accordion-body">
+<div class="flex items-start gap-2">
+<span class="text-[#8a97a8] shrink-0">1.</span>
+<span>12 小时低温慢萃，零糖零脂无负担</span>
+</div>
+<div class="flex items-start gap-2">
+<span class="text-[#8a97a8] shrink-0">2.</span>
+<span>便携瓶装设计，适配早八通勤场景</span>
+</div>
+<div class="flex items-start gap-2">
+<span class="text-[#8a97a8] shrink-0">3.</span>
+<span>琥珀色清透茶汤感，加奶不水</span>
+</div>
+</div>
+</div>
+<!-- 「冷萃咖啡产品图」参考卡片 -->
+<div class="rounded-[8px] bg-[#151c2c] border border-[#263147] p-3 flex items-center gap-3.5">
+<div class="w-16 aspect-[3/4] rounded-[6px] overflow-hidden border border-[#263147] shrink-0 bg-[#0b0f17]"><svg class="w-full h-full" fill="none" viewbox="0 0 64 85" xmlns="http://www.w3.org/2000/svg"><defs><lineargradient gradientunits="userSpaceOnUse" id="bgGrad" x1="0" x2="64" y1="0" y2="85"><stop offset="0%" stop-color="#131c2e"></stop><stop offset="100%" stop-color="#090d16"></stop></lineargradient><lineargradient gradientunits="userSpaceOnUse" id="coffeeGrad" x1="32" x2="32" y1="34" y2="74"><stop offset="0%" stop-color="#b45309"></stop><stop offset="50%" stop-color="#78350f"></stop><stop offset="100%" stop-color="#451a03"></stop></lineargradient><lineargradient gradientunits="userSpaceOnUse" id="glassHighlight" x1="18" x2="24" y1="28" y2="74"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"></stop><stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"></stop></lineargradient></defs><rect fill="url(#bgGrad)" height="85" width="64"></rect><ellipse cx="32" cy="75" fill="#000000" fill-opacity="0.55" rx="16" ry="3"></ellipse><rect fill="#1e293b" height="7" rx="1.5" stroke="#334155" stroke-width="1" width="14" x="25" y="12"></rect><path d="M26 19H38V24C38 26.5 44 29 44 34V69C44 72.3137 41.3137 75 38 75H26C22.6863 75 20 72.3137 20 69V34C20 29 26 26.5 26 24V19Z" fill="#1e293b" fill-opacity="0.35" stroke="#475569" stroke-width="1.2"></path><path d="M21.2 38H42.8V69C42.8 71.651 40.651 73.8 38 73.8H26C23.349 73.8 21.2 71.651 21.2 69V38Z" fill="url(#coffeeGrad)"></path><rect fill="#fbbf24" fill-opacity="0.22" height="7" rx="1.5" stroke="#fde68a" stroke-opacity="0.35" stroke-width="0.8" transform="rotate(12 28.5 45.5)" width="7" x="25" y="42"></rect><rect fill="#fbbf24" fill-opacity="0.18" height="6" rx="1.2" stroke="#fde68a" stroke-opacity="0.3" stroke-width="0.8" transform="rotate(-15 36 49)" width="6" x="33" y="46"></rect><rect fill="#0f172a" fill-opacity="0.78" height="11" rx="1.5" stroke="#334155" stroke-width="0.6" width="18" x="23" y="56"></rect><line stroke="#94a3b8" stroke-linecap="round" stroke-width="1" x1="26" x2="38" y1="60" y2="60"></line><line stroke="#64748b" stroke-linecap="round" stroke-width="0.8" x1="28" x2="36" y1="63.5" y2="63.5"></line><path d="M23 33C23 30 26.5 28 27 25V20H28.5V25C28 28.5 24.5 30.5 24.5 33.5V69C24.5 70.5 25 71.5 26 72.5H24.2C23.4 71.5 23 70.3 23 69V33Z" fill="url(#glassHighlight)"></path></svg></div>
+<div class="min-w-0 space-y-1">
+<div class="text-[13px] font-medium text-[#f1f5f9] truncate">冷萃咖啡产品图</div>
+<div class="text-[12px] text-[#8a97a8]">上游视觉素材 · 3:4 竖版</div>
+</div>
+</div>
+</section>
+<!-- 分组二「共享设定」 -->
+<section class="space-y-2.5">
+<h3 class="text-[11px] font-medium text-[#8a97a8] tracking-wide">共享设定</h3>
+<div class="rounded-[8px] bg-[#151c2c] border border-[#263147] divide-y divide-[#263147]/60">
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="text-[12px] text-[#8a97a8] shrink-0">目标受众</span>
+<span class="text-[12px] text-[#f1f5f9] text-right">一线城市 25-35 岁咖啡爱好者</span>
+</div>
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="text-[12px] text-[#8a97a8] shrink-0">语气风格</span>
+<span class="text-[12px] text-[#f1f5f9] text-right">克制真实、拒绝过度营销</span>
+</div>
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="text-[12px] text-[#8a97a8] shrink-0">禁用词</span>
+<span class="text-[12px] font-medium text-[#fca5a5] text-right">全网最低、绝对</span>
+</div>
+</div>
+</section>
+</aside>
+</div>
+<!-- 3. 底部统一审批栏 (顶部描边 #263147 分隔，#0f172a 底色) -->
+<footer class="h-16 px-5 border-t border-[#263147] bg-[#0f172a] flex items-center justify-between gap-4 shrink-0">
+<!-- 左侧/中部：单行「修改意见输入框」 -->
+<div class="flex-1 max-w-[580px]">
+<input class="w-full h-9 px-3 rounded-[6px] bg-[#151c2c] border border-[#263147] text-[13px] text-[#f1f5f9] placeholder-[#8a97a8] focus:outline-none focus:border-[#2563eb] transition-colors" placeholder="输入修改意见，打回重做时将自动交给上游步骤参考…" type="text"/>
+</div>
+<!-- 右侧：3 个清晰区分的审批按钮 -->
+<div class="flex items-center gap-2.5 shrink-0">
+<!-- 打回重做：红调轮廓 -->
+<button class="h-9 px-3.5 rounded-[6px] bg-[#2c1518] border border-[#7f1d1d] text-[#fca5a5] hover:bg-[#3f1d22] text-[12px] font-medium transition-colors" type="button">
+            打回重做
+          </button>
+<!-- 保存修改并放行：次要强调 -->
+<button class="h-9 px-3.5 rounded-[6px] bg-[#1e293b] border border-[#3b82f6]/50 text-[#93c5fd] hover:bg-[#273549] text-[12px] font-medium transition-colors" type="button">
+            保存修改并放行
+          </button>
+<!-- 采纳放行：实心主按钮 -->
+<button class="h-9 px-4 rounded-[6px] bg-[#2563eb] hover:bg-[#1d4ed8] text-[#ffffff] text-[12px] font-medium transition-colors" type="button">
+            采纳放行
+          </button>
+</div>
+</footer>
+</div>
+</div>
+<script>
+    function switchMode(mode) {
+      const readView = document.getElementById('read-view');
+      const editView = document.getElementById('edit-view');
+      const btnRead = document.getElementById('btn-mode-read');
+      const btnEdit = document.getElementById('btn-mode-edit');
+
+      if (mode === 'read') {
+        readView.classList.remove('hidden');
+        editView.classList.add('hidden');
+        btnRead.className = 'px-2.5 py-1 rounded-[4px] text-[12px] font-medium bg-[#1e293b] text-[#f1f5f9] transition-colors';
+        btnEdit.className = 'px-2.5 py-1 rounded-[4px] text-[12px] font-medium text-[#8a97a8] hover:text-[#aebccd] transition-colors';
+      } else {
+        readView.classList.add('hidden');
+        editView.classList.remove('hidden');
+        btnEdit.className = 'px-2.5 py-1 rounded-[4px] text-[12px] font-medium bg-[#1e293b] text-[#f1f5f9] transition-colors';
+        btnRead.className = 'px-2.5 py-1 rounded-[4px] text-[12px] font-medium text-[#8a97a8] hover:text-[#aebccd] transition-colors';
+      }
+    }
+
+    function toggleAccordion() {
+      const body = document.getElementById('accordion-body');
+      const icon = document.getElementById('accordion-icon');
+      body.classList.toggle('hidden');
+      icon.textContent = body.classList.contains('hidden') ? 'expand_more' : 'expand_less';
+    }
+  </script>
+</body></html>

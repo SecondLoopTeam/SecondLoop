@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 网页登录实时交互</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline": "#737686",
+            "surface-variant": "#dae2fd",
+            "on-primary-fixed": "#00174b",
+            "surface-bright": "#faf8ff",
+            "inverse-primary": "#b4c5ff",
+            "secondary-container": "#7cf994",
+            "inverse-on-surface": "#eef0ff",
+            "background": "#faf8ff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "tertiary-container": "#a65900",
+            "primary-fixed-dim": "#b4c5ff",
+            "primary": "#004ac6",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-lowest": "#ffffff",
+            "on-error": "#ffffff",
+            "error": "#ba1a1a",
+            "tertiary-fixed": "#ffdcc3",
+            "on-background": "#131b2e",
+            "surface-tint": "#0053db",
+            "on-error-container": "#93000a",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-fixed": "#7ffc97",
+            "surface-dim": "#d2d9f4",
+            "surface-container": "#eaedff",
+            "error-container": "#ffdad6",
+            "surface-container-high": "#e2e7ff",
+            "on-tertiary-container": "#ffede1",
+            "surface": "#faf8ff",
+            "primary-container": "#2563eb",
+            "secondary": "#006e2d",
+            "surface-container-low": "#f2f3ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "outline-variant": "#c3c6d7",
+            "inverse-surface": "#283044",
+            "on-surface": "#131b2e",
+            "on-primary": "#ffffff",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-highest": "#dae2fd",
+            "on-primary-container": "#eeefff",
+            "tertiary": "#824500",
+            "on-secondary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "on-surface-variant": "#434655"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "title-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    :root {
+      --sl-canvas: #0b0f17;
+      --sl-modal-bg: #111827;
+      --sl-bar-bg: #0f172a;
+      --sl-elevated: #1e293b;
+      --sl-border: #263147;
+      --sl-text-primary: #f1f5f9;
+      --sl-text-secondary: #aebccd;
+      --sl-text-muted: #8a97a8;
+      --sl-primary: #2563eb;
+      --sl-success-bg: #0d261a;
+      --sl-success-text: #4ade80;
+      --sl-amber-bg: #2a1f10;
+      --sl-amber-text: #fbbf24;
+      --sl-xhs-red: #ff2442;
+    }
+
+    body {
+      background-color: var(--sl-canvas);
+      color: var(--sl-text-primary);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    .sl-dot-grid {
+      background-image: radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+
+    .sl-modal-surface {
+      background-color: var(--sl-modal-bg);
+      border: 1px solid var(--sl-border);
+      border-radius: 12px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.03);
+    }
+
+    .sl-bar-surface {
+      background-color: var(--sl-bar-bg);
+      border-color: var(--sl-border);
+    }
+
+    .sl-elevated-btn {
+      background-color: var(--sl-elevated);
+      border: 1px solid var(--sl-border);
+      color: var(--sl-text-primary);
+    }
+    .sl-elevated-btn:hover {
+      background-color: #273549;
+    }
+
+    .sl-pill-context {
+      background-color: var(--sl-elevated);
+      border: 1px solid var(--sl-border);
+      color: var(--sl-text-secondary);
+    }
+
+    .sl-pill-amber {
+      background-color: var(--sl-amber-bg);
+      color: var(--sl-amber-text);
+      border: 1px solid rgba(251, 191, 36, 0.22);
+    }
+
+    .sl-pill-success {
+      background-color: var(--sl-success-bg);
+      color: var(--sl-success-text);
+      border: 1px solid rgba(74, 222, 128, 0.22);
+    }
+
+    .sl-primary-btn {
+      background-color: var(--sl-primary);
+      color: #ffffff;
+    }
+    .sl-primary-btn:hover {
+      background-color: #1d4ed8;
+    }
+
+    .sl-browser-frame {
+      background-color: #0d1320;
+      border-color: var(--sl-border);
+    }
+
+    .sl-address-bar {
+      background-color: var(--sl-bar-bg);
+      border-bottom: 1px solid var(--sl-border);
+    }
+
+    .sl-address-input {
+      background-color: var(--sl-elevated);
+      border: 1px solid var(--sl-border);
+      color: var(--sl-text-secondary);
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="min-h-screen w-full overflow-hidden flex items-center justify-center relative select-none">
+<div class="fixed inset-0 sl-dot-grid pointer-events-none">
+<div class="h-12 border-b border-slate-800/70 bg-slate-950/60 px-6 flex items-center justify-between opacity-45">
+<div class="flex items-center gap-6">
+<span class="font-headline-sm text-headline-sm text-slate-200">SecondLoop</span>
+<div class="flex items-center gap-4 font-label-md text-label-md text-slate-400">
+<span>工作流</span>
+<span>运行历史</span>
+<span>数据校验</span>
+<span>人工审批</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<div class="h-7 w-16 rounded bg-slate-800/80"></div>
+<div class="h-7 w-16 rounded bg-blue-600/50"></div>
+</div>
+</div>
+<div class="p-10 flex items-center justify-center gap-10 opacity-25 mt-10">
+<div class="w-56 h-28 rounded-xl border border-slate-700/60 bg-slate-900/70 p-3">
+<div class="h-3 w-24 rounded bg-slate-700 mb-3"></div>
+<div class="h-2 w-36 rounded bg-slate-800 mb-2"></div>
+<div class="h-2 w-28 rounded bg-slate-800"></div>
+</div>
+<div class="w-12 h-0.5 bg-slate-700"></div>
+<div class="w-60 h-32 rounded-xl border border-blue-500/40 bg-slate-900/80 p-3">
+<div class="h-3 w-28 rounded bg-blue-500/50 mb-3"></div>
+<div class="h-2 w-40 rounded bg-slate-800 mb-2"></div>
+<div class="h-2 w-32 rounded bg-slate-800"></div>
+</div>
+<div class="w-12 h-0.5 bg-slate-700"></div>
+<div class="w-56 h-28 rounded-xl border border-slate-700/60 bg-slate-900/70 p-3">
+<div class="h-3 w-20 rounded bg-slate-700 mb-3"></div>
+<div class="h-2 w-36 rounded bg-slate-800 mb-2"></div>
+<div class="h-2 w-24 rounded bg-slate-800"></div>
+</div>
+</div>
+</div>
+<div class="fixed inset-0 bg-slate-950/65 backdrop-blur-sm z-10"></div>
+<div class="relative z-20 w-[1040px] max-w-[94vw] sl-modal-surface flex flex-col overflow-hidden">
+<header class="sl-bar-surface border-b px-4 py-2.5 flex items-center justify-between gap-3">
+<div class="flex items-center gap-2.5 min-w-0"><div class="w-7 h-7 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center shrink-0"><span class="material-symbols-outlined text-[18px] text-blue-400">language</span></div><div class="flex flex-col gap-1.5"><div class="flex items-center gap-2"><h1 class="font-headline-sm text-headline-sm text-[#f1f5f9] whitespace-nowrap">请登录目标网站以继续运行</h1><span class="sl-pill-context px-2 py-0.5 rounded font-label-sm text-label-sm whitespace-nowrap">步骤：抓取小红书竞品笔记</span></div><div class="flex items-center"><span class="sl-pill-context px-2 py-0.5 rounded font-label-sm text-label-sm whitespace-nowrap">账号：小红书主账号 · xiaohongshu.com</span></div></div></div>
+<div class="flex items-center gap-2 shrink-0">
+<div class="sl-pill-amber px-2.5 py-1 rounded-full flex items-center gap-1.5 font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[14px]">schedule</span>
+<span>剩余 04:32</span>
+</div>
+<div class="sl-pill-success px-2.5 py-1 rounded-full flex items-center gap-1.5 font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+<span>已连接</span>
+</div>
+<button class="sl-elevated-btn h-7 px-2.5 rounded-lg font-label-md text-label-md flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>刷新重连</span>
+</button>
+<button class="sl-elevated-btn h-7 px-2.5 rounded-lg font-label-md text-label-md transition-colors" type="button">
+          放弃等待
+        </button>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-[#8a97a8] hover:text-[#f1f5f9] hover:bg-[#1e293b] transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</header>
+<main class="sl-browser-frame flex flex-col">
+<div class="sl-address-bar px-3.5 py-2 flex items-center justify-between gap-3">
+<div class="sl-address-input h-7 px-2.5 rounded-lg flex items-center gap-2 flex-1 max-w-[420px]">
+<span class="material-symbols-outlined text-[15px] text-[#4ade80]">lock</span>
+<span class="font-mono-md text-mono-md truncate select-all">https://www.xiaohongshu.com/login</span>
+</div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/20 text-[#aebccd] font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[15px] text-blue-400">touch_app</span>
+<span>点击或输入即可直接操作此网页，完成扫码或账号密码登录</span>
+</div>
+</div>
+<div class="w-full aspect-[16/10] max-h-[540px] bg-[#f6f7f9] relative flex items-center justify-center p-6 overflow-hidden">
+<div class="absolute top-4 left-6 flex items-center gap-2">
+<div class="w-6 h-6 rounded-md bg-[#ff2442] flex items-center justify-center text-white font-bold text-xs">小</div>
+<span class="text-[#1e293b] font-semibold text-sm tracking-tight">小红书</span>
+</div>
+<div class="w-[740px] max-w-full bg-white rounded-2xl shadow-[0_12px_36px_rgba(15,23,42,0.08)] border border-slate-200/80 grid grid-cols-12 overflow-hidden">
+<div class="col-span-5 bg-[#fafbfc] border-r border-slate-100 p-7 flex flex-col items-center justify-center text-center">
+<h2 class="text-[#1e293b] font-semibold text-[15px] mb-1">扫码登录小红书</h2>
+<p class="text-[#64748b] text-[12px] mb-5">安全快捷，无需输入密码</p>
+<div class="w-40 h-40 bg-white p-2.5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-center mb-4">
+<svg aria-hidden="true" class="w-full h-full text-[#0f172a]" fill="currentColor" viewbox="0 0 120 120">
+<rect fill="none" height="32" rx="4" stroke="currentColor" stroke-width="6" width="32" x="6" y="6"></rect>
+<rect height="14" rx="2" width="14" x="15" y="15"></rect>
+<rect fill="none" height="32" rx="4" stroke="currentColor" stroke-width="6" width="32" x="82" y="6"></rect>
+<rect height="14" rx="2" width="14" x="91" y="15"></rect>
+<rect fill="none" height="32" rx="4" stroke="currentColor" stroke-width="6" width="32" x="6" y="82"></rect>
+<rect height="14" rx="2" width="14" x="15" y="91"></rect>
+<rect height="8" width="8" x="46" y="10"></rect>
+<rect height="8" width="8" x="60" y="10"></rect>
+<rect height="8" width="14" x="46" y="24"></rect>
+<rect height="14" width="8" x="66" y="24"></rect>
+<rect height="8" width="8" x="10" y="48"></rect>
+<rect height="8" width="14" x="24" y="48"></rect>
+<rect height="8" width="14" x="10" y="62"></rect>
+<rect height="14" width="8" x="30" y="62"></rect>
+<rect fill="#ff2442" height="28" rx="6" width="28" x="46" y="46"></rect>
+<path d="M55 60h10M60 55v10" stroke="#ffffff" stroke-linecap="round" stroke-width="3"></path>
+<rect height="8" width="8" x="84" y="48"></rect>
+<rect height="8" width="14" x="98" y="48"></rect>
+<rect height="8" width="14" x="84" y="62"></rect>
+<rect height="14" width="8" x="104" y="62"></rect>
+<rect height="14" width="8" x="48" y="84"></rect>
+<rect height="8" width="14" x="62" y="84"></rect>
+<rect height="8" width="14" x="48" y="104"></rect>
+<rect height="14" width="8" x="68" y="98"></rect>
+<rect height="14" width="14" x="84" y="84"></rect>
+<rect height="8" width="8" x="104" y="84"></rect>
+<rect height="8" width="8" x="84" y="104"></rect>
+<rect height="8" width="14" x="98" y="104"></rect>
+</svg>
+</div>
+<div class="flex items-center gap-1.5 text-[12px] text-[#475569]">
+<span class="material-symbols-outlined text-[16px] text-[#ff2442]">qr_code_scanner</span>
+<span>打开小红书 App 扫一扫登录</span>
+</div>
+</div>
+<div class="col-span-7 p-8 flex flex-col justify-center">
+<div class="flex items-center justify-between mb-6">
+<h2 class="text-[#0f172a] font-semibold text-[16px]">手机号验证码登录</h2>
+<span class="text-[12px] text-[#94a3b8]">免密登录</span>
+</div>
+<div class="space-y-4">
+<div>
+<div class="h-10 rounded-full bg-[#f1f5f9] border border-slate-200 px-4 flex items-center gap-2.5 focus-within:border-[#ff2442] focus-within:bg-white transition-colors">
+<span class="text-[#0f172a] font-medium text-[13px] pr-2 border-r border-slate-300">+86</span>
+<input class="bg-transparent border-none p-0 text-[13px] text-[#0f172a] placeholder-[#94a3b8] focus:ring-0 w-full" placeholder="请输入手机号" type="text"/>
+</div>
+</div>
+<div>
+<div class="h-10 rounded-full bg-[#f1f5f9] border border-slate-200 px-4 flex items-center justify-between gap-2 focus-within:border-[#ff2442] focus-within:bg-white transition-colors">
+<input class="bg-transparent border-none p-0 text-[13px] text-[#0f172a] placeholder-[#94a3b8] focus:ring-0 w-full" placeholder="请输入短信验证码" type="text"/>
+<button class="text-[#ff2442] font-medium text-[12px] whitespace-nowrap hover:opacity-80" type="button">获取验证码</button>
+</div>
+</div>
+<button class="w-full h-10 rounded-full bg-[#ff2442] hover:bg-[#e61e3a] text-white font-medium text-[14px] transition-colors mt-2" type="button">
+                登录
+              </button>
+<p class="text-center text-[11px] text-[#94a3b8] pt-1">
+                未注册手机号验证后将自动创建账号
+              </p>
+</div>
+</div>
+</div>
+</div>
+</main>
+<footer class="sl-bar-surface border-t px-4 py-3 flex items-center justify-between gap-4">
+<div class="flex items-center gap-2 text-[#8a97a8] font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[16px] text-[#4ade80]">verified_user</span>
+<span>登录态仅加密保存在本地/服务端，随时可在网站账号连接中撤销</span>
+</div>
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="sl-elevated-btn h-8 px-3.5 rounded-lg font-label-md text-label-md transition-colors" type="button">
+          取消
+        </button>
+<button class="sl-primary-btn h-8 px-4 rounded-lg font-label-md text-label-md flex items-center gap-1.5 transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+<span>我已完成登录，继续运行</span>
+</button>
+</div>
+</footer>
+</div>
+</body></html>

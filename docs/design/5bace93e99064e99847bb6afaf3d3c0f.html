@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 产物审校与改稿</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary": "#ffffff",
+            "on-primary": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "on-secondary-container": "#007230",
+            "error": "#ba1a1a",
+            "background": "#faf8ff",
+            "surface-container-lowest": "#ffffff",
+            "error-container": "#ffdad6",
+            "surface": "#faf8ff",
+            "inverse-primary": "#b4c5ff",
+            "inverse-on-surface": "#eef0ff",
+            "surface-container-low": "#f2f3ff",
+            "on-background": "#131b2e",
+            "on-secondary": "#ffffff",
+            "tertiary-fixed": "#ffdcc3",
+            "tertiary-fixed-dim": "#ffb77d",
+            "inverse-surface": "#283044",
+            "surface-tint": "#0053db",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-fixed": "#002109",
+            "surface-bright": "#faf8ff",
+            "on-tertiary-container": "#ffede1",
+            "on-primary-fixed": "#00174b",
+            "on-surface-variant": "#434655",
+            "secondary-container": "#7cf994",
+            "on-secondary-fixed-variant": "#005320",
+            "outline": "#737686",
+            "surface-variant": "#dae2fd",
+            "primary": "#004ac6",
+            "primary-fixed": "#dbe1ff",
+            "on-surface": "#131b2e",
+            "surface-container-high": "#e2e7ff",
+            "primary-container": "#2563eb",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-fixed": "#7ffc97",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary-container": "#a65900",
+            "surface-container": "#eaedff",
+            "on-primary-container": "#eeefff",
+            "outline-variant": "#c3c6d7",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-error": "#ffffff",
+            "secondary": "#006e2d",
+            "on-error-container": "#93000a",
+            "tertiary": "#824500"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "title-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .workbench-dots {
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden h-screen w-screen relative select-none">
+<!-- 背景：虚化半透明的 SecondLoop 明色工作台画布 -->
+<div class="absolute inset-0 workbench-dots bg-surface overflow-hidden pointer-events-none">
+<!-- 隐约的工作流节点轮廓 -->
+<div class="absolute top-20 left-24 w-64 h-36 rounded-xl bg-surface-container-lowest border border-outline-variant/70 p-4 opacity-55">
+<div class="h-3 w-24 bg-surface-container-high rounded mb-3"></div>
+<div class="h-2.5 w-44 bg-surface-container rounded mb-2"></div>
+<div class="h-2.5 w-36 bg-surface-container rounded"></div>
+</div>
+<div class="absolute top-44 left-[420px] w-72 h-40 rounded-xl bg-surface-container-lowest border border-primary/40 p-4 opacity-50">
+<div class="h-3 w-32 bg-primary-fixed rounded mb-3"></div>
+<div class="h-2.5 w-52 bg-surface-container rounded mb-2"></div>
+<div class="h-2.5 w-40 bg-surface-container rounded"></div>
+</div>
+<div class="absolute bottom-28 right-32 w-64 h-36 rounded-xl bg-surface-container-lowest border border-outline-variant/70 p-4 opacity-55">
+<div class="h-3 w-28 bg-tertiary-fixed rounded mb-3"></div>
+<div class="h-2.5 w-44 bg-surface-container rounded mb-2"></div>
+<div class="h-2.5 w-32 bg-surface-container rounded"></div>
+</div>
+<!-- 柔和半透明遮罩 -->
+<div class="absolute inset-0 bg-on-surface/15 backdrop-blur-[3px]"></div>
+</div>
+<!-- 前景居中浮起大弹窗 -->
+<div class="relative z-10 h-full w-full flex items-center justify-center p-space-lg">
+<div class="w-full max-w-[1120px] h-[720px] max-h-[92vh] bg-surface-container-lowest rounded-full border border-outline-variant shadow-[0_20px_50px_rgba(19,27,46,0.12)] flex flex-col overflow-hidden">
+<!-- 1. 弹窗顶栏 (Header) -->
+<header class="h-14 shrink-0 px-space-xl border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest">
+<!-- 左侧：文档图标、标题、状态徽标、来源文字 -->
+<div class="flex items-center gap-space-md min-w-0">
+<div class="w-7 h-7 rounded-lg bg-primary-fixed/50 text-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]">description</span>
+</div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate">小红书首图文案</h1>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+            待拍板
+          </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm shrink-0">
+            已手动改稿
+          </span>
+<span class="text-outline/50 hidden lg:inline">|</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant truncate hidden lg:inline">
+            由「小红书爆款图文改写」生成
+          </span>
+</div>
+<!-- 右侧：模式切换分段控件、恢复 AI 原稿、关闭按钮 -->
+<div class="flex items-center gap-space-md shrink-0">
+<div class="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60">
+<button class="px-2.5 py-1 rounded-lg bg-surface-container-lowest text-on-surface shadow-sm font-label-md text-label-md transition-all" id="btn-mode-read" type="button">
+              可读排版
+            </button>
+<button class="px-2.5 py-1 rounded-lg text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-all" id="btn-mode-edit" type="button">
+              原文编辑
+            </button>
+</div>
+<button class="h-8 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" id="btn-reset-ai" type="button">
+            恢复 AI 原稿
+          </button>
+<button aria-label="关闭" class="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[20px]">close</span>
+</button>
+</div>
+</header>
+<!-- 2. 弹窗主体（清晰双栏布局） -->
+<div class="flex-1 min-h-0 flex overflow-hidden">
+<!-- 左侧主审校/改稿区（约占 65% 宽度，#ffffff 底色） -->
+<main class="w-[65%] h-full bg-surface-container-lowest overflow-y-auto px-12 py-9 select-text">
+<!-- 可读排版视图 -->
+<div class="max-w-[600px] mx-auto space-y-6" id="view-readable">
+<h2 class="font-headline-lg text-headline-lg text-on-surface tracking-tight">
+              通勤党救命！冰箱放一夜的冷萃咖啡
+            </h2>
+<div class="space-y-4 font-body-md text-[15px] leading-[26px] text-on-surface">
+<p>
+                早八人真的没时间手冲，睡前把冷萃包丢进冷水壶，放进冰箱冷藏一夜，早上出门直接倒进随行杯带走。
+              </p>
+<p>
+                中深烘拼配豆萃出来的口感非常干净，几乎没有涩味，尾韵带一点点黑巧克力的回甘，加冰牛奶就是一杯零失误的冰拿铁！
+              </p>
+</div>
+<div class="pt-2 flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-primary-fixed/60 text-primary font-label-md text-label-md">
+                #冷萃咖啡
+              </span>
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-primary-fixed/60 text-primary font-label-md text-label-md">
+                #早八人日常
+              </span>
+<span class="inline-flex items-center px-2.5 py-1 rounded-full bg-primary-fixed/60 text-primary font-label-md text-label-md">
+                #冰美式替代
+              </span>
+</div>
+</div>
+<!-- 原文编辑视图（默认隐藏，无复杂富文本工具栏） -->
+<div class="hidden max-w-[600px] mx-auto h-full flex flex-col" id="view-editable">
+<textarea class="w-full flex-1 resize-none border border-outline-variant rounded-xl p-4 font-body-md text-[14px] leading-[24px] text-on-surface bg-surface-container-lowest focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="editor-textarea">通勤党救命！冰箱放一夜的冷萃咖啡
+
+早八人真的没时间手冲，睡前把冷萃包丢进冷水壶，放进冰箱冷藏一夜，早上出门直接倒进随行杯带走。
+
+中深烘拼配豆萃出来的口感非常干净，几乎没有涩味，尾韵带一点点黑巧克力的回甘，加冰牛奶就是一杯零失误的冰拿铁！
+
+#冷萃咖啡 #早八人日常 #冰美式替代</textarea>
+</div>
+</main>
+<!-- 右侧对照参考栏（约占 35% 宽度，浅灰底，左侧 1px 描边分隔） -->
+<aside class="w-[35%] h-full bg-surface-container-low/60 border-l border-outline-variant overflow-y-auto p-space-xl space-y-6">
+<!-- 分组一：上游参考资料 -->
+<section class="space-y-space-md">
+<div class="flex items-center justify-between">
+<h3 class="font-label-md text-label-md text-on-surface-variant">上游参考资料</h3>
+</div>
+<!-- 可折叠/展开卡片：竞品卖点摘要 -->
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/80 overflow-hidden">
+<button class="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-surface-container-low/50 transition-colors" id="btn-toggle-ref" type="button">
+<span class="font-title-md text-title-md text-on-surface">竞品卖点摘要</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant transition-transform" id="icon-toggle-ref">expand_less</span>
+</button>
+<div class="px-3.5 pb-3 pt-1 border-t border-outline-variant/40 space-y-2" id="content-toggle-ref">
+<div class="flex items-start gap-2 font-body-sm text-body-sm text-on-surface-variant">
+<span class="font-mono-sm text-mono-sm text-primary mt-0.5">1.</span>
+<span>12 小时低温慢萃，零糖零脂无负担</span>
+</div>
+<div class="flex items-start gap-2 font-body-sm text-body-sm text-on-surface-variant">
+<span class="font-mono-sm text-mono-sm text-primary mt-0.5">2.</span>
+<span>便携瓶装设计，适配早八通勤场景</span>
+</div>
+<div class="flex items-start gap-2 font-body-sm text-body-sm text-on-surface-variant">
+<span class="font-mono-sm text-mono-sm text-primary mt-0.5">3.</span>
+<span>琥珀色清透茶汤感，加奶不水</span>
+</div>
+</div>
+</div>
+<!-- 冷萃咖啡产品图小缩略图预览 -->
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/80 p-3 flex items-center gap-3">
+<svg aria-label="冷萃咖啡产品图" class="w-14 h-[74px] rounded-lg border border-outline-variant/60 shrink-0" fill="none" viewbox="0 0 56 74" xmlns="http://www.w3.org/2000/svg"><defs><lineargradient gradientunits="userSpaceOnUse" id="cb-bg" x1="0" x2="56" y1="0" y2="74"><stop offset="0%" stop-color="#f7efe2"></stop><stop offset="100%" stop-color="#eddcc4"></stop></lineargradient><lineargradient gradientunits="userSpaceOnUse" id="cb-liquid" x1="28" x2="28" y1="28" y2="62"><stop offset="0%" stop-color="#a65900"></stop><stop offset="55%" stop-color="#6e3900"></stop><stop offset="100%" stop-color="#3b1c00"></stop></lineargradient></defs><rect fill="url(#cb-bg)" height="74" rx="8" width="56"></rect><path d="M0 58H56V74H0V58Z" fill="#e2cfb4" fill-opacity="0.55"></path><ellipse cx="28" cy="63" fill="#8c6b48" fill-opacity="0.28" rx="13" ry="3"></ellipse><rect fill="#283044" height="5" rx="1.5" width="10" x="23" y="12"></rect><rect fill="#ffffff" fill-opacity="0.65" height="4" stroke="#c8b59b" stroke-width="0.75" width="8" x="24" y="17"></rect><path d="M24 21H32L36 27C36.6 27.9 37 29 37 30.1V59C37 60.6569 35.6569 62 34 62H22C20.3431 62 19 60.6569 19 59V30.1C19 29 19.4 27.9 20 27L24 21Z" fill="#ffffff" fill-opacity="0.45" stroke="#c8b59b" stroke-width="0.85"></path><path d="M20 31.5H36V58.5C36 59.8807 34.8807 61 33.5 61H22.5C21.1193 61 20 59.8807 20 58.5V31.5Z" fill="url(#cb-liquid)"></path><rect fill="#ffedd6" fill-opacity="0.35" height="5.5" rx="1.2" transform="rotate(12 22 34)" width="5.5" x="22" y="34"></rect><rect fill="#ffedd6" fill-opacity="0.28" height="5" rx="1" transform="rotate(-15 28.5 38)" width="5" x="28.5" y="38"></rect><rect fill="#ffffff" fill-opacity="0.55" height="30" rx="0.9" width="1.8" x="21.5" y="28"></rect><rect fill="#faf8ff" fill-opacity="0.9" height="8" rx="1" width="10" x="23" y="46"></rect><rect fill="#6e3900" fill-opacity="0.75" height="1.2" rx="0.6" width="6" x="25" y="48.5"></rect><rect fill="#8c6b48" fill-opacity="0.65" height="1" rx="0.5" width="4" x="26" y="51"></rect></svg>
+<div class="min-w-0 space-y-1">
+<div class="font-title-md text-title-md text-on-surface truncate">冷萃咖啡产品图</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant">上游视觉素材 · 3:4 竖版</div>
+</div>
+</div>
+</section>
+<!-- 分组二：共享设定 -->
+<section class="space-y-space-md">
+<h3 class="font-label-md text-label-md text-on-surface-variant">共享设定</h3>
+<div class="rounded-xl bg-surface-container-lowest border border-outline-variant/80 divide-y divide-outline-variant/40">
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">目标受众</span>
+<span class="font-body-sm text-body-sm text-on-surface text-right">一线城市 25-35 岁咖啡爱好者</span>
+</div>
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">语气风格</span>
+<span class="font-body-sm text-body-sm text-on-surface text-right">克制真实、拒绝过度营销</span>
+</div>
+<div class="px-3.5 py-2.5 flex items-start justify-between gap-3">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">禁用词</span>
+<span class="font-body-sm text-body-sm text-error text-right">全网最低、绝对</span>
+</div>
+</div>
+</section>
+</aside>
+</div>
+<!-- 3. 底部统一审批栏 -->
+<footer class="h-16 shrink-0 px-space-xl border-t border-outline-variant bg-surface-container-lowest flex items-center justify-between gap-space-lg">
+<!-- 左侧/中部：单行紧凑修改意见输入框 -->
+<div class="flex-1 max-w-[540px]">
+<input class="w-full h-9 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" placeholder="输入修改意见，打回重做时将自动交给上游步骤参考…" type="text"/>
+</div>
+<!-- 右侧：3 个操作按钮 -->
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="h-8 px-3.5 rounded-lg border border-error/40 bg-surface-container-lowest hover:bg-error-container/30 text-error font-label-md text-label-md transition-colors" type="button">
+            打回重做
+          </button>
+<button class="h-8 px-3.5 rounded-lg border border-primary/40 bg-primary-fixed/30 hover:bg-primary-fixed/60 text-primary font-label-md text-label-md transition-colors" type="button">
+            保存修改并放行
+          </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md transition-colors" type="button">
+            采纳放行
+          </button>
+</div>
+</footer>
+</div>
+</div>
+<script>
+    const btnRead = document.getElementById('btn-mode-read');
+    const btnEdit = document.getElementById('btn-mode-edit');
+    const viewRead = document.getElementById('view-readable');
+    const viewEdit = document.getElementById('view-editable');
+
+    btnRead.addEventListener('click', () => {
+      viewRead.classList.remove('hidden');
+      viewEdit.classList.add('hidden');
+      btnRead.classList.add('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+      btnRead.classList.remove('text-on-surface-variant');
+      btnEdit.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+      btnEdit.classList.add('text-on-surface-variant');
+    });
+
+    btnEdit.addEventListener('click', () => {
+      viewEdit.classList.remove('hidden');
+      viewRead.classList.add('hidden');
+      btnEdit.classList.add('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+      btnEdit.classList.remove('text-on-surface-variant');
+      btnRead.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+      btnRead.classList.add('text-on-surface-variant');
+    });
+
+    const btnToggleRef = document.getElementById('btn-toggle-ref');
+    const contentToggleRef = document.getElementById('content-toggle-ref');
+    const iconToggleRef = document.getElementById('icon-toggle-ref');
+
+    btnToggleRef.addEventListener('click', () => {
+      const isHidden = contentToggleRef.classList.toggle('hidden');
+      iconToggleRef.textContent = isHidden ? 'expand_more' : 'expand_less';
+    });
+  </script>
+</body></html>

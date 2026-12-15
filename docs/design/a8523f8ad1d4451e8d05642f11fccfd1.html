@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 小红书冷萃咖啡图文流水线</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container": "#eaedff",
+            "on-secondary-fixed-variant": "#005320",
+            "error-container": "#ffdad6",
+            "surface-variant": "#dae2fd",
+            "on-secondary": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "surface-tint": "#0053db",
+            "primary": "#004ac6",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-bright": "#faf8ff",
+            "on-primary": "#ffffff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "inverse-primary": "#b4c5ff",
+            "secondary-fixed": "#7ffc97",
+            "on-background": "#131b2e",
+            "error": "#ba1a1a",
+            "on-primary-fixed": "#00174b",
+            "on-error-container": "#93000a",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-primary-container": "#eeefff",
+            "tertiary-fixed": "#ffdcc3",
+            "background": "#faf8ff",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "surface-container-low": "#f2f3ff",
+            "outline": "#737686",
+            "primary-fixed": "#dbe1ff",
+            "tertiary-container": "#a65900",
+            "surface-dim": "#d2d9f4",
+            "on-surface": "#131b2e",
+            "primary-container": "#2563eb",
+            "on-surface-variant": "#434655",
+            "on-tertiary": "#ffffff",
+            "on-error": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "surface-container-lowest": "#ffffff",
+            "secondary": "#006e2d",
+            "primary-fixed-dim": "#b4c5ff",
+            "outline-variant": "#c3c6d7",
+            "secondary-fixed-dim": "#62df7d",
+            "surface": "#faf8ff",
+            "on-tertiary-container": "#ffede1",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "inverse-on-surface": "#eef0ff",
+            "surface-container-high": "#e2e7ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "title-md": ["Inter"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .canvas-dot-grid {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md antialiased h-screen w-screen overflow-hidden flex flex-col select-none">
+<!-- 1. 顶部精简工作台栏 -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<div class="flex items-center gap-space-md">
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150 active:scale-95" title="返回工作流列表" type="button">
+<span class="material-symbols-outlined text-[18px]">arrow_back</span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight">小红书冷萃咖啡图文流水线</h1>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-8 px-space-md rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md flex items-center gap-1.5 hover:bg-surface-container-low transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">tune</span>
+<span>修改工作流</span>
+</button>
+<button class="h-8 px-space-md rounded-lg bg-primary-container text-on-primary font-label-md text-label-md flex items-center gap-1.5 hover:bg-primary transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行流程</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧画布 + 右侧统一单层抽屉 -->
+<div class="flex flex-1 min-h-0 overflow-hidden">
+<!-- 2. 左侧主画布 -->
+<main class="relative flex-1 min-w-0 canvas-dot-grid overflow-hidden flex items-center justify-center">
+<!-- 缩放容器 -->
+<div class="relative w-[960px] h-[440px] flex items-center justify-between px-6 transition-transform duration-150 origin-center" id="canvas-stage" style="transform: scale(0.92);">
+<!-- 平滑贝塞尔连线层 -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none" fill="none" viewbox="0 0 960 440">
+<!-- 节点1 -> 节点2 -->
+<path d="M 218 220 C 248 220, 248 220, 278 220" stroke="#c3c6d7" stroke-width="1.75"></path>
+<circle cx="278" cy="220" fill="#006e2d" r="3"></circle>
+<!-- 节点2 -> 节点3 -->
+<path d="M 482 220 C 512 220, 512 220, 542 220" stroke="#2563eb" stroke-width="2"></path>
+<circle cx="542" cy="220" fill="#2563eb" r="3.5"></circle>
+<!-- 节点3 -> 节点4 -->
+<path d="M 754 220 C 780 220, 780 220, 804 220" stroke="#c3c6d7" stroke-dasharray="4 3" stroke-width="1.75"></path>
+<circle cx="804" cy="220" fill="#a65900" r="3"></circle>
+</svg>
+<!-- 节点 1：内容/产物节点（锐利白纸画框） -->
+<div class="relative z-10 w-[194px] bg-surface-container-lowest rounded-[6px] border border-outline-variant border-t-2 border-t-primary-container overflow-hidden cursor-pointer hover:border-primary-fixed-dim transition-colors">
+<div class="p-space-md pb-space-sm">
+<div class="flex items-center gap-1.5 mb-2">
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">入口</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">文本</span>
+</div>
+<div class="font-title-md text-title-md text-on-surface mb-1">竞品卖点摘要</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant line-clamp-2">
+              浓缩 12 款热门冷萃液核心卖点：0 糖低卡、3 秒速溶、冰奶适配…
+            </p>
+</div>
+<div class="px-space-md py-1.5 bg-surface-container-low border-t border-outline-variant flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">文档 · 已就绪</span>
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+</div>
+</div>
+<!-- 节点 2：步骤节点（蓝调圆角工序胶囊，已完成） -->
+<div class="relative z-10 w-[204px] rounded-[22px] bg-surface-container-low border border-primary-fixed-dim px-3 py-2.5 flex items-center gap-2.5 cursor-pointer hover:border-primary-container transition-colors">
+<div class="w-9 h-9 rounded-full bg-secondary text-on-secondary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]">check</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-on-surface truncate">选题拆解与卖点提炼</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mt-0.5">公共 · 已完成</div>
+</div>
+</div>
+<!-- 节点 3：步骤节点（蓝调圆角工序胶囊，当前蓝色高亮选中态） -->
+<div class="relative z-10 w-[212px] rounded-[22px] bg-surface-container-low border-2 border-primary-container ring-4 ring-primary-fixed px-3 py-2.5 flex items-center gap-2.5 cursor-pointer">
+<div class="w-9 h-9 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">edit_note</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-on-surface truncate">小红书爆款图文改写</div>
+<div class="font-label-sm text-label-sm text-primary mt-0.5">定制 · 已完成 · 4.2秒</div>
+</div>
+</div>
+<!-- 节点 4：内容/产物节点（锐利白纸画框，待拍板态） -->
+<div class="relative z-10 w-[194px] bg-surface-container-lowest rounded-[6px] border border-outline-variant border-t-2 border-t-tertiary-container overflow-hidden cursor-pointer hover:border-tertiary-fixed-dim transition-colors">
+<div class="p-space-md pb-space-sm">
+<div class="flex items-center justify-between mb-2">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">产物</span>
+<span class="px-1.5 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm">待拍板</span>
+</div>
+<div class="font-title-md text-title-md text-on-surface mb-1">小红书首图文案</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant line-clamp-2">
+              早八通勤党救命！冰箱放一夜的冷萃咖啡…
+            </p>
+</div>
+<div class="px-space-md py-1.5 bg-surface-container-low border-t border-outline-variant flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-tertiary-fixed-variant">文案 · 待确认</span>
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+</div>
+</div>
+</div>
+<!-- 画布左下角极简缩放控制条 -->
+<div class="absolute bottom-4 left-4 bg-surface-container-lowest border border-outline-variant rounded-lg h-8 px-1 flex items-center gap-1 shadow-sm">
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" onclick="adjustZoom(-10)" title="缩小" type="button">
+<span class="material-symbols-outlined text-[16px]">remove</span>
+</button>
+<span class="font-mono-sm text-mono-sm text-on-surface px-1.5 min-w-[40px] text-center" id="zoom-label">85%</span>
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" onclick="adjustZoom(10)" title="放大" type="button">
+<span class="material-symbols-outlined text-[16px]">add</span>
+</button>
+</div>
+</main>
+<!-- 3. 右侧统一单层详情抽屉（宽 400px） -->
+<aside class="w-[400px] shrink-0 bg-surface-container-lowest border-l border-outline-variant flex flex-col h-full">
+<!-- 抽屉顶栏 -->
+<div class="px-space-lg py-space-md border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
+<div class="flex items-center gap-2.5 min-w-0 flex-1">
+<div class="w-8 h-8 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[17px]" style="font-variation-settings: 'FILL' 1;">edit_note</span>
+</div>
+<div class="min-w-0 flex-1">
+<input aria-label="步骤标题" class="w-full font-title-md text-title-md text-on-surface bg-transparent border border-transparent hover:border-outline-variant focus:border-primary-container focus:bg-surface-container-lowest rounded px-1 -ml-1 py-0.5 focus:outline-none truncate" type="text" value="小红书爆款图文改写"/>
+<div class="flex items-center gap-1.5 mt-1">
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">定制</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary-container text-on-secondary-container font-label-sm text-label-sm inline-flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                已完成
+              </span>
+</div>
+</div>
+</div>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors shrink-0" title="关闭抽屉" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 单层 3 页签切换栏 -->
+<nav class="px-space-lg border-b border-outline-variant flex items-center gap-space-lg shrink-0">
+<button class="tab-btn py-2.5 font-label-md text-label-md text-primary border-b-2 border-primary-container -mb-px transition-colors" data-tab="overview" type="button">概览与运行</button>
+<button class="tab-btn py-2.5 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent hover:text-on-surface -mb-px transition-colors" data-tab="settings" type="button">设置与指令</button>
+<button class="tab-btn py-2.5 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent hover:text-on-surface -mb-px transition-colors" data-tab="history" type="button">执行记录</button>
+</nav>
+<!-- 抽屉内容区 -->
+<div class="flex-1 overflow-y-auto p-space-lg space-y-space-lg">
+<!-- 页签 1：概览与运行 -->
+<div class="tab-panel space-y-space-lg" id="tab-overview">
+<!-- 一句话用途说明 -->
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed">
+            根据冷萃咖啡卖点与竞品拆解，生成符合小红书口语化节奏的标题与正文草稿。
+          </p>
+<!-- 输入与产出跳转胶囊区 -->
+<div class="space-y-space-sm">
+<div class="flex items-start gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant w-8 pt-1 shrink-0">输入</span>
+<div class="flex flex-wrap gap-1.5">
+<button class="px-2.5 py-1 rounded-full bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-on-surface hover:border-primary-container hover:text-primary transition-colors inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant">description</span>
+<span>竞品卖点摘要</span>
+</button>
+<button class="px-2.5 py-1 rounded-full bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-on-surface hover:border-primary-container hover:text-primary transition-colors inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant">palette</span>
+<span>品牌视觉设定</span>
+</button>
+</div>
+</div>
+<div class="flex items-start gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant w-8 pt-1 shrink-0">产出</span>
+<div class="flex flex-wrap gap-1.5">
+<button class="px-2.5 py-1 rounded-full bg-tertiary-fixed border border-tertiary-fixed-dim font-label-sm text-label-sm text-on-tertiary-fixed-variant hover:border-tertiary-container transition-colors inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[13px]">article</span>
+<span>小红书首图文案</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 运行输出预览卡片 -->
+<div class="rounded-xl bg-surface-container-low border border-outline-variant overflow-hidden">
+<div class="px-space-md py-2 border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">运行输出预览</span>
+<button class="font-label-sm text-label-sm text-primary hover:underline" type="button">复制全文</button>
+</div>
+<div class="p-space-md font-body-md text-body-md text-on-surface space-y-2 leading-relaxed">
+<p class="font-semibold">标题：通勤党救命！冰箱放一夜的冷萃咖啡</p>
+<p class="text-on-surface-variant">正文：早八挤地铁根本没时间手冲，昨晚把冷萃液倒进牛奶放冰箱，今天出门直接拧盖带走，顺滑不苦涩…</p>
+</div>
+<div class="px-space-md py-2 bg-surface-container-lowest border-t border-outline-variant flex items-center justify-between">
+<button class="font-label-sm text-label-sm text-primary hover:underline inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[14px]">forum</span>
+<span>插话纠偏</span>
+</button>
+<span class="font-label-sm text-label-sm text-on-surface-variant">运行中可实时纠偏或中止</span>
+</div>
+</div>
+<!-- 本次运行指标条 -->
+<div class="flex items-center justify-between px-1 pt-1 font-label-sm text-label-sm text-on-surface-variant">
+<span>耗时 4.2 秒 · 费用 ¥0.03</span>
+<span>刚刚完成</span>
+</div>
+</div>
+<!-- 页签 2：设置与指令（默认隐藏） -->
+<div class="tab-panel hidden space-y-space-md" id="tab-settings">
+<div class="space-y-1.5">
+<label class="block font-label-md text-label-md text-on-surface">步骤指令</label>
+<textarea class="w-full rounded-lg border border-outline-variant bg-surface-container-lowest p-space-sm font-body-sm text-body-sm text-on-surface focus:border-primary-container focus:outline-none" rows="5">请结合竞品卖点摘要，提炼出 1 个适合早八通勤场景的痛点钩子，并用口语化短句写出小红书首图文案，控制在 180 字以内。</textarea>
+</div>
+<div class="space-y-1.5">
+<label class="block font-label-md text-label-md text-on-surface">输出风格</label>
+<div class="flex gap-2">
+<span class="px-2.5 py-1 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">真实种草</span>
+<span class="px-2.5 py-1 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">干货测评</span>
+</div>
+</div>
+</div>
+<!-- 页签 3：执行记录（默认隐藏） -->
+<div class="tab-panel hidden space-y-space-sm" id="tab-history">
+<div class="p-space-md rounded-lg border border-outline-variant bg-surface-container-low flex items-center justify-between">
+<div>
+<div class="font-label-md text-label-md text-on-surface">第 3 次运行 · 已完成</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mt-0.5">今天 14:22 · 耗时 4.2 秒</div>
+</div>
+<span class="px-2 py-0.5 rounded bg-secondary-container text-on-secondary-container font-label-sm text-label-sm">当前</span>
+</div>
+<div class="p-space-md rounded-lg border border-outline-variant bg-surface-container-lowest flex items-center justify-between">
+<div>
+<div class="font-label-md text-label-md text-on-surface">第 2 次运行 · 已完成</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mt-0.5">今天 14:15 · 耗时 3.9 秒</div>
+</div>
+<button class="font-label-sm text-label-sm text-primary hover:underline" type="button">查看</button>
+</div>
+</div>
+</div>
+<!-- 底部固定操作栏 -->
+<div class="px-space-lg py-space-md border-t border-outline-variant bg-surface-container-lowest flex items-center gap-space-sm shrink-0">
+<button class="flex-1 h-8 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-all duration-150 active:scale-95" type="button">
+          单步重跑
+        </button>
+<button class="flex-1 h-8 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95" type="button">
+          重跑下游
+        </button>
+</div>
+</aside>
+</div>
+<script>
+    // 页签切换交互
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    const tabPanels = document.querySelectorAll('.tab-panel');
+    tabBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        tabBtns.forEach(b => {
+          b.classList.remove('text-primary', 'border-primary-container');
+          b.classList.add('text-on-surface-variant', 'border-transparent');
+        });
+        btn.classList.add('text-primary', 'border-primary-container');
+        btn.classList.remove('text-on-surface-variant', 'border-transparent');
+        tabPanels.forEach(panel => {
+          panel.classList.toggle('hidden', panel.id !== 'tab-' + target);
+        });
+      });
+    });
+
+    // 画布缩放交互
+    let currentZoom = 85;
+    function adjustZoom(delta) {
+      currentZoom = Math.min(130, Math.max(60, currentZoom + delta));
+      document.getElementById('zoom-label').textContent = currentZoom + '%';
+      const scale = (currentZoom / 85) * 0.92;
+      document.getElementById('canvas-stage').style.transform = `scale(${scale.toFixed(2)})`;
+    }
+  </script>
+</body></html>
