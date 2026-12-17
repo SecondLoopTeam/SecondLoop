@@ -249,6 +249,11 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     const bytes = await readFile(path);
     const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
     const contentType = storedType.trim() === '' ? 'application/octet-stream' : storedType.trim();
+    const download = url.searchParams.get('download') === '1';
+    // Anything outside the inline-safe whitelist is saved as an attachment, even without
+    // `download=1`, so an uploaded HTML/SVG/unknown type cannot render same-origin.
+    const forcedAttachment = !isInlineSafeContentType(contentType);
+    const attachment = download || forcedAttachment;
     const headers: Record<string, string> = {
       'content-length': String(info.size),
       'content-type': contentType,
@@ -260,12 +265,14 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
       'content-security-policy':
         "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'none'",
     };
-
-    // High-risk active content is never rendered inline: force a save-as even when the caller
-    // did not ask for one, so opening an uploaded `.html`/`.svg` cannot execute same-origin.
-    const download = url.searchParams.get('download') === '1';
-    const forcedAttachment = isDangerousContentType(contentType);
-    if (download || forcedAttachment) {
+    // Chromium's built-in PDF viewer refuses to render under a `sandbox` CSP that blocks
+    // `object-src 'self'`; a PDF is a whitelisted, non-scriptable inline type, so it gets the
+    // narrowest policy that still lets the viewer plugin load.
+    if (normalizeMimeType(contentType) === 'application/pdf' && !attachment) {
+      headers['content-security-policy'] =
+        "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'";
+    }
+    if (attachment) {
       const name = (url.searchParams.get('name') ?? '').trim() || key.split('/').pop() || 'download';
       // The name comes from a graph label, which is arbitrary Unicode. HTTP headers are
       // ASCII-only, so the plain `filename` fallback is transliterated to a safe subset and
@@ -288,23 +295,42 @@ export function storageUriFor(key: string): string {
 }
 
 /**
- * Content types that can execute script (or embed script) in a document context.
+ * Content types that can safely render inline from the same-origin object endpoint.
  *
- * Normalizes away any `; charset=…` parameters and lowercases, because a browser's sniffing
- * decision is made on the bare type. Anything here is downloaded, never rendered inline: the
- * object endpoint is same-origin with the SPA, so inline rendering would be storage XSS.
+ * A strict whitelist, not a blacklist: anything not listed here (HTML, SVG, XML, JavaScript,
+ * `application/octet-stream`, a new type nobody thought about) is forced to an attachment.
  */
-export function isDangerousContentType(contentType: string): boolean {
-  const bare = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  return (
-    bare === 'text/html' ||
-    bare === 'application/xhtml+xml' ||
-    bare === 'image/svg+xml' ||
-    bare === 'text/javascript' ||
-    bare === 'application/javascript' ||
-    bare === 'text/xml' ||
-    bare === 'application/xml'
-  );
+const INLINE_SAFE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'application/pdf',
+  'text/plain',
+  'application/json',
+  'text/markdown',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/aac',
+  'audio/flac',
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+  'video/quicktime',
+]);
+
+/** Bare lowercase MIME type: drops `; charset=…` parameters and surrounding whitespace. */
+function normalizeMimeType(contentType: string): string {
+  return contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+}
+
+/** True only for types on the inline-safe whitelist; everything else must download. */
+export function isInlineSafeContentType(contentType: string): boolean {
+  return INLINE_SAFE_MIME_TYPES.has(normalizeMimeType(contentType));
 }
 
 async function readStream(stream: ReadableStream): Promise<Uint8Array> {

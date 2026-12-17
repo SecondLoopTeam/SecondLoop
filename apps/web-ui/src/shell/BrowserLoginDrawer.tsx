@@ -176,26 +176,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
    * (a 404 from `issueBrowserLiveViewTicket`).
    */
   const reconnect = useCallback(async () => {
-    // The "确定放弃等待？" confirmation is its own modal layer. Register a LIFO scope while it
-  // is open so one Escape dismisses only the confirmation and leaves the login window behind
-  // — without this, Escape reached the Live View's own handler and closed the whole login.
-  useEffect(() => {
-    if (!confirmAbort) return;
-    const release = pushEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (!isTopEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE)) return;
-      event.preventDefault();
-      if (!aborting) setConfirmAbort(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      release();
-    };
-  }, [confirmAbort, aborting]);
-
-  if (session === null) {
+    if (session === null) {
       void resolveSession();
       return;
     }
@@ -287,6 +268,25 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     props.onAborted?.();
     props.onClose();
   }, [props]);
+
+  // The "确定放弃等待？" confirmation is its own modal layer. Register a LIFO scope while it
+  // is open so one Escape dismisses only the confirmation and leaves the login window behind
+  // — without this, Escape reached the Live View's own handler and closed the whole login.
+  useEffect(() => {
+    if (!confirmAbort) return;
+    const release = pushEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!isTopEscapeScope(LOGIN_CONFIRM_ESCAPE_SCOPE)) return;
+      event.preventDefault();
+      if (!aborting) setConfirmAbort(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      release();
+    };
+  }, [confirmAbort, aborting]);
 
   // The preparing overlay is a modal too: Escape closes it (and releases anything it started).
   // Registered only while that overlay is shown, and against a ref so a re-render with a new

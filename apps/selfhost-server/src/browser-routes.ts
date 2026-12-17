@@ -477,12 +477,20 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
 
     // A terminal event for this attempt means the checkpoint was already resolved (resumed,
     // finished or aborted). A late `abort` must not kill a container that is already running
-    // the resumed step, nor append a second `node_aborted`.
+    // the resumed step, nor append a second `node_aborted`. A step's own completion is
+    // signalled either by a terminal event on the step node itself or — the normal path — by
+    // `artifact_ready` on an artifact node the step produces (`step_to_artifact` edges).
+    const producedIds = new Set(
+      (graph.edges ?? [])
+        .filter((edge) => edge.source === nodeId && edge.direction === 'step_to_artifact')
+        .map((edge) => edge.target),
+    );
+    const terminalStepKinds = new Set<string>(['node_aborted', 'node_failed', 'node_succeeded']);
     const terminal = events.find(
       (event) =>
-        event.nodeId === nodeId &&
         event.attempt === attempt &&
-        (event.kind === 'artifact_ready' || event.kind === 'node_aborted'),
+        ((event.nodeId === nodeId && terminalStepKinds.has(event.kind)) ||
+          (producedIds.has(event.nodeId) && event.kind === 'artifact_ready')),
     );
     if (terminal !== undefined) {
       return c.json({ error: 'this checkpoint has already been resolved', code: 'already_resolved' }, 409);

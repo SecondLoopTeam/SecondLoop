@@ -162,16 +162,51 @@ describe('LocalStorage same-origin safety headers (F-01)', () => {
       ['safety/evil.html', 'text/html; charset=utf-8'],
       ['safety/evil.svg', 'image/svg+xml'],
       ['safety/evil.xhtml', 'application/xhtml+xml'],
+      ['safety/evil.js', 'text/javascript'],
+      ['safety/evil.xml', 'application/xml'],
+      ['safety/unknown.bin', 'application/octet-stream'],
     ] as const) {
       const response = await serve(key, type, new TextEncoder().encode('<script>alert(1)</script>'));
       const disposition = response.headers.get('content-disposition') ?? '';
       expect(disposition.toLowerCase()).toContain('attachment');
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      const csp = response.headers.get('content-security-policy') ?? '';
+      expect(csp).toContain('sandbox');
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("object-src 'none'");
     }
   });
 
   it('serves a safe image inline (no forced attachment)', async () => {
     const response = await serve('safety/ok.png', 'image/png', new Uint8Array([1, 2, 3]));
     expect(response.headers.get('content-disposition')).toBeNull();
+  });
+
+  it('serves an inline PDF under a Chromium-compatible CSP without sandbox', async () => {
+    const response = await serve(
+      'safety/report.pdf',
+      'application/pdf',
+      new TextEncoder().encode('%PDF-1.7'),
+    );
+    expect(response.headers.get('content-disposition')).toBeNull();
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = response.headers.get('content-security-policy') ?? '';
+    expect(csp).not.toContain('sandbox');
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("object-src 'self'");
+    expect(csp).toContain("style-src 'unsafe-inline'");
+  });
+
+  it('keeps the strict sandbox CSP for safe images and a downloaded PDF', async () => {
+    const image = await serve('safety/strict.png', 'image/png', new Uint8Array([1, 2, 3]));
+    const imageCsp = image.headers.get('content-security-policy') ?? '';
+    expect(imageCsp).toContain('sandbox');
+    expect(imageCsp).toContain("object-src 'none'");
+
+    const pdfUrl = await storage.getDownloadUrl('safety/report.pdf');
+    const downloaded = await storage.handleHttpRequest(new Request(`${pdfUrl}&download=1`));
+    expect((downloaded.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+    expect(downloaded.headers.get('content-security-policy') ?? '').toContain('sandbox');
   });
 
   it('still forces attachment when ?download=1 is requested', async () => {

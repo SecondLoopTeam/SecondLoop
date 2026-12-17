@@ -48,6 +48,38 @@ function graphWith(options: { nodeType: 'step' | 'artifact'; nodeId: string }): 
   } as unknown as GraphIR;
 }
 
+/** Step `step-1` producing artifact `art-1` through a `step_to_artifact` edge. */
+function graphWithProducedArtifact(): GraphIR {
+  return {
+    graphId: 'graph-1',
+    version: 1,
+    nodes: [
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '研究',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0' },
+        config: {},
+        inputs: [],
+        outputs: [],
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+      {
+        id: 'art-1',
+        nodeType: 'artifact',
+        label: '报告',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'step-1', target: 'art-1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+    blackboardSchemaVersion: 1,
+  } as unknown as GraphIR;
+}
+
 function checkpoint(runId: string, nodeId: string, suspended = true): CanvasStreamEvent {
   return {
     runId,
@@ -526,14 +558,38 @@ describe('POST /checkpoints/:runId/:nodeId/abort — atomic gate and stale-seq g
       attempt: 1,
       seq: 2,
       ts: 2,
-      kind: 'artifact_ready',
-      payload: {},
+      kind: 'node_failed',
+      payload: { error: 'boom' },
     } as unknown as CanvasStreamEvent;
     const state = harness({ events: [checkpoint('run-1', 'step-1', false), terminal] });
     const response = await abortCheckpoint(createBrowserRoutes(state.deps));
     expect(response.status).toBe(409);
     expect(state.browserReleased).toHaveLength(0);
     expect(state.abortedJobs).toHaveLength(0);
+  });
+
+  it('refuses a late abort after Path A produced its artifact_ready event (R2-03)', async () => {
+    // The interpreter emits `artifact_ready` against the artifact node the step produced,
+    // not against the step node itself. A late abort after the login resumed must see that
+    // downstream artifact as terminal: 409, no extra `node_aborted`, no container release.
+    const artifactReady = {
+      runId: 'run-1',
+      nodeId: 'art-1',
+      attempt: 1,
+      seq: 2,
+      ts: 2,
+      kind: 'artifact_ready',
+      payload: { artifactId: 'a-1' },
+    } as unknown as CanvasStreamEvent;
+    const state = harness({
+      graph: graphWithProducedArtifact(),
+      events: [checkpoint('run-1', 'step-1', false), artifactReady],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+    expect(state.browserReleased).toHaveLength(0);
+    expect(state.abortedJobs).toHaveLength(0);
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(false);
   });
 
   it('publishes node_aborted at the latest max(seq) + 1, not the stale snapshot', async () => {
