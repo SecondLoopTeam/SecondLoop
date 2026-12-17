@@ -11,6 +11,7 @@ import type {
   SandboxResultStatus,
   UsageReport,
 } from '../contracts/graph.js';
+import type { BrowserProfileStorePort, BrowserProviderPort } from './browser.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -89,6 +90,16 @@ export interface DispatchSkillJobParams {
   callbackSecret: string;
   lifecycleMode: LifecycleMode;
   sandboxSessionId?: string;
+  /**
+   * Browser MCP gateway URL, injected only for steps that declare browser capability.
+   * Carries no Cookie, storage or CDP endpoint — just the authenticated semantic tool surface.
+   */
+  browserMcpUrl?: string;
+  /**
+   * Short-lived, job-scoped `slpx.*` bearer token for the browser gateway. Absent for every
+   * non-browser step, which keeps a normal sandbox job byte-for-byte unchanged.
+   */
+  browserMcpToken?: string;
 }
 
 export interface DispatchSkillJobResult {
@@ -238,4 +249,9 @@ export interface PlatformAdapters {
   llmGateway: LlmGatewayPort;
   auth: AuthPort;
   metering: MeteringPort;
+  /** Optional: absent on deployments that have not enabled browser automation. */
+  browserProvider?: BrowserProviderPort;
+  browserProfileStore?: BrowserProfileStorePort;
 }
+
+export * from './browser.js';

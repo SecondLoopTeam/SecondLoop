@@ -1,0 +1,66 @@
+/**
+ * The right-hand reference column shared by the text and JSON review modals.
+ *
+ * Two groups: the two-hop upstream artifacts (label + a short body or a thumbnail) and the
+ * shared blackboard settings the step reads. Pulled into one component because the text and
+ * JSON screens carry the identical column — keeping two copies is how one drifts from the other.
+ */
+export interface ReviewReferenceSidebarProps {
+  upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
+  sharedSettings: ReadonlyArray<{ key: string; value: string }>;
+}
+
+export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
+  return (
+    <aside className="flex h-full w-[35%] flex-col gap-space-lg overflow-y-auto border-l border-border bg-surface-sunken/60 p-space-xl">
+      {props.upstream.length === 0 ? null : (
+        <section className="space-y-space-sm">
+          <h3 className="font-label-md text-label-md text-text-secondary">上游参考资料</h3>
+          {props.upstream.map((entry) => (
+            <div key={entry.label} className="rounded-xl border border-border/80 bg-surface p-3">
+              <div className="flex items-center gap-2.5">
+                {entry.thumbnailUrl === undefined ? null : (
+                  <img
+                    alt=""
+                    src={entry.thumbnailUrl}
+                    className="h-[74px] w-14 shrink-0 rounded-lg border border-border/60 object-cover"
+                  />
+                )}
+                <div className="min-w-0">
+                  <div className="truncate font-title-md text-title-md text-text-primary">
+                    {entry.label}
+                  </div>
+                  <div className="mt-0.5 line-clamp-3 font-body-sm text-body-sm text-text-secondary">
+                    {entry.value}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      <section className="space-y-space-sm">
+        <h3 className="font-label-md text-label-md text-text-secondary">共享设定</h3>
+        <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/80 bg-surface">
+          {props.sharedSettings.length === 0 ? (
+            <p className="px-3.5 py-2.5 font-body-sm text-body-sm text-text-muted">
+              没有共享设定。
+            </p>
+          ) : (
+            props.sharedSettings.map((entry) => (
+              <div key={entry.key} className="flex items-start justify-between gap-3 px-3.5 py-2.5">
+                <span className="shrink-0 font-body-sm text-body-sm text-text-secondary">
+                  {entry.key}
+                </span>
+                <span className="text-right font-body-sm text-body-sm text-text-primary">
+                  {entry.value}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </aside>
+  );
+}

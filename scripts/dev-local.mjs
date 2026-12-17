@@ -189,6 +189,47 @@ async function ensureSandboxImage() {
 }
 
 /**
+ * Builds the browser image only when it is missing or its inputs changed.
+ *
+ * Same content-hash record as the sandbox image, kept per input hash under the shared state
+ * directory. `apps/browser-image` is not a workspace package (it is Docker-only), so its
+ * inputs are the three files baked into the image, not a bundle output. On a second,
+ * unchanged start this costs one `docker images` probe and a stamp check — it does not
+ * rebuild, which is the whole point of the cache.
+ */
+async function ensureBrowserImage() {
+  const stampDir = join(await sharedStateDir(), 'browser-image');
+  await mkdir(stampDir, { recursive: true });
+  const inputs = [
+    'apps/browser-image/Dockerfile',
+    'apps/browser-image/package.json',
+    'apps/browser-image/entrypoint.mjs',
+  ];
+  const parts = [];
+  for (const input of inputs) {
+    const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
+    parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
+  }
+  const wanted = createHash('sha256').update(parts.join('|')).digest('hex');
+  const stampPath = join(stampDir, `${wanted}.ok`);
+
+  const image = await docker(['images', '-q', 'secondloop-browser-image:dev']).catch(() => ({ stdout: '' }));
+  if ((await stat(stampPath).catch(() => null)) !== null && image.stdout.trim() !== '') {
+    log('browser image is current');
+    return;
+  }
+
+  log('building browser image (first run, or Dockerfile/entrypoint changed)');
+  // The Dockerfile copies `apps/browser-image/...` by repository-relative path, so the build
+  // context is the repository root, matching the documented manual `docker build` command.
+  await docker(
+    ['build', '-t', 'secondloop-browser-image:dev', '-f', 'apps/browser-image/Dockerfile', '.'],
+    { stdio: 'inherit' },
+  );
+  await writeFile(stampPath, `${new Date().toISOString()}\n`, 'utf8');
+}
+
+/**
  * Locates `docker/.env`, which is the single source of the shared secrets.
  *
  * It is gitignored, so a linked worktree starts without one — but the secrets are
@@ -298,6 +339,7 @@ async function main() {
 
   await ensureContainers();
   await ensureSandboxImage();
+  await ensureBrowserImage();
 
   // The control plane talks to the same Postgres the containers expose, but from the
   // host, so it uses the published port rather than the compose service name.
@@ -352,6 +394,9 @@ async function main() {
       '--external:inngest',
       '--external:postgres',
       '--external:drizzle-orm',
+      '--external:playwright-core',
+      '--external:chromium-bidi',
+      '--external:ws',
       // Some CJS-only transitive deps of `ai` (e.g. @vercel/oidc's token-util) call
       // `require('path')`. Left as-is, the ESM bundle crashes at boot with
       // `Dynamic require of "path" is not supported`. This banner gives the bundle a real

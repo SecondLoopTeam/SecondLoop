@@ -25,6 +25,8 @@ export interface TopBarProps {
   warnings: number;
   errors: number;
   pendingApprovals: number;
+  /** browser_login checkpoints awaiting a human login (distinct from 待拍板 decisions). */
+  pendingLogins: number;
   deliverableCount: number;
   canRun: boolean;
   isRunning: boolean;
@@ -138,19 +140,21 @@ export function TopBar(props: TopBarProps) {
           <span className="hidden sm:inline">停止</span>
         </BarButton>
 
-        <button
-          type="button"
-          onClick={props.onFocusApprovals}
-          disabled={props.pendingApprovals === 0}
-          className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 disabled:cursor-default disabled:border-border disabled:bg-surface-sunken disabled:text-text-muted md:h-7 md:min-w-0 md:justify-start"
-        >
-          <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full bg-warning ${
-              props.pendingApprovals > 0 ? 'animate-pulse' : 'opacity-40'
-            }`}
-          />
-          <span className="hidden sm:inline">{props.pendingApprovals} 处待拍板</span>
-        </button>
+        {props.pendingApprovals > 0 || props.pendingLogins > 0 ? (
+          <button
+            type="button"
+            onClick={props.onFocusApprovals}
+            title="跳转到下一处待处理事项"
+            className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-warning" />
+            <span className="hidden sm:inline">
+              {props.pendingApprovals > 0 ? `${props.pendingApprovals} 处待拍板` : ''}
+              {props.pendingApprovals > 0 && props.pendingLogins > 0 ? ' · ' : ''}
+              {props.pendingLogins > 0 ? `${props.pendingLogins} 处待登录` : ''}
+            </span>
+          </button>
+        ) : null}
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 

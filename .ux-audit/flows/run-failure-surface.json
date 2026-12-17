@@ -11,7 +11,7 @@
     {
       "name": "open",
       "action": "goto",
-      "url": "http://127.0.0.1:5174/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
+      "url": "{{baseUrl}}/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
     },
     {
       "name": "settle",
@@ -35,5 +35,6 @@
         "text": "重试"
       }
     }
-  ]
+  ],
+  "url": "{{baseUrl}}/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
 }

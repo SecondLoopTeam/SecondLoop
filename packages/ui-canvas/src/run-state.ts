@@ -1,6 +1,7 @@
 import type {
   ArtifactEnvelope,
   CanvasStreamEvent,
+  GraphIR,
   RunNodeState,
   RunView,
   UsageReport,
@@ -47,6 +48,25 @@ export interface NodeStream {
   /** Set from `artifact_edited`: a human rewrote the artifact by hand. */
   edited: boolean;
   usage?: NodeUsage;
+  /**
+   * The waiting checkpoint's structured payload, when one exists.
+   *
+   * Carries the `request_human_login` fields so a step card can offer "打开登录窗口" without
+   * a second round trip; cleared by the first terminal event that resolves the checkpoint.
+   */
+  checkpoint?: {
+    checkpointKind?: string;
+    browserSessionId?: string;
+    profileKey?: string;
+    reason?: string;
+    loginUrl?: string;
+    currentUrl?: string;
+    stepLabel?: string;
+    profileDisplayName?: string;
+    waitTimeoutSec?: number;
+    deadlineAt?: string;
+    suspended?: boolean;
+  };
 }
 
 export interface NodeRuntime {
@@ -112,9 +132,19 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
 
 export function deriveNodeStreams(
   events: readonly CanvasStreamEvent[],
+  graph?: GraphIR,
 ): Record<string, NodeStream> {
   const streams: Record<string, NodeStream> = {};
   const lastSeqByNode: Record<string, number> = {};
+  // Which step produces which artifact. A step's own terminal event lands on the *artifact* it
+  // fills, so a browser-login checkpoint parked on the step would otherwise never learn that
+  // the step finished. The map lets an `artifact_ready` clear its producer's checkpoint.
+  const producerByArtifact = new Map<string, string>();
+  if (graph !== undefined) {
+    for (const edge of graph.edges) {
+      if (edge.direction === 'step_to_artifact') producerByArtifact.set(edge.target, edge.source);
+    }
+  }
 
   for (const event of events) {
     const seen = lastSeqByNode[event.nodeId];
@@ -137,6 +167,16 @@ export function deriveNodeStreams(
         ? { ...current, attempt: event.attempt, text: '', tools: [], fromCache: false, edited: false }
         : current;
     streams[event.nodeId] = applyEvent(base, event);
+
+    // The artifact finished: also clear the producing step's checkpoint, because the step's
+    // own "I am done" event is this artifact_ready under the artifact's id, not one under the
+    // step's. Without this a browser-login badge on the step lingered forever after success.
+    if (event.kind === 'artifact_ready') {
+      const producer = producerByArtifact.get(event.nodeId);
+      if (producer !== undefined && streams[producer]?.checkpoint !== undefined) {
+        streams[producer] = { ...streams[producer]!, waiting: false, checkpoint: undefined };
+      }
+    }
   }
 
   return streams;
@@ -192,13 +232,14 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     }
 
     case 'checkpoint_waiting':
-      return { ...stream, lastSeq: event.seq, waiting: true };
+      return { ...stream, lastSeq: event.seq, waiting: true, checkpoint: readCheckpoint(event.payload) };
 
     case 'artifact_ready':
       return {
         ...stream,
         lastSeq: event.seq,
         waiting: false,
+        checkpoint: undefined,
         fromCache: event.payload['fromCache'] === true,
         ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
       };
@@ -212,8 +253,25 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'node_failed':
     case 'node_aborted':
     case 'node_skipped':
-      return { ...stream, lastSeq: event.seq, waiting: false };
+      return { ...stream, lastSeq: event.seq, waiting: false, checkpoint: undefined };
   }
+}
+
+/** Read the checkpoint payload into the card-facing shape, dropping unknown fields. */
+function readCheckpoint(payload: Record<string, unknown>): NodeStream['checkpoint'] {
+  const checkpoint: NonNullable<NodeStream['checkpoint']> = {};
+  if (typeof payload['checkpointKind'] === 'string') checkpoint.checkpointKind = payload['checkpointKind'];
+  if (typeof payload['browserSessionId'] === 'string') checkpoint.browserSessionId = payload['browserSessionId'];
+  if (typeof payload['profileKey'] === 'string') checkpoint.profileKey = payload['profileKey'];
+  if (typeof payload['reason'] === 'string') checkpoint.reason = payload['reason'];
+  if (typeof payload['loginUrl'] === 'string') checkpoint.loginUrl = payload['loginUrl'];
+  if (typeof payload['currentUrl'] === 'string') checkpoint.currentUrl = payload['currentUrl'];
+  if (typeof payload['stepLabel'] === 'string') checkpoint.stepLabel = payload['stepLabel'];
+  if (typeof payload['profileDisplayName'] === 'string') checkpoint.profileDisplayName = payload['profileDisplayName'];
+  if (typeof payload['waitTimeoutSec'] === 'number') checkpoint.waitTimeoutSec = payload['waitTimeoutSec'];
+  if (typeof payload['deadlineAt'] === 'string') checkpoint.deadlineAt = payload['deadlineAt'];
+  if (payload['suspended'] === true) checkpoint.suspended = true;
+  return Object.keys(checkpoint).length === 0 ? undefined : checkpoint;
 }
 
 /**

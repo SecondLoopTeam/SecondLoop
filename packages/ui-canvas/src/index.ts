@@ -142,6 +142,7 @@ export { useRunStream } from './useRunStream.js';
 export type { RunStreamOptions, RunStreamState } from './useRunStream.js';
 
 export { ApiRequestError } from './http-error.js';
+export { describeRunError } from './error-text.js';
 
 
 export { ArtifactCard } from './ArtifactCard.js';

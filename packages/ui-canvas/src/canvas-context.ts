@@ -48,6 +48,8 @@ export interface CanvasActions {
   onOpenAgent(nodeId: string): void;
   /** Opens the full-screen review modal for an artifact awaiting a decision. */
   onOpenReview(nodeId: string): void;
+  /** Opens the Live View login drawer for a step parked on a `browser_login` checkpoint. */
+  onOpenLogin(nodeId: string): void;
   onSelectNode(nodeId: string | null): void;
   /**
    * A type edit is a server round-trip, never a local `graph` write: the resulting
@@ -68,7 +70,7 @@ export interface CanvasActions {
    * Separate from `onEditSourceInput` because it has to talk to the upload target before the
    * mutation can be written: the node only ever carries a storage URI, never bytes.
    */
-  onUploadSourceAsset(nodeId: string, file: File): Promise<void>;
+  onUploadSourceAsset(nodeId: string, files: File[]): Promise<void>;
   /** Fetches the artifact body the card previews; the shell caches it. */
   onLoadPreview(nodeId: string): void;
   /**

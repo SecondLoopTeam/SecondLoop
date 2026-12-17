@@ -1,0 +1,371 @@
+import type {
+  ArtifactNode,
+  CanvasStreamEvent,
+  GraphIR,
+  GraphNode,
+  LightTransformOp,
+  SkillSummary,
+  SourceAttachment,
+  StepNode,
+} from '@secondloop/core';
+
+/** The subset of a usage report the drawer prints; both the run view and a stream carry it. */
+export interface UsageLike {
+  durationMs?: number;
+  tokens?: number;
+  estimatedCostUsdMicros?: number;
+}
+
+/**
+ * Pure helpers behind the unified node drawer.
+ *
+ * Everything here is a value in / value out function so the drawer's behaviour — which
+ * nodes an edge links, how a run status reads in Chinese, how a raw event becomes a human
+ * timeline line — can be tested without a DOM. The component only lays these out.
+ */
+
+/* ------------------------------------------------------------------ *
+ * Run status
+ * ------------------------------------------------------------------ */
+
+export type StepStatusKey =
+  | 'ready'
+  | 'running'
+  | 'waiting_approval'
+  | 'needs_login'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped';
+
+/** The Chinese pill the step drawer's header and overview print. */
+export const STEP_STATUS_LABEL: Record<StepStatusKey, string> = {
+  ready: '就绪',
+  running: '运行中',
+  waiting_approval: '等待确认',
+  needs_login: '需要登录',
+  succeeded: '已完成',
+  failed: '失败',
+  skipped: '已跳过',
+};
+
+/**
+ * Fold the raw run state and a live browser-login checkpoint into one status key.
+ *
+ * A `browser_login` checkpoint parks the step in `waiting_approval`, but the operator's
+ * question there is "log in", not "confirm", so it gets its own key. The live checkpoint
+ * wins over the run view because the view may lag the stream by one refetch.
+ */
+export function stepStatusKey(
+  state: string | undefined,
+  opts: { loginWaiting?: boolean } = {},
+): StepStatusKey {
+  if (opts.loginWaiting === true) return 'needs_login';
+  switch (state) {
+    case 'running':
+      return 'running';
+    case 'waiting_approval':
+      return 'waiting_approval';
+    case 'succeeded':
+      return 'succeeded';
+    case 'failed':
+    case 'aborted':
+      return 'failed';
+    case 'skipped':
+      return 'skipped';
+    default:
+      return 'ready';
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Graph links
+ * ------------------------------------------------------------------ */
+
+export function isArtifact(node: GraphNode | undefined): node is ArtifactNode {
+  return node?.nodeType === 'artifact';
+}
+
+export function isStep(node: GraphNode | undefined): node is StepNode {
+  return node?.nodeType === 'step';
+}
+
+/** Artifact nodes whose data feeds directly into this step ("输入"). */
+export function upstreamArtifactsOf(graph: GraphIR, stepId: string): ArtifactNode[] {
+  const ids = graph.edges
+    .filter((edge) => edge.direction === 'artifact_to_step' && edge.target === stepId)
+    .map((edge) => edge.source);
+  return ids
+    .map((id) => graph.nodes.find((node) => node.id === id))
+    .filter((node): node is ArtifactNode => isArtifact(node));
+}
+
+/** Artifact nodes this step produces directly ("产出"). */
+export function downstreamArtifactsOf(graph: GraphIR, stepId: string): ArtifactNode[] {
+  const ids = graph.edges
+    .filter((edge) => edge.direction === 'step_to_artifact' && edge.source === stepId)
+    .map((edge) => edge.target);
+  return ids
+    .map((id) => graph.nodes.find((node) => node.id === id))
+    .filter((node): node is ArtifactNode => isArtifact(node));
+}
+
+/** The step that produced an artifact, along the step→artifact edge. */
+export function producerStepOf(graph: GraphIR, artifactId: string): StepNode | undefined {
+  const edge = graph.edges.find(
+    (candidate) => candidate.direction === 'step_to_artifact' && candidate.target === artifactId,
+  );
+  if (edge === undefined) return undefined;
+  const node = graph.nodes.find((candidate) => candidate.id === edge.source);
+  return isStep(node) ? node : undefined;
+}
+
+/** Steps that consume an artifact ("下游"). */
+export function consumerStepsOf(graph: GraphIR, artifactId: string): StepNode[] {
+  const ids = graph.edges
+    .filter((edge) => edge.direction === 'artifact_to_step' && edge.source === artifactId)
+    .map((edge) => edge.target);
+  return ids
+    .map((id) => graph.nodes.find((node) => node.id === id))
+    .filter((node): node is StepNode => isStep(node));
+}
+
+/** Artifact ids a step produces; the trace of a step also lands on these ids. */
+export function producedArtifactIdsOf(graph: GraphIR, stepId: string): string[] {
+  return graph.edges
+    .filter((edge) => edge.direction === 'step_to_artifact' && edge.source === stepId)
+    .map((edge) => edge.target);
+}
+
+/* ------------------------------------------------------------------ *
+ * Source / description labels
+ * ------------------------------------------------------------------ */
+
+/** The three builtin light transforms, spelled in Chinese for a select. */
+export const TRANSFORM_OP_LABEL: Record<LightTransformOp, string> = {
+  extract_fields: '提取字段',
+  merge_inputs: '合并输入',
+  format_transform: '格式转换',
+};
+
+export const TRANSFORM_OPS: readonly LightTransformOp[] = [
+  'extract_fields',
+  'merge_inputs',
+  'format_transform',
+];
+
+/** The safe default op when a light step switches to builtin without a valid one. */
+export const DEFAULT_TRANSFORM_OP: LightTransformOp = 'format_transform';
+
+/**
+ * One sentence describing what a step is for.
+ *
+ * The skill's own description when there is one, then the light prompt, else a friendly
+ * Chinese fallback — never a raw enum or an empty box.
+ */
+export function stepPurpose(node: StepNode, skill: SkillSummary | undefined): string {
+  if (node.kind === 'light') {
+    const prompt = node.lightSpec?.prompt?.trim();
+    if (prompt !== undefined && prompt !== '') return prompt;
+    if (node.lightSpec?.mode === 'builtin_transform') {
+      const op = node.lightSpec.transformOp ?? DEFAULT_TRANSFORM_OP;
+      return `按内置变换「${TRANSFORM_OP_LABEL[op]}」直接处理上游输入，无需模型。`;
+    }
+    return '这一步用一条轻量提示词处理上游输入。';
+  }
+  const description = skill?.description?.trim();
+  if (description !== undefined && description !== '') return description;
+  return '这一步使用技能包处理上游输入并产出结果。';
+}
+
+/* ------------------------------------------------------------------ *
+ * Usage formatting
+ * ------------------------------------------------------------------ */
+
+/** A wall-clock duration in Chinese: `12.4 秒`, `840 毫秒`, `1 分 05 秒`. */
+export function formatDurationZh(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return '—';
+  if (durationMs < 1000) return `${String(Math.round(durationMs))} 毫秒`;
+  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)} 秒`;
+  const minutes = Math.floor(durationMs / 60_000);
+  const seconds = Math.round((durationMs % 60_000) / 1000);
+  return `${String(minutes)} 分 ${String(seconds).padStart(2, '0')} 秒`;
+}
+
+/** Micro-dollars to a readable amount; sub-cent costs keep four decimals. */
+export function formatCostZh(micros: number): string {
+  if (!Number.isFinite(micros) || micros < 0) return '—';
+  const usd = micros / 1_000_000;
+  return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+}
+
+/**
+ * "耗时 12.4 秒 · 1,234 Token · 费用 $0.03", omitting whatever the node did not report.
+ *
+ * Never invents a zero: a step that did not report a measurement should read as a shorter
+ * line, not as a claim that it took no time.
+ */
+export function usageLine(usage: UsageLike | undefined): string {
+  if (usage === undefined) return '';
+  const parts: string[] = [];
+  if (usage.durationMs !== undefined) parts.push(`耗时 ${formatDurationZh(usage.durationMs)}`);
+  if (usage.tokens !== undefined) parts.push(`${usage.tokens.toLocaleString('zh-CN')} Token`);
+  if (usage.estimatedCostUsdMicros !== undefined) {
+    parts.push(`费用 ${formatCostZh(usage.estimatedCostUsdMicros)}`);
+  }
+  return parts.join(' · ');
+}
+
+/* ------------------------------------------------------------------ *
+ * Trace timeline
+ * ------------------------------------------------------------------ */
+
+export type TimelineTone = 'info' | 'success' | 'error' | 'wait';
+
+export interface TimelineEntry {
+  seq: number;
+  title: string;
+  detail?: string;
+  tone: TimelineTone;
+}
+
+/** A tool's raw English name folded into what it did, never echoed verbatim. */
+function toolTitle(name: string): string {
+  const lower = name.toLowerCase();
+  if (/browser|navigat|goto|open_page|visit/.test(lower)) return '打开网页';
+  if (/extract|scrape|crawl|read_page|snapshot/.test(lower)) return '提取网页信息';
+  if (/screenshot|capture/.test(lower)) return '截取页面';
+  if (/click|tap/.test(lower)) return '点击页面元素';
+  if (/type|fill|input/.test(lower)) return '填写页面表单';
+  if (/image|draw|diffus|generate_pic/.test(lower)) return '生成图片';
+  if (/search/.test(lower)) return '搜索资料';
+  if (/save|write|store|upload|persist/.test(lower)) return '保存产出';
+  return '调用工具';
+}
+
+function readString(payload: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+}
+
+const SKIP_REASON_ZH: Record<string, string> = {
+  stale: '上游已改动，本次运行未重新计算此节点',
+  not_reachable: '不在本次运行范围内',
+  branch_not_selected: '未选中此分支',
+  pruned: '已剪枝：该分支未被采纳',
+};
+
+/**
+ * Turn a node's event log into a human timeline.
+ *
+ * This is the translation boundary: the raw kinds (`assistant_delta`, `tool_update`,
+ * `node_skipped`, …) never reach the screen. Consecutive model deltas collapse into one
+ * "模型正在生成内容…" line so a 300-token turn is one row, not three hundred.
+ */
+export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): TimelineEntry[] {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const entries: TimelineEntry[] = [];
+  for (const event of sorted) {
+    const payload = event.payload ?? {};
+    switch (event.kind) {
+      case 'node_queued':
+        entries.push({ seq: event.seq, title: '排队等待执行', tone: 'info' });
+        break;
+      case 'node_started':
+        entries.push({ seq: event.seq, title: '开始执行', tone: 'info' });
+        break;
+      case 'assistant_delta': {
+        const last = entries.at(-1);
+        if (last?.title !== '模型正在生成内容…') {
+          entries.push({ seq: event.seq, title: '模型正在生成内容…', tone: 'info' });
+        }
+        break;
+      }
+      case 'tool_start': {
+        const name = readString(payload, ['toolName', 'name', 'tool']) ?? '';
+        entries.push({ seq: event.seq, title: toolTitle(name), tone: 'info' });
+        break;
+      }
+      case 'tool_update': {
+        const detail = readString(payload, ['detail', 'message', 'progress']);
+        if (detail !== undefined) {
+          entries.push({ seq: event.seq, title: '工具处理中', detail, tone: 'info' });
+        }
+        break;
+      }
+      case 'tool_end': {
+        const failed =
+          readString(payload, ['status']) === 'failed' || payload['ok'] === false;
+        entries.push({
+          seq: event.seq,
+          title: failed ? '工具调用失败' : '工具调用完成',
+          tone: failed ? 'error' : 'info',
+        });
+        break;
+      }
+      case 'steering_applied':
+        entries.push({ seq: event.seq, title: '已应用纠偏指令', tone: 'info' });
+        break;
+      case 'checkpoint_waiting': {
+        const login = payload['checkpointKind'] === 'browser_login';
+        const reason = readString(payload, ['reason']);
+        entries.push({
+          seq: event.seq,
+          title: login ? '等待人工登录' : '等待人工确认',
+          ...(reason === undefined ? {} : { detail: reason }),
+          tone: 'wait',
+        });
+        break;
+      }
+      case 'artifact_ready': {
+        const cached = payload['fromCache'] === true;
+        entries.push({
+          seq: event.seq,
+          title: cached ? '命中缓存，复用产出' : '保存产出',
+          tone: 'success',
+        });
+        break;
+      }
+      case 'artifact_edited':
+        entries.push({ seq: event.seq, title: '人工改稿', tone: 'info' });
+        break;
+      case 'node_failed': {
+        const reason = readString(payload, ['message', 'error', 'reason']);
+        entries.push({
+          seq: event.seq,
+          title: '执行失败',
+          ...(reason === undefined ? {} : { detail: reason }),
+          tone: 'error',
+        });
+        break;
+      }
+      case 'node_aborted':
+        entries.push({ seq: event.seq, title: '已中止', tone: 'error' });
+        break;
+      case 'node_skipped': {
+        const reason = readString(payload, ['reason']);
+        entries.push({
+          seq: event.seq,
+          title: '已跳过',
+          ...(reason === undefined ? {} : { detail: SKIP_REASON_ZH[reason] ?? '本次运行未计算此节点' }),
+          tone: 'info',
+        });
+        break;
+      }
+    }
+  }
+  return entries;
+}
+
+/* ------------------------------------------------------------------ *
+ * Attachments
+ * ------------------------------------------------------------------ */
+
+/** The readable file name a storage URI ends with; the protocol path is never shown. */
+export function attachmentName(attachment: SourceAttachment): string {
+  if (attachment.name !== undefined && attachment.name.trim() !== '') return attachment.name;
+  const tail = attachment.assetUri.split('/').at(-1) ?? attachment.assetUri;
+  return tail;
+}

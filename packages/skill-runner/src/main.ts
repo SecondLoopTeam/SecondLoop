@@ -3,7 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
+import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
+import { connectMcpServer, type McpServerConnection } from './mcp-tools.js';
 import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
 import { createCheckControlTool, createControlPoller } from './control-poll.js';
@@ -25,6 +27,28 @@ const LLM_PROXY_TOKEN = process.env.SECONDLOOP_LLM_PROXY_TOKEN ?? '';
 const MODEL_REF = process.env.SECONDLOOP_MODEL_REF ?? '';
 const IMAGE_MODEL_REF = process.env.SECONDLOOP_IMAGE_MODEL_REF ?? '';
 const CONTROL_URL = process.env.SECONDLOOP_CONTROL_URL ?? '';
+const BROWSER_MCP_URL = process.env.SECONDLOOP_BROWSER_MCP_URL ?? '';
+const BROWSER_MCP_TOKEN = process.env.SECONDLOOP_BROWSER_MCP_TOKEN ?? '';
+// The per-node step ceiling the control plane injected. Absent/empty means "no container-side
+// limit" (older deployments); the gateway still enforces its own backstop.
+// Accept only a positive integer: `Number('')` is 0 and a negative would trip the guard on
+// the very first tool call, so anything else falls back to "no container-side ceiling".
+const MAX_STEPS = (() => {
+  const raw = process.env.SECONDLOOP_MAX_STEPS;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+})();
+/**
+ * How long one browser MCP call may take.
+ *
+ * `request_human_login` holds its response for the whole in-place wait window (five minutes
+ * by default) so the operator can finish a login. A 60s client timeout cut that off and threw
+ * the step away at the 60-second mark, which broke both the in-place resume (path A) and the
+ * suspended-for-later answer (path B) that arrives only when the window closes. The default
+ * therefore sits above the gateway's window; the control plane can still tighten or extend it.
+ */
+const BROWSER_MCP_TIMEOUT_MS = Number(process.env.SECONDLOOP_BROWSER_MCP_TIMEOUT_MS ?? '') || 360_000;
 
 async function main(): Promise<void> {
   // The proxy stream fn is the only network egress; it carries a job-scoped token and
@@ -63,11 +87,34 @@ async function main(): Promise<void> {
     );
   }
 
-  const harness = await SkillHarness.create({
-    workspaceDir: WORKSPACE_DIR,
-    streamFn,
-    ...(extraTools.length === 0 ? {} : { extraTools }),
-  });
+  // Connect the zero-key Browser MCP gateway when the control plane injected its endpoint
+  // and job token. The Skill never learns a Cookie or a CDP URL; it only gets these six
+  // semantic tools, filtered further by its SKILL.md `allowedTools` inside the harness.
+  const mcpConnections: McpServerConnection[] = [];
+  let harness!: SkillHarness;
+  try {
+    if (BROWSER_MCP_URL !== '' && BROWSER_MCP_TOKEN !== '') {
+      const transport = new StreamableHttpTransport({
+        url: BROWSER_MCP_URL,
+        headers: { Authorization: `Bearer ${BROWSER_MCP_TOKEN}` },
+      });
+      mcpConnections.push(
+        await connectMcpServer('browser', transport, { requestTimeoutMs: BROWSER_MCP_TIMEOUT_MS }),
+      );
+    }
+    harness = await SkillHarness.create({
+      workspaceDir: WORKSPACE_DIR,
+      streamFn,
+      ...(extraTools.length === 0 ? {} : { extraTools }),
+      ...(mcpConnections.length === 0 ? {} : { mcpConnections }),
+      ...(MAX_STEPS === undefined ? {} : { maxSteps: MAX_STEPS }),
+    });
+  } catch (error) {
+    // Nothing owns the MCP transports yet, so close them here rather than leak the HTTP/SSE
+    // long-connections that would otherwise keep the container process alive.
+    await Promise.allSettled(mcpConnections.map((connection) => connection.client.close()));
+    throw error;
+  }
 
   const scratch = await mkdtemp(join(tmpdir(), 'secondloop-skill-'));
   try {
@@ -121,6 +168,9 @@ async function main(): Promise<void> {
       }),
     );
   } finally {
+    // Release the MCP transports (HTTP/SSE) before exiting: a leaked connection keeps the
+    // container process alive and its children unreaped.
+    await harness.close().catch(() => undefined);
     await rm(scratch, { recursive: true, force: true });
   }
 }

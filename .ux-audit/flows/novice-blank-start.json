@@ -11,7 +11,7 @@
     {
       "name": "open-blank",
       "action": "goto",
-      "url": "http://127.0.0.1:5174/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
+      "url": "{{baseUrl}}/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
     },
     {
       "name": "settle",
@@ -69,5 +69,6 @@
         "text": "共享设定"
       }
     }
-  ]
+  ],
+  "url": "{{baseUrl}}/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
 }

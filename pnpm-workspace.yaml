@@ -2,6 +2,10 @@ packages:
   - 'packages/*'
   - 'packages/adapters/*'
   - 'apps/*'
+  # Built into a Docker image, never installed into the JS workspace: its only dependency
+  # (playwright-core) is installed inside the image by the Dockerfile, so pulling it into the
+  # monorepo graph would only churn the lockfile.
+  - '!apps/browser-image'
 allowBuilds:
   esbuild: true
   protobufjs: true

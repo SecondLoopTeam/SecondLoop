@@ -54,6 +54,14 @@ export interface CreateHarnessOptions {
    * `generate_image` cannot call it.
    */
   extraTools?: readonly AgentTool[];
+  /**
+   * Hard ceiling on tool/model loop iterations for one run.
+   *
+   * A Skill that loops (a tool that never satisfies the model, a retry it cannot break) would
+   * otherwise burn the whole wall-clock budget before the sandbox times it out. When the
+   * count exceeds this the agent is aborted immediately and `run()` throws a clear error.
+   */
+  maxSteps?: number;
 }
 
 export interface HarnessRunResult {
@@ -73,6 +81,8 @@ export class SkillHarness {
   private readonly closeMcp: () => Promise<void>;
   /** When this harness was created; the base for `durationMs` and `sandboxSeconds`. */
   private readonly startedAtMs: number = Date.now();
+  /** Live counters for the step ceiling, shared with the `beforeToolCall` guard. */
+  private readonly guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number };
 
   private constructor(params: {
     workspaceDir: string;
@@ -82,6 +92,7 @@ export class SkillHarness {
     agent: Agent;
     mcpContributed: Record<string, string[]>;
     closeMcp: () => Promise<void>;
+    guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number };
   }) {
     this.workspaceDir = params.workspaceDir;
     this.skillManifest = params.skillManifest;
@@ -90,6 +101,7 @@ export class SkillHarness {
     this.agent = params.agent;
     this.mcpContributed = params.mcpContributed;
     this.closeMcp = params.closeMcp;
+    this.guard = params.guard;
   }
 
   /**
@@ -120,12 +132,41 @@ export class SkillHarness {
       (tool) => allowed.size === 0 || allowed.has(tool.name),
     );
 
+    const guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number } = {
+      toolCalls: 0,
+      exceededMaxSteps: false,
+      ...(options.maxSteps === undefined ? {} : { maxSteps: options.maxSteps }),
+    };
+
     const agent = new Agent({
       streamFn,
       initialState: {
         systemPrompt: systemMessage,
         tools: [...mcp.tools, ...extras],
       },
+      // Count each tool call and cut the loop off at the ceiling. `beforeToolCall` runs before
+      // the tool executes, so returning `{ block, terminate }` on the overflow call means the
+      // run stops *before* doing the work, not after: at most `maxSteps` tool calls run.
+      ...(options.maxSteps === undefined
+        ? {}
+        : {
+            beforeToolCall: async () => {
+              guard.toolCalls += 1;
+              if (guard.toolCalls > options.maxSteps!) {
+                guard.exceededMaxSteps = true;
+                // `terminate: true` stops the loop after this batch immediately. We must NOT
+                // call `agent.abort()` here: an aborted signal makes the loop replace this
+                // blocked result with a plain "Operation aborted" one that lacks `terminate`,
+                // which would let the very loop we are stopping keep going.
+                return {
+                  block: true,
+                  terminate: true,
+                  reason: `步骤执行超过安全步数上限（${options.maxSteps} 步），已自动停止以防止死循环`,
+                };
+              }
+              return undefined;
+            },
+          }),
     });
 
     return new SkillHarness({
@@ -136,12 +177,21 @@ export class SkillHarness {
       agent,
       mcpContributed: mcp.contributed,
       closeMcp: mcp.close,
+      guard,
     });
   }
 
   /** Run one prompt to completion and return the final assistant text. */
   async run(prompt: string): Promise<HarnessRunResult> {
     await this.agent.prompt(prompt);
+    // The step ceiling tripped: the loop was aborted before it could burn the whole budget.
+    // Throwing here (not deep in the hook) is what turns it into a readable callback error
+    // the operator sees on the card instead of a silent empty artifact or a timeout.
+    if (this.guard.exceededMaxSteps) {
+      throw new Error(
+        `步骤执行超过安全步数上限（${String(this.guard.maxSteps ?? 0)} 步），已自动停止以防止死循环`,
+      );
+    }
     return {
       outputText: lastAssistantText(this.agent.state.messages),
       messages: this.agent.state.messages,

@@ -60,6 +60,13 @@ export interface WorkflowAgentPanelProps {
   onPreviewProposal(mutations: GraphMutation[], summary: string): void;
   /** Apply a validated proposal directly; resolves with whether the draft was written. */
   onApplyProposal(mutations: GraphMutation[], baseRevision: number): Promise<ApplyProposalResult>;
+  /**
+   * A one-shot instruction to pre-fill the composer, used by the edge warning's
+   * "交给助手修复". It seeds the input; the operator still presses Send.
+   */
+  seedInstruction?: string;
+  /** Changes whenever a new seed arrives, so the same text can be re-applied. */
+  seedNonce?: number;
 }
 
 export const EXAMPLES = [

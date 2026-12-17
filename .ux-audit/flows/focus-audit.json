@@ -11,7 +11,7 @@
     {
       "name": "open",
       "action": "goto",
-      "url": "http://127.0.0.1:5174/?graph=xhs-card-pipeline"
+      "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
     },
     {
       "name": "settle",
@@ -50,5 +50,6 @@
         "focus"
       ]
     }
-  ]
+  ],
+  "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
 }

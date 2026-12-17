@@ -147,6 +147,7 @@ function CanvasSurface(props: CanvasProps) {
     onOpenTrace,
     onOpenAgent,
     onOpenReview,
+    onOpenLogin,
     onSelectNode,
     onEditArtifactType,
     onEditSourceInput,
@@ -184,7 +185,7 @@ function CanvasSurface(props: CanvasProps) {
     () => (run === null ? {} : runtimesFromRunView(run)),
     [run],
   );
-  const streams = useMemo(() => deriveNodeStreams(events), [events]);
+  const streams = useMemo(() => deriveNodeStreams(events, graph), [events, graph]);
 
   /**
    * A fingerprint of every card React Flow has measured.
@@ -424,6 +425,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenTrace,
       onOpenAgent,
       onOpenReview,
+      onOpenLogin,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,
@@ -448,6 +450,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenTrace,
       onOpenAgent,
       onOpenReview,
+      onOpenLogin,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,

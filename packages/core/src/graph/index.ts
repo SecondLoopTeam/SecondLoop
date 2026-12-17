@@ -79,6 +79,7 @@ export {
   applyMutations,
   defaultEdgeId,
   isEmptyDiff,
+  mergeSourceInput,
   newArtifactNode,
   newLightStep,
   newStepNode,

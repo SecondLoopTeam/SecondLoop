@@ -1,0 +1,349 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import type { ArtifactNode, GraphIR, RunView, SkillSummary, StepNode } from '@secondloop/core';
+import type { BrokenLink, LinkingAction, SkillOption } from '@secondloop/ui-canvas';
+import { NodeDetailDrawer } from './NodeDetailDrawer.js';
+import type { NodeDetailDrawerProps, DrawerTab } from './NodeDetailDrawer.js';
+import { EdgeWarningPanel } from './EdgeWarningPanel.js';
+
+/**
+ * Rendered with `renderToStaticMarkup` (there is no DOM in this package), so these lock the
+ * markup the drawer emits: which controls exist, which forbidden controls are gone, and what
+ * the badges read. Behaviour that needs clicks is covered by the pure-helper tests and the
+ * source-level wiring assertions.
+ */
+
+function graph(): GraphIR {
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'entry',
+        nodeType: 'artifact',
+        label: '需求与素材入口',
+        dataType: { media: 'text', cardinality: 'single' },
+        sourceInput: {
+          value: '帮我写一篇冷萃咖啡种草文案',
+          attachments: [
+            { assetUri: 'sl://a/one.md', name: '卖点清单.md', sizeBytes: 128 },
+            { assetUri: 'sl://a/two.png', name: '竞品截图.png', sizeBytes: 2048 },
+          ],
+        },
+      },
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '小红书爆款图文改写',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'xhs', skillVersion: '1' },
+        inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'text', cardinality: 'single' } }],
+        outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+      {
+        id: 'step-2',
+        nodeType: 'step',
+        label: '合规校对',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'builtin_transform', transformOp: 'format_transform' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+      {
+        id: 'art-1',
+        nodeType: 'artifact',
+        label: '小红书首图文案',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        requiresApproval: true,
+        deliverable: true,
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'entry', target: 'step-1', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e2', source: 'step-1', target: 'art-1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
+const skill: SkillSummary = {
+  uri: 'skill://xhs',
+  name: 'xhs',
+  description: '把卖点改写成小红书口语化正文',
+  allowedTools: ['browser_goto'],
+  executionTier: 'fast',
+  inputs: [],
+  outputs: [],
+  configSchema: [{ key: 'tone', label: '语气', type: 'string', required: false }],
+};
+
+const skillOption: SkillOption = {
+  skillId: 'xhs',
+  name: 'xhs',
+  description: '把卖点改写成小红书口语化正文',
+  executionTier: 'fast',
+  inputs: [],
+  outputs: [],
+  configSchema: [{ key: 'tone', label: '语气', type: 'string', required: false }],
+};
+
+function runView(): RunView {
+  return {
+    runId: 'run-1',
+    workspaceId: 'ws',
+    graphId: 'g-1',
+    graphVersion: 1,
+    runNumber: 3,
+    status: 'succeeded',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    lastSeq: 10,
+    nodes: [
+      {
+        nodeId: 'step-1',
+        state: 'succeeded',
+        attempt: 1,
+        usage: { promptTokens: 900, completionTokens: 334, sandboxSeconds: 0, modelCalls: 1, durationMs: 12_400, estimatedCostUsdMicros: 30_000 },
+      },
+      {
+        nodeId: 'art-1',
+        state: 'succeeded',
+        attempt: 1,
+        fromCache: true,
+        artifact: {
+          artifactId: 'a1',
+          runId: 'run-1',
+          nodeId: 'art-1',
+          attempt: 1,
+          inputHash: 'h',
+          type: 'markdown',
+          summary: '通勤党救命！冰箱放一夜的冷萃咖啡',
+          storageUri: 'sl://x',
+          sizeBytes: 186,
+          origin: 'manual',
+        },
+        artifactUrl: '/storage/x.md',
+      },
+    ],
+  };
+}
+
+const noop = (): void => undefined;
+
+function baseProps(node: StepNode | ArtifactNode, initialTab?: DrawerTab): NodeDetailDrawerProps {
+  return {
+    node,
+    graph: graph(),
+    run: runView(),
+    events: [],
+    runtimes: {
+      'step-1': { state: 'succeeded', attempt: 1, awaitingApproval: false, branchCandidates: [], usage: { durationMs: 12_400, tokens: 1234, estimatedCostUsdMicros: 30_000 } },
+      'art-1': { state: 'succeeded', attempt: 1, awaitingApproval: false, branchCandidates: [] },
+    },
+    streams: {},
+    skills: [skill],
+    skillOptions: [skillOption],
+    browserProfiles: [],
+    previews: {},
+    previewErrors: {},
+    ...(initialTab === undefined ? {} : { initialTab }),
+    onClose: noop,
+    onSelectNode: noop,
+    onPropose: noop,
+    onConverse: noop,
+    onOpenReview: noop,
+    onOpenLogin: noop,
+    onCreateProfile: noop,
+    onRerun: noop,
+    onSteer: noop,
+    onAbort: noop,
+    onLoadPreview: noop,
+    onReplaceArtifact: noop,
+    onRestoreArtifact: noop,
+    onUploadSourceAsset: async () => undefined,
+  };
+}
+
+function render(node: StepNode | ArtifactNode, initialTab?: DrawerTab): string {
+  return renderToStaticMarkup(<NodeDetailDrawer {...baseProps(node, initialTab)} />);
+}
+
+const step = (): StepNode => graph().nodes.find((n) => n.id === 'step-1') as StepNode;
+const lightStep = (): StepNode => graph().nodes.find((n) => n.id === 'step-2') as StepNode;
+const artifact = (): ArtifactNode => graph().nodes.find((n) => n.id === 'art-1') as ArtifactNode;
+const entry = (): ArtifactNode => graph().nodes.find((n) => n.id === 'entry') as ArtifactNode;
+
+describe('unified 400px drawer', () => {
+  it('renders a single 400px column with the three step tabs', () => {
+    const html = render(step());
+    expect(html).toContain('w-[400px]');
+    expect(html).toContain('概览与运行');
+    expect(html).toContain('设置与指令');
+    expect(html).toContain('执行记录');
+    expect(html).toContain('data-node-drawer="true"');
+  });
+
+  it('shows no run-budget inputs anywhere in the step drawer', () => {
+    const html = render(step(), 'settings');
+    expect(html).not.toContain('运行上限');
+    expect(html).not.toContain('maxTokens');
+    expect(html).not.toContain('步数');
+  });
+
+  it('shows human input/output pills for the real upstream and downstream nodes', () => {
+    const html = render(step());
+    expect(html).toContain('需求与素材入口');
+    expect(html).toContain('小红书首图文案');
+    // No English media list is spliced together as the design forbids.
+    expect(html).not.toContain('markdown、json');
+  });
+});
+
+describe('light step settings', () => {
+  it('exposes the builtin transforms in Chinese and never to_markdown', () => {
+    const html = render(lightStep(), 'settings');
+    expect(html).toContain('提取字段');
+    expect(html).toContain('合并输入');
+    expect(html).toContain('格式转换');
+    expect(html).not.toContain('to_markdown');
+    expect(html).not.toContain('extract_fields');
+  });
+});
+
+describe('skill step settings', () => {
+  it('offers an editable instruction and a skill switcher', () => {
+    const html = render(step(), 'settings');
+    expect(html).toContain('保存为本图定制指令');
+    expect(html).toContain('更换技能');
+    expect(html).toContain('步骤指令');
+  });
+
+  it('hides “发布为公共技能” for a public-skill step', () => {
+    const html = render(step(), 'settings');
+    expect(html).not.toContain('发布为公共技能');
+  });
+
+  it('shows “发布为公共技能” once the step owns a variant', () => {
+    const variantStep: StepNode = {
+      ...step(),
+      skillRef: {
+        skillId: 'xhs',
+        skillVersion: '1',
+        variant: { baseSkillId: 'xhs', baseSkillVersion: '1', variantId: 'v', skillMarkdown: '# custom', inputs: [], outputs: [] },
+      },
+    };
+    expect(render(variantStep, 'settings')).toContain('发布为公共技能');
+  });
+
+  it('renders the browser account picker with Chinese status labels', () => {
+    const props = baseProps(step(), 'settings');
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...props}
+        browserProfiles={[
+          { id: 'p1', profileKey: 'pk', displayName: '小红书主号', status: 'active', allowedDomains: ['xiaohongshu.com'], createdAt: '', updatedAt: '' } as never,
+        ]}
+      />,
+    );
+    expect(html).toContain('网站账号连接');
+    expect(html).toContain('已连接');
+  });
+});
+
+describe('artifact drawer', () => {
+  it('shows role badges, cache hit and the producing step’s “查看过程” link', () => {
+    const html = render(artifact());
+    expect(html).toContain('待拍板');
+    expect(html).toContain('最终交付物');
+    expect(html).toContain('缓存命中');
+    expect(html).toContain('由「小红书爆款图文改写」生成');
+    expect(html).toContain('查看过程');
+    expect(html).toContain('展开审校 / 编辑');
+    // The two live role switches.
+    expect(html).toContain('设成审批点（跑完先让我确认）');
+    expect(html).toContain('标成最终交付物');
+    // The four secondary actions are present.
+    for (const label of ['复制', '下载', '替换文件', '恢复 AI 原稿']) {
+      expect(html).toContain(label);
+    }
+  });
+});
+
+describe('entry drawer', () => {
+  it('keeps the textarea and every attachment in one place', () => {
+    const html = render(entry());
+    expect(html).toContain('<textarea');
+    expect(html).toContain('帮我写一篇冷萃咖啡种草文案');
+    expect(html).toContain('卖点清单.md');
+    expect(html).toContain('竞品截图.png');
+    expect(html).toContain('放大编辑');
+    expect(html).toContain('data-entry-attachments="true"');
+  });
+});
+
+describe('edge warning panel', () => {
+  function link(): BrokenLink {
+    const actions: LinkingAction[] = [
+      { kind: 'agent_adapt', label: 'Let the agent adapt', reason: 'r', edgeId: 'e1', nodeId: 'step-1' },
+      { kind: 'sync_neighbour_type', label: 'sync', reason: 'r', edgeId: 'e1', nodeId: 'step-1', dataType: { media: 'text', cardinality: 'single' } },
+      { kind: 'disconnect', label: 'disconnect', reason: 'r', edgeId: 'e1', nodeId: 'art-1' },
+      { kind: 'replace_skill', label: 'replace', reason: 'r', nodeId: 'step-1' },
+      { kind: 'escalate_tier', label: 'upgrade', reason: 'r', nodeId: 'step-1' },
+      { kind: 'insert_adapter', label: 'adapter', reason: 'r', nodeId: 'step-1' },
+    ];
+    return {
+      edgeId: 'e1',
+      slot: 'in',
+      artifactNodeId: 'art-1',
+      stepNodeId: 'step-1',
+      state: 'warning',
+      changedSide: 'artifact',
+      message: '上游输出的字段类型与这个产物不兼容',
+      actions,
+    };
+  }
+
+  it('keeps only the two real repairs and one real agent handoff', () => {
+    const html = renderToStaticMarkup(
+      <EdgeWarningPanel link={link()} onAction={noop} onAskAgent={noop} onClose={noop} />,
+    );
+    expect(html).toContain('同步改类型');
+    expect(html).toContain('断开');
+    expect(html).toContain('交给助手修复');
+    // The four dead buttons must be gone.
+    for (const dead of ['一键 Agent 适配', '换技能', '提升执行档位', '插入转换步骤']) {
+      expect(html).not.toContain(dead);
+    }
+  });
+});
+
+describe('node switching distinctness', () => {
+  it('renders each node with only its own title and body, never a neighbour’s', () => {
+    const a = { ...step(), id: 'step-a', label: '步骤甲' };
+    const b = { ...step(), id: 'step-b', label: '步骤乙' };
+    const htmlA = render(a);
+    const htmlB = render(b);
+    expect(htmlA).toContain('步骤甲');
+    expect(htmlA).not.toContain('步骤乙');
+    expect(htmlB).toContain('步骤乙');
+    expect(htmlB).not.toContain('步骤甲');
+  });
+
+  it('renders distinct markups for step, artifact and entry nodes', () => {
+    const stepHtml = render(step());
+    const artifactHtml = render(artifact());
+    const entryHtml = render(entry());
+    // Step: three tabs. Artifact: review button, no tabs. Entry: editable textarea.
+    expect(stepHtml).toContain('data-drawer-tabs="true"');
+    expect(artifactHtml).not.toContain('data-drawer-tabs="true"');
+    expect(artifactHtml).toContain('展开审校 / 编辑');
+    expect(entryHtml).toContain('data-entry-textarea="true"');
+  });
+});

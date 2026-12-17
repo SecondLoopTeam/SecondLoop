@@ -17,6 +17,8 @@ function harness(options: {
   events: CanvasStreamEvent[];
   decided: Array<{ nodeId: string; attempt: number }>;
   graphId?: string;
+  /** Run status; the route branches on it, so a fake that omits it hides whole paths. */
+  status?: string;
 }) {
   const deps = {
     config: {
@@ -29,7 +31,9 @@ function harness(options: {
       select: () => {
         const chain = {
           from: () => chain,
-          where: async () => [{ id: 'run-1', graphSnapshot: options.graph }],
+          where: async () => [
+            { id: 'run-1', graphSnapshot: options.graph, status: options.status ?? 'running' },
+          ],
         };
         return chain;
       },
@@ -85,6 +89,74 @@ function waiting(seq: number, nodeId: string, attempt = 1): CanvasStreamEvent {
   } as CanvasStreamEvent;
 }
 
+function browserLogin(
+  seq: number,
+  nodeId: string,
+  payload: Record<string, unknown>,
+  attempt = 1,
+): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId,
+    attempt,
+    seq,
+    kind: 'checkpoint_waiting',
+    payload: { checkpointKind: 'browser_login', ...payload },
+    ts: seq,
+  } as CanvasStreamEvent;
+}
+
+function artifactReady(seq: number, nodeId: string, attempt = 1): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId,
+    attempt,
+    seq,
+    kind: 'artifact_ready',
+    payload: { artifactId: `art-${nodeId}` },
+    ts: seq,
+  } as CanvasStreamEvent;
+}
+
+/** A step node plus the artifact it fills, wired with a `step_to_artifact` edge. */
+function stepGraph(stepId = 'step-1', artifactId = 'art-1'): GraphIR {
+  return {
+    graphId: 'graph-1',
+    version: 1,
+    nodes: [
+      {
+        id: stepId,
+        nodeType: 'step',
+        label: '研究步骤',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0' },
+        config: {},
+        inputs: [],
+        outputs: [],
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+      {
+        id: artifactId,
+        nodeType: 'artifact',
+        label: '报告',
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    ],
+    edges: [
+      {
+        id: 'e1',
+        source: stepId,
+        target: artifactId,
+        direction: 'step_to_artifact',
+        kind: 'data',
+        slot: 'report',
+      },
+    ],
+    blackboardSchemaVersion: 1,
+  } as unknown as GraphIR;
+}
+
 describe('GET /approvals/pending', () => {
   it('lists a node that stopped at a checkpoint and has no decision yet', async () => {
     const app = harness({
@@ -136,6 +208,151 @@ describe('GET /approvals/pending', () => {
       // cannot place: a stale or foreign event must not become a badge.
       graph: graphWith(['note']),
       events: [waiting(1, 'write-note')],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('lists a browser_login checkpoint on a step node with its drawer fields', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserLogin(1, 'step-1', {
+          browserSessionId: 'sess-1',
+          profileKey: 'github',
+          reason: '需要登录',
+          loginUrl: 'https://github.com/login',
+          currentUrl: 'https://github.com/settings',
+          stepLabel: '研究竞品',
+          profileDisplayName: 'GitHub 主账号',
+          waitTimeoutSec: 300,
+          deadlineAt: '2026-12-15T10:05:00.000Z',
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({
+      approvals: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          artifactNodeId: 'step-1',
+          checkpointKind: 'browser_login',
+          browserSessionId: 'sess-1',
+          profileKey: 'github',
+          reason: '需要登录',
+          loginUrl: 'https://github.com/login',
+          currentUrl: 'https://github.com/settings',
+          stepLabel: '研究竞品',
+          profileDisplayName: 'GitHub 主账号',
+          waitTimeoutSec: 300,
+          deadlineAt: '2026-12-15T10:05:00.000Z',
+        },
+      ],
+    });
+  });
+
+  it('drops a path-A browser_login checkpoint once the step fills its artifact', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [browserLogin(1, 'step-1', { browserSessionId: 'sess-1' }), artifactReady(2, 'art-1')],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('keeps a suspended (path-B) browser_login checkpoint even after a partial artifact', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserLogin(1, 'step-1', { browserSessionId: 'sess-1' }),
+        browserLogin(2, 'step-1', { browserSessionId: 'sess-1', suspended: true }),
+        artifactReady(3, 'art-1'),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ suspended?: boolean }> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]?.suspended).toBe(true);
+  });
+
+  it('drops a browser_login checkpoint once the operator records a resume', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [browserLogin(1, 'step-1', { browserSessionId: 'sess-1', suspended: true })],
+      decided: [{ nodeId: 'step-1', attempt: 1 }],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  /**
+   * Path B end to end: the online wait window elapsed, the container was released, and the
+   * Skill then failed the step because it could not read the page. The checkpoint has to stay
+   * visible on that failed run — otherwise the operator never sees the pending login and the
+   * only way forward is a manual re-run. Skipping every `failed` run up front did exactly
+   * that, and the fake rows here had no `status` column, which is why no test caught it.
+   */
+  it('keeps a suspended browser_login checkpoint on a failed run', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      status: 'failed',
+      events: [browserLogin(1, 'step-1', { browserSessionId: 'sess-1', suspended: true })],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ nodeId: string; suspended?: boolean }> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]?.nodeId).toBe('step-1');
+    expect(body.approvals[0]?.suspended).toBe(true);
+  });
+
+  it('keeps a suspended browser_login checkpoint on an aborted run', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      status: 'aborted',
+      events: [browserLogin(1, 'step-1', { browserSessionId: 'sess-1', suspended: true })],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: unknown[] };
+    expect(body.approvals).toHaveLength(1);
+  });
+
+  it('drops every ordinary checkpoint on a failed run', async () => {
+    const app = harness({
+      graph: graphWith(['note']),
+      status: 'failed',
+      events: [waiting(1, 'note')],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('drops an unsuspended browser_login checkpoint on a failed run', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      status: 'failed',
+      events: [browserLogin(1, 'step-1', { browserSessionId: 'sess-1' })],
       decided: [],
     });
 

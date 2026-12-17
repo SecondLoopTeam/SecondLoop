@@ -11,9 +11,15 @@ import {
   createSelfhostLlmGateway,
   createSelfhostRepository,
   createSelfhostSandbox,
+  createSelfhostBrowserProfileStore,
+  createSelfhostBrowserProvider,
+  createBrowserMcpGateway,
   storageUriFor,
+  type BrowserMcpGateway,
   type LocalStorage,
   type SandboxProxyTokenClaims,
+  type SelfhostBrowserProfileStore,
+  type SelfhostBrowserProvider,
   type SelfhostSandbox,
 } from '@secondloop/adapters-selfhost';
 import {
@@ -31,7 +37,7 @@ import type {
   RepositoryPort,
 } from '@secondloop/core';
 import { eq } from 'drizzle-orm';
-import { artifacts } from '@secondloop/db/schema';
+import { artifacts, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
 import { listSkills } from './skills.js';
 import { writeSkillPackageFromNode } from './skill-package.js';
@@ -62,6 +68,12 @@ export interface Dependencies {
   storage: LocalStorage;
   sandbox: SelfhostSandbox;
   llmGateway: LlmGatewayPort;
+  /** Encrypted browser login-state store. Absent only in unit tests that build deps by hand. */
+  browserProfileStore?: SelfhostBrowserProfileStore;
+  /** Browser session runtime. Absent only in unit tests that build deps by hand. */
+  browserProvider?: SelfhostBrowserProvider;
+  /** Zero-key Browser MCP gateway. Absent only in unit tests that build deps by hand. */
+  browserGateway?: BrowserMcpGateway;
   inngest: ReturnType<typeof createInngestClient>;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
@@ -186,6 +198,101 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       storage.getDownloadUrl(artifact.storageUri.slice('sl://local/'.length)),
   });
 
+  // --- Browser Use: encrypted login-state store, session runtime and the zero-key gateway ---
+  const browserProfileStore = createSelfhostBrowserProfileStore({
+    db,
+    signingSecret: config.signingSecret,
+  });
+  const browserProvider = createSelfhostBrowserProvider({
+    docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
+    image: config.browserImage,
+    signingSecret: config.signingSecret,
+    maxConcurrency: config.browserMaxConcurrency,
+    ...(config.browserNetwork === '' ? {} : { network: config.browserNetwork }),
+    db,
+  });
+  // Reap browser containers a previous crash left behind (they carry the browser-session
+  // label). Best effort: a missing image or an unreachable daemon must not block boot.
+  await browserProvider.reapOrphans().catch(() => 0);
+  const browserGateway = createBrowserMcpGateway({
+    provider: browserProvider,
+    signingSecret: config.signingSecret,
+    profileStore: browserProfileStore,
+    // Keep the gateway's wait window in step with the value the canvas is told about, so the
+    // drawer's countdown reaches zero exactly when the container is released.
+    humanLoginWaitMs: config.browserHumanLoginWaitSec * 1000,
+    onCheckpointWaiting: async (checkpoint) => {
+      // Publish a real canvas `checkpoint_waiting` event so the top-bar badge and the step
+      // card learn about the login wall without polling. The event is kept per-run in the
+      // log, which is what makes the pending aggregation and a refreshed page consistent.
+      // Published against the *step* node (not its artifact) so the step card is the one that
+      // shows "需要登录验证" — the artifact does not exist yet on a login wall.
+      try {
+        const runRows = await db
+          .select({ graphSnapshot: runs.graphSnapshot })
+          .from(runs)
+          .where(eq(runs.id, checkpoint.runId))
+          .limit(1);
+        const graph = runRows[0]?.graphSnapshot as GraphIR | undefined;
+        const stepNodeId = checkpoint.nodeId;
+        const stepExists = graph?.nodes.some((node) => node.id === stepNodeId) ?? false;
+        if (!stepExists) return;
+
+        let loginUrl: string | undefined;
+        let profileDisplayName: string | undefined;
+        if (checkpoint.profileKey !== undefined) {
+          const profile = await browserProfileStore
+            .getProfile(config.workspaceId, config.actorId, checkpoint.profileKey)
+            .catch(() => null);
+          loginUrl = profile?.startUrl;
+          profileDisplayName = profile?.displayName;
+        }
+
+        // The step's label is what the login drawer's heading shows; the step node always
+        // exists because this handler bails above when it does not.
+        const stepNode = graph?.nodes.find((node) => node.id === stepNodeId);
+        const stepLabel = stepNode?.label;
+
+        // The wait window and its deadline. A suspended re-publish happens *after* the window
+        // elapsed, so its deadline is not meaningful; only the initial (path A) publish
+        // carries a live countdown.
+        const waitTimeoutSec = config.browserHumanLoginWaitSec;
+        const deadlineAt = new Date(Date.now() + waitTimeoutSec * 1000).toISOString();
+
+        // The interpreter owns its own in-run seq counter and is suspended inside the sandbox
+        // wait while this fires, so publish at max+1 the same way the abort routes do; the
+        // resumed run-function replay reads a fresh max before it emits again.
+        const priorEvents = await eventBus.replayAfterSeq(checkpoint.runId, 0);
+        const seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
+        await eventBus.publish(checkpoint.runId, {
+          runId: checkpoint.runId,
+          nodeId: stepNodeId,
+          attempt: checkpoint.attempt,
+          seq,
+          ts: Date.now(),
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            browserSessionId: checkpoint.browserSessionId,
+            ...(checkpoint.profileKey === undefined ? {} : { profileKey: checkpoint.profileKey }),
+            reason: checkpoint.reason,
+            ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
+            ...(loginUrl === undefined ? {} : { loginUrl }),
+            ...(stepLabel === undefined ? {} : { stepLabel }),
+            ...(profileDisplayName === undefined ? {} : { profileDisplayName }),
+            ...(checkpoint.suspended === true
+              ? { suspended: true }
+              : { waitTimeoutSec, deadlineAt }),
+          },
+        });
+      } catch (error) {
+        // A checkpoint publish must never break the tool call; a missed badge is recoverable
+        // by reopening the run, a thrown login tool is not.
+        console.error('[browser] failed to publish checkpoint_waiting', error);
+      }
+    },
+  });
+
   const inngest = createInngestClient(config.inngest);
   const durableRunner = createSelfhostDurableRunner({ db, inngest });
 
@@ -281,10 +388,15 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     storage,
     sandbox,
     llmGateway,
+    browserProfileStore,
+    browserProvider,
+    browserGateway,
     inngest,
     durableRunner,
     auth,
     close: async () => {
+      await browserGateway.cleanup().catch(() => undefined);
+      await browserProvider.dispose().catch(() => undefined);
       await sandbox.cleanup();
       await database.close();
     },

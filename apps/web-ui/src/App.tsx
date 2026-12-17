@@ -5,25 +5,25 @@ import type {
   ApprovalDecision,
   ArtifactPreviewResponse,
   BlackboardSnapshot,
+  BrowserProfileSummary,
   CanvasPositions,
   DataTypeSpec,
   DeliverableEntry,
   GraphIR,
   GraphMutation,
   MutateWorkbenchResponse,
+  PendingApproval,
   ProviderRole,
   RunHistoryEntry,
   RunSummary,
   RunView,
   SettingsResponse,
-  SkillDetailResponse,
   SkillSummary,
-  StepNode,
   TypeDiagnostic,
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
-import { canRun, validateTypes } from '@secondloop/core';
+import { canRun, sourceInputAttachments, validateTypes } from '@secondloop/core';
 import {
   ApiRequestError,
   Canvas,
@@ -69,9 +69,9 @@ import {
   deleteWorkflow,
   getArtifactPreview,
   getSettings,
-  getSkill,
   getWorkbench,
   listDeliverables,
+  listBrowserProfiles,
   listPendingApprovals,
   listRuns,
   listSkills,
@@ -101,10 +101,10 @@ import { LinkingRepairOverlay } from './shell/DiffAndDraft.js';
 import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
 import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
-import { planStepEdit } from '@secondloop/ui-canvas';
-import { StepInspector } from './shell/StepInspector.js';
-import { SkillDrawer } from './shell/SkillDrawer.js';
+import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
+import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
+import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunGateDialog } from './shell/RunGateDialog.js';
@@ -113,7 +113,6 @@ import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
 import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
-import { TracePanel } from './TracePanel.js';
 import { useRunView } from './useRunView.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import {
@@ -127,6 +126,41 @@ import {
   previewCacheReducer,
   previewFailureMessage,
 } from './preview-cache.js';
+
+/**
+ * PUT bytes to a signed upload target, failing loudly on a rejected upload.
+ *
+ * `fetch` only rejects on a transport failure; a 413 (too large), 415 (wrong type) or 403
+ * (expired signature) resolves with `ok === false`. Without this check the caller went on to
+ * persist a `storageUri` that was never written, leaving a broken artifact nobody could
+ * preview or run. The error is mapped to a clear Chinese message so the operator knows what
+ * to do rather than seeing a raw status code.
+ */
+async function uploadStorageBytes(
+  target: string,
+  body: BodyInit,
+  contentType: string,
+): Promise<void> {
+  const response = await fetch(target, {
+    method: 'PUT',
+    headers: { 'content-type': contentType },
+    body,
+  });
+  if (response.ok) return;
+  const detail = await response.text().catch(() => '');
+  if (response.status === 413) {
+    throw new Error('文件过大，超过上传大小上限（最大 64MB），请压缩后重试');
+  }
+  if (response.status === 415) {
+    throw new Error('文件类型不受支持（HTTP 415），请更换文件后重试');
+  }
+  if (response.status === 403) {
+    throw new Error('上传凭证已过期或无效（HTTP 403），请重试');
+  }
+  throw new Error(
+    `上传失败（HTTP ${String(response.status)}）${detail.trim() === '' ? '' : `：${detail.trim().slice(0, 120)}`}`,
+  );
+}
 
 /**
  * The workbench shell.
@@ -201,8 +235,13 @@ export function App() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [agentNodeId, setAgentNodeId] = useState<string | null>(null);
-  const [traceNodeId, setTraceNodeId] = useState<string | null>(null);
+  /** Which tab a freshly mounted node drawer should open on; `null` means its default. */
+  const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
+  /**
+   * A one-shot instruction to pre-fill the workflow agent's composer, used by the edge
+   * warning's "交给助手修复". `nonce` forces a re-seed when the same text is sent twice.
+   */
+  const [agentSeed, setAgentSeed] = useState<{ text: string; nonce: number } | null>(null);
   const [previewCache, dispatchPreviewCache] = useReducer(
     previewCacheReducer,
     emptyPreviewCache,
@@ -296,12 +335,19 @@ export function App() {
   const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
   const [runCursor, setRunCursor] = useState<string | null>(null);
 
-  const [pendingApprovals, setPendingApprovals] = useState<
-    Array<{ runId: string; nodeId: string; artifactNodeId: string }>
-  >([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+
+  /** Browser login profiles, shared by the settings tab and the step's profile picker. */
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileSummary[]>([]);
+  /** The login drawer's target, when a `browser_login` checkpoint is being answered. */
+  const [loginDrawer, setLoginDrawer] = useState<PendingApproval | null>(null);
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Which settings tab a caller asked for; cleared when the dialog closes. */
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'accounts' | undefined>(
+    undefined,
+  );
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [testState, setTestState] = useState<
@@ -331,12 +377,6 @@ export function App() {
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
   const [deliverablesOpen, setDeliverablesOpen] = useState(false);
   const [deliverables, setDeliverables] = useState<DeliverableEntry[]>([]);
-  const [skillDrawer, setSkillDrawer] = useState<{ skillId: string; nodeId: string | null } | null>(
-    null,
-  );
-  const [skillDetail, setSkillDetail] = useState<SkillDetailResponse | null>(null);
-  const [skillDetailLoading, setSkillDetailLoading] = useState(false);
-  const [skillDetailError, setSkillDetailError] = useState<string | null>(null);
 
   /**
    * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
@@ -382,7 +422,10 @@ export function App() {
 
   const stream = useRunStream(selectedRunId, { token: operatorToken() });
   const { run: fetchedRun, refresh: refreshRun } = useRunView(selectedRunId, stream.events);
-  const streams = useMemo(() => deriveNodeStreams(stream.events), [stream.events]);
+  const streams = useMemo(
+    () => deriveNodeStreams(stream.events, workbench.graph ?? undefined),
+    [stream.events, workbench.graph],
+  );
 
   // The draft's revision seeds the preview machine once, on load. Seeding it on every
   // render would reset an open preview the moment anything else changed.
@@ -438,6 +481,22 @@ export function App() {
       active = false;
     };
   }, []);
+
+  // Browser login profiles are small and shared by the settings tab and the step drawer's
+  // profile picker, so they are loaded once and re-read after any create/login/delete.
+  const reloadBrowserProfiles = useCallback(async () => {
+    try {
+      const result = await listBrowserProfiles();
+      setBrowserProfiles(result.profiles);
+    } catch {
+      // A missing browser capability (503) or a transient failure just leaves the list empty;
+      // the settings tab still explains what to do, and a run does not depend on this list.
+      setBrowserProfiles([]);
+    }
+  }, []);
+  useEffect(() => {
+    void reloadBrowserProfiles();
+  }, [reloadBrowserProfiles]);
 
   // Follow the newest run, but never override a selection made by hand.
   useEffect(() => {
@@ -567,38 +626,14 @@ export function App() {
     };
   }, [deliverablesKey, selectedRunId]);
 
-  // The skill drawer's body is fetched on open, not with the palette: the palette is loaded
-  // on every page and the bodies are large.
-  useEffect(() => {
-    if (skillDrawer === null) {
-      setSkillDetail(null);
-      setSkillDetailError(null);
-      return;
-    }
-    let active = true;
-    setSkillDetailLoading(true);
-    setSkillDetailError(null);
-    getSkill(skillDrawer.skillId)
-      .then((detail) => {
-        if (active) setSkillDetail(detail);
-      })
-      .catch((cause: unknown) => {
-        if (active) setSkillDetailError(messageOf(cause));
-      })
-      .finally(() => {
-        if (active) setSkillDetailLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [skillDrawer]);
-
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;
   // A `RunView` fetched for the previous selection stays in state until the next fetch
   // resolves. Acting on it would post decisions to the run the operator just left.
   const run = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
   const runId = run?.runId ?? null;
+  /** Per-node run state, shared by the drawer's status pills and the step overview. */
+  const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
 
   /**
    * The run state and fork counts the size estimate reads, keyed by node id.
@@ -1317,7 +1352,7 @@ export function App() {
       chooseGraphId(graphId);
       setSelectedRunId(null);
       setSelectedNodeId(null);
-      setTraceNodeId(null);
+      setDrawerTab(null);
       try {
         // Reset the preview machine to the freshly loaded draft. Without this, switching to
         // another workflow left `preview.revision` at the old graph's number, so the next
@@ -1336,7 +1371,7 @@ export function App() {
       setShellError(null);
       setSelectedRunId(null);
       setSelectedNodeId(null);
-      setTraceNodeId(null);
+      setDrawerTab(null);
     },
     [],
   );
@@ -1501,15 +1536,9 @@ export function App() {
   const handleUploadReference = useCallback(
     async (file: File) => {
       try {
-        const target = await createUploadTarget({
-          fileName: file.name,
-          contentType: file.type === '' ? 'application/octet-stream' : file.type,
-        });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
-          body: file,
-        });
+        const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+        const target = await createUploadTarget({ fileName: file.name, contentType });
+        await uploadStorageBytes(target.uploadUrl, file, contentType);
         const base: BlackboardSnapshot = blackboard ?? {
           entries: {},
           assetUris: {},
@@ -1638,21 +1667,18 @@ export function App() {
   const handleReplaceArtifact = useCallback(
     (nodeId: string, file: File): Promise<void> => {
       const write = (async () => {
-      const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
+      const artifact = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact;
+      const artifactId = artifact?.artifactId;
       if (artifactId === undefined) return;
       try {
-        const target = await createUploadTarget({
-          fileName: file.name,
-          contentType: file.type === '' ? 'application/octet-stream' : file.type,
-        });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': file.type === '' ? 'application/octet-stream' : file.type },
-          body: file,
-        });
+        const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+        const target = await createUploadTarget({ fileName: file.name, contentType });
+        await uploadStorageBytes(target.uploadUrl, file, contentType);
         await saveArtifactVersion(artifactId, {
           storageUri: target.storageUri,
-          type: 'image',
+          // Preserve the artifact's media kind: replacing a PDF must not turn it into an
+          // image row, or the card and downstream step read the wrong type.
+          type: artifact?.type ?? 'image',
           summary: file.name,
           sizeBytes: file.size,
           mimeType: file.type === '' ? 'application/octet-stream' : file.type,
@@ -1729,24 +1755,31 @@ export function App() {
       if (text === undefined) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return Promise.resolve();
+      // Save in the artifact's own media kind: a JSON body must go back as `json`/`.json`, a
+      // plain text body as `text`/`.txt`, and only markdown as `markdown`/`.md`. Hardcoding
+      // markdown turned every edited JSON or text artifact into a markdown row.
+      const foundNode = graph?.nodes.find((candidate) => candidate.id === nodeId);
+      const media = foundNode !== undefined && foundNode.nodeType === 'artifact' ? foundNode.dataType.media : undefined;
+      const spec =
+        media === 'json'
+          ? { fileName: `${nodeId}.json`, contentType: 'application/json', type: 'json' as const }
+          : media === 'text'
+            ? { fileName: `${nodeId}.txt`, contentType: 'text/plain', type: 'text' as const }
+            : { fileName: `${nodeId}.md`, contentType: 'text/markdown', type: 'markdown' as const };
       const write = (async () => {
       try {
         const bytes = new TextEncoder().encode(text);
         const target = await createUploadTarget({
-          fileName: `${nodeId}.md`,
-          contentType: 'text/markdown',
+          fileName: spec.fileName,
+          contentType: spec.contentType,
         });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': 'text/markdown' },
-          body: bytes,
-        });
+        await uploadStorageBytes(target.uploadUrl, bytes, spec.contentType);
         await saveArtifactVersion(artifactId, {
           storageUri: target.storageUri,
-          type: 'markdown',
+          type: spec.type,
           summary: text.split('\n')[0]?.slice(0, 80) ?? '',
           sizeBytes: bytes.byteLength,
-          mimeType: 'text/markdown',
+          mimeType: spec.contentType,
         });
         delete textDrafts.current[nodeId];
         delete previewReqSeqRef.current[nodeId];
@@ -1762,7 +1795,7 @@ export function App() {
       });
       return write;
     },
-    [handleLoadPreview, reportError, run],
+    [graph, handleLoadPreview, reportError, run],
   );
 
   const openReview = useCallback(
@@ -1802,7 +1835,84 @@ export function App() {
     if (next === undefined) return;
     if (next.runId !== selectedRunId) setSelectedRunId(next.runId);
     setSelectedNodeId(next.artifactNodeId);
+    // A browser-login checkpoint is answered by the drawer, not the review modal.
+    if (next.checkpointKind === 'browser_login') setLoginDrawer(next);
   }, [pendingApprovals, selectedRunId]);
+
+  /** Open the login drawer for a step card that shows the "需要登录验证" prompt. */
+  /**
+   * Stable `onClose` callbacks for the dialogs that register an Escape scope.
+   *
+   * Passing an inline arrow made the reference change on every parent render — and this
+   * component re-renders every five seconds while a run is open (the runs poll). A dialog whose
+   * Escape effect depended on `onClose` re-ran, popped and re-pushed its scope, and ended up
+   * above the Live View modal nested inside it; one Escape then closed the whole settings
+   * dialog instead of just the login window. The callbacks are therefore memoised, and the
+   * dialogs also pin their effect to mount-only, so either fix alone would be enough.
+   */
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    setSettingsInitialTab(undefined);
+  }, []);
+
+  const closeLoginDrawer = useCallback(() => {
+    setLoginDrawer(null);
+  }, []);
+
+  const openLoginForNode = useCallback(
+    (nodeId: string) => {
+      const candidates = pendingApprovals.filter(
+        (entry) => entry.nodeId === nodeId && entry.checkpointKind === 'browser_login',
+      );
+      // The same step can be parked in several runs at once; the card the operator clicked
+      // belongs to the run on screen, so prefer that one instead of an arbitrary older run.
+      const match =
+        candidates.find((entry) => entry.runId === selectedRunId) ?? candidates[0];
+      if (match === undefined) {
+        setShellError('该登录断点已结束或尚未同步，请稍后在待办中重试');
+        return;
+      }
+      setLoginDrawer(match);
+    },
+    [pendingApprovals, selectedRunId],
+  );
+
+  /** Re-read the pending-approval badge after a checkpoint is resolved elsewhere (abort/login). */
+  const refreshPendingApprovals = useCallback(async () => {
+    try {
+      const pending = await listPendingApprovals(activeGraphId ?? undefined);
+      setPendingApprovals(pending.approvals);
+    } catch {
+      // A transient poll failure is not worth a toast; the poll retries on its own.
+    }
+  }, [activeGraphId]);
+
+  /**
+   * Close the login drawer once its checkpoint leaves the pending list.
+   *
+   * The checkpoint can be resolved elsewhere: the operator finishes the login, the wait times
+   * out, or the whole run ends. The drawer must not linger over a step that no longer needs a
+   * login. The `seen` ref keeps it from closing during the gap before the first pending poll
+   * for a drawer that was just opened lands.
+   */
+  const loginDrawerSeenRef = useRef(false);
+  useEffect(() => {
+    if (loginDrawer === null) {
+      loginDrawerSeenRef.current = false;
+      return;
+    }
+    const present = pendingApprovals.some(
+      (entry) =>
+        entry.runId === loginDrawer.runId &&
+        entry.nodeId === loginDrawer.nodeId &&
+        entry.checkpointKind === 'browser_login',
+    );
+    if (present) {
+      loginDrawerSeenRef.current = true;
+      return;
+    }
+    if (loginDrawerSeenRef.current) setLoginDrawer(null);
+  }, [pendingApprovals, loginDrawer]);
 
   const loadMoreRuns = useCallback(async () => {
     if (runCursor === null) return;
@@ -1819,35 +1929,53 @@ export function App() {
   }, [activeGraphId, reportError, runCursor]);
 
   const handleEditSourceInput = useCallback(
-    (nodeId: string, input: { value?: unknown; assetUri?: string }) => {
+    (nodeId: string, input: { value?: unknown; attachments?: { assetUri: string; name?: string; mimeType?: string; sizeBytes?: number }[] }) => {
       void propose([{ kind: 'setSourceInput', nodeId, ...input }], `entry ${nodeId}`);
     },
     [propose],
   );
 
   /**
-   * Store a dragged file as an entry's input.
+   * Upload one or more files and add them to an entry in a single graph edit.
    *
-   * The bytes go through the same signed upload target a replaced artifact uses, and only
-   * the resulting `sl://` URI is written to the node — the graph must stay small enough to
-   * hash and diff, so it never carries content.
+   * A multi-select or multi-file drop used to call `propose` once per file, each with the
+   * same stale `baseRevision` — every save after the first lost the 409 race. Upload every
+   * byte first, collect the full metadata (name, MIME, size) so the drawer lists real file
+   * names, then merge all of them into one `setSourceInput` submit. Bytes still never enter
+   * the graph: only the resulting `sl://` URIs are recorded.
    */
   const handleUploadSourceAsset = useCallback(
-    async (nodeId: string, file: File) => {
-      const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+    async (nodeId: string, files: File[]) => {
       try {
-        const target = await createUploadTarget({ fileName: file.name, contentType });
-        await fetch(target.uploadUrl, {
-          method: 'PUT',
-          headers: { 'content-type': contentType },
-          body: file,
-        });
-        await propose([{ kind: 'setSourceInput', nodeId, assetUri: target.storageUri }], `entry ${nodeId}`);
+        const uploaded: { assetUri: string; name: string; mimeType: string; sizeBytes: number }[] = [];
+        for (const file of files) {
+          const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+          const target = await createUploadTarget({ fileName: file.name, contentType });
+          await uploadStorageBytes(target.uploadUrl, file, contentType);
+          uploaded.push({
+            assetUri: target.storageUri,
+            name: file.name,
+            mimeType: contentType,
+            sizeBytes: file.size,
+          });
+        }
+        if (uploaded.length === 0) return;
+        const node = graph?.nodes.find((candidate) => candidate.id === nodeId);
+        const existing =
+          node !== undefined && node.nodeType === 'artifact'
+            ? sourceInputAttachments(node.sourceInput)
+            : [];
+        const byUri = new Map(existing.map((attachment) => [attachment.assetUri, attachment]));
+        for (const attachment of uploaded) byUri.set(attachment.assetUri, attachment);
+        await propose(
+          [{ kind: 'setSourceInput', nodeId, attachments: [...byUri.values()] }],
+          `entry ${nodeId}`,
+        );
       } catch (cause) {
         reportError(cause);
       }
     },
-    [propose, reportError],
+    [graph, propose, reportError],
   );
 
   const handleEditArtifactType = useCallback(
@@ -1860,17 +1988,24 @@ export function App() {
   const handleLinkingAction = useCallback(
     (action: LinkingAction) => {
       const mutation = linkingMutation(action);
-      if (mutation !== null) {
-        void propose([mutation], action.label);
-        return;
-      }
-      // Everything else needs a proposal the agent makes: a hand-built mutation for a
-      // skill swap or an inserted adapter would be guessing at a contract. Opening the
-      // node-scoped panel is the honest handoff.
-      setAgentNodeId(action.nodeId);
+      if (mutation === null) return;
+      void propose([mutation], action.label);
     },
     [propose],
   );
+
+  /**
+   * Hand a broken edge to the workflow agent as a pre-filled repair instruction.
+   *
+   * This replaces the four dead "repair" buttons that only closed the panel: the operator
+   * lands in the conversation with a concrete Chinese sentence to send, and every visible
+   * button on the warning now does something.
+   */
+  const handleAskAgent = useCallback((instruction: string) => {
+    setSelectedNodeId(null);
+    setAgentPanelOpen(true);
+    setAgentSeed({ text: instruction, nonce: Date.now() });
+  }, []);
 
   const submitAgent = useCallback(
     async (
@@ -1952,18 +2087,12 @@ export function App() {
 
   const previewDiagnostics = preview.preview?.diagnostics ?? [];
 
-  const agentNode =
-    graph === null || agentNodeId === null
-      ? undefined
-      : graph.nodes.find((node) => node.id === agentNodeId);
-
   /**
-   * The step whose source the side panel describes.
+   * The node the unified right-hand drawer describes.
    *
-   * Keyed on the selection, not on `agentNodeId`: "what am I running here, and may I change
-   * it?" is a question about the card the operator has picked, and it has to be answerable
-   * before they have opened any dialog. The agent panel is keyed separately because opening
-   * it is an explicit act.
+   * Any selected node — a step, an intermediate artifact, a decision point, a deliverable or
+   * an entry — is described by the same 400px drawer. `key={node.id}` at the call site makes
+   * every local form state reset when the selection changes.
    */
   const selectedNode =
     graph === null || selectedNodeId === null
@@ -2011,14 +2140,6 @@ export function App() {
   const workflowName =
     workflows.find((workflow) => workflow.graphId === activeGraphId)?.name ??
     '未命名工作流';
-
-  /** The step the inspector describes: a selected step card, and only a step. */
-  const selectedStep: StepNode | undefined =
-    graph === null || selectedNodeId === null
-      ? undefined
-      : (graph.nodes.find(
-          (node): node is StepNode => node.id === selectedNodeId && node.nodeType === 'step',
-        ) ?? undefined);
 
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
@@ -2164,7 +2285,8 @@ export function App() {
         }
         warnings={warnings.length}
         errors={errors.length}
-        pendingApprovals={pendingApprovals.length}
+        pendingApprovals={pendingApprovals.filter((entry) => entry.checkpointKind !== 'browser_login').length}
+        pendingLogins={pendingApprovals.filter((entry) => entry.checkpointKind === 'browser_login').length}
         deliverableCount={deliverables.length}
         canRun={runAllowed}
         isRunning={run?.status === 'running' || starting}
@@ -2209,7 +2331,7 @@ export function App() {
 
         <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
           {workflowMenuOpen ? (
-            <div className="absolute left-3 top-3 z-[60]">
+            <div className="absolute left-3 top-14 z-[60]">
               <WorkflowMenu
                 workflows={workflows}
                 activeGraphId={activeGraphId}
@@ -2236,7 +2358,7 @@ export function App() {
                   setRunMenuOpen(false);
                   setSelectedRunId(runId);
                   setSelectedNodeId(null);
-                  setTraceNodeId(null);
+                  setDrawerTab(null);
                 }}
                 onLoadMore={() => void loadMoreRuns()}
                 hasMore={runCursor !== null}
@@ -2334,10 +2456,11 @@ export function App() {
                 skills={skillOptions(skills)}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
+                  setDrawerTab(null);
                   // A single-node notice belongs to the node it was produced for.
                   setAgentNotice(null);
                   setAgentError(null);
-                  // The inspector docks on the same right edge as the agent panel; opening
+                  // The drawer docks on the same right edge as the agent panel; opening
                   // one must not leave the other showing underneath it.
                   if (nodeId !== null) setAgentPanelOpen(false);
                 }}
@@ -2349,9 +2472,18 @@ export function App() {
                   )
                 }
                 onDecision={handleCardDecision}
-                onOpenTrace={setTraceNodeId}
-                onOpenAgent={setAgentNodeId}
+                onOpenTrace={(nodeId) => {
+                  // The trace now lives in the step drawer's "执行记录" tab.
+                  setSelectedNodeId(nodeId);
+                  setDrawerTab('history');
+                  setAgentPanelOpen(false);
+                }}
+                onOpenAgent={() => {
+                  setSelectedNodeId(null);
+                  setAgentPanelOpen(true);
+                }}
                 onOpenReview={openReview}
+                onOpenLogin={openLoginForNode}
                 onEditArtifactType={handleEditArtifactType}
                 onEditSourceInput={handleEditSourceInput}
                 onUploadSourceAsset={handleUploadSourceAsset}
@@ -2377,6 +2509,10 @@ export function App() {
                       // The panel closes on any choice: a hand-built mutation reloads the
                       // graph (so the warning is gone) and an agent handoff opens the
                       // node panel, which the overlay would otherwise cover.
+                      setEdgeWarningNodeId(null);
+                    }}
+                    onAskAgent={(instruction) => {
+                      handleAskAgent(instruction);
                       setEdgeWarningNodeId(null);
                     }}
                     onClose={() => setEdgeWarningNodeId(null)}
@@ -2431,65 +2567,63 @@ export function App() {
           hasOpenPreview={preview.preview !== null}
           onPreviewProposal={(mutations, summary) => void propose(mutations, summary)}
           onApplyProposal={applyProposalDirect}
+          seedInstruction={agentSeed?.text}
+          seedNonce={agentSeed?.nonce}
         />
 
-        {selectedStep === undefined ? null : (
-          <StepInspector
-            node={selectedStep}
-            skills={skillOptions(skills)}
+        {selectedNode === undefined ? null : (
+          <NodeDetailDrawer
+            key={selectedNode.id}
+            node={selectedNode}
+            graph={graph}
+            run={run}
+            events={stream.events}
+            runtimes={runtimes}
+            streams={streams}
+            skills={skills}
+            skillOptions={skillOptions(skills)}
+            browserProfiles={browserProfiles}
+            previews={previews}
+            previewErrors={previewErrors}
+            initialTab={drawerTab ?? undefined}
             busy={agentPending}
             error={agentError}
             notice={agentNotice}
-            runtimeAvailable={run?.status === 'running'}
             onClose={() => setSelectedNodeId(null)}
+            onSelectNode={(nodeId, tab) => {
+              setSelectedNodeId(nodeId);
+              setDrawerTab(tab ?? null);
+              setAgentPanelOpen(false);
+            }}
             onPropose={(mutations, label) => void propose(mutations, label)}
-            onOpenDetail={() => setSkillDrawer({ skillId: selectedStep.skillRef?.skillId ?? selectedStep.id, nodeId: selectedStep.id })}
-            onConverse={(instruction, mode) =>
+            onConverse={(instruction, mode) => {
+              const nodeId = selectedNode.id;
               void submitAgent(
                 mode === 'runtime' && selectedRunId !== null
-                  ? { kind: 'node', nodeId: selectedStep.id, mode: 'runtime', runId: selectedRunId }
-                  : { kind: 'node', nodeId: selectedStep.id, mode: 'design' },
+                  ? { kind: 'node', nodeId, mode: 'runtime', runId: selectedRunId }
+                  : { kind: 'node', nodeId, mode: 'design' },
                 instruction,
                 mode,
+              );
+            }}
+            onOpenReview={openReview}
+            onOpenLogin={openLoginForNode}
+            onCreateProfile={() => {
+              // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
+              setSettingsInitialTab('accounts');
+              setSettingsOpen(true);
+            }}
+            onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
+            onSteer={(nodeId, instruction) =>
+              void withNode(nodeId, (targetRunId, targetNodeId) =>
+                steerNode(targetRunId, targetNodeId, { instruction }),
               )
             }
-          />
-        )}
-
-        {skillDrawer === null ? null : (
-          <SkillDrawer
-            skillId={skillDrawer.skillId}
-            summary={skills.find((entry) => entry.name === skillDrawer.skillId)}
-            detail={skillDetail}
-            loading={skillDetailLoading}
-            error={skillDetailError}
-            fromNodeLabel={
-              skillDrawer.nodeId === null
-                ? null
-                : (graph.nodes.find((node) => node.id === skillDrawer.nodeId)?.label ?? null)
-            }
-            // The trace belongs to the node the drawer was opened from, and the run is
-            // whichever one the canvas is showing. Both are null for a palette entry that
-            // is not on the canvas, which the drawer renders as "not run yet".
-            traceNodeId={skillDrawer.nodeId}
-            runId={run?.runId ?? null}
-            onClose={() => setSkillDrawer(null)}
-            onForkVariant={() => {
-              // Deriving is a write, so it goes through the same preview-then-apply path as
-              // every other edit. Closing the drawer alone made this button a no-op: the
-              // step kept pointing at the public skill, no variant was created, and the
-              // instruction the operator came here to change was never theirs to change.
-              const node = graph.nodes.find((candidate) => candidate.id === skillDrawer.nodeId);
-              if (node === undefined || node.nodeType !== 'step') return;
-              const plan = planStepEdit({
-                node,
-                draft: { skillMarkdown: skillDetail?.body ?? undefined },
-                declaredKeys: [],
-              });
-              if (plan.mutations.length === 0) return;
-              setSkillDrawer(null);
-              void propose(plan.mutations, `派生变体 ${node.label}`);
-            }}
+            onAbort={(nodeId) => void withNode(nodeId, abortNode)}
+            onLoadPreview={(nodeId) => handleLoadPreview(nodeId)}
+            onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
+            onRestoreArtifact={(nodeId) => void handleRestoreArtifact(nodeId)}
+            onUploadSourceAsset={handleUploadSourceAsset}
           />
         )}
       </div>
@@ -2503,12 +2637,58 @@ export function App() {
           onSaveAll={(drafts) => void handleSaveAllSettings(drafts)}
           onTest={(role, draft) => void handleTestSettings(role, draft)}
           testState={testState}
-          onClose={() => setSettingsOpen(false)}
+          onClose={closeSettings}
           firstRun={!settings.ready.agent}
           busy={settingsBusy}
           error={settingsError}
+          browserProfiles={browserProfiles}
+          onReloadBrowserProfiles={reloadBrowserProfiles}
+          {...(settingsInitialTab === undefined ? {} : { initialTab: settingsInitialTab })}
         />
       ) : null}
+
+      {loginDrawer === null ? null : (
+        <BrowserLoginDrawer
+          runId={loginDrawer.runId}
+          nodeId={loginDrawer.nodeId}
+          attempt={loginDrawer.attempt}
+          {...(loginDrawer.browserSessionId === undefined
+            ? {}
+            : { browserSessionId: loginDrawer.browserSessionId })}
+          {...(loginDrawer.profileKey === undefined ? {} : { profileKey: loginDrawer.profileKey })}
+          {...(loginDrawer.reason === undefined ? {} : { reason: loginDrawer.reason })}
+          {...(loginDrawer.loginUrl === undefined ? {} : { loginUrl: loginDrawer.loginUrl })}
+          {...(loginDrawer.currentUrl === undefined ? {} : { currentUrl: loginDrawer.currentUrl })}
+          {...(loginDrawer.stepLabel === undefined ? {} : { stepLabel: loginDrawer.stepLabel })}
+          {...(loginDrawer.profileDisplayName === undefined
+            ? {}
+            : { profileDisplayName: loginDrawer.profileDisplayName })}
+          {...(loginDrawer.waitTimeoutSec === undefined
+            ? {}
+            : { waitTimeoutSec: loginDrawer.waitTimeoutSec })}
+          {...(loginDrawer.deadlineAt === undefined ? {} : { deadlineAt: loginDrawer.deadlineAt })}
+          {...(loginDrawer.suspended === true ? { suspended: true } : {})}
+          onClose={closeLoginDrawer}
+          onInPlaceResumed={() => refreshRun()}
+          onAborted={() => {
+            void refreshRun();
+            void refreshPendingApprovals();
+            void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
+              .then((page) => setRuns(page.runs))
+              .catch(() => undefined);
+          }}
+          onResumed={(newRunId) => {
+            // Path B re-ran the step into a *new* run; jump the shell onto it so the operator
+            // sees the rerun progress instead of being left on the finished old run.
+            setSelectedRunId(newRunId);
+            void reloadBrowserProfiles();
+            void refreshPendingApprovals();
+            void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
+              .then((page) => setRuns(page.runs))
+              .catch(() => undefined);
+          }}
+        />
+      )}
 
       {reviewNodeId === null ? null : (
         <ReviewModal
@@ -2568,8 +2748,6 @@ export function App() {
           onCancel={() => setRunGate(null)}
         />
       )}
-
-      <TracePanel run={run} nodeId={traceNodeId} onClose={() => setTraceNodeId(null)} />
     </main>
   );
 }

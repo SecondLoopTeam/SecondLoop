@@ -50,7 +50,11 @@ export default defineConfig({
   base: '/',
   server: {
     proxy: {
-      '/api': { target: apiOrigin, changeOrigin: false },
+      // `ws: true` is required for the Live View: the embed iframe loads `/api/browser/...` and
+      // then upgrades to a WebSocket at `/api/browser/sessions/:id/cast`. Without it Vite
+      // proxies the HTTP GET but refuses the upgrade, so the iframe connects to nothing and
+      // the operator sees a blank canvas over a 400s / mixed-port failure.
+      '/api': { target: apiOrigin, changeOrigin: false, ws: true },
       '/storage': { target: apiOrigin, changeOrigin: false },
       '/inngest': { target: apiOrigin, changeOrigin: false },
     },

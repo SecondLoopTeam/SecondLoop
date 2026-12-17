@@ -68,6 +68,9 @@
   --sl-skip-soft: #eaedff;
   --sl-skip-ink: #434655;
   --sl-focus-ring: #2563eb;
+  /* The remote-browser canvas behind a live-view iframe: a fixed near-black in both themes
+     so the embedded page's own chrome reads against it. */
+  --sl-live-view-bg: #0b0f14;
   color-scheme: light;
 }
 
@@ -110,6 +113,7 @@
   --sl-skip-soft: #1e293b;
   --sl-skip-ink: #94a3b8;
   --sl-focus-ring: #3b82f6;
+  --sl-live-view-bg: #0b0f14;
   color-scheme: dark;
 }
 
@@ -244,6 +248,7 @@
   --color-skip-soft: var(--sl-skip-soft);
   --color-skip-ink: var(--sl-skip-ink);
   --color-focus-ring: var(--sl-focus-ring);
+  --color-live-view-bg: var(--sl-live-view-bg);
 }
 
 /* The dot grid the canvas draws behind the cards, in both themes. */

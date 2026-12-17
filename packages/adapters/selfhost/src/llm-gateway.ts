@@ -85,6 +85,13 @@ export interface SelfhostLlmGatewayOptions {
   resolveCredentials?: () => Promise<LlmCredentialSnapshot | null>;
   /** Injected for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
+  /**
+   * Base delay between automatic upstream retries, in milliseconds.
+   *
+   * A transient 5xx or a dropped connection is retried up to two times with a short jittered
+   * backoff. Tests set this to `0` so the retry path does not slow the suite.
+   */
+  retryDelayMs?: number;
 }
 
 export interface SelfhostLlmGateway extends LlmGatewayPort {
@@ -109,6 +116,79 @@ export function createSelfhostLlmGateway(
 ): SelfhostLlmGateway {
   const fetchImpl = options.fetchImpl ?? fetch;
   const tokenSecret = deriveSecret(options.signingSecret, 'sandbox-proxy-token');
+  const retryBaseDelayMs = options.retryDelayMs ?? 250;
+  const MAX_UPSTREAM_RETRIES = 2;
+  // Logical model-proxy requests per (run, node, attempt). Each tool-loop iteration issues
+  // one, so this is the gateway-side twin of the container's own `maxSteps` guard. Counted
+  // per logical request, not per network retry: a transient 5xx retried twice still costs one
+  // step, and the caller's allowance is `maxSteps + 1` to leave room for one manifest repair.
+  /**
+   * Requests per (run, node, attempt), with the token's expiry so a finished run's counter can
+   * be reclaimed instead of leaking for the life of the process. `MAX_COUNTER_ENTRIES` is a
+   * hard safety ceiling: an attacker who can mint tokens still cannot grow this map unbounded.
+   */
+  const proxyRequestCounts = new Map<string, { count: number; expiresAtSec: number }>();
+  const MAX_COUNTER_ENTRIES = 10_000;
+
+  /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
+  function isTransientStatus(status: number): boolean {
+    return status === 429 || status === 502 || status === 503 || status === 504;
+  }
+
+  function isAbortError(error: unknown, signal?: AbortSignal | null): boolean {
+    if (signal?.aborted === true) return true;
+    if (!(error instanceof Error)) return false;
+    // `AbortSignal.timeout()` rejects with a `TimeoutError`, not an `AbortError` — without this
+    // the retry loop treated an expired budget as a transient network blip and retried twice on
+    // an already-aborted signal.
+    return error.name === 'AbortError' || error.name === 'TimeoutError';
+  }
+
+  function retryDelay(attempt: number, signal?: AbortSignal | null): Promise<void> {
+    if (signal?.aborted === true) return Promise.resolve();
+    const base = retryBaseDelayMs * (attempt + 1);
+    // Full jitter on top of the linear base; with `retryDelayMs: 0` this is a no-op, which is
+    // how tests run the retry path without waiting.
+    const delay = base === 0 ? 0 : base + Math.floor(Math.random() * base);
+    if (delay === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, delay);
+      function done(): void {
+        timer && clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      }
+      signal?.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  /**
+   * Fetch an upstream request, silently retrying transient failures *before* any bytes are
+   * relayed downstream.
+   *
+   * A network error (a fetch `TypeError`) or a transient status (429/502/503/504) is retried
+   * up to twice with a short jittered backoff. An `AbortError` from the caller's
+   * `AbortSignal.timeout` is never retried — the budget is spent, retrying would only extend
+   * it. A 400/401/403/404 is returned as-is so the caller fails fast with the real status.
+   * The response body of a retried status is cancelled so the connection is freed.
+   */
+  async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+    for (let attempt = 0; attempt <= MAX_UPSTREAM_RETRIES; attempt += 1) {
+      try {
+        const response = await fetchImpl(url, init);
+        if (response.ok || !isTransientStatus(response.status) || attempt === MAX_UPSTREAM_RETRIES) {
+          return response;
+        }
+        await response.body?.cancel().catch(() => undefined);
+      } catch (error) {
+        if (isAbortError(error, init.signal) || attempt === MAX_UPSTREAM_RETRIES) throw error;
+        // Any non-abort throw out of fetch is a network-level failure; fall through to retry.
+      }
+      await retryDelay(attempt, init.signal);
+    }
+    // Unreachable: the loop returns or throws on its last iteration.
+    throw new Error('upstream request failed after retries');
+  }
 
   function signPayload(encodedPayload: string): string {
     return hmacSha256Base64Url(tokenSecret, encodedPayload);
@@ -192,7 +272,7 @@ export function createSelfhostLlmGateway(
         ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
         : creds.advancedParams;
 
-      const response = await fetchImpl(upstreamUrl('chat/completions', baseUrl), {
+      const response = await fetchWithRetry(upstreamUrl('chat/completions', baseUrl), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -274,24 +354,61 @@ export function createSelfhostLlmGateway(
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
       const creds = await effective();
 
-      const upstream = await fetchImpl(upstreamUrl('chat/completions', creds.baseUrl), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${creds.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: modelRef || creds.defaultModel,
-          messages: body.messages,
-          // Forwarded only when present: some providers reject an empty `tools` array.
-          ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
-          stream: true,
-          stream_options: { include_usage: true },
-          max_tokens: claims.budget.maxTokens,
-          ...advancedBody(creds.advancedParams),
-        }),
-        signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
-      });
+      // Gateway-side step backstop. The container already stops its own tool loop at
+      // `maxSteps`; this catches a harness that ignored it (or an older image that never got
+      // the env). The allowance is `maxSteps + 2`: a full `maxSteps` of tool rounds plus the
+      // final answer (maxSteps + 1) plus one manifest self-repair turn (maxSteps + 2).
+      const requestKey = `${claims.runId}#${claims.nodeId}#${String(claims.attempt)}`;
+      const nowSec = Math.floor(Date.now() / 1000);
+      // Reclaim expired counters before counting, and keep the map bounded even under a burst
+      // of fresh tokens.
+      for (const [key, entry] of proxyRequestCounts) {
+        if (entry.expiresAtSec <= nowSec) proxyRequestCounts.delete(key);
+      }
+      const prior = proxyRequestCounts.get(requestKey);
+      const used = (prior === undefined ? 0 : prior.count) + 1;
+      if (prior === undefined && proxyRequestCounts.size >= MAX_COUNTER_ENTRIES) {
+        const oldest = proxyRequestCounts.keys().next().value;
+        if (oldest !== undefined) proxyRequestCounts.delete(oldest);
+      }
+      proxyRequestCounts.set(requestKey, { count: used, expiresAtSec: claims.expiresAtSec });
+      if (used > claims.budget.maxSteps + 2) {
+        return sseResponse(async function* overBudget() {
+          yield {
+            error: `步骤执行超过安全步数上限（${String(claims.budget.maxSteps)} 步），已自动停止以防止死循环`,
+          };
+        });
+      }
+
+      let upstream: Response;
+      try {
+        upstream = await fetchWithRetry(upstreamUrl('chat/completions', creds.baseUrl), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${creds.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: modelRef || creds.defaultModel,
+            messages: body.messages,
+            // Forwarded only when present: some providers reject an empty `tools` array.
+            ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
+            stream: true,
+            stream_options: { include_usage: true },
+            max_tokens: claims.budget.maxTokens,
+            ...advancedBody(creds.advancedParams),
+          }),
+          signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
+        });
+      } catch (error) {
+        // A persistent network failure is reported as an SSE `{ error }` frame, the same shape
+        // an upstream 4xx/5xx produces, so the sandbox parser reports a model error rather than
+        // receiving a bare HTTP 500 it cannot decode.
+        const detail = error instanceof Error ? error.message : String(error);
+        return sseResponse(async function* networkFailure() {
+          yield { error: `upstream request failed: ${detail.slice(0, 512)}` };
+        });
+      }
 
       if (!upstream.ok || upstream.body === null) {
         const detail = await upstream.text().catch(() => '');

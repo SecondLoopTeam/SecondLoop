@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 网页登录实时交互</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-surface-variant": "#434655",
+            "on-tertiary-container": "#ffede1",
+            "on-secondary": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "tertiary": "#824500",
+            "surface": "#faf8ff",
+            "inverse-on-surface": "#eef0ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "inverse-surface": "#283044",
+            "on-background": "#131b2e",
+            "tertiary-container": "#a65900",
+            "surface-container-highest": "#dae2fd",
+            "surface-tint": "#0053db",
+            "on-primary-container": "#eeefff",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-container-high": "#e2e7ff",
+            "on-primary": "#ffffff",
+            "error": "#ba1a1a",
+            "secondary-fixed": "#7ffc97",
+            "primary-container": "#2563eb",
+            "on-surface": "#131b2e",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "outline": "#737686",
+            "error-container": "#ffdad6",
+            "on-secondary-fixed-variant": "#005320",
+            "on-tertiary": "#ffffff",
+            "on-error-container": "#93000a",
+            "outline-variant": "#c3c6d7",
+            "surface-variant": "#dae2fd",
+            "secondary-container": "#7cf994",
+            "on-primary-fixed": "#00174b",
+            "on-error": "#ffffff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-low": "#f2f3ff",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "surface-dim": "#d2d9f4",
+            "surface-container": "#eaedff",
+            "primary": "#004ac6",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary": "#006e2d",
+            "surface-bright": "#faf8ff",
+            "primary-fixed": "#dbe1ff",
+            "background": "#faf8ff",
+            "secondary-fixed-dim": "#62df7d",
+            "tertiary-fixed": "#ffdcc3",
+            "on-secondary-container": "#007230"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .workbench-dot-grid {
+      background-image: radial-gradient(circle, #c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .modal-shadow {
+      box-shadow: 0 20px 48px -12px rgba(19, 27, 46, 0.16), 0 4px 16px -4px rgba(19, 27, 46, 0.08);
+    }
+    .card-ambient-shadow {
+      box-shadow: 0 4px 12px rgba(19, 27, 46, 0.05);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md antialiased overflow-hidden select-none w-screen h-screen relative">
+<!-- Background: Blurred SecondLoop Workbench -->
+<div class="absolute inset-0 flex flex-col pointer-events-none">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-primary font-semibold" href="#">工作流</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-on-surface-variant" href="#">运行历史</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-on-surface-variant" href="#">数据校验</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-on-surface-variant" href="#">人工审批</a>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface">导出</button>
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md flex items-center gap-1">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>运行</span>
+</button>
+<div class="w-px h-4 bg-outline-variant mx-1"></div>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">stop</span></button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">download</span></button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined text-[18px]">settings</span></button>
+</div>
+</header>
+<!-- Workbench Dot-Grid Canvas with Faint Workflow Nodes -->
+<div class="flex-1 workbench-dot-grid relative overflow-hidden">
+<!-- Faint Node 1 -->
+<div class="absolute top-24 left-32 w-60 bg-surface-container-lowest border border-outline-variant rounded-xl p-3 opacity-60">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-md font-label-md text-on-surface">定时触发器</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary-container/40 text-secondary font-mono-sm text-mono-sm">已完成</span>
+</div>
+<div class="h-2 w-3/4 bg-surface-container rounded"></div>
+</div>
+<!-- Faint Connecting Edge -->
+<svg class="absolute inset-0 w-full h-full opacity-40" xmlns="http://www.w3.org/2000/svg">
+<path d="M 368 155 C 440 155, 460 260, 520 260" fill="none" stroke="#737686" stroke-dasharray="4 4" stroke-width="1.5"></path>
+<path d="M 780 260 C 840 260, 860 180, 930 180" fill="none" stroke="#737686" stroke-width="1.5"></path>
+</svg>
+<!-- Faint Node 2 (Active Browser Step) -->
+<div class="absolute top-52 left-[520px] w-64 bg-surface-container-lowest border-2 border-primary-container rounded-xl p-3 opacity-70">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-md font-label-md text-on-surface">抓取小红书竞品笔记</span>
+<span class="px-1.5 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-mono-sm text-mono-sm">等待登录</span>
+</div>
+<div class="h-2 w-5/6 bg-surface-container rounded mb-1.5"></div>
+<div class="h-2 w-1/2 bg-surface-container rounded"></div>
+</div>
+<!-- Faint Node 3 -->
+<div class="absolute top-36 left-[930px] w-60 bg-surface-container-lowest border border-outline-variant rounded-xl p-3 opacity-50">
+<div class="flex items-center justify-between mb-2">
+<span class="text-label-md font-label-md text-on-surface">AI 结构化提炼</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm">队列中</span>
+</div>
+<div class="h-2 w-2/3 bg-surface-container rounded"></div>
+</div>
+</div>
+</div>
+<!-- Backdrop Overlay (Blur + Semi-transparent) -->
+<div class="fixed inset-0 bg-on-surface/20 backdrop-blur-sm z-50 flex items-center justify-center p-6">
+<!-- Centered Large Modal -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-full modal-shadow flex flex-col overflow-hidden w-[1040px] max-w-[1040px]">
+<!-- 1. Modal Top Bar (Task Context Strip) -->
+<div class="bg-surface-container-low/70 border-b border-outline-variant px-4 py-2.5 flex items-center justify-between gap-4">
+<!-- Left: Browser Icon, Title, Context Tags -->
+<div class="flex items-center gap-3 min-w-0">
+<div class="w-8 h-8 rounded-xl bg-primary-fixed flex items-center justify-center text-primary shrink-0">
+<span class="material-symbols-outlined text-[18px]">language</span>
+</div>
+<div class="flex flex-col min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<h1 class="text-title-md font-title-md text-on-surface truncate">请登录目标网站以继续运行</h1>
+<span class="inline-flex items-center px-2 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-sm font-label-sm text-on-surface-variant">
+                步骤：抓取小红书竞品笔记
+              </span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-sm font-label-sm text-on-surface-variant">
+                账号：小红书主账号 · xiaohongshu.com
+              </span>
+</div>
+</div>
+</div>
+<!-- Right: Countdown, Connection Status, Actions -->
+<div class="flex items-center gap-2 shrink-0">
+<!-- Countdown Pill -->
+<div class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant font-mono-md text-mono-md">
+<span class="material-symbols-outlined text-[14px]">schedule</span>
+<span id="countdown-timer">剩余 04:32</span>
+</div>
+<!-- Connection Status -->
+<div class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-secondary-container/30 text-secondary font-label-md text-label-md">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>
+<span>已连接</span>
+</div>
+<div class="w-px h-4 bg-outline-variant mx-0.5"></div>
+<!-- Compact Refresh Button -->
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low text-on-surface text-label-md font-label-md inline-flex items-center gap-1 transition-colors" id="reconnect-btn" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant" id="reconnect-icon">refresh</span>
+<span>刷新重连</span>
+</button>
+<!-- Secondary Text Button -->
+<button class="h-7 px-2.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-label-md font-label-md transition-colors" type="button">
+            放弃等待
+          </button>
+<!-- Close Icon Button -->
+<button aria-label="关闭" class="w-7 h-7 rounded-lg hover:bg-surface-container-low text-on-surface-variant hover:text-on-surface flex items-center justify-center transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 2. Modal Body (16:10 Remote Browser Interactive Viewport) -->
+<div class="p-3 bg-surface-container-low/40">
+<div class="w-full aspect-[16/10] bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden flex flex-col">
+<!-- Simulated Read-Only Address Bar -->
+<div class="bg-surface-container-low/60 border-b border-outline-variant px-3 py-1.5 flex items-center justify-between gap-3">
+<div class="flex-1 h-7 bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 flex items-center gap-2">
+<span class="material-symbols-outlined text-[14px] text-secondary">lock</span>
+<span class="font-mono-md text-mono-md text-on-surface-variant select-all">https://www.xiaohongshu.com/login</span>
+</div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary-fixed/60 text-primary text-label-sm font-label-sm shrink-0">
+<span class="material-symbols-outlined text-[14px]">touch_app</span>
+<span>点击或输入即可直接操作此网页，完成扫码或账号密码登录</span>
+</div>
+</div>
+<!-- Remote Webpage Login Viewport -->
+<div class="flex-1 bg-surface-container-lowest flex items-center justify-center p-6 relative">
+<div class="w-full bg-surface-container-lowest border border-outline-variant rounded-full card-ambient-shadow p-8 grid grid-cols-1 md:grid-cols-2 gap-8 items-center max-w-[740px]">
+<!-- Left: QR Code Login Card -->
+<div class="flex flex-col items-center text-center md:border-r md:border-outline-variant md:pr-8">
+<div class="inline-flex items-center gap-1.5 mb-4">
+<span class="w-5 h-5 rounded-lg bg-error text-on-error flex items-center justify-center font-headline-sm text-[11px] font-bold">红</span>
+<span class="text-title-md font-title-md text-on-surface">扫码登录小红书</span>
+</div><p class="text-body-sm font-body-sm text-on-surface-variant mb-4">安全快捷，无需输入密码</p>
+<!-- Clean QR Code Placeholder -->
+<div class="w-40 h-40 p-2.5 bg-surface-container-lowest border border-outline-variant rounded-xl mb-3 flex items-center justify-center">
+<div class="w-full h-full bg-surface-container-low rounded-lg border border-outline-variant/60 p-2 grid grid-cols-5 grid-rows-5 gap-1">
+<div class="col-span-2 row-span-2 border-2 border-on-surface rounded-sm flex items-center justify-center"><div class="w-2.5 h-2.5 bg-on-surface"></div></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="col-span-2 row-span-2 border-2 border-on-surface rounded-sm flex items-center justify-center"><div class="w-2.5 h-2.5 bg-on-surface"></div></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="col-span-2 row-span-2 border-2 border-on-surface rounded-sm flex items-center justify-center"><div class="w-2.5 h-2.5 bg-on-surface"></div></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+<div class="bg-on-surface/80 rounded-sm"></div>
+</div>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+                  打开小红书 App 扫一扫登录
+                </p>
+</div>
+<!-- Right: Phone + Verification Code Form -->
+<div class="flex flex-col">
+<div class="flex items-center justify-between mb-4"><h2 class="text-title-md font-title-md text-on-surface">手机号验证码登录</h2><span class="text-label-sm font-label-sm text-on-surface-variant cursor-pointer hover:text-primary">免密登录</span></div>
+<div class="space-y-3">
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">手机号码</label>
+<div class="flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 focus-within:border-primary-container focus-within:ring-2 focus-within:ring-primary-container/15 h-10">
+<span class="text-body-sm font-body-sm text-on-surface-variant pr-2 border-r border-outline-variant mr-2">+86</span>
+<input class="w-full border-0 p-0 text-body-md font-body-md text-on-surface placeholder:text-outline focus:ring-0 bg-transparent" placeholder="请输入手机号" type="text"/>
+</div>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">短信验证码</label>
+<div class="flex items-center gap-2">
+<input class="flex-1 bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 text-body-md font-body-md text-on-surface placeholder:text-outline focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 h-10" placeholder="请输入验证码" type="text"/>
+<button class="h-9 px-3 rounded-lg bg-surface-container-low hover:bg-surface-container border border-outline-variant text-label-md font-label-md text-primary shrink-0 transition-colors" id="send-code-btn" type="button">
+                        获取验证码
+                      </button>
+</div>
+</div>
+<button class="w-full h-9 mt-2 rounded-lg bg-error text-on-error text-label-md font-label-md hover:opacity-95 transition-opacity" type="button">
+                    登录
+                  </button>
+</div>
+<p class="text-label-sm font-label-sm text-outline mt-3">
+                  未注册手机号验证后将自动创建账号
+                </p>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. Modal Footer Action Bar -->
+<div class="bg-surface-container-lowest border-t border-outline-variant px-4 py-3 flex items-center justify-between gap-4">
+<!-- Left: Shield Icon + Privacy Notice -->
+<div class="flex items-center gap-2 text-on-surface-variant">
+<span class="material-symbols-outlined text-[17px] text-secondary">verified_user</span>
+<span class="text-body-sm font-body-sm">登录态仅加密保存在本地/服务端，随时可在网站账号连接中撤销</span>
+</div>
+<!-- Right: Cancel + Primary Action -->
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low text-on-surface text-label-md font-label-md transition-colors" type="button">
+            取消
+          </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container hover:bg-primary text-on-primary text-label-md font-label-md inline-flex items-center gap-1.5 transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+<span>我已完成登录，继续运行</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<script>
+    (function () {
+      // Live countdown timer from 04:32
+      let totalSeconds = 4 * 60 + 32;
+      const timerEl = document.getElementById('countdown-timer');
+      setInterval(() => {
+        if (totalSeconds > 0) {
+          totalSeconds -= 1;
+          const mins = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+          const secs = String(totalSeconds % 60).padStart(2, '0');
+          timerEl.textContent = `剩余 ${mins}:${secs}`;
+        }
+      }, 1000);
+
+      // Reconnect button feedback
+      const reconnectBtn = document.getElementById('reconnect-btn');
+      const reconnectIcon = document.getElementById('reconnect-icon');
+      reconnectBtn.addEventListener('click', () => {
+        reconnectIcon.classList.add('animate-spin');
+        setTimeout(() => {
+          reconnectIcon.classList.remove('animate-spin');
+        }, 700);
+      });
+
+      // Verification code button feedback
+      const sendCodeBtn = document.getElementById('send-code-btn');
+      let codeCooldown = 0;
+      sendCodeBtn.addEventListener('click', () => {
+        if (codeCooldown > 0) return;
+        codeCooldown = 60;
+        sendCodeBtn.textContent = `${codeCooldown}s 后重发`;
+        const interval = setInterval(() => {
+          codeCooldown -= 1;
+          if (codeCooldown <= 0) {
+            clearInterval(interval);
+            sendCodeBtn.textContent = '获取验证码';
+          } else {
+            sendCodeBtn.textContent = `${codeCooldown}s 后重发`;
+          }
+        }, 1000);
+      });
+    })();
+  </script>
+</body></html>

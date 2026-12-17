@@ -6,6 +6,7 @@ import type {
   MediaKind,
   PortSpec,
   SkillVariantOverride,
+  SourceAttachment,
 } from './graph.js';
 
 /**
@@ -75,7 +76,7 @@ export type GraphMutation =
    * empty and every downstream step ran on `{"error": "no topic"}` — the card looked
    * editable, the graph looked wired, and nothing reached the model.
    */
-  | { kind: 'setSourceInput'; nodeId: string; value?: unknown; assetUri?: string }
+  | { kind: 'setSourceInput'; nodeId: string; value?: unknown; assetUri?: string; attachments?: SourceAttachment[] }
   | {
       kind: 'updateStep';
       nodeId: string;

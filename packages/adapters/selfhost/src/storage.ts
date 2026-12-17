@@ -248,15 +248,31 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
     const bytes = await readFile(path);
     const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
+    const contentType = storedType.trim() === '' ? 'application/octet-stream' : storedType.trim();
+    const download = url.searchParams.get('download') === '1';
+    // Anything outside the inline-safe whitelist is saved as an attachment, even without
+    // `download=1`, so an uploaded HTML/SVG/unknown type cannot render same-origin.
+    const forcedAttachment = !isInlineSafeContentType(contentType);
+    const attachment = download || forcedAttachment;
     const headers: Record<string, string> = {
       'content-length': String(info.size),
-      'content-type': storedType.trim() === '' ? 'application/octet-stream' : storedType.trim(),
+      'content-type': contentType,
+      // Every object served from the control plane lives on the *same origin* as the SPA, so an
+      // uploaded HTML/SVG that renders inline would run script with access to the operator
+      // token. `nosniff` stops a browser from re-interpreting the declared type, and the
+      // sandbox CSP neuters any script an inline document might still attempt.
+      'x-content-type-options': 'nosniff',
+      'content-security-policy':
+        "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; object-src 'none'",
     };
-
-    // `?download=1` turns the same signed URL into a save-as. Without it the browser
-    // renders inline, which is what the canvas wants for a preview but not what an
-    // operator wants when they click "download" on a deliverable.
-    if (url.searchParams.get('download') === '1') {
+    // Chromium's built-in PDF viewer refuses to render under a `sandbox` CSP that blocks
+    // `object-src 'self'`; a PDF is a whitelisted, non-scriptable inline type, so it gets the
+    // narrowest policy that still lets the viewer plugin load.
+    if (normalizeMimeType(contentType) === 'application/pdf' && !attachment) {
+      headers['content-security-policy'] =
+        "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'";
+    }
+    if (attachment) {
       const name = (url.searchParams.get('name') ?? '').trim() || key.split('/').pop() || 'download';
       // The name comes from a graph label, which is arbitrary Unicode. HTTP headers are
       // ASCII-only, so the plain `filename` fallback is transliterated to a safe subset and
@@ -276,6 +292,45 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
 /** Object key space shared by `putObject` and the signed endpoints. */
 export function storageUriFor(key: string): string {
   return `sl://local/${key}`;
+}
+
+/**
+ * Content types that can safely render inline from the same-origin object endpoint.
+ *
+ * A strict whitelist, not a blacklist: anything not listed here (HTML, SVG, XML, JavaScript,
+ * `application/octet-stream`, a new type nobody thought about) is forced to an attachment.
+ */
+const INLINE_SAFE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'application/pdf',
+  'text/plain',
+  'application/json',
+  'text/markdown',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/aac',
+  'audio/flac',
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+  'video/quicktime',
+]);
+
+/** Bare lowercase MIME type: drops `; charset=…` parameters and surrounding whitespace. */
+function normalizeMimeType(contentType: string): string {
+  return contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+}
+
+/** True only for types on the inline-safe whitelist; everything else must download. */
+export function isInlineSafeContentType(contentType: string): boolean {
+  return INLINE_SAFE_MIME_TYPES.has(normalizeMimeType(contentType));
 }
 
 async function readStream(stream: ReadableStream): Promise<Uint8Array> {

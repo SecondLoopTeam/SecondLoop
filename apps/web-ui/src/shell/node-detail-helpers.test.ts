@@ -1,0 +1,166 @@
+import { describe, expect, it } from 'vitest';
+import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import {
+  DEFAULT_TRANSFORM_OP,
+  TRANSFORM_OP_LABEL,
+  TRANSFORM_OPS,
+  buildTraceTimeline,
+  consumerStepsOf,
+  downstreamArtifactsOf,
+  formatDurationZh,
+  producerStepOf,
+  stepStatusKey,
+  upstreamArtifactsOf,
+  usageLine,
+} from './node-detail-helpers.js';
+
+/**
+ * The drawer's behaviour is mostly pure: which nodes an edge links, how a run status reads,
+ * and — most importantly — how a raw event log becomes a human timeline. These tests pin the
+ * translation boundary so no English event kind can leak onto the screen.
+ */
+
+function event(
+  seq: number,
+  kind: CanvasStreamEvent['kind'],
+  payload: Record<string, unknown> = {},
+  nodeId = 'art-1',
+): CanvasStreamEvent {
+  return { runId: 'run-1', nodeId, attempt: 1, seq, ts: seq, kind, payload };
+}
+
+/** entry → step1 → art1 → step2 */
+function graph(): GraphIR {
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      { id: 'entry', nodeType: 'artifact', label: '入口需求', dataType: { media: 'text', cardinality: 'single' } },
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '改写文案',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'xhs', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+      { id: 'art-1', nodeType: 'artifact', label: '首图文案', dataType: { media: 'markdown', cardinality: 'single' } },
+      {
+        id: 'step-2',
+        nodeType: 'step',
+        label: '合规校对',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: '校对' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'entry', target: 'step-1', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e2', source: 'step-1', target: 'art-1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e3', source: 'art-1', target: 'step-2', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    ],
+  };
+}
+
+describe('graph links', () => {
+  it('resolves a step’s upstream inputs and downstream outputs', () => {
+    const g = graph();
+    expect(upstreamArtifactsOf(g, 'step-1').map((n) => n.id)).toEqual(['entry']);
+    expect(downstreamArtifactsOf(g, 'step-1').map((n) => n.id)).toEqual(['art-1']);
+  });
+
+  it('finds the producer step of an artifact and its consumers', () => {
+    const g = graph();
+    expect(producerStepOf(g, 'art-1')?.id).toBe('step-1');
+    expect(consumerStepsOf(g, 'art-1').map((n) => n.id)).toEqual(['step-2']);
+  });
+});
+
+describe('status and formatting', () => {
+  it('maps aborted to failed and a login checkpoint to needs_login', () => {
+    expect(stepStatusKey('aborted')).toBe('failed');
+    expect(stepStatusKey('waiting_approval', { loginWaiting: true })).toBe('needs_login');
+    expect(stepStatusKey('succeeded')).toBe('succeeded');
+    expect(stepStatusKey(undefined)).toBe('ready');
+  });
+
+  it('formats durations in Chinese rather than the raw `12.4 s`', () => {
+    expect(formatDurationZh(12_400)).toBe('12.4 秒');
+    expect(formatDurationZh(840)).toBe('840 毫秒');
+    expect(formatDurationZh(65_000)).toBe('1 分 05 秒');
+  });
+
+  it('builds a usage line that omits unreported measurements', () => {
+    expect(usageLine({ durationMs: 12_400, tokens: 1234, estimatedCostUsdMicros: 30_000 })).toBe(
+      '耗时 12.4 秒 · 1,234 Token · 费用 $0.03',
+    );
+    expect(usageLine({ durationMs: 500 })).toBe('耗时 500 毫秒');
+    expect(usageLine(undefined)).toBe('');
+  });
+});
+
+describe('light transform options', () => {
+  it('defaults to a legal format_transform, never the removed to_markdown', () => {
+    expect(DEFAULT_TRANSFORM_OP).toBe('format_transform');
+    expect(TRANSFORM_OPS).toContain('format_transform');
+  });
+
+  it('labels every op in Chinese with no English enum exposed', () => {
+    for (const op of TRANSFORM_OPS) {
+      expect(TRANSFORM_OP_LABEL[op]).not.toMatch(/[a-z_]/);
+    }
+  });
+});
+
+describe('buildTraceTimeline', () => {
+  it('renders every event kind as a Chinese timeline line', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'node_started'),
+      event(2, 'tool_start', { toolName: 'browser_navigate' }),
+      event(3, 'tool_end', { status: 'succeeded' }),
+      event(4, 'artifact_ready', { fromCache: false }),
+      event(5, 'node_failed', { message: '模型返回了空内容' }),
+    ]);
+    const titles = timeline.map((entry) => entry.title);
+    expect(titles).toContain('开始执行');
+    expect(titles).toContain('打开网页');
+    expect(titles).toContain('保存产出');
+    expect(titles).toContain('执行失败');
+    // No raw English event kind or tool name survives.
+    const joined = JSON.stringify(timeline);
+    for (const raw of ['assistant_delta', 'tool_update', 'node_skipped', 'browser_navigate', 'artifact_ready']) {
+      expect(joined).not.toContain(raw);
+    }
+  });
+
+  it('collapses a run of model deltas into one line', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'assistant_delta', { delta: '你' }),
+      event(2, 'assistant_delta', { delta: '好' }),
+      event(3, 'assistant_delta', { delta: '呀' }),
+    ]);
+    expect(timeline).toHaveLength(1);
+    expect(timeline[0]?.title).toBe('模型正在生成内容…');
+  });
+
+  it('translates a skipped reason into readable Chinese', () => {
+    const timeline = buildTraceTimeline([event(9, 'node_skipped', { reason: 'stale' })]);
+    expect(timeline[0]?.title).toBe('已跳过');
+    expect(timeline[0]?.detail).toContain('上游已改动');
+  });
+
+  it('marks a cache hit as a distinct success line', () => {
+    const timeline = buildTraceTimeline([event(1, 'artifact_ready', { fromCache: true })]);
+    expect(timeline[0]?.title).toBe('命中缓存，复用产出');
+    expect(timeline[0]?.tone).toBe('success');
+  });
+});
