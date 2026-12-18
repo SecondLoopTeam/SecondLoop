@@ -170,7 +170,7 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
                 </span>
                 {run.pendingApprovals > 0 &&
                 (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
-                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning">
+                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
                     {run.pendingApprovals} 处待拍板
                   </span>
                 ) : null}

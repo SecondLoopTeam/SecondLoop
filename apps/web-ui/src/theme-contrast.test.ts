@@ -97,6 +97,10 @@ describe('artifact badge classes', () => {
   const accentSoftSources = [
     { name: 'ArtifactCard', text: card, minimum: 2 },
     { name: 'RunDataPanel', text: read('./shell/RunDataPanel.tsx'), minimum: 1 },
+    // The run-history menu's "N 处待拍板" pill is warning-soft today, but the same rule
+    // applies to any accent-soft pill this file may gain; minimum 0 records that it has
+    // none right now while still guarding a future badge.
+    { name: 'ShellMenus', text: read('./shell/ShellMenus.tsx'), minimum: 0 },
   ];
 
   it('keeps every accent-soft badge on the accessible ink token', () => {
@@ -125,22 +129,34 @@ describe('artifact badge classes', () => {
  * accent pill's defect — `text-warning` on `warning-soft` is 4.02:1 in the light theme — so
  * it moved onto the tested `text-warning-ink` pairing as well. 失败 keeps `text-danger`
  * because that pair already clears AA in both themes (5.00:1 light / 4.55:1 dark), and it is
- * pinned by measurement below instead of by a class guard.
+ * pinned by measurement below instead of by a class guard. The run-history menu's
+ * "N 处待拍板" pill is the same warning-soft pairing, so the class guard scans ShellMenus
+ * too.
  */
 describe('run data panel pill classes', () => {
   const panel = readFileSync(new URL('./shell/RunDataPanel.tsx', import.meta.url), 'utf8');
+  const shellMenus = readFileSync(new URL('./shell/ShellMenus.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
 
   it('paints every warning-soft pill with the tested warning ink token', () => {
-    const pillLines = panel
-      .split('\n')
-      .filter((line) => line.includes('bg-warning-soft '));
-    expect(pillLines.length).toBeGreaterThanOrEqual(2);
-    for (const line of pillLines) {
-      expect(line).toContain('text-warning-ink');
-      expect(line).not.toMatch(/text-warning(?!-ink)/);
+    const sources = [
+      { name: 'RunDataPanel', text: panel, minimum: 2 },
+      { name: 'ShellMenus', text: shellMenus, minimum: 1 },
+    ];
+    for (const { name, text, minimum } of sources) {
+      const pillLines = text
+        .split('\n')
+        .filter((line) => line.includes('bg-warning-soft '));
+      expect(pillLines.length, `${name} has no warning-soft pill`).toBeGreaterThanOrEqual(
+        minimum,
+      );
+      for (const line of pillLines) {
+        expect(line, name).toContain('text-warning-ink');
+        expect(line, name).not.toMatch(/text-warning(?!-ink)/);
+      }
     }
     expect(panel).toContain('待拍板');
+    expect(shellMenus).toContain('处待拍板');
   });
 
   it.each([
