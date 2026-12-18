@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 import {
   loadSkillManifest,
@@ -16,6 +17,7 @@ import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
+  normalizeHostname,
   runBuiltinTransform,
   skillDeclaresBrowserTools,
 } from '@secondloop/core';
@@ -410,6 +412,34 @@ export async function startSandboxStep(
 }
 
 /**
+ * The domains an anonymous (no-profile) browser step may open, derived from its entry URL.
+ *
+ * A profile-less `web-researcher` has no `allowedDomains` in its config, so the allowlist came
+ * out empty and `matchesAllowedDomain(host, [])` refused everything — even the skill's own
+ * `targetUrl` (`https://www.douyin.com`). When the operator configured no domains, derive them
+ * from that entry URL: the apex plus its wildcard subdomain, so `www.douyin.com` allows
+ * `www.douyin.com`, `douyin.com` and any `*.douyin.com`. Only http/https is accepted; an IP
+ * literal has no apex/subdomain idea and is allowed by its exact host alone.
+ */
+export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>): string[] {
+  const rawUrl = config['targetUrl'];
+  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return [];
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return [];
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
+  const host = normalizeHostname(parsed.hostname);
+  if (host === '') return [];
+  // An IP literal has no subdomain wildcard; allow the exact address only.
+  if (isIP(host) !== 0) return [host];
+  const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
+  return [...new Set([host, apex, `*.${apex}`])];
+}
+
+/**
  * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
  * tools. Returns undefined for every non-browser step, so their container env stays identical.
  *
@@ -469,6 +499,13 @@ async function maybeIssueBrowserMcp(
     } else if (typeof declared === 'string') {
       allowedDomains = declared.split(',').map((value) => value.trim()).filter((value) => value !== '');
     }
+  }
+
+  // A profile-less run whose config declares no domains has an empty allowlist, which refused
+  // every navigation — including the skill's own entry URL. Fall back to deriving the domains
+  // from the step's `targetUrl` so an anonymous web-researcher can actually open its site.
+  if (allowedDomains.length === 0) {
+    allowedDomains = deriveAllowedDomainsFromConfig(config);
   }
 
   const issued = gateway.issueToken({

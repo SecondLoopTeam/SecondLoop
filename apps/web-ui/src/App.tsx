@@ -226,6 +226,23 @@ const RUN_STATUS_LABELS: Record<string, string> = {
 const BLACKBOARD_DEBOUNCE_MS = 600;
 
 /**
+ * The run the shell keeps selected after the canvas switches workflows.
+ *
+ * A run belongs to exactly one graph, so keeping `selectedRunId` across a switch left the top
+ * bar showing the previous workflow's badge — the reported "第 1 次 · 00:23 · 失败" lingering
+ * on a brand-new blank workflow. Clearing it on a real switch lets the follow-newest effect
+ * adopt the new workflow's own newest run (if it has one); re-selecting the same graph keeps
+ * the current selection.
+ */
+export function runIdAfterGraphSwitch(
+  previousGraphId: string | null,
+  nextGraphId: string | null,
+  selectedRunId: string | null,
+): string | null {
+  return previousGraphId === nextGraphId ? selectedRunId : null;
+}
+
+/**
  * How long a card drag settles before its layout is written.
  *
  * Dragging emits a position on every pointer move; writing each one would be a request per
@@ -385,6 +402,16 @@ export function App() {
    * would therefore reload the *previous* workflow's draft.
    */
   const chooseGraphId = useCallback((graphId: string | null) => {
+    const switching = activeGraphIdRef.current !== graphId;
+    // Switching workflows must clear the previous workflow's run badge; a run only exists in
+    // one graph, so the old selection cannot describe the newly shown canvas. Clearing the
+    // runs list too stops the follow-newest effect from re-adopting the previous graph's
+    // newest run before the scoped poll returns — the "第 1 次 · 00:23 · 失败" that lingered on
+    // a freshly created blank workflow.
+    setSelectedRunId(
+      runIdAfterGraphSwitch(activeGraphIdRef.current, graphId, selectedRunIdRef.current),
+    );
+    if (switching) setRuns([]);
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
     // Measurements belong to the graph that produced them: node ids are only unique within
@@ -577,7 +604,10 @@ export function App() {
       active = false;
       clearInterval(timer);
     };
-  }, []);
+    // Re-poll as soon as the canvas switches workflows: without this the list stayed scoped to
+    // the previous graph for up to one poll interval, and a cleared badge had nothing to fall
+    // back to.
+  }, [activeGraphId]);
 
   useEffect(() => {
     let active = true;

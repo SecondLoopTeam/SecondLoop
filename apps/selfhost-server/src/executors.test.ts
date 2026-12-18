@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ArtifactEnvelope, NodeExecutionContext, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { executeFastStep, startSandboxStep } from './executors.js';
+import { deriveAllowedDomainsFromConfig, executeFastStep, startSandboxStep } from './executors.js';
 
 /**
  * The sandbox dispatch must be keyed by *input slot*, not by artifact id.
@@ -113,6 +113,108 @@ function harness() {
   } as unknown as Dependencies;
   return { deps, dispatchSkillJob, recordActiveJob };
 }
+
+describe('deriveAllowedDomainsFromConfig', () => {
+  it('derives the apex and wildcard subdomain from a www target URL', () => {
+    const domains = deriveAllowedDomainsFromConfig({ targetUrl: 'https://www.douyin.com/' });
+
+    expect(domains).toContain('douyin.com');
+    expect(domains).toContain('*.douyin.com');
+    // The exact host the operator typed must be allowed too, or the entry URL is still refused.
+    expect(domains).toContain('www.douyin.com');
+  });
+
+  it('allows only the exact host for an IP literal', () => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'http://127.0.0.1:8080/landing' })).toEqual([
+      '127.0.0.1',
+    ]);
+  });
+
+  it('ignores a non-http protocol', () => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'ftp://example.com/file' })).toEqual([]);
+  });
+
+  it('returns nothing when the target URL is missing, blank or unparseable', () => {
+    expect(deriveAllowedDomainsFromConfig({})).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: '   ' })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'not a url' })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 42 })).toEqual([]);
+  });
+});
+
+/**
+ * An anonymous (profile-less) web-researcher must be able to open its own entry URL.
+ *
+ * Its configSchema declares `targetUrl` but no `allowedDomains`, so the allowlist used to be
+ * empty and `matchesAllowedDomain(host, [])` refused even `https://www.douyin.com`. The token
+ * must now carry domains derived from `targetUrl`.
+ */
+describe('startSandboxStep — anonymous browser allowlist', () => {
+  const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
+    baseSkillId: 'web-researcher',
+    baseSkillVersion: '0.1.0',
+    variantId: 'variant-1',
+    inputs: [],
+    outputs: [],
+    skillMarkdown: [
+      '---',
+      'name: web-researcher',
+      'description: research through the controlled browser',
+      'allowedTools:',
+      '  - browser_goto',
+      '  - browser_snapshot',
+      '---',
+      '',
+      '# Role',
+      'Research.',
+    ].join('\n'),
+  };
+
+  function anonymousContext(): NodeExecutionContext {
+    const base = context();
+    return {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...base.planned.node,
+          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+        },
+        // No `browserProfileKey`, no `allowedDomains`; only the entry URL the skill reads.
+        effectiveConfig: { targetUrl: 'https://www.douyin.com/' },
+      },
+    };
+  }
+
+  it('derives the allowlist from targetUrl when no profile or domains are configured', async () => {
+    const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
+    const issueToken = vi.fn((_params: unknown) => ({
+      token: 'browser-token',
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }));
+    const deps = {
+      config: {
+        actorId: 'operator',
+        workspaceId: 'ws-1',
+        publicBaseUrl: 'http://127.0.0.1:3099',
+        signingSecret: 'secret',
+      },
+      sandbox: { dispatchSkillJob },
+      repository: { recordActiveJob: vi.fn(async () => {}) },
+      llmGateway: { issueSandboxProxyToken: async () => 'token' },
+      browserGateway: { issueToken },
+      browserProfileStore: { getProfile: async () => null },
+    } as unknown as Dependencies;
+
+    await startSandboxStep(deps, anonymousContext());
+
+    expect(issueToken).toHaveBeenCalledTimes(1);
+    const issued = issueToken.mock.calls[0]?.[0] as unknown as { allowedDomains: string[] };
+    expect(issued.allowedDomains).toContain('douyin.com');
+    expect(issued.allowedDomains).toContain('*.douyin.com');
+    expect(issued.allowedDomains).toContain('www.douyin.com');
+  });
+});
 
 describe('startSandboxStep', () => {
   it('keys every dispatched input by its slot, never by artifact id', async () => {
