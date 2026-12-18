@@ -377,6 +377,12 @@ export async function startSandboxStep(
     // secret, or the callback from the first container would fail verification.
     callbackSecret: `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`,
     lifecycleMode: 'ephemeral',
+    // Carry the operator's correction notes onto the dispatch payload. The fast tier folds
+    // them into its prompt; the sandbox tier receives them here so a "retry with a revision
+    // note" on an agentic step is no longer silently dropped (P1-12).
+    ...(context.revisionInstructions.length === 0
+      ? {}
+      : { revisionInstructions: context.revisionInstructions }),
     ...(browserMcp === undefined ? {} : browserMcp),
   });
 

@@ -104,6 +104,13 @@ export interface DispatchSkillJobParams {
    * non-browser step, which keeps a normal sandbox job byte-for-byte unchanged.
    */
   browserMcpToken?: string;
+  /**
+   * Operator corrections from "retry with a revision note". Carried onto the dispatch
+   * payload so the sandbox tier can apply them the way the fast tier already does; without
+   * this field the instruction was silently dropped for `agentic` steps (P1-12). Optional so
+   * an unchanged dispatch stays byte-for-byte identical.
+   */
+  revisionInstructions?: readonly string[];
 }
 
 export interface DispatchSkillJobResult {

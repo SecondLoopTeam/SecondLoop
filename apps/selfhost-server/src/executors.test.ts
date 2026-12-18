@@ -153,6 +153,31 @@ describe('startSandboxStep', () => {
     expect(dispatched.jobId).toBe('job-1');
     expect(recordActiveJob).toHaveBeenCalledWith('run-1', 's-cover', 2, 'job-1');
   });
+
+  it('carries the operator revision notes onto the dispatch payload', async () => {
+    // P1-12: a "retry with a revision note" on an agentic step used to drop the note.
+    const { deps, dispatchSkillJob } = harness();
+    const withRevision: NodeExecutionContext = {
+      ...context(),
+      revisionInstructions: ['把标题写得更口语化', '删掉重复的第二段'],
+    };
+
+    await startSandboxStep(deps, withRevision);
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      revisionInstructions?: readonly string[];
+    };
+    expect(payload.revisionInstructions).toEqual(['把标题写得更口语化', '删掉重复的第二段']);
+  });
+
+  it('omits the revision notes from the payload when there are none', async () => {
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, context());
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    expect(payload).not.toHaveProperty('revisionInstructions');
+  });
 });
 
 /**

@@ -23,6 +23,8 @@ export interface FileReviewModalProps {
   mimeType?: string;
   manual: boolean;
   waitingApproval: boolean;
+  /** 该节点是否存在不可变 AI 原稿；接力后手改的产物无原稿，不显示「恢复 AI 原稿」。 */
+  hasAiOriginal?: boolean;
   sourceLabel?: string;
   busy: boolean;
   onApprove(): void;
@@ -104,6 +106,7 @@ export function FileReviewModal(props: FileReviewModalProps) {
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
+          hasAiOriginal={props.hasAiOriginal === true}
           canSave={false}
           changed={false}
           {...(safeUrl === undefined ? {} : { downloadUrl: safeUrl })}

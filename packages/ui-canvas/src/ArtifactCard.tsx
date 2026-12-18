@@ -1,7 +1,7 @@
 import { Handle, Position } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ApprovalDecision, DataTypeSpec, MediaKind } from '@secondloop/core';
+import type { ApprovalDecision, DataTypeSpec, GraphIR, MediaKind } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
 import { checkpointScope, useDecisionKeys } from './approval-key.js';
 import {
@@ -80,6 +80,58 @@ const FORMAT_LABEL: Record<MediaKind, string> = {
  * operator nothing about whether the step produced what they asked for.
  */
 
+/**
+ * The runtime the canvas hands a card, widened with the artifact-replacement handler.
+ *
+ * `onReplaceArtifact` is wired by the shell (it already backs the detail drawer's 替换文件)
+ * and is part of the shared `CanvasActions` surface, so it is read off the runtime directly.
+ */
+type ArtifactRuntime = CanvasActions;
+
+/**
+ * Image artifact ids that share `id`'s producing step, plus any checkpoint candidates the
+ * run view lists for it, deduped and including `id` itself.
+ *
+ * NOTE (P2-16): `apps/web-ui/src/lib/branchGroups.ts` derives the same producer-based
+ * grouping for the shell's own comparison surface. That copy lives outside this package's
+ * write boundary, so it cannot be folded in here; this named function removes the inline
+ * duplicate that used to sit in the component and keeps one canvas-side definition of the
+ * rule (producer siblings + checkpoint candidates, deduped by id).
+ */
+function imageCandidateIdsFor(
+  graph: GraphIR | undefined,
+  id: string,
+  media: MediaKind,
+  branchCandidates: readonly string[] | undefined,
+): string[] {
+  if (media !== 'image') return [];
+  const ids = new Set<string>([id]);
+  const producerId = graph?.edges.find(
+    (edge) => edge.direction === 'step_to_artifact' && edge.target === id,
+  )?.source;
+  if (graph !== undefined && producerId !== undefined) {
+    const imageArtifactIds = new Set(
+      graph.nodes
+        .filter(
+          (candidate) =>
+            candidate.nodeType === 'artifact' && candidate.dataType.media === 'image',
+        )
+        .map((candidate) => candidate.id),
+    );
+    for (const edge of graph.edges) {
+      if (
+        edge.direction === 'step_to_artifact' &&
+        edge.source === producerId &&
+        imageArtifactIds.has(edge.target)
+      ) {
+        ids.add(edge.target);
+      }
+    }
+  }
+  for (const candidate of branchCandidates ?? []) ids.add(candidate);
+  return [...ids];
+}
+
 type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad';
 
 function statusOf(state: string): Status {
@@ -122,6 +174,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const stream = streams[id];
   const preview = previews[id];
   const [switchingType, setSwitchingType] = useState(false);
+  const replaceInput = useRef<HTMLInputElement>(null);
+  const replaceArtifact = (runtime as ArtifactRuntime).onReplaceArtifact;
 
   const state = node?.state ?? 'queued';
   const status = node === undefined ? 'idle' : statusOf(state);
@@ -303,6 +357,30 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         : null;
   const isWaiting = node?.awaitingApproval === true || state === 'waiting_approval';
   const manual = isManualArtifact(node?.artifact);
+  /*
+   * "对比/恢复 AI 原稿" only makes sense when there is an immutable AI original to fall
+   * back to. A manual row can exist without one — a relay that was then hand-edited has no
+   * AI row to compare against — so `manual` alone is not enough. `human_relay` is a
+   * replacement, not an edit of a draft, and keeps its own badge instead.
+   */
+  const hasAiOriginal = node?.aiOriginalArtifactId !== undefined;
+  const showCompareOriginal =
+    manual &&
+    hasAiOriginal &&
+    (data.media === 'text' || data.media === 'markdown' || data.media === 'json');
+  const showRestoreOriginal = manual && hasAiOriginal;
+  /*
+   * How many image options the producing step offers, so a multi-candidate card can offer a
+   * side-by-side comparison. Two sources count as one group: the image artifacts that share
+   * this card's producer step (its `step_to_artifact` siblings), and the branch candidates a
+   * pending checkpoint lists. Duplicates are collapsed by id so a candidate that is already
+   * a sibling is not counted twice.
+   */
+  const imageCandidateCount = useMemo(
+    () => imageCandidateIdsFor(graph, id, data.media, node?.branchCandidates).length,
+    [data.media, graph, id, node?.branchCandidates],
+  );
+  const showBranchCompare = data.media === 'image' && imageCandidateCount > 1;
   // A header badge row exists only for a special role or a type problem; when it is absent
   // the title is the first element and must not carry the gap the badge row would need.
   const showHeader = role !== null || data.typeState !== 'valid' || diffBadge !== null;
@@ -401,6 +479,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   }
 
   const canDownload = view.downloadUrl !== undefined;
+  // 复制文案 is a prose action: a document, text or JSON card is what an operator copies out.
+  const copyable = data.media === 'text' || data.media === 'markdown' || data.media === 'json';
   const floatingBarVisible = selected
     ? 'opacity-100'
     : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
@@ -445,9 +525,20 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
        */}
       {lod === 'overview' ? null : (
         <div
-          className={`nodrag nopan absolute bottom-full left-0 z-20 pb-2 transition-opacity ${floatingBarVisible}`}
+          className={`nodrag nopan absolute bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2 transition-opacity ${floatingBarVisible}`}
         >
-          <div className="floating-shadow flex items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
+          <div className="floating-shadow flex flex-nowrap items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
+            <input
+              ref={replaceInput}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file !== undefined) replaceArtifact?.(id, file);
+                event.target.value = '';
+              }}
+            />
             {data.entry ? null : (
               <>
                 <FloatingAction
@@ -458,6 +549,26 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 <FloatingDivider />
               </>
             )}
+            {copyable ? (
+              <>
+                <FloatingAction
+                  icon="description"
+                  label="复制文案"
+                  onClick={() => runtime.onCopyArtifactText?.(id)}
+                />
+                <FloatingDivider />
+              </>
+            ) : null}
+            {data.media === 'image' ? (
+              <>
+                <FloatingAction
+                  icon="upload_file"
+                  label="替换本地图"
+                  onClick={() => replaceInput.current?.click()}
+                />
+                <FloatingDivider />
+              </>
+            ) : null}
             <FloatingAction
               icon="download"
               label="下载"
@@ -465,6 +576,25 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               onClick={() => openArtifactDownload(view.downloadUrl)}
             />
             <FloatingDivider />
+            {showCompareOriginal || showRestoreOriginal ? (
+              <>
+                {showCompareOriginal ? (
+                  <FloatingAction
+                    icon="swap_horiz"
+                    label="对比 AI 原稿"
+                    onClick={() => runtime.onOpenCompareOriginal?.(id)}
+                  />
+                ) : null}
+                {showRestoreOriginal ? (
+                  <FloatingAction
+                    icon="refresh"
+                    label="恢复 AI 原稿"
+                    onClick={() => runtime.onRestoreOriginal?.(id)}
+                  />
+                ) : null}
+                <FloatingDivider />
+              </>
+            ) : null}
             <FloatingAction
               icon="swap_horiz"
               label="切换类型"
@@ -564,6 +694,33 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             />
           )}
         </div>
+
+        {/*
+         * The multi-candidate comparison, offered at the card itself so an operator does not
+         * have to open a modal to discover the step gave them options. It is loud on purpose:
+         * the comparison is the primary way to choose between images, and a quiet link next to
+         * a footer would keep being missed.
+         */}
+        {showBranchCompare && lod !== 'overview' ? (
+          <div className="nodrag nopan mt-2 flex items-center gap-1.5" data-branch-compare="true">
+            <button
+              type="button"
+              className="flex h-8 flex-1 items-center justify-center gap-1 rounded-[6px] bg-accent-solid px-2 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+              onClick={() => runtime.onOpenBranchCompare?.(id)}
+            >
+              <CardIcon name="call_split" size={14} />
+              并排比稿 ({imageCandidateCount} 方案)
+            </button>
+            <button
+              type="button"
+              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-[6px] border border-border-step bg-card-artifact px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+              onClick={() => replaceInput.current?.click()}
+            >
+              <CardIcon name="upload_file" size={13} />
+              替换本地图
+            </button>
+          </div>
+        ) : null}
 
         {isWaiting && lod !== 'overview' ? (
           <div className="nodrag nopan mt-2 space-y-1.5">
@@ -705,7 +862,11 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           <div className="flex items-center gap-1">
             {manual ? (
               <span className="inline-flex items-center rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
-                手动改稿
+                已手动改稿
+              </span>
+            ) : node?.artifact?.origin === 'human_relay' ? (
+              <span className="inline-flex items-center rounded-[4px] bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                已人工接力
               </span>
             ) : view.fromCache ? (
               <span className="inline-flex items-center gap-0.5 font-mono-sm text-mono-sm font-medium text-success-ink">
@@ -800,7 +961,7 @@ function FloatingAction(props: {
       type="button"
       disabled={disabled}
       {...(triggerId === undefined ? {} : { 'data-type-switcher-trigger': triggerId })}
-      className="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+      className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
       onClick={onClick}
     >
       <CardIcon name={icon} size={13} />

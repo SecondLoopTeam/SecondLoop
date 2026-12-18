@@ -94,6 +94,8 @@ export interface CanvasActions {
   onRestoreOriginal?(nodeId: string): void;
   /** 打开分支对比视图。 */
   onOpenBranchCompare?(nodeId: string): void;
+  /** 用本地文件替换产物（走详情抽屉同样的上传 + 版本写入流程）。 */
+  onReplaceArtifact?(nodeId: string, file: File): void;
   /** 人工接力：用人工产物替代某失败步骤的产出产物。 */
   onRelayStep?(
     nodeId: string,

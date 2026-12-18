@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ArtifactEnvelope } from '../index.js';
-import { manualInputHash, pickArtifactRow } from './artifact-selection.js';
+import { manualInputHash, pickArtifactRow, relayInputHash } from './artifact-selection.js';
 
 /**
  * Which row wins when one artifact node has both an AI row and a manual one.
@@ -71,6 +71,34 @@ describe('pickArtifactRow', () => {
     expect(pickArtifactRow([a, b])?.artifactId).toBe('bbb');
     expect(pickArtifactRow([b, a])?.artifactId).toBe('bbb');
   });
+
+  it('prefers a human_relay row over the AI row', () => {
+    const ai = envelope({ artifactId: 'ai', origin: 'run' });
+    const relay = envelope({ artifactId: 'relay', origin: 'human_relay' });
+
+    expect(pickArtifactRow([ai, relay])?.artifactId).toBe('relay');
+    expect(pickArtifactRow([relay, ai])?.artifactId).toBe('relay');
+  });
+
+  it('prefers a manual edit over a human_relay row at the same attempt', () => {
+    // The P0-2 bug: editing a relayed artifact writes a `manual` row with the same
+    // attempt (1) as the relay it was based on. On a shared tier the winner fell through to
+    // a raw UUID comparison, so the operator's fresh edit lost roughly half the time. The
+    // strict tiers make the manual edit win regardless of id ordering.
+    const relayLowerId = envelope({ artifactId: 'aaa', origin: 'human_relay', attempt: 1 });
+    const manualHigherId = envelope({ artifactId: 'zzz', origin: 'manual', attempt: 1 });
+    expect(pickArtifactRow([relayLowerId, manualHigherId])?.artifactId).toBe('zzz');
+
+    const manualLowerId = envelope({ artifactId: 'aaa', origin: 'manual', attempt: 1 });
+    const relayHigherId = envelope({ artifactId: 'zzz', origin: 'human_relay', attempt: 1 });
+    expect(pickArtifactRow([manualLowerId, relayHigherId])?.artifactId).toBe('aaa');
+  });
+
+  it('lets a higher attempt beat a lower one within the same origin tier', () => {
+    const olderRelay = envelope({ artifactId: 'old', origin: 'human_relay', attempt: 1 });
+    const newerRelay = envelope({ artifactId: 'new', origin: 'human_relay', attempt: 2 });
+    expect(pickArtifactRow([olderRelay, newerRelay])?.artifactId).toBe('new');
+  });
 });
 
 describe('manualInputHash', () => {
@@ -83,5 +111,20 @@ describe('manualInputHash', () => {
 
   it('separates successive manual versions of the same artifact', () => {
     expect(manualInputHash('ai', 1)).not.toBe(manualInputHash('ai', 2));
+  });
+});
+
+describe('relayInputHash', () => {
+  it('lives in its own namespace, clear of cache keys and manual rows', () => {
+    const hash = relayInputHash('a-cut', 'run-new');
+
+    expect(hash).toBe('relay:run-new:a-cut:1');
+    expect(hash.startsWith('relay:')).toBe(true);
+    expect(hash.startsWith('manual:')).toBe(false);
+  });
+
+  it('separates relays by run and by node', () => {
+    expect(relayInputHash('a-cut', 'run-1')).not.toBe(relayInputHash('a-cut', 'run-2'));
+    expect(relayInputHash('a-cut', 'run-1')).not.toBe(relayInputHash('a-other', 'run-1'));
   });
 });

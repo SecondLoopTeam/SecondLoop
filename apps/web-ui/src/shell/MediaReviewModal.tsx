@@ -21,6 +21,8 @@ export interface MediaReviewModalProps {
   sizeLabel?: string;
   manual: boolean;
   waitingApproval: boolean;
+  /** 该节点是否存在不可变 AI 原稿；接力后手改的产物无原稿，不显示「恢复 AI 原稿」。 */
+  hasAiOriginal?: boolean;
   sourceLabel?: string;
   busy: boolean;
   onApprove(): void;
@@ -105,6 +107,7 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
+          hasAiOriginal={props.hasAiOriginal === true}
           canSave={false}
           changed={false}
           downloadUrl={props.url}
@@ -156,7 +159,7 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
             )}
           </div>
 
-          {props.onRestore === undefined || !props.manual ? null : (
+          {props.onRestore === undefined || !props.manual || props.hasAiOriginal !== true ? null : (
             <button
               type="button"
               onClick={props.onRestore}

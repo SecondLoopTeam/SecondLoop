@@ -1,0 +1,40 @@
+{
+  "targetType": "web",
+  "name": "p15-retry-instruction",
+  "description": "P1.5 失败抽屉「带修改意见重试」：打开 p15-failure 的失败步骤抽屉，断言三区之一「带修改意见重试」与两枚按钮「带上意见仅重试此步 / 带上意见重跑下游」存在（空输入时应禁用，禁用态需 CDP 探针，DSL 只断言文案）；填入「更口语化、控制在 300 字以内」后点上「带上意见仅重试此步」提交，断言画布跟随新 Run（第 2 次）。会真实起一次 Run，须先启动 mock-provider 并 seed 指向 mock；重跑本剧本前重新 seed。",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p15-failure" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "workflow", "action": "assert", "expect": { "text": "P1.5 验收 · 失败接力" } },
+
+    { "name": "open-failed-step", "action": "click", "target": "[data-node-id=\"p15f-write\"] h3" },
+    { "name": "drawer-settle", "action": "wait", "ms": 800 },
+
+    { "name": "failure-error", "action": "assert", "expect": { "text": "模型服务返回 500" } },
+    { "name": "failure-single", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "retry-section", "action": "assert", "expect": { "text": "带修改意见重试" } },
+    { "name": "retry-single", "action": "assert", "expect": { "text": "带上意见仅重试此步" } },
+    { "name": "retry-downstream", "action": "assert", "expect": { "text": "带上意见重跑下游" } },
+    { "name": "relay-zone", "action": "assert", "expect": { "text": "跳过此步 · 用我手填的替代内容继续跑" } },
+
+    { "name": "type-instruction", "action": "fill", "target": "textarea[data-revision-input=\"true\"]", "value": "更口语化、控制在 300 字以内" },
+    { "name": "type-settle", "action": "wait", "ms": 300 },
+    { "name": "submit-retry", "action": "click", "target": "带上意见仅重试此步" },
+    { "name": "run-settle", "action": "wait", "ms": 6500 },
+    { "name": "follow-new-run", "action": "assert", "expect": { "text": "第 2 次" } },
+    { "name": "workflow-kept", "action": "assert", "expect": { "text": "P1.5 验收 · 失败接力" } },
+
+    { "name": "to-dark-1280", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 500 },
+    { "name": "dark-new-run", "action": "assert", "expect": { "text": "第 2 次" } },
+    { "name": "probe-dark-1280", "action": "assert", "probe": ["overlap"] },
+
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 500 },
+    { "name": "wide-workflow", "action": "assert", "expect": { "text": "P1.5 验收 · 失败接力" } },
+    { "name": "to-light-1440", "action": "click", "target": "切换到明色" },
+    { "name": "light-settle", "action": "wait", "ms": 500 }
+  ],
+  "url": "{{baseUrl}}/?graph=p15-failure"
+}

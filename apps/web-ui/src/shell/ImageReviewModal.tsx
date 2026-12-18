@@ -26,6 +26,8 @@ export interface ImageReviewModalProps {
   activeNodeId: string;
   manual: boolean;
   waitingApproval: boolean;
+  /** 该节点是否存在不可变 AI 原稿；接力后手改的产物无原稿，不显示「恢复 AI 原图」。 */
+  hasAiOriginal?: boolean;
   sourceLabel?: string;
   onSelect(nodeId: string): void;
   onApprove(nodeId: string): void;
@@ -85,6 +87,7 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
+          hasAiOriginal={props.hasAiOriginal === true}
           canSave={false}
           changed={false}
           downloadUrl={active?.preview?.url}
@@ -210,7 +213,7 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
             <Icon name="upload_file" size={14} className="text-text-secondary" />
             <span>上传本地图片替换</span>
           </button>
-          {props.manual ? (
+          {props.hasAiOriginal === true && props.manual ? (
             <button
               type="button"
               onClick={() => props.onRestore(props.activeNodeId)}
