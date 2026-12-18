@@ -45,6 +45,52 @@ function emptyBlackboard(): BlackboardSnapshot {
   };
 }
 
+/** A copy of a blackboard with the given reference assets merged in. */
+function withAssetUris(
+  blackboard: BlackboardSnapshot,
+  assetUris: Record<string, string>,
+): BlackboardSnapshot {
+  if (Object.keys(assetUris).length === 0) return blackboard;
+  return {
+    ...blackboard,
+    assetUris: { ...blackboard.assetUris, ...assetUris },
+    contentHash: computeBlackboardContentHash(blackboard.entries, {
+      ...blackboard.assetUris,
+      ...assetUris,
+    }),
+  };
+}
+
+function tailOfAssetUri(assetUri: string): string {
+  const withoutQuery = assetUri.split(/[?#]/u)[0] ?? assetUri;
+  const segments = withoutQuery.split('/');
+  const tail = segments[segments.length - 1] ?? '';
+  return tail === '' ? assetUri : tail;
+}
+
+/**
+ * Fold the reference attachments of a one-sentence creation into blackboard `assetUris`.
+ *
+ * The key is the display file name when present, otherwise the URI's last segment, so the
+ * model can refer to a reference by a name the operator recognises. Same-name entries keep
+ * the last one: the operator attached the newer file later, and the blackboard holds one
+ * reference per name. Non-array or malformed entries are ignored rather than failing the
+ * whole creation.
+ */
+function attachmentAssetUris(raw: unknown): Record<string, string> {
+  if (!Array.isArray(raw)) return {};
+  const assetUris: Record<string, string> = {};
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue;
+    const entry = item as Record<string, unknown>;
+    const assetUri = typeof entry.assetUri === 'string' ? entry.assetUri.trim() : '';
+    if (assetUri === '') continue;
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    assetUris[name === '' ? tailOfAssetUri(assetUri) : name] = assetUri;
+  }
+  return assetUris;
+}
+
 /**
  * A template has to arrive with a topic.
  *
@@ -129,7 +175,20 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
     const graphId = randomUUID();
 
     let graph = emptyGraph(graphId);
+    let agentAssetUris: Record<string, string> = {};
     if (body.seed === 'agent') {
+      agentAssetUris = attachmentAssetUris(body.attachments);
+      const baseInstruction =
+        typeof body.instruction === 'string' && body.instruction !== ''
+          ? body.instruction
+          : name;
+      const referenceNames = Object.keys(agentAssetUris);
+      // The agent prompt reads blackboard entries, not `assetUris`, so name the references
+      // in the instruction too. Without this the model cannot tell that files were attached.
+      const instruction =
+        referenceNames.length === 0
+          ? baseInstruction
+          : `${baseInstruction}\n参考素材：${referenceNames.join('、')}`;
       // A failed proposal must not leave a half-created workflow behind: the row is written
       // after this block, so answering 502 here means the operator retries a clean slate
       // instead of finding an empty canvas they did not ask for. The message is passed
@@ -137,16 +196,13 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       let proposed;
       try {
         proposed = await proposeMutations({
-        llmGateway: deps.llmGateway,
-        config: deps.config,
-        graph,
-        blackboard: emptyBlackboard(),
-        skills: await listSkills(deps.config.skillsRoot),
-        scope: { kind: 'graph' },
-        instruction:
-          typeof body.instruction === 'string' && body.instruction !== ''
-            ? body.instruction
-            : name,
+          llmGateway: deps.llmGateway,
+          config: deps.config,
+          graph,
+          blackboard: withAssetUris(emptyBlackboard(), agentAssetUris),
+          skills: await listSkills(deps.config.skillsRoot),
+          scope: { kind: 'graph' },
+          instruction,
         });
       } catch (cause: unknown) {
         return c.json(
@@ -175,7 +231,12 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       }
     }
 
-    const blackboard = body.seed === 'template' ? templateBlackboard() : emptyBlackboard();
+    const blackboard =
+      body.seed === 'template'
+        ? templateBlackboard()
+        : body.seed === 'agent'
+          ? withAssetUris(emptyBlackboard(), agentAssetUris)
+          : emptyBlackboard();
     // Index first: the draft row is unreachable without it, and `save` writes the draft and
     // its undo baseline in two statements that assume the workflow exists.
     await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId, name });

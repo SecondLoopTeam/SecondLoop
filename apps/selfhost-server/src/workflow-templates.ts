@@ -87,7 +87,7 @@ export function listTemplates(skills: readonly SkillSummary[]): WorkflowTemplate
  *
  * The first skill gets an entry artifact on its first declared input; each later skill is
  * fed from the previous skill's first output. That is a chain, not a general graph solver —
- * these three templates are all linear, and a linear chain is what an empty-workspace
+ * these templates are all linear, and a linear chain is what an empty-workspace
  * starter should be. A skill declaring no inputs (`xhs-note-writer`) simply starts the
  * chain without an entry artifact in front of it.
  */
