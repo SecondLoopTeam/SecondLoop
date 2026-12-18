@@ -6,6 +6,7 @@ import { ArtifactCard } from './ArtifactCard.js';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
+import type { GraphIR } from '@secondloop/core';
 import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
 
@@ -81,6 +82,44 @@ function artifactData(over: Partial<ArtifactFlowData> = {}): ArtifactFlowData {
     ghost: false,
     ...over,
   };
+}
+
+function graphWithProducer(): GraphIR {
+  return {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'p1',
+        nodeType: 'step',
+        label: '生图步骤',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'image', skillVersion: '1.0.0' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+      },
+      {
+        id: 'n1',
+        nodeType: 'artifact',
+        label: '配图',
+        dataType: { media: 'image', cardinality: 'single' },
+      },
+    ],
+    edges: [
+      {
+        id: 'e1',
+        source: 'p1',
+        target: 'n1',
+        slot: 'card',
+        kind: 'data',
+        direction: 'step_to_artifact',
+      },
+    ],
+  } as GraphIR;
 }
 
 function render(node: React.ReactElement, rt: CanvasRuntimeValue): string {
@@ -265,6 +304,43 @@ describe('failure recovery actions', () => {
     );
     expect(model).toContain('去检查模型设置');
     expect(business).not.toContain('去检查模型设置');
+  });
+
+  it('attributes a failed artifact with no own error to its producing step', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        graph: graphWithProducer(),
+        runtimes: {
+          n1: {
+            state: 'failed',
+            attempt: 0,
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+          p1: {
+            state: 'failed',
+            attempt: 0,
+            error: 'fetch failed',
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+        },
+      }),
+    );
+    expect(html).toContain('上游「生图步骤」执行失败');
+    expect(html).toContain('连不上模型服务');
+    expect(html).toContain('去检查模型设置');
+  });
+
+  it('still shows the settings shortcut when only the artifact itself has the error', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      failedRuntime({ state: 'failed', error: 'fetch failed' }),
+    );
+    expect(html).toContain('连不上模型服务');
+    expect(html).toContain('去检查模型设置');
+    expect(html).not.toContain('上游「');
   });
 });
 
