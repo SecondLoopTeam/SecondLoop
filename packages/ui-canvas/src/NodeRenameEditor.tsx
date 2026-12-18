@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isImeComposing } from './chat-input.js';
 
 /**
  * The in-place rename popover.
@@ -69,6 +70,10 @@ export function NodeRenameEditor(props: NodeRenameEditorProps) {
         onKeyDown={(event) => {
           if (event.key === 'Enter') {
             event.preventDefault();
+            // While an IME is composing, this Enter picks a candidate — the same guard the
+            // command palette and the composers use. Without it a Chinese name is committed
+            // half-typed by the very keystroke that was only choosing a word.
+            if (isImeComposing(event)) return;
             commit();
           } else if (event.key === 'Escape') {
             event.preventDefault();

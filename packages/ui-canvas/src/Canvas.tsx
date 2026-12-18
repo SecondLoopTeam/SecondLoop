@@ -209,6 +209,16 @@ function CanvasSurface(props: CanvasProps) {
   // whether it would accept the drop. Null when no connection is being dragged.
   const [dragSourceId, setDragSourceId] = useState<string | null>(null);
 
+  /**
+   * The connection the operator picked, as an id rather than a flag on the edge.
+   *
+   * The selected edge must survive a `derived` rebuild: selecting an edge drops the node
+   * selection in the shell, and that prop change re-runs `graphToFlow`, whose edges carry no
+   * selection. Keeping the id here and folding it into every derived edge list is what makes
+   * the 断开连线 button stay put instead of vanishing under the operator's pointer.
+   */
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+
   const derived = useMemo(
     () =>
       graphToFlow(graph, positions, {
@@ -222,8 +232,14 @@ function CanvasSurface(props: CanvasProps) {
       }),
     [graph, positions, highlight, selectedNodeId, blockedEdgeIds, run, dragSourceId],
   );
+  // The rendered edge list: the derived lines plus the one selection, recomputed from the id
+  // so no other pass (a poll, a re-selected node, a diff apply) can quietly clear it.
+  const derivedEdges = useMemo(
+    () => applyEdgeSelection(derived.edges, selectedEdgeId),
+    [derived, selectedEdgeId],
+  );
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(derived.nodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derived.edges);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derivedEdges);
 
   const { zoom } = useViewport();
   const lod = lodForZoom(zoom);
@@ -233,8 +249,8 @@ function CanvasSurface(props: CanvasProps) {
   // because those do not change either prop's identity.
   useEffect(() => {
     setNodes(derived.nodes);
-    setEdges(derived.edges);
-  }, [derived, setNodes, setEdges]);
+    setEdges(derivedEdges);
+  }, [derived, derivedEdges, setNodes, setEdges]);
 
 
   const runtimes = useMemo<Record<string, NodeRuntime>>(
@@ -584,7 +600,6 @@ function CanvasSurface(props: CanvasProps) {
    * mutates on its own — the menu's clicks leave as `onNodeAction`, the disconnect button
    * as `onDisconnectEdge`.
    */
-  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     nodeId: string;
     x: number;
@@ -597,32 +612,36 @@ function CanvasSurface(props: CanvasProps) {
 
   const handleEdgeClick = useCallback(
     (_event: ReactMouseEvent, edge: FlowEdge) => {
-      setSelectedEdgeId(edge.id);
-      onEdgeSelectionChange?.(edge.id);
       setContextMenu(null);
-      setEdges((current) =>
-        current.map((candidate) =>
-          candidate.id === edge.id
-            ? { ...candidate, selected: true }
-            : candidate.selected === true
-              ? { ...candidate, selected: false }
-              : candidate,
-        ),
-      );
+      // Only a plain data edge can be cut from the line itself: a branch/loop/prune edge and
+      // a diff ghost are structural edits, so clicking one must not arm 断开连线.
+      const deletable = edge.data?.kind === 'data' && edge.data?.ghost !== true;
+      const nextId = deletable ? edge.id : null;
+      setSelectedEdgeId(nextId);
+      onEdgeSelectionChange?.(nextId);
+      // React Flow also marks the clicked edge selected on its own; for a non-deletable edge
+      // that highlight has to be taken back, or it outlives the selection it belongs to.
+      setEdges((current) => applyEdgeSelection(current, nextId));
     },
     [setEdges, onEdgeSelectionChange],
   );
+
+  // A connection that is no longer in the graph cannot stay selected: the shell clears its
+  // own mirror when it cuts one, but the cut may arrive from a shortcut or an undo, and a
+  // stale id here would re-arm 断开连线 the moment an undo put the line back.
+  useEffect(() => {
+    if (selectedEdgeId === null) return;
+    if (derived.edges.some((edge) => edge.id === selectedEdgeId)) return;
+    setSelectedEdgeId(null);
+    onEdgeSelectionChange?.(null);
+  }, [derived, selectedEdgeId, onEdgeSelectionChange]);
 
   const handlePaneClick = useCallback(() => {
     onSelectNode(null);
     setSelectedEdgeId(null);
     onEdgeSelectionChange?.(null);
     setContextMenu(null);
-    setEdges((current) =>
-      current.some((edge) => edge.selected === true)
-        ? current.map((edge) => (edge.selected === true ? { ...edge, selected: false } : edge))
-        : current,
-    );
+    setEdges((current) => applyEdgeSelection(current, null));
   }, [onSelectNode, setEdges, onEdgeSelectionChange]);
 
   const handleNodeClick = useCallback(
@@ -632,11 +651,7 @@ function CanvasSurface(props: CanvasProps) {
       // selected otherwise, and Delete would have two candidate targets.
       setSelectedEdgeId(null);
       onEdgeSelectionChange?.(null);
-      setEdges((current) =>
-        current.some((edge) => edge.selected === true)
-          ? current.map((edge) => (edge.selected === true ? { ...edge, selected: false } : edge))
-          : current,
-      );
+      setEdges((current) => applyEdgeSelection(current, null));
     },
     [onSelectNode, setEdges, onEdgeSelectionChange],
   );
@@ -821,6 +836,31 @@ function CanvasSurface(props: CanvasProps) {
       )}
     </CanvasRuntimeContext.Provider>
   );
+}
+
+/**
+ * The rendered edge list for one selection.
+ *
+ * Selection is a function of `selectedEdgeId` and never of the previous list, so a rebuild of
+ * the derived edges cannot strand a stale flag: the same id yields the same answer no matter
+ * what happened in between. A non-selectable edge (a diff ghost, a preview line) is never
+ * selected, even when its id still matches a connection the operator picked before it became
+ * one — a line that cannot be cut must not offer to cut itself.
+ */
+export function applyEdgeSelection(
+  edges: readonly FlowEdge[],
+  selectedEdgeId: string | null,
+): FlowEdge[] {
+  let changed = false;
+  const next = edges.map((edge) => {
+    const selected = edge.id === selectedEdgeId && edge.selectable !== false;
+    if ((edge.selected === true) === selected) return edge;
+    changed = true;
+    return { ...edge, selected };
+  });
+  // Returning the input itself when nothing moved keeps the sync effect from re-setting the
+  // state on every render of an unselected canvas.
+  return changed ? next : (edges as FlowEdge[]);
 }
 
 /**

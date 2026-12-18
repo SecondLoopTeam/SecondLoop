@@ -100,4 +100,35 @@ describe('NodeRenameEditor', () => {
     expect(onCommit).not.toHaveBeenCalled();
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
+
+  it('refuses Enter while an IME composition is active', async () => {
+    const onCommit = vi.fn();
+    const container = await mount(editor({ onCommit }));
+    const input = container.querySelector('input');
+    if (input === null) throw new Error('input missing');
+    setValue(input, '半成品');
+    await act(async () => {
+      // The candidate list's confirm Enter arrives mid-composition; it must not commit the
+      // half-typed name.
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }),
+      );
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it('refuses the legacy keyCode 229 Enter from an IME', async () => {
+    const onCommit = vi.fn();
+    const container = await mount(editor({ onCommit }));
+    const input = container.querySelector('input');
+    if (input === null) throw new Error('input missing');
+    setValue(input, '半成品');
+    const composing = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+    // Browsers that predate `isComposing` report 229 for a composition Enter.
+    Object.defineProperty(composing, 'keyCode', { value: 229 });
+    await act(async () => {
+      input.dispatchEvent(composing);
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+  });
 });

@@ -1676,6 +1676,9 @@ export function App() {
   /** Break one edge; the canvas reports the edge id from a selected connection. */
   const handleDisconnectEdge = useCallback(
     (edgeId: string) => {
+      // The connection is gone, so the selection that armed it is gone too: leaving it set
+      // would let a later ⌫ try to disconnect an edge that no longer exists.
+      setSelectedEdgeId(null);
       void applyMutationsDirect(buildDisconnectMutations(edgeId), '断开连线');
     },
     [applyMutationsDirect],
@@ -2627,6 +2630,9 @@ export function App() {
       }
       if (id.startsWith('node:')) {
         const nodeId = id.slice('node:'.length);
+        // Switching to a node drops any connection selection, or a later ⌫ would cut the edge
+        // the operator left behind instead of the node they are now looking at.
+        setSelectedEdgeId(null);
         setSelectedNodeId(nodeId);
         focusNonceRef.current += 1;
         setFocusRequest({ nodeId, nonce: focusNonceRef.current });
@@ -2639,6 +2645,7 @@ export function App() {
       if (id.startsWith('run:')) {
         // Same view switch the run-history menu makes: follow the run, drop any node selection.
         setSelectedRunId(id.slice('run:'.length));
+        setSelectedEdgeId(null);
         setSelectedNodeId(null);
         setDrawerTab(null);
         return;

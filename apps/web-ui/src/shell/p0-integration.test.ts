@@ -226,11 +226,59 @@ describe('canvas deletion and edge-selection wiring (F2)', () => {
 
   it('reports edge-selection changes up on select, pane clear and node select', () => {
     expect(canvas).toContain('onEdgeSelectionChange?(edgeId: string | null): void;');
-    expect(canvas).toContain('onEdgeSelectionChange?.(edge.id)');
+    // An edge React Flow cannot cut (a branch, a ghost) reports a cleared selection instead
+    // of arming 断开连线 for it.
+    expect(canvas).toContain('onEdgeSelectionChange?.(nextId)');
     expect(canvas).toContain('onEdgeSelectionChange?.(null)');
     expect(canvas).toMatch(
       /const handleNodeClick = useCallback\([\s\S]*?onEdgeSelectionChange\?\.\(null\)/u,
     );
+  });
+
+  it('derives edge selection from the id so a re-derive cannot clear it (E1)', () => {
+    expect(canvas).toContain('const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);');
+    // The rendered edges are a pure function of the derived list and the selected id, so
+    // selecting an edge (which clears the node selection and re-runs graphToFlow) keeps it.
+    expect(canvas).toMatch(
+      /const derivedEdges = useMemo\([\s\S]*?applyEdgeSelection\(derived\.edges, selectedEdgeId\)/u,
+    );
+    expect(canvas).toContain('setEdges(derivedEdges)');
+    expect(canvas).not.toContain('setEdges(derived.edges)');
+    expect(canvas).toContain('export function applyEdgeSelection(');
+  });
+
+  it('only arms 断开连线 on a plain data edge (E2)', () => {
+    const clickBody = canvas.slice(
+      canvas.indexOf('const handleEdgeClick = useCallback('),
+      canvas.indexOf('const handlePaneClick = useCallback('),
+    );
+    expect(clickBody.length).toBeGreaterThan(0);
+    expect(clickBody).toContain("edge.data?.kind === 'data'");
+    expect(clickBody).toContain('edge.data?.ghost !== true');
+    expect(clickBody).toContain('const nextId = deletable ? edge.id : null;');
+  });
+
+  it('drops the edge selection when the edge is cut or the view moves (E3)', () => {
+    const disconnectBody = app.slice(
+      app.indexOf('const handleDisconnectEdge = useCallback('),
+      app.indexOf('const handleStopRun = useCallback('),
+    );
+    expect(disconnectBody).toContain('buildDisconnectMutations(edgeId)');
+    expect(disconnectBody).toContain('setSelectedEdgeId(null);');
+    const paletteBody = app.slice(
+      app.indexOf('const handlePaletteExecute = useCallback('),
+      app.indexOf('// The palette\'s contents'),
+    );
+    const nodeBranch = paletteBody.slice(
+      paletteBody.indexOf("if (id.startsWith('node:'))"),
+      paletteBody.indexOf("if (id.startsWith('workflow:'))"),
+    );
+    expect(nodeBranch).toContain('setSelectedEdgeId(null);');
+    const runBranch = paletteBody.slice(paletteBody.indexOf("if (id.startsWith('run:'))"));
+    expect(runBranch).toContain('setSelectedEdgeId(null);');
+    // The canvas drops its own selection once the edge leaves the graph, so a cut that
+    // arrives from a shortcut or an undo cannot resurrect the button.
+    expect(canvas).toContain('if (derived.edges.some((edge) => edge.id === selectedEdgeId)) return;');
   });
 });
 
