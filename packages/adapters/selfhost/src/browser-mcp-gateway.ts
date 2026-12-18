@@ -214,6 +214,10 @@ function redact(text: string): string {
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[redacted]')
     .replace(/(Cookie:\s*)[^\n]+/gi, '$1[redacted]')
     .replace(/(slpx\.)[A-Za-z0-9._-]+/gi, '$1[redacted]')
+    // A CDP websocket endpoint (with or without a devtools token) must never reach the log.
+    .replace(/(wss?:\/\/)[^\s"'<>]*\/devtools\/[^\s"'<>]*/gi, '$1[redacted]')
+    // A base64 screenshot echoed inside a reason/error string.
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, 'data:image/[redacted]')
     .replace(/("?(?:password|secret|token|api[_-]?key|authorization)"?\s*[:=]\s*")[^"]*(")/gi, '$1[redacted]$2');
 }
 
@@ -257,37 +261,45 @@ const BROWSER_TOOL_NAMES = new Set([
 ]);
 
 /**
- * A redacted, single-line summary of a browser tool call.
+ * A redacted, Chinese, single-line summary of a browser tool call.
  *
  * Deliberately coarse: a goto exposes only host+path (the query/hash can carry a token), a
  * click/fill exposes the ref/selector (never a filled value), an extract its mode, and a
- * login request its reason. `redact()` runs over the result so a reason that happens to
- * echo a credential cannot leak.
+ * login request its reason. The prefix is Chinese so the operator's timeline never reads a
+ * raw `ref:` / `selector:` / `mode:` engineering prefix.
  */
 function toolEventDetail(name: string, args: Record<string, unknown>): string {
   const clean = (value: string): string => redact(value).replace(/\s+/gu, ' ').trim();
+  const target = (): string | undefined => {
+    const ref = asString(args.ref);
+    if (ref !== undefined) return ref;
+    return asString(args.selector);
+  };
   switch (name) {
     case 'browser_goto': {
       const url = asString(args.url);
       if (url === undefined) return '';
       try {
         const parsed = new URL(url);
-        return clean(`${parsed.host}${parsed.pathname}`);
+        return clean(`打开 ${parsed.host}${parsed.pathname}`);
       } catch {
-        return clean(url);
+        // `new URL` can reject a malformed value; strip `?query`/`#hash` before it reaches
+        // the log so a token smuggled in the query string cannot leak.
+        const stripped = url.split(/[?#]/u)[0] ?? url;
+        return clean(`打开 ${stripped}`);
       }
     }
-    case 'browser_click':
+    case 'browser_click': {
+      const where = target();
+      return where === undefined ? '' : clean(`点击元素 ${where}`);
+    }
     case 'browser_fill': {
-      const ref = asString(args.ref);
-      if (ref !== undefined) return clean(`ref: ${ref}`);
-      const selector = asString(args.selector);
-      if (selector !== undefined) return clean(`selector: ${selector}`);
-      return '';
+      const where = target();
+      return where === undefined ? '' : clean(`填写 ${where}`);
     }
     case 'browser_extract': {
       const mode = asString(args.mode);
-      return mode === undefined ? '' : clean(`mode: ${mode}`);
+      return mode === undefined ? '提取网页内容' : clean(`提取（${mode}）`);
     }
     case 'request_human_login': {
       const reason = asString(args.reason);
@@ -296,6 +308,27 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
     default:
       return '';
   }
+}
+
+/** A redacted, single-line, bounded error summary for a failed tool call. */
+function summariseToolError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const summary = redact(raw).replace(/\s+/gu, ' ').trim().slice(0, 200);
+  return summary === '' ? '浏览器工具调用失败' : summary;
+}
+
+/** The first text block of an MCP tool result, used to surface its `isError` reason. */
+function resultText(result: Record<string, unknown>): string {
+  const content = result['content'];
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block !== null && typeof block === 'object') {
+        const text = (block as { text?: unknown }).text;
+        if (typeof text === 'string' && text !== '') return text;
+      }
+    }
+  }
+  return '';
 }
 
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
@@ -466,18 +499,29 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   ): Promise<Record<string, unknown>> {
     // Emit a redacted start/end for the semantic browser tools so the operator's execution
     // log shows progress while the step runs. The detail carries only a scrubbed summary —
-    // never cookies, storage, CDP endpoints or a screenshot payload.
+    // never cookies, storage, CDP endpoints or a screenshot payload. A failed end carries the
+    // redacted short error as its detail, so the timeline can say why it failed, not just that
+    // it did.
     const tracked = BROWSER_TOOL_NAMES.has(name);
-    const detail = tracked ? toolEventDetail(name, args) : '';
-    if (tracked) await emitToolEvent('start', name, detail, claims, toolCallId);
+    const actionDetail = tracked ? toolEventDetail(name, args) : '';
+    if (tracked) await emitToolEvent('start', name, actionDetail, claims, toolCallId);
     let ok = true;
+    let endDetail = actionDetail;
     try {
-      return await runTool(name, args, claims);
+      const result = await runTool(name, args, claims);
+      // A tool can report failure without throwing (`isError` in the MCP result), e.g. a
+      // rejected navigation or a missing required argument.
+      if (tracked && result['isError'] === true) {
+        ok = false;
+        endDetail = summariseToolError(resultText(result));
+      }
+      return result;
     } catch (error) {
       ok = false;
+      endDetail = summariseToolError(error);
       throw error;
     } finally {
-      if (tracked) await emitToolEvent('end', name, detail, claims, toolCallId, ok);
+      if (tracked) await emitToolEvent('end', name, endDetail, claims, toolCallId, ok);
     }
   }
 

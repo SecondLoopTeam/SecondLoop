@@ -233,11 +233,15 @@ export interface TimelineEntry {
 /** A tool's raw English name folded into what it did, never echoed verbatim. */
 function toolTitle(name: string): string {
   const lower = name.toLowerCase();
-  if (/browser|navigat|goto|open_page|visit/.test(lower)) return '打开网页';
-  if (/extract|scrape|crawl|read_page|snapshot/.test(lower)) return '提取网页信息';
-  if (/screenshot|capture/.test(lower)) return '截取页面';
+  // Specific actions first: a broad `/browser/` test used to swallow every browser tool and
+  // report it as "打开网页", so snapshot/click/fill/extract all looked like navigation.
+  if (/request_human_login|human_login|human-login/.test(lower)) return '请求人工登录';
+  if (/snapshot|inspect/.test(lower)) return '检查页面';
+  if (/extract|scrape|crawl|read_page/.test(lower)) return '提取网页信息';
   if (/click|tap/.test(lower)) return '点击页面元素';
-  if (/type|fill|input/.test(lower)) return '填写页面表单';
+  if (/fill|type|input/.test(lower)) return '填写页面表单';
+  if (/goto|navigat|open_page|visit/.test(lower)) return '打开网页';
+  if (/screenshot|capture/.test(lower)) return '截取页面';
   if (/image|draw|diffus|generate_pic/.test(lower)) return '生成图片';
   if (/search/.test(lower)) return '搜索资料';
   if (/save|write|store|upload|persist/.test(lower)) return '保存产出';
@@ -308,9 +312,13 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       case 'tool_end': {
         const failed =
           readString(payload, ['status']) === 'failed' || payload['ok'] === false;
+        // A failed end carries a redacted short error (in `detail`) so the timeline says why,
+        // not just that the call failed. Success ends have no reason to show.
+        const reason = failed ? readString(payload, ['error', 'detail', 'message']) : undefined;
         entries.push({
           seq: event.seq,
           title: failed ? '工具调用失败' : '工具调用完成',
+          ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
           tone: failed ? 'error' : 'info',
         });
         break;

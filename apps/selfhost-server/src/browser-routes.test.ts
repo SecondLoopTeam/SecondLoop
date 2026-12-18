@@ -624,10 +624,11 @@ describe('POST /checkpoints/:runId/:nodeId/abort — atomic gate and stale-seq g
   });
 });
 
-describe('POST /profiles/:key/login-session countdown semantics (P1-3)', () => {
-  it('returns the session login window as expiresAt, not the 60s ticket expiry', async () => {
+describe('POST /profiles/:key/login-session countdown semantics (P1-3 / m-2)', () => {
+  it('returns the container idle-reclaim window as expiresAt, not the 60s ticket expiry', async () => {
     // The settings page shows a countdown for "how long can I still complete this login".
-    // Returning the handshake ticket's 60s expiry made that countdown collapse almost at once.
+    // It must match when the container is actually reclaimed: the idle timeout (600s), not
+    // the 60s ticket nor the larger 900s hard cap.
     const state = harness({});
     const routes = createBrowserRoutes(state.deps);
     const response = await routes.api.request(
@@ -637,8 +638,8 @@ describe('POST /profiles/:key/login-session countdown semantics (P1-3)', () => {
     const body = (await response.json()) as { sessionId: string; embedUrl: string; expiresAt: string };
     expect(body.sessionId).toBe('sess-new');
     const remainingMs = new Date(body.expiresAt).getTime() - Date.now();
-    // The ticket in the harness expires in 60s; the session window must be far longer.
-    expect(remainingMs).toBeGreaterThan(10 * 60 * 1000 - 5_000);
-    expect(remainingMs).toBeLessThanOrEqual(15 * 60 * 1000 + 5_000);
+    // ~600s, matching `idleTimeoutSec`; comfortably above the 60s ticket and below 900s.
+    expect(remainingMs).toBeGreaterThan(9.5 * 60 * 1000);
+    expect(remainingMs).toBeLessThanOrEqual(10.5 * 60 * 1000);
   });
 });
