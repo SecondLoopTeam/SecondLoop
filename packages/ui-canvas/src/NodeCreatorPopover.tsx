@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { DataTypeSpec, MediaKind } from '@secondloop/core';
+import { MEDIA_LABEL_ZH, type DataTypeSpec, type MediaKind } from '@secondloop/core';
 import type { SkillOption } from './skill-variant.js';
 import {
-  MEDIA_LABEL,
   filterSkills,
   groupSkillsForArtifact,
   orderMediaForStep,
@@ -18,6 +17,12 @@ import { CardIcon } from './icons.js';
  * only asks "which one". For a step it lists skills, grouped so the ones that can actually
  * read the upstream artifact sit on top; for an artifact it lists the media the contract
  * allows, with the step's own output media recommended first.
+ *
+ * Every media name this panel prints comes from `MEDIA_LABEL_ZH`, the same map the
+ * refused-drop toast reads through `describeConnectionCheck`: the filter hint and the toast
+ * describe the same fact, so they must say it the same way. `MEDIA_LABEL` (the format-style
+ * name) stays behind for naming the artifact node itself, where 「Markdown」 is the format the
+ * card holds rather than a medium a person picks.
  *
  * It floats at the drop point in viewport coordinates (`position: fixed`) because the drop
  * happened against the window, not against a canvas coordinate the popover could reuse while
@@ -128,7 +133,7 @@ function SkillPicker(props: {
   const filterHint =
     props.upstream === null
       ? '按名称筛选技能'
-      : `仅显示可接收『${MEDIA_LABEL[props.upstream.media]}』的技能`;
+      : `仅显示可接收『${MEDIA_LABEL_ZH[props.upstream.media]}』的技能`;
 
   return (
     <div className="flex max-h-[370px] flex-col">
@@ -265,7 +270,7 @@ function MediaPicker(props: {
               }`}
               onClick={() => props.onChoose(media)}
             >
-              <span>{MEDIA_LABEL[media]}</span>
+              <span>{MEDIA_LABEL_ZH[media]}</span>
               {isRecommended ? (
                 <span className="rounded-[4px] bg-success px-1 py-0.5 font-label-sm text-label-sm text-white">
                   推荐

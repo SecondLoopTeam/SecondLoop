@@ -79,7 +79,7 @@ describe('NodeCreatorPopover skill grouping', () => {
     );
     const text = container.textContent ?? '';
 
-    expect(text).toContain('仅显示可接收『Markdown』的技能');
+    expect(text).toContain('仅显示可接收『文案』的技能');
     expect(text).toContain('完全匹配');
     expect(text).toContain('需微调字段');
     expect(text).toContain('其他技能 (1)');
@@ -107,6 +107,8 @@ describe('NodeCreatorPopover media ordering', () => {
     expect(buttons[0]).toContain('图片');
     expect(buttons[0]).toContain('推荐');
     // The design order is preserved behind the recommendation.
-    expect(buttons[1]).toBe('Markdown');
+    // The hint and the media buttons share `MEDIA_LABEL_ZH` with the refused-drop toast, so
+    // a markdown artifact is 「文案」 here too rather than 「Markdown」.
+    expect(buttons[1]).toBe('文案');
   });
 });

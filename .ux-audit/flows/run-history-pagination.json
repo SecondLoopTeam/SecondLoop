@@ -21,7 +21,7 @@
     {
       "name": "open-runs",
       "action": "click",
-      "target": "第"
+      "target": "span[title^=\"第\"]"
     },
     {
       "name": "menu",

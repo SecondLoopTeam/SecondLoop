@@ -34,6 +34,11 @@
  *   p1-run-1 — yesterday 21:00, waiting_approval on p1-draft, so the history menu shows a
  *              second `第 1 次 · 昨天` row with 待拍板 and the top bar shows 1 处待拍板.
  *
+ * Undo baseline: the draft is seeded with the `workbench_undo` row its `undo_seq = 0` pointer
+ * names — the same row `createWorkbenchStore.save` writes for a draft it creates. Without it the
+ * seeded canvas has an empty undo stack: 顶栏「撤销」 stays disabled and the first edit cannot
+ * be undone. `clean` deletes it with the rest of `p1-workbench`'s undo rows.
+ *
  * Replay safety: the CDP scenario for 「用这次的输入再跑一遍」 starts a real run, so `seed`
  * backs up `provider_credentials` to `.ux-audit/.p1-fixtures-backup.json` and points the three
  * roles' Base URL at `.ux-audit/mock-provider.mjs` (`http://127.0.0.1:4599/v1`, protocol
@@ -408,6 +413,7 @@ async function writeStorage() {
 }
 
 async function insertWorkflow(sql, graphId, name, graph, positions, revision, updatedAt) {
+  const blackboard = emptyBlackboard();
   await sql`
     insert into workflows (workspace_id, graph_id, name, created_at, updated_at)
     values (${WORKSPACE_ID}, ${graphId}, ${name}, now(), ${updatedAt})
@@ -417,8 +423,25 @@ async function insertWorkflow(sql, graphId, name, graph, positions, revision, up
       (workspace_id, graph_id, graph, blackboard, positions, revision, undo_seq, updated_at)
     values
       (${WORKSPACE_ID}, ${graphId}, ${sql.json(graph)},
-       ${sql.json(emptyBlackboard())}, ${sql.json(positions)},
+       ${sql.json(blackboard)}, ${sql.json(positions)},
        ${revision}, 0, now())
+  `;
+  // The row the draft's `undo_seq = 0` pointer names.
+  //
+  // `createWorkbenchStore.save` writes this baseline for a draft it creates, because the
+  // state a canvas starts in is the bottom of its undo stack. A draft inserted straight
+  // into `workbench_drafts` has no such row, so the pointer names nothing: `canUndo` is
+  // false (it checks for a row at `undoSeq - 1`, and `-1` never exists) and every undo is
+  // refused with `nothing_to_undo`. The first edit of a session then gets no undo target at
+  // all, so 顶栏「撤销」 stays disabled and Cmd+Z does nothing. Inserting the same row here
+  // makes the seeded draft behave like one the server created, with the seeded graph as
+  // the state the first undo restores.
+  await sql`
+    insert into workbench_undo
+      (workspace_id, graph_id, seq, graph, blackboard, positions, revision, label, created_at)
+    values
+      (${WORKSPACE_ID}, ${graphId}, 0, ${sql.json(graph)},
+       ${sql.json(blackboard)}, ${sql.json(positions)}, ${revision}, 'create', now())
   `;
 }
 
