@@ -1,5 +1,6 @@
 import type {
   GraphDiff,
+  GraphIssue,
   GraphMutation,
   TypeDiagnostic,
 } from '@secondloop/core';
@@ -32,6 +33,8 @@ export interface PendingPreview {
   summary?: string;
   /** Damage the agent found but was not allowed to fix. */
   conflicts: readonly string[];
+  /** Structured structural issues from the dry run, for plain-Chinese rendering. */
+  graphIssues?: readonly GraphIssue[];
 }
 
 export interface PreviewState {
@@ -105,6 +108,9 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
       return { ...state, status: 'applying', error: null };
 
     case 'applied':
+      // Applying lands the change and clears the canvas highlight in the same beat: a diff
+      // outline that lingers after the draft already contains it would look like a pending
+      // proposal rather than a completed edit.
       return {
         ...state,
         status: 'idle',
@@ -112,7 +118,7 @@ export function previewReducer(state: PreviewState, action: PreviewAction): Prev
         canUndo: action.canUndo,
         canRedo: action.canRedo,
         preview: null,
-        lastDiff: action.diff,
+        lastDiff: null,
         error: null,
         conflict: null,
       };

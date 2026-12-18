@@ -1,4 +1,6 @@
-import type { GraphDiff, TypeDiagnostic } from '@secondloop/core';
+import type { GraphDiff, GraphIR, GraphIssue, TypeDiagnostic } from '@secondloop/core';
+import { describeDiffDetail } from '@secondloop/ui-canvas';
+import type { DiffDetailItem, DiffDetailTone } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 
 /**
@@ -32,10 +34,84 @@ export function DraftIsolationBanner(props: DraftIsolationBannerProps) {
   );
 }
 
+export interface PreviewingNoticeProps {
+  className?: string;
+}
+
+/**
+ * The visible "checking" state between a change request and its dry-run answer.
+ *
+ * It has to appear the moment the request leaves, because the dry run is a real server round
+ * trip and an idle canvas would read as "nothing happened".
+ */
+export function PreviewingNotice(props: PreviewingNoticeProps) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-previewing-notice="true"
+      className={`flex items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/40 px-space-md py-1.5 ${props.className ?? ''}`}
+    >
+      <Icon name="progress_activity" size={15} className="shrink-0 animate-spin text-accent" />
+      <span className="font-body-sm text-body-sm text-accent-ink">正在模拟检查改动…</span>
+    </div>
+  );
+}
+
+export interface PreviewPendingBannerProps {
+  activeRunLabel?: string;
+  onReturnToActiveRun?(): void;
+}
+
+/**
+ * The lightweight strip under the top bar while a checked proposal is still unapplied.
+ *
+ * It sits alongside the draft-isolation banner without competing with it: this one reports
+ * that a preview is waiting for a decision, and the other that a run froze an older draft.
+ */
+export function PreviewPendingBanner(props: PreviewPendingBannerProps) {
+  const returnLabel =
+    props.activeRunLabel === undefined || props.activeRunLabel.trim() === ''
+      ? '切回进行中的运行'
+      : `切回进行中的运行（${props.activeRunLabel}）`;
+  return (
+    <div
+      data-preview-pending-banner="true"
+      className="flex shrink-0 items-center justify-between gap-2 border-b border-accent/30 bg-accent-soft/40 px-space-lg py-1.5"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <Icon name="info" size={15} className="shrink-0 text-accent" />
+        <span className="font-body-sm text-body-sm text-accent-ink">
+          AI 改动预检完成 · 尚未应用（不影响正在进行的运行）
+        </span>
+      </div>
+      {props.onReturnToActiveRun === undefined ? null : (
+        <button
+          type="button"
+          onClick={props.onReturnToActiveRun}
+          className="shrink-0 rounded-lg border border-border bg-surface-raised px-2.5 py-1 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+        >
+          {returnLabel}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export interface DiffPreviewPanelProps {
   diff: GraphDiff;
   diagnostics: readonly TypeDiagnostic[];
-  label: string;
+  /** Kept for callers that still pass the mutation label; never shown as the title. */
+  label?: string;
+  /** Optional short Chinese scope tag beside the fixed title. */
+  scopeLabel?: string;
+  /** The agent's own one-sentence explanation of the change. */
+  summary?: string;
+  issues?: readonly string[];
+  graphIssues?: readonly GraphIssue[];
+  conflicts?: readonly string[];
+  /** The graph the preview was computed against, used to resolve labels. */
+  graph?: GraphIR;
   onApply(): void;
   onDiscard(): void;
   /** Optional shortcut back to the agent conversation (used when the diff sheet would sit
@@ -45,100 +121,208 @@ export interface DiffPreviewPanelProps {
   error: string | null;
 }
 
+const EMPTY_GRAPH: GraphIR = {
+  graphId: '',
+  version: 0,
+  nodes: [],
+  edges: [],
+  blackboardSchemaVersion: 0,
+};
+
+function toneTextClass(tone: DiffDetailTone): string {
+  if (tone === 'added') return 'text-success-ink';
+  if (tone === 'removed') return 'text-danger-ink';
+  return 'text-warning-ink';
+}
+
+function tonePillClass(tone: DiffDetailTone): string {
+  if (tone === 'added') return 'bg-success-soft text-success-ink';
+  if (tone === 'removed') return 'bg-danger-soft text-danger-ink';
+  return 'bg-warning-soft text-warning-ink';
+}
+
+function toneIcon(tone: DiffDetailTone): 'add' | 'edit' | 'remove' {
+  if (tone === 'added') return 'add';
+  if (tone === 'removed') return 'remove';
+  return 'edit';
+}
+
+function CountPill(props: { tone: DiffDetailTone; text: string }) {
+  return (
+    <span
+      data-diff-count={props.tone}
+      className={`inline-flex items-center rounded-full px-2 py-0.5 font-label-sm text-label-sm ${tonePillClass(props.tone)}`}
+    >
+      {props.text}
+    </span>
+  );
+}
+
 /**
  * A batch of proposed graph changes, before it lands.
  *
- * Two blocks, in this order: what changes, then what breaks. A diff shown without its
- * diagnostics would let an operator apply a change that immediately turns an edge
- * incompatible, and the resulting red line would look like a bug rather than a consequence.
+ * The order is fixed: the plain-Chinese summary and counts, then the itemised change list,
+ * then everything that could go wrong (structural issues, conflicts, post-apply type
+ * diagnostics). A diff shown without its diagnostics would let an operator apply a change
+ * that immediately turns an edge incompatible, and the resulting red line would look like a
+ * bug rather than a consequence.
  */
 export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
   const { diff, diagnostics } = props;
-  const added = diff.addedNodes.length;
-  const removed = diff.removedNodeIds.length;
-  const modified = diff.modifiedNodes.length;
-  const addedEdges = diff.addedEdges.length;
-  const removedEdges = diff.removedEdgeIds.length;
-  const changedEdges = diff.modifiedEdges.length;
-  const nothing = added + removed + modified + addedEdges + removedEdges + changedEdges === 0;
+  const detail = describeDiffDetail(diff, props.graph ?? EMPTY_GRAPH, {
+    issues: props.issues,
+    graphIssues: props.graphIssues,
+    conflicts: props.conflicts,
+    diagnostics,
+  });
+  const { counts, items, issues, conflicts } = detail;
+  const total =
+    counts.addedNodes +
+    counts.modifiedNodes +
+    counts.removedNodes +
+    counts.addedEdges +
+    counts.modifiedEdges +
+    counts.removedEdges;
+  const nothing = total === 0;
+  const summary = props.summary?.trim() ?? '';
 
   return (
-    <div className="absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[620px] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow">
-      <header className="flex items-center justify-between border-b border-border/60 px-space-lg py-space-sm">
-        <div className="flex items-center gap-1.5">
-          <Icon name="compare" size={15} className="text-accent" />
-          <span className="font-title-md text-title-md text-text-primary">{props.label}</span>
+    <div
+      data-diff-preview="true"
+      className="absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[620px] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow"
+    >
+      <header className="flex items-center justify-between gap-2 border-b border-border/60 px-space-lg py-space-sm">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Icon name="compare" size={15} className="shrink-0 text-accent" />
+          <span className="font-title-md text-title-md text-text-primary">AI 改动方案预览</span>
+          {props.scopeLabel === undefined || props.scopeLabel.trim() === '' ? null : (
+            <span className="rounded-full bg-accent-soft px-2 py-0.5 font-label-sm text-label-sm text-accent-ink">
+              {props.scopeLabel}
+            </span>
+          )}
         </div>
-        <span className="font-mono-sm text-mono-sm text-text-muted">
-          {nothing ? '没有改动' : `${String(added + modified + addedEdges)} 项改动`}
+        <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
+          {nothing ? '没有改动' : `${String(total)} 项改动`}
         </span>
       </header>
 
-      <div className="max-h-[220px] space-y-space-sm overflow-y-auto px-space-lg py-space-sm">
-        {added > 0 ? (
-          <DiffRow tone="added" icon="add" text={`新增 ${String(added)} 个节点`} />
-        ) : null}
-        {removed > 0 ? (
-          <DiffRow tone="removed" icon="remove" text={`删除 ${String(removed)} 个节点`} />
-        ) : null}
-        {modified > 0 ? (
-          <DiffRow tone="modified" icon="edit" text={`修改 ${String(modified)} 个节点`} />
-        ) : null}
-        {addedEdges > 0 ? (
-          <DiffRow tone="added" icon="add" text={`新增 ${String(addedEdges)} 条连线`} />
-        ) : null}
-        {removedEdges > 0 ? (
-          <DiffRow tone="removed" icon="remove" text={`删除 ${String(removedEdges)} 条连线`} />
-        ) : null}
-        {changedEdges > 0 ? (
-          <DiffRow tone="modified" icon="edit" text={`改动 ${String(changedEdges)} 条连线`} />
-        ) : null}
+      <div className="max-h-[300px] space-y-space-sm overflow-y-auto px-space-lg py-space-sm">
+        {summary === '' ? null : (
+          <p
+            data-diff-summary="true"
+            className="rounded-lg bg-surface-sunken px-2.5 py-2 font-body-sm leading-relaxed text-body-sm text-text-primary"
+          >
+            {summary}
+          </p>
+        )}
 
-        {diff.addedNodes.length === 0 ? null : (
-          <div className="space-y-0.5 rounded-lg bg-surface-sunken px-2 py-1.5">
-            {diff.addedNodes.map((node) => (
-              <div key={node.id} className="truncate font-mono-sm text-mono-sm text-success">
-                + {node.label}
-              </div>
+        {nothing ? (
+          <p className="font-body-sm text-body-sm text-text-muted">这次没有改动内容。</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap gap-1.5" data-diff-counts="true">
+              {counts.addedNodes > 0 ? (
+                <CountPill tone="added" text={`新增 ${String(counts.addedNodes)} 个节点`} />
+              ) : null}
+              {counts.modifiedNodes > 0 ? (
+                <CountPill tone="modified" text={`修改 ${String(counts.modifiedNodes)} 个节点`} />
+              ) : null}
+              {counts.removedNodes > 0 ? (
+                <CountPill tone="removed" text={`移除 ${String(counts.removedNodes)} 个节点`} />
+              ) : null}
+              {counts.addedEdges > 0 ? (
+                <CountPill tone="added" text={`新增 ${String(counts.addedEdges)} 条连线`} />
+              ) : null}
+              {counts.modifiedEdges > 0 ? (
+                <CountPill tone="modified" text={`修改 ${String(counts.modifiedEdges)} 条连线`} />
+              ) : null}
+              {counts.removedEdges > 0 ? (
+                <CountPill tone="removed" text={`移除 ${String(counts.removedEdges)} 条连线`} />
+              ) : null}
+            </div>
+
+            <ul className="space-y-1" data-diff-items="true">
+              {items.map((item) => (
+                <DiffItemRow key={item.id} item={item} />
+              ))}
+            </ul>
+          </>
+        )}
+
+        {issues.length === 0 ? null : (
+          <div
+            data-diff-issues="true"
+            className="space-y-1 rounded-lg border border-warning/30 bg-warning-soft/40 px-2.5 py-1.5"
+          >
+            <div className="font-label-sm text-label-sm text-warning-ink">校验问题</div>
+            {issues.map((issue, index) => (
+              <p
+                key={`${String(index)}-${issue}`}
+                className="font-body-sm leading-snug text-body-sm text-warning-ink"
+              >
+                · {issue}
+              </p>
             ))}
           </div>
         )}
 
-        {diagnostics.length === 0 ? null : (
-          <div className="space-y-1 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5">
-            <div className="font-label-sm text-label-sm text-danger">应用后将出现这些问题</div>
-            {diagnostics.slice(0, 5).map((diagnostic, index) => (
-              <div
+        {conflicts.length === 0 ? null : (
+          <div
+            data-diff-conflicts="true"
+            className="space-y-1 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-1.5"
+          >
+            <div className="font-label-sm text-label-sm text-danger-ink">冲突提示</div>
+            {conflicts.map((conflict, index) => (
+              <p
+                key={`${String(index)}-${conflict}`}
+                className="font-body-sm leading-snug text-body-sm text-danger-ink"
+              >
+                · {conflict}
+              </p>
+            ))}
+          </div>
+        )}
+
+        {detail.diagnostics.length === 0 ? null : (
+          <div
+            data-diff-diagnostics="true"
+            className="space-y-1 rounded-lg border border-danger/30 bg-danger-soft/30 px-2.5 py-1.5"
+          >
+            <div className="font-label-sm text-label-sm text-danger-ink">应用后诊断</div>
+            {detail.diagnostics.map((diagnostic, index) => (
+              <p
                 key={`${String(index)}-${diagnostic.message}`}
-                className="font-body-sm leading-snug text-body-sm text-danger"
+                data-diagnostic-state={diagnostic.state}
+                className={`font-body-sm leading-snug text-body-sm ${
+                  diagnostic.state === 'valid'
+                    ? 'text-success-ink'
+                    : diagnostic.state === 'warning'
+                      ? 'text-warning-ink'
+                      : 'text-danger-ink'
+                }`}
               >
                 · {diagnostic.message}
-              </div>
+              </p>
             ))}
-            {diagnostics.length > 5 ? (
-              <div className="font-label-sm text-label-sm text-danger">
-                还有 {diagnostics.length - 5} 条…
-              </div>
-            ) : null}
           </div>
         )}
 
         {props.error === null ? null : (
-          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
             {props.error}
           </p>
         )}
       </div>
 
-      <footer className="flex items-center justify-between border-t border-border/60 px-space-lg py-space-sm">
-        <div className="flex items-center gap-2">
+      <footer className="flex items-center justify-between gap-2 border-t border-border/60 px-space-lg py-space-sm">
+        <div className="flex flex-wrap items-center gap-2">
           {props.onOpenConversation === undefined ? null : (
             <button
               type="button"
               onClick={props.onOpenConversation}
               className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
             >
-              回到对话
+              回到对话继续调
             </button>
           )}
           <button
@@ -162,18 +346,15 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
   );
 }
 
-function DiffRow(props: { tone: 'added' | 'modified' | 'removed'; icon: 'add' | 'edit' | 'remove'; text: string }) {
-  const tone =
-    props.tone === 'added'
-      ? 'text-success'
-      : props.tone === 'removed'
-        ? 'text-danger'
-        : 'text-warning';
+function DiffItemRow(props: { item: DiffDetailItem }) {
+  const tone = toneTextClass(props.item.tone);
   return (
-    <div className={`flex items-center gap-1.5 font-body-sm text-body-sm ${tone}`}>
-      <Icon name={props.icon} size={14} />
-      <span>{props.text}</span>
-    </div>
+    <li className="flex items-start gap-1.5" data-diff-item-tone={props.item.tone}>
+      <Icon name={toneIcon(props.item.tone)} size={14} className={`mt-0.5 shrink-0 ${tone}`} />
+      <span className={`min-w-0 break-words font-body-sm leading-snug text-body-sm ${tone}`}>
+        {props.item.text}
+      </span>
+    </li>
   );
 }
 
