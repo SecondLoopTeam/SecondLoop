@@ -3,6 +3,7 @@ import type {
   ApprovalDecision,
   ArtifactPreviewResponse,
   DataTypeSpec,
+  GraphIR,
   ProviderRole,
   RunView,
   TypeDiagnostic,
@@ -89,6 +90,11 @@ export interface CanvasActions {
 export interface CanvasRuntimeValue extends CanvasActions {
   /** Which run the runtime state belongs to; part of a decision's identity. */
   runId: string | null;
+  /**
+   * The saved graph, so a card can attribute a failure to the step that produced its
+   * artifact when the artifact node has no error of its own. Optional for compatibility.
+   */
+  graph?: GraphIR;
   /** The selected run's status, when a run is selected. */
   runStatus?: RunView['status'];
   lod: LodTier;

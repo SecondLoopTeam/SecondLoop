@@ -102,7 +102,17 @@ function statusOf(state: string): Status {
 export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const { id, data, selected } = props;
   const runtime = useCanvasRuntime();
-  const { runId, lod, runtimes, previews, previewErrors, streams, onLoadPreview, highlight } = runtime;
+  const {
+    runId,
+    lod,
+    runtimes,
+    previews,
+    previewErrors,
+    streams,
+    onLoadPreview,
+    highlight,
+    graph,
+  } = runtime;
   const node = runtimes[id];
   const stream = streams[id];
   const preview = previews[id];
@@ -119,6 +129,28 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       : highlight.modifiedNodeIds.includes(id)
         ? 'modified'
         : null;
+  /*
+   * A failed artifact often has no error of its own: the producing step is what failed,
+   * and only the step node carries the message. Fall back to the graph's producing step so
+   * the card can name it in plain Chinese instead of claiming the artifact mysteriously
+   * failed.
+   */
+  const producerEdge = graph?.edges.find(
+    (edge) => edge.direction === 'step_to_artifact' && edge.target === id,
+  );
+  const producerId = producerEdge?.source;
+  const producerError = producerId === undefined ? undefined : runtimes[producerId]?.error;
+  const producerLabel =
+    producerId === undefined
+      ? undefined
+      : graph?.nodes.find((candidate) => candidate.id === producerId)?.label;
+  const rawError = node?.error ?? producerError;
+  const failureMessage =
+    node?.error !== undefined
+      ? describeRunError(node.error)
+      : producerError !== undefined && producerLabel !== undefined
+        ? `上游「${producerLabel}」执行失败：${describeRunError(producerError)}`
+        : '这个产物没有生成成功';
   /*
    * A *branch loser* is folded away, as the design draws it: a muted capsule whose title
    * still names it ("备选视觉方案 B") and whose one action is "展开".
@@ -573,7 +605,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         {status === 'bad' ? (
           <div className="mt-2 space-y-1.5">
             <p className="rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
-              {node?.error === undefined ? '这个产物没有生成成功' : describeRunError(node.error)}
+              {failureMessage}
             </p>
             {lod === 'overview' ? null : (
               <div className="nodrag nopan flex flex-wrap gap-1">
@@ -593,7 +625,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                   <CardIcon name="fast_forward" size={12} />
                   重跑下游
                 </button>
-                {errorLooksLikeModelConfig(node?.error ?? '') ? (
+                {errorLooksLikeModelConfig(rawError ?? '') ? (
                   <button
                     type="button"
                     className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
