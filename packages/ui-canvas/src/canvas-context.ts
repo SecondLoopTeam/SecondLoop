@@ -3,6 +3,8 @@ import type {
   ApprovalDecision,
   ArtifactPreviewResponse,
   DataTypeSpec,
+  ProviderRole,
+  RunView,
   TypeDiagnostic,
 } from '@secondloop/core';
 import type { FlowHighlight } from './graph-to-flow.js';
@@ -80,11 +82,15 @@ export interface CanvasActions {
    * overlay offers the four repairs the design draws.
    */
   onOpenEdgeWarning?(nodeId: string): void;
+  /** Opens the model/provider settings dialog, optionally on a specific role's section. */
+  onOpenSettings?(role?: ProviderRole): void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {
   /** Which run the runtime state belongs to; part of a decision's identity. */
   runId: string | null;
+  /** The selected run's status, when a run is selected. */
+  runStatus?: RunView['status'];
   lod: LodTier;
   runtimes: Readonly<Record<string, NodeRuntime>>;
   streams: Readonly<Record<string, NodeStream>>;

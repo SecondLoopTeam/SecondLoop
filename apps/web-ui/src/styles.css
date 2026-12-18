@@ -259,3 +259,153 @@
     margin: 0 0 6px;
   }
 }
+
+/*
+ * Canvas edge and card run states.
+ *
+ * These rules are unlayered on purpose: they must outrank both React Flow's own
+ * `@layer xyflow` defaults (the default grey stroke) and Tailwind's `@layer utilities`
+ * background/border utilities on a pruned card. Every colour comes from a semantic token,
+ * and the source order encodes the documented priority: static type < kind dash < run
+ * state < diff highlight < ghost removal < blocked overlay.
+ */
+.slc-edge--valid .react-flow__edge-path {
+  stroke: var(--sl-success);
+  stroke-width: 1.5;
+}
+
+.slc-edge--warning .react-flow__edge-path {
+  stroke: var(--sl-warning);
+  stroke-width: 1.5;
+}
+
+.slc-edge--incompatible .react-flow__edge-path {
+  stroke: var(--sl-danger);
+  stroke-width: 3;
+}
+
+.slc-edge--kind-branch .react-flow__edge-path {
+  stroke-dasharray: 7 4;
+}
+
+.slc-edge--kind-loop .react-flow__edge-path {
+  stroke-dasharray: 3 5;
+}
+
+.slc-edge--kind-prune .react-flow__edge-path {
+  stroke-dasharray: 4 4;
+}
+
+.slc-edge--kind-data.slc-edge--incompatible .react-flow__edge-path {
+  stroke-dasharray: 6 3;
+}
+
+.slc-edge--run-succeeded .react-flow__edge-path {
+  stroke: var(--sl-edge-success);
+  stroke-width: 2.5;
+  stroke-dasharray: none;
+}
+
+.slc-edge--run-running .react-flow__edge-path {
+  stroke: var(--sl-edge-running);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 6;
+  animation: sl-edge-flow 0.8s linear infinite;
+}
+
+.slc-edge--run-failed .react-flow__edge-path {
+  stroke: var(--sl-edge-failed);
+  stroke-width: 2.5;
+  stroke-dasharray: 5 5;
+}
+
+.slc-edge--run-muted .react-flow__edge-path {
+  stroke: var(--sl-edge-muted);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 5;
+}
+
+.slc-edge--added .react-flow__edge-path {
+  stroke: var(--sl-edge-added);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 5;
+}
+
+.slc-edge--modified .react-flow__edge-path {
+  stroke: var(--sl-edge-modified);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 5;
+}
+
+.slc-edge--ghost .react-flow__edge-path,
+.slc-edge--removed .react-flow__edge-path {
+  stroke: var(--sl-edge-removed);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 6;
+  opacity: 0.75;
+}
+
+/*
+ * A blocked edge pulses on the stroke, not on an overlay, so it cannot swallow pointer
+ * events meant for editing or dragging. Removing the class removes the highlight at once.
+ */
+.slc-edge--blocked {
+  pointer-events: visibleStroke;
+}
+
+.slc-edge--blocked .react-flow__edge-path {
+  stroke: var(--sl-danger);
+  stroke-width: 3.5;
+  animation: sl-edge-blocked-pulse 1.2s ease-in-out infinite;
+}
+
+.slc-edge--blocked .slc-edge-marker {
+  fill: var(--sl-danger);
+}
+
+@keyframes sl-edge-flow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+@keyframes sl-edge-blocked-pulse {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 2px color-mix(in srgb, var(--sl-danger) 45%, transparent));
+  }
+  50% {
+    filter: drop-shadow(0 0 7px color-mix(in srgb, var(--sl-danger) 75%, transparent));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slc-edge--run-running .react-flow__edge-path,
+  .slc-edge--blocked .react-flow__edge-path {
+    animation: none;
+  }
+}
+
+/*
+ * A pruned/skipped card keeps a solid, high-contrast ground and ink instead of a card-wide
+ * opacity. The utility classes on the card are layered, so these unlayered rules win.
+ */
+.slc-node--pruned {
+  background-color: var(--sl-card-pruned-bg);
+  border-color: var(--sl-card-pruned-border);
+  color: var(--sl-card-pruned-ink);
+}
+
+.slc-node--pruned .text-text-primary,
+.slc-node--pruned .text-text-secondary,
+.slc-node--pruned .text-text-muted,
+.slc-node--pruned .text-skip-ink {
+  color: var(--sl-card-pruned-ink);
+}
+
+/* A pending-deletion ghost stays red-dashed and translucent, distinct from a pruned card. */
+.slc-node--ghost {
+  border-style: dashed;
+  border-color: var(--sl-danger);
+  opacity: 0.45;
+}
