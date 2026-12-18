@@ -44,4 +44,20 @@ describe('parseFailure', () => {
     const response = new Response('nope', { status: 400, statusText: 'Bad Request' });
     expect((await parseFailure(response)).message).toBe('请求失败，请重试');
   });
+
+  it.each([503, 504])(
+    'maps a non-JSON %i to the Chinese service-unavailable message',
+    async (status) => {
+      const response = new Response('down', { status, statusText: 'Service Unavailable' });
+      expect((await parseFailure(response)).message).toBe('服务暂时不可用，请稍后重试');
+    },
+  );
+
+  it('maps a non-JSON 429 to the Chinese too-many-requests message', async () => {
+    const response = new Response('slow down', {
+      status: 429,
+      statusText: 'Too Many Requests',
+    });
+    expect((await parseFailure(response)).message).toBe('请求过于频繁，请稍后再试');
+  });
 });
