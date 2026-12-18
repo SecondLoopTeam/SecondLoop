@@ -1,40 +1,19 @@
 {
   "targetType": "web",
   "name": "run-failure-surface",
-  "description": "失败呈现：把 Agent 通道指向一个没人监听的端口后运行，失败节点应红框标注原因并给出「重试」。前置动作不在剧本里（改设置），跑前手动把 Base URL 设成 http://127.0.0.1:9/v1，跑完改回。",
+  "description": "失败呈现：打开 p0-run-path 冻结的运行快照，失败产物卡应显示「生图服务返回 500…」并给出「仅重试此步」「重跑下游」；点开抽屉出现「运行失败」区块和「去检查模型设置」。前置：node .ux-audit/p0-fixtures.mjs seed；本剧本不点真实重跑。",
   "steps": [
-    {
-      "name": "desktop",
-      "action": "viewport",
-      "viewport": "desktop"
-    },
-    {
-      "name": "open",
-      "action": "goto",
-      "url": "{{baseUrl}}/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
-    },
-    {
-      "name": "settle",
-      "action": "wait",
-      "ms": 2500
-    },
-    {
-      "name": "run",
-      "action": "click",
-      "target": "运行"
-    },
-    {
-      "name": "wait",
-      "action": "wait",
-      "ms": 15000
-    },
-    {
-      "name": "failed",
-      "action": "assert",
-      "expect": {
-        "text": "重试"
-      }
-    }
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p0-run-path" },
+    { "name": "settle", "action": "wait", "ms": 3000 },
+    { "name": "failed-error", "action": "assert", "expect": { "text": "生图服务返回 500，请稍后重试或检查设置里的生图通道" } },
+    { "name": "retry", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "downstream", "action": "assert", "expect": { "text": "重跑下游" } },
+    { "name": "open-drawer", "action": "click", "target": "[data-node-id=\"p0rp-fail-out\"] h3" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "drawer-failed", "action": "assert", "expect": { "text": "运行失败" } },
+    { "name": "drawer-error", "action": "assert", "expect": { "text": "生图服务返回 500，请稍后重试或检查设置里的生图通道" } },
+    { "name": "drawer-settings", "action": "assert", "expect": { "text": "去检查模型设置" } }
   ],
-  "url": "{{baseUrl}}/?graph=8d19565e-8c59-4ac5-9308-ee4ceccc82f7"
+  "url": "{{baseUrl}}/?graph=p0-run-path"
 }

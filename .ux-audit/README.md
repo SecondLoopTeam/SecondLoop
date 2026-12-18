@@ -25,14 +25,45 @@ ux_close()
 | `flows/deliverables-drawer.json` | 交付物抽屉：`Note.json` + `Cover image.` 前缀（`.jpg`/`.png` 均可） | 绿（7/7） |
 | `flows/focus-audit.json` | 焦点样式专项探针 | **红**：画布节点与连线的焦点环探针不认 |
 | `flows/run-with-mock-provider.json` | 起一次完整 Run 到终态 | 需先接 mock，见下 |
-| `flows/novice-blank-start.json` | 新手视角：空图直接点运行应被拦住 | 需换成当前库里的空白图 ID（剧本里的旧图已删除） |
-| `flows/keyboard-modal-cycle.json` | 键盘：入口图的结构阻断弹窗、Tab 循环、Esc 关闭 | 指向当前库里的入口图 `59222746-ce8e-41b4-ae59-e067bfc21608`；图被清理时换一张只有入口节点的工作流，不要改断言 |
+| `flows/novice-blank-start.json` | 新手视角：p0-empty 空图直接点运行被「运行前检查」拦住，再点空白入口出现入口节点 | 需先 `p0-fixtures seed`；剧本会写入入口节点，重跑前重新 seed |
+| `flows/keyboard-modal-cycle.json` | 键盘：p0-empty 的「运行前检查」阻断弹窗、Tab 循环、Esc 关闭 | 需先 `p0-fixtures seed` |
 | `flows/mobile-composer.json` | 手机宽度：胶囊展开、输入、左滑平移画布 | 绿（8/8） |
 | `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run（见下） |
 | `flows/run-history-pagination.json` | 运行历史「加载更早」翻页 | 绿：追加在列表末尾，按钮与末行重叠已修 |
-| `flows/run-failure-surface.json` | 失败节点红框与「重试」 | 需先把 Agent 通道指向死端口 |
+| `flows/run-failure-surface.json` | 失败产物卡与抽屉：错误文案、「仅重试此步」「重跑下游」「去检查模型设置」 | 需先 `p0-fixtures seed`；不点真实重跑 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
+
+## P0 验收剧本（Issue #12）
+
+这一组剧本依赖固定夹具，不依赖库里恰好剩下的某张图。夹具只写 `.ux-audit` 需要的表，并在 `clean` 时删除。
+
+```
+node .ux-audit/p0-fixtures.mjs seed    # 写入 4 张图、3 条 Run、账号与 3 张 PNG
+node .ux-audit/p0-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
+```
+
+数据库默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，可用 `DATABASE_URL` 覆盖。存储默认解析到仓库根的 `.secondloop/storage/p0-fixtures`。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `p0-empty` | `flows/p0-empty-templates.json`、`flows/keyboard-modal-cycle.json`、`flows/novice-blank-start.json` | 空画布三入口、模板计数与就绪徽标、示例胶囊、空白入口；键盘阻断弹窗 |
+| `p0-preflight` | `flows/p0-preflight.json` | 类型阻断、生图渠道缺失、网站账号未登录、字段提醒；画布定位、去配模型、去登录 |
+| `p0-run-path` | `flows/p0-run-path.json`、`flows/run-failure-surface.json` | 缓存命中/3 张配图药丸、failed/running/skipped 节点、失败抽屉、2 处待拍板轮跳 |
+| `p0-diff` | `flows/p0-diff-dual-mode.json` | 有跑运行 vs 旧终态运行的「只改本次结果」双态；`UXP0DIFF` 方案预览、未应用条与快照隔离条 |
+| 全部 | `flows/p0-pain-points.json` | 一次串走空画布、运行前检查、运行态与 AI 改动前状态 |
+
+前置：
+
+1. `pixi run dev-local` 起本地栈，打开 `http://127.0.0.1:5174`。
+2. `node .ux-audit/p0-fixtures.mjs seed`；Agent 与快速文本凭据必须已配置。seed 只把 image 角色的密钥临时清空，让模板和体检显示「缺生图渠道」；原值备份在 `.ux-audit/.p0-fixtures-backup.json`，`clean` 会恢复。
+3. `p0-diff-dual-mode` 需要 `node .ux-audit/mock-provider.mjs`，并在设置里把 Agent / 快速文本 / 生图三个 Base URL 都改成 `http://127.0.0.1:4599/v1`。mock 会识别 `UXP0DIFF`，对 `p0-diff` 返回合法方案；一句话的新建工作流请求（system/user 含 GraphMutation 契约）也会返回可解析的 `{summary, mutations}`。
+
+`p0-empty-templates` 和 `novice-blank-start` 最后会向 `p0-empty` 写入一个入口节点，重跑前必须重新 `seed`。`p0-preflight`、`p0-run-path`、`p0-diff-dual-mode`、`p0-pain-points` 不写入草稿（`p0-diff-dual-mode` 最后点「放弃」，不应用）。
+
+每个 P0 剧本自己设 1280 与 1440 两档 viewport，并在 1280/1440 各做一次明暗切换：按钮 `aria-label` 为 `切换到暗色` / `切换到明色`。`assert` 只允许 `expect.text` 或 `probe:['overlap']`，不写会随数据变化的数字；断言文案取自固定夹具或稳定的控件文案。
+
+清理：`node .ux-audit/p0-fixtures.mjs clean`。它删除 4 张图、3 条 Run 及其 artifacts/events/approvals 和 `p0-needs-login` 账号、PNG 目录，并恢复 seed 前的 provider_credentials；重复执行不会报错。
 
 ## 不花真实额度地跑 Run
 
@@ -44,7 +75,7 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 
 然后在工作台的 设置 → **Agent 模型 / 快速文本模型 / 生图渠道** 三处都把 Base URL 改成 `http://127.0.0.1:4599/v1`（API Key 随便填），再跑 `run-with-mock-provider.json`。**快速文本模型也要指过来**：标题、摘要等 `fast_text` 步骤不走 Agent 通道，漏改这一处会让它们仍然调用真实模型。
 
-它替代不了什么：桩只会返回一段固定 JSON，**agentic 步骤（需要工具调用的那些）仍然会走真实模型**，所以 mock 运行只适合验证「链路能走完、交付物能落盘」，不适合验证生成质量；跑完记得把三处 Base URL 都改回去。
+它替代不了什么：桩只返回固定内容与最小工具调用，**真实技能的生成质量、需要真实浏览器或网络的步骤仍要走真实环境**，所以 mock 运行只适合验证「链路能走完、交付物能落盘」，不适合验证生成质量；跑完记得把三处 Base URL 都改回去。
 
 `run-with-mock-provider.json` 不满足于页面上出现「已完成」「交付物」这类既有文案——那在 0 产物时也会通过。它跑完会打开交付物抽屉，断言本次 Run 的 `Note.json` 与 `Cover image.png` 条目真的存在（桩返回 1×1 PNG，服务端按字节嗅探为 `.png`）；`deliverables-drawer.json` 只锁 `Cover image.` 前缀，所以真实模型产出的 `.jpg` 与桩的 `.png` 都能通过，抽屉为空时两条剧本都会红。
 

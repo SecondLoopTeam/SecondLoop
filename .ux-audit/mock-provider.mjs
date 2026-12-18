@@ -12,8 +12,11 @@
  *
  * What it can and cannot stand in for:
  * - Chat completions: any *fast* step (for example `xhs-note-writer`) gets the canned note
- *   JSON below. Agentic steps that expect tool calls are not simulated — they need a real
- *   model, so keep those out of mock runs.
+ *   JSON below. Agentic image steps get the two tool rounds they ask for (render + manifest),
+ *   and the streaming workflow agent gets inspect → propose → a closing sentence.
+ * - Workflow generation: the one-shot `POST /workflows { seed: 'agent' }` prompt is
+ *   recognised and answered with parseable `{summary, mutations}` JSON, so an empty
+ *   workspace can be created from one sentence without spending real quota.
  * - Images: any caller of `POST /v1/images/generations` gets a 1×1 PNG, which is enough to
  *   prove the pipeline stores and serves a cover, not enough to judge the picture.
  */
@@ -43,6 +46,90 @@ const PNG = Buffer.from(
  * like JSON would land as a red validation card instead of a happy preview. Ids are prefixed
  * `ux-` so they do not collide with a real workflow's ids.
  */
+
+/**
+ * A rich proposal for the seeded `p0-diff` graph.
+ *
+ * The fixture graph is artifact → light step → artifact, plus a second light step that
+ * produces the `旧版封面` leaf. The proposal exercises every diff shape the P0 preview has
+ * to explain: a renamed step with a rewritten prompt and input port, an artifact whose
+ * media changes markdown → text, a new step + artifact + two edges, and one removed leaf.
+ * All ids and types are taken from `p0-fixtures.mjs`; drifting either side makes the
+ * `propose_workflow_changes` tool reject the batch instead of opening a preview.
+ */
+const P0DIFF_PROPOSAL = {
+  summary:
+    '把「写初稿」改名为「写小红书初稿」并细化指令，选题简报改为纯文本，新增「合规润色」步骤与「最终文案」，移除旧版封面。',
+  mutations: [
+    {
+      kind: 'updateStep',
+      nodeId: 'p0d-draft',
+      patch: {
+        label: '写小红书初稿',
+        lightPrompt: '把简报写成更有画面感的小红书种草文案，保留具体场景。',
+        inputs: [
+          {
+            slot: 'brief',
+            label: '简报',
+            required: true,
+            dataType: { media: 'text', cardinality: 'single' },
+          },
+        ],
+      },
+    },
+    {
+      kind: 'updateArtifactType',
+      nodeId: 'p0d-brief',
+      dataType: { media: 'text', cardinality: 'single' },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'p0d-polish',
+        nodeType: 'step',
+        label: '合规润色',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: {
+          mode: 'inline_prompt',
+          prompt: '检查文案的事实与用词，整理成最终发布稿',
+        },
+        inputs: [
+          {
+            slot: 'draft',
+            label: '初稿',
+            required: true,
+            dataType: { media: 'json', cardinality: 'single' },
+          },
+        ],
+        outputs: [
+          {
+            slot: 'final',
+            label: '终稿',
+            required: true,
+            dataType: { media: 'markdown', cardinality: 'single' },
+          },
+        ],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'p0d-final',
+        nodeType: 'artifact',
+        label: '最终文案',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        deliverable: true,
+      },
+    },
+    { kind: 'connect', edge: { source: 'p0d-draft-note', target: 'p0d-polish', slot: 'draft' } },
+    { kind: 'connect', edge: { source: 'p0d-polish', target: 'p0d-final', slot: 'final' } },
+    { kind: 'removeNode', nodeId: 'p0d-old-cover' },
+  ],
+};
+
 const WORKFLOW_PROPOSAL = {
   summary: '搭一条极简图文流水线：先定选题，再写文案，最后产出成稿。',
   mutations: [
@@ -162,9 +249,10 @@ function assistantToolRounds(messages) {
  * The tool names are the only reliable discriminator, so both the tool call *and* the prose
  * are chosen here rather than in the route.
  */
-function mockTurn(parsed, round) {
+function mockTurn(parsed, round, raw) {
   const names = (parsed.tools ?? []).map((tool) => tool?.function?.name);
   const isWorkflowAgent = names.includes('inspect_workflow');
+  const wantsP0Diff = raw.includes('UXP0DIFF');
 
   if (isWorkflowAgent) {
     if (round === 0) {
@@ -178,7 +266,10 @@ function mockTurn(parsed, round) {
         toolCall: {
           id: 'call_propose_1',
           type: 'function',
-          function: { name: 'propose_workflow_changes', arguments: JSON.stringify(WORKFLOW_PROPOSAL) },
+          function: {
+            name: 'propose_workflow_changes',
+            arguments: JSON.stringify(wantsP0Diff ? P0DIFF_PROPOSAL : WORKFLOW_PROPOSAL),
+          },
         },
         content: '',
       };
@@ -222,7 +313,58 @@ const server = createServer(async (request, response) => {
     }
     const wantsStream = parsed.stream === true;
     const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
-    const turn = hasTools ? mockTurn(parsed, assistantToolRounds(parsed.messages)) : null;
+    const turn = hasTools ? mockTurn(parsed, assistantToolRounds(parsed.messages), raw) : null;
+
+    // `POST /workflows { seed: 'agent' }` calls the one-shot proposer with no tools: a single
+    // user message containing the GraphMutation contract and asking for {summary, mutations}.
+    // Without this branch the stub answered with the note JSON, which parsed to no mutations
+    // and created a workflow with an empty canvas.
+    const wantsOneShotWorkflow =
+      !hasTools &&
+      (raw.includes('Mutation shapes you may use') ||
+        raw.includes('GraphMutation') ||
+        (raw.includes('"mutations"') && raw.includes('addArtifact')));
+    if (wantsOneShotWorkflow) {
+      const content = JSON.stringify({
+        summary: WORKFLOW_PROPOSAL.summary,
+        mutations: WORKFLOW_PROPOSAL.mutations,
+      });
+      if (wantsStream) {
+        response.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        const chunk = (delta, finish) =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-ux-mock',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'ux-mock',
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`;
+        response.write(chunk({ role: 'assistant', content }, null));
+        response.write(chunk({}, 'stop'));
+        response.write('data: [DONE]\n\n');
+        response.end();
+        return;
+      }
+      send(response, 200, {
+        id: 'chatcmpl-ux-mock',
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: 'ux-mock',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 60, total_tokens: 70 },
+      });
+      return;
+    }
 
     if (hasTools && turn !== null) {
       const finish = turn.toolCall === null ? 'stop' : 'tool_calls';
