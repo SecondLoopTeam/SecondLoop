@@ -190,6 +190,10 @@ describe('describeSkipReason', () => {
   it('falls back to plain language for a reason it does not know', () => {
     expect(describeSkipReason('some_future_reason')).toBe('本次运行未计算此节点');
   });
+
+  it('describes a human-relay skip in plain Chinese', () => {
+    expect(describeSkipReason('relayed')).toBe('已人工接力跳过');
+  });
 });
 
 describe('runtimesFromRunView', () => {
@@ -219,6 +223,26 @@ describe('runtimesFromRunView', () => {
     } as never);
 
     expect(runtimes['write-note']?.usage?.durationMs).toBe(6512);
+  });
+
+  it('carries the AI-original id and URL so the card can guard 对比/恢复', () => {
+    const runtimes = runtimesFromRunView({
+      nodes: [
+        {
+          nodeId: 'art-1',
+          state: 'succeeded',
+          attempt: 1,
+          aiOriginalArtifactId: 'ai-orig-1',
+          aiOriginalArtifactUrl: '/api/artifacts/ai-orig-1',
+        },
+        { nodeId: 'art-2', state: 'succeeded', attempt: 1 },
+      ],
+    } as never);
+
+    expect(runtimes['art-1']?.aiOriginalArtifactId).toBe('ai-orig-1');
+    expect(runtimes['art-1']?.aiOriginalArtifactUrl).toBe('/api/artifacts/ai-orig-1');
+    // Absent on the view stays absent, so the guard is `!== undefined` and not truthiness.
+    expect(runtimes['art-2']?.aiOriginalArtifactId).toBeUndefined();
   });
 
   it('carries the branch outcome so a losing candidate can fold', () => {

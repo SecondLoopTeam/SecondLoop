@@ -1,0 +1,183 @@
+{
+  "targetType": "web",
+  "name": "p15-diff-compare",
+  "description": "P1.5「对比 AI 原稿」只读差异视图：选中 p15-manual 的手动改稿文案卡，从悬浮条打开「对比 AI 原稿」页签，断言「共修改」计数与「红删除线 = AI 原稿 / 绿高亮 = 我的修改」图例，以及红删绿增里的差异正文；再点弹窗底部的「恢复 AI 原稿」，断言卡片正文回到 AI 原稿（恢复即结束手动改稿状态）。只读差异，不点真实重跑。前置：node .ux-audit/p15-fixtures.mjs seed；1280/1440 × 明暗双主题均可跑。",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p15-manual"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "workflow",
+      "action": "assert",
+      "expect": {
+        "text": "P1.5 验收 · 手动改稿"
+      }
+    },
+    {
+      "name": "select-note",
+      "action": "click",
+      "target": "[data-node-id=\"p15m-note\"] h3"
+    },
+    {
+      "name": "select-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "compare-action",
+      "action": "assert",
+      "expect": {
+        "text": "对比 AI 原稿"
+      }
+    },
+    {
+      "name": "open-compare",
+      "action": "click",
+      "target": "对比 AI 原稿"
+    },
+    {
+      "name": "compare-settle",
+      "action": "wait",
+      "ms": 1500
+    },
+    {
+      "name": "diff-count",
+      "action": "assert",
+      "expect": {
+        "text": "共修改"
+      }
+    },
+    {
+      "name": "diff-legend-del",
+      "action": "assert",
+      "expect": {
+        "text": "红删除线 = AI 原稿"
+      }
+    },
+    {
+      "name": "diff-legend-ins",
+      "action": "assert",
+      "expect": {
+        "text": "绿高亮 = 我的修改"
+      }
+    },
+    {
+      "name": "diff-manual-line",
+      "action": "assert",
+      "expect": {
+        "text": "不必绕路买咖啡"
+      }
+    },
+    {
+      "name": "restore",
+      "action": "click",
+      "target": "[role=\"dialog\"] footer button:has-text(\"恢复 AI 原稿\")"
+    },
+    {
+      "name": "restore-settle",
+      "action": "wait",
+      "ms": 2500
+    },
+    {
+      "name": "restored-to-ai",
+      "action": "assert",
+      "expect": {
+        "text": "也不用找店"
+      }
+    },
+    {
+      "name": "workflow-kept",
+      "action": "assert",
+      "expect": {
+        "text": "P1.5 验收 · 手动改稿"
+      }
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "dark-workflow",
+      "action": "assert",
+      "expect": {
+        "text": "P1.5 验收 · 手动改稿"
+      }
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "关闭抽屉"
+    },
+    {
+      "name": "close-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "probe-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "wide-workflow",
+      "action": "assert",
+      "expect": {
+        "text": "P1.5 验收 · 手动改稿"
+      }
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    }
+  ],
+  "url": "{{baseUrl}}/?graph=p15-manual"
+}

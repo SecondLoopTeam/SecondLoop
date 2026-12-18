@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { CanvasStreamEvent } from '@secondloop/core';
-import { approvals, runs } from '@secondloop/db/schema';
+import { GraphInterpreter } from '@secondloop/core';
+import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import { approvals, artifacts as artifactsTable, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 
@@ -973,5 +974,932 @@ describe('run status across the history list and the detail view', () => {
     expect(detail).toBe(history.status);
     // The status and the badge are the same question: a run that waits must count one.
     expect(history.pendingApprovals).toBe(1);
+  });
+});
+
+/**
+ * The canvas restores an edit back to the AI original, so the run view has to name that
+ * original. It is derived from the rows already read for the run (no extra query), and only
+ * when a real AI row exists — product rule 7 forbids fabricating one from the input hash.
+ */
+describe('GET /runs/:runId exposes the AI original behind a manual edit', () => {
+  function graph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'entry',
+          nodeType: 'artifact' as const,
+          label: '入口',
+          dataType: { media: 'text' as const, cardinality: 'single' as const },
+          sourceInput: { value: 'v' },
+        },
+        {
+          id: 'step-1',
+          nodeType: 'step' as const,
+          label: '画图',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'art-1',
+          nodeType: 'artifact' as const,
+          label: '产物',
+          dataType: { media: 'image' as const, cardinality: 'single' as const },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'entry', target: 'step-1', direction: 'artifact_to_step' as const, slot: 'in', kind: 'data' as const },
+        { id: 'e2', source: 'step-1', target: 'art-1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
+  function makeChain(rows: unknown[]) {
+    const c: Record<string, unknown> = {
+      from: () => c,
+      where: () => c,
+      orderBy: () => c,
+      limit: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return c;
+  }
+
+  function harness(artifactRows: Array<Record<string, unknown>>) {
+    const runRow = {
+      id: 'run-1',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: 'succeeded',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      graphSnapshot: graph(),
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+    const countChain: Record<string, unknown> = {
+      from: () => countChain,
+      innerJoin: () => countChain,
+      where: () => Promise.resolve([{ total: 3 }]),
+      then: (resolve: (value: unknown) => unknown) =>
+        Promise.resolve([{ total: 3 }]).then(resolve),
+    };
+    const db = {
+      select: (fields?: unknown) => {
+        if (fields !== undefined) return countChain;
+        return {
+          from: (table: unknown) => {
+            if (table === runs) return makeChain([runRow]);
+            if (table === artifactsTable) return makeChain(artifactRows);
+            return makeChain([]);
+          },
+        };
+      },
+    };
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db,
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => [] },
+      storage: {
+        getDownloadUrl: async (key: string) => `http://127.0.0.1/dl/${key}?sig=1`,
+      },
+    } as unknown as Dependencies;
+    return createApiRoutes(deps);
+  }
+
+  function artifactRow(overrides: Record<string, unknown>): Record<string, unknown> {
+    return {
+      id: 'ai-1',
+      workspaceId: 'ws-test',
+      runId: 'run-1',
+      nodeId: 'art-1',
+      attempt: 1,
+      inputHash: 'hash',
+      type: 'image',
+      summary: 'ai draft',
+      storageUri: 'sl://local/ai.png',
+      sizeBytes: 10,
+      manifestUri: null,
+      previewMeta: null,
+      origin: 'run',
+      createdAt: new Date(),
+      ...overrides,
+    };
+  }
+
+  async function artNode(artifactRows: Array<Record<string, unknown>>) {
+    const app = harness(artifactRows);
+    const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { nodes: Array<Record<string, unknown>> };
+    return body.nodes.find((node) => node['nodeId'] === 'art-1');
+  }
+
+  it('names the AI row and a download URL when a manual edit is the shown version', async () => {
+    const node = await artNode([
+      artifactRow({ id: 'ai-1', origin: 'run', storageUri: 'sl://local/ai.png' }),
+      artifactRow({
+        id: 'manual-1',
+        origin: 'manual',
+        storageUri: 'sl://local/manual.png',
+        summary: 'edited',
+      }),
+    ]);
+
+    // The card shows the manual edit...
+    expect((node?.['artifact'] as { artifactId: string }).artifactId).toBe('manual-1');
+    // ...and points back at the AI original it can be restored to.
+    expect(node?.['aiOriginalArtifactId']).toBe('ai-1');
+    expect(node?.['aiOriginalArtifactUrl']).toBe('/dl/ai.png?sig=1');
+  });
+
+  it('leaves the AI original unset on a pure relay (no AI row to restore to)', async () => {
+    const node = await artNode([
+      artifactRow({
+        id: 'relay-1',
+        origin: 'human_relay',
+        storageUri: 'sl://local/relay.png',
+      }),
+    ]);
+
+    expect((node?.['artifact'] as { artifactId: string }).artifactId).toBe('relay-1');
+    expect(node?.['aiOriginalArtifactId']).toBeUndefined();
+    expect(node?.['aiOriginalArtifactUrl']).toBeUndefined();
+  });
+});
+
+/**
+ * Skip a failed step and continue downstream from an operator-supplied artifact.
+ *
+ * The step is not required to have produced a (failed) artifact row first: a step that
+ * fails before it records anything has no row, and that is exactly when this is needed.
+ */
+describe('POST /runs/:runId/nodes/:nodeId/relay', () => {
+  function graph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a-topic',
+          nodeType: 'artifact' as const,
+          label: '入口',
+          dataType: { media: 'text' as const, cardinality: 'single' as const },
+          sourceInput: { value: 'v' },
+        },
+        {
+          id: 's-draft',
+          nodeType: 'step' as const,
+          label: '写稿',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'a-draft',
+          nodeType: 'artifact' as const,
+          label: '草稿',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+        {
+          id: 's-final',
+          nodeType: 'step' as const,
+          label: '成稿',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'y', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'a-final',
+          nodeType: 'artifact' as const,
+          label: '终稿',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+        {
+          id: 's-multi',
+          nodeType: 'step' as const,
+          label: '多产出',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'zz', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'a-x',
+          nodeType: 'artifact' as const,
+          label: '产物X',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+        {
+          id: 'a-y',
+          nodeType: 'artifact' as const,
+          label: '产物Y',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'a-topic', target: 's-draft', direction: 'artifact_to_step' as const, slot: 'in', kind: 'data' as const },
+        { id: 'e2', source: 's-draft', target: 'a-draft', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+        { id: 'e3', source: 'a-draft', target: 's-final', direction: 'artifact_to_step' as const, slot: 'in', kind: 'data' as const },
+        { id: 'e4', source: 's-final', target: 'a-final', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+        { id: 'e5', source: 's-multi', target: 'a-x', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+        { id: 'e6', source: 's-multi', target: 'a-y', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
+  const runRow = {
+    id: 'run-1',
+    workspaceId: 'ws-test',
+    graphId: 'g-1',
+    graphVersion: 1,
+    status: 'failed',
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+    updatedAt: new Date('2026-01-01T00:00:00Z'),
+    graphSnapshot: graph(),
+    blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+  };
+
+  function makeChain(rows: unknown[]) {
+    const c: Record<string, unknown> = {
+      from: () => c,
+      innerJoin: () => c,
+      where: () => c,
+      orderBy: () => c,
+      limit: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return c;
+  }
+
+  function makeCountChain() {
+    const c: Record<string, unknown> = {
+      from: () => c,
+      innerJoin: () => c,
+      where: () => Promise.resolve([{ total: 1 }]),
+      then: (resolve: (value: unknown[]) => unknown) =>
+        Promise.resolve([{ total: 1 }]).then(resolve),
+    };
+    return c;
+  }
+
+  function harness(
+    opts: {
+      missingRun?: boolean;
+      triggerError?: Error;
+      events?: CanvasStreamEvent[];
+      workspaceId?: string;
+    } = {},
+  ) {
+    const inserts: Array<Record<string, unknown>> = [];
+    const deletes: Array<Record<string, unknown>> = [];
+    const triggerRun = vi.fn(async (_params: Record<string, unknown>) => {
+      if (opts.triggerError !== undefined) throw opts.triggerError;
+    });
+
+    const db = {
+      select: (fields?: unknown) => {
+        if (fields !== undefined) return makeCountChain();
+        return {
+          from: (table: unknown) =>
+            table === runs ? makeChain(opts.missingRun ? [] : [runRow]) : makeChain([]),
+        };
+      },
+      insert: (table: unknown) => ({
+        values: (values: Record<string, unknown>) => ({
+          onConflictDoNothing: async () => {
+            inserts.push({ table, ...values });
+          },
+        }),
+      }),
+      delete: (table: unknown) => ({
+        where: async (condition: unknown) => {
+          deletes.push({ table, condition });
+        },
+      }),
+    };
+
+    const deps = {
+      config: {
+        workspaceId: opts.workspaceId ?? 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db,
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        // Relay only accepts a failed/aborted step (whitelist), so the success cases below need
+        // a failed target. Mark both producing steps failed by default; a test that wants a
+        // different state passes its own `events` and overrides this.
+        replayAfterSeq: async () =>
+          opts.events ?? [
+            event('s-draft', 'node_failed', { error: 'sandbox died' }),
+            event('s-multi', 'node_failed', { error: 'sandbox died' }),
+          ],
+      },
+      storage: {
+        getDownloadUrl: async (key: string) => `http://127.0.0.1/dl/${key}?sig=1`,
+      },
+      durableRunner: { runner: { triggerRun } },
+    } as unknown as Dependencies;
+
+    return { app: createApiRoutes(deps), inserts, deletes, triggerRun };
+  }
+
+  function event(
+    nodeId: string,
+    kind: CanvasStreamEvent['kind'],
+    payload: Record<string, unknown> = {},
+  ): CanvasStreamEvent {
+    return {
+      runId: 'run-1',
+      nodeId,
+      attempt: 1,
+      seq: 1,
+      ts: 0,
+      kind,
+      payload,
+    } as CanvasStreamEvent;
+  }
+
+  function relayRequest(
+    nodeId: string,
+    body: Record<string, unknown> = {
+      storageUri: 'sl://local/uploads/ws-test/sub.md',
+      type: 'markdown',
+      summary: 'operator supplied',
+      sizeBytes: 42,
+      mimeType: 'text/markdown',
+    },
+  ): Request {
+    return new Request(`http://127.0.0.1/runs/run-1/nodes/${nodeId}/relay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('writes a human_relay row and seeds the producer step, without a failed artifact row', async () => {
+    const { app, inserts, deletes, triggerRun } = harness();
+    const response = await app.request(relayRequest('a-draft'));
+
+    expect(response.status).toBe(201);
+    // Nothing was deleted, so the base run's artifacts are untouched.
+    expect(deletes).toHaveLength(0);
+    const body = (await response.json()) as { runId: string; status: string };
+    expect(typeof body.runId).toBe('string');
+    expect(body.status).toBe('queued');
+
+    expect(inserts).toHaveLength(1);
+    const row = inserts[0]!;
+    expect(row['origin']).toBe('human_relay');
+    expect(row['nodeId']).toBe('a-draft');
+    expect(row['runId']).toBe(body.runId);
+    expect(String(row['inputHash']).startsWith('relay:')).toBe(true);
+
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+    const call = triggerRun.mock.calls[0]![0];
+    expect(call['runId']).toBe(body.runId);
+    expect(call['startNodeIds']).toEqual(['s-draft']);
+    expect(call['scope']).toBe('downstream');
+    expect(call['baseRunId']).toBe('run-1');
+    expect((call['humanRelay'] as { nodeId: string }).nodeId).toBe('a-draft');
+  });
+
+  it('honours an explicit artifactNodeId so a multi-output step targets the right node', async () => {
+    const { app, inserts, triggerRun } = harness();
+    // The URL names the step; the body names which produced artifact failed.
+    const response = await app.request(relayRequest('s-draft', {
+      storageUri: 'sl://local/uploads/ws-test/sub.md',
+      type: 'markdown',
+      summary: 'operator supplied',
+      sizeBytes: 42,
+      mimeType: 'text/markdown',
+      artifactNodeId: 'a-draft',
+    }));
+
+    expect(response.status).toBe(201);
+    expect(inserts[0]!['nodeId']).toBe('a-draft');
+    expect(triggerRun.mock.calls[0]![0]['startNodeIds']).toEqual([
+      's-draft',
+    ]);
+  });
+
+  it('resolves a single-output failed step id to its produced artifact node', async () => {
+    const { app, inserts, deletes, triggerRun } = harness();
+    // The canvas sends the failed *step* id; the route must map it to its output artifact.
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { runId: string };
+    // The relay row is written on the produced artifact node, not the step id.
+    expect(inserts[0]!['nodeId']).toBe('a-draft');
+    expect(String(inserts[0]!['inputHash']).startsWith('relay:')).toBe(true);
+    // The new run is seeded at the step (which the interpreter then skips as relayed).
+    const call = triggerRun.mock.calls[0]![0];
+    expect(call['startNodeIds']).toEqual(['s-draft']);
+    expect(call['scope']).toBe('downstream');
+    expect(call['baseRunId']).toBe('run-1');
+    expect((call['humanRelay'] as { nodeId: string }).nodeId).toBe('a-draft');
+    expect(call['runId']).toBe(body.runId);
+    // Nothing deleted: the old run's rows are untouched.
+    expect(deletes).toHaveLength(0);
+  });
+
+  it('requires artifactNodeId for a multi-output step', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(relayRequest('s-multi'));
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('artifactNodeId');
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('honours artifactNodeId for a multi-output step', async () => {
+    const { app, inserts, triggerRun } = harness();
+    const response = await app.request(relayRequest('s-multi', {
+      storageUri: 'sl://local/uploads/ws-test/sub.md',
+      type: 'markdown',
+      summary: 'operator supplied',
+      sizeBytes: 42,
+      mimeType: 'text/markdown',
+      artifactNodeId: 'a-x',
+    }));
+
+    expect(response.status).toBe(201);
+    expect(inserts[0]!['nodeId']).toBe('a-x');
+    expect(triggerRun.mock.calls[0]![0]['startNodeIds']).toEqual(['s-multi']);
+  });
+
+  it('honours the second product of a multi-output step as the relay target', async () => {
+    const { app, inserts, triggerRun } = harness();
+    const response = await app.request(relayRequest('s-multi', {
+      storageUri: 'sl://local/uploads/ws-test/sub.md',
+      type: 'markdown',
+      summary: 'operator supplied',
+      sizeBytes: 42,
+      mimeType: 'text/markdown',
+      artifactNodeId: 'a-y',
+    }));
+
+    expect(response.status).toBe(201);
+    expect(inserts[0]!['nodeId']).toBe('a-y');
+    expect(triggerRun.mock.calls[0]![0]['startNodeIds']).toEqual(['s-multi']);
+    expect((triggerRun.mock.calls[0]![0]['humanRelay'] as { nodeId: string }).nodeId).toBe('a-y');
+  });
+
+  it('rejects a target that is not an artifact node', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(relayRequest('s-draft', {
+      storageUri: 'sl://local/uploads/ws-test/sub.md',
+      type: 'markdown',
+      summary: 'x',
+      sizeBytes: 1,
+      mimeType: 'text/markdown',
+      artifactNodeId: 's-draft',
+    }));
+
+    expect(response.status).toBe(400);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects an artifact with no producing step (an entry)', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(relayRequest('a-topic'));
+
+    expect(response.status).toBe(400);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 for a missing run', async () => {
+    const { app, triggerRun } = harness({ missingRun: true });
+    const response = await app.request(relayRequest('a-draft'));
+
+    expect(response.status).toBe(404);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('compensates the relay row and the orphan queued run when the trigger fails', async () => {
+    const { app, inserts, deletes } = harness({ triggerError: new Error('inngest down') });
+    const response = await app.request(relayRequest('a-draft'));
+
+    expect(response.status).toBe(500);
+    // The row was written, then deleted, because the run it belonged to never started.
+    expect(inserts).toHaveLength(1);
+    // Two compensations: the relay artifact row, and the `queued` run row `triggerRun`
+    // inserted before the Inngest send that failed. The second would otherwise leave an
+    // orphan run in the history that never ran.
+    expect(deletes).toHaveLength(2);
+    expect(deletes[0]!['table']).toBe(artifactsTable);
+    expect(deletes[1]!['table']).toBe(runs);
+  });
+
+  it('rejects an explicit artifactNodeId that does not belong to the addressed node', async () => {
+    const { app, inserts, triggerRun } = harness();
+    // The URL names s-draft but the body names a-final, which is produced by s-final.
+    const response = await app.request(
+      relayRequest('s-draft', {
+        storageUri: 'sl://local/uploads/ws-test/sub.md',
+        type: 'markdown',
+        summary: 'operator supplied',
+        sizeBytes: 42,
+        mimeType: 'text/markdown',
+        artifactNodeId: 'a-final',
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('artifactNodeId');
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('accepts relaying a step that actually failed (a node_failed event)', async () => {
+    const { app, inserts, triggerRun } = harness({
+      events: [event('s-draft', 'node_failed', { error: 'sandbox died' })],
+    });
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(201);
+    expect(inserts).toHaveLength(1);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects relaying a step that already succeeded', async () => {
+    // a-draft carries an artifact_ready, so s-draft is a succeeded step; relaying it would
+    // silently replace a good output.
+    const { app, inserts, triggerRun } = harness({
+      events: [event('a-draft', 'artifact_ready', { fromCache: false })],
+    });
+    const response = await app.request(relayRequest('a-draft'));
+
+    expect(response.status).toBe(400);
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects relaying a step that is still running', async () => {
+    const { app, inserts, triggerRun } = harness({
+      events: [event('s-draft', 'node_started', {})],
+    });
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(400);
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects relaying a step that has not produced anything yet (queued)', async () => {
+    // No terminal event: the step is still `queued`, so there is nothing to stand in for.
+    const { app, inserts, triggerRun } = harness({ events: [] });
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(400);
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects relaying a branch that was pruned (skipped)', async () => {
+    const { app, inserts, triggerRun } = harness({
+      events: [event('s-draft', 'node_skipped', { reason: 'branch_not_taken' })],
+    });
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(400);
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('accepts relaying a step that was aborted', async () => {
+    const { app, inserts, triggerRun } = harness({
+      events: [event('s-draft', 'node_aborted', { reason: 'operator' })],
+    });
+    const response = await app.request(relayRequest('s-draft'));
+
+    expect(response.status).toBe(201);
+    expect(inserts).toHaveLength(1);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a storageUri outside this workspace uploads prefix', async () => {
+    const { app, inserts, triggerRun } = harness();
+    const response = await app.request(
+      relayRequest('a-draft', {
+        storageUri: 'sl://local/other-workspace/secret.md',
+        type: 'markdown',
+        summary: 'x',
+        sizeBytes: 1,
+        mimeType: 'text/markdown',
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(inserts).toHaveLength(0);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-positive or over-cap sizeBytes', async () => {
+    const { app, triggerRun } = harness();
+    const tooBig = await app.request(
+      relayRequest('a-draft', {
+        storageUri: 'sl://local/uploads/ws-test/sub.md',
+        type: 'markdown',
+        summary: 'x',
+        sizeBytes: 64 * 1024 * 1024 + 1,
+        mimeType: 'text/markdown',
+      }),
+    );
+    const zero = await app.request(
+      relayRequest('a-draft', {
+        storageUri: 'sl://local/uploads/ws-test/sub.md',
+        type: 'markdown',
+        summary: 'x',
+        sizeBytes: 0,
+        mimeType: 'text/markdown',
+      }),
+    );
+
+    expect(tooBig.status).toBe(400);
+    expect(zero.status).toBe(400);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('rejects a type outside the MediaKind set', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(
+      relayRequest('a-draft', {
+        storageUri: 'sl://local/uploads/ws-test/sub.md',
+        type: 'not-a-media-kind',
+        summary: 'x',
+        sizeBytes: 10,
+        mimeType: 'text/plain',
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 when the run belongs to another workspace', async () => {
+    const { app, triggerRun } = harness({ workspaceId: 'some-other-workspace' });
+    const response = await app.request(relayRequest('a-draft'));
+
+    expect(response.status).toBe(404);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('accepts a repeated submission as a fresh continuation without touching the base run', async () => {
+    const { app, inserts, deletes, triggerRun } = harness();
+    const first = await app.request(relayRequest('a-draft'));
+    const second = await app.request(relayRequest('a-draft'));
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    const firstId = ((await first.json()) as { runId: string }).runId;
+    const secondId = ((await second.json()) as { runId: string }).runId;
+    // Each request starts its own run; neither deletes from the base run (no compensation).
+    expect(firstId).not.toBe(secondId);
+    expect(inserts).toHaveLength(2);
+    expect(deletes).toHaveLength(0);
+    expect(triggerRun).toHaveBeenCalledTimes(2);
+  });
+
+  it('drives the new run to success downstream of a step-id relay (integration)', async () => {
+    const { app, inserts, deletes, triggerRun } = harness();
+    // A single-output failed step is addressed by its *step* id, as the canvas does.
+    const response = await app.request(relayRequest('s-draft'));
+    expect(response.status).toBe(201);
+    expect(deletes).toHaveLength(0); // old run rows untouched
+
+    // The relay row is on the produced artifact node, and the new run is seeded at the step.
+    const inserted = inserts[0]!;
+    expect(inserted['nodeId']).toBe('a-draft');
+    const relayEnvelope: ArtifactEnvelope = {
+      artifactId: inserted['id'] as string,
+      runId: inserted['runId'] as string,
+      nodeId: inserted['nodeId'] as string,
+      attempt: inserted['attempt'] as number,
+      inputHash: inserted['inputHash'] as string,
+      type: inserted['type'] as ArtifactEnvelope['type'],
+      summary: inserted['summary'] as string,
+      storageUri: inserted['storageUri'] as string,
+      sizeBytes: inserted['sizeBytes'] as number,
+      origin: inserted['origin'] as ArtifactEnvelope['origin'],
+    };
+    const call = triggerRun.mock.calls[0]![0];
+    expect(call['startNodeIds']).toEqual(['s-draft']);
+
+    // Feed the relay row back through the real interpreter, exactly as loadExistingArtifacts
+    // would seed the new run: the failed step is skipped, and the downstream step consumes it.
+    const executed: string[] = [];
+    const consumed: string[] = [];
+    const interpreter = new GraphInterpreter({
+      sandbox: {
+        dispatchSkillJob: async () => ({ jobId: 'job' }),
+        steerRunningJob: async () => {},
+        abortJob: async () => {},
+        killJob: async () => {},
+      },
+      eventBus: {
+        publish: async () => {},
+        replayAfterSeq: async () => [],
+        subscribe: async () => () => {},
+      },
+      repository: {
+        transitionNodeStateCas: async () => true,
+        saveRunSnapshot: async () => {},
+        findCachedArtifactByInputHash: async () => null,
+        recordActiveJob: async () => {},
+        getActiveJobId: async () => null,
+      },
+    } as unknown as ConstructorParameters<typeof GraphInterpreter>[0]);
+
+    const result = await interpreter.run({
+      runId: call['runId'] as string,
+      graph: graph() as unknown as GraphIR,
+      blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+      workspaceId: 'ws-test',
+      startNodeIds: call['startNodeIds'] as string[],
+      scope: 'downstream',
+      seedArtifacts: new Map([[relayEnvelope.nodeId, relayEnvelope]]),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        if (context.planned.node.id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('in') ?? []) {
+            consumed.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...relayEnvelope,
+            artifactId: `ai-${context.planned.node.id}`,
+            nodeId: context.outputArtifact.id,
+            inputHash: context.planned.inputHash,
+            origin: 'run',
+            summary: 'produced',
+          },
+        };
+      },
+    });
+
+    // The failed producer never ran; the downstream step did, and read the relay bytes.
+    expect(executed).toEqual(['s-final']);
+    expect(consumed).toEqual([relayEnvelope.artifactId]);
+    expect(result.status).toBe('succeeded');
+  });
+});
+
+/**
+ * Re-run with a correction: the instruction must reach `triggerRun`, and the rerun must clear
+ * only a `manual` version of the node so the fresh AI row wins — leaving any `human_relay`
+ * version (the sole artifact of a historical relay run) untouched.
+ */
+describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
+  function graph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'a-topic', nodeType: 'artifact' as const, label: '入口', dataType: { media: 'text' as const, cardinality: 'single' as const } },
+        { id: 's-draft', nodeType: 'step' as const, label: '写稿', kind: 'skill' as const, executionTier: 'fast' as const, skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } },
+        { id: 'a-draft', nodeType: 'artifact' as const, label: '草稿', dataType: { media: 'markdown' as const, cardinality: 'single' as const } },
+      ],
+      edges: [
+        { id: 'e1', source: 'a-topic', target: 's-draft', direction: 'artifact_to_step' as const, slot: 'in', kind: 'data' as const },
+        { id: 'e2', source: 's-draft', target: 'a-draft', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
+  const runRow = {
+    id: 'run-1',
+    workspaceId: 'ws-test',
+    graphId: 'g-1',
+    graphVersion: 1,
+    status: 'failed',
+    createdAt: new Date('2026-01-01T00:00:00Z'),
+    updatedAt: new Date('2026-01-01T00:00:00Z'),
+    graphSnapshot: graph(),
+    blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+  };
+
+  function makeChain(rows: unknown[]) {
+    const c: Record<string, unknown> = {
+      from: () => c,
+      where: () => c,
+      orderBy: () => c,
+      limit: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return c;
+  }
+
+  function harness() {
+    const deletes: Array<Record<string, unknown>> = [];
+    const triggerRun = vi.fn(async (_params: Record<string, unknown>) => {});
+    const db = {
+      select: () => ({ from: (table: unknown) => (table === runs ? makeChain([runRow]) : makeChain([])) }),
+      delete: (table: unknown) => ({
+        where: async (condition: unknown) => {
+          deletes.push({ table, condition });
+        },
+      }),
+    };
+    const deps = {
+      config: { workspaceId: 'ws-test', signingSecret: 'secret', llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' }, imageModel: 'gpt-image-2' },
+      db,
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      durableRunner: { runner: { triggerRun } },
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), deletes, triggerRun };
+  }
+
+  function rerunRequest(body: Record<string, unknown>): Request {
+    return new Request('http://127.0.0.1/runs/run-1/nodes/a-draft/rerun', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function boundValues(node: unknown, out: string[] = []): string[] {
+    if (Array.isArray(node)) {
+      for (const entry of node) boundValues(entry, out);
+      return out;
+    }
+    if (typeof node === 'string') {
+      out.push(node);
+      return out;
+    }
+    if (typeof node === 'object' && node !== null) {
+      const chunks = (node as { queryChunks?: unknown }).queryChunks;
+      if (chunks !== undefined) boundValues(chunks, out);
+      const value = (node as { value?: unknown }).value;
+      if (value !== undefined) boundValues(value, out);
+    }
+    return out;
+  }
+
+  it('forwards a trimmed instruction to triggerRun', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(rerunRequest({ revisionInstruction: '  make it warmer  ' }));
+
+    expect(response.status).toBe(201);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+    const call = triggerRun.mock.calls[0]![0];
+    expect(call['revisionInstruction']).toBe('make it warmer');
+    expect(call['startNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('treats a blank instruction as none', async () => {
+    const { app, triggerRun } = harness();
+    await app.request(rerunRequest({ revisionInstruction: '   ' }));
+
+    const call = triggerRun.mock.calls[0]![0];
+    expect(call).not.toHaveProperty('revisionInstruction');
+  });
+
+  it('clears only the manual version, leaving a historical relay version untouched', async () => {
+    const { app, deletes } = harness();
+    await app.request(rerunRequest({}));
+
+    expect(deletes).toHaveLength(1);
+    const bound = boundValues(deletes[0]!['condition']);
+    // A manual edit is the only version a rerun replaces in place. A `human_relay` row is the
+    // sole artifact of a historical relay run, so it must never be deleted here; the
+    // interpreter's cross-run `runId` guard is what keeps it from suppressing the fresh AI.
+    expect(bound).toContain('manual');
+    expect(bound).not.toContain('human_relay');
   });
 });

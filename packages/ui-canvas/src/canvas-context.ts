@@ -4,6 +4,7 @@ import type {
   ArtifactPreviewResponse,
   DataTypeSpec,
   GraphIR,
+  MediaKind,
   ProviderRole,
   RunView,
   TypeDiagnostic,
@@ -85,6 +86,28 @@ export interface CanvasActions {
   onOpenEdgeWarning?(nodeId: string): void;
   /** Opens the model/provider settings dialog, optionally on a specific role's section. */
   onOpenSettings?(role?: ProviderRole): void;
+  /** 复制产物文本到剪贴板（人工接力/编辑用）。 */
+  onCopyArtifactText?(nodeId: string): void;
+  /** 打开「与 AI 原稿对比」视图。 */
+  onOpenCompareOriginal?(nodeId: string): void;
+  /** 恢复为 AI 原稿（丢弃 manual 版本）。 */
+  onRestoreOriginal?(nodeId: string): void;
+  /** 打开分支对比视图。 */
+  onOpenBranchCompare?(nodeId: string): void;
+  /** 用本地文件替换产物（走详情抽屉同样的上传 + 版本写入流程）。 */
+  onReplaceArtifact?(nodeId: string, file: File): void;
+  /** 人工接力：用人工产物替代某失败步骤的产出产物。 */
+  onRelayStep?(
+    nodeId: string,
+    payload: {
+      storageUri: string;
+      type: MediaKind;
+      summary: string;
+      sizeBytes: number;
+      mimeType: string;
+      artifactNodeId?: string;
+    },
+  ): Promise<void> | void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {

@@ -885,3 +885,214 @@ describe('GraphInterpreter lifecycle idempotency', () => {
     expect(eventBus.events.some((event) => event.nodeId === 's-final' && event.kind === 'node_started')).toBe(true);
   });
 });
+
+/**
+ * A human relay substitutes an artifact for a step that failed, so the step must not run.
+ *
+ * The relay row is seeded into `artifactsByNode` before the walk. `runOne` sees it and skips
+ * the producer step, emitting `artifact_ready` for the substitute (so the card shows bytes)
+ * and `node_skipped` reason `relayed` for the step (so it reads as a deliberate skip, not a
+ * failure). Downstream waves then read the relay artifact. Nothing here re-executes the
+ * failed step, which is the whole point: running it would overwrite the substitute.
+ */
+describe('GraphInterpreter human relay', () => {
+  it('skips the failed producer, feeds the relay artifact downstream, and succeeds', async () => {
+    const { interpreter, eventBus } = harness();
+    const draftSeenByFinal: string[] = [];
+    const executed: string[] = [];
+
+    const relay: ArtifactEnvelope = {
+      ...envelope('a-draft', 'relay:run-relay:a-draft:1'),
+      artifactId: 'relay-draft',
+      nodeId: 'a-draft',
+      runId: 'run-relay',
+      origin: 'human_relay',
+      summary: 'operator supplied',
+    };
+
+    const result = await interpreter.run({
+      runId: 'run-relay',
+      graph: linearGraph(false),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      // The relay continuation is seeded at the failed producer step and reaches downstream.
+      startNodeIds: ['s-draft'],
+      scope: 'downstream',
+      // What `loadExistingArtifacts` seeds: the relay row at the target artifact node.
+      seedArtifacts: new Map([['a-draft', relay]]),
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        executed.push(id);
+        if (id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('draft') ?? []) {
+            draftSeenByFinal.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: envelope(id, context.planned.inputHash),
+        };
+      },
+    });
+
+    // The failed producer never runs; only the downstream step does.
+    expect(executed).toEqual(['s-final']);
+    expect(result.executed).toEqual(['s-final']);
+    // Downstream consumed the relay bytes, not a re-produced AI row.
+    expect(draftSeenByFinal).toEqual(['relay-draft']);
+    expect(result.artifactsByNode.get('a-draft')?.artifactId).toBe('relay-draft');
+    // A relay is a skip, not a failure: the run finishes cleanly.
+    expect(result.status).toBe('succeeded');
+    expect(result.errors).toEqual([]);
+
+    // The canvas learns both halves: the substitute artifact, and the step being skipped.
+    const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
+    expect(kinds).toContain('a-draft:artifact_ready');
+    expect(kinds).toContain('s-draft:node_skipped');
+    const skip = eventBus.events.find(
+      (event) => event.nodeId === 's-draft' && event.kind === 'node_skipped',
+    );
+    expect(skip?.payload['reason']).toBe('relayed');
+  });
+
+  it('does not treat a manual row as a relay (a manual edit must still run its step)', async () => {
+    const { interpreter } = harness();
+    const executed: string[] = [];
+    const manual: ArtifactEnvelope = {
+      ...envelope('a-draft', 'manual:ai:1'),
+      artifactId: 'manual-draft',
+      origin: 'manual',
+    };
+
+    await interpreter.run({
+      runId: 'run-manual-not-relay',
+      graph: linearGraph(false),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-draft'],
+      scope: 'downstream',
+      seedArtifacts: new Map([['a-draft', manual]]),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
+    });
+
+    // A manual row is a prior output, not a "skip this step" signal: the seeded step runs.
+    expect(executed).toContain('s-draft');
+  });
+
+  it('re-executes a step whose relay came from the base run, instead of hijacking it', async () => {
+    // The P0-1 hijack: a downstream re-run of an *upstream* step also seeds the base run's
+    // relay row for the untouched downstream step. Without the `runId` guard the interpreter
+    // skipped that step on the stale relay and the new upstream output never reached it.
+    const { interpreter, eventBus } = harness();
+    const executed: string[] = [];
+    const consumed: string[] = [];
+    const baseRelay: ArtifactEnvelope = {
+      ...envelope('a-draft', 'relay:run-base:a-draft:1'),
+      artifactId: 'relay-draft',
+      nodeId: 'a-draft',
+      runId: 'run-base',
+      origin: 'human_relay',
+    };
+
+    const result = await interpreter.run({
+      runId: 'run-next',
+      graph: linearGraph(false),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-draft'],
+      scope: 'downstream',
+      seedArtifacts: new Map([['a-draft', baseRelay]]),
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        executed.push(id);
+        if (id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('draft') ?? []) {
+            consumed.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: { ...envelope(id, context.planned.inputHash), runId: 'run-next' },
+        };
+      },
+    });
+
+    // Both steps re-ran: the relay from `run-base` did not suppress `s-draft`.
+    expect(executed).toEqual(['s-draft', 's-final']);
+    expect(result.artifactsByNode.get('a-draft')?.artifactId).not.toBe('relay-draft');
+    // The downstream consumed the fresh AI row, never the stale relay bytes.
+    expect(consumed).not.toContain('relay-draft');
+    const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
+    expect(kinds).not.toContain('s-draft:node_skipped');
+  });
+
+  it('skips a multi-output step when its *second* product is the relayed one', async () => {
+    // P0-3: the interpreter used to look only at a step's first `step_to_artifact` edge, so a
+    // relay on the second product (`a-y`) was invisible and the failed step re-ran anyway.
+    const { interpreter, eventBus } = harness();
+    const executed: string[] = [];
+    const consumed: string[] = [];
+    const graph = graphOf(
+      [
+        artifactNode('a-topic'),
+        stepNode('s-multi', { inputs: [port('topic')], outputs: [port('x'), port('y')] }),
+        artifactNode('a-x'),
+        artifactNode('a-y'),
+        stepNode('s-final', { inputs: [port('y')], outputs: [port('final')] }),
+        artifactNode('a-final'),
+      ],
+      [
+        into('e-topic', 'a-topic', 's-multi', 'topic'),
+        produced('e-x', 's-multi', 'a-x', 'x'),
+        produced('e-y', 's-multi', 'a-y', 'y'),
+        into('e-y-final', 'a-y', 's-final', 'y'),
+        produced('e-final', 's-final', 'a-final', 'final'),
+      ],
+      'graph-multi-relay',
+    );
+    const relay: ArtifactEnvelope = {
+      ...envelope('a-y', 'relay:run-multi:a-y:1'),
+      artifactId: 'relay-y',
+      nodeId: 'a-y',
+      runId: 'run-multi',
+      origin: 'human_relay',
+    };
+
+    const result = await interpreter.run({
+      runId: 'run-multi',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-multi'],
+      scope: 'downstream',
+      seedArtifacts: new Map([['a-y', relay]]),
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        executed.push(id);
+        if (id === 's-final') {
+          for (const artifact of context.planned.upstreamBySlot.get('y') ?? []) {
+            consumed.push(artifact.artifactId);
+          }
+        }
+        return {
+          status: 'succeeded',
+          artifact: { ...envelope(id, context.planned.inputHash), runId: 'run-multi' },
+        };
+      },
+    });
+
+    // The multi-output step was skipped on its second product; only the downstream ran.
+    expect(executed).toEqual(['s-final']);
+    expect(consumed).toEqual(['relay-y']);
+    const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
+    expect(kinds).toContain('a-y:artifact_ready');
+    expect(kinds).toContain('s-multi:node_skipped');
+    expect(result.status).toBe('succeeded');
+  });
+});

@@ -43,7 +43,7 @@ export {
   validateTypes,
 } from './topology.js';
 
-export { manualInputHash, pickArtifactRow } from './artifact-selection.js';
+export { manualInputHash, pickArtifactRow, relayInputHash } from './artifact-selection.js';
 
 export type {
   ExecutionPlan,

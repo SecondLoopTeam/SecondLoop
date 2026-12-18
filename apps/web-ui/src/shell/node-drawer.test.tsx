@@ -216,6 +216,7 @@ function baseProps(node: StepNode | ArtifactNode, initialTab?: DrawerTab): NodeD
     node,
     graph: graph(),
     run: runView(),
+    hasAiOriginal: true,
     events: [],
     runtimes: {
       'step-1': { state: 'succeeded', attempt: 1, awaitingApproval: false, branchCandidates: [], usage: { durationMs: 12_400, tokens: 1234, estimatedCostUsdMicros: 30_000 } },
@@ -396,6 +397,15 @@ describe('artifact drawer', () => {
     for (const label of ['复制', '下载', '替换文件', '恢复 AI 原稿']) {
       expect(html).toContain(label);
     }
+  });
+
+  it('hides “恢复 AI 原稿” when the node has no AI original row (hasAiOriginal=false)', () => {
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(artifact())} hasAiOriginal={false} />,
+    );
+    expect(html).not.toContain('恢复 AI 原稿');
+    // The bottom action bar drops to three columns so it leaves no empty slot.
+    expect(html).toContain('grid-cols-3');
   });
 });
 
@@ -624,5 +634,82 @@ describe('step drawer failure state', () => {
     );
     expect(html).toContain('这个节点运行超时，请重试');
     expect(html).not.toContain('去检查模型设置');
+  });
+
+  it('lays out the three recovery zones: retry, retry with an opinion, and relay', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+      { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(step())} run={failedRun} />,
+    );
+    // Zone 1: plain retry.
+    expect(html).toContain('仅重试此步');
+    // Zone 2: retry carrying a revision instruction.
+    expect(html).toContain('带修改意见重试');
+    expect(html).toContain('带上意见仅重试此步');
+    expect(html).toContain('带上意见重跑下游');
+    expect(html).toContain('告诉 AI 怎么调整');
+    // Zone 3: the human-relay panel.
+    expect(html).toContain('data-relay-panel="true"');
+    expect(html).toContain('使用此内容接力跑下游');
+    expect(html).toContain('跳过此步 · 用我手填的替代内容继续跑');
+  });
+
+  it('does not call onRerun for an empty opinion and passes the instruction when filled', async () => {
+    const onRerun = vi.fn();
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+      { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+    ]);
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(step())} run={failedRun} onRerun={onRerun} />,
+    );
+
+    // Empty opinion: the buttons are disabled and a click must not fire the handler.
+    const emptyButton = buttonByText(container, '带上意见仅重试此步') as HTMLButtonElement;
+    expect(emptyButton.disabled).toBe(true);
+    act(() => {
+      emptyButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRerun).not.toHaveBeenCalled();
+
+    const revision = container.querySelector('textarea[data-revision-input="true"]') as HTMLTextAreaElement;
+    setTextareaValue(revision, '语言更口语化，控制在 300 字以内');
+    clickButton(container, '带上意见仅重试此步');
+    expect(onRerun).toHaveBeenCalledWith('step-1', 'single', '语言更口语化，控制在 300 字以内');
+  });
+});
+
+describe('human-relay artifact', () => {
+  it('shows the relay badge and hides “恢复 AI 原稿” for a human-relay artifact', () => {
+    const relayRun = runWithNodes([
+      { nodeId: 'step-1', state: 'succeeded', attempt: 1 },
+      {
+        nodeId: 'art-1',
+        state: 'succeeded',
+        attempt: 1,
+        artifact: {
+          artifactId: 'a1',
+          runId: 'run-1',
+          nodeId: 'art-1',
+          attempt: 1,
+          inputHash: 'h',
+          type: 'markdown',
+          summary: '人工填写的接力文案',
+          storageUri: 'sl://x',
+          sizeBytes: 20,
+          origin: 'human_relay',
+        },
+      },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(artifact())} run={relayRun} />,
+    );
+    expect(html).toContain('已人工接力');
+    expect(html).not.toContain('恢复 AI 原稿');
+    // Viewing stays available; there is no AI original to restore.
+    expect(html).toContain('展开审校 / 编辑');
   });
 });

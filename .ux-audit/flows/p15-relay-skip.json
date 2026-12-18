@@ -1,0 +1,39 @@
+{
+  "targetType": "web",
+  "name": "p15-relay-skip",
+  "description": "P1.5 失败抽屉第三区「跳过此步 · 用我手填的替代内容继续跑」：打开 p15-failure 失败步骤抽屉，断言接力区空态与「使用此内容接力跑下游」（空内容时应禁用，禁用态需 CDP 探针）；粘贴替代文案解锁并提交，断言新 Run 里产物出现「已人工接力」徽标、下游产物跑出、画布跟随新 Run（第 2 次）。原失败 Run 仍失败需用 GET /api/runs 或切运行历史核对（DSL 无「断言不出现」）。会真实起一次 Run，须先启动 mock-provider 并 seed 指向 mock；重跑本剧本前重新 seed。",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p15-failure" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "workflow", "action": "assert", "expect": { "text": "P1.5 验收 · 失败接力" } },
+
+    { "name": "open-failed-step", "action": "click", "target": "[data-node-id=\"p15f-write\"] h3" },
+    { "name": "drawer-settle", "action": "wait", "ms": 800 },
+
+    { "name": "relay-title", "action": "assert", "expect": { "text": "跳过此步 · 用我手填的替代内容继续跑" } },
+    { "name": "relay-submit-label", "action": "assert", "expect": { "text": "使用此内容接力跑下游" } },
+    { "name": "relay-hint", "action": "assert", "expect": { "text": "填入替代内容或上传文件后即可接力跑下游" } },
+
+    { "name": "paste-replacement", "action": "fill", "target": "textarea[data-relay-text-input=\"true\"]", "value": "接力替代文案：今早出门直接带一杯冷萃，路上不排队。" },
+    { "name": "paste-settle", "action": "wait", "ms": 300 },
+    { "name": "submit-relay", "action": "click", "target": "[data-relay-submit=\"true\"]" },
+    { "name": "run-settle", "action": "wait", "ms": 7000 },
+
+    { "name": "relayed-badge", "action": "assert", "expect": { "text": "已人工接力" } },
+    { "name": "follow-new-run", "action": "assert", "expect": { "text": "第 2 次" } },
+    { "name": "downstream-product", "action": "assert", "expect": { "text": "冰箱里放一夜" } },
+
+    { "name": "to-dark-1280", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 500 },
+    { "name": "dark-relayed", "action": "assert", "expect": { "text": "已人工接力" } },
+    { "name": "probe-dark-1280", "action": "assert", "probe": ["overlap"] },
+
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 500 },
+    { "name": "wide-workflow", "action": "assert", "expect": { "text": "P1.5 验收 · 失败接力" } },
+    { "name": "to-light-1440", "action": "click", "target": "切换到明色" },
+    { "name": "light-settle", "action": "wait", "ms": 500 }
+  ],
+  "url": "{{baseUrl}}/?graph=p15-failure"
+}

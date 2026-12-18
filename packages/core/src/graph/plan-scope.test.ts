@@ -123,3 +123,42 @@ describe('planExecution scope', () => {
     expect(steps).toEqual([]);
   });
 });
+
+/**
+ * A revision instruction is folded into the seeded step's `inputHash`.
+ *
+ * That is the mechanism behind "re-run with corrections": changing the hash guarantees a
+ * cache miss for that step (it must actually re-run), while leaving the instruction out of
+ * the graph snapshot keeps the draft template untouched. A downstream step that only reads
+ * the unchanged upstream artifact keeps its hash, so only the corrected step re-executes.
+ */
+describe('planExecution revision instructions', () => {
+  function hashOfSteps(
+    graph: GraphIR,
+    revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>,
+  ): Map<string, string> {
+    const plan = planExecution({
+      graph,
+      blackboardContentHash: 'hash',
+      artifactsByNode: new Map(),
+      startNodeIds: ['s-two'],
+      ...(revisionInstructionsByNode === undefined ? {} : { revisionInstructionsByNode }),
+    });
+    return new Map(plan.waves.flatMap((wave) => wave.steps.map((step) => [step.node.id, step.inputHash])));
+  }
+
+  it('changes the seeded step’s input hash, so the retry misses the cache', () => {
+    const plain = hashOfSteps(chain());
+    const steered = hashOfSteps(chain(), new Map([['s-two', ['make it warmer']]]));
+
+    expect(steered.get('s-two')).not.toBe(plain.get('s-two'));
+  });
+
+  it('leaves an unrelated step’s hash unchanged', () => {
+    const plain = hashOfSteps(chain());
+    const steered = hashOfSteps(chain(), new Map([['s-two', ['make it warmer']]]));
+
+    // `s-three` reads only `s-two`'s (not yet produced) artifact, so its own hash is stable.
+    expect(steered.get('s-three')).toBe(plain.get('s-three'));
+  });
+});

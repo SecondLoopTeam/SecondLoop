@@ -14,6 +14,8 @@ import type {
   ListWorkflowsResponse,
   RunHistoryEntry,
   RerunNodeResponse,
+  RelayStepRequest,
+  RelayStepResponse,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   NodeTraceResponse,
@@ -390,12 +392,27 @@ export function steerNode(runId: string, nodeId: string, request: SteerRequest):
 export function rerunNode(
   runId: string,
   nodeId: string,
-  options: { scope: 'single' | 'downstream' },
+  options: { scope: 'single' | 'downstream'; revisionInstruction?: string },
 ): Promise<RerunNodeResponse> {
   return sendJson<RerunNodeResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/rerun`,
     'POST',
     options,
+  );
+}
+
+/**
+ * 人工接力：用人工提供的产物替代某失败步骤的产出产物，并让运行从那里继续。
+ */
+export function submitRelay(
+  runId: string,
+  nodeId: string,
+  body: RelayStepRequest,
+): Promise<RelayStepResponse> {
+  return sendJson<RelayStepResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/relay`,
+    'POST',
+    body,
   );
 }
 

@@ -68,6 +68,10 @@ export function createRunFunction(deps: Dependencies) {
       // and Inngest replays the same payload on every step, so it is as stable as a frozen
       // column would be without a migration for a value that never changes after trigger.
       const scope = data.scope ?? 'downstream';
+      // A steered retry: the instruction is folded into the seeded step's input hash by the
+      // planner, so the retry misses the cache and the executor injects it as an operator
+      // correction. It is not written to the draft template, matching the API contract.
+      const revisionInstruction = data.revisionInstruction;
 
       const row = await step.run('load-run', async () => {
         const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
@@ -132,6 +136,9 @@ export function createRunFunction(deps: Dependencies) {
       })();
 
       const graph = row.graph as GraphIR;
+      // The step a partial re-run was seeded at. A revision instruction belongs to the node
+      // being re-run, which is the first (and, for a rerun, only) start node.
+      const seedStepId = (row.startNodeIds ?? data.startNodeIds ?? [])[0];
 
       const interpreter = new GraphInterpreter({
         sandbox: deps.sandbox,
@@ -342,6 +349,9 @@ export function createRunFunction(deps: Dependencies) {
         // `stale` skips, which is how the canvas knows to show them out of date without
         // this run having paid to recompute them.
         scope,
+        ...(revisionInstruction !== undefined && seedStepId !== undefined
+          ? { revisionInstructionsByNode: new Map([[seedStepId, [revisionInstruction]]]) }
+          : {}),
         executeNode,
         requestApproval,
       });
@@ -399,20 +409,31 @@ export async function loadExistingArtifacts(
         : inArray(artifactsTable.runId, [runId, baseRunId]),
     );
 
-  // Group by node and let the shared rule pick, rather than trusting row order. A node can
-  // carry both an AI row and a `manual` one, and a rerun/continuation must seed the same
-  // version the canvas shows — the manual edit — or the downstream step consumes the AI
-  // original while the card displays the edit.
-  const rowsByNode = new Map<string, ArtifactEnvelope[]>();
+  // Group by node *and* by whether the row belongs to this run or the base run, then let the
+  // shared rule pick. A node can carry both an AI row and a `manual` one, and a rerun must
+  // seed the same version the canvas shows — the manual edit — or the downstream step
+  // consumes the AI original while the card displays the edit.
+  //
+  // The current run always wins over the base run for a given node: the base run is only a
+  // fallback for nodes this run has not produced (upstream of a partial re-run). Mixing both
+  // runs into one candidate list let `originRank` pick the base run's `human_relay` (rank 1)
+  // over this run's freshly written AI row (rank 0) on an Inngest replay, so the replay
+  // silently reverted to the old relayed bytes (P0-A). Preferring the current run's rows
+  // keeps a re-run's new AI output authoritative even after the upstream step wrote it once.
+  const rowsByNode = new Map<
+    string,
+    { current: ArtifactEnvelope[]; base: ArtifactEnvelope[] }
+  >();
   for (const row of rows) {
-    const list = rowsByNode.get(row.nodeId) ?? [];
-    list.push(toEnvelope(row));
-    rowsByNode.set(row.nodeId, list);
+    const bucket = rowsByNode.get(row.nodeId) ?? { current: [], base: [] };
+    if (row.runId === runId) bucket.current.push(toEnvelope(row));
+    else bucket.base.push(toEnvelope(row));
+    rowsByNode.set(row.nodeId, bucket);
   }
 
   const byNode = new Map<string, ArtifactEnvelope>();
-  for (const [nodeId, candidates] of rowsByNode) {
-    const chosen = pickArtifactRow(candidates);
+  for (const [nodeId, { current, base }] of rowsByNode) {
+    const chosen = pickArtifactRow(current.length > 0 ? current : base);
     if (chosen !== undefined) byNode.set(nodeId, chosen);
   }
   return byNode;

@@ -34,6 +34,10 @@ export interface TriggerRunParams {
    * set is: a replay reads the row, and the trigger event is gone by then.
    */
   baseRunId?: string;
+  /** 带修改意见重试，注入该步运行期上下文，不改草稿模板。 */
+  revisionInstruction?: string;
+  /** 人工接力：以人工产物替代某个步骤的产出产物。 */
+  humanRelay?: { nodeId: string; artifact: ArtifactEnvelope };
 }
 
 export interface SendSandboxResultParams {
@@ -100,6 +104,13 @@ export interface DispatchSkillJobParams {
    * non-browser step, which keeps a normal sandbox job byte-for-byte unchanged.
    */
   browserMcpToken?: string;
+  /**
+   * Operator corrections from "retry with a revision note". Carried onto the dispatch
+   * payload so the sandbox tier can apply them the way the fast tier already does; without
+   * this field the instruction was silently dropped for `agentic` steps (P1-12). Optional so
+   * an unchanged dispatch stays byte-for-byte identical.
+   */
+  revisionInstructions?: readonly string[];
 }
 
 export interface DispatchSkillJobResult {

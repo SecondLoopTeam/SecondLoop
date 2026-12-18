@@ -8,6 +8,7 @@ import type {
   GraphMutation,
   GraphNode,
   LightTransformOp,
+  RerunScope,
   RunView,
   SkillSummary,
   SourceAttachment,
@@ -30,8 +31,10 @@ import {
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
+import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
+import { FailureRelayPanel } from './FailureRelayPanel.js';
 import {
   ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
   isTopEscapeScope,
@@ -90,6 +93,8 @@ export interface NodeDetailDrawerProps {
   initialTab?: DrawerTab;
   /** A single-node agent turn is in flight. */
   busy?: boolean;
+  /** 该节点是否存在不可变 AI 原稿（用于守护「恢复 AI 原稿」入口）。 */
+  hasAiOriginal?: boolean;
   error?: string | null;
   notice?: string | null;
   onClose(): void;
@@ -106,7 +111,9 @@ export interface NodeDetailDrawerProps {
   /** Direct shortcut to the model / provider settings dialog, when the shell offers one. */
   onOpenSettings?(): void;
   onCreateProfile(): void;
-  onRerun(nodeId: string, scope: 'single' | 'downstream'): void;
+  onRerun(nodeId: string, scope: RerunScope, revisionInstruction?: string): void;
+  /** Human relay: replace a failed step's output with operator-supplied content. */
+  onRelay?(nodeId: string, payload: RelayPayload): Promise<void> | void;
   onSteer(nodeId: string, instruction: string): void;
   onAbort(nodeId: string): void;
   onLoadPreview(nodeId: string): void;
@@ -397,6 +404,30 @@ function StepOverview(
   const inputs = upstreamArtifactsOf(graph, node.id);
   const outputs = downstreamArtifactsOf(graph, node.id);
   const [steer, setSteer] = useState('');
+  const [revision, setRevision] = useState('');
+  const revisionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [rerunSubmitting, setRerunSubmitting] = useState(false);
+  // 换到另一步时清空上一份「带意见重试」草稿，避免意见串到别的步骤。
+  useEffect(() => {
+    setRevision('');
+  }, [node.id]);
+  useEffect(
+    () => () => {
+      if (revisionTimer.current !== null) clearTimeout(revisionTimer.current);
+    },
+    [],
+  );
+  // 带上意见重试是一个会发新 Run 的操作，双击会并发触发两次；提交后短暂锁住。
+  const fireRevisionRerun = (scope: RerunScope): void => {
+    const text = revision.trim();
+    if (text === '' || props.busy === true || !props.runAvailable || rerunSubmitting) return;
+    setRerunSubmitting(true);
+    try {
+      props.onRerun(node.id, scope, text);
+    } finally {
+      revisionTimer.current = globalThis.setTimeout(() => setRerunSubmitting(false), 600);
+    }
+  };
   const skill = props.skills.find((entry) => entry.name === node.skillRef?.skillId);
   const usageText = usageLine(usage);
   // A step's model deltas can be stamped against the artifact it fills, not the step id,
@@ -530,37 +561,77 @@ function StepOverview(
       ) : null}
 
       {status === 'failed' ? (
-        <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md" data-step-failure="true">
-          <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
-            {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
-          </p>
-          <div className="flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              className={`${PRIMARY_BTN} flex-1`}
-              disabled={!props.runAvailable}
-              onClick={() => props.onRerun(node.id, 'single')}
-            >
-              仅重试此步
-            </button>
-            <button
-              type="button"
-              className={`${SECONDARY_BTN} flex-1`}
-              disabled={!props.runAvailable}
-              onClick={() => props.onRerun(node.id, 'downstream')}
-            >
-              重跑下游
-            </button>
+        <div className="space-y-3" data-step-failure="true">
+          <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md">
+            <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
+              {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className={`${PRIMARY_BTN} flex-1`}
+                disabled={!props.runAvailable}
+                onClick={() => props.onRerun(node.id, 'single')}
+              >
+                仅重试此步
+              </button>
+              <button
+                type="button"
+                className={`${SECONDARY_BTN} flex-1`}
+                disabled={!props.runAvailable}
+                onClick={() => props.onRerun(node.id, 'downstream')}
+              >
+                重跑下游
+              </button>
+            </div>
+            {props.runNodeError !== undefined && errorLooksLikeModelConfig(props.runNodeError) ? (
+              <button
+                type="button"
+                className={`${SECONDARY_BTN} w-full`}
+                onClick={() => props.onOpenSettings?.()}
+              >
+                去检查模型设置
+              </button>
+            ) : null}
           </div>
-          {props.runNodeError !== undefined && errorLooksLikeModelConfig(props.runNodeError) ? (
-            <button
-              type="button"
-              className={`${SECONDARY_BTN} w-full`}
-              onClick={() => props.onOpenSettings?.()}
-            >
-              去检查模型设置
-            </button>
-          ) : null}
+
+          <div className="space-y-2 rounded-xl border border-border bg-surface-raised p-space-md" data-rerun-instruction="true">
+            <label className="block font-label-md text-label-md text-text-primary">带修改意见重试</label>
+            <textarea
+              rows={2}
+              data-revision-input="true"
+              value={revision}
+              onChange={(event) => setRevision(event.target.value)}
+              placeholder="告诉 AI 怎么调整，例如：语言更口语化、控制在 300 字以内…"
+              className={TEXTAREA_CLASS}
+            />
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className={`${PRIMARY_BTN} flex-1`}
+                disabled={!props.runAvailable || revision.trim() === '' || props.busy === true || rerunSubmitting}
+                onClick={() => fireRevisionRerun('single')}
+              >
+                带上意见仅重试此步
+              </button>
+              <button
+                type="button"
+                className={`${SECONDARY_BTN} flex-1`}
+                disabled={!props.runAvailable || revision.trim() === '' || props.busy === true || rerunSubmitting}
+                onClick={() => fireRevisionRerun('downstream')}
+              >
+                带上意见重跑下游
+              </button>
+            </div>
+          </div>
+
+          <FailureRelayPanel
+            graph={graph}
+            step={node}
+            onRelay={props.onRelay}
+            runId={props.run?.runId ?? null}
+            busy={props.busy}
+          />
         </div>
       ) : null}
 
@@ -1151,6 +1222,9 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         : undefined;
   const producer = producerStepOf(graph, node.id);
   const manual = runNode?.artifact?.origin === 'manual';
+  const humanRelay = runNode?.artifact?.origin === 'human_relay';
+  // 只有确实存在 AI 原稿行（aiOriginalArtifactId 已定义）才谈得上恢复；接力产物无 AI 行。
+  const showRestore = humanRelay !== true && props.hasAiOriginal === true;
   const fromCache = runNode?.fromCache === true;
   const [copied, setCopied] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -1235,6 +1309,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           ) : null}
           {node.deliverable === true ? <Badge tone="accent">最终交付物</Badge> : null}
           {manual ? <Badge tone="neutral">已手动改稿</Badge> : null}
+          {humanRelay ? <Badge tone="neutral">已人工接力</Badge> : null}
           {fromCache ? (
             <Badge tone="success">
               <Icon name="bolt" size={12} />
@@ -1345,7 +1420,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           展开审校 / 编辑
         </button>
       </div>
-      <div className="grid shrink-0 grid-cols-4 gap-1.5 border-t border-border px-space-lg py-space-md" data-artifact-actions="true">
+      <div className={`grid shrink-0 ${showRestore ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5 border-t border-border px-space-lg py-space-md`} data-artifact-actions="true">
         <button
           type="button"
           onClick={copy}
@@ -1383,14 +1458,16 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         >
           替换文件
         </button>
-        <button
-          type="button"
-          disabled={!manual}
-          onClick={() => props.onRestoreArtifact(node.id)}
-          className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
-        >
-          恢复 AI 原稿
-        </button>
+        {showRestore ? (
+          <button
+            type="button"
+            disabled={!manual}
+            onClick={() => props.onRestoreArtifact(node.id)}
+            className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
+          >
+            恢复 AI 原稿
+          </button>
+        ) : null}
         <input
           ref={fileInput}
           type="file"

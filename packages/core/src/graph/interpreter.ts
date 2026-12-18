@@ -281,6 +281,23 @@ export class GraphInterpreter {
       return node !== undefined && isArtifactNode(node) ? node : undefined;
     };
 
+    /**
+     * Every artifact node a step is wired to produce.
+     *
+     * `outputArtifactOf` still names the single artifact the executor fills, but a relay has
+     * to look at *all* of them: a multi-output step can relay its second product while the
+     * first is untouched, and scanning only the first edge would miss that and re-execute
+     * the very step the relay exists to skip (P0-3).
+     */
+    const outputArtifactsOf = (step: StepNode): ArtifactNode[] =>
+      graph.edges
+        .filter(
+          (candidate) =>
+            candidate.source === step.id && candidate.direction === 'step_to_artifact',
+        )
+        .map((edge) => graph.nodes.find((candidate) => candidate.id === edge.target))
+        .filter((node): node is ArtifactNode => node !== undefined && isArtifactNode(node));
+
     const runOne = async (
       planned: PlannedStep,
       attempt: number,
@@ -295,6 +312,32 @@ export class GraphInterpreter {
         errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
         await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' });
         return null;
+      }
+
+      // A human relay replaces a step's output with an artifact the operator supplied, so
+      // the step itself must not run: re-executing it would overwrite the substitute and
+      // waste the very cost the relay exists to avoid. The seeded relay artifact is already
+      // in `artifactsByNode`, so downstream fan-in reads it; this branch only has to stop
+      // this step and let the canvas show it as a deliberate skip rather than a failure.
+      // Checked before the cache lookup: a relay row carries a private `relay:` inputHash
+      // that can never be a cache key anyway, and skipping first keeps the intent explicit.
+      //
+      // Guard against cross-run hijack (P0-1): a relay only suppresses the step when the row
+      // was written by *this* run. `loadExistingArtifacts` also seeds the base run's relay
+      // rows, and without the `runId` check an upstream/downstream re-run that re-enters
+      // this step would be wrongly skipped, letting the old relay stand in for fresh work.
+      // Scanning all produced artifacts (not just the first) covers a multi-output step whose
+      // relayed product is the second one (P0-3).
+      for (const produced of outputArtifactsOf(step)) {
+        const seeded = artifactsByNode.get(produced.id);
+        if (seeded?.origin === 'human_relay' && seeded.runId === runId) {
+          await emit(produced.id, seeded.attempt, 'artifact_ready', {
+            artifactId: seeded.artifactId,
+            fromCache: false,
+          });
+          await emit(step.id, attempt, 'node_skipped', { reason: 'relayed' });
+          return null;
+        }
       }
 
       // The cache check is async, so it cannot happen during planning. A hit still

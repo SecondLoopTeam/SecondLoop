@@ -244,7 +244,7 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
     },
   ): Promise<ArtifactEnvelope> => {
     const aiRow = (await rowsForNode(base.runId, base.nodeId)).find(
-      (row) => row.origin !== 'manual',
+      (row) => row.origin !== 'manual' && row.origin !== 'human_relay',
     );
 
     // Replace rather than append: one node has at most one manual version at a time, which

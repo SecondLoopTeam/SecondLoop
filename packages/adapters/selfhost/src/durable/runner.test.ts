@@ -1,0 +1,123 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { BlackboardSnapshot, GraphIR, TriggerRunParams } from '@secondloop/core';
+import type { Inngest } from 'inngest';
+import type { RepositoryDb } from '@secondloop/db';
+import { createSelfhostDurableRunner } from './runner.js';
+import { RUN_REQUESTED_EVENT } from './inngest.js';
+
+/**
+ * What `triggerRun` carries into the event payload.
+ *
+ * `scope`, `revisionInstruction` and `humanRelay` describe this one delivery and never change
+ * after it, so they travel on the event rather than in a run column: Inngest replays the same
+ * payload into every step, which is exactly as stable as a frozen column but needs no
+ * migration. The run *row*, by contrast, must not learn about them.
+ */
+
+const graph: GraphIR = {
+  graphId: 'g-1',
+  version: 1,
+  blackboardSchemaVersion: 1,
+  nodes: [],
+  edges: [],
+};
+
+const blackboard: BlackboardSnapshot = {
+  version: 1,
+  contentHash: 'h',
+  entries: {},
+  assetUris: {},
+};
+
+function harness() {
+  const insertedValues: Array<Record<string, unknown>> = [];
+  const send = vi.fn(async (_event: { name: string; data: Record<string, unknown> }) => ({
+    ids: ['evt'],
+  }));
+
+  const insertChain = {
+    values: (values: Record<string, unknown>) => {
+      insertedValues.push(values);
+      return {
+        onConflictDoNothing: () => ({
+          returning: async () => [{ id: values['id'] as string }],
+        }),
+      };
+    },
+  };
+  const db = { insert: () => insertChain } as unknown as RepositoryDb;
+  const inngest = { send } as unknown as Inngest;
+
+  return {
+    runner: createSelfhostDurableRunner({ db, inngest }).runner,
+    insertedValues,
+    send,
+  };
+}
+
+function baseParams(overrides: Partial<TriggerRunParams> = {}): TriggerRunParams {
+  return {
+    runId: 'run-new',
+    graphSnapshot: graph,
+    blackboardSnapshot: blackboard,
+    ...overrides,
+  };
+}
+
+describe('SelfhostDurableRunner.triggerRun', () => {
+  it('sends revisionInstruction and humanRelay on the event, not the run row', async () => {
+    const { runner, insertedValues, send } = harness();
+
+    const humanRelay = {
+      nodeId: 'a-draft',
+      artifact: {
+        artifactId: 'relay-1',
+        runId: 'run-new',
+        nodeId: 'a-draft',
+        attempt: 1,
+        inputHash: 'relay:run-new:a-draft:1',
+        type: 'markdown' as const,
+        summary: 'operator supplied',
+        storageUri: 'sl://local/sub.md',
+        sizeBytes: 42,
+        origin: 'human_relay' as const,
+      },
+    };
+
+    await runner.triggerRun(
+      baseParams({
+        startNodeIds: ['s-draft'],
+        scope: 'downstream',
+        baseRunId: 'run-old',
+        revisionInstruction: 'make it warmer',
+        humanRelay,
+      }),
+    );
+
+    expect(send).toHaveBeenCalledTimes(1);
+    const event = send.mock.calls[0]![0];
+    expect(event.name).toBe(RUN_REQUESTED_EVENT);
+    expect(event.data['revisionInstruction']).toBe('make it warmer');
+    expect(event.data['humanRelay']).toEqual(humanRelay);
+    expect(event.data['scope']).toBe('downstream');
+    expect(event.data['baseRunId']).toBe('run-old');
+
+    // The row holds none of the three: they are per-delivery, event-only facts.
+    expect(insertedValues).toHaveLength(1);
+    const row = insertedValues[0]!;
+    expect(row).not.toHaveProperty('revisionInstruction');
+    expect(row).not.toHaveProperty('humanRelay');
+    expect(row).not.toHaveProperty('scope');
+  });
+
+  it('omits the optional fields from the payload when they are absent', async () => {
+    const { runner, send } = harness();
+
+    await runner.triggerRun(baseParams());
+
+    const event = send.mock.calls[0]![0];
+    expect(event.data).not.toHaveProperty('revisionInstruction');
+    expect(event.data).not.toHaveProperty('humanRelay');
+    expect(event.data).not.toHaveProperty('scope');
+  });
+});

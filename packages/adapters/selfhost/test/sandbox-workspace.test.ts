@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { DockerEngine } from '../src/docker.js';
+import type { ContainerSpec, DockerEngine } from '../src/docker.js';
 import { createSelfhostSandbox, type SelfhostSandbox } from '../src/sandbox.js';
 
 /**
@@ -19,12 +19,15 @@ import { createSelfhostSandbox, type SelfhostSandbox } from '../src/sandbox.js';
  */
 
 /** A Docker stand-in that records what was asked and never actually runs a container. */
-function fakeDocker(): DockerEngine & { created: string[] } {
+function fakeDocker(): DockerEngine & { created: string[]; specs: ContainerSpec[] } {
   const created: string[] = [];
+  const specs: ContainerSpec[] = [];
   return {
     created,
-    async createContainer(name: string) {
+    specs,
+    async createContainer(name: string, spec: ContainerSpec) {
       created.push(name);
+      specs.push(spec);
       return `fake-${String(created.length)}`;
     },
     async startContainer() {},
@@ -33,7 +36,7 @@ function fakeDocker(): DockerEngine & { created: string[] } {
     async inspectContainer() {
       return null;
     },
-  } as unknown as DockerEngine & { created: string[] };
+  } as unknown as DockerEngine & { created: string[]; specs: ContainerSpec[] };
 }
 
 describe('dispatchSkillJob workspace layout', () => {
@@ -109,5 +112,78 @@ describe('dispatchSkillJob workspace layout', () => {
     // The skill body itself has to land where the harness looks for it.
     const skill = await readFile(join(workspaceDir, 'skill', 'SKILL.md'), 'utf8');
     expect(skill).toContain('demo-skill');
+  });
+
+  it('appends operator revision notes to the job prompt the container receives', async () => {
+    // P1-12: the executor already forwards `revisionInstructions`, but the sandbox job used
+    // to drop them; the assembled prompt is what the container actually runs. Assert on the
+    // env var the harness reads (`SECONDLOOP_SKILL_PROMPT`), which is the job payload.
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 2,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n\n# Role\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      revisionInstructions: ['把标题写得更口语化', '删掉重复的第二段'],
+    });
+
+    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).toContain('Operator corrections (apply all of them):');
+    expect(prompt).toContain('- 把标题写得更口语化');
+    expect(prompt).toContain('- 删掉重复的第二段');
+
+    // The same text lands on disk for the harness that reads `prompt.txt`.
+    const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+    const promptFile = await readFile(join(workspaceDir, 'prompt.txt'), 'utf8');
+    expect(promptFile).toContain('- 把标题写得更口语化');
+  });
+
+  it('leaves the job prompt free of a corrections section when there are no notes', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    });
+
+    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).not.toContain('Operator corrections');
   });
 });

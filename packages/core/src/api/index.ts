@@ -25,6 +25,8 @@ export type {
   ProviderRole,
   ProviderSettingsView,
   RenameWorkflowRequest,
+  RelayStepRequest,
+  RelayStepResponse,
   RerunNodeRequest,
   RunHistoryEntry,
   RunNodeState,

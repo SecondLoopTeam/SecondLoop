@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
+import { ArtifactDiffView } from '@secondloop/ui-canvas';
+import { diffText } from '../lib/textDiff.js';
 
 /**
  * The centered text / markdown review.
@@ -45,10 +47,28 @@ export interface TextReviewModalProps {
   onRestore(): void;
   onClose(): void;
   busy: boolean;
+  /** 打开即定位到的页签；缺省「可读排版」。 */
+  initialTab?: 'readable' | 'raw' | 'compare';
+  /** 已由 App 拉取的 AI 原稿内容（对比基线）。 */
+  aiOriginal?: { text?: string; json?: unknown } | null;
+  /** AI 原稿仍在读取中。 */
+  aiOriginalLoading?: boolean;
+  /**
+   * 该节点是否存在不可变的 AI 原稿（`aiOriginalArtifactId !== undefined`）。
+   * 「对比 / 恢复 AI 原稿」一律以此为守卫，不能只凭 `manual`。
+   */
+  hasAiOriginal?: boolean;
 }
 
 /** Structured fields the text artifacts in this product actually carry. */
 const READABLE_KEYS = ['标题', '标签', '封面描述', '正文'] as const;
+
+/** 顶部三页签：可读排版 / 原文编辑 / 对比 AI 原稿。 */
+const TEXT_TABS: ReadonlyArray<{ id: TextReviewTab; label: string }> = [
+  { id: 'readable', label: '可读排版' },
+  { id: 'raw', label: '原文编辑' },
+  { id: 'compare', label: '对比 AI 原稿' },
+];
 
 /**
  * Split a text body into its labelled fields.
@@ -72,14 +92,40 @@ function splitFields(text: string): Array<{ key: string; value: string }> {
   return found;
 }
 
+export type TextReviewTab = 'readable' | 'raw' | 'compare';
+
 export function TextReviewModal(props: TextReviewModalProps) {
-  const [raw, setRaw] = useState(false);
+  const [tab, setTab] = useState<TextReviewTab>(props.initialTab ?? 'readable');
   const [draft, setDraft] = useState(props.text);
   const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setDraft(props.text);
   }, [props.text]);
+
+  // 卸载时清掉「已复制」的回位定时器，避免在死组件上 setState。
+  useEffect(
+    () => () => {
+      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
+
+  // 外部再次要求定位到某个页签时（例如从画布打开「对比 AI 原稿」）同步过去。
+  useEffect(() => {
+    if (props.initialTab !== undefined) setTab(props.initialTab);
+  }, [props.initialTab]);
+
+  const aiText = props.aiOriginal?.text;
+  // 是否展示「对比 AI 原稿」：显式非 human_relay（hasAiOriginal=false 且无基线）时隐藏。
+  const canCompare =
+    props.aiOriginalLoading === true || props.aiOriginal !== null && props.aiOriginal !== undefined || props.hasAiOriginal !== false;
+  // 仅激活「对比」页签才计算差异；否则每次击键/复制都会全量重跑。
+  const compareDiff = useMemo(
+    () => (tab === 'compare' && typeof aiText === 'string' ? diffText(aiText, draft) : null),
+    [tab, aiText, draft],
+  );
 
   const changed = draft !== props.text;
   const fields = splitFields(draft);
@@ -91,7 +137,8 @@ export function TextReviewModal(props: TextReviewModalProps) {
     try {
       await navigator.clipboard.writeText(draft);
       setCopied(true);
-      globalThis.setTimeout(() => setCopied(false), 1500);
+      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+      copiedTimer.current = globalThis.setTimeout(() => setCopied(false), 1500);
     } catch {
       // Clipboard permission is the browser's call; a refusal leaves the button as it was.
     }
@@ -148,28 +195,20 @@ export function TextReviewModal(props: TextReviewModalProps) {
       headerActions={
         <>
           <div className="inline-flex items-center rounded-lg border border-border/60 bg-surface-sunken p-0.5">
-            <button
-              type="button"
-              onClick={() => setRaw(false)}
-              className={
-                raw
-                  ? 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
-                  : 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
-              }
-            >
-              可读排版
-            </button>
-            <button
-              type="button"
-              onClick={() => setRaw(true)}
-              className={
-                raw
-                  ? 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
-                  : 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
-              }
-            >
-              原文编辑
-            </button>
+            {(canCompare ? TEXT_TABS : TEXT_TABS.filter((item) => item.id !== 'compare')).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={
+                  tab === item.id
+                    ? 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
+                    : 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
+                }
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
           <button
             type="button"
@@ -179,7 +218,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
             <Icon name="content_copy" size={14} />
             <span>{copied ? '已复制' : '一键复制'}</span>
           </button>
-          {props.manual || changed ? (
+          {props.hasAiOriginal === true && (props.manual || changed) ? (
             <button
               type="button"
               onClick={handleRestore}
@@ -196,6 +235,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
+          hasAiOriginal={props.hasAiOriginal}
           canSave
           changed={changed}
           onApprove={handleApprove}
@@ -226,7 +266,34 @@ export function TextReviewModal(props: TextReviewModalProps) {
             )}
           </div>
         )}
-        {raw ? (
+        {tab === 'compare' && canCompare ? (
+          <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col">
+            {props.aiOriginalLoading === true ? (
+              <div
+                data-diff-loading="true"
+                className="flex flex-1 items-center justify-center gap-2 font-body-md text-body-md text-text-secondary"
+              >
+                <Icon name="progress_activity" size={16} className="animate-spin text-accent motion-reduce:animate-none" />
+                正在读取 AI 原稿…
+              </div>
+            ) : compareDiff === null ? (
+              <div
+                data-diff-no-original="true"
+                className="flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-surface-sunken/40 px-space-lg py-space-xl text-center"
+              >
+                <p className="font-body-md text-body-md text-text-secondary">
+                  该产物无 AI 原稿，暂无对比内容
+                </p>
+              </div>
+            ) : (
+              <ArtifactDiffView
+                mode="text"
+                segments={compareDiff.segments}
+                count={compareDiff.count}
+              />
+            )}
+          </div>
+        ) : tab === 'raw' ? (
           <textarea
             value={draft}
             onChange={(event) => setDraft(event.target.value)}

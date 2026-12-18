@@ -262,3 +262,102 @@ describe('FileReviewModal frames only safe PDFs (F-01)', () => {
     expect(markup).not.toContain('javascript:alert(1)');
   });
 });
+
+describe('P1-2 非文本审校弹窗恢复入口以 hasAiOriginal 为守卫', () => {
+  it('image：manual 但无 AI 原稿时不显示「恢复 AI 原图」', () => {
+    const markup = renderToStaticMarkup(
+      <ImageReviewModal
+        label="封面"
+        activeNodeId="n1"
+        manual
+        waitingApproval={false}
+        hasAiOriginal={false}
+        candidates={[
+          {
+            nodeId: 'n1',
+            label: '封面',
+            artifact: null,
+            preview: { artifactId: 'a1', media: 'image', url: 'https://x/one.png', sizeBytes: 1 },
+            current: true,
+          },
+        ]}
+        onSelect={noop}
+        onApprove={noop}
+        onReject={noop}
+        onReplace={noop}
+        onRestore={noop}
+        onClose={noop}
+        busy={false}
+      />,
+    );
+    expect(markup).not.toContain('恢复 AI 原图');
+  });
+
+  it('image：manual 且有 AI 原稿时才显示「恢复 AI 原图」', () => {
+    const markup = renderToStaticMarkup(
+      <ImageReviewModal
+        label="封面"
+        activeNodeId="n1"
+        manual
+        waitingApproval={false}
+        hasAiOriginal
+        candidates={[
+          {
+            nodeId: 'n1',
+            label: '封面',
+            artifact: null,
+            preview: { artifactId: 'a1', media: 'image', url: 'https://x/one.png', sizeBytes: 1 },
+            current: true,
+          },
+        ]}
+        onSelect={noop}
+        onApprove={noop}
+        onReject={noop}
+        onReplace={noop}
+        onRestore={noop}
+        onClose={noop}
+        busy={false}
+      />,
+    );
+    expect(markup).toContain('恢复 AI 原图');
+  });
+
+  it('media / file：manual 但无 AI 原稿时不显示「恢复 AI 原稿」', () => {
+    const media = renderToStaticMarkup(
+      <MediaReviewModal
+        label="宣传片"
+        media="video"
+        url="https://x/clip.mp4"
+        manual
+        waitingApproval={false}
+        hasAiOriginal={false}
+        busy={false}
+        onApprove={noop}
+        onReject={noop}
+        onReplace={noop}
+        onRestore={noop}
+        onClose={noop}
+      />,
+    );
+    expect(media).not.toContain('恢复 AI 原稿');
+
+    const file = renderToStaticMarkup(
+      <FileReviewModal
+        label="报告"
+        url="https://x/report.pdf"
+        fileName="report.pdf"
+        sizeLabel="1.0 MB"
+        manual
+        waitingApproval={false}
+        hasAiOriginal={false}
+        busy={false}
+        onApprove={noop}
+        onReject={noop}
+        onReplace={noop}
+        onRestore={noop}
+        onClose={noop}
+      />,
+    );
+    expect(file).not.toContain('恢复 AI 原稿');
+  });
+});

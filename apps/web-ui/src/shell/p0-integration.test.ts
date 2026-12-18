@@ -159,7 +159,9 @@ describe('canvas focus, approval cycling and rerun follow (module A / E)', () =>
 
   it('follows the RerunNodeResponse runId without hijacking a manual switch', () => {
     expect(app).toContain('const sourceRunId = runId;');
-    expect(app).toMatch(/const result = await rerunNode\(sourceRunId, nodeId, \{ scope \}\)/u);
+    // The revision instruction now rides along in the same options object, so match the
+    // call site rather than the exact old `{ scope }` literal.
+    expect(app).toMatch(/const result = await rerunNode\(\s*sourceRunId,\s*nodeId,/u);
     // The new run id is read from the response, not assumed from the source run.
     expect(app).toMatch(/result\.runId === undefined/u);
     expect(app).toMatch(/selectedRunIdRef\.current !== sourceRunId/u);
