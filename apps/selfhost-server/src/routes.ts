@@ -65,13 +65,18 @@ import {
 } from './workbench-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
-import { listRunHistory } from './run-history.js';
+import { listRunHistory, runNumberFor } from './run-history.js';
+import { deriveRunStatus, stateFromEvents } from './run-status.js';
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
 import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
 import { buildZip } from './zip.js';
 import type { ZipEntry } from './zip.js';
+
+// `stateFromEvents` now lives in `run-status.ts` so the history list can share it; the
+// re-export keeps the existing `import { stateFromEvents } from './routes.js'` callers whole.
+export { stateFromEvents };
 
 /**
  * The control-plane HTTP surface.
@@ -1254,30 +1259,25 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     };
   }));
 
-  // The ordinal the top bar shows, counted over the runs of this workflow that are not
-  // newer than this one. Counting per workflow rather than per workspace keeps `Run #3`
-  // meaningful when the operator switches workflows.
-  const olderSiblings = await deps.db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(
-      and(
-        eq(runs.workspaceId, row.workspaceId),
-        eq(runs.graphId, row.graphId),
-        lte(runs.createdAt, row.createdAt),
-      ),
-    );
+  // The ordinal the top bar shows, counted in SQL against the run's stored microsecond
+  // `created_at`. Comparing a JS `Date` (millisecond truncation) against Postgres'
+  // timestamptz excluded the row itself, so a freshly replayed run reported one short.
+  // `runNumberFor` is the same computation the history list uses, so the two agree.
+  const runNumber = await runNumberFor(deps, row.id);
 
   return {
     runId: row.id,
     workspaceId: row.workspaceId,
     graphId: row.graphId,
     graphVersion: row.graphVersion,
-    runNumber: olderSiblings.length,
+    runNumber,
     // The stored column only records terminal transitions, so a run parked on a checkpoint
     // (or one that just started) would report the stale `queued` it was inserted with.
     // The node states are derived from events, so they are the authoritative summary.
-    status: deriveRunStatus(row.status, nodes),
+    status: deriveRunStatus(
+      row.status,
+      nodes.map((node) => node.state),
+    ),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     nodes,
@@ -1817,64 +1817,4 @@ export function branchCandidatesOf(graph: GraphIR, artifactNodeId: string): stri
   return graph.edges
     .filter((edge) => edge.kind === 'branch' && producers.has(edge.source))
     .map((edge) => edge.target);
-}
-
-export function stateFromEvents(
-  events: CanvasStreamEvent[],
-  nodeId: string,
-  awaiting: boolean,
-  answered: boolean,
-  hasRecordedArtifact: boolean,
-): string {
-  const own = events.filter((event) => event.nodeId === nodeId);
-  const last = own[own.length - 1];
-  if (last === undefined) return 'queued';
-  // An artifact row means the node finished, whatever the log managed to record.
-  if (hasRecordedArtifact && last.kind !== 'node_failed' && last.kind !== 'node_aborted') {
-    return awaiting && !answered ? 'waiting_approval' : 'succeeded';
-  }
-  switch (last.kind) {
-    case 'artifact_ready':
-      return 'succeeded';
-    case 'node_failed':
-      return last.payload?.['reason'] === 'rejected' ? 'aborted' : 'failed';
-    case 'node_aborted':
-      return 'aborted';
-    case 'checkpoint_waiting':
-      return awaiting && !answered ? 'waiting_approval' : 'succeeded';
-    case 'node_skipped':
-      // Without this the `default` branch reported a skipped node as `running`, so a node
-      // the planner deliberately did not run stayed spinning on the canvas forever.
-      return 'skipped';
-    case 'node_started':
-      return 'running';
-    case 'node_queued':
-      return 'queued';
-    default:
-      // assistant_delta / tool_* mean the node is mid-flight.
-      return 'running';
-  }
-}
-
-/**
- * Summarise node states into the run-level status the canvas badges.
- *
- * A terminal stored status wins: once the run function has written `succeeded` or
- * `failed`, no derived state should override it. Before that, the nodes tell the story —
- * most importantly `waiting_approval`, which is exactly when the operator must act.
- */
-function deriveRunStatus(
-  stored: string,
-  nodes: RunNodeView[],
-): RunView['status'] {
-  if (stored === 'succeeded' || stored === 'failed' || stored === 'aborted') {
-    return stored;
-  }
-  if (nodes.some((node) => node.state === 'waiting_approval')) return 'waiting_approval';
-  if (nodes.some((node) => node.state === 'failed')) return 'failed';
-  if (nodes.some((node) => node.state === 'running')) return 'running';
-  if (nodes.every((node) => node.state === 'succeeded' || node.state === 'skipped')) {
-    return 'succeeded';
-  }
-  return 'queued';
 }

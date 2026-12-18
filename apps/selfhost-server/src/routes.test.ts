@@ -666,15 +666,23 @@ describe('GET /runs/:runId run-data derivations', () => {
     };
 
     // Only the `runs` table has rows; every other read (executions, results, approvals,
-    // artifacts) is empty for this view. The `select(fields)` form is the older-siblings
-    // count, which we can leave empty — its value is not what this case asserts.
+    // artifacts) is empty for this view. The `select(fields)` form is `runNumberFor`'s
+    // `count(*)`; it goes through a self-join, so give it an `innerJoin` hop before resolving
+    // a fixed ordinal. These cases do not assert the ordinal, but the query must not throw.
+    const countChain = {
+      from: () => countChain,
+      innerJoin: () => countChain,
+      where: () => Promise.resolve([{ total: 3 }]),
+      then: (resolve: (value: unknown) => unknown) =>
+        Promise.resolve([{ total: 3 }]).then(resolve),
+    };
     const db = {
-      select: (fields?: unknown) => ({
-        from: (table: unknown) => {
-          if (table === runs && fields === undefined) return chainFor([runRow]);
-          return chainFor([]);
-        },
-      }),
+      select: (fields?: unknown) => {
+        if (fields !== undefined) return countChain;
+        return {
+          from: (table: unknown) => (table === runs ? chainFor([runRow]) : chainFor([])),
+        };
+      },
     };
 
     const deps = {
@@ -700,6 +708,20 @@ describe('GET /runs/:runId run-data derivations', () => {
     const body = (await response.json()) as { nodes: Array<Record<string, unknown>> };
     return new Map(body.nodes.map((node) => [node['nodeId'] as string, node]));
   }
+
+  async function fetchView(events?: CanvasStreamEvent[]) {
+    const app = harness(events);
+    const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(response.status).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  it('names the run by the workflow ordinal `runNumberFor` returns', async () => {
+    // The ordinal comes from `runNumberFor` (a SQL count over the whole workflow), not from
+    // counting page rows, so the detail view and the history list agree on `Run #N`.
+    const view = await fetchView();
+    expect(view['runNumber']).toBe(3);
+  });
 
   it('gives a step its upstream artifact ids and its own start time', async () => {
     const nodes = await fetchNodes();

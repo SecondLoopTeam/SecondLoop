@@ -1,7 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import type { PgDatabase } from 'drizzle-orm/pg-core';
+import postgres from 'postgres';
 import type { BlackboardSnapshot, GraphIR } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { describeEntry, listRunHistory } from './run-history.js';
+import { describeEntry, listRunHistory, runNumberFor } from './run-history.js';
 
 /**
  * The history switcher's one line per run.
@@ -92,11 +96,12 @@ describe('listRunHistory paging', () => {
       },
       then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
     };
-    // `runNumber` needs a `count(*)` read up front. That query is the only `select()` here
-    // that passes a column map, so its presence distinguishes it from the page load and the
-    // per-row approval reads (both of which call `select()` with no arguments).
+    // `runNumber` resolves through `runNumberFor`'s self-join count. That query is the only
+    // `select()` here that passes a column map, so its presence distinguishes it from the
+    // page load and the per-row approval reads (both of which call `select()` with no args).
     const countChain = {
       from: () => countChain,
+      innerJoin: () => countChain,
       where: () => Promise.resolve([{ total }]),
     };
     return {
@@ -142,118 +147,225 @@ describe('listRunHistory paging', () => {
 });
 
 /**
- * `runNumber` has to be the workflow-wide ordinal, continuous across pages.
+ * `runNumber` has to be the workflow-wide ordinal, continuous across pages and correct for a
+ * run created within the same millisecond as its neighbours.
  *
- * The top bar and the history menu name a run by it, so an off-by-one or a per-page restart
- * would make two different runs answer to the same label.
+ * The old per-row `count(created_at <= row.createdAt)` bound a JS `Date` (milliseconds)
+ * against a `timestamptz` stored with microseconds. A run written by the server's `now()` is
+ * stored with a larger microsecond value than its own millisecond truncation, so it compared
+ * greater than itself and was excluded — a replayed run showed `#2` where it was `#3`. These
+ * cases run against a real Postgres so the microseconds are real.
  */
 describe('listRunHistory runNumber', () => {
-  function row(id: string, createdAt: string): Record<string, unknown> {
-    return {
-      id,
-      graphId: 'graph-1',
-      status: 'succeeded',
-      createdAt: new Date(createdAt),
-      updatedAt: new Date(createdAt),
-      graphSnapshot: { graphId: 'graph-1', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] },
-      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
-    };
-  }
-
-  // Five runs a second apart, so each has a distinct `createdAt`. `all` is the whole
-  // workflow regardless of any status filter; the caller passes only the page rows.
-  const all = [
-    row('r-1', '2026-01-01T00:00:01Z'),
-    row('r-2', '2026-01-01T00:00:02Z'),
-    row('r-3', '2026-01-01T00:00:03Z'),
-    row('r-4', '2026-01-01T00:00:04Z'),
-    row('r-5', '2026-01-01T00:00:05Z'),
-  ];
-
-  // The per-row count query is not executed as SQL; instead we read the `createdAt` Date it
-  // bound (the row whose ordinal is being computed) and count the full workflow's runs at or
-  // before it — exactly `count(createdAt <= row.createdAt)` with the status filter ignored.
-  function extractCutoff(condition: unknown): Date {
-    let found: Date | undefined;
-    const visit = (node: unknown): void => {
-      if (found !== undefined || node === null || typeof node !== 'object') return;
-      if (node instanceof Date) {
-        found = node;
-        return;
+  it('numbers runs by true position, continuous across pages and a status filter', async () => {
+    await withDb(async (db, sqlClient) => {
+      // Five runs one second apart, oldest first; the third is failed so a filter can narrow
+      // the page without changing where each run sits in the workflow.
+      for (let index = 1; index <= 5; index += 1) {
+        await insertRun(sqlClient, {
+          id: `r-${index}`,
+          workspaceId: 'ws-1',
+          graphId: 'graph-1',
+          status: index === 3 ? 'failed' : 'succeeded',
+          createdAt: `2026-01-01T00:00:0${index}.000000Z`,
+        });
       }
-      const chunks = (node as { queryChunks?: unknown[] }).queryChunks;
-      if (Array.isArray(chunks)) {
-        for (const chunk of chunks) visit(chunk);
-        return;
-      }
-      const value = (node as { value?: unknown }).value;
-      if (value instanceof Date) found = value;
-    };
-    visit(condition);
-    if (found === undefined) throw new Error('count condition bound no createdAt');
-    return found;
-  }
+      const deps = historyDeps(db);
 
-  function depsFor(pageRows: Array<Record<string, unknown>>): Dependencies {
-    const pageChain = {
-      from: () => pageChain,
-      where: () => pageChain,
-      orderBy: () => pageChain,
-      limit: () => pageChain,
-      offset: () => Promise.resolve(pageRows),
-      then: (resolve: (value: unknown) => unknown) => Promise.resolve(pageRows).then(resolve),
-    };
-    const countChain = () => {
-      const chain = {
-        from: () => chain,
-        where: (condition: unknown) => {
-          const cutoff = extractCutoff(condition);
-          const total = all.filter(
-            (entry) => (entry.createdAt as Date).getTime() <= cutoff.getTime(),
-          ).length;
-          return Promise.resolve([{ total }]);
-        },
-      };
-      return chain;
-    };
-    return {
-      config: { workspaceId: 'ws-1' },
-      db: { select: (fields?: unknown) => (fields === undefined ? pageChain : countChain()) },
-      eventBus: { replayAfterSeq: async () => [] },
-    } as unknown as Dependencies;
-  }
+      const newestPage = await listRunHistory(deps, { graphId: 'graph-1', limit: '2' });
+      expect(newestPage.runs.map((entry) => [entry.runId, entry.runNumber])).toEqual([
+        ['r-5', 5],
+        ['r-4', 4],
+      ]);
 
-  it('numbers each run by its true position in the whole workflow', async () => {
-    // Newest page of two: r-5, r-4 → ordinals 5, 4.
-    const response = await listRunHistory(depsFor([all[4]!, all[3]!]), {
-      graphId: 'graph-1',
-      limit: '2',
+      const secondPage = await listRunHistory(deps, { graphId: 'graph-1', cursor: '2', limit: '2' });
+      expect(secondPage.runs.map((entry) => entry.runNumber)).toEqual([3, 2]);
+
+      // The status filter narrows the page, not the workflow: r-3 keeps its true position 3
+      // even though r-4, r-2 and r-1 are absent from this page.
+      const filtered = await listRunHistory(deps, { graphId: 'graph-1', status: 'failed', limit: '5' });
+      expect(filtered.runs.map((entry) => [entry.runId, entry.runNumber])).toEqual([['r-3', 3]]);
     });
-
-    expect(response.runs.map((entry) => entry.runNumber)).toEqual([5, 4]);
   });
 
-  it('keeps the ordinals continuous on a later page', async () => {
-    // Second page (offset 2) holds r-3, r-2 → ordinals 3, 2.
-    const response = await listRunHistory(depsFor([all[2]!, all[1]!]), {
-      graphId: 'graph-1',
-      cursor: '2',
-      limit: '2',
+  it('counts a sub-millisecond run as at or before itself (never self-excluded)', async () => {
+    await withDb(async (db, sqlClient) => {
+      // Three runs adjacent within one millisecond: the microseconds differ, the milliseconds
+      // do not. This is the replay-after-now() case in miniature — the stored `created_at`
+      // sits past its own millisecond truncation. The newest run must still report `#3`.
+      await insertRun(sqlClient, { id: 'r-1', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:00.123456Z' });
+      await insertRun(sqlClient, { id: 'r-2', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:00.123457Z' });
+      await insertRun(sqlClient, { id: 'r-3', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:00.123458Z' });
+
+      expect(await runNumberFor(historyDeps(db), 'r-1')).toBe(1);
+      expect(await runNumberFor(historyDeps(db), 'r-2')).toBe(2);
+      expect(await runNumberFor(historyDeps(db), 'r-3')).toBe(3);
+
+      const response = await listRunHistory(historyDeps(db), { graphId: 'graph-1', limit: '10' });
+      expect(response.runs.map((entry) => [entry.runId, entry.runNumber])).toEqual([
+        ['r-3', 3],
+        ['r-2', 2],
+        ['r-1', 1],
+      ]);
     });
-
-    expect(response.runs.map((entry) => entry.runNumber)).toEqual([3, 2]);
-  });
-
-  it('keeps each run’s true ordinal under a status filter', async () => {
-    // Only some runs match the filter, so this page is r-5, r-3. Their true positions are
-    // 5 and 3 — not the 5, 4 a total-based count-down produced by counting page position,
-    // because r-4 is missing from the filtered page but still part of the workflow.
-    const response = await listRunHistory(depsFor([all[4]!, all[2]!]), {
-      graphId: 'graph-1',
-      status: 'failed',
-      limit: '2',
-    });
-
-    expect(response.runs.map((entry) => entry.runNumber)).toEqual([5, 3]);
   });
 });
+
+/**
+ * The history status must be the derived run status, not the stored column.
+ *
+ * A run parked on a checkpoint keeps its inserted `queued` in `runs.status` (the column only
+ * records terminal transitions). Showing that stale value beside a `1 处待拍板` badge told
+ * the operator "排队中" while a human decision was actually needed.
+ */
+describe('listRunHistory status', () => {
+  it('reports a stored-queued run with an unanswered checkpoint as waiting_approval', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = {
+        graphId: 'graph-1',
+        version: 1,
+        blackboardSchemaVersion: 1,
+        nodes: [
+          {
+            id: 'step-1',
+            nodeType: 'step',
+            label: '改写',
+            kind: 'skill',
+            executionTier: 'fast',
+            skillRef: { skillId: 'x', skillVersion: '1' },
+            inputs: [],
+            outputs: [],
+            config: {},
+            budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          },
+        ],
+        edges: [],
+      };
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'queued',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: graph,
+      });
+
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            { runId: 'r-1', nodeId: 'step-1', attempt: 1, seq: 1, kind: 'checkpoint_waiting', payload: {}, ts: 1 },
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const response = await listRunHistory(deps, { graphId: 'graph-1', limit: '10' });
+      const entry = response.runs[0]!;
+      expect(entry.status).toBe('waiting_approval');
+      // The badge and the status come from the same source, so they can no longer disagree.
+      expect(entry.pendingApprovals).toBe(1);
+    });
+  });
+});
+
+/**
+ * A throwaway schema in the shared test Postgres, so parallel test files never collide.
+ * Modelled on `packages/db/src/test-support.ts`; only the two tables this file touches are
+ * created rather than the whole migration set.
+ */
+const DDL = [
+  `CREATE TABLE "runs" (
+    "id" text PRIMARY KEY NOT NULL,
+    "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL,
+    "graph_version" integer NOT NULL,
+    "graph_snapshot" jsonb NOT NULL,
+    "blackboard_snapshot" jsonb NOT NULL,
+    "start_node_ids" jsonb,
+    "base_run_id" text,
+    "status" text NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  `CREATE TABLE "approvals" (
+    "run_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "attempt" integer NOT NULL,
+    "decision" text NOT NULL,
+    "selected_branch_node_id" text,
+    "annotations" text,
+    "revision_instruction" text,
+    "actor_id" text NOT NULL,
+    "idempotency_key" text NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "approvals_run_id_node_id_attempt_pk" PRIMARY KEY("run_id","node_id","attempt")
+  )`,
+];
+
+type SqlClient = ReturnType<typeof postgres>;
+
+function testDatabaseUrl(): string {
+  return (
+    process.env.SECONDLOOP_TEST_DATABASE_URL ??
+    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
+  );
+}
+
+async function withDb<T>(run: (db: PgDatabase<any>, sqlClient: SqlClient) => Promise<T>): Promise<T> {
+  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
+  const client = postgres(testDatabaseUrl(), { max: 1 });
+  try {
+    await client.unsafe(`CREATE SCHEMA "${schema}"`);
+    await client.unsafe(`SET search_path TO "${schema}"`);
+    for (const statement of DDL) await client.unsafe(statement);
+    return await run(drizzle(client) as unknown as PgDatabase<any>, client);
+  } finally {
+    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await client.end({ timeout: 5 });
+  }
+}
+
+function historyDeps(db: PgDatabase<any>): Dependencies {
+  return {
+    config: { workspaceId: 'ws-1' },
+    db,
+    eventBus: { replayAfterSeq: async () => [] },
+  } as unknown as Dependencies;
+}
+
+/**
+ * Insert a run with an explicit microsecond `created_at` string, which a JS `Date` cannot
+ * express — the whole point of these cases.
+ */
+async function insertRun(
+  sqlClient: SqlClient,
+  row: {
+    id: string;
+    workspaceId: string;
+    graphId: string;
+    status: string;
+    createdAt: string;
+    graphSnapshot?: unknown;
+  },
+): Promise<void> {
+  const graph = row.graphSnapshot ?? {
+    graphId: row.graphId,
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [],
+    edges: [],
+  };
+  const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+  await sqlClient`
+    INSERT INTO runs (
+      id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status,
+      created_at, updated_at
+    ) VALUES (
+      ${row.id}, ${row.workspaceId}, ${row.graphId}, 1,
+      ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, ${row.status},
+      ${row.createdAt}::timestamptz, ${row.createdAt}::timestamptz
+    )
+  `;
+}
+
