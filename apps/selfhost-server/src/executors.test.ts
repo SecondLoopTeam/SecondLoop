@@ -124,10 +124,21 @@ describe('deriveAllowedDomainsFromConfig', () => {
     expect(domains).toContain('www.douyin.com');
   });
 
-  it('allows only the exact host for an IP literal', () => {
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'http://127.0.0.1:8080/landing' })).toEqual([
-      '127.0.0.1',
+  it('allows only the exact host for a public IP literal', () => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'http://93.184.216.34/page' })).toEqual([
+      '93.184.216.34',
     ]);
+  });
+
+  it.each([
+    'http://127.0.0.1:8080/',
+    'http://localhost:3000',
+    'http://10.0.0.5/',
+    'http://[::1]/',
+    'http://169.254.169.254/',
+    'http://redis:6379/',
+  ])('refuses an internal or single-label host: %s', (targetUrl) => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl })).toEqual([]);
   });
 
   it('ignores a non-http protocol', () => {

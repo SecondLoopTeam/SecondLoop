@@ -60,7 +60,10 @@ export function describeRunError(message: string): string {
  * or any browser token, so a Cookie/CDP credential can never leak through it.
  *
  * Returns `null` when the message is not a browser failure. A message that already contains
- * Chinese is not a raw browser error and is left for the caller's pass-through.
+ * Chinese is not a raw browser error and is left for the caller's pass-through. Bare Node
+ * tokens (`ENOTFOUND`, `ECONNREFUSED`, `ECONNRESET`, a naked `Timeout`) are deliberately NOT
+ * matched: without a `net::`/`goto` context they are a `fetch` to the model provider and belong
+ * to the model-configuration path, not to the browser.
  */
 function describeBrowserError(message: string): string | null {
   if (/[\u4e00-\u9fff]/u.test(message)) return null;
@@ -79,17 +82,17 @@ function describeBrowserError(message: string): string | null {
   if (/invalid_url/i.test(message)) {
     return '目标网址格式不正确，请检查后重试';
   }
-  // Timeouts: Playwright raises `page.goto: Timeout 30000ms exceeded.` or a `net::ERR_TIMED_OUT`.
-  if (/net::ERR_(?:CONNECTION_)?TIMED_OUT/i.test(message) || /\bTimeout\b/.test(message) || /goto.*timeout/i.test(message)) {
+  // Timeouts: Playwright raises `page.goto: Timeout 30000ms exceeded.` (the `goto` context) or a
+  // `net::ERR_TIMED_OUT`. A bare `Timeout` has neither and falls through to the model path.
+  if (/net::ERR_(?:CONNECTION_)?TIMED_OUT/i.test(message) || /goto.*timeout/i.test(message)) {
     return '网页打开超时，请稍后重试或检查目标网址';
   }
-  // Connection-level failures, including the bare Node tokens a driver may surface.
+  // Chromium-specific connection failures. Bare `ENOTFOUND`/`ECONNREFUSED`/`ECONNRESET` are
+  // deliberately not matched here — without the `net::` prefix they are Node `fetch` errors to
+  // the model provider, which `errorLooksLikeModelConfig` classifies as a model problem.
   if (
     /net::ERR_(?:NAME_NOT_RESOLVED|CONNECTION_[A-Z_]+|INTERNET_DISCONNECTED)/i.test(message) ||
-    /ERR_CONNECTION_/i.test(message) ||
-    /\bENOTFOUND\b/i.test(message) ||
-    /\bECONNREFUSED\b/i.test(message) ||
-    /\bECONNRESET\b/i.test(message)
+    /ERR_CONNECTION_/i.test(message)
   ) {
     return '网页连接失败，请检查目标网址或网络';
   }
@@ -112,7 +115,10 @@ const BROWSER_ERROR_PATTERNS: readonly RegExp[] = [
   /blocked_(?:host|ip)\b/i,
   /invalid_url/i,
   /net::ERR_/i,
-  /page\.goto/i,
+  // A Playwright page/action diagnostic (`page.goto:`, `page.click: Timeout …`). The action
+  // prefix keeps a bare element-action `Timeout` out of the model-settings path even though a
+  // naked `Timeout` with no such prefix is treated as a model failure.
+  /(?:page|elementHandle|locator|frame)\.[\w]+[.:]/i,
   /ERR_CONNECTION_/i,
 ];
 
@@ -144,7 +150,9 @@ const MODEL_CONFIG_PATTERNS: readonly RegExp[] = [
   /llm upstream responded/,
   /image upstream responded/,
   /econnrefused/,
+  /econnreset/,
   /etimedout/,
+  /\btimeout\b/,
   /enotfound/,
   /model returned an empty response/,
   /unauthorized/,

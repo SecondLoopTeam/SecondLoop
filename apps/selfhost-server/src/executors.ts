@@ -15,6 +15,7 @@ import type {
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import {
+  isBlockedHostLikelyInternal,
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   normalizeHostname,
@@ -418,8 +419,10 @@ export async function startSandboxStep(
  * out empty and `matchesAllowedDomain(host, [])` refused everything — even the skill's own
  * `targetUrl` (`https://www.douyin.com`). When the operator configured no domains, derive them
  * from that entry URL: the apex plus its wildcard subdomain, so `www.douyin.com` allows
- * `www.douyin.com`, `douyin.com` and any `*.douyin.com`. Only http/https is accepted; an IP
- * literal has no apex/subdomain idea and is allowed by its exact host alone.
+ * `www.douyin.com`, `douyin.com` and any `*.douyin.com`. Only http/https is accepted. A host the
+ * SSRF gate itself refuses (loopback / private / link-local ranges, `localhost`, bare service
+ * names) derives nothing, so an anonymous run cannot be allowlisted into the internal network; a
+ * public IP literal is allowed by its exact host alone.
  */
 export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>): string[] {
   const rawUrl = config['targetUrl'];
@@ -433,8 +436,14 @@ export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>):
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
   const host = normalizeHostname(parsed.hostname);
   if (host === '') return [];
-  // An IP literal has no subdomain wildcard; allow the exact address only.
+  // Never derive a domain the SSRF gate would itself block: loopback, private and link-local
+  // addresses, `localhost`, and bare service names are all internal targets.
+  if (isBlockedHostLikelyInternal(host)) return [];
+  // A public IP literal has no apex or subdomain; allow the exact address only.
   if (isIP(host) !== 0) return [host];
+  // A single-label host is not a public FQDN (`localhost`, `redis`, ...). Reject it even if it
+  // was not named in the block list.
+  if (!host.includes('.')) return [];
   const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
   return [...new Set([host, apex, `*.${apex}`])];
 }

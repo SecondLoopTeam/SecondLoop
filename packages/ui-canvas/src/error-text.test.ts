@@ -186,6 +186,7 @@ describe('describeRunError — browser failures', () => {
     'page.goto: net::ERR_TIMED_OUT at https://www.douyin.com/',
     'page.goto: Timeout 30000ms exceeded.',
     'net::ERR_CONNECTION_TIMED_OUT',
+    'page.goto: net::ERR_CONNECTION_TIMED_OUT',
   ])('explains a page-open timeout: %s', (raw) => {
     expect(describeRunError(raw)).toBe('网页打开超时，请稍后重试或检查目标网址');
   });
@@ -194,11 +195,20 @@ describe('describeRunError — browser failures', () => {
     'page.goto: net::ERR_NAME_NOT_RESOLVED at https://www.douyin.com/',
     'net::ERR_CONNECTION_REFUSED',
     'net::ERR_CONNECTION_RESET',
-    'getaddrinfo ENOTFOUND www.douyin.com',
-    'connect ECONNREFUSED 127.0.0.1:443',
   ])('explains a connection failure: %s', (raw) => {
     expect(describeRunError(raw)).toBe('网页连接失败，请检查目标网址或网络');
   });
+
+  it.each(['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'Timeout 5000ms'])(
+    'does not turn the bare Node token into a browser failure: %s',
+    (raw) => {
+      const described = describeRunError(raw);
+      expect(described).not.toBe('网页连接失败，请检查目标网址或网络');
+      expect(described).not.toBe('网页打开超时，请稍后重试或检查目标网址');
+      // A bare token is a `fetch` to the model provider: the model-settings path owns it.
+      expect(errorLooksLikeModelConfig(raw)).toBe(true);
+    },
+  );
 
   it('never leaks a URL or a browser token from a rejection', () => {
     const described = describeRunError(
@@ -259,6 +269,7 @@ describe('errorLooksLikeModelConfig', () => {
       'navigation redirected off the allowlist to https://x (domain_not_allowed)',
       'page.goto: Timeout 30000ms exceeded.',
       'page.goto: net::ERR_TIMED_OUT at https://www.douyin.com/',
+      'page.click: Timeout 10000ms exceeded.',
       'net::ERR_NAME_NOT_RESOLVED',
       'net::ERR_CONNECTION_REFUSED',
     ]) {
