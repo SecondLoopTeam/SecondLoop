@@ -168,7 +168,7 @@ describe('primary button classes', () => {
     './App.tsx',
     './shell/DeliverablesOverlay.tsx',
     './shell/NodeDetailDrawer.tsx',
-    './shell/RunGateDialog.tsx',
+    './shell/RunPreflightDialog.tsx',
     './shell/DiffAndDraft.tsx',
     './shell/ReviewModalFooter.tsx',
     './shell/EmptyWorkbench.tsx',
@@ -324,7 +324,7 @@ describe('danger fill button classes', () => {
     './shell/DeliverablesOverlay.tsx',
     './shell/NodeDetailDrawer.tsx',
     './shell/ImageReviewModal.tsx',
-    './shell/RunGateDialog.tsx',
+    './shell/RunPreflightDialog.tsx',
     './shell/DiffAndDraft.tsx',
     './shell/TextReviewModal.tsx',
     './shell/EmptyWorkbench.tsx',
@@ -412,6 +412,57 @@ describe('direction A card contrast', () => {
       '--color-step-fail-border: var(--sl-step-fail-border);',
       '--color-card-footer: var(--sl-card-footer);',
       '--color-border-footer: var(--sl-border-footer);',
+    ]) {
+      expect(theme).toContain(name);
+    }
+  });
+});
+
+/**
+ * The running-path surfaces WP1 added: the edge data pill, the pruned/skipped card ground and
+ * the diff-highlight edge colours. The pill and the pruned card carry 11-12px labels, so AA
+ * applies to both; the pruned card is painted as a solid, high-contrast ground precisely so
+ * it never relies on card-wide opacity.
+ */
+describe('running path tokens', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s edge data pill legible on its own surface', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-pill-ink'), token(block, '--sl-pill-bg')),
+    ).toBeGreaterThanOrEqual(MIN_STATUS_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s pruned card label legible on its solid ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-card-pruned-ink'), token(block, '--sl-card-pruned-bg')),
+    ).toBeGreaterThanOrEqual(MIN_STATUS_RATIO);
+  });
+
+  it('maps the running path tokens into Tailwind theme variables', () => {
+    const theme = tokenBlock(css, '@theme inline');
+    for (const name of [
+      '--color-edge-success: var(--sl-edge-success);',
+      '--color-edge-running: var(--sl-edge-running);',
+      '--color-edge-failed: var(--sl-edge-failed);',
+      '--color-edge-muted: var(--sl-edge-muted);',
+      '--color-edge-added: var(--sl-edge-added);',
+      '--color-edge-modified: var(--sl-edge-modified);',
+      '--color-edge-removed: var(--sl-edge-removed);',
+      '--color-pill-bg: var(--sl-pill-bg);',
+      '--color-pill-border: var(--sl-pill-border);',
+      '--color-pill-ink: var(--sl-pill-ink);',
+      '--color-card-pruned-bg: var(--sl-card-pruned-bg);',
+      '--color-card-pruned-border: var(--sl-card-pruned-border);',
+      '--color-card-pruned-ink: var(--sl-card-pruned-ink);',
     ]) {
       expect(theme).toContain(name);
     }

@@ -57,7 +57,7 @@ export interface WorkflowAgentPanelProps {
   /** Whether a diff preview is already open, so auto-preview does not overwrite it. */
   hasOpenPreview: boolean;
   /** Open the diff preview for a validated proposal. */
-  onPreviewProposal(mutations: GraphMutation[], summary: string): void;
+  onPreviewProposal(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   /** Apply a validated proposal directly; resolves with whether the draft was written. */
   onApplyProposal(mutations: GraphMutation[], baseRevision: number): Promise<ApplyProposalResult>;
   /**

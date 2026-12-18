@@ -25,6 +25,8 @@ import { describeBrowserError } from './browser-errors.js';
 export interface BrowserProfilesTabProps {
   profiles: BrowserProfileSummary[];
   onReload(): void | Promise<void>;
+  /** A profile to highlight and scroll into view, e.g. the one a pre-run check sent us to. */
+  focusProfileKey?: string;
 }
 
 const STATUS_COPY: Record<
@@ -72,6 +74,17 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
   const [editDomains, setEditDomains] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [editBusy, setEditBusy] = useState(false);
+
+  /**
+   * The card the shell asked us to locate. Scrolled to once per request, so the highlight
+   * survives re-renders without yanking the list back every time the operator scrolls.
+   */
+  const focusedRef = useRef<HTMLLIElement | null>(null);
+  useEffect(() => {
+    const el = focusedRef.current;
+    if (el === null) return;
+    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' });
+  }, [props.focusProfileKey, props.profiles]);
 
   const [login, setLogin] = useState<{ profileKey: string; displayName: string } | null>(null);
   const [session, setSession] = useState<BrowserLoginSession | null>(null);
@@ -253,10 +266,15 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           <ul className="flex flex-col gap-space-xs">
             {props.profiles.map((profile) => {
               const status = STATUS_COPY[profile.status];
+              const focused = profile.profileKey === props.focusProfileKey;
               return (
                 <li
                   key={profile.id}
-                  className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-surface-sunken/50 p-space-sm"
+                  ref={focused ? focusedRef : undefined}
+                  {...(focused ? { 'data-focused-profile': 'true' } : {})}
+                  className={`flex flex-col gap-1.5 rounded-lg border bg-surface-sunken/50 p-space-sm ${
+                    focused ? 'border-accent ring-2 ring-accent' : 'border-border/60'
+                  }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">

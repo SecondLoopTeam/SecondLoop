@@ -1,0 +1,189 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Source-level wiring locks for the P0 shell integration.
+ *
+ * The shell has no DOM testing library in this package, so — like the other wiring guards —
+ * these pin the contracts at the source they must hold in: which component is mounted in
+ * which state, which props reach it, and which retired path is gone for good.
+ */
+function read(relative: string): string {
+  return readFileSync(new URL(relative, import.meta.url), 'utf8');
+}
+
+const app = read('../App.tsx');
+const settingsDialog = read('./SettingsDialog.tsx');
+const profilesTab = read('./BrowserProfilesTab.tsx');
+const agentShared = read('./workflow-agent-shared.ts');
+const agentBody = read('./WorkflowAgentPanelBody.tsx');
+
+describe('empty workbench wiring (module C)', () => {
+  it('mounts EmptyWorkbench on a blank graph and removes the old placeholder card', () => {
+    expect(app).toContain('<EmptyWorkbench');
+    expect(app).not.toContain('这张工作流还没有节点');
+    expect(app).not.toContain('先放一个入口节点，再把它连到后面的步骤。');
+  });
+
+  it('passes every required prop, including readiness inputs and template creation', () => {
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?onCreateFromPrompt=\{/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?onStartBlank=\{/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?onCreateFromTemplate=\{/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?onOpenSettings=\{/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?templates=\{workflowTemplates\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?busy=\{bootstrapping\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?blocked=\{!\(settings\?\.ready\.agent \?\? false\)\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?error=\{shellError\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?settings=\{settings\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?skills=\{skills\}/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?skillsUnavailable=\{skillsError !== null\}/u);
+  });
+
+  it('forwards prompt attachments to createWorkflow and clears the error banner', () => {
+    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\?: SourceAttachment\[\]/u);
+    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?seed: 'agent'/u);
+    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\.length > 0 \? \{ attachments \}/u);
+    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?setShellError\(null\)/u);
+  });
+});
+
+describe('pre-run check wiring (module D)', () => {
+  it('replaces the old run gate with the preflight dialog and report state', () => {
+    expect(app).not.toContain('RunGateDialog');
+    expect(app).not.toContain('setRunGate');
+    expect(app).toContain("from './shell/RunPreflightDialog.js'");
+    expect(app).toContain('useState<PreflightReport | null>(null)');
+    expect(app).toContain('evaluatePreflight(');
+    expect(app).toContain('<RunPreflightDialog');
+    expect(app).toContain('onRunAnyway={() => void handleStartRun(true)}');
+  });
+
+  it('refreshes skills before evaluating and blocks or warns before starting', () => {
+    expect(app).toMatch(/handleStartRun[\s\S]*?await listSkills\(\)/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?report\.blocks\.length > 0/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?report\.suggestions\.length > 0 && !acknowledgeWarnings/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?setPreflight\(null\)/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?listRuns\(graphId === null \? undefined : \{ graphId \}\)/u);
+  });
+
+  it('keeps 运行 clickable on a graph with errors so the check can explain them', () => {
+    expect(app).toContain('canRun={graph !== null}');
+    expect(app).not.toContain('errors.length === 0');
+  });
+
+  it('handles every preflight action kind', () => {
+    expect(app).toMatch(/action\.kind === 'focus'[\s\S]*?setFocusRequest\(/u);
+    expect(app).toMatch(/action\.kind === 'open-models'[\s\S]*?openSettings\('models'\)/u);
+    expect(app).toMatch(/action\.kind === 'open-accounts'[\s\S]*?openSettings\('accounts', action\.profileKey\)/u);
+    expect(app).toMatch(/retry-skills[\s\S]*?evaluatePreflight\(/u);
+  });
+
+  it('derives blocked edges live from the type diagnostics and passes them to the canvas', () => {
+    expect(app).toMatch(/blockedEdgeIds[\s\S]*?entry\.edgeId/u);
+    expect(app).toContain('blockedEdgeIds={blockedEdgeIds}');
+  });
+});
+
+describe('settings focus wiring', () => {
+  it('opens the dialog on a tab and locates the requested account', () => {
+    expect(app).toMatch(/openSettings[\s\S]*?setSettingsFocusProfileKey\(focusProfileKey\)/u);
+    expect(app).toContain("if (tab === 'accounts') setSettingsInitialTab('accounts');");
+    expect(settingsDialog).toContain('focusProfileKey?: string;');
+    expect(settingsDialog).toContain('focusProfileKey: props.focusProfileKey');
+    expect(profilesTab).toContain('focusProfileKey?: string;');
+    expect(profilesTab).toContain('data-focused-profile');
+    expect(profilesTab).toContain('scrollIntoView');
+  });
+
+  it('refreshes settings and profiles after closing so the next check is current', () => {
+    expect(app).toMatch(/const closeSettings = useCallback\([\s\S]*?getSettings\(\)/u);
+    expect(app).toMatch(/const closeSettings = useCallback\([\s\S]*?reloadBrowserProfiles\(\)/u);
+  });
+});
+
+describe('canvas focus, approval cycling and rerun follow (module A / E)', () => {
+  it('passes the one-shot focus request and the settings shortcut to the canvas', () => {
+    expect(app).toContain('focusNonceRef');
+    expect(app).toContain('focusRequest={focusRequest ?? undefined}');
+    expect(app).toContain("onOpenSettings={() => openSettings('models')}");
+  });
+
+  it('cycles pending approvals with nextApprovalTarget and focuses the card', () => {
+    expect(app).toContain('nextApprovalTarget(pendingApprovals, lastApprovalKeyRef.current)');
+    expect(app).toContain('lastApprovalKeyRef.current = approvalKey(next)');
+    expect(app).toMatch(/if \(next\.checkpointKind === 'browser_login'\) setLoginDrawer\(next\)/u);
+    expect(app).toMatch(/pendingApprovals\.length === 0\) lastApprovalKeyRef\.current = null/u);
+    expect(app).toContain('onFocusApprovals={focusNextApproval}');
+  });
+
+  it('follows the new run a rerun created without hijacking a manual switch', () => {
+    expect(app).toContain('const sourceRunId = runId;');
+    expect(app).toMatch(/const result = await rerunNode\(sourceRunId, nodeId, \{ scope \}\)/u);
+    expect(app).toMatch(/selectedRunIdRef\.current !== sourceRunId/u);
+    expect(app).toMatch(/setSelectedRunId\(result\.runId\)/u);
+    // The drawer stays on the step the operator retried.
+    const rerunBody = app.slice(
+      app.indexOf('const handleRerun = useCallback('),
+      app.indexOf('const handleStopRun = useCallback('),
+    );
+    expect(rerunBody.length).toBeGreaterThan(0);
+    expect(rerunBody).not.toContain('setSelectedNodeId');
+  });
+});
+
+describe('AI change preview wiring (module B)', () => {
+  it('shows the checking notice while a preview is in flight', () => {
+    expect(app).toContain('PreviewingNotice');
+    expect(app).toMatch(/preview\.status === 'previewing'[\s\S]*?<PreviewingNotice/u);
+    expect(app).toContain('absolute left-1/2 top-16 z-30 -translate-x-1/2');
+  });
+
+  it('shows the unapplied banner above the draft-isolation banner and returns to the active run', () => {
+    expect(app).toContain('PreviewPendingBanner');
+    expect(app.indexOf('<PreviewPendingBanner')).toBeGreaterThan(-1);
+    expect(app.indexOf('<PreviewPendingBanner')).toBeLessThan(app.indexOf('<DraftIsolationBanner'));
+    expect(app).toMatch(/onReturnToActiveRun: \(\) => \{[\s\S]*?setSelectedRunId\(activeRun\.runId\)/u);
+  });
+
+  it('passes the diff detail inputs into the preview panel', () => {
+    for (const prop of [
+      'graph={graph}',
+      'summary={preview.preview.summary}',
+      'issues={preview.preview.issues}',
+      'graphIssues={preview.preview.graphIssues}',
+      'conflicts={preview.preview.conflicts}',
+      'scopeLabel={preview.preview.label}',
+    ]) {
+      expect(app).toContain(prop);
+    }
+  });
+
+  it('dismisses a lingering undo highlight after a short beat', () => {
+    expect(app).toMatch(/preview\.lastDiff === null\) return;[\s\S]*?setTimeout\(\(\) => dispatch\(\{ type: 'dismissDiff' \}\), 1200\)/u);
+  });
+
+  it('stores structured graph issues from the dry run', () => {
+    expect(app).toMatch(/graphIssues: result\.graphIssues/u);
+  });
+
+  it('uses Chinese proposal labels and never the retired English ones', () => {
+    expect(app).not.toContain('agent edit');
+    expect(app).toContain("'调整工作流'");
+    expect(app).toContain("'修改流程模板'");
+    expect(app).toContain("'只改本次结果'");
+  });
+
+  it('carries conflicts from the agent panel through to the preview', () => {
+    expect(agentShared).toMatch(/onPreviewProposal\(mutations: GraphMutation\[\], summary: string, conflicts\?: string\[\]\): void/u);
+    expect(agentBody).toContain('props.onPreviewProposal(mutations, summary, conflicts)');
+    expect(agentBody).toContain('output.conflicts ?? []');
+    expect(app).toMatch(/onPreviewProposal=\{\(mutations, summary, conflicts\)[\s\S]*?conflicts: conflicts \?\? \[\]/u);
+  });
+});
+
+describe('drawer and settings shortcuts', () => {
+  it('hands the drawer a settings shortcut and keeps runtime converse on the selected run', () => {
+    expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onOpenSettings=\{\(\) => openSettings\('models'\)\}/u);
+    expect(app).toMatch(/mode === 'runtime' && selectedRunId !== null[\s\S]*?mode: 'runtime', runId: selectedRunId/u);
+  });
+});
