@@ -73,10 +73,11 @@ export type {
 } from './interpreter.js';
 export { GraphInterpreter } from './interpreter.js';
 
-export type { ApplyResult } from './mutations.js';
+export type { ApplyResult, LenientApplyResult, SkippedMutation } from './mutations.js';
 export {
   MutationError,
   applyMutations,
+  applyMutationsLenient,
   defaultEdgeId,
   isEmptyDiff,
   mergeSourceInput,

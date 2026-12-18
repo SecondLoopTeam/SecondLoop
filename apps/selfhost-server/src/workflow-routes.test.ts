@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import type { BlackboardSnapshot } from '@secondloop/core';
+import type { BlackboardSnapshot, BrowserProfileSummary, GraphIR } from '@secondloop/core';
 import { computeBlackboardContentHash } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
@@ -16,9 +16,25 @@ import { createApiRoutes } from './routes.js';
  */
 const REPO_SKILLS = fileURLToPath(new URL('../../../skills', import.meta.url));
 
-function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}) {
+function harness(
+  rows: WorkflowRow[] = [],
+  options: {
+    skillsRoot?: string;
+    /** The one-shot model reply to return (defaults to an empty proposal). */
+    reply?: unknown;
+    /** Make `proposeMutations` throw, to exercise the 502 path. */
+    throwOnPropose?: Error;
+    /** Website-account connections the deps' browserProfileStore should list. */
+    browserProfiles?: BrowserProfileSummary[];
+  } = {},
+) {
   const store = [...rows];
-  const savedDrafts: Array<{ graphId: string; nodes: number; blackboard: BlackboardSnapshot }> = [];
+  const savedDrafts: Array<{
+    graphId: string;
+    nodes: number;
+    graph: GraphIR;
+    blackboard: BlackboardSnapshot;
+  }> = [];
   const prompts: string[] = [];
 
   const deps = {
@@ -35,9 +51,13 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
       invokeFastNode: async (params: { messages?: Array<{ content?: unknown }> }) => {
         const content = params.messages?.[0]?.content;
         prompts.push(typeof content === 'string' ? content : '');
-        return { outputText: '{"summary":"","mutations":[]}' };
+        if (options.throwOnPropose !== undefined) throw options.throwOnPropose;
+        return { outputText: JSON.stringify(options.reply ?? { summary: '', mutations: [] }) };
       },
     },
+    ...(options.browserProfiles === undefined
+      ? {}
+      : { browserProfileStore: { listProfiles: async () => options.browserProfiles } }),
     workflows: {
       async list() {
         return store;
@@ -70,12 +90,13 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
     workbench: {
       async save(params: {
         graphId: string;
-        graph: { nodes: unknown[] };
+        graph: GraphIR;
         blackboard: BlackboardSnapshot;
       }) {
         savedDrafts.push({
           graphId: params.graphId,
           nodes: params.graph.nodes.length,
+          graph: params.graph,
           blackboard: params.blackboard,
         });
         return { ok: true, revision: 1, canUndo: false, canRedo: false };
@@ -267,6 +288,184 @@ describe('POST /workflows', () => {
     expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
     expect(savedDrafts[0]?.blackboard.entries.topic).toBeDefined();
     expect(prompts).toEqual([]);
+  });
+
+  it('skips a setApproval aimed at a step instead of 500ing the one-sentence build (P0-1)', async () => {
+    const reply = {
+      summary: '搭一条流程',
+      mutations: [
+        {
+          kind: 'addArtifact',
+          node: {
+            id: 'brief',
+            nodeType: 'artifact',
+            label: '选题简报',
+            dataType: { media: 'markdown', cardinality: 'single' },
+            sourceInput: { value: '冷萃咖啡' },
+          },
+        },
+        {
+          kind: 'addStep',
+          node: {
+            id: 'write-note',
+            nodeType: 'step',
+            label: '写文案',
+            kind: 'light',
+            executionTier: 'fast',
+            lightSpec: { mode: 'inline_prompt', prompt: '把简报写成文案' },
+            inputs: [
+              { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+            ],
+            outputs: [
+              { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+            ],
+            config: {},
+            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+          },
+        },
+        {
+          kind: 'addArtifact',
+          node: { id: 'note', nodeType: 'artifact', label: '文案', dataType: { media: 'json', cardinality: 'single' } },
+        },
+        { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
+        { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+        // The mistake that used to throw: approval on a step node.
+        { kind: 'setApproval', nodeId: 'write-note', requiresApproval: true },
+      ],
+    };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '容错建流', seed: 'agent', instruction: '写一条冷萃咖啡图文' }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts).toHaveLength(1);
+    // The steps survived; only the bad setApproval was dropped.
+    expect(savedDrafts[0]?.graph.nodes.map((node) => node.id)).toEqual(['brief', 'write-note', 'note']);
+  });
+
+  it('answers a friendly 400 (not a 500) when every proposed mutation was skipped', async () => {
+    const reply = {
+      summary: '只发了个空操作',
+      mutations: [{ kind: 'setApproval', nodeId: 'ghost', requiresApproval: false, deliverable: false }],
+    };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '空方案', seed: 'agent', instruction: '写一条图文' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/没能生成可用的步骤/u);
+    // No half-created workflow left behind.
+    expect(savedDrafts).toHaveLength(0);
+  });
+
+  it('turns an unusable proposal into a Chinese 400, never a raw English MutationError/500', async () => {
+    const artifact = {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: 'Brief',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: 'x' },
+      },
+    };
+    // Two adds of the same node id is a real MutationError that is NOT a wrong-node-kind
+    // mistake, so it must propagate into a clear Chinese 4xx, not an English 500.
+    const reply = { summary: '重复节点', mutations: [artifact, artifact] };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '坏方案', seed: 'agent', instruction: '写一条' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/无法应用/u);
+    expect(body.error).not.toMatch(/already exists|node "/u);
+    expect(savedDrafts).toHaveLength(0);
+  });
+
+  it('feeds real account connections into the prompt and preserves a bound browserProfileKey (P1-1)', async () => {
+    const reply = {
+      summary: '用抖音测试号抓取',
+      mutations: [
+        {
+          kind: 'addArtifact',
+          node: {
+            id: 'brief',
+            nodeType: 'artifact',
+            label: '选题',
+            dataType: { media: 'markdown', cardinality: 'single' },
+            sourceInput: { value: '热门视频' },
+          },
+        },
+        {
+          kind: 'addStep',
+          node: {
+            id: 'douyin-step',
+            nodeType: 'step',
+            label: '抓取',
+            kind: 'skill',
+            skillRef: { skillId: 'douyin-crawl', skillVersion: '1.0.0' },
+            executionTier: 'agentic',
+            inputs: [
+              { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+            ],
+            outputs: [
+              { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
+            ],
+            config: { browserProfileKey: 'douyin-test' },
+            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+          },
+        },
+        {
+          kind: 'addArtifact',
+          node: { id: 'data', nodeType: 'artifact', label: '数据', dataType: { media: 'json', cardinality: 'single' } },
+        },
+        { kind: 'connect', edge: { source: 'brief', target: 'douyin-step', slot: 'brief' } },
+        { kind: 'connect', edge: { source: 'douyin-step', target: 'data', slot: 'data' } },
+      ],
+    };
+    const { app, savedDrafts, prompts } = harness([], {
+      reply,
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws-test',
+          ownerActorId: 'operator',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com',
+          allowedDomains: ['douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '抖音流程', seed: 'agent', instruction: '用我的抖音测试号抓热门视频' }),
+    );
+    expect(response.status).toBe(201);
+    // The connection reached the model's prompt…
+    expect(prompts[0]).toContain('douyin-test');
+    expect(prompts[0]).toContain('抖音测试号');
+    // …and the bound profileKey survived into the saved draft.
+    const step = savedDrafts[0]?.graph.nodes.find((node) => node.id === 'douyin-step');
+    expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
+      'douyin-test',
+    );
+  });
+
+  it('answers 502 with the model error when proposeMutations throws', async () => {
+    const { app } = harness([], {
+      throwOnPropose: new Error('模型没有返回任何内容，请重试或换一个模型。'),
+    });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '失败', seed: 'agent', instruction: '写一条' }),
+    );
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('模型没有返回任何内容');
   });
 });
 

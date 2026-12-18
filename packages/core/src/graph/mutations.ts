@@ -114,6 +114,119 @@ export function applyMutations(
   };
 }
 
+/** A mutation a lenient batch dropped, with why it could not land. */
+export interface SkippedMutation {
+  mutation: GraphMutation;
+  reason: string;
+}
+
+export interface LenientApplyResult {
+  graph: GraphIR;
+  skipped: SkippedMutation[];
+}
+
+/**
+ * A `setApproval` asking for neither approval nor deliverable changes nothing an operator
+ * would see. Treating it as a no-op (rather than a change) means an all-empty proposal cannot
+ * fail a creation, and it is the exact shape a model emits when it misunderstands approval.
+ */
+function isEmptyApproval(mutation: GraphMutation): boolean {
+  return (
+    mutation.kind === 'setApproval' &&
+    mutation.requiresApproval === false &&
+    mutation.deliverable === false
+  );
+}
+
+/**
+ * The one error class a lenient batch swallows: a single-node verb pointed at the wrong kind
+ * of node.
+ *
+ * `setApproval` and `setSourceInput` are persisted on an *artifact*; a model that wires a
+ * step node and then hangs approval off it gets a `MutationError`. That is a mistake worth
+ * dropping, because the rest of the proposal (the steps, the edges) is still usable — it is
+ * not a reason to reject the whole one-sentence build. Everything else — an unknown node, a
+ * non-entry source input, a structurally invalid result — is a real error and must propagate.
+ *
+ * Detected structurally, not by parsing the message: the node exists and is not an artifact,
+ * which is the only way these two verbs can fail with a type mismatch.
+ */
+function isTargetKindMismatch(error: MutationError, nodes: readonly GraphNode[]): boolean {
+  const mutation = error.mutation;
+  if (mutation.kind !== 'setApproval' && mutation.kind !== 'setSourceInput') return false;
+  const node = nodes.find((candidate) => candidate.id === mutation.nodeId);
+  return node !== undefined && !isArtifactNode(node);
+}
+
+/**
+ * Apply a batch the way {@link applyMutations} does, but tolerate the model-authored
+ * mistakes that should not sink a whole creation.
+ *
+ * Two mutation shapes are skipped and recorded instead of throwing:
+ *
+ * - an empty `setApproval` (`requiresApproval:false, deliverable:false`) — a no-op;
+ * - a `setApproval` / `setSourceInput` whose target exists but is a step, not an artifact
+ *   (the "approval is persisted on an artifact" class of error).
+ *
+ * Every other failure is rethrown exactly as `applyMutations` would. The result is still
+ * structurally validated, so a batch that leaves the graph ill-formed fails loudly rather
+ * than persisting a broken draft. Purity is preserved: this only reorders the same pure
+ * primitives, with no I/O, clock or randomness.
+ */
+export function applyMutationsLenient(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  options: { validate?: boolean } = {},
+): LenientApplyResult {
+  const skipped: SkippedMutation[] = [];
+
+  let nodes = [...graph.nodes];
+  let edges = [...graph.edges];
+  let version = graph.version;
+
+  for (const mutation of mutations) {
+    if (isEmptyApproval(mutation)) {
+      skipped.push({
+        mutation,
+        reason: 'setApproval with requiresApproval=false and deliverable=false is a no-op',
+      });
+      continue;
+    }
+
+    try {
+      const outcome = applyOne(mutation, nodes, edges);
+      nodes = outcome.nodes;
+      edges = outcome.edges;
+      if (outcome.versionBump) version += 1;
+    } catch (error) {
+      if (error instanceof MutationError && isTargetKindMismatch(error, nodes)) {
+        skipped.push({ mutation, reason: error.message });
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  const next: GraphIR = {
+    ...graph,
+    version,
+    nodes,
+    edges,
+  };
+
+  if (options.validate !== false) {
+    const issues = validateGraph(next);
+    if (issues.length > 0) {
+      throw new MutationError(
+        mutations[0] ?? { kind: 'setBlackboard' },
+        `the resulting graph is not well formed: ${issues.map((issue) => issue.message).join('; ')}`,
+      );
+    }
+  }
+
+  return { graph: next, skipped };
+}
+
 interface OneOutcome {
   nodes: GraphNode[];
   edges: BipartiteEdge[];

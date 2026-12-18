@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type {
   BlackboardSnapshot,
+  BrowserProfileSummary,
   CreateWorkflowRequest,
   CreateWorkflowResponse,
   GraphIR,
@@ -9,7 +10,7 @@ import type {
   ListWorkflowTemplatesResponse,
   WorkflowSummary,
 } from '@secondloop/core';
-import { applyMutations, computeBlackboardContentHash } from '@secondloop/core';
+import { applyMutationsLenient, computeBlackboardContentHash, MutationError } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { proposeMutations } from './agent.js';
@@ -135,6 +136,22 @@ async function listResponse(deps: Dependencies): Promise<ListWorkflowsResponse> 
   };
 }
 
+/**
+ * Read the operator's website-account connections for the model's context.
+ *
+ * A missing store (hand-built deps in tests) or a listing failure yields none rather than
+ * failing creation: account context is a convenience, not a precondition for a workflow.
+ */
+async function readBrowserProfiles(deps: Dependencies): Promise<BrowserProfileSummary[]> {
+  const store = deps.browserProfileStore;
+  if (store === undefined) return [];
+  try {
+    return await store.listProfiles(deps.config.workspaceId, deps.config.actorId);
+  } catch {
+    return [];
+  }
+}
+
 export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
   const requireIdentity = async (context: {
     req: { raw: Request };
@@ -204,6 +221,7 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
           skills: await listSkills(deps.config.skillsRoot),
           scope: { kind: 'graph' },
           instruction,
+          browserProfiles: await readBrowserProfiles(deps),
         });
       } catch (cause: unknown) {
         return c.json(
@@ -215,7 +233,30 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       // exists but whose canvas is still empty would be indistinguishable from `blank`, and
       // the client would have to run a second round trip to make it real.
       if (proposed.mutations.length > 0) {
-        graph = applyMutations(emptyGraph(graphId), proposed.mutations).graph;
+        // Lenient on purpose: a model that wires a step and then hangs `setApproval` on that
+        // step (or emits an empty approval no-op) used to throw a MutationError and 500 the
+        // whole one-sentence build. Those wrong-node-kind mistakes are skipped; anything else
+        // still fails.
+        let applied;
+        try {
+          applied = applyMutationsLenient(emptyGraph(graphId), proposed.mutations);
+        } catch (cause: unknown) {
+          if (cause instanceof MutationError) {
+            // The proposal itself is unusable — answer in Chinese (4xx), never a raw English
+            // MutationError as a 500.
+            return c.json({ error: '模型返回的方案无法应用，请调整需求后重试。' }, 400);
+          }
+          throw cause;
+        }
+        graph = applied.graph;
+        // If every mutation was skipped the canvas is empty, which is the same "workflow
+        // exists but has nothing in it" trap as a blank seed. Answer a friendly 4xx instead.
+        if (applied.skipped.length > 0 && graph.nodes.length === 0) {
+          return c.json(
+            { error: '模型没能生成可用的步骤（部分修改无法应用），请补充更具体的需求后重试。' },
+            400,
+          );
+        }
       }
     }
 

@@ -9,12 +9,14 @@ import type {
   GraphMutation,
   SkillSummary,
 } from '@secondloop/core';
-import { applyMutations, MutationError, validateGraph, validateTypes } from '@secondloop/core';
+import { applyMutations, MutationError, skillDeclaresBrowserTools, validateGraph, validateTypes } from '@secondloop/core';
 import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import { collectConflicts, describeNode, MEDIA_KINDS, sanitizeMutations } from './agent.js';
+import type { AccountConnectionSummary } from './agent.js';
+import { describeAccountConnections, summarizeBrowserProfiles } from './agent.js';
 import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
@@ -44,6 +46,8 @@ export interface ChatSnapshot {
   revision: number;
   skills: readonly SkillSummary[];
   scope: AgentScope;
+  /** The operator's real account connections, so a browser step can bind a real profileKey. */
+  connections?: AccountConnectionSummary[];
 }
 
 /** The `inspect_workflow` tool body, also used directly by tests. */
@@ -78,6 +82,7 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
       entries: snapshot.blackboard.entries,
       assetUris: Object.keys(snapshot.blackboard.assetUris),
     },
+    accounts: snapshot.connections ?? [],
     diagnostics,
     issues: validateGraph(snapshot.graph).map((issue) => issue.message),
   };
@@ -106,6 +111,8 @@ export function listSkillsForAgent(skills: readonly SkillSummary[]): Record<stri
       inputs: skill.inputs.map(toPort),
       outputs: skill.outputs.map(toPort),
       configKeys: skill.configSchema.map((field) => field.key),
+      // Lets the model tell a browser step (which can bind a website account) from a plain one.
+      browser: skillDeclaresBrowserTools(skill.allowedTools),
     })),
   };
 }
@@ -599,7 +606,10 @@ export function parseAgentScope(value: unknown): AgentScope | undefined | 'inval
   return 'invalid';
 }
 
-export function buildSystemPrompt(scope: AgentScope): string {
+export function buildSystemPrompt(
+  scope: AgentScope,
+  connections: readonly AccountConnectionSummary[] = [],
+): string {
   const scopeLine =
     scope.kind === 'node'
       ? `本次仅限修改节点「${scope.nodeId}」本身（标签、类型、配置、端口、指令）；严禁新增/删除节点、改黑板或改连线。`
@@ -610,6 +620,9 @@ export function buildSystemPrompt(scope: AgentScope): string {
     '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
     '修改流程：先 inspect_workflow 了解现状，需要技能时再 list_skills 查端口，然后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
+    '',
+    '## 网站账号连接（浏览器步骤专用）',
+    describeAccountConnections(connections),
     '',
     '## GraphMutation 契约（严格按此提交，字段名不可自造）',
     `每条 mutation 必须有字符串 kind，允许的 kind 只有：${GRAPH_MUTATION_KINDS.join(', ')}。`,
@@ -623,6 +636,7 @@ export function buildSystemPrompt(scope: AgentScope): string {
     '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
     '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
     '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
+    '- 浏览器步骤（技能 allowedTools 含 browser_*）可绑定网站账号：给 addStep 的 node.config 或 updateStep 的 patch.config 设置 browserProfileKey，值取自上方「可用账号连接」中真实存在的 profileKey；没有匹配连接时不要设置，提示操作者新建。',
     '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',
     '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
     '- 单节点模式下只能用 updateStep / updateArtifactType / setApproval / setSourceInput 等单节点修改，不能新增/删除节点或改连线。',
@@ -642,6 +656,23 @@ export interface AgentChatParams {
   /** Validated before use; an invalid shape short-circuits to a 400 before any model call. */
   scope?: unknown;
   messages: unknown;
+}
+
+/**
+ * Read the operator's real account connections for the model's context.
+ *
+ * A missing store (hand-built deps in tests) or a list failure yields no connections rather
+ * than failing the chat: the model can still answer, it just has nothing to bind to.
+ */
+async function readAccountConnections(deps: Dependencies): Promise<AccountConnectionSummary[]> {
+  const store = deps.browserProfileStore;
+  if (store === undefined) return [];
+  try {
+    const profiles = await store.listProfiles(deps.config.workspaceId, deps.config.actorId);
+    return summarizeBrowserProfiles(profiles);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -768,15 +799,17 @@ export async function streamAgentChat(
   }
 
   const skills = await listSkills(deps.config.skillsRoot);
+  const connections = await readAccountConnections(deps);
   const snapshot: ChatSnapshot = {
     graph: draft.graph,
     blackboard: draft.blackboard,
     revision: draft.revision,
     skills,
     scope: scope ?? { kind: 'graph' },
+    connections,
   };
 
-  const systemPrompt = buildSystemPrompt(snapshot.scope);
+  const systemPrompt = buildSystemPrompt(snapshot.scope, connections);
   const result = streamText({
     model: buildModel(resolved),
     system: systemPrompt,

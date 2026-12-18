@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { applyMutations, validateTypes, type GraphIR, type GraphMutation } from '@secondloop/core';
+import {
+  applyMutations,
+  validateTypes,
+  type GraphIR,
+  type GraphMutation,
+  type SkillSummary,
+} from '@secondloop/core';
 import { proposeMutations } from './agent.js';
 
 /**
@@ -140,5 +146,78 @@ describe('proposeMutations on a blank canvas', () => {
 
     expect(result.nodes.map((node) => node.id)).toEqual(['brief']);
     expect(result.edges).toEqual([]);
+  });
+});
+
+describe('proposeMutations prompt — real account connections', () => {
+  const BROWSER_SKILL: SkillSummary = {
+    uri: 'skill://douyin-crawl',
+    name: 'douyin-crawl',
+    description: '抓抖音数据',
+    allowedTools: ['browser_goto', 'browser_snapshot'],
+    executionTier: 'agentic',
+    inputs: [],
+    outputs: [
+      { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
+    ],
+    configSchema: [],
+  };
+
+  async function capturePrompt(extra: {
+    skills?: SkillSummary[];
+    browserProfiles?: Parameters<typeof proposeMutations>[0]['browserProfiles'];
+  }): Promise<string> {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: extra.skills ?? [],
+      scope: { kind: 'graph' },
+      instruction: '用我的抖音测试号抓一份热门视频',
+      ...(extra.browserProfiles === undefined ? {} : { browserProfiles: extra.browserProfiles }),
+    });
+    return captured;
+  }
+
+  it('lists the real connection and marks the browser skill so the model can bind it', async () => {
+    const prompt = await capturePrompt({
+      skills: [BROWSER_SKILL],
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws',
+          ownerActorId: 'op',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com/login',
+          allowedDomains: ['douyin.com', '*.douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+
+    expect(prompt).toContain('可用账号连接');
+    expect(prompt).toContain('douyin-test');
+    expect(prompt).toContain('抖音测试号');
+    expect(prompt).toContain('www.douyin.com');
+    // The binding field is named explicitly…
+    expect(prompt).toContain('browserProfileKey');
+    // …and the browser-capable skill is flagged in the palette.
+    expect(prompt).toMatch(/douyin-crawl.*browser/iu);
+  });
+
+  it('tells the model to suggest creating a connection when none matches', async () => {
+    const prompt = await capturePrompt({ browserProfiles: [] });
+    expect(prompt).toContain('（暂无）');
+    expect(prompt).toContain('新建');
   });
 });

@@ -531,6 +531,82 @@ describe('humanizeAgentError', () => {
   });
 });
 
+describe('website account connections', () => {
+  const CONNECTION = {
+    profileKey: 'douyin-test',
+    displayName: '抖音测试号',
+    host: 'www.douyin.com',
+    allowedDomains: ['douyin.com', '*.douyin.com'],
+    status: 'active',
+  };
+
+  it('list_skills marks a browser-capable skill and leaves a plain one false', () => {
+    const skills: SkillSummary[] = [
+      {
+        uri: 'skill://douyin-crawl',
+        name: 'douyin-crawl',
+        description: '抓抖音',
+        allowedTools: ['browser_goto', 'browser_snapshot'],
+        executionTier: 'agentic',
+        inputs: [],
+        outputs: [
+          { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        configSchema: [],
+      },
+      {
+        uri: 'skill://copywriter',
+        name: 'copywriter',
+        description: '写文案',
+        allowedTools: [],
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [
+          { slot: 'copy', label: 'Copy', required: true, dataType: { media: 'text', cardinality: 'single' } },
+        ],
+        configSchema: [],
+      },
+    ];
+    const result = listSkillsForAgent(skills) as {
+      skills: Array<{ name: string; browser: boolean }>;
+    };
+    expect(result.skills.find((skill) => skill.name === 'douyin-crawl')?.browser).toBe(true);
+    expect(result.skills.find((skill) => skill.name === 'copywriter')?.browser).toBe(false);
+  });
+
+  it('inspect_workflow exposes the account connections in context', () => {
+    const result = inspectWorkflow(snapshot({ connections: [CONNECTION] })) as {
+      accounts: Array<Record<string, unknown>>;
+    };
+    expect(result.accounts).toEqual([CONNECTION]);
+  });
+
+  it('buildSystemPrompt names the connections and how to bind them', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' }, [CONNECTION]);
+    expect(prompt).toContain('douyin-test');
+    expect(prompt).toContain('抖音测试号');
+    expect(prompt).toContain('browserProfileKey');
+  });
+
+  it('keeps a browserProfileKey a browser step binds in the accepted proposal', () => {
+    const proposal = PROPOSAL.map((mutation) =>
+      mutation.kind === 'addStep'
+        ? { ...mutation, node: { ...mutation.node, config: { browserProfileKey: 'douyin-test' } } }
+        : mutation,
+    ) as GraphMutation[];
+    const result = proposeWorkflowChanges(
+      snapshot({ connections: [CONNECTION] }),
+      '用抖音测试号抓取',
+      proposal,
+    );
+    expect(result.ok).toBe(true);
+    const added = result.mutations?.find((mutation) => mutation.kind === 'addStep') as
+      | Extract<GraphMutation, { kind: 'addStep' }>
+      | undefined;
+    expect(added?.node.config.browserProfileKey).toBe('douyin-test');
+  });
+});
+
 /* ---------- route ---------- */
 
 const DRAFT = {
@@ -564,6 +640,7 @@ function makeDeps(overrides: {
   baseUrl: string;
   apiKey: string;
   db?: Dependencies['db'];
+  browserProfileStore?: Dependencies['browserProfileStore'];
 }): Dependencies {
   return {
     config: {
@@ -578,6 +655,9 @@ function makeDeps(overrides: {
     auth: { verifyRequest: async () => (overrides.verified ? { actorId: 'operator' } : null) },
     workbench: { load: async () => DRAFT },
     workflows: { latest: async () => null },
+    ...(overrides.browserProfileStore === undefined
+      ? {}
+      : { browserProfileStore: overrides.browserProfileStore }),
   } as unknown as Dependencies;
 }
 
@@ -768,6 +848,44 @@ describe('POST /workbench/agent/chat', () => {
     const sent = JSON.parse(lastBody) as { stream?: boolean; messages?: unknown[] };
     expect(sent.stream).toBe(true);
     expect(Array.isArray(sent.messages)).toBe(true);
+  });
+
+  it("puts the operator's real account connections into the system prompt", async () => {
+    const deps = makeDeps({
+      verified: true,
+      baseUrl: baseURL,
+      apiKey: 'k',
+      browserProfileStore: {
+        listProfiles: async () => [
+          {
+            id: 'p1',
+            workspaceId: 'ws-test',
+            ownerActorId: 'operator',
+            profileKey: 'douyin-test',
+            displayName: '抖音测试号',
+            startUrl: 'https://www.douyin.com',
+            allowedDomains: ['douyin.com'],
+            status: 'active' as const,
+            stateVersion: 0,
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+      } as unknown as Dependencies['browserProfileStore'],
+    });
+    const response = await app(deps).request(
+      chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }),
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const sent = JSON.parse(lastBody) as {
+      messages: Array<{ role?: string; content?: unknown }>;
+    };
+    const system = sent.messages.find((message) => message.role === 'system');
+    const prompt =
+      typeof system?.content === 'string' ? system.content : JSON.stringify(system?.content ?? '');
+    expect(prompt).toContain('douyin-test');
+    expect(prompt).toContain('抖音测试号');
   });
 });
 

@@ -3,6 +3,7 @@ import type {
   AgentScope,
   ArtifactNode,
   BlackboardSnapshot,
+  BrowserProfileSummary,
   DataTypeSpec,
   GraphIR,
   GraphMutation,
@@ -18,6 +19,7 @@ import {
   isArtifactNode,
   isStepNode,
   producerOf,
+  skillDeclaresBrowserTools,
   stepNodes,
   validateTypes,
 } from '@secondloop/core';
@@ -51,6 +53,11 @@ export interface ProposeParams {
   skills: readonly SkillSummary[];
   scope: AgentScope;
   instruction: string;
+  /**
+   * The operator's real website-account connections, so the model can bind a browser step to
+   * one instead of inventing a key. Absent in callers that build no browser context.
+   */
+  browserProfiles?: readonly BrowserProfileSummary[];
 }
 
 export async function proposeMutations(params: ProposeParams): Promise<AgentMutateResponse> {
@@ -171,6 +178,69 @@ export function describeNode(node: StepNode | ArtifactNode): string {
   return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]`;
 }
 
+/**
+ * A zero-sensitive projection of a website-account connection, for the model's context.
+ *
+ * Deliberately not the whole {@link BrowserProfileSummary}: id, owner, state version and any
+ * login material stay out of the prompt. Only what a person would recognise (name, key, site,
+ * allowlisted domains, status) travels, which is exactly what the model needs to match a
+ * request like "用我的抖音测试号抓数据" to a real profileKey.
+ */
+export interface AccountConnectionSummary {
+  profileKey: string;
+  displayName: string;
+  host: string;
+  allowedDomains: string[];
+  status: string;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+/** Project stored browser profiles into the safe summary the prompt and tools may show. */
+export function summarizeBrowserProfiles(
+  profiles: readonly BrowserProfileSummary[],
+): AccountConnectionSummary[] {
+  return profiles.map((profile) => ({
+    profileKey: profile.profileKey,
+    displayName: profile.displayName,
+    host: hostOf(profile.startUrl),
+    allowedDomains: [...profile.allowedDomains],
+    status: profile.status,
+  }));
+}
+
+/**
+ * The "可用账号连接" block shared by the one-shot and streaming agents, so both tell the model
+ * the same thing: bind a real profileKey to a browser step, or tell the operator to create one.
+ */
+export function describeAccountConnections(
+  connections: readonly AccountConnectionSummary[],
+): string {
+  if (connections.length === 0) {
+    return [
+      '可用账号连接：（暂无）',
+      '当需求明确要求登录某网站但这里没有匹配的账号连接时，请在 summary 中提示操作者先去「网站账号」新建并登录该连接，不要凭空编造 profileKey，也不要给步骤绑定不存在的账号。',
+    ].join('\n');
+  }
+  const lines = connections.map(
+    (connection) =>
+      `- profileKey=${connection.profileKey} | 名称=${connection.displayName} | 站点=${
+        connection.host === '' ? '(未知)' : connection.host
+      } | 允许域名=${connection.allowedDomains.join(',')} | 状态=${connection.status}`,
+  );
+  return [
+    '可用账号连接（真实存在，可用于浏览器步骤）：',
+    ...lines,
+    '绑定规则：当需求命中上述某个站点或某个连接名称时，找到对应的浏览器步骤（技能 allowedTools 含 browser_*），在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上设为匹配的 profileKey，一个步骤只绑定一个连接。没有匹配连接时不要硬塞 profileKey，改为在 summary 中提示操作者新建连接。',
+  ].join('\n');
+}
+
 function buildPrompt(params: ProposeParams, context: ScopeContext): string {
   const scopeLine =
     params.scope.kind === 'node'
@@ -184,7 +254,9 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
           .join(',')}] out=[${skill.outputs
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
-          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]`,
+          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]${
+          skillDeclaresBrowserTools(skill.allowedTools) ? ' browser' : ''
+        }`,
     )
     .join('\n');
 
@@ -216,6 +288,8 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
     '',
     'Blackboard (shared context, not a node):',
     blackboard === '' ? '(empty)' : blackboard,
+    '',
+    describeAccountConnections(summarizeBrowserProfiles(params.browserProfiles ?? [])),
     neighbours,
     '',
     'Available skills:',
