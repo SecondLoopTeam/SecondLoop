@@ -23,6 +23,7 @@ import type {
   SettingsResponse,
   SkillSummary,
   SourceAttachment,
+  SourceInput,
   TypeDiagnostic,
   WorkflowSummary,
   WorkflowTemplate,
@@ -52,6 +53,11 @@ import {
   runtimesFromRunView,
   buildArtifactFromStep,
   buildStepFromSkill,
+  buildApprovalToggleMutations,
+  buildCopyMutations,
+  buildDeleteMutations,
+  buildDisconnectMutations,
+  buildRenameMutations,
   useRunStream,
   useWorkbench,
 } from '@secondloop/ui-canvas';
@@ -62,6 +68,7 @@ import type {
   DecisionOptions,
   FlowHighlight,
   LinkingAction,
+  NodeAction,
   NodeCreationChoice,
   NodeCreationDirection,
   NodeSizeMap,
@@ -124,6 +131,10 @@ import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
 import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
 import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
+import { buildCommands } from './shell/command-registry.js';
+import { CommandPalette } from './shell/CommandPalette.js';
+import { RunDataPanel } from './shell/RunDataPanel.js';
+import { useGlobalShortcuts } from './shell/useGlobalShortcuts.js';
 import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
@@ -304,6 +315,20 @@ export function App() {
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const lastStartAtRef = useRef(0);
+  /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
+  const [toast, setToast] = useState<string | null>(null);
+  /** Whether the bottom run-data panel is expanded. */
+  const [dataPanelExpanded, setDataPanelExpanded] = useState(false);
+  /** Whether the ⌘K command palette is open. */
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  /**
+   * A one-shot request to open the in-place rename editor on the selected node. `nonce`
+   * re-opens it when the same node is renamed twice in a row.
+   */
+  const [renameRequest, setRenameRequest] = useState<{ nodeId: string; nonce: number } | null>(
+    null,
+  );
+  const renameNonceRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   /**
@@ -468,6 +493,14 @@ export function App() {
    * the acceptance criteria call out. Decisions wait for any in-flight write for their node.
    */
   const pendingWrites = useRef<Record<string, Promise<void>>>({});
+
+  // A neutral notice is transient: dismiss it on its own a beat after it appears so it never
+  // lingers over the canvas once the operator has seen it.
+  useEffect(() => {
+    if (toast === null) return;
+    const timer = setTimeout(() => setToast(null), 2600);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   // A debounced write that fires after unmount would post a mutation for a screen the
   // operator has already left, and set state on a dead component doing it.
@@ -1002,6 +1035,38 @@ export function App() {
     [preview.revision, commitAppliedBatch, reloadAfterConflict],
   );
 
+  /**
+   * Apply a batch straight to the canvas, no dry-run and no preview sheet.
+   *
+   * This is the structural-gesture fast path (drop-in card, connect, node-menu actions): the
+   * operator asked for a concrete change and the canvas already validated the gesture, so
+   * the server write happens immediately. It targets `preview.revision` — the draft on screen
+   * — rather than a proposal's own base, because there is no conversation that could have
+   * gone stale. A 409 is the same lost-race the preview path handles: reload and let the
+   * operator retry. Everything else is a real error worth the banner.
+   */
+  const applyMutationsDirect = useCallback(
+    async (mutations: GraphMutation[], label: string): Promise<void> => {
+      dispatch({ type: 'applyStarted' });
+      try {
+        const result = await mutateWorkbench({
+          mutations,
+          baseRevision: preview.revision,
+          label,
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        });
+        await commitAppliedBatch(result);
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        reportError(cause);
+      }
+    },
+    [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+  );
+
   const handleUndo = useCallback(async () => {
     dispatch({ type: 'applyStarted' });
     try {
@@ -1140,6 +1205,60 @@ export function App() {
     },
     [browserProfiles, graph, reportError, settings, skills],
   );
+
+  /**
+   * Replay a run's entry inputs into a fresh run without rewriting history.
+   *
+   * Only inputs that still belong to an *entry* artifact in the current graph are reusable:
+   * a workflow edited since the old run may have promoted an artifact to an intermediate one
+   * (so its input means nothing now) or removed it entirely. Those dropped inputs are counted
+   * and the operator is told, rather than silently starting a run with a partial seed.
+   */
+  const handleReplay = useCallback(async () => {
+    if (run === null || graph === null) return;
+    // Entry artifacts are the ones nothing produces: an artifact with no `step_to_artifact`
+    // incoming edge. Same derivation the server uses when no `startNodeIds` are named.
+    const entryIds = new Set(
+      graph.nodes
+        .filter((node) => node.nodeType === 'artifact')
+        .filter(
+          (node) =>
+            !graph.edges.some(
+              (edge) => edge.target === node.id && edge.direction === 'step_to_artifact',
+            ),
+        )
+        .map((node) => node.id),
+    );
+    const entryInputs: Record<string, SourceInput> = {};
+    let ignored = 0;
+    for (const node of run.nodes) {
+      if (node.entrySourceInput === undefined) continue;
+      if (entryIds.has(node.nodeId)) entryInputs[node.nodeId] = node.entrySourceInput;
+      else ignored += 1;
+    }
+    if (Object.keys(entryInputs).length === 0) {
+      setToast('这次运行没有可复用的入口输入');
+      return;
+    }
+    setStarting(true);
+    setShellError(null);
+    try {
+      const started = await startRun({
+        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        entryInputs,
+      });
+      setSelectedRunId(started.runId);
+      const graphId = activeGraphIdRef.current;
+      setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+      if (ignored > 0) {
+        setToast('部分历史输入因流程已调整未带入，已按当前流程启动新运行');
+      }
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      setStarting(false);
+    }
+  }, [run, graph, reportError]);
 
   /** Run the action a pre-flight item offers: locate on canvas, open settings, or retry skills. */
   const handlePreflightAction = useCallback(
@@ -1344,15 +1463,13 @@ export function App() {
 
   const handleConnectEdge = useCallback(
     (source: string, target: string, slot: string) => {
-      // The canvas already refused an incompatible drop, so this is the accepted path:
-      // it still goes through the server, which is the only authority on the edge id and
-      // on whether the slot is still free.
-      void propose(
-        [{ kind: 'connect', edge: { source, target, slot } }],
-        `connect ${source} → ${target}`,
-      );
+      // The canvas already refused an incompatible drop, so this is the accepted path: it
+      // lands straight through the server, which is the only authority on the edge id and on
+      // whether the slot is still free. No preview sheet — a drawn connection is a
+      // structural gesture, not an AI proposal.
+      void applyMutationsDirect([{ kind: 'connect', edge: { source, target, slot } }], '连接节点');
     },
-    [propose],
+    [applyMutationsDirect],
   );
 
   /**
@@ -1363,8 +1480,8 @@ export function App() {
    * is validated as a whole.
    *
    * The drop point is held in a ref rather than written now: no node exists until the
-   * operator applies the diff, so recording a position up front would leave a stray entry
-   * behind if they cancel. `applyPreview` writes it once the graph actually contains the
+   * batch lands, so recording a position up front would leave a stray entry behind if the
+   * write is refused. `commitAppliedBatch` writes it once the graph actually contains the
    * node, which is the first moment a position can mean anything.
    */
   const handleCreateNodeFromDrop = useCallback(
@@ -1389,12 +1506,9 @@ export function App() {
         mutations = buildArtifactFromStep(source, choice.media, newId);
       }
       pendingDropPositions.current[newId] = dropPosition;
-      void propose(
-        mutations,
-        `create ${direction === 'artifact_to_step' ? 'step' : 'artifact'} from ${sourceNodeId}`,
-      );
+      void applyMutationsDirect(mutations, '添加节点');
     },
-    [propose, workbench.graph],
+    [applyMutationsDirect, workbench.graph],
   );
 
   const handleLoadPreview = useCallback(
@@ -1462,6 +1576,82 @@ export function App() {
       }
     },
     [reportError, runId],
+  );
+
+  /**
+   * Turn a canvas node-menu intent into the frozen mutation builders and land it directly.
+   *
+   * The canvas expresses *what* the operator asked for (`NodeAction`); the shell decides
+   * *how* — which is why the mutation shape lives in `node-actions.ts`, not in the menu. The
+   * run/rerun intents re-target the step behind the card (a step is its own id; an artifact's
+   * producer step is the source of its incoming `step_to_artifact` edge) and fall back to a
+   * fresh whole-graph run when no run is on screen to re-run.
+   */
+  const handleNodeAction = useCallback(
+    (action: NodeAction) => {
+      if (graph === null) return;
+      const node = graph.nodes.find((candidate) => candidate.id === action.nodeId);
+      if (node === undefined) return;
+      switch (action.kind) {
+        case 'runNode':
+        case 'rerunDownstream': {
+          const stepId =
+            node.nodeType === 'step'
+              ? node.id
+              : graph.edges.find(
+                  (edge) => edge.target === node.id && edge.direction === 'step_to_artifact',
+                )?.source;
+          if (stepId === undefined) return;
+          if (selectedRunId === null) {
+            void handleStartRun(false);
+            return;
+          }
+          void handleRerun(stepId, action.kind === 'runNode' ? 'single' : 'downstream');
+          return;
+        }
+        case 'rename':
+          void applyMutationsDirect(buildRenameMutations(node, action.label), '重命名节点');
+          return;
+        case 'copy': {
+          const newId = `${node.nodeType}-${crypto.randomUUID()}`;
+          // Offset the copy from the original so it does not land exactly on top of it; the
+          // position rides `pendingDropPositions` so `commitAppliedBatch` folds it into the
+          // position map the instant the graph contains the new id.
+          const pos = workbench.positions[node.id];
+          if (pos !== undefined) {
+            pendingDropPositions.current[newId] = { x: pos.x + 40, y: pos.y + 40 };
+          }
+          void applyMutationsDirect(buildCopyMutations(node, newId), '复制节点');
+          return;
+        }
+        case 'delete':
+          void applyMutationsDirect(buildDeleteMutations(action.nodeId), '删除节点');
+          return;
+        case 'toggleApproval':
+          if (node.nodeType !== 'artifact') return;
+          void applyMutationsDirect(
+            buildApprovalToggleMutations(node, 'requiresApproval', action.next),
+            '切换审批点',
+          );
+          return;
+        case 'toggleDeliverable':
+          if (node.nodeType !== 'artifact') return;
+          void applyMutationsDirect(
+            buildApprovalToggleMutations(node, 'deliverable', action.next),
+            '切换交付物',
+          );
+          return;
+      }
+    },
+    [graph, selectedRunId, handleStartRun, handleRerun, applyMutationsDirect, workbench.positions],
+  );
+
+  /** Break one edge; the canvas reports the edge id from a selected connection. */
+  const handleDisconnectEdge = useCallback(
+    (edgeId: string) => {
+      void applyMutationsDirect(buildDisconnectMutations(edgeId), '断开连线');
+    },
+    [applyMutationsDirect],
   );
 
   /** Stop the whole run: every live job, plus the orchestration itself. */
@@ -2359,6 +2549,136 @@ export function App() {
 
   const zoomPercent = Math.round(zoom * 100);
 
+  /** Open the in-place rename editor on the selected node (F2 / the palette's rename). */
+  const requestRename = useCallback(() => {
+    if (selectedNodeId === null) return;
+    renameNonceRef.current += 1;
+    setRenameRequest({ nodeId: selectedNodeId, nonce: renameNonceRef.current });
+  }, [selectedNodeId]);
+
+  /** Route a command-palette id back to exactly one shell handler. */
+  const handlePaletteExecute = useCallback(
+    (id: string) => {
+      setPaletteOpen(false);
+      if (id === 'action:run') {
+        void handleStartRun(false);
+        return;
+      }
+      if (id === 'action:stop') {
+        void handleStopRun();
+        return;
+      }
+      if (id === 'action:tidy') {
+        void handleTidy();
+        return;
+      }
+      if (id === 'action:undo') {
+        void handleUndo();
+        return;
+      }
+      if (id === 'action:redo') {
+        void handleRedo();
+        return;
+      }
+      if (id === 'action:next-pending') {
+        focusNextApproval();
+        return;
+      }
+      if (id === 'action:toggle-data-panel') {
+        setDataPanelExpanded((value) => !value);
+        return;
+      }
+      if (id === 'action:export-deliverables') {
+        setDeliverablesOpen(true);
+        return;
+      }
+      if (id === 'action:open-settings') {
+        openSettings();
+        return;
+      }
+      if (id.startsWith('node:')) {
+        const nodeId = id.slice('node:'.length);
+        setSelectedNodeId(nodeId);
+        focusNonceRef.current += 1;
+        setFocusRequest({ nodeId, nonce: focusNonceRef.current });
+        return;
+      }
+      if (id.startsWith('workflow:')) {
+        void switchWorkflow(id.slice('workflow:'.length));
+        return;
+      }
+      if (id.startsWith('run:')) {
+        // Same view switch the run-history menu makes: follow the run, drop any node selection.
+        setSelectedRunId(id.slice('run:'.length));
+        setSelectedNodeId(null);
+        setDrawerTab(null);
+        return;
+      }
+    },
+    [
+      handleStartRun,
+      handleStopRun,
+      handleTidy,
+      handleUndo,
+      handleRedo,
+      focusNextApproval,
+      openSettings,
+      switchWorkflow,
+    ],
+  );
+
+  // The palette's contents, rebuilt only when the snapshot it reads changes.
+  const commands = useMemo(
+    () =>
+      buildCommands({
+        nodes: (graph?.nodes ?? []).map((node) => ({
+          id: node.id,
+          label: node.label,
+          nodeType: node.nodeType,
+        })),
+        workflows: workflows.map((workflow) => ({
+          graphId: workflow.graphId,
+          name: workflow.name,
+          // Only the active workflow's graph is loaded client-side; the others have no count
+          // until opened, so they report 0 rather than borrowing this one's.
+          nodeCount: workflow.graphId === activeGraphId ? (graph?.nodes.length ?? 0) : 0,
+        })),
+        runs: runHistory.map((entry) => ({
+          runId: entry.runId,
+          runNumber: entry.runNumber,
+          createdAt: entry.createdAt,
+          statusLabel: RUN_STATUS_LABELS[entry.status] ?? entry.status,
+        })),
+        dataPanelExpanded,
+      }),
+    [graph, workflows, activeGraphId, runHistory, dataPanelExpanded],
+  );
+
+  // Global keybindings (⌘K, ⌘⏎, undo/redo, F2/⌘D/⌫ …). Disabled until a graph is loaded;
+  // a centred modal owns the keyboard so the palette never stacks over a dialog.
+  useGlobalShortcuts(
+    {
+      onTogglePalette: () => setPaletteOpen((value) => !value),
+      onRun: () => void handleStartRun(false),
+      onUndo: () => void handleUndo(),
+      onRedo: () => void handleRedo(),
+      onTidy: () => void handleTidy(),
+      onFocusNextPending: focusNextApproval,
+      onRenameSelected: requestRename,
+      onCopySelected: () => {
+        if (selectedNodeId !== null) handleNodeAction({ kind: 'copy', nodeId: selectedNodeId });
+      },
+      onDeleteSelected: () => {
+        if (selectedNodeId !== null) handleNodeAction({ kind: 'delete', nodeId: selectedNodeId });
+      },
+    },
+    {
+      enabled: graph !== null,
+      paletteOpen,
+      modalOpen: settingsOpen || preflight !== null || reviewNodeId !== null,
+    },
+  );
+
   if (workbench.loading) {
     return (
       <main className="flex h-full w-full items-center justify-center bg-canvas-bg">
@@ -2619,6 +2939,16 @@ export function App() {
             </div>
           )}
 
+          {/* A neutral, transient notice (a refused connection, a replay with no reusable
+              inputs). Same perch as the error banner but calm colours: these are hints, not
+              failures, and they dismiss themselves. */}
+          {toast === null ? null : (
+            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 font-body-sm text-body-sm text-text-primary shadow-lg">
+              <Icon name="info" size={15} className="mt-0.5 shrink-0 text-text-secondary" />
+              <span className="min-w-0 break-words">{toast}</span>
+            </div>
+          )}
+
           {/* A version conflict is not a failure: the shell already reloaded the newer
               draft, so it is reported as "someone else moved first, try again" rather than
               as an error the operator has to diagnose. */}
@@ -2735,6 +3065,10 @@ export function App() {
                 onOpenSettings={() => openSettings('models')}
                 blockedEdgeIds={blockedEdgeIds}
                 focusRequest={focusRequest ?? undefined}
+                onNodeAction={handleNodeAction}
+                onDisconnectEdge={handleDisconnectEdge}
+                onRejectConnection={(message) => setToast(message)}
+                renameRequest={renameRequest ?? undefined}
                 onError={(error) => {
                   // React Flow reports a zero-sized parent once on the first paint, before
                   // the flex container has been measured; the graph renders a frame later.
@@ -2772,6 +3106,40 @@ export function App() {
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
+
+              {/* The run-data panel lives at the bottom of the canvas. Collapsed it is a
+                  capsule just left of the "修改工作流" trigger (both anchor to the canvas
+                  centre, so they sit shoulder-to-shoulder); expanded it floats up as a
+                  bottom sheet that never covers the top half of the graph. */}
+              <div
+                className={
+                  dataPanelExpanded
+                    ? 'pointer-events-none absolute inset-x-0 bottom-0 z-30 flex justify-center px-3 pb-3'
+                    : 'pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]'
+                }
+              >
+                <div
+                  className={
+                    dataPanelExpanded
+                      ? 'pointer-events-auto w-full max-w-[1100px]'
+                      : 'pointer-events-auto'
+                  }
+                >
+                  <RunDataPanel
+                    run={run}
+                    graph={graph}
+                    expanded={dataPanelExpanded}
+                    onToggleExpanded={() => setDataPanelExpanded((value) => !value)}
+                    onFocusNode={(id) => {
+                      setSelectedNodeId(id);
+                      focusNonceRef.current += 1;
+                      setFocusRequest({ nodeId: id, nonce: focusNonceRef.current });
+                    }}
+                    onReplay={() => void handleReplay()}
+                    replayBusy={starting}
+                  />
+                </div>
+              </div>
             </>
           )}
 
@@ -3009,6 +3377,13 @@ export function App() {
           onAction={handlePreflightAction}
         />
       )}
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={commands}
+        onClose={() => setPaletteOpen(false)}
+        onExecute={handlePaletteExecute}
+      />
     </main>
   );
 }

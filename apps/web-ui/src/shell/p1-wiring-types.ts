@@ -1,80 +1,40 @@
-import type { RunView } from '@secondloop/core';
-import type { PaletteCommand } from './command-filter.js';
+import type { NodeAction, NodeMenuNode } from '@secondloop/ui-canvas';
 
 /**
- * The P1 experience layer's frozen contracts.
+ * The P1 experience layer's frozen contracts, kept in step with the components that now
+ * exist.
  *
- * These are types only — no components, no implementation. They exist so the three P1
- * work packages (A: command palette, B: run data panel / history, C: node context menu)
- * and the integration cut-over (INT) all agree on the exact props and callbacks *before*
- * any of them writes a component. A field renamed here must be renamed at every call site;
- * this file is the single source of the shape.
+ * These started life as placeholders so the three P1 work packages (A: command palette,
+ * B: run data panel / history, C: node context menu) and the integration cut-over (INT)
+ * could agree on props before any component was written. Now that the components ship, the
+ * two palette/panel prop types are re-exported straight from their components so this file
+ * can never drift from the real `props`. The two remaining shapes (the node context menu,
+ * which lives in `@secondloop/ui-canvas`, and the canvas-level callbacks) mirror their
+ * sources exactly.
  *
- * No new graph or run semantics live here: it reuses `RunView` and `PaletteCommand` and
- * only describes how the shell wires callbacks into the presentational components.
+ * Nothing imports this module today; it is kept (not deleted) so an out-of-tree importer
+ * does not break.
  */
 
-/** Every callback the command palette needs from the shell. */
-export type PaletteCommandHandlers = {
-  onRun(): void;
-  onStop(): void;
-  onTidy(): void;
-  onUndo(): void;
-  onRedo(): void;
-  onFocusNextPending(): void;
-  onToggleDataPanel(): void;
-  onExportDeliverables(): void;
-  onOpenSettings(): void;
-  onGotoNode(nodeId: string): void;
-  onSwitchWorkflow(graphId: string): void;
-  onSelectRun(runId: string): void;
-};
+export type { PaletteCommand } from './command-filter.js';
+export type { CommandPaletteProps } from './CommandPalette.js';
+export type { RunDataPanelProps } from './RunDataPanel.js';
 
-export interface CommandPaletteProps {
-  open: boolean;
-  commands: PaletteCommand[];
-  onClose(): void;
-  onExecute(id: string): void;
-}
-
-export interface RunDataPanelProps {
-  open: boolean;
-  run: RunView | null;
-  onToggle(): void;
-  /** Copy user-visible text (a value, a URL) to the clipboard. */
-  onCopy(text: string): void;
-  /** Jump the canvas focus to a node the panel references. */
-  onFocusNode(nodeId: string): void;
-  /** Replay this run's inputs into a fresh run. */
-  onReplay(): void;
-  /**
-   * Resolve a preview for one artifact, or `null`/`undefined` when it has none yet.
-   *
-   * The panel is presentational: the shell (which owns the API client) resolves the
-   * preview and hands back a ready-to-render shape.
-   */
-  resolvePreview(
-    artifactId: string,
-  ): { url: string; text?: string; media: string } | null | undefined;
-}
-
-/** The node context menu, drawn at a client-space anchor. */
+/** Mirrors `NodeContextMenuProps` in `packages/ui-canvas/src/NodeContextMenu.tsx`. */
 export interface NodeContextMenuProps {
-  nodeId: string;
-  nodeType: 'artifact' | 'step';
-  anchor: { x: number; y: number };
+  /** Where the menu should appear, in viewport pixels. */
+  x: number;
+  y: number;
+  node: NodeMenuNode;
+  onAction(action: NodeAction): void;
   onClose(): void;
-  onRunNode(nodeId: string): void;
-  onRerunDownstream(nodeId: string): void;
-  onRename(nodeId: string): void;
-  onCopy(nodeId: string): void;
-  onDelete(nodeId: string): void;
-  onToggleApproval(nodeId: string, next: boolean): void;
-  onToggleDeliverable(nodeId: string, next: boolean): void;
+  onRequestRename?(nodeId: string): void;
 }
 
 /** The canvas-level callbacks the shell passes down for the P1 gestures. */
 export interface CanvasP1Callbacks {
-  onDisconnectEdge(edgeId: string): void;
-  onNodeContextMenu(nodeId: string, client: { x: number; y: number }): void;
+  onRejectConnection?(message: string): void;
+  onNodeAction?(action: NodeAction): void;
+  onDisconnectEdge?(edgeId: string): void;
+  renameRequest?: { nodeId: string; nonce: number };
 }

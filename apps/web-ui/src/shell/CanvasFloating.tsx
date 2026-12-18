@@ -88,7 +88,10 @@ export function WorkflowAgentTrigger(props: WorkflowAgentTriggerProps) {
   const wrapperClass = overPreview
     ? // Top-right safe area, clear of the bottom diff sheet and of the top bar, above z-40.
       'absolute right-3 top-24 z-[45] w-auto max-w-[calc(100vw-24px)]'
-    : 'absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none';
+    : // Bottom-centre, but nudged just right of the midline so the run-data capsule can sit
+      // shoulder-to-shoulder on its left with a fixed 16px gap. Both anchor to the canvas
+      // region's centre, so neither can overlap the other however wide the label grows.
+      'absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none md:translate-x-[8px]';
   return (
     <div className={wrapperClass}>
       <button
