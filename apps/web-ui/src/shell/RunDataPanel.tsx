@@ -280,17 +280,25 @@ export function RunDataPanel(props: RunDataPanelProps) {
 
   useEffect(() => {
     if (!expanded) return;
+    // One cancel flag for the whole batch, set by the cleanup: collapsing the panel, switching
+    // run and unmounting all discard the responses still on the wire. A body that landed under
+    // a state the operator already left is not a cache fill — re-expanding re-uses it, so the
+    // pane showed a preview fetched while it was closed instead of the current one.
+    let cancelled = false;
+    const inFlight = new Set<string>();
     for (const id of idsToFetch) {
       if (previews[id] !== undefined || previewErrors[id] !== undefined || requested.current.has(id)) {
         continue;
       }
       requested.current.add(id);
-      let cancelled = false;
+      inFlight.add(id);
       getArtifactPreview(id).then(
         (response) => {
+          inFlight.delete(id);
           if (!cancelled) setPreviews((current) => ({ ...current, [id]: response }));
         },
         (error: unknown) => {
+          inFlight.delete(id);
           if (!cancelled) {
             const message = error instanceof Error ? error.message : String(error);
             setPreviewErrors((current) => ({ ...current, [id]: message }));
@@ -298,6 +306,12 @@ export function RunDataPanel(props: RunDataPanelProps) {
         },
       );
     }
+    return () => {
+      cancelled = true;
+      // Hand the abandoned ids back to the `requested` guard: their responses were dropped, so
+      // a re-expanded panel or a re-selected node has to ask again or the preview stays blank.
+      for (const id of inFlight) requested.current.delete(id);
+    };
     // `previews`/`previewErrors` are intentionally out of the deps: the `requested` set is the
     // guard, and including them would re-run the effect on every fetched result.
   }, [idsToFetch, expanded]);

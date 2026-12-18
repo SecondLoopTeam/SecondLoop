@@ -1,22 +1,27 @@
 // @vitest-environment happy-dom
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { GraphIR, RunView } from '@secondloop/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ArtifactPreviewResponse, GraphIR, RunView } from '@secondloop/core';
 
 // The panel resolves previews through the API client; stub it so the test does not reach the
-// network and every preview resolves deterministically.
-vi.mock('../api.js', () => ({
-  getArtifactPreview: vi.fn(async (artifactId: string) => ({
-    artifactId,
-    media: 'markdown',
-    text: '产出内容示例',
-    url: '/storage/x.md',
-    sizeBytes: 128,
-  })),
-}));
+// network and every preview resolves deterministically. Individual tests swap the
+// implementation when they need to hold a response open (see the stale-preview case).
+vi.mock('../api.js', () => ({ getArtifactPreview: vi.fn() }));
 
+import { getArtifactPreview } from '../api.js';
 import { RunDataPanel } from './RunDataPanel.js';
+
+function preview(artifactId: string, text: string): ArtifactPreviewResponse {
+  return { artifactId, media: 'markdown', text, url: '/storage/x.md', sizeBytes: text.length };
+}
+
+beforeEach(() => {
+  vi.mocked(getArtifactPreview).mockReset();
+  vi.mocked(getArtifactPreview).mockImplementation(async (artifactId: string) =>
+    preview(artifactId, '产出内容示例'),
+  );
+});
 
 function graph(): GraphIR {
   return {
@@ -97,21 +102,32 @@ afterEach(() => {
 });
 
 async function mount(element: React.ReactElement): Promise<HTMLDivElement> {
+  const { container } = await mountControlled(element);
+  return container;
+}
+
+/** A mount whose element can be re-rendered, so a test can collapse and re-expand the panel. */
+async function mountControlled(
+  element: React.ReactElement,
+): Promise<{ container: HTMLDivElement; render(next: React.ReactElement): Promise<void> }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
-  await act(async () => {
-    root.render(element);
-    // Flush the preview fetch's resolved promise so the output pane settles before assertions.
-    await Promise.resolve();
-  });
+  const render = async (next: React.ReactElement): Promise<void> => {
+    await act(async () => {
+      root.render(next);
+      // Flush the preview fetch's resolved promise so the output pane settles before assertions.
+      await Promise.resolve();
+    });
+  };
+  await render(element);
   mounted.push({
     unmount: () => {
       act(() => root.unmount());
       container.remove();
     },
   });
-  return container;
+  return { container, render };
 }
 
 const noop = (): void => undefined;
@@ -133,6 +149,47 @@ describe('RunDataPanel collapsed', () => {
     const container = await mount(<RunDataPanel {...props({ expanded: false })} />);
     expect(container.textContent).toContain('运行数据');
     expect(container.querySelector('[data-run-data-panel]')).toBeNull();
+  });
+});
+
+describe('RunDataPanel preview loading', () => {
+  interface PendingPreview {
+    artifactId: string;
+    resolve(value: ArtifactPreviewResponse): void;
+  }
+
+  /** Hold every preview response open, so a test decides when (and if) it lands. */
+  function deferredPreviews(): PendingPreview[] {
+    const pending: PendingPreview[] = [];
+    vi.mocked(getArtifactPreview).mockImplementation(
+      (artifactId) =>
+        new Promise<ArtifactPreviewResponse>((resolve) => {
+          pending.push({ artifactId, resolve });
+        }),
+    );
+    return pending;
+  }
+
+  it('refetches a preview abandoned by a collapse instead of showing the body fetched under it', async () => {
+    const pending = deferredPreviews();
+    const { container, render } = await mountControlled(<RunDataPanel {...props()} />);
+    expect(pending.map((item) => item.artifactId)).toEqual(['art-out']);
+
+    await render(<RunDataPanel {...props({ expanded: false })} />);
+    await act(async () => {
+      pending[0]?.resolve(preview('art-out', '收起期间的产出'));
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain('收起期间的产出');
+
+    // Re-expanding has to ask again: the dropped request hands its id back to the guard.
+    await render(<RunDataPanel {...props()} />);
+    expect(pending.map((item) => item.artifactId)).toEqual(['art-out', 'art-out']);
+    await act(async () => {
+      pending[1]?.resolve(preview('art-out', '重新展开后的产出'));
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('重新展开后的产出');
   });
 });
 

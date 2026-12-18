@@ -142,11 +142,27 @@ function port(slot, label, media, cardinality = 'single', extra = {}) {
   return { slot, label, required: true, dataType: { media, cardinality, ...extra } };
 }
 
-/** Build an edge whose direction is derived from the node kinds. */
-function dataEdge(id, graphNodes, source, target, slot) {
+/**
+ * The edge id the canvas derives for a connection.
+ *
+ * Mirrors `defaultEdgeId` in `packages/core/src/graph/mutations.ts` (`e-<source>-<target>-<slot>`).
+ * It is duplicated rather than imported because `.ux-audit` is not a workspace package, so
+ * `@secondloop/core` — a `.ts` source export — would not resolve under a plain `node` run.
+ * The id is not cosmetic: `checkConnection` in `ui-canvas/src/edge-check.ts` refuses "this port
+ * is already connected" only when it finds `defaultEdgeId(source, target, slot)`, and the
+ * connect mutation dedupes on the same string. A hand-picked `p1-e-*` id was invisible to both,
+ * so a seeded slot looked free: the drop was accepted, the card never dimmed, and the slot
+ * ended up with two edges.
+ */
+function edgeId(source, target, slot) {
+  return `e-${source}-${target}-${slot}`;
+}
+
+/** Build an edge whose direction and id are derived from the endpoints and the slot. */
+function dataEdge(graphNodes, source, target, slot) {
   const sourceNode = graphNodes.find((node) => node.id === source);
   const direction = sourceNode?.nodeType === 'artifact' ? 'artifact_to_step' : 'step_to_artifact';
-  return { id, source, target, slot, kind: 'data', direction };
+  return { id: edgeId(source, target, slot), source, target, slot, kind: 'data', direction };
 }
 
 function p1WorkbenchGraph() {
@@ -180,11 +196,11 @@ function p1WorkbenchGraph() {
     artifactNode('p1-polished', '排版稿', 'markdown', 'single'),
   ];
   const edges = [
-    dataEdge('p1-e-brief-write', nodes, 'p1-brief', 'p1-write', 'brief'),
-    dataEdge('p1-e-write-draft', nodes, 'p1-write', 'p1-draft', 'draft'),
-    dataEdge('p1-e-draft-cover', nodes, 'p1-draft', 'p1-cover', 'source'),
-    dataEdge('p1-e-cover-out', nodes, 'p1-cover', 'p1-cover-out', 'cover'),
-    dataEdge('p1-e-polish-out', nodes, 'p1-polish', 'p1-polished', 'polished'),
+    dataEdge(nodes, 'p1-brief', 'p1-write', 'brief'),
+    dataEdge(nodes, 'p1-write', 'p1-draft', 'draft'),
+    dataEdge(nodes, 'p1-draft', 'p1-cover', 'source'),
+    dataEdge(nodes, 'p1-cover', 'p1-cover-out', 'cover'),
+    dataEdge(nodes, 'p1-polish', 'p1-polished', 'polished'),
   ];
   return { graphId: GRAPH_ID, version: 1, blackboardSchemaVersion: 1, nodes, edges };
 }

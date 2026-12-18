@@ -1168,9 +1168,18 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // has only the start; in that case the executed duration lives in the usage report and
     // is used instead of fabricating a finish.
     const TERMINAL_KINDS = new Set(['artifact_ready', 'node_failed', 'node_aborted', 'node_skipped']);
-    const ownEventLog = events.filter((event) => event.nodeId === node.id);
-    const startedEvent = ownEventLog.filter((event) => event.kind === 'node_started').at(-1);
-    const finishedEvent = ownEventLog.filter((event) => TERMINAL_KINDS.has(event.kind)).at(-1);
+    // Both ends of the pair come from the attempt being shown. A retried node keeps the failed
+    // attempt's terminal event in the log while the fresh `node_started` carries `attempt + 1`,
+    // so "last start" against "last terminal" read across two attempts and could hand back a
+    // `finishedAt` earlier than the `startedAt` the panel then drew as a negative duration.
+    // `attemptForNode === 0` means the log has no attempt information (no events at all, or
+    // only attempt-less legacy rows), and then there is nothing to disambiguate.
+    const attemptLog =
+      attemptForNode > 0
+        ? events.filter((event) => event.nodeId === node.id && event.attempt === attemptForNode)
+        : events.filter((event) => event.nodeId === node.id);
+    const startedEvent = attemptLog.filter((event) => event.kind === 'node_started').at(-1);
+    const finishedEvent = attemptLog.filter((event) => TERMINAL_KINDS.has(event.kind)).at(-1);
     const startedTs = startedEvent?.ts;
     const finishedTs = finishedEvent?.ts;
     const startedAt = typeof startedTs === 'number' ? new Date(startedTs).toISOString() : undefined;

@@ -590,8 +590,9 @@ describe('GET /runs/:runId run-data derivations', () => {
     kind: CanvasStreamEvent['kind'],
     ts: number,
     payload: Record<string, unknown> = {},
+    attempt = 1,
   ): CanvasStreamEvent {
-    return { runId: 'run-1', nodeId, attempt: 1, seq, ts, kind, payload };
+    return { runId: 'run-1', nodeId, attempt, seq, ts, kind, payload };
   }
 
   function graph() {
@@ -644,7 +645,14 @@ describe('GET /runs/:runId run-data derivations', () => {
     return chain;
   }
 
-  function harness() {
+  function harness(
+    events: CanvasStreamEvent[] = [
+      event(1, 'step-1', 'node_started', 1000),
+      // An artifact node gets its own timing pair so the derivation can be measured directly.
+      event(2, 'art-1', 'node_started', 2000),
+      event(3, 'art-1', 'artifact_ready', 7000, { usage: { durationMs: 4800 }, artifactId: 'a1' }),
+    ],
+  ) {
     const runRow = {
       id: 'run-1',
       workspaceId: 'ws-test',
@@ -656,13 +664,6 @@ describe('GET /runs/:runId run-data derivations', () => {
       graphSnapshot: graph(),
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
     };
-
-    const events: CanvasStreamEvent[] = [
-      event(1, 'step-1', 'node_started', 1000),
-      // An artifact node gets its own timing pair so the derivation can be measured directly.
-      event(2, 'art-1', 'node_started', 2000),
-      event(3, 'art-1', 'artifact_ready', 7000, { usage: { durationMs: 4800 }, artifactId: 'a1' }),
-    ];
 
     // Only the `runs` table has rows; every other read (executions, results, approvals,
     // artifacts) is empty for this view. The `select(fields)` form is the older-siblings
@@ -692,8 +693,8 @@ describe('GET /runs/:runId run-data derivations', () => {
     return createApiRoutes(deps);
   }
 
-  async function fetchNodes() {
-    const app = harness();
+  async function fetchNodes(events?: CanvasStreamEvent[]) {
+    const app = harness(events);
     const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
     expect(response.status).toBe(200);
     const body = (await response.json()) as { nodes: Array<Record<string, unknown>> };
@@ -721,6 +722,34 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(artifact?.['durationMs']).toBe(5000);
     // An artifact node never carries the step-only upstream list.
     expect(artifact?.['inputArtifactNodeIds']).toBeUndefined();
+  });
+
+  it('keeps a retried node’s timing inside the attempt it shows', async () => {
+    // Attempt 1 failed; attempt 2 started and has not finished. The last start and the last
+    // terminal belong to different attempts, so pairing them blindly produced a `finishedAt`
+    // *before* the `startedAt` — the panel drew that as a negative duration.
+    const running = await fetchNodes([
+      event(1, 'step-1', 'node_started', 1000),
+      event(2, 'step-1', 'node_failed', 2000, {}, 1),
+      event(3, 'step-1', 'node_started', 5000, {}, 2),
+    ]);
+    const step = running.get('step-1');
+    expect(step?.['attempt']).toBe(2);
+    expect(step?.['startedAt']).toBe(new Date(5000).toISOString());
+    expect(step?.['finishedAt']).toBeUndefined();
+
+    // Once attempt 2 ends, both ends still come from attempt 2.
+    const finished = await fetchNodes([
+      event(1, 'step-1', 'node_started', 1000),
+      event(2, 'step-1', 'node_failed', 2000, {}, 1),
+      event(3, 'step-1', 'node_started', 5000, {}, 2),
+      event(4, 'step-1', 'node_failed', 9000, {}, 2),
+    ]);
+    const done = finished.get('step-1');
+    expect(done?.['attempt']).toBe(2);
+    expect(done?.['startedAt']).toBe(new Date(5000).toISOString());
+    expect(done?.['finishedAt']).toBe(new Date(9000).toISOString());
+    expect(done?.['durationMs']).toBe(4000);
   });
 
   it('carries an entry artifact’s source input and no producing step', async () => {
