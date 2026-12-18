@@ -2,9 +2,10 @@
  * Turns the raw error a step recorded into something an operator can act on.
  *
  * A dead upstream surfaced as the literal Node error `fetch failed` on the card — accurate,
- * and useless to anyone who is not reading the stack. Everything else already reads as a
- * sentence, so only the shapes seen in practice are translated; an unknown error is passed
- * through untouched rather than replaced by a vague label.
+ * and useless to anyone who is not reading the stack. The shapes seen in practice are
+ * translated; anything that still contains no Chinese after path hiding is an unknown raw
+ * English error and is replaced with a safe generic Chinese hint. A message that already
+ * reads as Chinese (even mixed with some English detail) is kept.
  *
  * Whatever comes out has local absolute paths hidden: the workdir prefix names the
  * operator's machine and no reader of the card can do anything with it.
@@ -39,7 +40,11 @@ export function describeRunError(message: string): string {
   if (/^node \S+ timed out/.test(message)) {
     return '这个节点运行超时，请重试';
   }
-  return hideLocalPaths(message);
+  const sanitized = hideLocalPaths(message);
+  if (sanitized !== '' && !/[\u4e00-\u9fff]/u.test(sanitized)) {
+    return '这一步运行没有成功，请重试；若持续失败请检查模型设置';
+  }
+  return sanitized;
 }
 
 /**

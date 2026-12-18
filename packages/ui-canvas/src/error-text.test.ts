@@ -32,12 +32,15 @@ describe('describeRunError', () => {
     expect(described).not.toContain('/a/b/c');
   });
 
-  it('leaves prose alone', () => {
+  it('leaves Chinese prose alone', () => {
     expect(describeRunError('请检查 src/index.ts 与 24/7 的运行比例')).toBe(
       '请检查 src/index.ts 与 24/7 的运行比例',
     );
+  });
+
+  it('replaces English-only prose with the generic hint', () => {
     expect(describeRunError('see https://example.com/docs/a/b for details')).toBe(
-      'see https://example.com/docs/a/b for details',
+      '这一步运行没有成功，请重试；若持续失败请检查模型设置',
     );
   });
 
@@ -119,6 +122,26 @@ describe('describeRunError', () => {
     expect(described).toContain('生图');
     expect(described).toContain('502');
     expect(described).not.toContain('image upstream responded');
+  });
+
+  it('replaces an unknown pure-English error with a generic Chinese hint', () => {
+    const described = describeRunError(
+      'TypeError: Cannot read properties of undefined (reading "foo")',
+    );
+
+    expect(described).toBe('这一步运行没有成功，请重试；若持续失败请检查模型设置');
+    expect(described).toMatch(/[\u4e00-\u9fff]/u);
+    expect(described).not.toMatch(/[A-Za-z]/);
+  });
+
+  it('keeps a Chinese message unchanged', () => {
+    expect(describeRunError('执行失败，请稍后重试')).toBe('执行失败，请稍后重试');
+  });
+
+  it('keeps a mixed-language message that already contains Chinese', () => {
+    const mixed = '步骤执行失败: ECONNREFUSED 127.0.0.1';
+
+    expect(describeRunError(mixed)).toBe(mixed);
   });
 });
 
