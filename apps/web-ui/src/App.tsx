@@ -2842,6 +2842,28 @@ export function App() {
   const runLabel = (value: RunView | null): string =>
     value === null ? '未运行' : formatRunLabel(value, RUN_STATUS_LABELS);
 
+  /*
+   * The run-data panel in whichever of its two placements is live: the collapsed capsule on
+   * the canvas floor, or the expanded dock under the canvas row. They never coexist, so one
+   * helper keeps the prop list in a single place — the two placements can then never drift
+   * apart on the run they show, the node they focus or the replay they start.
+   */
+  const renderRunDataPanel = (expanded: boolean) => (
+    <RunDataPanel
+      run={run}
+      graph={graph}
+      expanded={expanded}
+      onToggleExpanded={() => setDataPanelExpanded((value) => !value)}
+      onFocusNode={(id) => {
+        setSelectedNodeId(id);
+        focusNonceRef.current += 1;
+        setFocusRequest({ nodeId: id, nonce: focusNonceRef.current });
+      }}
+      onReplay={() => void handleReplay()}
+      replayBusy={starting}
+    />
+  );
+
   const busy = preview.status !== 'idle';
   /*
    * The in-flight run, if any: the newest queued/running/waiting run. The unapplied-preview
@@ -3164,39 +3186,18 @@ export function App() {
                 onTidy={() => void handleTidy()}
               />
 
-              {/* The run-data panel lives at the bottom of the canvas. Collapsed it is a
-                  capsule just left of the "修改工作流" trigger (both anchor to the canvas
-                  centre, so they sit shoulder-to-shoulder); expanded it floats up as a
-                  bottom sheet that never covers the top half of the graph. */}
-              <div
-                className={
-                  dataPanelExpanded
-                    ? 'pointer-events-none absolute inset-x-0 bottom-0 z-30 flex justify-center px-3 pb-3'
-                    : 'pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]'
-                }
-              >
-                <div
-                  className={
-                    dataPanelExpanded
-                      ? 'pointer-events-auto w-full max-w-[1100px]'
-                      : 'pointer-events-auto'
-                  }
-                >
-                  <RunDataPanel
-                    run={run}
-                    graph={graph}
-                    expanded={dataPanelExpanded}
-                    onToggleExpanded={() => setDataPanelExpanded((value) => !value)}
-                    onFocusNode={(id) => {
-                      setSelectedNodeId(id);
-                      focusNonceRef.current += 1;
-                      setFocusRequest({ nodeId: id, nonce: focusNonceRef.current });
-                    }}
-                    onReplay={() => void handleReplay()}
-                    replayBusy={starting}
-                  />
+              {/* Collapsed, the run-data panel is a capsule on the canvas floor just left
+                  of the "修改工作流" trigger (both anchor to the canvas centre, so they sit
+                  shoulder-to-shoulder). Expanded, it is *not* drawn here at all: the shell
+                  renders it as the flex-none block below this row (see the dock after the
+                  row), so the canvas — and the zoom cluster, the minimap and the trigger
+                  capsule with it — gives up the panel's height instead of being covered
+                  by it. */}
+              {dataPanelExpanded ? null : (
+                <div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]">
+                  <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
                 </div>
-              </div>
+              )}
             </>
           )}
 
@@ -3313,6 +3314,18 @@ export function App() {
           />
         )}
       </div>
+
+      {/* The expanded run-data panel is a flex-none block at the bottom of the shell column
+          (`main` above is that column: the canvas row is its flex-1 child, this block is
+          what is left). Sitting in the flow rather than absolutely over the canvas is the
+          whole point: the canvas row loses exactly the panel's height, so the zoom cluster,
+          the minimap and the "修改工作流" capsule stay on the canvas floor, above the
+          panel, with no overlap in either theme. */}
+      {!isBlankGraph && dataPanelExpanded ? (
+        <div data-run-data-dock="" className="flex-none border-t border-border bg-surface">
+          {renderRunDataPanel(true)}
+        </div>
+      ) : null}
 
       {settingsOpen && settings !== null ? (
         <SettingsDialog

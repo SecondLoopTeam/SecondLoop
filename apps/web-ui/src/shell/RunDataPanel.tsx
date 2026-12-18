@@ -505,9 +505,12 @@ export function RunDataPanel(props: RunDataPanelProps) {
   };
 
   return (
+    // Docked, not floating: the shell renders the expanded panel as a flex-none block at the
+    // bottom of its column and owns that block's border, so the panel only has to be a
+    // column that fills the width it is given. The grip above is its resize handle.
     <div
       data-run-data-panel="true"
-      className="flex w-full flex-col rounded-t-xl border border-border bg-surface floating-shadow"
+      className="flex w-full flex-col bg-surface"
       style={{ height: panelHeight }}
     >
       <div
@@ -604,12 +607,12 @@ export function RunDataPanel(props: RunDataPanelProps) {
                     {nodeLabelOf(graph, node.nodeId)}
                   </span>
                   {node.fromCache ? (
-                    <span className="shrink-0 rounded bg-accent-soft px-1 font-label-sm text-[10px] text-accent">
+                    <span className="shrink-0 rounded bg-accent-soft px-1 font-label-sm text-[10px] text-accent-ink">
                       缓存
                     </span>
                   ) : null}
                   {node.state === 'waiting_approval' ? (
-                    <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning">
+                    <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
                       待拍板
                     </span>
                   ) : null}

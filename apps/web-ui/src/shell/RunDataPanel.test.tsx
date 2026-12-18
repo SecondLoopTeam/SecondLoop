@@ -243,4 +243,35 @@ describe('RunDataPanel expanded', () => {
     expect(container.querySelector('[data-run-empty]')).not.toBeNull();
     expect(container.textContent).toContain('本次还没有运行数据');
   });
+
+  it('paints the 缓存 and 待拍板 pills with the accessible ink tokens', async () => {
+    // Both pills are 10px on a soft ground. `text-accent` measured 3.99:1 and
+    // `text-warning` 4.02:1 there in the light theme, so each moved onto its `-ink` twin.
+    const container = await mount(
+      <RunDataPanel
+        {...props({
+          run: {
+            ...runView(),
+            nodes: [
+              ...runView().nodes,
+              { nodeId: 's-publish', nodeType: 'step', state: 'waiting_approval', attempt: 1 },
+            ],
+          },
+        })}
+      />,
+    );
+    const pill = (nodeId: string, text: string): Element | undefined =>
+      [
+        ...(container.querySelector(`[data-run-node="${nodeId}"]`)?.querySelectorAll('span') ??
+          []),
+      ].find((element) => element.textContent === text);
+
+    const cache = pill('s-1', '缓存');
+    expect(cache?.className).toContain('text-accent-ink');
+    expect(cache?.className).not.toMatch(/text-accent(?!-ink)/);
+
+    const waiting = pill('s-publish', '待拍板');
+    expect(waiting?.className).toContain('text-warning-ink');
+    expect(waiting?.className).not.toMatch(/text-warning(?!-ink)/);
+  });
 });

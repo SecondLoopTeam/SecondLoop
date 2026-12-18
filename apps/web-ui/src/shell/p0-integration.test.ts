@@ -343,3 +343,38 @@ describe('WP-FIX2 interaction/state wiring (F1, F3, F4, F6)', () => {
     expect(replayBody).toContain('startingRef.current = false;');
   });
 });
+
+describe('run data panel docking (P1-4)', () => {
+  it('renders the expanded panel as a flex-none block below the canvas row', () => {
+    // The shell column is `main`: the canvas row is its flex-1 child, and the expanded panel
+    // is the flex-none block that is left. It must be in the flow, not an overlay — an
+    // absolutely positioned sheet covered the zoom cluster, the minimap and the
+    // "修改工作流" capsule that live on the canvas floor.
+    expect(app).toContain(
+      'data-run-data-dock="" className="flex-none border-t border-border bg-surface"',
+    );
+    expect(app).toMatch(/data-run-data-dock=""[\s\S]{0,160}?renderRunDataPanel\(true\)/u);
+    expect(app).not.toContain('absolute inset-x-0 bottom-0');
+  });
+
+  it('keeps the panel below every piece of canvas chrome it used to cover', () => {
+    const dock = app.indexOf('data-run-data-dock');
+    expect(dock).toBeGreaterThan(app.indexOf('</section>'));
+    expect(app.indexOf('<ZoomCluster')).toBeLessThan(dock);
+    expect(app.indexOf('<WorkflowAgentPanel')).toBeLessThan(dock);
+  });
+
+  it('draws only the collapsed capsule inside the canvas, and only while collapsed', () => {
+    expect(app).not.toContain('expanded={dataPanelExpanded}');
+    expect(app).toContain('{dataPanelExpanded ? null : (');
+    expect(app).toMatch(
+      /dataPanelExpanded \? null : \(\s*<div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-\[calc\(50%\+8px\)\]">\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}/u,
+    );
+  });
+
+  it('mounts both placements from one helper so their wiring cannot drift', () => {
+    expect(app).toContain('const renderRunDataPanel = (expanded: boolean) => (');
+    expect(app).toContain('expanded={expanded}');
+    expect(app).toContain('onToggleExpanded={() => setDataPanelExpanded((value) => !value)}');
+  });
+});
