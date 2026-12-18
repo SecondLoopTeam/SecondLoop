@@ -53,3 +53,41 @@ const LOCAL_PATH = /(?<![:/\w])\/(?:[\w.@+-]+\/)+[\w.@+-]+/g;
 function hideLocalPaths(message: string): string {
   return message.replace(LOCAL_PATH, '[本机路径]');
 }
+
+/**
+ * Whether an error points at model / image-provider configuration or connectivity.
+ *
+ * The card and drawer offer a "去检查模型设置" shortcut only for these; business failures
+ * (a missing output manifest, a step timing out) must not send the operator to credentials.
+ */
+const MODEL_CONFIG_PATTERNS: readonly RegExp[] = [
+  /fetch failed/,
+  /llm stream failed/,
+  /llm upstream responded/,
+  /image upstream responded/,
+  /econnrefused/,
+  /etimedout/,
+  /enotfound/,
+  /model returned an empty response/,
+  /unauthorized/,
+  /invalid api key/,
+  /api key/,
+  /base url/,
+  /连不上模型/,
+  /模型服务/,
+  /模型流式/,
+  /模型返回了空内容/,
+  /生图服务/,
+  /模型地址/,
+  /生图通道/,
+  /密钥/,
+  /凭据/,
+];
+
+export function errorLooksLikeModelConfig(message: string): boolean {
+  const raw = message.toLowerCase();
+  if (MODEL_CONFIG_PATTERNS.some((pattern) => pattern.test(raw))) return true;
+  const described = describeRunError(message).toLowerCase();
+  if (described === raw) return false;
+  return MODEL_CONFIG_PATTERNS.some((pattern) => pattern.test(described));
+}

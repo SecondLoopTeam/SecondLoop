@@ -257,6 +257,24 @@ describe('mutateDraft side effects', () => {
     expect(saved).toHaveLength(1);
   });
 
+  it('returns structured graphIssues on both dry-run and apply', async () => {
+    const { deps } = harness(3);
+    const mutations = [{ kind: 'setBlackboard' as const, entries: { topic: '冷萃咖啡液' } }];
+
+    const preview = await mutateDraft(deps, {
+      mutations,
+      baseRevision: 3,
+      dryRun: true,
+    });
+    const applied = await mutateDraft(deps, { mutations, baseRevision: 3 });
+
+    expect('graphIssues' in preview).toBe(true);
+    expect('graphIssues' in applied).toBe(true);
+    expect(Array.isArray(preview.graphIssues)).toBe(true);
+    expect(applied.graphIssues).toEqual(preview.graphIssues);
+    expect(preview.issues).toEqual(preview.graphIssues?.map((issue) => issue.message));
+  });
+
   it('writes the skill package once the draft is durably saved', async () => {
     const { deps, writeSkillPackage } = harness(3);
 

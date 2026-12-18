@@ -13,6 +13,7 @@ import type {
   ListRunsResponse,
   ListWorkflowsResponse,
   RunHistoryEntry,
+  RerunNodeResponse,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   NodeTraceResponse,
@@ -379,8 +380,8 @@ export function rerunNode(
   runId: string,
   nodeId: string,
   options: { scope: 'single' | 'downstream' },
-): Promise<void> {
-  return send(
+): Promise<RerunNodeResponse> {
+  return sendJson<RerunNodeResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/rerun`,
     'POST',
     options,

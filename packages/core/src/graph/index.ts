@@ -87,3 +87,13 @@ export {
 
 export type { TransformContext, TransformInput, TransformResult } from './transforms.js';
 export { TRANSFORM_CONFIG_KEYS, TransformError, runBuiltinTransform } from './transforms.js';
+
+export {
+  MEDIA_LABEL_ZH,
+  describeGraphIssue,
+  describeTypeDiagnostic,
+  formatLabel,
+  graphIssueCategoryLabel,
+} from './humanize.js';
+
+export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';

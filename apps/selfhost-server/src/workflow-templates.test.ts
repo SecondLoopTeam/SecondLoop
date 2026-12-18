@@ -117,6 +117,44 @@ describe('workflow-templates', () => {
     ).toBe(true);
   });
 
+  it('reports step/artifact counts and requirements for each template card', () => {
+    const templates = listTemplates(ALL);
+    const xhs = templates.find((template) => template.id === 'xhs-image-note');
+    expect(xhs).toMatchObject({
+      stepCount: 2,
+      artifactCount: 3,
+      requirements: {
+        roles: ['agent', 'fast_text', 'image'],
+        browser: false,
+        skills: ['xhs-note-writer', 'xhs-cover-maker'],
+      },
+    });
+
+    const brief = templates.find((template) => template.id === 'brief-to-card');
+    expect(brief).toMatchObject({
+      stepCount: 2,
+      artifactCount: 3,
+      requirements: {
+        roles: ['agent', 'image'],
+        browser: false,
+        skills: ['text-brief-writer', 'image-card-maker'],
+      },
+    });
+
+    const browserTemplates = listTemplates([
+      NOTE,
+      { ...COVER, allowedTools: ['browser_goto'] },
+      BRIEF,
+      CARD,
+    ]);
+    expect(
+      browserTemplates.find((template) => template.id === 'xhs-image-note')?.requirements.browser,
+    ).toBe(true);
+    expect(
+      browserTemplates.find((template) => template.id === 'brief-to-card')?.requirements.browser,
+    ).toBe(false);
+  });
+
   it('gives every skill output a deliverable artifact', () => {
     const graph = buildTemplateGraph('brief-to-card', 'g-test', ALL);
     const deliverables = graph.nodes.filter(

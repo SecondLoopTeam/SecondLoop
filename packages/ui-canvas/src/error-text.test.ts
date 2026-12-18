@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeRunError } from './error-text.js';
+import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 
 /**
  * The manifest path a real run leaks: the workdir root is absolute and machine-specific, so
@@ -119,5 +119,59 @@ describe('describeRunError', () => {
     expect(described).toContain('生图');
     expect(described).toContain('502');
     expect(described).not.toContain('image upstream responded');
+  });
+});
+
+
+describe('errorLooksLikeModelConfig', () => {
+  it.each([
+    'fetch failed',
+    'fetch failed: ECONNREFUSED 127.0.0.1:443',
+    'LLM stream failed: 500 upstream connect error',
+    'llm upstream responded 502: bad gateway',
+    'image upstream responded 500: internal error',
+    'connect ECONNREFUSED 127.0.0.1:443',
+    'getaddrinfo ETIMEDOUT',
+    'getaddrinfo ENOTFOUND api.example.com',
+    'model returned an empty response (0 completion tokens)',
+    '401 Unauthorized',
+    'invalid API KEY',
+    'API key is missing',
+    'please check Base URL',
+    '连不上模型，请检查网络',
+    '模型服务返回 500',
+    '生图服务暂时不可用',
+    '请检查模型地址',
+    '生图通道未配置',
+    '密钥无效',
+    '凭据缺失',
+  ])('recognizes model configuration error: %s', (message) => {
+    expect(errorLooksLikeModelConfig(message)).toBe(true);
+  });
+
+  it('recognizes the localized text produced by describeRunError', () => {
+    for (const raw of [
+      'fetch failed',
+      'LLM stream failed: 500 upstream connect error',
+      'llm upstream responded 500: failure',
+      'image upstream responded 502: bad gateway',
+      'model returned an empty response (0 completion tokens)',
+    ]) {
+      expect(errorLooksLikeModelConfig(describeRunError(raw)), raw).toBe(true);
+    }
+  });
+
+  it('does not misclassify ordinary business or timeout errors', () => {
+    for (const message of [
+      'cannot read output manifest: ENOENT: no such file or directory',
+      'exceeded 600s budget',
+      'node 28d0e3fb-b589-467f-b104-b87e19b3d7ab timed out',
+      'write failed: /a/b/c/output/manifest.json',
+      '这个节点运行超时，请重试',
+      '这个节点没有产出约定的产物文件，请重跑一次',
+      '',
+    ]) {
+      expect(errorLooksLikeModelConfig(message), message).toBe(false);
+    }
   });
 });
