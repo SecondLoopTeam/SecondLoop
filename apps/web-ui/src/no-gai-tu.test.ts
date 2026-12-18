@@ -14,6 +14,25 @@ import { describe, expect, it } from 'vitest';
  */
 const FORBIDDEN = '\u6539\u56fe';
 
+/**
+ * User-visible English engineering phrases that must not reach the shipped UI. They are
+ * matched as exact phrases (with the surrounding JSX/quote delimiters) so a comment or an
+ * identifier that merely mentions "Tidy Up" does not trip the guard — only a rendered string
+ * literal or JSX text does.
+ *
+ * Each phrase is spelled with the delimiters it must appear with: `>…<` for JSX text,
+ * `'…'`/`"…"` for a string literal. `Run #` is barred only as rendered text because the top
+ * bar's run badge was localized to `第 N 次`; `run-state.ts` no longer emits it.
+ */
+const FORBIDDEN_ENGLISH = [
+  '>Tidy Up<',
+  "'Tidy Up'",
+  '"Tidy Up"',
+  '>Run Replay<',
+  "'Run Replay'",
+  '>Run #<',
+];
+
 const ROOTS = [
   fileURLToPath(new URL('.', import.meta.url)),
   fileURLToPath(new URL('../../../packages/ui-canvas/src', import.meta.url)),
@@ -38,6 +57,25 @@ describe('the retired ambiguous phrase', () => {
       for (const file of walk(root)) {
         if (file.endsWith('no-gai-tu.test.ts')) continue;
         if (readFileSync(file, 'utf8').includes(FORBIDDEN)) offenders.push(file);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe('user-visible English engineering words', () => {
+  it('never appear as rendered text or string literals in the UI', () => {
+    // Only the two shipped source trees; the guard scans `.tsx` because that is where
+    // user-visible text is written. The guard file itself is excluded by name.
+    const offenders: string[] = [];
+    for (const root of [ROOTS[0]!, ROOTS[1]!]) {
+      for (const file of walk(root)) {
+        if (!file.endsWith('.tsx')) continue;
+        if (file.endsWith('no-gai-tu.test.ts')) continue;
+        const source = readFileSync(file, 'utf8');
+        for (const phrase of FORBIDDEN_ENGLISH) {
+          if (source.includes(phrase)) offenders.push(`${file} :: ${phrase}`);
+        }
       }
     }
     expect(offenders).toEqual([]);
