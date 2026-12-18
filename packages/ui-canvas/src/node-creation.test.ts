@@ -8,6 +8,8 @@ import {
   directionFromSourceNodeType,
   dropNodePosition,
   filterSkills,
+  groupSkillsForArtifact,
+  orderMediaForStep,
   rankSkillsForArtifact,
 } from './node-creation.js';
 
@@ -172,5 +174,63 @@ describe('buildArtifactFromStep', () => {
       const connect = buildArtifactFromStep(step('s'), media, `a-${media}`)[1]!;
       expect(connect.kind).toBe('connect');
     }
+  });
+});
+
+describe('groupSkillsForArtifact', () => {
+  const upstream = { media: 'markdown', cardinality: 'single' } as const;
+
+  it('splits skills into compatible / needs-tweak / others by type state', () => {
+    // Media is compared by identity, so a warning only comes from the second layer: a
+    // matching markdown port that requires a field this upstream never declared. A text
+    // input is a different media and is therefore incompatible, not a near miss.
+    const compatible = skill('md-in', { inputs: [port('source', 'markdown')] });
+    const needsTweak = skill('md-field-missing', {
+      inputs: [
+        {
+          slot: 'source',
+          label: 'source',
+          required: true,
+          dataType: {
+            media: 'markdown',
+            cardinality: 'single',
+            requiredFields: { summary: 'string' },
+          },
+        },
+      ],
+    });
+    const incompatible = skill('img-in', { inputs: [port('source', 'image')] });
+
+    const groups = groupSkillsForArtifact(upstream, [incompatible, needsTweak, compatible]);
+
+    expect(groups.compatible.map((entry) => entry.skill.skillId)).toEqual(['md-in']);
+    expect(groups.needsTweak.map((entry) => entry.skill.skillId)).toEqual(['md-field-missing']);
+    expect(groups.others.map((entry) => entry.skill.skillId)).toEqual(['img-in']);
+    expect(groups.compatible[0]!.state).toBe('valid');
+    expect(groups.needsTweak[0]!.state).toBe('warning');
+    expect(groups.others[0]!.state).toBe('incompatible');
+  });
+
+  it('drops a skill with no input or output port from every group', () => {
+    const pure = skill('pure', { inputs: [] });
+    const groups = groupSkillsForArtifact(upstream, [pure, skill('ok')]);
+    const all = [...groups.compatible, ...groups.needsTweak, ...groups.others];
+    expect(all.map((entry) => entry.skill.skillId)).toEqual(['ok']);
+    expect(all.some((entry) => entry.skill.skillId === 'pure')).toBe(false);
+  });
+});
+
+describe('orderMediaForStep', () => {
+  it('lifts the step output media to the front, keeping the rest in order', () => {
+    expect(orderMediaForStep('image')).toEqual([
+      'image',
+      ...MEDIA_OPTIONS.filter((media) => media !== 'image'),
+    ]);
+    expect(orderMediaForStep('image')[0]).toBe('image');
+    expect(orderMediaForStep('image')).toHaveLength(MEDIA_OPTIONS.length);
+  });
+
+  it('returns the design order untouched when there is no step output', () => {
+    expect(orderMediaForStep(null)).toEqual(MEDIA_OPTIONS);
   });
 });
