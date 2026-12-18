@@ -23,6 +23,7 @@ import {
   canPublish,
   configFields,
   describeRunError,
+  errorLooksLikeModelConfig,
   formatBytes,
   parseConfigValue,
   stepSource,
@@ -41,6 +42,7 @@ import {
   STEP_STATUS_LABEL,
   TRANSFORM_OPS,
   TRANSFORM_OP_LABEL,
+  artifactFailureMessage,
   attachmentName,
   buildTraceTimeline,
   consumerStepsOf,
@@ -96,6 +98,8 @@ export interface NodeDetailDrawerProps {
   onConverse(instruction: string, mode: 'design' | 'runtime'): void;
   onOpenReview(nodeId: string): void;
   onOpenLogin(nodeId: string): void;
+  /** Direct shortcut to the model / provider settings dialog, when the shell offers one. */
+  onOpenSettings?(): void;
   onCreateProfile(): void;
   onRerun(nodeId: string, scope: 'single' | 'downstream'): void;
   onSteer(nodeId: string, instruction: string): void;
@@ -149,7 +153,7 @@ function CloseButton(props: { onClose(): void }) {
   );
 }
 
-function Badge(props: { children: React.ReactNode; tone?: 'accent' | 'neutral' | 'success' | 'warning' }) {
+function Badge(props: { children: React.ReactNode; tone?: 'accent' | 'neutral' | 'success' | 'warning' | 'danger' }) {
   const tone = props.tone ?? 'neutral';
   const cls =
     tone === 'accent'
@@ -158,7 +162,9 @@ function Badge(props: { children: React.ReactNode; tone?: 'accent' | 'neutral' |
         ? 'bg-success-soft text-success-ink'
         : tone === 'warning'
           ? 'bg-warning-soft text-warning-ink'
-          : 'bg-surface-sunken text-text-secondary';
+          : tone === 'danger'
+            ? 'bg-danger-soft text-danger-ink'
+            : 'bg-surface-sunken text-text-secondary';
   return (
     <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${cls}`}>
       {props.children}
@@ -519,18 +525,37 @@ function StepOverview(
       ) : null}
 
       {status === 'failed' ? (
-        <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md">
+        <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md" data-step-failure="true">
           <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
             {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
           </p>
-          <button
-            type="button"
-            className={`${PRIMARY_BTN} w-full`}
-            disabled={!props.runAvailable}
-            onClick={() => props.onRerun(node.id, 'single')}
-          >
-            重试此步骤
-          </button>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={`${PRIMARY_BTN} flex-1`}
+              disabled={!props.runAvailable}
+              onClick={() => props.onRerun(node.id, 'single')}
+            >
+              仅重试此步
+            </button>
+            <button
+              type="button"
+              className={`${SECONDARY_BTN} flex-1`}
+              disabled={!props.runAvailable}
+              onClick={() => props.onRerun(node.id, 'downstream')}
+            >
+              重跑下游
+            </button>
+          </div>
+          {props.runNodeError !== undefined && errorLooksLikeModelConfig(props.runNodeError) ? (
+            <button
+              type="button"
+              className={`${SECONDARY_BTN} w-full`}
+              onClick={() => props.onOpenSettings?.()}
+            >
+              去检查模型设置
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -883,23 +908,79 @@ function profileStatusLabel(status: string): string {
   return '未连接';
 }
 
+const ACTIVE_RUN_STATUSES: readonly RunView['status'][] = [
+  'queued',
+  'running',
+  'waiting_approval',
+];
+
 function ConverseBlock(props: NodeDetailDrawerProps & { node: StepNode }) {
   const { node } = props;
   const [instruction, setInstruction] = useState('');
+  const [mode, setMode] = useState<'design' | 'runtime'>('design');
+  const runActive = props.run !== null && ACTIVE_RUN_STATUSES.includes(props.run.status);
+  const activeMode: 'design' | 'runtime' = runActive ? mode : 'design';
+  const placeholder =
+    activeMode === 'runtime'
+      ? '描述本次运行想怎么调整这一步…'
+      : '描述你想如何修改这一步…';
   const send = (): void => {
     const text = instruction.trim();
     if (text === '' || props.busy === true) return;
-    props.onConverse(text, 'design');
+    props.onConverse(text, activeMode);
     setInstruction('');
   };
   return (
     <section className="space-y-1.5 border-t border-border/60 pt-space-md">
       <label className="block font-label-md text-label-md text-text-primary">让助手微调此步骤</label>
+      <div
+        role="group"
+        aria-label="微调范围"
+        data-converse-mode="true"
+        className="grid grid-cols-2 rounded-lg border border-border bg-surface-sunken p-0.5"
+      >
+        <button
+          type="button"
+          aria-pressed={activeMode === 'design'}
+          data-converse-mode-button="design"
+          onClick={() => setMode('design')}
+          className={
+            activeMode === 'design'
+              ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
+              : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary'
+          }
+        >
+          改流程模板
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeMode === 'runtime'}
+          aria-disabled={!runActive}
+          disabled={!runActive}
+          data-converse-mode-button="runtime"
+          onClick={() => {
+            if (runActive) setMode('runtime');
+          }}
+          className={
+            activeMode === 'runtime'
+              ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
+              : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-text-secondary'
+          }
+        >
+          只改本次结果
+        </button>
+      </div>
+      {runActive ? null : (
+        <p className="font-label-sm text-label-sm text-text-muted" data-converse-runtime-hint="true">
+          当前没有正在进行的运行，启动运行后可只改本次结果
+        </p>
+      )}
       <textarea
         rows={2}
         value={instruction}
         onChange={(event) => setInstruction(event.target.value)}
-        placeholder="描述你想如何修改这一步…"
+        placeholder={placeholder}
+        data-converse-input="true"
         className={TEXTAREA_CLASS}
       />
       {props.error === undefined || props.error === null ? null : (
@@ -1039,6 +1120,7 @@ function TimelineView(props: {
 function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   const { node, graph, run, previews, previewErrors, onLoadPreview } = props;
   const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
+  const failure = artifactFailureMessage(graph, node.id, run);
   const preview = previews[node.id];
   const previewError = previewErrors[node.id];
   // Text / markdown / JSON artifacts have no `artifactUrl` (only binary media do), so the
@@ -1124,6 +1206,12 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           <CloseButton onClose={props.onClose} />
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          {runNode?.state === 'failed' ? (
+            <Badge tone="danger">
+              <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+              运行失败
+            </Badge>
+          ) : null}
           {node.requiresApproval === true ? (
             <Badge tone="warning">
               <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
@@ -1142,6 +1230,40 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
       </div>
 
       <div className="min-h-0 flex-1 space-y-space-md overflow-y-auto px-space-lg py-space-md">
+        {failure === null ? null : (
+          <section
+            data-artifact-failure="true"
+            className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md"
+          >
+            <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">{failure.message}</p>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className={`${PRIMARY_BTN} flex-1`}
+                onClick={() => props.onRerun(node.id, 'single')}
+              >
+                仅重试此步
+              </button>
+              <button
+                type="button"
+                className={`${SECONDARY_BTN} flex-1`}
+                onClick={() => props.onRerun(node.id, 'downstream')}
+              >
+                重跑下游
+              </button>
+            </div>
+            {failure.modelConfig ? (
+              <button
+                type="button"
+                className={`${SECONDARY_BTN} w-full`}
+                onClick={() => props.onOpenSettings?.()}
+              >
+                去检查模型设置
+              </button>
+            ) : null}
+          </section>
+        )}
+
         {producer === undefined ? null : (
           <div className="flex items-center justify-between rounded-lg border border-border/60 bg-surface px-space-md py-2">
             <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
