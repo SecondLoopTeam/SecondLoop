@@ -52,7 +52,7 @@ export function PreviewingNotice(props: PreviewingNoticeProps) {
       data-previewing-notice="true"
       className={`flex items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/40 px-space-md py-1.5 ${props.className ?? ''}`}
     >
-      <Icon name="progress_activity" size={15} className="shrink-0 animate-spin text-accent" />
+      <Icon name="progress_activity" size={15} className="shrink-0 animate-spin text-accent motion-reduce:animate-none" />
       <span className="font-body-sm text-body-sm text-accent-ink">正在模拟检查改动…</span>
     </div>
   );
@@ -70,10 +70,14 @@ export interface PreviewPendingBannerProps {
  * that a preview is waiting for a decision, and the other that a run froze an older draft.
  */
 export function PreviewPendingBanner(props: PreviewPendingBannerProps) {
+  const hasActiveRun = props.onReturnToActiveRun !== undefined;
   const returnLabel =
     props.activeRunLabel === undefined || props.activeRunLabel.trim() === ''
       ? '切回进行中的运行'
       : `切回进行中的运行（${props.activeRunLabel}）`;
+  const message = hasActiveRun
+    ? 'AI 改动预检完成 · 尚未应用（不影响正在进行的运行）'
+    : 'AI 改动预检完成 · 尚未应用';
   return (
     <div
       data-preview-pending-banner="true"
@@ -81,9 +85,7 @@ export function PreviewPendingBanner(props: PreviewPendingBannerProps) {
     >
       <div className="flex min-w-0 items-center gap-2">
         <Icon name="info" size={15} className="shrink-0 text-accent" />
-        <span className="font-body-sm text-body-sm text-accent-ink">
-          AI 改动预检完成 · 尚未应用（不影响正在进行的运行）
-        </span>
+        <span className="font-body-sm text-body-sm text-accent-ink">{message}</span>
       </div>
       {props.onReturnToActiveRun === undefined ? null : (
         <button

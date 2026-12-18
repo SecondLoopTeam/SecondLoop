@@ -274,17 +274,18 @@ describe('PreviewingNotice', () => {
     expect(markup).toContain('role="status"');
     expect(markup).toContain('aria-live="polite"');
     expect(markup).toContain('animate-spin');
+    expect(markup).toContain('motion-reduce:animate-none');
     expect(textOf(markup)).toContain('正在模拟检查改动…');
   });
 });
 
 describe('PreviewPendingBanner', () => {
-  it('renders the unapplied status without a button when no handler is given', () => {
+  it('renders the unapplied status without the active-run clause or button when no handler is given', () => {
     const markup = renderToStaticMarkup(<PreviewPendingBanner />);
-    expect(textOf(markup)).toContain(
-      'AI 改动预检完成 · 尚未应用（不影响正在进行的运行）',
-    );
-    expect(textOf(markup)).not.toContain('切回进行中的运行');
+    const text = textOf(markup);
+    expect(text).toContain('AI 改动预检完成 · 尚未应用');
+    expect(text).not.toContain('不影响正在进行的运行');
+    expect(text).not.toContain('切回进行中的运行');
   });
 
   it('offers the return shortcut with the active run label and invokes it', async () => {
@@ -294,6 +295,9 @@ describe('PreviewPendingBanner', () => {
         activeRunLabel="第 3 次运行"
         onReturnToActiveRun={onReturnToActiveRun}
       />,
+    );
+    expect(textOf(container.innerHTML)).toContain(
+      'AI 改动预检完成 · 尚未应用（不影响正在进行的运行）',
     );
     const button = Array.from(container.querySelectorAll('button')).find((candidate) =>
       (candidate.textContent ?? '').includes('切回进行中的运行'),
