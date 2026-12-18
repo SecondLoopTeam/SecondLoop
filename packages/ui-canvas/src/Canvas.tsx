@@ -135,6 +135,12 @@ export interface CanvasProps extends CanvasActions {
   /** Called when the operator clicks a selected edge's 断开连线 button. Optional. */
   onDisconnectEdge?(edgeId: string): void;
   /**
+   * Called whenever the edge selection changes (an edge is clicked, or cleared by a pane or
+   * node click). Lets the shell mirror the selection so a global ⌫ can break the connection
+   * through the same undoable mutation instead of React Flow's local delete (F2).
+   */
+  onEdgeSelectionChange?(edgeId: string | null): void;
+  /**
    * A one-shot request to open the in-place rename editor on a node, keyed by `nonce` so a
    * repeated poll with the same request cannot keep re-opening it.
    */
@@ -195,6 +201,7 @@ function CanvasSurface(props: CanvasProps) {
     onRejectConnection,
     onNodeAction,
     onDisconnectEdge,
+    onEdgeSelectionChange,
     renameRequest,
   } = props;
 
@@ -591,6 +598,7 @@ function CanvasSurface(props: CanvasProps) {
   const handleEdgeClick = useCallback(
     (_event: ReactMouseEvent, edge: FlowEdge) => {
       setSelectedEdgeId(edge.id);
+      onEdgeSelectionChange?.(edge.id);
       setContextMenu(null);
       setEdges((current) =>
         current.map((candidate) =>
@@ -602,19 +610,36 @@ function CanvasSurface(props: CanvasProps) {
         ),
       );
     },
-    [setEdges],
+    [setEdges, onEdgeSelectionChange],
   );
 
   const handlePaneClick = useCallback(() => {
     onSelectNode(null);
     setSelectedEdgeId(null);
+    onEdgeSelectionChange?.(null);
     setContextMenu(null);
     setEdges((current) =>
       current.some((edge) => edge.selected === true)
         ? current.map((edge) => (edge.selected === true ? { ...edge, selected: false } : edge))
         : current,
     );
-  }, [onSelectNode, setEdges]);
+  }, [onSelectNode, setEdges, onEdgeSelectionChange]);
+
+  const handleNodeClick = useCallback(
+    (_event: ReactMouseEvent, node: FlowNode) => {
+      onSelectNode(node.id);
+      // Selecting a node drops any edge selection: React Flow still draws the edge as
+      // selected otherwise, and Delete would have two candidate targets.
+      setSelectedEdgeId(null);
+      onEdgeSelectionChange?.(null);
+      setEdges((current) =>
+        current.some((edge) => edge.selected === true)
+          ? current.map((edge) => (edge.selected === true ? { ...edge, selected: false } : edge))
+          : current,
+      );
+    },
+    [onSelectNode, setEdges, onEdgeSelectionChange],
+  );
 
   const handleNodeContextMenu = useCallback(
     (event: ReactMouseEvent, node: FlowNode) => {
@@ -721,7 +746,7 @@ function CanvasSurface(props: CanvasProps) {
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeDragStop={handleDragStop}
-        onNodeClick={(_event, node) => onSelectNode(node.id)}
+        onNodeClick={handleNodeClick}
         onPaneClick={handlePaneClick}
         onEdgeClick={handleEdgeClick}
         onNodeContextMenu={handleNodeContextMenu}
@@ -730,6 +755,9 @@ function CanvasSurface(props: CanvasProps) {
         onConnectStart={handleConnectStart}
         onConnectEnd={handleConnectEnd}
         isValidConnection={isValidConnection}
+        // Deletion always goes through the global shortcut → server mutation, so it stays
+        // undoable. React Flow's own Backspace-driven local delete would bypass that (F2).
+        deleteKeyCode={null}
         snapToGrid
         snapGrid={SNAP_GRID}
         connectionRadius={CONNECTION_RADIUS}

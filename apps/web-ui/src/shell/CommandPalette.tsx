@@ -60,6 +60,12 @@ function PaletteDialog(props: CommandPaletteProps): ReactElement {
   const execute = (id: string) => props.onExecute(id);
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    // IME composition guard: while a Chinese input method is composing, the Enter that
+    // confirms the candidate list must not also execute the highlighted command (which
+    // could be 「运行整图」). `isComposing` plus the legacy keyCode 229 cover both paths (F5).
+    if (event.nativeEvent.isComposing || (event.nativeEvent as KeyboardEvent).keyCode === 229) {
+      return;
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setActiveIndex((index) => (flat.length === 0 ? 0 : Math.min(index + 1, flat.length - 1)));

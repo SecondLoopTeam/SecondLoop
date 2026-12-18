@@ -267,6 +267,8 @@ export function App() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  /** The selected connection, kept in sync from the canvas so ⌫ can break it (F3). */
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   /** Which tab a freshly mounted node drawer should open on; `null` means its default. */
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
   /**
@@ -315,6 +317,12 @@ export function App() {
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const lastStartAtRef = useRef(0);
+  /**
+   * In-flight lock for `applyMutationsDirect`. A second gesture arriving while the first
+   * write is still on the wire would carry the same `preview.revision` and collide on a 409;
+   * dropping it keeps structural edits serialised (F1).
+   */
+  const directApplyingRef = useRef(false);
   /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
   const [toast, setToast] = useState<string | null>(null);
   /** Whether the bottom run-data panel is expanded. */
@@ -1047,8 +1055,13 @@ export function App() {
    */
   const applyMutationsDirect = useCallback(
     async (mutations: GraphMutation[], label: string): Promise<void> => {
-      dispatch({ type: 'applyStarted' });
+      // Serialise structural gestures: overlapping writes carry the same `preview.revision`
+      // and the second would race the first into a self-inflicted 409. A dropped gesture is
+      // preferable to a stuck `applying` state.
+      if (directApplyingRef.current) return;
+      directApplyingRef.current = true;
       try {
+        dispatch({ type: 'applyStarted' });
         const result = await mutateWorkbench({
           mutations,
           baseRevision: preview.revision,
@@ -1061,7 +1074,12 @@ export function App() {
           await reloadAfterConflict();
           return;
         }
+        // A real error must clear `preview.status` off `'applying'`, or every busy/disabled
+        // panel (`EdgeWarningPanel`, `WorkflowAgentPanel`) stays latched shut.
+        dispatch({ type: 'applyFailed', error: messageOf(cause) });
         reportError(cause);
+      } finally {
+        directApplyingRef.current = false;
       }
     },
     [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
@@ -1216,47 +1234,56 @@ export function App() {
    */
   const handleReplay = useCallback(async () => {
     if (run === null || graph === null) return;
-    // Entry artifacts are the ones nothing produces: an artifact with no `step_to_artifact`
-    // incoming edge. Same derivation the server uses when no `startNodeIds` are named.
-    const entryIds = new Set(
-      graph.nodes
-        .filter((node) => node.nodeType === 'artifact')
-        .filter(
-          (node) =>
-            !graph.edges.some(
-              (edge) => edge.target === node.id && edge.direction === 'step_to_artifact',
-            ),
-        )
-        .map((node) => node.id),
-    );
-    const entryInputs: Record<string, SourceInput> = {};
-    let ignored = 0;
-    for (const node of run.nodes) {
-      if (node.entrySourceInput === undefined) continue;
-      if (entryIds.has(node.nodeId)) entryInputs[node.nodeId] = node.entrySourceInput;
-      else ignored += 1;
-    }
-    if (Object.keys(entryInputs).length === 0) {
-      setToast('这次运行没有可复用的入口输入');
-      return;
-    }
-    setStarting(true);
-    setShellError(null);
+    // Reentrancy guard: `starting` is state and flips a frame late, so a burst of clicks on
+    // 「用这次的输入再跑一遍」 would each slip past it and fire several `startRun` calls. The
+    // ref holds the lock across the whole async start (F6).
+    if (startingRef.current) return;
+    startingRef.current = true;
     try {
-      const started = await startRun({
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
-        entryInputs,
-      });
-      setSelectedRunId(started.runId);
-      const graphId = activeGraphIdRef.current;
-      setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
-      if (ignored > 0) {
-        setToast('部分历史输入因流程已调整未带入，已按当前流程启动新运行');
+      // Entry artifacts are the ones nothing produces: an artifact with no `step_to_artifact`
+      // incoming edge. Same derivation the server uses when no `startNodeIds` are named.
+      const entryIds = new Set(
+        graph.nodes
+          .filter((node) => node.nodeType === 'artifact')
+          .filter(
+            (node) =>
+              !graph.edges.some(
+                (edge) => edge.target === node.id && edge.direction === 'step_to_artifact',
+              ),
+          )
+          .map((node) => node.id),
+      );
+      const entryInputs: Record<string, SourceInput> = {};
+      let ignored = 0;
+      for (const node of run.nodes) {
+        if (node.entrySourceInput === undefined) continue;
+        if (entryIds.has(node.nodeId)) entryInputs[node.nodeId] = node.entrySourceInput;
+        else ignored += 1;
       }
-    } catch (cause) {
-      reportError(cause);
+      if (Object.keys(entryInputs).length === 0) {
+        setToast('这次运行没有可复用的入口输入');
+        return;
+      }
+      setStarting(true);
+      setShellError(null);
+      try {
+        const started = await startRun({
+          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          entryInputs,
+        });
+        setSelectedRunId(started.runId);
+        const graphId = activeGraphIdRef.current;
+        setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+        if (ignored > 0) {
+          setToast('部分历史输入因流程已调整未带入，已按当前流程启动新运行');
+        }
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setStarting(false);
+      }
     } finally {
-      setStarting(false);
+      startingRef.current = false;
     }
   }, [run, graph, reportError]);
 
@@ -1702,6 +1729,7 @@ export function App() {
       chooseGraphId(graphId);
       setSelectedRunId(null);
       setSelectedNodeId(null);
+      setSelectedEdgeId(null);
       setDrawerTab(null);
       try {
         // Reset the preview machine to the freshly loaded draft. Without this, switching to
@@ -1721,6 +1749,7 @@ export function App() {
       setShellError(null);
       setSelectedRunId(null);
       setSelectedNodeId(null);
+      setSelectedEdgeId(null);
       setDrawerTab(null);
     },
     [],
@@ -2667,13 +2696,28 @@ export function App() {
         if (selectedNodeId !== null) handleNodeAction({ kind: 'copy', nodeId: selectedNodeId });
       },
       onDeleteSelected: () => {
+        // A selected connection wins over a selected node: the canvas syncs `selectedEdgeId`
+        // up, and deleting the edge must go through the same server mutation so it stays
+        // undoable (F3).
+        if (selectedEdgeId !== null) {
+          handleDisconnectEdge(selectedEdgeId);
+          setSelectedEdgeId(null);
+          return;
+        }
         if (selectedNodeId !== null) handleNodeAction({ kind: 'delete', nodeId: selectedNodeId });
       },
     },
     {
       enabled: graph !== null,
       paletteOpen,
-      modalOpen: settingsOpen || preflight !== null || reviewNodeId !== null,
+      // Every centred modal / dimming overlay owns the keyboard, Cmd+K included; otherwise
+      // Delete/Backspace would edit the canvas behind it (F4).
+      modalOpen:
+        settingsOpen ||
+        preflight !== null ||
+        reviewNodeId !== null ||
+        deliverablesOpen ||
+        loginDrawer !== null,
     },
   );
 
@@ -3026,6 +3070,8 @@ export function App() {
                 skills={skillOptions(skills)}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
+                  // Selecting a node clears any connection selection: one gesture, one target.
+                  setSelectedEdgeId(null);
                   setDrawerTab(null);
                   // A single-node notice belongs to the node it was produced for.
                   setAgentNotice(null);
@@ -3065,6 +3111,12 @@ export function App() {
                 focusRequest={focusRequest ?? undefined}
                 onNodeAction={handleNodeAction}
                 onDisconnectEdge={handleDisconnectEdge}
+                onEdgeSelectionChange={(edgeId) => {
+                  // Selected connection is mirrored up; picking one drops the node selection
+                  // so Delete has a single, unambiguous target (F2/F3).
+                  setSelectedEdgeId(edgeId);
+                  if (edgeId !== null) setSelectedNodeId(null);
+                }}
                 onRejectConnection={(message) => setToast(message)}
                 renameRequest={renameRequest ?? undefined}
                 onError={(error) => {

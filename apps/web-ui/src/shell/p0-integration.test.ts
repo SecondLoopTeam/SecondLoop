@@ -15,6 +15,7 @@ function read(relative: string): string {
 }
 
 const app = read('../App.tsx');
+const canvas = read('../../../../packages/ui-canvas/src/Canvas.tsx');
 const settingsDialog = read('./SettingsDialog.tsx');
 const profilesTab = read('./BrowserProfilesTab.tsx');
 const agentShared = read('./workflow-agent-shared.ts');
@@ -218,9 +219,79 @@ describe('AI change preview wiring (module B)', () => {
   });
 });
 
+describe('canvas deletion and edge-selection wiring (F2)', () => {
+  it('disables React Flow local deletion so server mutations stay the only path', () => {
+    expect(canvas).toContain('deleteKeyCode={null}');
+  });
+
+  it('reports edge-selection changes up on select, pane clear and node select', () => {
+    expect(canvas).toContain('onEdgeSelectionChange?(edgeId: string | null): void;');
+    expect(canvas).toContain('onEdgeSelectionChange?.(edge.id)');
+    expect(canvas).toContain('onEdgeSelectionChange?.(null)');
+    expect(canvas).toMatch(
+      /const handleNodeClick = useCallback\([\s\S]*?onEdgeSelectionChange\?\.\(null\)/u,
+    );
+  });
+});
+
 describe('drawer and settings shortcuts', () => {
   it('hands the drawer a settings shortcut and keeps runtime converse on the selected run', () => {
     expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onOpenSettings=\{\(\) => openSettings\('models'\)\}/u);
     expect(app).toMatch(/mode === 'runtime' && selectedRunId !== null[\s\S]*?mode: 'runtime', runId: selectedRunId/u);
+  });
+});
+
+describe('WP-FIX2 interaction/state wiring (F1, F3, F4, F6)', () => {
+  it('restores preview state and serialises applyMutationsDirect (F1)', () => {
+    const body = app.slice(
+      app.indexOf('const applyMutationsDirect = useCallback('),
+      app.indexOf('const handleUndo = useCallback('),
+    );
+    expect(body.length).toBeGreaterThan(0);
+    // A real (non-409) error flips the machine off `applying`, or panels stay latched busy.
+    expect(body).toContain("dispatch({ type: 'applyFailed', error: messageOf(cause) })");
+    // An in-flight lock drops a second overlapping gesture instead of racing the revision.
+    expect(body).toContain('if (directApplyingRef.current) return;');
+    expect(body).toContain('directApplyingRef.current = true;');
+    expect(body).toContain('directApplyingRef.current = false;');
+    expect(app).toContain('const directApplyingRef = useRef(false);');
+  });
+
+  it('deletes a selected edge through the server mutation path (F3)', () => {
+    expect(app).toContain('const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);');
+    expect(app).toContain('onEdgeSelectionChange={(edgeId) => {');
+    const deleteBody = app.slice(
+      app.indexOf('onDeleteSelected: () => {'),
+      app.indexOf('enabled: graph !== null,'),
+    );
+    expect(deleteBody).toContain('if (selectedEdgeId !== null) {');
+    expect(deleteBody).toContain('handleDisconnectEdge(selectedEdgeId);');
+    expect(deleteBody).toContain('setSelectedEdgeId(null);');
+    expect(deleteBody).toContain("handleNodeAction({ kind: 'delete', nodeId: selectedNodeId })");
+    // Selecting a node clears any edge selection so Delete has one target.
+    expect(app).toMatch(/onSelectNode=\{\(nodeId\) => \{[\s\S]*?setSelectedEdgeId\(null\)/u);
+  });
+
+  it('lets every centred modal/overlay own the keyboard (F4)', () => {
+    const stateBody = app.slice(
+      app.indexOf('modalOpen:'),
+      app.indexOf('if (workbench.loading)'),
+    );
+    expect(stateBody).toContain('settingsOpen');
+    expect(stateBody).toContain('preflight !== null');
+    expect(stateBody).toContain('reviewNodeId !== null');
+    expect(stateBody).toContain('deliverablesOpen');
+    expect(stateBody).toContain('loginDrawer !== null');
+  });
+
+  it('guards handleReplay against re-entrant starts (F6)', () => {
+    const replayBody = app.slice(
+      app.indexOf('const handleReplay = useCallback('),
+      app.indexOf('const handlePreflightAction = useCallback('),
+    );
+    expect(replayBody.length).toBeGreaterThan(0);
+    expect(replayBody).toContain('if (startingRef.current) return;');
+    expect(replayBody).toContain('startingRef.current = true;');
+    expect(replayBody).toContain('startingRef.current = false;');
   });
 });

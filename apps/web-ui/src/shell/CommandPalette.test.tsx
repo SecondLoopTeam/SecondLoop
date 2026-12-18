@@ -104,4 +104,39 @@ describe('CommandPalette', () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('refuses Enter while an IME composition is active (F5)', async () => {
+    const onExecute = vi.fn();
+    const container = await mount(
+      <CommandPalette open commands={COMMANDS} onClose={() => undefined} onExecute={onExecute} />,
+    );
+
+    const input = container.querySelector('input');
+    await act(async () => {
+      // The candidate list's confirm Enter arrives mid-composition; it must not run the
+      // highlighted command (which could be 运行整图).
+      input?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }),
+      );
+    });
+
+    expect(onExecute).not.toHaveBeenCalled();
+  });
+
+  it('refuses the legacy keyCode 229 Enter from an IME (F5)', async () => {
+    const onExecute = vi.fn();
+    const container = await mount(
+      <CommandPalette open commands={COMMANDS} onClose={() => undefined} onExecute={onExecute} />,
+    );
+
+    const input = container.querySelector('input');
+    const composing = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+    // Browsers that predate `isComposing` report 229 for a composition Enter.
+    Object.defineProperty(composing, 'keyCode', { value: 229 });
+    await act(async () => {
+      input?.dispatchEvent(composing);
+    });
+
+    expect(onExecute).not.toHaveBeenCalled();
+  });
 });
