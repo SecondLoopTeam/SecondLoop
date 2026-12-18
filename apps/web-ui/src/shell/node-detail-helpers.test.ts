@@ -171,6 +171,18 @@ describe('buildTraceTimeline', () => {
     expect(timeline[0]?.detail).toBe('连不上模型服务，请检查设置里的 Base URL 与网络');
     expect(timeline[0]?.detail).not.toBe('fetch failed');
   });
+
+  it('keeps a Chinese checkpoint reason but replaces an English enum with a Chinese fallback', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'checkpoint_waiting', { checkpointKind: 'browser_login', reason: 'browser_login_required' }),
+      event(2, 'checkpoint_waiting', { reason: '请在弹出的窗口完成登录' }),
+    ]);
+    expect(timeline[0]?.title).toBe('等待人工登录');
+    expect(timeline[0]?.detail).toBe('需要人工处理，请按提示完成确认');
+    expect(timeline[0]?.detail).not.toContain('browser_login_required');
+    expect(timeline[1]?.title).toBe('等待人工确认');
+    expect(timeline[1]?.detail).toBe('请在弹出的窗口完成登录');
+  });
 });
 
 describe('artifactFailureMessage', () => {

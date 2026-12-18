@@ -313,10 +313,18 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       case 'checkpoint_waiting': {
         const login = payload['checkpointKind'] === 'browser_login';
         const reason = readString(payload, ['reason']);
+        // A raw enum reason would leak an English token into the timeline; only a reason
+        // that already reads as Chinese is shown verbatim.
+        const detail =
+          reason === undefined
+            ? undefined
+            : /[\u4e00-\u9fff]/u.test(reason)
+              ? reason
+              : '需要人工处理，请按提示完成确认';
         entries.push({
           seq: event.seq,
           title: login ? '等待人工登录' : '等待人工确认',
-          ...(reason === undefined ? {} : { detail: reason }),
+          ...(detail === undefined ? {} : { detail }),
           tone: 'wait',
         });
         break;
