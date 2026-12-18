@@ -209,14 +209,62 @@ describe('listRunHistory runNumber', () => {
       ]);
     });
   });
+
+  /**
+   * Two runs inserted inside the same microsecond have no timestamp order at all.
+   *
+   * `created_at` alone left Postgres free to return them either way, so a page boundary could
+   * repeat one run and drop the other — and the same-microsecond pair's `#N` could contradict
+   * its position in the list. The `id` tie-breaker (descending, pairing with `runNumberFor`'s
+   * ascending one) fixes the order.
+   */
+  it('orders runs that share a created_at by id, so paging neither repeats nor skips', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, { id: 'r-1', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:01.000000Z' });
+      // Same microsecond, distinctly different ids: the only thing that can order them.
+      await insertRun(sqlClient, { id: 'r-2', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:05.000000Z' });
+      await insertRun(sqlClient, { id: 'r-3', workspaceId: 'ws-1', graphId: 'graph-1', status: 'succeeded', createdAt: '2026-01-01T00:00:05.000000Z' });
+
+      const deps = historyDeps(db);
+
+      const firstPage = await listRunHistory(deps, { graphId: 'graph-1', limit: '2' });
+      expect(firstPage.runs.map((entry) => [entry.runId, entry.runNumber])).toEqual([
+        ['r-3', 3],
+        ['r-2', 2],
+      ]);
+      expect(firstPage.nextCursor).toBe('2');
+
+      const secondPage = await listRunHistory(deps, {
+        graphId: 'graph-1',
+        cursor: firstPage.nextCursor,
+        limit: '2',
+      });
+      expect(secondPage.runs.map((entry) => [entry.runId, entry.runNumber])).toEqual([
+        ['r-1', 1],
+      ]);
+
+      // No run is repeated across the pages and none is missing: the union is the whole set,
+      // each run exactly once, in the order the unfiltered list gives.
+      const paged = [...firstPage.runs, ...secondPage.runs].map((entry) => entry.runId);
+      const whole = await listRunHistory(deps, { graphId: 'graph-1', limit: '10' });
+      expect(paged).toEqual(whole.runs.map((entry) => entry.runId));
+      expect(new Set(paged).size).toBe(paged.length);
+      expect(whole.runs.map((entry) => entry.runNumber)).toEqual([3, 2, 1]);
+    });
+  });
 });
 
 /**
- * The history status must be the derived run status, not the stored column.
+ * The history status must be the derived run status, not the stored column — and it must be
+ * derived the way the detail view derives it.
  *
  * A run parked on a checkpoint keeps its inserted `queued` in `runs.status` (the column only
  * records terminal transitions). Showing that stale value beside a `1 处待拍板` badge told
  * the operator "排队中" while a human decision was actually needed.
+ *
+ * The two cases below are the places the event-only derivation drifted from `buildRunView`:
+ * a step's terminal event lands under the artifact it fills, and a rejection re-opens the same
+ * checkpoint as a new attempt while the old decision row survives.
  */
 describe('listRunHistory status', () => {
   it('reports a stored-queued run with an unanswered checkpoint as waiting_approval', async () => {
@@ -267,7 +315,139 @@ describe('listRunHistory status', () => {
       expect(entry.pendingApprovals).toBe(1);
     });
   });
+
+  /**
+   * A step with no terminal event of its own is as finished as the artifact it produced.
+   *
+   * The interpreter emits `artifact_ready` under the *artifact node* the step fills, never
+   * under the step. Deriving every node from its own events left the step `running`, and the
+   * run badge then read “运行中” for a run the detail view already showed as `succeeded`.
+   */
+  it('reads a step as finished when only its produced artifact went terminal', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'queued',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: stepAndArtifactGraph(),
+      });
+
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            event(1, 'step-1', 'node_started'),
+            event(2, 'art-1', 'artifact_ready'),
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const entry = (await listRunHistory(deps, { graphId: 'graph-1', limit: '10' })).runs[0]!;
+      expect(entry.status).toBe('succeeded');
+      expect(entry.pendingApprovals).toBe(0);
+    });
+  });
+
+  /**
+   * A rejected checkpoint's re-open is pending, however many decisions its earlier attempt
+   * collected.
+   *
+   * The approval row from attempt 1 stayed in the table, and matching on the node id alone
+   * read the fresh attempt-2 wait as answered: the run reported `succeeded` while
+   * `pendingApprovals` still counted one. Both have to key on (node, attempt), like
+   * `GET /approvals/pending` already does.
+   */
+  it('keeps a rejected-then-reopened checkpoint waiting, not succeeded', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'running',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: stepAndArtifactGraph(),
+      });
+      await insertApproval(sqlClient, {
+        runId: 'r-1',
+        nodeId: 'art-1',
+        attempt: 1,
+        decision: 'reject',
+      });
+
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            event(1, 'step-1', 'node_started', 1),
+            event(2, 'art-1', 'artifact_ready', 1),
+            event(3, 'art-1', 'checkpoint_waiting', 1),
+            event(4, 'art-1', 'node_failed', 1, { reason: 'rejected' }),
+            event(5, 'step-1', 'node_started', 2),
+            event(6, 'art-1', 'artifact_ready', 2),
+            event(7, 'art-1', 'checkpoint_waiting', 2),
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const entry = (await listRunHistory(deps, { graphId: 'graph-1', limit: '10' })).runs[0]!;
+      expect(entry.status).toBe('waiting_approval');
+      expect(entry.pendingApprovals).toBe(1);
+    });
+  });
 });
+
+/** A `step_to_artifact` pair, the shape the interpreter emits its terminal events through. */
+function stepAndArtifactGraph(): GraphIR {
+  return {
+    graphId: 'graph-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '改写',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'x', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+      },
+      {
+        id: 'art-1',
+        nodeType: 'artifact',
+        label: '产物',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    ],
+    edges: [
+      {
+        id: 'e1',
+        source: 'step-1',
+        target: 'art-1',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  };
+}
+
+function event(
+  seq: number,
+  nodeId: string,
+  kind: string,
+  attempt = 1,
+  payload: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return { runId: 'r-1', nodeId, attempt, seq, ts: seq, kind, payload };
+}
 
 /**
  * A throwaway schema in the shared test Postgres, so parallel test files never collide.
@@ -365,6 +545,20 @@ async function insertRun(
       ${row.id}, ${row.workspaceId}, ${row.graphId}, 1,
       ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, ${row.status},
       ${row.createdAt}::timestamptz, ${row.createdAt}::timestamptz
+    )
+  `;
+}
+
+/** A decision row, which is what makes a `checkpoint_waiting` answered — for one attempt. */
+async function insertApproval(
+  sqlClient: SqlClient,
+  row: { runId: string; nodeId: string; attempt: number; decision: string },
+): Promise<void> {
+  await sqlClient`
+    INSERT INTO approvals (run_id, node_id, attempt, decision, actor_id, idempotency_key)
+    VALUES (
+      ${row.runId}, ${row.nodeId}, ${row.attempt}, ${row.decision}, 'operator',
+      ${`${row.runId}:${row.nodeId}:${row.attempt}`}
     )
   `;
 }

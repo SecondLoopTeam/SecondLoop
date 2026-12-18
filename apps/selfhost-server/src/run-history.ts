@@ -96,11 +96,18 @@ export async function listRunHistory(
   // The offset is part of the query, not just of the cursor arithmetic: without it every
   // page re-read the newest rows and `nextCursor` advanced on its own, so "load more"
   // appended the same runs again and the list could never reach the older ones.
+  //
+  // `id` is the tie-breaker because `created_at` alone does not define an order. Two runs
+  // inserted inside the same microsecond are indistinguishable by timestamp, so Postgres
+  // was free to return them in either order — a page boundary could then repeat one and
+  // drop the other. Descending `id` pairs with `runNumberFor`'s ascending one: under an
+  // equal `created_at` the larger id has the larger ordinal, so the run numbered higher is
+  // listed first and a row's position still matches its `#N`.
   const rows = await deps.db
     .select()
     .from(runs)
     .where(and(...filters))
-    .orderBy(desc(runs.createdAt))
+    .orderBy(desc(runs.createdAt), desc(runs.id))
     .limit(limit + 1)
     .offset(offset);
 

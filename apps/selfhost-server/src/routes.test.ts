@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CanvasStreamEvent } from '@secondloop/core';
-import { runs } from '@secondloop/db/schema';
+import { approvals, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 
@@ -779,5 +779,199 @@ describe('GET /runs/:runId run-data derivations', () => {
     const entry = nodes.get('entry');
     expect(entry?.['entrySourceInput']).toEqual({ value: '旧输入' });
     expect(entry?.['producerStepId']).toBeUndefined();
+  });
+});
+
+/**
+ * The history switcher and the run detail must read the same run the same way.
+ *
+ * Both derive the run status rather than reading the stored column, and both used to derive
+ * it per node from that node's own events. The interpreter emits a step's terminal event
+ * under the *artifact* the step fills, so the detail — which borrows the artifact's state for
+ * its producing step — said `succeeded` while the switcher still said `运行中`. The answer to
+ * an approval drifted too: a rejection re-opens the checkpoint as the next attempt, and
+ * matching decisions by node id alone read the fresh wait as answered.
+ *
+ * Each case drives both `/runs` and `/runs/:runId` against one stubbed world, so the
+ * assertion is about the two routes agreeing as well as about the value itself.
+ */
+describe('run status across the history list and the detail view', () => {
+  type StreamEvent = {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    seq: number;
+    ts: number;
+    kind: CanvasStreamEvent['kind'];
+    payload: Record<string, unknown>;
+  };
+
+  function event(
+    seq: number,
+    nodeId: string,
+    kind: CanvasStreamEvent['kind'],
+    attempt = 1,
+    payload: Record<string, unknown> = {},
+  ): StreamEvent {
+    return { runId: 'run-1', nodeId, attempt, seq, ts: seq, kind, payload };
+  }
+
+  function stepGraph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'step-1',
+          nodeType: 'step' as const,
+          label: '改写',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'art-1',
+          nodeType: 'artifact' as const,
+          label: '产物',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'step-1', target: 'art-1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
+  function chainFor(rows: unknown[]) {
+    const chain = {
+      from: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: () => chain,
+      offset: () => chain,
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return chain;
+  }
+
+  function appFor(options: {
+    storedStatus: string;
+    events: StreamEvent[];
+    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string }>;
+  }) {
+    const runRow = {
+      id: 'run-1',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: options.storedStatus,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      graphSnapshot: stepGraph(),
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+    const approvalRows = options.approvalRows ?? [];
+    // `runNumberFor` is the only read that passes a column map with `total` in it.
+    const countChain = {
+      from: () => countChain,
+      innerJoin: () => countChain,
+      where: () => Promise.resolve([{ total: 1 }]),
+      then: (resolve: (value: unknown) => unknown) =>
+        Promise.resolve([{ total: 1 }]).then(resolve),
+    };
+    const db = {
+      select: (fields?: Record<string, unknown>) => {
+        if (fields !== undefined && 'total' in fields) return countChain;
+        // The stalled-run sweep asks for `{ id }`; it must stay empty, or the row under test
+        // would be rewritten to `failed` between the two reads.
+        if (fields !== undefined) return chainFor([]);
+        return {
+          from: (table: unknown) =>
+            chainFor(table === runs ? [runRow] : table === approvals ? approvalRows : []),
+        };
+      },
+      update: () => ({ set: () => ({ where: async () => undefined }) }),
+    };
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        nodeTimeoutSec: 3600,
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db,
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => options.events },
+      storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+    } as unknown as Dependencies;
+    return createApiRoutes(deps);
+  }
+
+  async function statuses(options: {
+    storedStatus: string;
+    events: StreamEvent[];
+    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string }>;
+  }) {
+    const app = appFor(options);
+    const detailResponse = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(detailResponse.status).toBe(200);
+    const detail = (await detailResponse.json()) as { status: string };
+
+    const historyResponse = await app.request(
+      new Request('http://127.0.0.1/runs?graphId=g-1&limit=10'),
+    );
+    expect(historyResponse.status).toBe(200);
+    const history = (await historyResponse.json()) as {
+      runs: Array<{ runId: string; status: string; pendingApprovals: number }>;
+    };
+    expect(history.runs).toHaveLength(1);
+    return { detail: detail.status, history: history.runs[0]! };
+  }
+
+  it('agrees that a step finished, and so did the run, when only its artifact went terminal', async () => {
+    // The step never logs a terminal event of its own; the `artifact_ready` is emitted under
+    // `art-1`. The pre-fix history read the step as `running` and the run as 运行中.
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events: [
+        event(1, 'step-1', 'node_queued'),
+        event(2, 'step-1', 'node_started'),
+        event(3, 'art-1', 'artifact_ready'),
+      ],
+    });
+
+    expect(history.status).toBe('succeeded');
+    expect(detail).toBe(history.status);
+    expect(history.pendingApprovals).toBe(0);
+  });
+
+  it('agrees that a rejected-then-reopened checkpoint still waits, against one pending approval', async () => {
+    // Attempt 1 was rejected, so `approvals` holds a row for (art-1, 1); attempt 2 is parked
+    // on a new `checkpoint_waiting`. Node-id-only matching read that fresh wait as answered.
+    const { detail, history } = await statuses({
+      storedStatus: 'running',
+      events: [
+        event(1, 'step-1', 'node_queued', 1),
+        event(2, 'step-1', 'node_started', 1),
+        event(3, 'art-1', 'artifact_ready', 1),
+        event(4, 'art-1', 'checkpoint_waiting', 1),
+        event(5, 'art-1', 'node_failed', 1, { reason: 'rejected' }),
+        event(6, 'step-1', 'node_started', 2),
+        event(7, 'art-1', 'artifact_ready', 2),
+        event(8, 'art-1', 'checkpoint_waiting', 2),
+      ],
+      approvalRows: [{ nodeId: 'art-1', attempt: 1, decision: 'reject' }],
+    });
+
+    expect(history.status).toBe('waiting_approval');
+    expect(detail).toBe(history.status);
+    // The status and the badge are the same question: a run that waits must count one.
+    expect(history.pendingApprovals).toBe(1);
   });
 });

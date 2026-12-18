@@ -1,3 +1,4 @@
+import { isArtifactNode } from '@secondloop/core';
 import type { CanvasStreamEvent, GraphIR, RunSummary, RunView } from '@secondloop/core';
 
 /**
@@ -54,6 +55,79 @@ export function stateFromEvents(
   }
 }
 
+/** Kinds that end a node's current phase. */
+const TERMINAL_EVENT_KINDS: ReadonlySet<CanvasStreamEvent['kind']> = new Set([
+  'artifact_ready',
+  'node_failed',
+  'node_aborted',
+  'node_skipped',
+]);
+
+/** Whether a node logged a terminal event of its *own* (as opposed to under its artifact). */
+export function hasOwnTerminalEvent(
+  events: readonly CanvasStreamEvent[],
+  nodeId: string,
+): boolean {
+  return events.some((event) => event.nodeId === nodeId && TERMINAL_EVENT_KINDS.has(event.kind));
+}
+
+/** A node's checkpoint: does it wait, and was *the wait it is in* answered? */
+export interface CheckpointStatus {
+  awaiting: boolean;
+  answered: boolean;
+}
+
+/**
+ * Whether a node is parked on a checkpoint, and whether that specific attempt was decided.
+ *
+ * The attempt belongs in the key, not beside it: a rejection re-enters the node as attempt
+ * N+1, and the decision row for attempt N is still in the table. Matching on the node id
+ * alone therefore read the fresh wait as answered, so the run reported `succeeded` while
+ * `pendingApprovals` still counted one — a run that claimed to be done beside a badge asking
+ * for a decision. `GET /approvals/pending` has always keyed these by (node, attempt); this is
+ * the same key, so the badge, the run status and the pending count cannot disagree.
+ */
+export function checkpointStatus(
+  events: readonly CanvasStreamEvent[],
+  approvals: readonly { nodeId: string; attempt: number }[],
+  nodeId: string,
+): CheckpointStatus {
+  const latest = events
+    .filter((event) => event.nodeId === nodeId && event.kind === 'checkpoint_waiting')
+    .at(-1);
+  if (latest === undefined) return { awaiting: false, answered: false };
+  return {
+    awaiting: true,
+    answered: approvals.some(
+      (entry) => entry.nodeId === nodeId && entry.attempt === latest.attempt,
+    ),
+  };
+}
+
+/**
+ * The state a step borrows from the artifacts it fills.
+ *
+ * A step's terminal event lands under the id of the artifact node it produces —
+ * `artifact_ready`, and the `node_failed`/`node_skipped` that can follow it — never under the
+ * step's own id. Deriving every node from its own events alone therefore left a finished step
+ * reporting `running` forever, which the run badge then aggregated into a “运行中” that
+ * contradicted the detail view's `succeeded`. Callers invoke this only for a step with no
+ * terminal event of its own; `ownEvents` is what decides between `running` and `queued` when
+ * the produced artifacts say nothing yet.
+ */
+export function stateFromProducedArtifacts(
+  producedStates: readonly string[],
+  ownEvents: readonly CanvasStreamEvent[],
+): string {
+  if (producedStates.every((state) => state === 'succeeded')) return 'succeeded';
+  if (producedStates.some((state) => state === 'failed')) return 'failed';
+  if (producedStates.some((state) => state === 'waiting_approval')) return 'waiting_approval';
+  // Not `running` blindly: a step whose output is merely absent has not necessarily started.
+  // Claiming it runs leaves a node spinning that the planner has not reached yet — what a
+  // downstream node showed while an upstream checkpoint was still waiting on a human.
+  return ownEvents.some((event) => event.kind === 'node_started') ? 'running' : 'queued';
+}
+
 /**
  * Summarise node states into the run-level status the canvas badges.
  *
@@ -82,9 +156,14 @@ export function deriveRunStatus(stored: string, states: readonly string[]): RunV
  * The run-level status for a history entry, derived the same way the detail view does it.
  *
  * The history list has the frozen graph, the event log and the approval rows but not the
- * artifact/execution tables, so it reconstructs each node's state from the events alone
- * and reduces them through {@link deriveRunStatus}. That keeps a parked checkpoint from
- * reading as the stale `queued` the row was inserted with.
+ * artifact/execution tables, so it reconstructs each node's state from the events alone and
+ * reduces them through {@link deriveRunStatus}. That keeps a parked checkpoint from reading
+ * as the stale `queued` the row was inserted with.
+ *
+ * The reconstruction has to follow `buildRunView`'s two-step logic, not merely its
+ * aggregation: artifact nodes first, then steps that borrow the state of the artifacts their
+ * `step_to_artifact` edges name. Skipping the borrowing pass is what left a run the detail
+ * view had already finished showing “运行中” in the history switcher.
  */
 export function deriveStatusFromEvents(
   graph: GraphIR,
@@ -92,11 +171,27 @@ export function deriveStatusFromEvents(
   approvals: readonly { nodeId: string; attempt: number }[],
   storedStatus: string,
 ): RunSummary['status'] {
+  // No artifact table here, so `hasRecordedArtifact` is always false and the events are the
+  // only evidence. Artifact states come first because a step borrows its output's state.
+  const artifactStateById = new Map<string, string>();
+  for (const node of graph.nodes) {
+    if (!isArtifactNode(node)) continue;
+    const { awaiting, answered } = checkpointStatus(events, approvals, node.id);
+    artifactStateById.set(node.id, stateFromEvents(events, node.id, awaiting, answered, false));
+  }
+
   const states = graph.nodes.map((node) => {
-    const awaiting = events.some(
-      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
-    );
-    const answered = approvals.some((entry) => entry.nodeId === node.id);
+    const { awaiting, answered } = checkpointStatus(events, approvals, node.id);
+    const ownEvents = events.filter((event) => event.nodeId === node.id);
+    if (!isArtifactNode(node) && !hasOwnTerminalEvent(events, node.id)) {
+      const producedStates = graph.edges
+        .filter((edge) => edge.source === node.id && edge.direction === 'step_to_artifact')
+        .map((edge) => artifactStateById.get(edge.target))
+        .filter((value): value is string => value !== undefined);
+      if (producedStates.length > 0) {
+        return stateFromProducedArtifacts(producedStates, ownEvents);
+      }
+    }
     return stateFromEvents(events, node.id, awaiting, answered, false);
   });
   return deriveRunStatus(storedStatus, states);

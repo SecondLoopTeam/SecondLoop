@@ -66,7 +66,13 @@ import {
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
-import { deriveRunStatus, stateFromEvents } from './run-status.js';
+import {
+  checkpointStatus,
+  deriveRunStatus,
+  hasOwnTerminalEvent,
+  stateFromEvents,
+  stateFromProducedArtifacts,
+} from './run-status.js';
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
@@ -992,10 +998,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
       ) ?? (await resolveCachedArtifact(deps, events, node.id));
     const execution = executions.find((entry) => entry.nodeId === node.id);
-    const awaiting = events.some(
-      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
-    );
-    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
     artifactStateById.set(
       node.id,
       execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined),
@@ -1007,10 +1010,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     const result = resultRows.find((entry) => entry.nodeId === node.id);
     const reported = (result?.artifacts ?? []) as ArtifactEnvelope[];
 
-    const awaiting = events.some(
-      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
-    );
-    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
 
     // State is derived from the event log, which is the record the interpreter actually
     // writes. `node_executions` is a cache-fill table nothing populates per run, so
@@ -1029,14 +1029,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // A step reports through its artifacts: if it recorded no terminal event of its own,
     // its state is the state of everything it produced. `running` is kept when the step
     // has started but no output has resolved yet, which is the honest reading.
-    const ownTerminal = events.some(
-      (event) =>
-        event.nodeId === node.id &&
-        (event.kind === 'artifact_ready' ||
-          event.kind === 'node_failed' ||
-          event.kind === 'node_aborted' ||
-          event.kind === 'node_skipped'),
-    );
+    //
+    // Shared with the history list (`run-status.ts`) rather than duplicated here: the two
+    // surfaces drifted apart once already, which is how a finished run kept reading 运行中
+    // in the switcher while its detail said `succeeded`.
     const ownEvents = events.filter((event) => event.nodeId === node.id);
     const producedIds = graph.edges
       .filter((edge) => edge.source === node.id && edge.direction === 'step_to_artifact')
@@ -1045,20 +1041,8 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       .map((id) => artifactStateById.get(id))
       .filter((value): value is string => value !== undefined);
     const derivedState =
-      !isArtifactNode(node) && !ownTerminal && producedStates.length > 0
-        ? producedStates.every((value) => value === 'succeeded')
-          ? 'succeeded'
-          : producedStates.some((value) => value === 'failed')
-            ? 'failed'
-            : producedStates.some((value) => value === 'waiting_approval')
-              ? 'waiting_approval'
-              : // Not `running` blindly: a step whose output is merely absent has not
-                // necessarily started. Claiming it runs leaves a node spinning that the
-                // planner has not reached yet — what a downstream node showed while an
-                // upstream checkpoint was still waiting on a human.
-                ownEvents.some((event) => event.kind === 'node_started')
-                ? 'running'
-                : 'queued'
+      !isArtifactNode(node) && !hasOwnTerminalEvent(events, node.id) && producedStates.length > 0
+        ? stateFromProducedArtifacts(producedStates, ownEvents)
         : undefined;
 
     const state =
