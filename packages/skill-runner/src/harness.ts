@@ -70,6 +70,55 @@ export interface HarnessRunResult {
   messages: AgentMessage[];
 }
 
+/** Live loop guard shared between the harness and its `beforeToolCall` hook. */
+interface LoopGuard {
+  /** Every tool call attempted, including ones the guard blocks. */
+  toolCalls: number;
+  /** The `maxSteps` ceiling tripped. */
+  exceededMaxSteps: boolean;
+  /** The ceiling, when the caller set one. */
+  maxSteps?: number;
+  /** The anti-idle guard tripped. */
+  stalled: boolean;
+  /** The message the anti-idle guard stopped with. */
+  stallReason?: string;
+  /** Signature of the last browser tool call (`name` + canonical args). */
+  lastBrowserSignature?: string;
+  /** How many times that exact browser call has repeated consecutively. */
+  browserRepeatStreak: number;
+}
+
+/**
+ * How many identical consecutive browser calls mean "no progress".
+ *
+ * A model stuck on a login wall or a broken selector re-issues the same `browser_goto` or
+ * `browser_snapshot` with the same arguments; a real action (a click, a fill, a new URL)
+ * always changes the signature and resets the streak, so a legitimate sequence never trips it.
+ */
+const STALL_REPEAT_LIMIT = 5;
+
+/** Canonical JSON so argument key order cannot make the same call look different. */
+function canonicalArgs(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? String(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalArgs).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalArgs(record[key])}`)
+    .join(',')}}`;
+}
+
+/**
+ * Whether a tool call is one of the controlled browser tools.
+ *
+ * MCP tools reach the agent as `mcp__<server>__<tool>` (server `browser`), while a direct
+ * extra tool keeps the bare name; both spellings must count so a real container's browser
+ * calls are guarded and the bare form in a test is too.
+ */
+function isBrowserToolName(name: string): boolean {
+  return name.startsWith('browser_') || name.startsWith('mcp__browser__');
+}
+
 export class SkillHarness {
   readonly skillManifest: SkillManifest;
   readonly systemMessage: string;
@@ -81,8 +130,8 @@ export class SkillHarness {
   private readonly closeMcp: () => Promise<void>;
   /** When this harness was created; the base for `durationMs` and `sandboxSeconds`. */
   private readonly startedAtMs: number = Date.now();
-  /** Live counters for the step ceiling, shared with the `beforeToolCall` guard. */
-  private readonly guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number };
+  /** Live counters for the step ceiling and the anti-idle guard, shared with `beforeToolCall`. */
+  private readonly guard: LoopGuard;
 
   private constructor(params: {
     workspaceDir: string;
@@ -92,7 +141,7 @@ export class SkillHarness {
     agent: Agent;
     mcpContributed: Record<string, string[]>;
     closeMcp: () => Promise<void>;
-    guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number };
+    guard: LoopGuard;
   }) {
     this.workspaceDir = params.workspaceDir;
     this.skillManifest = params.skillManifest;
@@ -132,10 +181,12 @@ export class SkillHarness {
       (tool) => allowed.size === 0 || allowed.has(tool.name),
     );
 
-    const guard: { toolCalls: number; exceededMaxSteps: boolean; maxSteps?: number } = {
+    const guard: LoopGuard = {
       toolCalls: 0,
       exceededMaxSteps: false,
       ...(options.maxSteps === undefined ? {} : { maxSteps: options.maxSteps }),
+      stalled: false,
+      browserRepeatStreak: 0,
     };
 
     const agent = new Agent({
@@ -144,29 +195,43 @@ export class SkillHarness {
         systemPrompt: systemMessage,
         tools: [...mcp.tools, ...extras],
       },
-      // Count each tool call and cut the loop off at the ceiling. `beforeToolCall` runs before
-      // the tool executes, so returning `{ block, terminate }` on the overflow call means the
-      // run stops *before* doing the work, not after: at most `maxSteps` tool calls run.
-      ...(options.maxSteps === undefined
-        ? {}
-        : {
-            beforeToolCall: async () => {
-              guard.toolCalls += 1;
-              if (guard.toolCalls > options.maxSteps!) {
-                guard.exceededMaxSteps = true;
-                // `terminate: true` stops the loop after this batch immediately. We must NOT
-                // call `agent.abort()` here: an aborted signal makes the loop replace this
-                // blocked result with a plain "Operation aborted" one that lacks `terminate`,
-                // which would let the very loop we are stopping keep going.
-                return {
-                  block: true,
-                  terminate: true,
-                  reason: `步骤执行超过安全步数上限（${options.maxSteps} 步），已自动停止以防止死循环`,
-                };
-              }
-              return undefined;
-            },
-          }),
+      // `beforeToolCall` runs before a tool executes, so `{ block, terminate }` stops the
+      // loop *before* doing the blocked work. Two guards share it:
+      //  1. `maxSteps` — a hard ceiling on tool calls; at most `maxSteps` actually run.
+      //  2. anti-idle — a browser skill stuck re-issuing the same action without the page
+      //     changing. A real navigation/click/fill changes the call signature and resets the
+      //     streak, so only a genuine no-progress loop trips it.
+      beforeToolCall: async (context) => {
+        guard.toolCalls += 1;
+        if (guard.maxSteps !== undefined && guard.toolCalls > guard.maxSteps) {
+          guard.exceededMaxSteps = true;
+          // `terminate: true` stops the loop after this batch immediately. We must NOT call
+          // `agent.abort()` here: an aborted signal makes the loop replace this blocked
+          // result with a plain "Operation aborted" one that lacks `terminate`, which would
+          // let the very loop we are stopping keep going.
+          return {
+            block: true,
+            terminate: true,
+            reason: `步骤执行超过安全步数上限（${guard.maxSteps} 步），已自动停止以防止死循环`,
+          };
+        }
+        const name = context.toolCall.name;
+        if (isBrowserToolName(name)) {
+          const signature = `${name}:${canonicalArgs(context.args)}`;
+          if (signature === guard.lastBrowserSignature) {
+            guard.browserRepeatStreak += 1;
+          } else {
+            guard.lastBrowserSignature = signature;
+            guard.browserRepeatStreak = 1;
+          }
+          if (guard.browserRepeatStreak > STALL_REPEAT_LIMIT) {
+            guard.stalled = true;
+            guard.stallReason = `检测到连续 ${String(guard.browserRepeatStreak)} 次相同的浏览器操作且页面没有进展，已自动停止以防止空转`;
+            return { block: true, terminate: true, reason: guard.stallReason };
+          }
+        }
+        return undefined;
+      },
     });
 
     return new SkillHarness({
@@ -190,6 +255,14 @@ export class SkillHarness {
     if (this.guard.exceededMaxSteps) {
       throw new Error(
         `步骤执行超过安全步数上限（${String(this.guard.maxSteps ?? 0)} 步），已自动停止以防止死循环`,
+      );
+    }
+    // The anti-idle guard tripped: the same browser action repeated without progress was
+    // stopped instead of burning every remaining step.
+    if (this.guard.stalled) {
+      throw new Error(
+        this.guard.stallReason ??
+          '检测到连续重复的浏览器操作且页面没有进展，已自动停止以防止空转',
       );
     }
     return {

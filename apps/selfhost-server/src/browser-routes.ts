@@ -268,6 +268,13 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (store === undefined || provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const key = c.req.param('key');
+    // The settings login window. The ticket below is a 60s handshake token; the countdown the
+    // UI shows must match how long the container actually lives — an idle login session is
+    // reclaimed at `idleTimeoutSec`, so the deadline is that idle timeout, not the (larger)
+    // hard max-duration cap. Returning the cap would leave the operator counting down a
+    // window the reaper already closed.
+    const SESSION_MAX_DURATION_SEC = 900;
+    const SESSION_IDLE_TIMEOUT_SEC = 600;
     try {
       const profile = await store.getProfile(identity.workspaceId, identity.actorId, key);
       if (profile === null) return c.json({ error: 'profile not found' }, 404);
@@ -290,8 +297,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         allowedDomains: profile.allowedDomains,
         initialUrl: profile.startUrl,
         viewport: { width: 1280, height: 800 },
-        maxDurationSec: 900,
-        idleTimeoutSec: 600,
+        maxDurationSec: SESSION_MAX_DURATION_SEC,
+        idleTimeoutSec: SESSION_IDLE_TIMEOUT_SEC,
       });
       let ticket;
       try {
@@ -311,7 +318,11 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       return c.json({
         sessionId: handle.sessionId,
         embedUrl: ticket.embedUrl,
-        expiresAt: ticket.expiresAt,
+        // The login-window deadline, not the ticket's 60s handshake expiry: the UI counts this
+        // down against the session, and the ticket is only consumed by the WebSocket upgrade.
+        // Aligned with the container's idle reclamation so the countdown reaches zero exactly
+        // when the session is reaped.
+        expiresAt: new Date(Date.now() + SESSION_IDLE_TIMEOUT_SEC * 1000).toISOString(),
       });
     } catch (error) {
       return fail(c, error);

@@ -8,7 +8,13 @@ import type {
   SourceInput,
 } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
-import { artifactPreviewView, cacheHitCount, describeRunError, totalRunDurationMs } from '@secondloop/ui-canvas';
+import {
+  artifactPreviewView,
+  cacheHitCount,
+  describeRunError,
+  stepDurationMs,
+  totalRunDurationMs,
+} from '@secondloop/ui-canvas';
 import { getArtifactPreview } from '../api.js';
 import { Icon } from '../icons/Icon.js';
 import { formatDurationZh } from './node-detail-helpers.js';
@@ -583,10 +589,11 @@ export function RunDataPanel(props: RunDataPanelProps) {
               const active = selected?.nodeId === node.nodeId;
               // Only a step carries a real elapsed time. The artifact it produced repeats the
               // same value, so showing it there would read as a second identical duration.
+              // `stepDurationMs` is the same fallback the run total uses, so a failed or
+              // aborted step that reported no usage shows the wall-clock span here instead of
+              // "0 ms" while the header claims real seconds for the same run.
               const durationMs =
-                nodeKindOf(graph, node) === 'step'
-                  ? (node.durationMs ?? node.usage?.durationMs)
-                  : undefined;
+                nodeKindOf(graph, node) === 'step' ? stepDurationMs(node) : undefined;
               return (
                 <div
                   key={node.nodeId}

@@ -31,6 +31,12 @@ export interface BrowserLiveViewModalProps {
   embedUrl: string;
   /** ISO absolute deadline for the human login wait. */
   deadlineAt: string;
+  /**
+   * `runtime` (default) is the canvas drawer answering a `browser_login` checkpoint: the wait
+   * can be abandoned, which really aborts the checkpoint. `prelogin` is the settings-page
+   * pre-login, where there is no checkpoint to abandon — it only refreshes, closes, or saves.
+   */
+  mode?: 'prelogin' | 'runtime';
   busy: boolean;
   error: string | null;
   savingLabel: string;
@@ -113,6 +119,8 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
 
   const countdown = loginCountdown(props.deadlineAt, now);
   const timedOut = countdown.timedOut;
+  // Only a runtime checkpoint has something to abandon; a settings pre-login does not.
+  const allowAbort = (props.mode ?? 'runtime') === 'runtime';
   const state: ConnectionState = timedOut
     ? 'timeout'
     : connected === true
@@ -194,13 +202,15 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
               <Icon name="refresh" size={15} />
               <span>刷新重连</span>
             </button>
-            <button
-              type="button"
-              onClick={props.onAbort}
-              className="h-7 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
-            >
-              放弃等待
-            </button>
+            {allowAbort ? (
+              <button
+                type="button"
+                onClick={props.onAbort}
+                className="h-7 rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+              >
+                放弃等待
+              </button>
+            ) : null}
             <button
               type="button"
               aria-label="关闭"
@@ -232,8 +242,12 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
               <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center">
                 <p className="font-body-md text-body-md text-white/80">
                   {state === 'timeout'
-                    ? '等待登录已超时，浏览器会话可能已释放。可重新连接沿用该账号继续登录，或放弃等待。'
-                    : '登录窗口连接已断开（一次性票据已失效）。可重新连接恢复远程画面，或放弃等待。'}
+                    ? allowAbort
+                      ? '等待登录已超时，浏览器会话可能已释放。可重新连接沿用该账号继续登录，或放弃等待。'
+                      : '等待登录已超时，浏览器会话可能已释放。可重新连接沿用该账号继续登录。'
+                    : allowAbort
+                      ? '登录窗口连接已断开（一次性票据已失效）。可重新连接恢复远程画面，或放弃等待。'
+                      : '登录窗口连接已断开（一次性票据已失效）。可重新连接恢复远程画面。'}
                 </p>
                 <div className="flex items-center gap-2">
                   <button
@@ -243,13 +257,15 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
                   >
                     重新连接
                   </button>
-                  <button
-                    type="button"
-                    onClick={props.onAbort}
-                    className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10"
-                  >
-                    放弃等待
-                  </button>
+                  {allowAbort ? (
+                    <button
+                      type="button"
+                      onClick={props.onAbort}
+                      className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10"
+                    >
+                      放弃等待
+                    </button>
+                  ) : null}
                 </div>
               </div>
             ) : null}

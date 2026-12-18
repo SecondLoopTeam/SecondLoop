@@ -354,3 +354,148 @@ describe('abandoning a human login does not resurrect a suspended checkpoint (F-
     expect(checkpoints).toHaveLength(1);
   });
 });
+
+/**
+ * Execution-log observability: every browser tool call emits a redacted start/end pair so the
+ * operator can watch a browser step while it runs. The event must never carry a filled value,
+ * a query string, a cookie or a screenshot — only a coarse summary and the call identity.
+ */
+describe('browser MCP gateway tool events', () => {
+  function newToken(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 3,
+      allowedDomains: ['example.com'],
+    }).token;
+  }
+
+  function captureGateway(overrides: { provider?: BootstrapProvider } = {}): {
+    gateway: ReturnType<typeof createBrowserMcpGateway>;
+    events: Array<Record<string, unknown>>;
+  } {
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: overrides.provider ?? fakeProvider(newCalls()),
+      signingSecret: SECRET,
+      humanLoginWaitMs: 20,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+    return { gateway, events };
+  }
+
+  type BootstrapProvider = ReturnType<typeof fakeProvider>;
+
+  it('emits a Chinese start and end for goto carrying only host+path', async () => {
+    const { gateway, events } = captureGateway();
+
+    await callTool(gateway, newToken(gateway), 'browser_goto', {
+      url: 'https://example.com/account?token=super-secret-value#frag',
+    });
+
+    expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
+    expect(events[0]).toMatchObject({
+      tool: 'browser_goto',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 3,
+      detail: '打开 example.com/account',
+    });
+    expect(events[1]).toMatchObject({ phase: 'end', ok: true });
+    // The query string (a token) must not survive into the event.
+    expect(JSON.stringify(events)).not.toContain('super-secret-value');
+    expect(JSON.stringify(events)).not.toContain('frag');
+  });
+
+  it('summarises a click and a fill in Chinese without the filled value', async () => {
+    const { gateway, events } = captureGateway();
+
+    await callTool(gateway, newToken(gateway), 'browser_click', { ref: 'e1' });
+    await callTool(gateway, newToken(gateway), 'browser_fill', {
+      selector: '#account-field',
+      value: 'hunter2-do-not-leak',
+    });
+
+    expect(events[0]?.['detail']).toBe('点击元素 e1');
+    expect(events[2]?.['detail']).toBe('填写 #account-field');
+    expect(JSON.stringify(events)).not.toContain('hunter2-do-not-leak');
+    expect(JSON.stringify(events)).not.toContain('selector:');
+    expect(JSON.stringify(events)).not.toContain('ref:');
+  });
+
+  it('summarises an extract in Chinese', async () => {
+    const { gateway, events } = captureGateway();
+    await callTool(gateway, newToken(gateway), 'browser_extract', { mode: 'table_json' });
+    expect(events[0]?.['detail']).toBe('提取（table_json）');
+    expect(JSON.stringify(events)).not.toContain('mode:');
+  });
+
+  it('emits a start before a login wait and an end after it settles', async () => {
+    const { gateway, events } = captureGateway();
+    await callTool(gateway, newToken(gateway), 'request_human_login', { reason: '需要登录' });
+    expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
+    expect(events[0]?.['detail']).toBe('需要登录');
+  });
+
+  it('strips query/hash from a malformed goto URL instead of leaking it', async () => {
+    const { gateway, events } = captureGateway();
+    // No scheme, so `new URL` throws and the fallback runs: it must drop `?code=…`.
+    await callTool(gateway, newToken(gateway), 'browser_goto', {
+      url: 'example.com/path?code=leaked-auth-code#frag',
+    });
+    expect(events[0]?.['detail']).toBe('打开 example.com/path');
+    expect(JSON.stringify(events)).not.toContain('leaked-auth-code');
+    expect(JSON.stringify(events)).not.toContain('code=');
+  });
+
+  it('redacts a CDP devtools endpoint and a base64 image echoed in the reason', async () => {
+    const { gateway, events } = captureGateway();
+    await callTool(gateway, newToken(gateway), 'request_human_login', {
+      reason:
+        'open ws://127.0.0.1:9222/devtools/browser/abc?token=cdp-secret then data:image/png;base64,AAAABBBBCCCC',
+    });
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain('devtools/browser/abc');
+    expect(serialized).not.toContain('cdp-secret');
+    expect(serialized).not.toContain('AAAABBBBCCCC');
+    expect(events[0]?.['detail']).toContain('[redacted]');
+  });
+
+  it('carries a redacted short error in the end event when a tool fails', async () => {
+    const provider = fakeProvider(newCalls());
+    provider.goto = async () => {
+      throw new Error('页面需要登录后才能访问');
+    };
+    const { gateway, events } = captureGateway({ provider });
+    await callTool(gateway, newToken(gateway), 'browser_goto', { url: 'https://example.com/x' });
+
+    expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
+    expect(events[1]).toMatchObject({ phase: 'end', ok: false, detail: '页面需要登录后才能访问' });
+  });
+
+  it('marks an isError result as a failed end with its reason', async () => {
+    const { gateway, events } = captureGateway();
+    // Missing `url` is an `isError` result, not a thrown error.
+    await callTool(gateway, newToken(gateway), 'browser_goto', {});
+    expect(events[1]).toMatchObject({ phase: 'end', ok: false });
+    expect(String(events[1]?.['detail'])).toContain('url');
+  });
+
+  it('never lets a throwing observer break the tool call', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      onToolEvent: () => {
+        throw new Error('observer exploded');
+      },
+    });
+
+    const { isError } = await toolText(await callTool(gateway, newToken(gateway), 'browser_snapshot'));
+    expect(isError).toBe(false);
+  });
+});

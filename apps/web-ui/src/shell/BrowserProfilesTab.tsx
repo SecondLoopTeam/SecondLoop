@@ -12,6 +12,7 @@ import {
   type BrowserLoginSession,
 } from '../api.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 import { describeBrowserError } from './browser-errors.js';
 
 /**
@@ -53,6 +54,28 @@ function parseDomains(raw: string): string[] {
     .filter((value) => value !== '');
 }
 
+/**
+ * Derive the allowlist an operator most likely wants from the login entry URL: the bare main
+ * domain plus its wildcard subdomain rule. `www.` is a presentation host, not the site's
+ * identity, so it is dropped — `https://www.douyin.com/` suggests `douyin.com` and
+ * `*.douyin.com`. Returns `[]` for an unusable URL so callers leave the field untouched.
+ */
+export function suggestAllowedDomains(url: string): string[] {
+  const trimmed = url.trim();
+  if (trimmed === '') return [];
+  let hostname: string;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`;
+    hostname = new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return [];
+  }
+  hostname = hostname.replace(/\.$/u, '');
+  const bare = hostname.startsWith('www.') ? hostname.slice(4) : hostname;
+  if (bare === '' || !bare.includes('.')) return [];
+  return [bare, `*.${bare}`];
+}
+
 function formatTime(iso: string | undefined): string {
   if (iso === undefined) return '尚未验证';
   const at = Date.parse(iso);
@@ -67,6 +90,8 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     startUrl: '',
     allowedDomains: '',
   });
+  // Once the operator edits the allowlist by hand, the URL must stop overwriting it.
+  const [domainsTouched, setDomainsTouched] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -88,8 +113,15 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
   const [login, setLogin] = useState<{ profileKey: string; displayName: string } | null>(null);
   const [session, setSession] = useState<BrowserLoginSession | null>(null);
+  // The session-window expiry, kept apart from the short-lived Live View ticket: refreshing
+  // the ticket replaces `session` but must not shorten the visible login countdown.
+  const [deadlineAt, setDeadlineAt] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<BrowserProfileSummary | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   /**
    * The session this tab opened and therefore owns.
@@ -113,6 +145,23 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
   const patch = (next: Partial<typeof form>) => setForm((cur) => ({ ...cur, ...next }));
 
+  // Typing into the login URL suggests the allowlist until the operator touches it directly.
+  const handleStartUrlChange = (value: string) => {
+    setForm((cur) => {
+      const next = { ...cur, startUrl: value };
+      if (!domainsTouched) {
+        const suggestion = suggestAllowedDomains(value);
+        if (suggestion.length > 0) next.allowedDomains = suggestion.join('\n');
+      }
+      return next;
+    });
+  };
+
+  const handleAllowedDomainsChange = (value: string) => {
+    setDomainsTouched(true);
+    patch({ allowedDomains: value });
+  };
+
   const submitCreate = async () => {
     setCreateError(null);
     const profileKey = form.profileKey.trim();
@@ -135,6 +184,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     try {
       await createBrowserProfile({ profileKey, displayName, startUrl, allowedDomains });
       setForm({ profileKey: '', displayName: '', startUrl: '', allowedDomains: '' });
+      setDomainsTouched(false);
       await props.onReload();
     } catch (error) {
       setCreateError(describeBrowserError(error));
@@ -147,6 +197,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     setLoginError(null);
     setLogin({ profileKey: profile.profileKey, displayName: profile.displayName });
     setSession(null);
+    setDeadlineAt(null);
     setLoginBusy(true);
     try {
       const opened = await startBrowserLoginSession(profile.profileKey);
@@ -157,6 +208,9 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       }
       ownedSessionRef.current = opened.sessionId;
       setSession(opened);
+      // The backend's `expiresAt` on a login session is the human login-window deadline (not
+      // the 60s Live View ticket), so it is what the countdown shows.
+      setDeadlineAt(opened.expiresAt);
     } catch (error) {
       setLoginError(describeBrowserError(error));
     } finally {
@@ -164,12 +218,28 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     }
   };
 
+  // A pre-run 「去登录」 hands this tab one account to open. Launch it exactly once per request
+  // so a profiles reload (or any re-render) cannot pop a second login window.
+  const autoLoginForRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = props.focusProfileKey;
+    if (key === undefined) return;
+    if (autoLoginForRef.current === key) return;
+    const profile = props.profiles.find((entry) => entry.profileKey === key);
+    if (profile === undefined) return;
+    autoLoginForRef.current = key;
+    void startLogin(profile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.focusProfileKey, props.profiles]);
+
   const refreshTicket = async () => {
     if (session === null) return;
     setLoginBusy(true);
     setLoginError(null);
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
+      // Re-issue only the embed URL; keep the session-window deadline so refreshing does not
+      // silently reset the countdown to the ticket's 60s clock.
       setSession(refreshed);
     } catch (error) {
       setLoginError(describeBrowserError(error));
@@ -188,6 +258,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       ownedSessionRef.current = null;
       setLogin(null);
       setSession(null);
+      setDeadlineAt(null);
       await props.onReload();
     } catch (error) {
       setLoginError(describeBrowserError(error));
@@ -202,6 +273,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
     setLogin(null);
     setSession(null);
+    setDeadlineAt(null);
     setLoginError(null);
   };
 
@@ -231,16 +303,23 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     }
   };
 
-  const remove = async (profile: BrowserProfileSummary) => {
-    const confirmed = window.confirm(
-      `确定要删除账号连接「${profile.displayName}」吗？这会一并删除已加密保存的登录态，无法恢复。`,
-    );
-    if (!confirmed) return;
+  const openDelete = (profile: BrowserProfileSummary) => {
+    setDeleteTarget(profile);
+    setDeleteError(null);
+  };
+
+  const confirmDelete = async () => {
+    if (deleteTarget === null) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
     try {
-      await deleteBrowserProfile(profile.profileKey);
+      await deleteBrowserProfile(deleteTarget.profileKey);
+      setDeleteTarget(null);
       await props.onReload();
     } catch (error) {
-      window.alert(describeBrowserError(error));
+      setDeleteError(describeBrowserError(error));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -310,7 +389,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void remove(profile)}
+                        onClick={() => openDelete(profile)}
                         className="h-6 rounded-lg border border-danger/40 bg-danger-soft/40 px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
                       >
                         删除
@@ -393,7 +472,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
               className={`${FIELD_CLASS} font-mono-sm`}
               value={form.startUrl}
               placeholder="https://github.com/login"
-              onChange={(event) => patch({ startUrl: event.target.value })}
+              onChange={(event) => handleStartUrlChange(event.target.value)}
             />
           </div>
           <div className="col-span-2 flex flex-col gap-0.5">
@@ -404,9 +483,12 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
               rows={2}
               value={form.allowedDomains}
               placeholder={'github.com\n*.githubusercontent.com'}
-              onChange={(event) => patch({ allowedDomains: event.target.value })}
+              onChange={(event) => handleAllowedDomainsChange(event.target.value)}
               className="w-full resize-none rounded-lg border border-border bg-surface-raised p-2 font-mono-sm text-mono-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
             />
+            <p className="font-body-sm text-body-sm text-text-muted">
+              允许域名限定登录窗口可以访问的站点范围；从登录入口自动推导后，你可按需增删。
+            </p>
           </div>
         </div>
         {createError === null ? null : (
@@ -426,7 +508,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
         </div>
       </section>
 
-      {login === null ? null : session === null ? (
+      {login === null ? null : session === null || deadlineAt === null ? (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg">
           <div className="rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow">
             <p className="font-body-md text-body-md text-text-primary">正在拉起登录窗口…</p>
@@ -448,7 +530,8 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           accountLabel={login.displayName}
           guidance="在此窗口内完成该站点的登录（账号密码 / OAuth / 二次验证 / 人机验证），完成后点击「保存登录态」。"
           embedUrl={session.embedUrl}
-          deadlineAt={session.expiresAt}
+          deadlineAt={deadlineAt}
+          mode="prelogin"
           busy={loginBusy}
           error={loginError}
           savingLabel="保存登录态"
@@ -456,6 +539,21 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           onAbort={cancelLogin}
           onSave={() => void saveLogin()}
           onCancel={cancelLogin}
+        />
+      )}
+
+      {deleteTarget === null ? null : (
+        <ConfirmDialog
+          title="删除账号连接"
+          message={`确定要删除账号连接「${deleteTarget.displayName}」吗？这会一并删除已加密保存的登录态，无法恢复。`}
+          confirmLabel="删除"
+          tone="danger"
+          busy={deleteBusy}
+          error={deleteError}
+          onConfirm={() => void confirmDelete()}
+          onCancel={() => {
+            if (!deleteBusy) setDeleteTarget(null);
+          }}
         />
       )}
     </div>

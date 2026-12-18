@@ -400,3 +400,132 @@ describe('maxSteps enforcement', () => {
     expect(calls()).toBeLessThanOrEqual(3);
   });
 });
+
+/**
+ * Anti-idle: a browser skill stuck re-issuing the same call without the page changing is
+ * stopped before it burns the whole step budget. A real action changes the call signature and
+ * resets the streak, so this only fires on a genuine no-progress loop.
+ */
+describe('browser anti-idle guard', () => {
+  // In a real container the browser tools reach the agent as `mcp__browser__<tool>`; use
+  // that exact spelling so the guard is exercised on the path production actually takes.
+  const SNAPSHOT_TOOL = 'mcp__browser__browser_snapshot';
+  const GOTO_TOOL = 'mcp__browser__browser_goto';
+
+  function repeatedToolCall(name: string, args: Record<string, unknown>): StreamFn {
+    let calls = 0;
+    const fn = (() => {
+      calls += 1;
+      const message = {
+        role: 'assistant' as const,
+        content: [{ type: 'toolCall' as const, id: `call-${String(calls)}`, name, arguments: args }],
+        api: 'faux',
+        provider: 'faux',
+        model: 'faux-1',
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse' as const,
+        timestamp: Date.now(),
+      };
+      return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+    }) as unknown as StreamFn;
+    return fn;
+  }
+
+  async function makeHarness(params: {
+    skillSubdir: string;
+    skillName: string;
+    allowedTool: string;
+    toolName: string;
+    streamFn: StreamFn;
+  }): Promise<SkillHarness> {
+    const dir = join(workspaceDir, params.skillSubdir);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        `name: ${params.skillName}`,
+        'description: uses the controlled browser',
+        'prefetchInputs: true',
+        'allowedTools:',
+        `  - ${params.allowedTool}`,
+        '---',
+        '',
+        '# Role',
+        'Browse.',
+      ].join('\n'),
+      'utf8',
+    );
+    return SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: params.streamFn,
+      extraTools: [
+        {
+          name: params.toolName,
+          label: 'Browser tool',
+          description: 'returns ok',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }], details: undefined }),
+        } as never,
+      ],
+    });
+  }
+
+  it('stops a repeated identical browser call as no-progress', async () => {
+    const harness = await makeHarness({
+      skillSubdir: 'browser-skill',
+      skillName: 'browser-skill',
+      allowedTool: SNAPSHOT_TOOL,
+      toolName: SNAPSHOT_TOOL,
+      streamFn: repeatedToolCall(SNAPSHOT_TOOL, {}),
+    });
+    await expect(harness.run('loop')).rejects.toThrow(/页面没有进展/u);
+  });
+
+  it('does not stop when the browser action keeps changing', async () => {
+    let calls = 0;
+    const streamFn = (() => {
+      calls += 1;
+      if (calls <= 3) {
+        const message = {
+          role: 'assistant' as const,
+          content: [
+            {
+              type: 'toolCall' as const,
+              id: `c-${String(calls)}`,
+              name: GOTO_TOOL,
+              arguments: { url: `https://example.com/p${String(calls)}` },
+            },
+          ],
+          api: 'faux',
+          provider: 'faux',
+          model: 'faux-1',
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: 'toolUse' as const,
+          timestamp: Date.now(),
+        };
+        return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const harness = await makeHarness({
+      skillSubdir: 'browser-skill-goto',
+      skillName: 'browser-skill-goto',
+      allowedTool: GOTO_TOOL,
+      toolName: GOTO_TOOL,
+      streamFn,
+    });
+
+    const result = await harness.run('go');
+    expect(result.outputText).toBe('done');
+  });
+});

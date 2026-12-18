@@ -119,6 +119,19 @@ export interface RunGraphParams {
    * step can read", whichever way the artifact came into being.
    */
   seedArtifacts?: ReadonlyMap<string, ArtifactEnvelope>;
+  /**
+   * Once-only lifecycle events a previous execution of this run already published, as
+   * `nodeId:attempt:kind` keys (see `onceOnlyEventKey`).
+   *
+   * A durable replay re-runs this method's body, and `emit` re-publishes each step's
+   * `node_queued`/`node_started` with a fresh seq on every replay. Each replay reads a higher
+   * `startSeq`, so the `(runId, seq)` key never collides and the canvas shows a new
+   * "排队→开始" group per slice. When a key is present the emit is skipped *without*
+   * consuming a seq, so a replay neither duplicates the pair nor opens a gap in the log.
+   * Non-lifecycle kinds are untouched: a delta or a terminal result is not a once-only
+   * transition and must still flow.
+   */
+  alreadyEmitted?: ReadonlySet<string>;
 }
 
 export interface RunGraphResult {
@@ -145,6 +158,28 @@ export interface GraphInterpreterDeps {
 
 /** The plan's hard ceiling on quality-loop iterations, whatever an edge declares. */
 const HARD_LOOP_CEILING = 20;
+
+/**
+ * The key a once-only lifecycle event is deduplicated by, or `undefined` for kinds that
+ * may legitimately repeat within a run.
+ *
+ * `node_queued` and `node_started` describe a single transition per attempt. A durable
+ * replay re-runs the interpreter body and would otherwise publish a second queued→started
+ * pair for the same attempt; keying on `nodeId:attempt:kind` lets the caller hand back what
+ * was already published and have the interpreter skip it. Every other kind is a stream
+ * (deltas, tool calls) or a terminal result that must not be swallowed, so it returns
+ * `undefined` and is left alone.
+ */
+export function onceOnlyEventKey(
+  nodeId: string,
+  attempt: number,
+  kind: CanvasStreamEventKind,
+): string | undefined {
+  if (kind === 'node_queued' || kind === 'node_started') {
+    return `${nodeId}:${attempt}:${kind}`;
+  }
+  return undefined;
+}
 
 export class GraphInterpreter {
   private readonly deps: GraphInterpreterDeps;
@@ -183,12 +218,20 @@ export class GraphInterpreter {
     const loopIterations = new Map(params.loopIterationsByNode ?? []);
 
     let seq = params.startSeq ?? 0;
+    const alreadyEmitted = params.alreadyEmitted;
     const emit = async (
       nodeId: string,
       attempt: number,
       kind: CanvasStreamEventKind,
       payload: Record<string, unknown>,
     ): Promise<void> => {
+      // A replay must not re-open a pair the run already published. Skipping before the
+      // seq increment keeps the numbering contiguous: the next real event takes the next
+      // integer rather than leaving a hole where the suppressed one would have been.
+      if (alreadyEmitted !== undefined) {
+        const key = onceOnlyEventKey(nodeId, attempt, kind);
+        if (key !== undefined && alreadyEmitted.has(key)) return;
+      }
       seq += 1;
       const event: CanvasStreamEvent = {
         runId,

@@ -54,6 +54,23 @@ export interface IssueBrowserMcpTokenParams {
   ttlSec?: number;
 }
 
+export interface BrowserToolEvent {
+  /** The MCP tool name, e.g. `browser_goto`. */
+  tool: string;
+  /** `start` fires before the tool runs, `end` after it settles. */
+  phase: 'start' | 'end';
+  /** A redacted, single-line summary: host+path / ref / selector / mode / reason. */
+  detail: string;
+  /** Job identity the event belongs to, so the control plane can publish it. */
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  /** The MCP tool-call id, letting a `start` pair with its `end`. */
+  toolCallId?: string;
+  /** Whether the completed call succeeded (only set on `phase: 'end'`). */
+  ok?: boolean;
+}
+
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
@@ -62,6 +79,12 @@ export interface BrowserMcpGatewayOptions {
   profileStore?: BrowserProfileStorePort;
   /** Called when a Skill asks for human login, so the control plane can publish a checkpoint. */
   onCheckpointWaiting?: (checkpoint: BrowserLoginCheckpoint) => Promise<void>;
+  /**
+   * Called before and after every semantic browser tool call, so the operator's execution log
+   * can show browser progress while the step is still running. The event carries only the
+   * tool name and a redacted summary — never cookies, storage, a CDP endpoint or a screenshot.
+   */
+  onToolEvent?: (event: BrowserToolEvent) => void | Promise<void>;
   /** Default token lifetime; matches a node budget. */
   tokenTtlSec?: number;
   /** Default browser session lifetime. */
@@ -191,6 +214,10 @@ function redact(text: string): string {
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[redacted]')
     .replace(/(Cookie:\s*)[^\n]+/gi, '$1[redacted]')
     .replace(/(slpx\.)[A-Za-z0-9._-]+/gi, '$1[redacted]')
+    // A CDP websocket endpoint (with or without a devtools token) must never reach the log.
+    .replace(/(wss?:\/\/)[^\s"'<>]*\/devtools\/[^\s"'<>]*/gi, '$1[redacted]')
+    // A base64 screenshot echoed inside a reason/error string.
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, 'data:image/[redacted]')
     .replace(/("?(?:password|secret|token|api[_-]?key|authorization)"?\s*[:=]\s*")[^"]*(")/gi, '$1[redacted]$2');
 }
 
@@ -221,6 +248,87 @@ function redactResultValue(value: unknown): unknown {
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/** The semantic tools whose calls are surfaced in the operator's execution log. */
+const BROWSER_TOOL_NAMES = new Set([
+  'browser_goto',
+  'browser_snapshot',
+  'browser_click',
+  'browser_fill',
+  'browser_extract',
+  'request_human_login',
+]);
+
+/**
+ * A redacted, Chinese, single-line summary of a browser tool call.
+ *
+ * Deliberately coarse: a goto exposes only host+path (the query/hash can carry a token), a
+ * click/fill exposes the ref/selector (never a filled value), an extract its mode, and a
+ * login request its reason. The prefix is Chinese so the operator's timeline never reads a
+ * raw `ref:` / `selector:` / `mode:` engineering prefix.
+ */
+function toolEventDetail(name: string, args: Record<string, unknown>): string {
+  const clean = (value: string): string => redact(value).replace(/\s+/gu, ' ').trim();
+  const target = (): string | undefined => {
+    const ref = asString(args.ref);
+    if (ref !== undefined) return ref;
+    return asString(args.selector);
+  };
+  switch (name) {
+    case 'browser_goto': {
+      const url = asString(args.url);
+      if (url === undefined) return '';
+      try {
+        const parsed = new URL(url);
+        return clean(`打开 ${parsed.host}${parsed.pathname}`);
+      } catch {
+        // `new URL` can reject a malformed value; strip `?query`/`#hash` before it reaches
+        // the log so a token smuggled in the query string cannot leak.
+        const stripped = url.split(/[?#]/u)[0] ?? url;
+        return clean(`打开 ${stripped}`);
+      }
+    }
+    case 'browser_click': {
+      const where = target();
+      return where === undefined ? '' : clean(`点击元素 ${where}`);
+    }
+    case 'browser_fill': {
+      const where = target();
+      return where === undefined ? '' : clean(`填写 ${where}`);
+    }
+    case 'browser_extract': {
+      const mode = asString(args.mode);
+      return mode === undefined ? '提取网页内容' : clean(`提取（${mode}）`);
+    }
+    case 'request_human_login': {
+      const reason = asString(args.reason);
+      return reason === undefined ? '' : clean(reason);
+    }
+    default:
+      return '';
+  }
+}
+
+/** A redacted, single-line, bounded error summary for a failed tool call. */
+function summariseToolError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const summary = redact(raw).replace(/\s+/gu, ' ').trim().slice(0, 200);
+  return summary === '' ? '浏览器工具调用失败' : summary;
+}
+
+/** The first text block of an MCP tool result, used to surface its `isError` reason. */
+function resultText(result: Record<string, unknown>): string {
+  const content = result['content'];
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block !== null && typeof block === 'object') {
+        const text = (block as { text?: unknown }).text;
+        if (typeof text === 'string' && text !== '') return text;
+      }
+    }
+  }
+  return '';
 }
 
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
@@ -358,7 +466,66 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     });
   }
 
+  async function emitToolEvent(
+    phase: 'start' | 'end',
+    tool: string,
+    detail: string,
+    claims: BrowserMcpTokenClaims,
+    toolCallId: string | undefined,
+    ok?: boolean,
+  ): Promise<void> {
+    if (options.onToolEvent === undefined) return;
+    try {
+      await options.onToolEvent({
+        tool,
+        phase,
+        detail,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...(toolCallId === undefined ? {} : { toolCallId }),
+        ...(phase === 'end' ? { ok: ok !== false } : {}),
+      });
+    } catch {
+      // Observability must never break the tool call it observes.
+    }
+  }
+
   async function executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    claims: BrowserMcpTokenClaims,
+    toolCallId?: string,
+  ): Promise<Record<string, unknown>> {
+    // Emit a redacted start/end for the semantic browser tools so the operator's execution
+    // log shows progress while the step runs. The detail carries only a scrubbed summary —
+    // never cookies, storage, CDP endpoints or a screenshot payload. A failed end carries the
+    // redacted short error as its detail, so the timeline can say why it failed, not just that
+    // it did.
+    const tracked = BROWSER_TOOL_NAMES.has(name);
+    const actionDetail = tracked ? toolEventDetail(name, args) : '';
+    if (tracked) await emitToolEvent('start', name, actionDetail, claims, toolCallId);
+    let ok = true;
+    let endDetail = actionDetail;
+    try {
+      const result = await runTool(name, args, claims);
+      // A tool can report failure without throwing (`isError` in the MCP result), e.g. a
+      // rejected navigation or a missing required argument.
+      if (tracked && result['isError'] === true) {
+        ok = false;
+        endDetail = summariseToolError(resultText(result));
+      }
+      return result;
+    } catch (error) {
+      ok = false;
+      endDetail = summariseToolError(error);
+      throw error;
+    } finally {
+      if (tracked) await emitToolEvent('end', name, endDetail, claims, toolCallId, ok);
+    }
+  }
+
+  async function runTool(
     name: string,
     args: Record<string, unknown>,
     claims: BrowserMcpTokenClaims,
@@ -498,8 +665,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         typeof params.arguments === 'object' && params.arguments !== null
           ? (params.arguments as Record<string, unknown>)
           : {};
+      const toolCallId = typeof id === 'string' ? id : String(id);
       try {
-        const result = await executeTool(toolName, toolArgs, claims);
+        const result = await executeTool(toolName, toolArgs, claims, toolCallId);
         return { jsonrpc: '2.0', id, result };
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);

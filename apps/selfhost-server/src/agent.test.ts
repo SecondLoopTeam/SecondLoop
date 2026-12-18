@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { applyMutations, validateTypes, type GraphIR, type GraphMutation } from '@secondloop/core';
-import { proposeMutations } from './agent.js';
+import {
+  applyMutations,
+  applyMutationsLenient,
+  validateGraph,
+  validateTypes,
+  type GraphIR,
+  type GraphMutation,
+  type SkillSummary,
+} from '@secondloop/core';
+import { MAX_PROPOSAL_ATTEMPTS, proposeMutations } from './agent.js';
 
 /**
  * One-sentence workflow generation on a *blank* canvas.
@@ -140,5 +148,293 @@ describe('proposeMutations on a blank canvas', () => {
 
     expect(result.nodes.map((node) => node.id)).toEqual(['brief']);
     expect(result.edges).toEqual([]);
+  });
+});
+
+describe('proposeMutations prompt — real account connections', () => {
+  const BROWSER_SKILL: SkillSummary = {
+    uri: 'skill://douyin-crawl',
+    name: 'douyin-crawl',
+    description: '抓抖音数据',
+    allowedTools: ['browser_goto', 'browser_snapshot'],
+    executionTier: 'agentic',
+    inputs: [],
+    outputs: [
+      { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
+    ],
+    configSchema: [],
+  };
+
+  async function capturePrompt(extra: {
+    skills?: SkillSummary[];
+    browserProfiles?: Parameters<typeof proposeMutations>[0]['browserProfiles'];
+  }): Promise<string> {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: extra.skills ?? [],
+      scope: { kind: 'graph' },
+      instruction: '用我的抖音测试号抓一份热门视频',
+      ...(extra.browserProfiles === undefined ? {} : { browserProfiles: extra.browserProfiles }),
+    });
+    return captured;
+  }
+
+  it('lists the real connection and marks the browser skill so the model can bind it', async () => {
+    const prompt = await capturePrompt({
+      skills: [BROWSER_SKILL],
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws',
+          ownerActorId: 'op',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com/login',
+          allowedDomains: ['douyin.com', '*.douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+
+    expect(prompt).toContain('可用账号连接');
+    expect(prompt).toContain('douyin-test');
+    expect(prompt).toContain('抖音测试号');
+    expect(prompt).toContain('www.douyin.com');
+    // The binding field is named explicitly…
+    expect(prompt).toContain('browserProfileKey');
+    // …and the browser-capable skill is flagged in the palette.
+    expect(prompt).toMatch(/douyin-crawl.*browser/iu);
+  });
+
+  it('tells the model to suggest creating a connection when none matches', async () => {
+    const prompt = await capturePrompt({ browserProfiles: [] });
+    expect(prompt).toContain('（暂无）');
+    expect(prompt).toContain('新建');
+  });
+});
+/**
+ * The P0-1 regression: the real `group/deepseek-flash` model repeatedly produced a graph whose
+ * only step declared `inputs: []` and whose only artifact was fed *by* that step, so there was
+ * no entry artifact and the step was orphaned. `applyMutationsLenient` rejected it with an
+ * opaque "方案无法应用". These tests pin the bounded repair loop that feeds the exact validator
+ * error back to the model, mirroring the chat panel's tool loop.
+ */
+const DOUYIN_PROFILE = {
+  id: 'p1',
+  workspaceId: 'ws',
+  ownerActorId: 'op',
+  profileKey: 'douyin-test',
+  displayName: '抖音测试号',
+  startUrl: 'https://www.douyin.com',
+  allowedDomains: ['douyin.com', '*.douyin.com'],
+  status: 'active',
+  stateVersion: 0,
+  updatedAt: '2026-01-01T00:00:00Z',
+} as const;
+
+const WEB_RESEARCHER: SkillSummary = {
+  uri: 'skill://web-researcher',
+  name: 'web-researcher',
+  description: '浏览器调研',
+  allowedTools: ['browser_goto', 'browser_snapshot', 'browser_extract'],
+  executionTier: 'agentic',
+  inputs: [],
+  outputs: [
+    { slot: 'report', label: 'Report', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  configSchema: [],
+};
+
+/** The exact shape the real model emitted (captured live): step inputs [], artifact fed by the step. */
+const REAL_FAILURE_REPLY = {
+  summary: '用抖音测试号抓取前 20 个视频点赞数',
+  mutations: [
+    {
+      kind: 'addStep',
+      node: {
+        id: 'step_douyin_scrape',
+        nodeType: 'step',
+        label: '抓取抖音主页视频点赞',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+        inputs: [],
+        outputs: [
+          {
+            slot: 'report',
+            label: '报告',
+            required: true,
+            dataType: { media: 'json', cardinality: 'single' },
+          },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', objective: '抓取点赞', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'artifact_douyin_report',
+        nodeType: 'artifact',
+        label: '抖音视频点赞报告',
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    },
+    {
+      kind: 'connect',
+      edge: { source: 'step_douyin_scrape', target: 'artifact_douyin_report', slot: 'report', kind: 'data' },
+    },
+  ],
+};
+
+/** The corrected build: an entry artifact, a fed step with a real input port, and an output artifact. */
+const CORRECTED_REPLY = {
+  summary: '抖音视频抓取：入口需求 → 抓取步骤 → JSON 报告',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'douyin-brief',
+        nodeType: 'artifact',
+        label: '抓取需求',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '登录抖音，进入任意账号主页，抓取前 20 个视频的点赞数' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'douyin-scraper',
+        nodeType: 'step',
+        label: '登录抖音并抓取',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+        inputs: [
+          { slot: 'target', label: '抓取需求', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', objective: '抓取点赞', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'douyin-report',
+        nodeType: 'artifact',
+        label: '抖音视频点赞报告',
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    },
+    { kind: 'connect', edge: { source: 'douyin-brief', target: 'douyin-scraper', slot: 'target' } },
+    { kind: 'connect', edge: { source: 'douyin-scraper', target: 'douyin-report', slot: 'report' } },
+  ],
+};
+
+function sequencedGateway(replies: unknown[]): {
+  prompts: string[];
+  gateway: { invokeFastNode: (params: { messages: Array<{ content: unknown }> }) => Promise<{ outputText: string }> };
+} {
+  const prompts: string[] = [];
+  let index = 0;
+  return {
+    prompts,
+    gateway: {
+      invokeFastNode: async (params) => {
+        prompts.push(String(params.messages[0]?.content ?? ''));
+        const reply = replies[Math.min(index, replies.length - 1)];
+        index += 1;
+        return { outputText: JSON.stringify(reply) };
+      },
+    },
+  };
+}
+
+const DOUYIN_INSTRUCTION = '登录抖音，随便找一个账号，进入他的主页，抓取前 20 个视频，获取每个视频的点赞数量';
+
+function proposeDouyin(replies: unknown[]) {
+  const seq = sequencedGateway(replies);
+  return {
+    prompts: seq.prompts,
+    run: () =>
+      proposeMutations({
+        llmGateway: seq.gateway as never,
+        config: { actorId: 'operator' } as never,
+        graph: EMPTY_GRAPH,
+        blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+        skills: [WEB_RESEARCHER],
+        scope: { kind: 'graph' },
+        instruction: DOUYIN_INSTRUCTION,
+        browserProfiles: [DOUYIN_PROFILE] as never,
+      }),
+  };
+}
+
+describe('proposeMutations bounded repair loop (P0-1)', () => {
+  it('repairs the real "step inputs [] / no entry artifact" payload into a valid, wired graph', async () => {
+    const { run, prompts } = proposeDouyin([REAL_FAILURE_REPLY, CORRECTED_REPLY]);
+    const result = await run();
+
+    // The proposal now survives the same apply+validate the route uses.
+    const applied = applyMutationsLenient(EMPTY_GRAPH, result.mutations);
+    expect(applied.graph.nodes.length).toBeGreaterThan(0);
+    expect(validateGraph(applied.graph)).toEqual([]);
+    expect(validateTypes(applied.graph).filter((d) => d.state === 'incompatible')).toEqual([]);
+
+    // The browser step kept the real account binding.
+    const step = applied.graph.nodes.find((node) => node.id === 'douyin-scraper');
+    expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
+      'douyin-test',
+    );
+
+    // The second turn was told exactly why the first was rejected.
+    expect(prompts.length).toBe(2);
+    expect(prompts[1]).toMatch(/REJECTED/u);
+    expect(prompts[1]).toContain('既没有输入端口');
+  });
+
+  it('turns one Douyin instruction into a valid workflow with the browserProfileKey bound', async () => {
+    const { run } = proposeDouyin([CORRECTED_REPLY]);
+    const result = await run();
+
+    const applied = applyMutationsLenient(EMPTY_GRAPH, result.mutations).graph;
+    expect(validateGraph(applied)).toEqual([]);
+    expect(applied.nodes.filter((node) => node.nodeType === 'step')).toHaveLength(1);
+    const step = applied.nodes.find((node) => node.nodeType === 'step');
+    expect((step as { config?: { browserProfileKey?: string } }).config?.browserProfileKey).toBe('douyin-test');
+  });
+
+  it('is bounded at MAX_PROPOSAL_ATTEMPTS and returns the last proposal for the route gate', async () => {
+    const { run, prompts } = proposeDouyin([REAL_FAILURE_REPLY]);
+    // Does not throw: the proposer hands the last attempt back so the route's own
+    // applyMutationsLenient gate renders its clear Chinese 4xx and logs the rejection.
+    const result = await run();
+    expect(MAX_PROPOSAL_ATTEMPTS).toBe(3);
+    expect(prompts.length).toBe(MAX_PROPOSAL_ATTEMPTS);
+    expect(result.mutations.length).toBeGreaterThan(0);
+    // Still unusable, so the downstream gate (not a raw English 500) is what surfaces it.
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
+  });
+
+  it('teaches the one-shot prompt the well-formedness rules and shows the minimal example', async () => {
+    const { run, prompts } = proposeDouyin([{ summary: '', mutations: [] }]);
+    await run();
+    expect(prompts[0]).toContain('ENTRY artifact');
+    expect(prompts[0]).toContain('inputs: []');
+    expect(prompts[0]).toContain('Minimal end-to-end example');
   });
 });

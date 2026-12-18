@@ -13,6 +13,7 @@ import { computeInputHash, stepSourceIdentity } from './input-hash.js';
 import {
   MutationError,
   applyMutations,
+  applyMutationsLenient,
   isEmptyDiff,
   newArtifactNode,
   newLightStep,
@@ -757,5 +758,100 @@ describe('setSourceInput multi-attachment merge', () => {
       value: '新文本',
       assetUri: 'sl://local/uploads/legacy.png',
     });
+  });
+});
+
+describe('applyMutationsLenient', () => {
+  it('skips a setApproval aimed at a step but keeps the rest of the batch', () => {
+    // The live bug: a model wires steps, then hangs approval on one of those steps. The old
+    // bare `applyMutations` threw a MutationError and the whole one-sentence creation 500'd.
+    const mutations: GraphMutation[] = [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { label: 'Draft (renamed)' } },
+      { kind: 'setApproval', nodeId: 's-draft', requiresApproval: true },
+    ];
+
+    const result = applyMutationsLenient(pipelineGraph(), mutations);
+
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]?.mutation).toEqual(mutations[1]);
+    // The valid updateStep still landed…
+    expect(nodeOf<StepNode>(result.graph, 's-draft').label).toBe('Draft (renamed)');
+    // …and the graph it produced is still a legal one.
+    expect(validateGraph(result.graph)).toEqual([]);
+  });
+
+  it('skips a setSourceInput aimed at a step instead of failing the batch', () => {
+    const mutations: GraphMutation[] = [
+      { kind: 'setSourceInput', nodeId: 's-final', value: 'x' },
+      { kind: 'setBlackboard', entries: { topic: 't' } },
+    ];
+    const result = applyMutationsLenient(pipelineGraph(), mutations);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]?.mutation.kind).toBe('setSourceInput');
+    expect(validateGraph(result.graph)).toEqual([]);
+  });
+
+  it('skips an empty setApproval (requiresApproval:false, deliverable:false) as a no-op', () => {
+    const before = nodeOf<ArtifactNode>(pipelineGraph(), 'a-topic');
+    const result = applyMutationsLenient(pipelineGraph(), [
+      { kind: 'setApproval', nodeId: 'a-topic', requiresApproval: false, deliverable: false },
+    ]);
+    expect(result.skipped).toHaveLength(1);
+    // A no-op must leave the artifact exactly as it was, not stamp explicit false flags on it.
+    expect(nodeOf<ArtifactNode>(result.graph, 'a-topic')).toEqual(before);
+  });
+
+  it('applies a setApproval{false,false} that closes an existing approval instead of skipping it', () => {
+    const base = pipelineGraph();
+    const graphWithApproval: GraphIR = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.id === 'a-topic' ? ({ ...node, requiresApproval: true } as ArtifactNode) : node,
+      ),
+    };
+    const result = applyMutationsLenient(graphWithApproval, [
+      { kind: 'setApproval', nodeId: 'a-topic', requiresApproval: false, deliverable: false },
+    ]);
+    // Closing a real checkpoint is a legitimate edit: nothing is skipped, and the flag turns off.
+    expect(result.skipped).toHaveLength(0);
+    expect(nodeOf<ArtifactNode>(result.graph, 'a-topic').requiresApproval).toBe(false);
+  });
+
+  it('leaves an empty graph empty when every mutation was skipped — caller decides 4xx', () => {
+    // A lone empty setApproval on a node that does not exist is still skipped: it is a no-op,
+    // and skipping it is what lets the route answer a friendly 4xx instead of creating a
+    // workflow with an empty canvas.
+    const empty: GraphIR = {
+      graphId: 'graph-empty',
+      version: 1,
+      nodes: [],
+      edges: [],
+      blackboardSchemaVersion: 1,
+    };
+    const result = applyMutationsLenient(empty, [
+      { kind: 'setApproval', nodeId: 'ghost', requiresApproval: false, deliverable: false },
+    ]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.graph.nodes).toEqual([]);
+  });
+
+  it('still throws on errors that are not a wrong-node-kind mistake', () => {
+    // An unknown node, a dangling connect, or a setSourceInput on an already-filled entry are
+    // real mistakes; a lenient apply must not hide them.
+    expect(() =>
+      applyMutationsLenient(pipelineGraph(), [{ kind: 'removeNode', nodeId: 'ghost' }]),
+    ).toThrow(MutationError);
+    expect(() =>
+      applyMutationsLenient(pipelineGraph(), [
+        { kind: 'connect', edge: { source: 'a-topic', target: 'ghost', slot: 'topic' } },
+      ]),
+    ).toThrow(MutationError);
+    // a-draft is an artifact, but it already has an incoming edge: not an entry, not a
+    // node-kind mismatch, so this must propagate.
+    expect(() =>
+      applyMutationsLenient(pipelineGraph(), [
+        { kind: 'setSourceInput', nodeId: 'a-draft', value: 'x' },
+      ]),
+    ).toThrow(MutationError);
   });
 });

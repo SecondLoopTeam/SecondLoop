@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 import {
   loadSkillManifest,
@@ -14,8 +15,10 @@ import type {
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import {
+  isBlockedHostLikelyInternal,
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
+  normalizeHostname,
   runBuiltinTransform,
   skillDeclaresBrowserTools,
 } from '@secondloop/core';
@@ -38,6 +41,15 @@ import type { Dependencies } from './deps.js';
 // tokens are capped too — so a generous timeout does not buy a runaway run.
 export const DEFAULT_BUDGET: NodeBudget = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
 
+/**
+ * Default step ceiling for a browser (agentic) step.
+ *
+ * Browsing spends many steps on navigation, snapshots and extraction that a normal skill
+ * never needs; the generic 15 ran a real research step out of budget before it finished. Only
+ * the default is raised — a higher explicit budget still wins.
+ */
+export const BROWSER_DEFAULT_MAX_STEPS = 45;
+
 export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
 
 /**
@@ -53,8 +65,15 @@ export function stepPath(step: StepNode): StepPath {
   return step.executionTier === 'fast' ? 'fast' : 'agentic';
 }
 
-function budgetFor(context: NodeExecutionContext): NodeBudget {
-  return context.planned.node.budget ?? DEFAULT_BUDGET;
+function budgetFor(
+  context: NodeExecutionContext,
+  options: { browser?: boolean } = {},
+): NodeBudget {
+  const base = context.planned.node.budget ?? DEFAULT_BUDGET;
+  if (options.browser !== true) return base;
+  return base.maxSteps >= BROWSER_DEFAULT_MAX_STEPS
+    ? base
+    : { ...base, maxSteps: BROWSER_DEFAULT_MAX_STEPS };
 }
 
 /**
@@ -333,9 +352,14 @@ async function readArtifactValue(
 export async function startSandboxStep(
   deps: Dependencies,
   context: NodeExecutionContext,
-): Promise<{ jobId: string; sandboxSessionId?: string }> {  const step = context.planned.node;
+): Promise<{ jobId: string; sandboxSessionId?: string }> {
+  const step = context.planned.node;
   const attempt = context.attempt;
-  const budget = budgetFor(context);
+
+  // Resolve the browser capability first: a browser step gets a larger default step ceiling,
+  // and the LLM proxy budget must agree with what the container is told.
+  const browserMcp = await maybeIssueBrowserMcp(deps, context);
+  const budget = budgetFor(context, { browser: browserMcp !== undefined });
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
     actorId: deps.config.actorId,
@@ -351,8 +375,6 @@ export async function startSandboxStep(
 
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
-  const browserMcp = await maybeIssueBrowserMcp(deps, context);
-
   const dispatched = await deps.sandbox.dispatchSkillJob({
     runId: context.runId,
     nodeId: step.id,
@@ -394,6 +416,42 @@ export async function startSandboxStep(
       ? {}
       : { sandboxSessionId: dispatched.sandboxSessionId }),
   };
+}
+
+/**
+ * The domains an anonymous (no-profile) browser step may open, derived from its entry URL.
+ *
+ * A profile-less `web-researcher` has no `allowedDomains` in its config, so the allowlist came
+ * out empty and `matchesAllowedDomain(host, [])` refused everything — even the skill's own
+ * `targetUrl` (`https://www.douyin.com`). When the operator configured no domains, derive them
+ * from that entry URL: the apex plus its wildcard subdomain, so `www.douyin.com` allows
+ * `www.douyin.com`, `douyin.com` and any `*.douyin.com`. Only http/https is accepted. A host the
+ * SSRF gate itself refuses (loopback / private / link-local ranges, `localhost`, bare service
+ * names) derives nothing, so an anonymous run cannot be allowlisted into the internal network; a
+ * public IP literal is allowed by its exact host alone.
+ */
+export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>): string[] {
+  const rawUrl = config['targetUrl'];
+  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return [];
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return [];
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
+  const host = normalizeHostname(parsed.hostname);
+  if (host === '') return [];
+  // Never derive a domain the SSRF gate would itself block: loopback, private and link-local
+  // addresses, `localhost`, and bare service names are all internal targets.
+  if (isBlockedHostLikelyInternal(host)) return [];
+  // A public IP literal has no apex or subdomain; allow the exact address only.
+  if (isIP(host) !== 0) return [host];
+  // A single-label host is not a public FQDN (`localhost`, `redis`, ...). Reject it even if it
+  // was not named in the block list.
+  if (!host.includes('.')) return [];
+  const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
+  return [...new Set([host, apex, `*.${apex}`])];
 }
 
 /**
@@ -456,6 +514,13 @@ async function maybeIssueBrowserMcp(
     } else if (typeof declared === 'string') {
       allowedDomains = declared.split(',').map((value) => value.trim()).filter((value) => value !== '');
     }
+  }
+
+  // A profile-less run whose config declares no domains has an empty allowlist, which refused
+  // every navigation — including the skill's own entry URL. Fall back to deriving the domains
+  // from the step's `targetUrl` so an anonymous web-researcher can actually open its site.
+  if (allowedDomains.length === 0) {
+    allowedDomains = deriveAllowedDomainsFromConfig(config);
   }
 
   const issued = gateway.issueToken({

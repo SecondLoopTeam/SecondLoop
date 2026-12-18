@@ -291,6 +291,32 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         console.error('[browser] failed to publish checkpoint_waiting', error);
       }
     },
+    onToolEvent: async (event) => {
+      // Surface every browser tool call in the operator's execution log while the step runs.
+      // The event bus owns seq allocation now (one monotonic counter per run), so this only
+      // has to describe the event: re-reading the log for `max(seq)+1` here used to race the
+      // interpreter and other writers and lose whichever event lost the `(runId, seq)` race.
+      // `seq: 0` is a placeholder the bus overwrites with the seq it assigns.
+      try {
+        await eventBus.publish(event.runId, {
+          runId: event.runId,
+          nodeId: event.nodeId,
+          attempt: event.attempt,
+          seq: 0,
+          ts: Date.now(),
+          kind: event.phase === 'start' ? 'tool_start' : 'tool_end',
+          payload: {
+            toolName: event.tool,
+            detail: event.detail,
+            ...(event.toolCallId === undefined ? {} : { toolCallId: event.toolCallId }),
+            ...(event.phase === 'end' && event.ok === false ? { status: 'failed' } : {}),
+          },
+        });
+      } catch (error) {
+        // Observability must never break the tool call it observes.
+        console.error('[browser] failed to publish tool event', error);
+      }
+    },
   });
 
   const inngest = createInngestClient(config.inngest);

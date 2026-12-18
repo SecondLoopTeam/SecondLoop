@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ArtifactEnvelope, NodeExecutionContext, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { executeFastStep, startSandboxStep } from './executors.js';
+import { deriveAllowedDomainsFromConfig, executeFastStep, startSandboxStep } from './executors.js';
 
 /**
  * The sandbox dispatch must be keyed by *input slot*, not by artifact id.
@@ -113,6 +113,119 @@ function harness() {
   } as unknown as Dependencies;
   return { deps, dispatchSkillJob, recordActiveJob };
 }
+
+describe('deriveAllowedDomainsFromConfig', () => {
+  it('derives the apex and wildcard subdomain from a www target URL', () => {
+    const domains = deriveAllowedDomainsFromConfig({ targetUrl: 'https://www.douyin.com/' });
+
+    expect(domains).toContain('douyin.com');
+    expect(domains).toContain('*.douyin.com');
+    // The exact host the operator typed must be allowed too, or the entry URL is still refused.
+    expect(domains).toContain('www.douyin.com');
+  });
+
+  it('allows only the exact host for a public IP literal', () => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'http://93.184.216.34/page' })).toEqual([
+      '93.184.216.34',
+    ]);
+  });
+
+  it.each([
+    'http://127.0.0.1:8080/',
+    'http://localhost:3000',
+    'http://10.0.0.5/',
+    'http://[::1]/',
+    'http://169.254.169.254/',
+    'http://redis:6379/',
+  ])('refuses an internal or single-label host: %s', (targetUrl) => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl })).toEqual([]);
+  });
+
+  it('ignores a non-http protocol', () => {
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'ftp://example.com/file' })).toEqual([]);
+  });
+
+  it('returns nothing when the target URL is missing, blank or unparseable', () => {
+    expect(deriveAllowedDomainsFromConfig({})).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: '   ' })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'not a url' })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 42 })).toEqual([]);
+  });
+});
+
+/**
+ * An anonymous (profile-less) web-researcher must be able to open its own entry URL.
+ *
+ * Its configSchema declares `targetUrl` but no `allowedDomains`, so the allowlist used to be
+ * empty and `matchesAllowedDomain(host, [])` refused even `https://www.douyin.com`. The token
+ * must now carry domains derived from `targetUrl`.
+ */
+describe('startSandboxStep — anonymous browser allowlist', () => {
+  const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
+    baseSkillId: 'web-researcher',
+    baseSkillVersion: '0.1.0',
+    variantId: 'variant-1',
+    inputs: [],
+    outputs: [],
+    skillMarkdown: [
+      '---',
+      'name: web-researcher',
+      'description: research through the controlled browser',
+      'allowedTools:',
+      '  - browser_goto',
+      '  - browser_snapshot',
+      '---',
+      '',
+      '# Role',
+      'Research.',
+    ].join('\n'),
+  };
+
+  function anonymousContext(): NodeExecutionContext {
+    const base = context();
+    return {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...base.planned.node,
+          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+        },
+        // No `browserProfileKey`, no `allowedDomains`; only the entry URL the skill reads.
+        effectiveConfig: { targetUrl: 'https://www.douyin.com/' },
+      },
+    };
+  }
+
+  it('derives the allowlist from targetUrl when no profile or domains are configured', async () => {
+    const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
+    const issueToken = vi.fn((_params: unknown) => ({
+      token: 'browser-token',
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }));
+    const deps = {
+      config: {
+        actorId: 'operator',
+        workspaceId: 'ws-1',
+        publicBaseUrl: 'http://127.0.0.1:3099',
+        signingSecret: 'secret',
+      },
+      sandbox: { dispatchSkillJob },
+      repository: { recordActiveJob: vi.fn(async () => {}) },
+      llmGateway: { issueSandboxProxyToken: async () => 'token' },
+      browserGateway: { issueToken },
+      browserProfileStore: { getProfile: async () => null },
+    } as unknown as Dependencies;
+
+    await startSandboxStep(deps, anonymousContext());
+
+    expect(issueToken).toHaveBeenCalledTimes(1);
+    const issued = issueToken.mock.calls[0]?.[0] as unknown as { allowedDomains: string[] };
+    expect(issued.allowedDomains).toContain('douyin.com');
+    expect(issued.allowedDomains).toContain('*.douyin.com');
+    expect(issued.allowedDomains).toContain('www.douyin.com');
+  });
+});
 
 describe('startSandboxStep', () => {
   it('keys every dispatched input by its slot, never by artifact id', async () => {
@@ -256,5 +369,102 @@ describe('executeFastStep — empty output', () => {
     const outcome = await executeFastStep(deps, context());
     expect(outcome.status).toBe('failed');
     expect(outcome.status === 'failed' ? outcome.error : '').toContain('empty response');
+  });
+});
+
+/**
+ * A browser step spends many more steps than a normal skill: navigating, snapshotting and
+ * extracting across a site. The default ceiling is raised for browser steps only, and the
+ * raised value must reach both the dispatcher (the container's `SECONDLOOP_MAX_STEPS`) and the
+ * proxy token's budget.
+ */
+describe('startSandboxStep — browser step budget', () => {
+  const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
+    baseSkillId: 'web-researcher',
+    baseSkillVersion: '0.1.0',
+    variantId: 'variant-1',
+    inputs: [],
+    outputs: [],
+    skillMarkdown: [
+      '---',
+      'name: web-researcher',
+      'description: research through the controlled browser',
+      'allowedTools:',
+      '  - browser_goto',
+      '  - browser_snapshot',
+      '---',
+      '',
+      '# Role',
+      'Research.',
+    ].join('\n'),
+  };
+
+  function browserContext(): NodeExecutionContext {
+    const base = context();
+    return {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...base.planned.node,
+          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+        },
+      },
+    };
+  }
+
+  function browserHarness() {
+    const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
+    const recordActiveJob = vi.fn(async () => {});
+    const issueSandboxProxyToken = vi.fn(async (_params: unknown) => 'token');
+    const deps = {
+      config: {
+        actorId: 'operator',
+        workspaceId: 'ws-1',
+        publicBaseUrl: 'http://127.0.0.1:3099',
+        signingSecret: 'secret',
+      },
+      sandbox: { dispatchSkillJob },
+      repository: { recordActiveJob },
+      llmGateway: { issueSandboxProxyToken },
+      browserGateway: {
+        issueToken: () => ({
+          token: 'browser-token',
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        }),
+      },
+      browserProfileStore: {
+        getProfile: async () => null,
+      },
+    } as unknown as Dependencies;
+    return { deps, dispatchSkillJob, issueSandboxProxyToken };
+  }
+
+  it('raises a browser step to 45 when it carries the default 15', async () => {
+    const { deps, dispatchSkillJob, issueSandboxProxyToken } = browserHarness();
+
+    await startSandboxStep(deps, browserContext());
+
+    const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    };
+    expect(dispatched.budget.maxSteps).toBe(45);
+    // The proxy token must be minted against the same budget, or the container's own step
+    // counter and the gateway's would disagree.
+    const proxyBudget = (issueSandboxProxyToken.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    }).budget;
+    expect(proxyBudget.maxSteps).toBe(45);
+  });
+
+  it('keeps a non-browser step at the default 15', async () => {
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, context());
+
+    const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    };
+    expect(dispatched.budget.maxSteps).toBe(15);
   });
 });

@@ -3,6 +3,7 @@ import type {
   AgentScope,
   ArtifactNode,
   BlackboardSnapshot,
+  BrowserProfileSummary,
   DataTypeSpec,
   GraphIR,
   GraphMutation,
@@ -13,13 +14,17 @@ import type {
 } from '@secondloop/core';
 import {
   applyMutations,
+  applyMutationsLenient,
   artifactNodes,
   consumersOf,
   isArtifactNode,
   isStepNode,
   producerOf,
+  skillDeclaresBrowserTools,
   stepNodes,
+  validateGraph,
   validateTypes,
+  MutationError,
 } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
@@ -27,6 +32,7 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
+  renderGraphMutationExample,
 } from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
 
@@ -51,7 +57,25 @@ export interface ProposeParams {
   skills: readonly SkillSummary[];
   scope: AgentScope;
   instruction: string;
+  /**
+   * The operator's real website-account connections, so the model can bind a browser step to
+   * one instead of inventing a key. Absent in callers that build no browser context.
+   */
+  browserProfiles?: readonly BrowserProfileSummary[];
 }
+
+/**
+ * How many model turns the home-page proposal may spend before giving up.
+ *
+ * The chat panel has always repaired a rejected proposal (its tool loop feeds the exact
+ * `validateGraph` / `validateTypes` error back to the model). The one-shot text path had no
+ * such loop, so a model that emitted a step with `inputs: []` and no incoming edge — the
+ * exact shape `group/deepseek-flash` produced for the Douyin instruction — was rejected by
+ * `applyMutationsLenient` on the very first try and the operator saw a bare "方案无法应用".
+ * Three turns mirror the panel's practical repair budget without letting a stuck model burn
+ * an unbounded number of calls.
+ */
+export const MAX_PROPOSAL_ATTEMPTS = 3;
 
 export async function proposeMutations(params: ProposeParams): Promise<AgentMutateResponse> {
   if (params.scope.kind === 'node' && params.scope.mode === 'runtime') {
@@ -71,36 +95,129 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
   }
 
   const context = describeScope(params);
-  const prompt = buildPrompt(params, context);
+  let repair: string | undefined;
+  let lastSummary = 'Proposed change';
+  let lastNonEmpty: GraphMutation[] | null = null;
 
-  const reply = await params.llmGateway.invokeFastNode({
-    actorId: params.config.actorId,
-    // Empty on purpose: the gateway resolves the agent role at call time, so a model saved
-    // in the settings dialog reaches the graph-editing conversation instead of the value
-    // the process happened to boot with.
-    modelRef: '',
-    messages: [{ role: 'user', content: prompt }],
-    budget: { maxSteps: 1, maxTokens: 4096, timeoutSec: 120 },
-    onDelta: async () => {},
-  });
+  // Bounded repair loop: validate the proposal with the *same* primitives the route applies
+  // it with (`applyMutationsLenient` + `validateGraph` + `validateTypes`), and on failure feed
+  // the precise error back into the next turn's instruction. This is the one-shot analogue
+  // of the chat panel's `propose_workflow_changes` tool loop, which is why the panel builds a
+  // working graph where the home page used to fail.
+  for (let attempt = 0; attempt < MAX_PROPOSAL_ATTEMPTS; attempt += 1) {
+    const prompt = buildPrompt(params, context, repair);
 
-  // An upstream that streams no deltas is not a successful proposal. Without this the
-  // caller applies an empty batch and the operator gets a workflow whose canvas is blank,
-  // with nothing to explain why — which is exactly what "generate from one sentence"
-  // looked like before the empty case was distinguished from the "no change" case.
-  if (reply.outputText.trim() === '') {
-    throw new Error('模型没有返回任何内容，请重试或换一个模型。');
+    const reply = await params.llmGateway.invokeFastNode({
+      actorId: params.config.actorId,
+      // Empty on purpose: the gateway resolves the agent role at call time, so a model saved
+      // in the settings dialog reaches the graph-editing conversation instead of the value
+      // the process happened to boot with.
+      modelRef: '',
+      messages: [{ role: 'user', content: prompt }],
+      budget: { maxSteps: 1, maxTokens: 4096, timeoutSec: 120 },
+      onDelta: async () => {},
+    });
+
+    // An upstream that streams no deltas is not a successful proposal. Without this the
+    // caller applies an empty batch and the operator gets a workflow whose canvas is blank,
+    // with nothing to explain why — which is exactly what "generate from one sentence"
+    // looked like before the empty case was distinguished from the "no change" case. An
+    // empty reply is an upstream failure, not a repairable proposal, so it aborts the loop.
+    if (reply.outputText.trim() === '') {
+      throw new Error('模型没有返回任何内容，请重试或换一个模型。');
+    }
+
+    const parsed = parseAgentReply(reply.outputText);
+    lastSummary = parsed.summary;
+    const mutations = sanitizeMutations(parsed.mutations, params.graph, params.scope);
+
+    if (mutations.length === 0) {
+      // Valid JSON but nothing survived sanitising: the model answered "no change", used a
+      // shape/ids the mutation layer drops, or returned an empty batch. This is not a
+      // *repairable* proposal (there is nothing to validate and feed back), and the one-shot
+      // drawer's `agentMutate` relies on a single model turn here — so return empty straight
+      // away and let the caller keep its established "没有生成有效工作流" 400.
+      return { mutations: [], summary: parsed.summary, conflicts: [] };
+    }
+
+    const check = checkProposal(params.graph, params.scope, mutations);
+    if (check.ok) {
+      return {
+        mutations,
+        summary: parsed.summary,
+        conflicts: collectConflicts(params.graph, mutations, params.scope),
+      };
+    }
+    lastNonEmpty = mutations;
+    repair = check.reason;
   }
 
-  const parsed = parseAgentReply(reply.outputText);
-  const mutations = sanitizeMutations(parsed.mutations, params.graph, params.scope);
-  const conflicts = collectConflicts(params.graph, mutations, params.scope);
+  // Every turn produced a structurally valid but unusable graph. Return the last proposal so
+  // the route's own `applyMutationsLenient` gate renders its established clear-Chinese 4xx
+  // ("方案无法应用") and logs the exact rejection — rather than throwing a raw MutationError.
+  // The repair loop's job was to raise the chance the model *converges*; the fallback is
+  // unchanged from before this fix.
+  if (lastNonEmpty !== null) {
+    return {
+      mutations: lastNonEmpty,
+      summary: lastSummary,
+      conflicts: collectConflicts(params.graph, lastNonEmpty, params.scope),
+    };
+  }
 
-  return {
-    mutations,
-    summary: parsed.summary,
-    conflicts,
-  };
+  // Nothing but empty replies: preserve the previous "no mutations" result so the route's
+  // existing 400 ("模型没有生成有效工作流") still fires.
+  return { mutations: [], summary: lastSummary, conflicts: [] };
+}
+
+interface ProposalCheck {
+  ok: boolean;
+  reason: string;
+}
+
+/**
+ * Validate a proposal exactly the way the route will apply it.
+ *
+ * `applyMutationsLenient({ validate: false })` first, so wrong-node-kind mutations (a
+ * `setApproval` hung on a step) are skipped rather than failing the whole batch — matching
+ * the route. Then the two checks the route's final `applyMutationsLenient` relies on:
+ * `validateGraph` for topology (entry artifact / orphan step / cycles) and `validateTypes`
+ * for incompatible ports inside the editable scope. Anything that fails becomes the repair
+ * instruction for the next turn.
+ */
+function checkProposal(graph: GraphIR, scope: AgentScope, mutations: readonly GraphMutation[]): ProposalCheck {
+  let next: GraphIR;
+  try {
+    next = applyMutationsLenient(graph, mutations, { validate: false }).graph;
+  } catch (error) {
+    if (error instanceof MutationError) return { ok: false, reason: error.message };
+    throw error;
+  }
+
+  // Only *newly introduced* problems count. A node-scoped edit on a draft that already had an
+  // unrelated diagnostic must not be rejected for something the proposal never touched, so
+  // the input graph's own problems are subtracted before deciding whether to repair.
+  const before = new Set(problemMessages(graph, scope));
+  const introduced = problemMessages(next, scope).filter((message) => !before.has(message));
+
+  if (introduced.length > 0) return { ok: false, reason: introduced.join('；') };
+  return { ok: true, reason: '' };
+}
+
+/** Topology + in-scope type-incompatibility messages for one graph. */
+function problemMessages(graph: GraphIR, scope: AgentScope): string[] {
+  const scopeIds =
+    scope.kind === 'node' ? new Set([scope.nodeId]) : new Set(graph.nodes.map((node) => node.id));
+  const issues = validateGraph(graph).map((issue) => issue.message);
+  const incompatible = validateTypes(graph)
+    .filter((diagnostic) => {
+      if (diagnostic.state !== 'incompatible') return false;
+      const edge = graph.edges.find((candidate) => candidate.id === diagnostic.edgeId);
+      if (edge === undefined) return false;
+      return scopeIds.has(edge.source) && scopeIds.has(edge.target);
+    })
+    .map((diagnostic) => diagnostic.message);
+  return [...issues, ...incompatible];
 }
 
 interface ScopeContext {
@@ -171,7 +288,70 @@ export function describeNode(node: StepNode | ArtifactNode): string {
   return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]`;
 }
 
-function buildPrompt(params: ProposeParams, context: ScopeContext): string {
+/**
+ * A zero-sensitive projection of a website-account connection, for the model's context.
+ *
+ * Deliberately not the whole {@link BrowserProfileSummary}: id, owner, state version and any
+ * login material stay out of the prompt. Only what a person would recognise (name, key, site,
+ * allowlisted domains, status) travels, which is exactly what the model needs to match a
+ * request like "用我的抖音测试号抓数据" to a real profileKey.
+ */
+export interface AccountConnectionSummary {
+  profileKey: string;
+  displayName: string;
+  host: string;
+  allowedDomains: string[];
+  status: string;
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+/** Project stored browser profiles into the safe summary the prompt and tools may show. */
+export function summarizeBrowserProfiles(
+  profiles: readonly BrowserProfileSummary[],
+): AccountConnectionSummary[] {
+  return profiles.map((profile) => ({
+    profileKey: profile.profileKey,
+    displayName: profile.displayName,
+    host: hostOf(profile.startUrl),
+    allowedDomains: [...profile.allowedDomains],
+    status: profile.status,
+  }));
+}
+
+/**
+ * The "可用账号连接" block shared by the one-shot and streaming agents, so both tell the model
+ * the same thing: bind a real profileKey to a browser step, or tell the operator to create one.
+ */
+export function describeAccountConnections(
+  connections: readonly AccountConnectionSummary[],
+): string {
+  if (connections.length === 0) {
+    return [
+      '可用账号连接：（暂无）',
+      '当需求明确要求登录某网站但这里没有匹配的账号连接时，请在 summary 中提示操作者先去「网站账号」新建并登录该连接，不要凭空编造 profileKey，也不要给步骤绑定不存在的账号。',
+    ].join('\n');
+  }
+  const lines = connections.map(
+    (connection) =>
+      `- profileKey=${connection.profileKey} | 名称=${connection.displayName} | 站点=${
+        connection.host === '' ? '(未知)' : connection.host
+      } | 允许域名=${connection.allowedDomains.join(',')} | 状态=${connection.status}`,
+  );
+  return [
+    '可用账号连接（真实存在，可用于浏览器步骤）：',
+    ...lines,
+    '绑定规则：当需求命中上述某个站点或某个连接名称时，找到对应的浏览器步骤（技能 allowedTools 含 browser_*），在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上设为匹配的 profileKey，一个步骤只绑定一个连接。没有匹配连接时不要硬塞 profileKey，改为在 summary 中提示操作者新建连接。',
+  ].join('\n');
+}
+
+function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: string): string {
   const scopeLine =
     params.scope.kind === 'node'
       ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
@@ -184,7 +364,9 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
           .join(',')}] out=[${skill.outputs
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
-          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]`,
+          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]${
+          skillDeclaresBrowserTools(skill.allowedTools) ? ' browser' : ''
+        }`,
     )
     .join('\n');
 
@@ -216,6 +398,8 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
     '',
     'Blackboard (shared context, not a node):',
     blackboard === '' ? '(empty)' : blackboard,
+    '',
+    describeAccountConnections(summarizeBrowserProfiles(params.browserProfiles ?? [])),
     neighbours,
     '',
     'Available skills:',
@@ -233,6 +417,23 @@ function buildPrompt(params: ProposeParams, context: ScopeContext): string {
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
     '',
+    'Well-formedness rules (the resulting graph is validated; a violation rejects the whole proposal):',
+    '- The graph must contain at least one ENTRY artifact: an artifact node that no edge feeds (normally with a sourceInput) and that feeds a downstream step. Without one the graph cannot start running.',
+    '- Every step must declare at least one input port AND be connected from an upstream artifact into that input port. A step with `inputs: []` and no incoming edge is an orphan the validator rejects.',
+    '- A skill whose palette entry shows `in=[]` declares no input ports of its own. If you place such a skill in the pipeline you MUST add an input port to that step (dataType matching the upstream artifact) and connect an upstream artifact into it — do not leave `inputs: []`.',
+    '- Wire each link as: entry artifact → step (artifact→step, slot = the step input port) → output artifact (step→artifact, slot = the step output port).',
+    '',
+    'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
+    renderGraphMutationExample(),
+    '',
+    ...(repair === undefined
+      ? []
+      : [
+          'The previous proposal was REJECTED by the validator for this exact reason:',
+          repair,
+          'Fix that specific problem and return a COMPLETE replacement mutations array (not a diff, not only the changed nodes). Do not repeat the same mistake.',
+          '',
+        ]),
     SKILL_AUTHORING_RULES,
     '',
     `Instruction: ${params.instruction}`,

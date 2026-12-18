@@ -22,8 +22,42 @@ describe('parseFailure', () => {
     expect((await parseFailure(response)).message).toBe('nothing_to_undo');
   });
 
-  it('falls back to status text for a non-JSON body', async () => {
+  it('falls back to a Chinese status message for a non-JSON body, never English statusText', async () => {
     const response = new Response('boom', { status: 502, statusText: 'Bad Gateway' });
-    expect((await parseFailure(response)).message).toBe('Bad Gateway');
+    const message = (await parseFailure(response)).message;
+    expect(message).toBe('服务暂时不可用，请稍后重试');
+    // The English `statusText` must not reach the operator.
+    expect(message).not.toContain('Bad Gateway');
+  });
+
+  it('maps a non-JSON 500 to the same Chinese service message', async () => {
+    const response = new Response('<html>crash</html>', {
+      status: 500,
+      statusText: 'Internal Server Error',
+    });
+    const message = (await parseFailure(response)).message;
+    expect(message).toBe('服务暂时不可用，请稍后重试');
+    expect(message).not.toContain('Internal Server Error');
+  });
+
+  it('maps other statuses without a body to a generic Chinese retry line', async () => {
+    const response = new Response('nope', { status: 400, statusText: 'Bad Request' });
+    expect((await parseFailure(response)).message).toBe('请求失败，请重试');
+  });
+
+  it.each([503, 504])(
+    'maps a non-JSON %i to the Chinese service-unavailable message',
+    async (status) => {
+      const response = new Response('down', { status, statusText: 'Service Unavailable' });
+      expect((await parseFailure(response)).message).toBe('服务暂时不可用，请稍后重试');
+    },
+  );
+
+  it('maps a non-JSON 429 to the Chinese too-many-requests message', async () => {
+    const response = new Response('slow down', {
+      status: 429,
+      statusText: 'Too Many Requests',
+    });
+    expect((await parseFailure(response)).message).toBe('请求过于频繁，请稍后再试');
   });
 });

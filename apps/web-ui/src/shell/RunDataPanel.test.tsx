@@ -238,6 +238,33 @@ describe('RunDataPanel expanded', () => {
     expect(artifactRow?.textContent).not.toContain('12.4');
   });
 
+  it('shows the fallback wall-clock span on a failed step row that reported no duration', async () => {
+    // The header already falls back to `finishedAt - startedAt` for a failed step; the row
+    // used to read `durationMs ?? usage.durationMs` on its own and print "0 毫秒", so the
+    // same run claimed real seconds in one place and nothing in the other. Both now share
+    // `stepDurationMs`.
+    const failedRun: RunView = {
+      ...runView(),
+      status: 'failed',
+      nodes: [
+        {
+          nodeId: 's-1',
+          nodeType: 'step',
+          state: 'failed',
+          attempt: 1,
+          startedAt: '2026-01-01T00:00:00.000Z',
+          finishedAt: '2026-01-01T00:00:15.000Z',
+          inputArtifactNodeIds: ['a-entry'],
+        },
+      ],
+    };
+    const container = await mount(<RunDataPanel {...props({ run: failedRun })} />);
+    expect(container.textContent).toContain('总耗时 15.0 秒');
+    const row = container.querySelector('[data-run-node="s-1"]');
+    expect(row?.textContent).toContain('15.0 秒');
+    expect(row?.textContent).not.toContain('0 毫秒');
+  });
+
   it('shows a Chinese guide when there is no run', async () => {
     const container = await mount(<RunDataPanel {...props({ run: null })} />);
     expect(container.querySelector('[data-run-empty]')).not.toBeNull();

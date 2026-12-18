@@ -40,11 +40,90 @@ export function describeRunError(message: string): string {
   if (/^node \S+ timed out/.test(message)) {
     return '这个节点运行超时，请重试';
   }
+  const browser = describeBrowserError(message);
+  if (browser !== null) return browser;
   const sanitized = hideLocalPaths(message);
   if (sanitized !== '' && !/[\u4e00-\u9fff]/u.test(sanitized)) {
-    return '这一步运行没有成功，请重试；若持续失败请检查模型设置';
+    return '这一步运行没有成功，请重试';
   }
   return sanitized;
+}
+
+/**
+ * The precise Chinese explanation for a failed browser tool call.
+ *
+ * The browser provider throws English diagnostics — the navigation gate rejects with
+ * `navigation rejected (<reason>): <url>` and Playwright's `goto` fails with
+ * `page.goto: net::ERR_*`. None of that reached an operator as anything but the generic
+ * "检查模型设置" hint, so a blocked domain read exactly like a dead model. Each branch here
+ * names the business cause. The output is a fixed Chinese sentence that never echoes the URL
+ * or any browser token, so a Cookie/CDP credential can never leak through it.
+ *
+ * Returns `null` when the message is not a browser failure. A message that already contains
+ * Chinese is not a raw browser error and is left for the caller's pass-through. Bare Node
+ * tokens (`ENOTFOUND`, `ECONNREFUSED`, `ECONNRESET`, a naked `Timeout`) are deliberately NOT
+ * matched: without a `net::`/`goto` context they are a `fetch` to the model provider and belong
+ * to the model-configuration path, not to the browser.
+ */
+function describeBrowserError(message: string): string | null {
+  if (/[\u4e00-\u9fff]/u.test(message)) return null;
+  // The navigation gate's own rejections, before Playwright's network errors.
+  if (
+    /domain_not_allowed|\bnot in\b.*allowlist|\boff the allowlist\b|\ballowlist\b/i.test(message)
+  ) {
+    return '目标网址不在允许访问的域名范围内，请为该步骤配置账号连接或允许域名';
+  }
+  if (/forbidden_protocol/i.test(message)) {
+    return '该网址协议不允许，仅支持 http/https';
+  }
+  if (/blocked_(?:host|ip)\b|resolves to internal address/i.test(message)) {
+    return '该网址指向不允许的地址';
+  }
+  if (/invalid_url/i.test(message)) {
+    return '目标网址格式不正确，请检查后重试';
+  }
+  // Timeouts: Playwright raises `page.goto: Timeout 30000ms exceeded.` (the `goto` context) or a
+  // `net::ERR_TIMED_OUT`. A bare `Timeout` has neither and falls through to the model path.
+  if (/net::ERR_(?:CONNECTION_)?TIMED_OUT/i.test(message) || /goto.*timeout/i.test(message)) {
+    return '网页打开超时，请稍后重试或检查目标网址';
+  }
+  // Chromium-specific connection failures. Bare `ENOTFOUND`/`ECONNREFUSED`/`ECONNRESET` are
+  // deliberately not matched here — without the `net::` prefix they are Node `fetch` errors to
+  // the model provider, which `errorLooksLikeModelConfig` classifies as a model problem.
+  if (
+    /net::ERR_(?:NAME_NOT_RESOLVED|CONNECTION_[A-Z_]+|INTERNET_DISCONNECTED)/i.test(message) ||
+    /ERR_CONNECTION_/i.test(message)
+  ) {
+    return '网页连接失败，请检查目标网址或网络';
+  }
+  return null;
+}
+
+/**
+ * Browser failures that must never be offered the "去检查模型设置" shortcut.
+ *
+ * These are the browser-specific shapes (the navigation gate's reasons and Chromium's
+ * `net::ERR_*` / `page.goto` diagnostics). A bare `ECONNREFUSED`/`ENOTFOUND` is deliberately
+ * excluded: without the `net::` prefix it is a Node `fetch` to the model provider, which *is*
+ * a model-configuration problem.
+ */
+const BROWSER_ERROR_PATTERNS: readonly RegExp[] = [
+  /navigation rejected/i,
+  /\boff the allowlist\b/i,
+  /domain_not_allowed/i,
+  /forbidden_protocol/i,
+  /blocked_(?:host|ip)\b/i,
+  /invalid_url/i,
+  /net::ERR_/i,
+  // A Playwright page/action diagnostic (`page.goto:`, `page.click: Timeout …`). The action
+  // prefix keeps a bare element-action `Timeout` out of the model-settings path even though a
+  // naked `Timeout` with no such prefix is treated as a model failure.
+  /(?:page|elementHandle|locator|frame)\.[\w]+[.:]/i,
+  /ERR_CONNECTION_/i,
+];
+
+function isBrowserErrorMessage(message: string): boolean {
+  return BROWSER_ERROR_PATTERNS.some((pattern) => pattern.test(message));
 }
 
 /**
@@ -71,7 +150,9 @@ const MODEL_CONFIG_PATTERNS: readonly RegExp[] = [
   /llm upstream responded/,
   /image upstream responded/,
   /econnrefused/,
+  /econnreset/,
   /etimedout/,
+  /\btimeout\b/,
   /enotfound/,
   /model returned an empty response/,
   /unauthorized/,
@@ -90,6 +171,9 @@ const MODEL_CONFIG_PATTERNS: readonly RegExp[] = [
 ];
 
 export function errorLooksLikeModelConfig(message: string): boolean {
+  // A browser/network failure must never surface the model-settings shortcut, however its
+  // raw text happens to overlap a model pattern.
+  if (isBrowserErrorMessage(message)) return false;
   const raw = message.toLowerCase();
   if (MODEL_CONFIG_PATTERNS.some((pattern) => pattern.test(raw))) return true;
   const described = describeRunError(message).toLowerCase();

@@ -40,7 +40,7 @@ describe('describeRunError', () => {
 
   it('replaces English-only prose with the generic hint', () => {
     expect(describeRunError('see https://example.com/docs/a/b for details')).toBe(
-      '这一步运行没有成功，请重试；若持续失败请检查模型设置',
+      '这一步运行没有成功，请重试',
     );
   });
 
@@ -129,9 +129,11 @@ describe('describeRunError', () => {
       'TypeError: Cannot read properties of undefined (reading "foo")',
     );
 
-    expect(described).toBe('这一步运行没有成功，请重试；若持续失败请检查模型设置');
+    expect(described).toBe('这一步运行没有成功，请重试');
     expect(described).toMatch(/[\u4e00-\u9fff]/u);
     expect(described).not.toMatch(/[A-Za-z]/);
+    // The generic fallback must not send the operator to model settings.
+    expect(described).not.toContain('模型设置');
   });
 
   it('keeps a Chinese message unchanged', () => {
@@ -142,6 +144,80 @@ describe('describeRunError', () => {
     const mixed = '步骤执行失败: ECONNREFUSED 127.0.0.1';
 
     expect(describeRunError(mixed)).toBe(mixed);
+  });
+});
+
+
+describe('describeRunError — browser failures', () => {
+  it('explains a domain that is not on the allowlist', () => {
+    const described = describeRunError(
+      'navigation rejected (domain_not_allowed): https://www.douyin.com/',
+    );
+    expect(described).toBe('目标网址不在允许访问的域名范围内，请为该步骤配置账号连接或允许域名');
+  });
+
+  it('explains a redirect off the allowlist', () => {
+    const described = describeRunError(
+      'navigation redirected off the allowlist to https://evil.example/x (domain_not_allowed)',
+    );
+    expect(described).toContain('不在允许访问的域名范围内');
+    expect(described).not.toContain('evil.example');
+  });
+
+  it('explains a forbidden protocol', () => {
+    expect(describeRunError('navigation rejected (forbidden_protocol): file:///etc/passwd')).toBe(
+      '该网址协议不允许，仅支持 http/https',
+    );
+  });
+
+  it('explains a blocked host / private address', () => {
+    expect(describeRunError('navigation rejected (blocked_host): http://169.254.169.254/')).toBe(
+      '该网址指向不允许的地址',
+    );
+  });
+
+  it('explains an invalid URL without echoing it', () => {
+    const described = describeRunError('navigation rejected (invalid_url): not a url');
+    expect(described).toBe('目标网址格式不正确，请检查后重试');
+    expect(described).not.toContain('not a url');
+  });
+
+  it.each([
+    'page.goto: net::ERR_TIMED_OUT at https://www.douyin.com/',
+    'page.goto: Timeout 30000ms exceeded.',
+    'net::ERR_CONNECTION_TIMED_OUT',
+    'page.goto: net::ERR_CONNECTION_TIMED_OUT',
+  ])('explains a page-open timeout: %s', (raw) => {
+    expect(describeRunError(raw)).toBe('网页打开超时，请稍后重试或检查目标网址');
+  });
+
+  it.each([
+    'page.goto: net::ERR_NAME_NOT_RESOLVED at https://www.douyin.com/',
+    'net::ERR_CONNECTION_REFUSED',
+    'net::ERR_CONNECTION_RESET',
+  ])('explains a connection failure: %s', (raw) => {
+    expect(describeRunError(raw)).toBe('网页连接失败，请检查目标网址或网络');
+  });
+
+  it.each(['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'Timeout 5000ms'])(
+    'does not turn the bare Node token into a browser failure: %s',
+    (raw) => {
+      const described = describeRunError(raw);
+      expect(described).not.toBe('网页连接失败，请检查目标网址或网络');
+      expect(described).not.toBe('网页打开超时，请稍后重试或检查目标网址');
+      // A bare token is a `fetch` to the model provider: the model-settings path owns it.
+      expect(errorLooksLikeModelConfig(raw)).toBe(true);
+    },
+  );
+
+  it('never leaks a URL or a browser token from a rejection', () => {
+    const described = describeRunError(
+      'navigation rejected (domain_not_allowed): https://www.douyin.com/?cookie=abc&cdp=ws://127.0.0.1:9223/token-xyz',
+    );
+    expect(described).not.toContain('cookie');
+    expect(described).not.toContain('cdp');
+    expect(described).not.toContain('token-xyz');
+    expect(described).not.toContain('9223');
   });
 });
 
@@ -181,6 +257,23 @@ describe('errorLooksLikeModelConfig', () => {
       'model returned an empty response (0 completion tokens)',
     ]) {
       expect(errorLooksLikeModelConfig(describeRunError(raw)), raw).toBe(true);
+    }
+  });
+
+  it('does not misclassify a browser or network failure as model config', () => {
+    for (const message of [
+      'navigation rejected (domain_not_allowed): https://www.douyin.com/',
+      'navigation rejected (forbidden_protocol): file:///etc/passwd',
+      'navigation rejected (blocked_host): http://169.254.169.254/',
+      'navigation rejected (invalid_url): not a url',
+      'navigation redirected off the allowlist to https://x (domain_not_allowed)',
+      'page.goto: Timeout 30000ms exceeded.',
+      'page.goto: net::ERR_TIMED_OUT at https://www.douyin.com/',
+      'page.click: Timeout 10000ms exceeded.',
+      'net::ERR_NAME_NOT_RESOLVED',
+      'net::ERR_CONNECTION_REFUSED',
+    ]) {
+      expect(errorLooksLikeModelConfig(message), message).toBe(false);
     }
   });
 

@@ -255,3 +255,78 @@ describe('artifactFailureMessage', () => {
     });
   });
 });
+
+describe('buildTraceTimeline — browser tool titles and detail', () => {
+  it('maps each controlled browser tool to its specific Chinese action', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'browser_goto' }),
+      event(2, 'tool_start', { toolName: 'browser_snapshot' }),
+      event(3, 'tool_start', { toolName: 'browser_click' }),
+      event(4, 'tool_start', { toolName: 'browser_fill' }),
+      event(5, 'tool_start', { toolName: 'browser_extract' }),
+      event(6, 'tool_start', { toolName: 'request_human_login' }),
+    ]);
+    expect(timeline.map((entry) => entry.title)).toEqual([
+      '打开网页',
+      '检查页面',
+      '点击页面元素',
+      '填写页面表单',
+      '提取网页信息',
+      '请求人工登录',
+    ]);
+    // No raw English tool name may survive into a title.
+    const joined = JSON.stringify(timeline);
+    for (const raw of ['browser_goto', 'browser_snapshot', 'request_human_login']) {
+      expect(joined).not.toContain(raw);
+    }
+  });
+
+  it('also titles namespaced MCP browser tools by their action', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'mcp__browser__browser_snapshot' }),
+      event(2, 'tool_start', { toolName: 'mcp__browser__browser_goto' }),
+    ]);
+    expect(timeline[0]?.title).toBe('检查页面');
+    expect(timeline[1]?.title).toBe('打开网页');
+  });
+
+  it('shows the Chinese tool detail under the action line', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'browser_goto', detail: '打开 example.com/pricing' }),
+      event(2, 'tool_start', { toolName: 'browser_fill', detail: '填写 #q' }),
+    ]);
+    expect(timeline[0]?.detail).toBe('打开 example.com/pricing');
+    expect(timeline[1]?.detail).toBe('填写 #q');
+  });
+
+  it('shows the redacted failure reason on a failed tool_end, translated to Chinese', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', { status: 'failed', detail: '页面需要登录后才能访问' }),
+    ]);
+    expect(timeline[0]?.title).toBe('工具调用失败');
+    expect(timeline[0]?.tone).toBe('error');
+    expect(timeline[0]?.detail).toBe('页面需要登录后才能访问');
+  });
+
+  it('turns an English failure reason into a Chinese message, never a bare error', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', { status: 'failed', detail: 'navigation rejected: https://evil.example/x' }),
+    ]);
+    expect(timeline[0]?.title).toBe('工具调用失败');
+    expect(timeline[0]?.detail).toBeTruthy();
+    expect(timeline[0]?.detail).not.toContain('navigation rejected');
+    expect(/[\u4e00-\u9fff]/u.test(timeline[0]?.detail ?? '')).toBe(true);
+  });
+
+  it('leaves detail undefined on a successful tool_end with no reason shown', () => {
+    const timeline = buildTraceTimeline([event(1, 'tool_end', { status: 'succeeded' })]);
+    expect(timeline[0]?.title).toBe('工具调用完成');
+    expect(timeline[0]?.detail).toBeUndefined();
+  });
+
+  it('leaves detail undefined when the tool event carries none', () => {
+    const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName: 'browser_snapshot' })]);
+    expect(timeline[0]?.title).toBe('检查页面');
+    expect(timeline[0]?.detail).toBeUndefined();
+  });
+});

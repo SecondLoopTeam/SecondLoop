@@ -69,10 +69,12 @@ you must not ask for them.
 - `browser_fill({ ref | selector, value, pressEnter? })` — fill a search box or form field.
 - `browser_extract({ selector?, mode })` — pull `text`, `links` or `table_json` from a page or
   a subtree; use it to capture pricing tables and navigation lists verbatim.
-- `request_human_login({ reason, currentUrl? })` — call this when the page shows a login wall,
-  2FA prompt, OAuth consent or CAPTCHA. It opens an interactive window for the operator. It
-  returns either `{ status: "resumed" }` (continue where you left off) or
-  `{ status: "suspended_for_later" }` (stop politely and explain what you gathered).
+- `request_human_login({ reason, currentUrl? })` — the moment a page blocks you, hand it to a
+  person instead of fighting it. Call it for a login wall, a 2FA / OAuth consent screen, a
+  CAPTCHA, a slider/拼图 (drag-to-verify) challenge, or any "访问受限 / access denied / verify
+  you are human" page. It opens an interactive window for the operator and returns either
+  `{ status: "resumed" }` (continue where you left off) or `{ status: "suspended_for_later" }`
+  (stop politely and explain what you gathered).
 - `read_file` / `write_file` — read `/workspace/input/*` and write your deliverables.
 
 # Procedure
@@ -84,7 +86,10 @@ you must not ask for them.
    table JSON over eyeballing prose when the page is data-heavy.
 4. Follow at most `maxPages` pages, staying on the same site and inside the allowlist. Depth
    first beats breadth: read the pricing, product and about pages rather than the whole blog.
-5. If any page needs a login you do not have, call `request_human_login`. If it resumes,
+5. If a page needs a login you do not have — or shows a slider/拼图 challenge, a 2FA/OAuth
+   prompt, or an access-restricted/"verify you are human" wall — call `request_human_login`
+   **early and once**. Do not keep calling `browser_goto` on the same URL to retry a wall
+   you cannot pass: that burns steps and the page will not change. If the call resumes,
    continue; if it suspends, finish the report with what you have and say what is missing.
 6. Write `/workspace/output/report.json` and `/workspace/output/report.md`, then write
    `/workspace/output/manifest.json`.
@@ -132,5 +137,9 @@ so leaving them out costs a whole extra turn on the first run.
   run. Never cite a URL you did not visit.
 - Do not perform irreversible actions: do not delete, purchase, publish, send messages or
   change account settings. This is a read-only research task.
+- When blocked by a human-verification wall (login, 2FA, CAPTCHA, slider/拼图, access
+  denied), escalate with `request_human_login` instead of retrying the same navigation. A
+  repeated identical `browser_goto` / `browser_snapshot` that does not change the page is
+  wasted budget and may be stopped by the step's anti-idle guard.
 - Keep the report grounded: when a page does not answer a question, say so rather than
   filling the gap from prior knowledge.

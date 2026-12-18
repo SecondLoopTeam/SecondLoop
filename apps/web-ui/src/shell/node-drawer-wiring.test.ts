@@ -63,6 +63,14 @@ describe('step drawer settings', () => {
     expect(drawer).toContain('setDrafts');
     expect(drawer).toContain('parseConfigValue');
   });
+
+  it('routes the manual 技能参数 / 账号连接 controls through the optional direct-write callback', () => {
+    expect(drawer).toContain('onApplyDirect?(mutations: GraphMutation[], label: string): void;');
+    expect(drawer).toContain('applySetting(');
+    // The two manual settings entries must not fall back to the preview sheet by name.
+    expect(drawer).toContain("'修改技能参数'");
+    expect(drawer).toContain("'选择网站账号'");
+  });
 });
 
 describe('entry drawer independence', () => {

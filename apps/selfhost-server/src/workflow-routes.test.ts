@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import type { BlackboardSnapshot } from '@secondloop/core';
+import type { BlackboardSnapshot, BrowserProfileSummary, GraphIR } from '@secondloop/core';
 import { computeBlackboardContentHash } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
@@ -16,10 +16,29 @@ import { createApiRoutes } from './routes.js';
  */
 const REPO_SKILLS = fileURLToPath(new URL('../../../skills', import.meta.url));
 
-function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}) {
+function harness(
+  rows: WorkflowRow[] = [],
+  options: {
+    skillsRoot?: string;
+    /** The one-shot model reply to return (defaults to an empty proposal). */
+    reply?: unknown;
+    /** A sequence of replies across the bounded repair loop (takes precedence over `reply`). */
+    replies?: unknown[];
+    /** Make `proposeMutations` throw, to exercise the 502 path. */
+    throwOnPropose?: Error;
+    /** Website-account connections the deps' browserProfileStore should list. */
+    browserProfiles?: BrowserProfileSummary[];
+  } = {},
+) {
   const store = [...rows];
-  const savedDrafts: Array<{ graphId: string; nodes: number; blackboard: BlackboardSnapshot }> = [];
+  const savedDrafts: Array<{
+    graphId: string;
+    nodes: number;
+    graph: GraphIR;
+    blackboard: BlackboardSnapshot;
+  }> = [];
   const prompts: string[] = [];
+  let replyIndex = 0;
 
   const deps = {
     config: {
@@ -35,9 +54,16 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
       invokeFastNode: async (params: { messages?: Array<{ content?: unknown }> }) => {
         const content = params.messages?.[0]?.content;
         prompts.push(typeof content === 'string' ? content : '');
-        return { outputText: '{"summary":"","mutations":[]}' };
+        if (options.throwOnPropose !== undefined) throw options.throwOnPropose;
+        const seq = options.replies;
+        const reply = seq === undefined ? options.reply : seq[Math.min(replyIndex, seq.length - 1)];
+        replyIndex += 1;
+        return { outputText: JSON.stringify(reply ?? { summary: '', mutations: [] }) };
       },
     },
+    ...(options.browserProfiles === undefined
+      ? {}
+      : { browserProfileStore: { listProfiles: async () => options.browserProfiles } }),
     workflows: {
       async list() {
         return store;
@@ -70,12 +96,13 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
     workbench: {
       async save(params: {
         graphId: string;
-        graph: { nodes: unknown[] };
+        graph: GraphIR;
         blackboard: BlackboardSnapshot;
       }) {
         savedDrafts.push({
           graphId: params.graphId,
           nodes: params.graph.nodes.length,
+          graph: params.graph,
           blackboard: params.blackboard,
         });
         return { ok: true, revision: 1, canUndo: false, canRedo: false };
@@ -108,6 +135,127 @@ function call(method: string, path: string, body?: unknown): Request {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
+
+/**
+ * A minimal, fully-wired agent proposal. Seeded creation refuses an empty mutation list with a
+ * 400, so tests that exercise the attachment/blackboard plumbing must hand the route a real
+ * proposal to reach the save path.
+ */
+const MINIMAL_AGENT_REPLY = {
+  summary: '搭一条最小流程',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: '选题',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '冷萃咖啡' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'write-note',
+        nodeType: 'step',
+        label: '写文案',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: '把简报写成文案' },
+        inputs: [
+          { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'note', nodeType: 'artifact', label: '文案', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
+    { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+  ],
+};
+
+/**
+ * The exact mutation shape the real model returned for the Douyin instruction (captured live):
+ * one step with `inputs: []` and one artifact fed *by* that step, so there is no entry artifact
+ * and the step is orphaned — `applyMutationsLenient` used to reject this with an opaque error.
+ */
+const REAL_FAILURE_AGENT_REPLY = {
+  summary: '抖音前20视频点赞',
+  mutations: [
+    {
+      kind: 'addStep',
+      node: {
+        id: 'step_douyin_scrape',
+        nodeType: 'step',
+        label: '抓取抖音',
+        kind: 'skill',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        executionTier: 'agentic',
+        inputs: [],
+        outputs: [
+          { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'artifact_douyin', nodeType: 'artifact', label: '报告', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'step_douyin_scrape', target: 'artifact_douyin', slot: 'report', kind: 'data' } },
+  ],
+};
+
+/** A repaired, valid build with a real entry artifact and a properly fed step. */
+const CORRECTED_AGENT_REPLY = {
+  summary: '抖音视频抓取：入口需求 → 抓取 → JSON 报告',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'douyin-brief',
+        nodeType: 'artifact',
+        label: '抓取需求',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '抓取抖音账号前20视频点赞' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'douyin-scraper',
+        nodeType: 'step',
+        label: '登录抖音并抓取',
+        kind: 'skill',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        executionTier: 'agentic',
+        inputs: [
+          { slot: 'target', label: '需求', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'douyin-report', nodeType: 'artifact', label: '报告', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'douyin-brief', target: 'douyin-scraper', slot: 'target' } },
+    { kind: 'connect', edge: { source: 'douyin-scraper', target: 'douyin-report', slot: 'report' } },
+  ],
+};
 
 describe('GET /workflows', () => {
   it('names the fallback a request without a graphId would resolve to', async () => {
@@ -167,7 +315,7 @@ describe('POST /workflows', () => {
   });
 
   it('folds agent attachments into the saved blackboard and names them in the prompt', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const attachments = [
       {
         assetUri: 'sl://local/uploads/a/file1.png',
@@ -208,7 +356,7 @@ describe('POST /workflows', () => {
   });
 
   it('leaves the agent path unchanged without attachments', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const response = await app.request(
       call('POST', '/workflows', {
         name: '无附件流程',
@@ -224,7 +372,7 @@ describe('POST /workflows', () => {
   });
 
   it('treats a non-array attachments field as empty', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const response = await app.request(
       call('POST', '/workflows', {
         name: '异常附件',
@@ -267,6 +415,293 @@ describe('POST /workflows', () => {
     expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
     expect(savedDrafts[0]?.blackboard.entries.topic).toBeDefined();
     expect(prompts).toEqual([]);
+  });
+
+  it('skips a setApproval aimed at a step instead of 500ing the one-sentence build (P0-1)', async () => {
+    const reply = {
+      summary: '搭一条流程',
+      mutations: [
+        {
+          kind: 'addArtifact',
+          node: {
+            id: 'brief',
+            nodeType: 'artifact',
+            label: '选题简报',
+            dataType: { media: 'markdown', cardinality: 'single' },
+            sourceInput: { value: '冷萃咖啡' },
+          },
+        },
+        {
+          kind: 'addStep',
+          node: {
+            id: 'write-note',
+            nodeType: 'step',
+            label: '写文案',
+            kind: 'light',
+            executionTier: 'fast',
+            lightSpec: { mode: 'inline_prompt', prompt: '把简报写成文案' },
+            inputs: [
+              { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+            ],
+            outputs: [
+              { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+            ],
+            config: {},
+            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+          },
+        },
+        {
+          kind: 'addArtifact',
+          node: { id: 'note', nodeType: 'artifact', label: '文案', dataType: { media: 'json', cardinality: 'single' } },
+        },
+        { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
+        { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+        // The mistake that used to throw: approval on a step node.
+        { kind: 'setApproval', nodeId: 'write-note', requiresApproval: true },
+      ],
+    };
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { app, savedDrafts } = harness([], { reply });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '容错建流', seed: 'agent', instruction: '写一条冷萃咖啡图文' }),
+      );
+      expect(response.status).toBe(201);
+      expect(savedDrafts).toHaveLength(1);
+      // The steps survived; only the bad setApproval was dropped.
+      expect(savedDrafts[0]?.graph.nodes.map((node) => node.id)).toEqual(['brief', 'write-note', 'note']);
+      // The dropped mutation is recorded to the server log, not silently lost.
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[workflow] skipped lenient mutations',
+        expect.objectContaining({
+          skipped: expect.arrayContaining([
+            expect.objectContaining({ kind: 'setApproval', nodeId: 'write-note' }),
+          ]),
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('answers a friendly 400 (not a 500) when every proposed mutation was skipped', async () => {
+    const reply = {
+      summary: '只发了个空操作',
+      mutations: [{ kind: 'setApproval', nodeId: 'ghost', requiresApproval: false, deliverable: false }],
+    };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '空方案', seed: 'agent', instruction: '写一条图文' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/没能生成可用的步骤/u);
+    // No half-created workflow left behind.
+    expect(savedDrafts).toHaveLength(0);
+  });
+
+  it('turns an unusable proposal into a Chinese 400, never a raw English MutationError/500', async () => {
+    const artifact = {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: 'Brief',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: 'x' },
+      },
+    };
+    // Two adds of the same node id is a real MutationError that is NOT a wrong-node-kind
+    // mistake, so it must propagate into a clear Chinese 4xx, not an English 500.
+    const reply = { summary: '重复节点', mutations: [artifact, artifact] };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '坏方案', seed: 'agent', instruction: '写一条' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/无法应用/u);
+    expect(body.error).not.toMatch(/already exists|node "/u);
+    expect(savedDrafts).toHaveLength(0);
+  });
+
+  it('feeds real account connections into the prompt and preserves a bound browserProfileKey (P1-1)', async () => {
+    const reply = {
+      summary: '用抖音测试号抓取',
+      mutations: [
+        {
+          kind: 'addArtifact',
+          node: {
+            id: 'brief',
+            nodeType: 'artifact',
+            label: '选题',
+            dataType: { media: 'markdown', cardinality: 'single' },
+            sourceInput: { value: '热门视频' },
+          },
+        },
+        {
+          kind: 'addStep',
+          node: {
+            id: 'douyin-step',
+            nodeType: 'step',
+            label: '抓取',
+            kind: 'skill',
+            skillRef: { skillId: 'douyin-crawl', skillVersion: '1.0.0' },
+            executionTier: 'agentic',
+            inputs: [
+              { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+            ],
+            outputs: [
+              { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
+            ],
+            config: { browserProfileKey: 'douyin-test' },
+            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+          },
+        },
+        {
+          kind: 'addArtifact',
+          node: { id: 'data', nodeType: 'artifact', label: '数据', dataType: { media: 'json', cardinality: 'single' } },
+        },
+        { kind: 'connect', edge: { source: 'brief', target: 'douyin-step', slot: 'brief' } },
+        { kind: 'connect', edge: { source: 'douyin-step', target: 'data', slot: 'data' } },
+      ],
+    };
+    const { app, savedDrafts, prompts } = harness([], {
+      reply,
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws-test',
+          ownerActorId: 'operator',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com',
+          allowedDomains: ['douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '抖音流程', seed: 'agent', instruction: '用我的抖音测试号抓热门视频' }),
+    );
+    expect(response.status).toBe(201);
+    // The connection reached the model's prompt…
+    expect(prompts[0]).toContain('douyin-test');
+    expect(prompts[0]).toContain('抖音测试号');
+    // …and the bound profileKey survived into the saved draft.
+    const step = savedDrafts[0]?.graph.nodes.find((node) => node.id === 'douyin-step');
+    expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
+      'douyin-test',
+    );
+  });
+
+  it('repairs the real failure payload into a valid draft bound to douyin-test (P0-1)', async () => {
+    // First turn is the exact shape that used to 400 with "方案无法应用"; the repair loop must
+    // feed the validator error back and accept the corrected second turn.
+    const { app, savedDrafts, prompts } = harness([], {
+      replies: [REAL_FAILURE_AGENT_REPLY, CORRECTED_AGENT_REPLY],
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws-test',
+          ownerActorId: 'operator',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com',
+          allowedDomains: ['douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '抖音抓取',
+        seed: 'agent',
+        instruction: '登录抖音，随便找一个账号，进入他的主页，抓取前 20 个视频，获取每个视频的点赞数量',
+      }),
+    );
+    expect(response.status).toBe(201);
+    // The second turn was told the exact first-turn rejection.
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toMatch(/REJECTED/u);
+    // A draft was saved, wired, and carries the bound connection.
+    const draft = savedDrafts[0];
+    expect(draft).toBeDefined();
+    expect(draft?.graph.nodes.length).toBeGreaterThan(0);
+    const step = draft?.graph.nodes.find((node) => node.nodeType === 'step');
+    expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
+      'douyin-test',
+    );
+  });
+
+  it('answers a clear Chinese 400 (never the raw English validator) when repair is exhausted', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { app, savedDrafts } = harness([], { replies: [REAL_FAILURE_AGENT_REPLY] });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '抖音', seed: 'agent', instruction: '登录抖音抓取视频点赞' }),
+      );
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/无法应用/u);
+      // No raw English validator prefix leaked to the operator.
+      expect(body.error).not.toMatch(/the resulting graph is not well formed/u);
+      // The exact rejection reason went to the server log.
+      expect(errorSpy).toHaveBeenCalled();
+      // No half-created workflow left behind.
+      expect(savedDrafts).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('answers 502 with the model error when proposeMutations throws', async () => {
+    const { app } = harness([], {
+      throwOnPropose: new Error('模型没有返回任何内容，请重试或换一个模型。'),
+    });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '失败', seed: 'agent', instruction: '写一条' }),
+    );
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('模型没有返回任何内容');
+  });
+
+  it('maps an English upstream failure to clear Chinese and keeps the raw text in the server log (M-2)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { app } = harness([], {
+        throwOnPropose: new Error('Internal Server Error: fetch failed, got 429 Too Many Requests'),
+      });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '上游炸了', seed: 'agent', instruction: '写一条' }),
+      );
+      expect(response.status).toBe(502);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/模型服务调用失败/u);
+      // The operator must never see the raw English / status codes.
+      expect(body.error).not.toMatch(/Internal Server|fetch failed|429|Too Many Requests/u);
+      // The raw text went to the server log instead.
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('answers 400 instead of silently creating a blank workflow when the mutation list is empty (M-2)', async () => {
+    const { app, savedDrafts } = harness([], { reply: { summary: '没想法', mutations: [] } });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '空生成', seed: 'agent', instruction: '写一条图文' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/没有生成有效工作流/u);
+    // No workflow row was left behind.
+    expect(savedDrafts).toHaveLength(0);
   });
 });
 

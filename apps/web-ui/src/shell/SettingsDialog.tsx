@@ -203,6 +203,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
     image: props.settings.image,
   };
 
+  // The title and subtitle follow the active tab: the accounts tab must not sit under a
+  // 「模型与生图凭据设置」 heading that describes a different job.
+  const headerCopy =
+    tab === 'accounts'
+      ? {
+          title: '账号连接',
+          subtitle: '预登录常用站点，工作流即可复用登录态浏览与采集；登录态仅加密保存在服务端。',
+        }
+      : {
+          title: '模型与生图凭据设置',
+          subtitle:
+            '首次使用只需配置 Agent 模型即可开始；快速文本模型与生图渠道均为可选，默认留空不影响下一步。',
+        };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
       <div
@@ -215,11 +229,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
         <header className="flex items-start justify-between gap-space-md border-b border-border px-space-xl py-space-lg">
           <div className="flex flex-col gap-1">
             <h1 id="settings-title" className="font-headline-md text-headline-md text-text-primary">
-              模型与生图凭据设置
+              {headerCopy.title}
             </h1>
-            <p className="font-body-sm text-body-sm text-text-secondary">
-              首次使用只需配置 Agent 模型即可开始；快速文本模型与生图渠道均为可选，默认留空不影响下一步。
-            </p>
+            <p className="font-body-sm text-body-sm text-text-secondary">{headerCopy.subtitle}</p>
           </div>
           <button
             type="button"
