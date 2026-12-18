@@ -26,7 +26,7 @@ import {
   renderGraphMutationExample,
 } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
-import { resolveGraphId } from './workbench-routes.js';
+import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
 
 /**
  * The streaming, tool-calling workflow agent.
@@ -659,23 +659,6 @@ export interface AgentChatParams {
 }
 
 /**
- * Read the operator's real account connections for the model's context.
- *
- * A missing store (hand-built deps in tests) or a list failure yields no connections rather
- * than failing the chat: the model can still answer, it just has nothing to bind to.
- */
-async function readAccountConnections(deps: Dependencies): Promise<AccountConnectionSummary[]> {
-  const store = deps.browserProfileStore;
-  if (store === undefined) return [];
-  try {
-    const profiles = await store.listProfiles(deps.config.workspaceId, deps.config.actorId);
-    return summarizeBrowserProfiles(profiles);
-  } catch {
-    return [];
-  }
-}
-
-/**
  * Hard ceiling on model steps for one chat turn.
  *
  * Five was too tight: a model that needs inspect → propose → (repair → propose) → summary
@@ -799,7 +782,7 @@ export async function streamAgentChat(
   }
 
   const skills = await listSkills(deps.config.skillsRoot);
-  const connections = await readAccountConnections(deps);
+  const connections = summarizeBrowserProfiles(await readBrowserProfiles(deps));
   const snapshot: ChatSnapshot = {
     graph: draft.graph,
     blackboard: draft.blackboard,

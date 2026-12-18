@@ -2,6 +2,7 @@ import type {
   AgentMutateResponse,
   AgentScope,
   ArtifactPreviewResponse,
+  BrowserProfileSummary,
   GraphMutation,
   MutateWorkbenchResponse,
   SkillSummary,
@@ -80,6 +81,24 @@ export async function resolveGraphId(
   if (requested !== undefined && requested !== '') return requested;
   const latest = await deps.workflows.latest(deps.config.workspaceId);
   return latest === null ? null : latest.graphId;
+}
+
+/**
+ * Read the operator's real website-account connections for the model's context.
+ *
+ * Shared by every agent entry point (one-sentence build, streaming chat, the drawer's
+ * one-shot mutate) so they all tell the model the same thing: which real profileKey a
+ * browser step may bind. A missing store (hand-built deps in tests) or a listing failure
+ * yields none rather than failing the caller — account context is a convenience.
+ */
+export async function readBrowserProfiles(deps: Dependencies): Promise<BrowserProfileSummary[]> {
+  const store = deps.browserProfileStore;
+  if (store === undefined) return [];
+  try {
+    return await store.listProfiles(deps.config.workspaceId, deps.config.actorId);
+  } catch {
+    return [];
+  }
 }
 
 export async function loadDraft(
@@ -261,6 +280,9 @@ export async function agentMutate(
     skills,
     scope: params.scope,
     instruction: params.instruction,
+    // Without this the drawer's "bind the douyin test account" instruction ran against an
+    // empty account context and the model could never pick a real profileKey.
+    browserProfiles: await readBrowserProfiles(deps),
   });
 }
 

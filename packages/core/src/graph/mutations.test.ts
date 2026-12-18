@@ -801,6 +801,22 @@ describe('applyMutationsLenient', () => {
     expect(nodeOf<ArtifactNode>(result.graph, 'a-topic')).toEqual(before);
   });
 
+  it('applies a setApproval{false,false} that closes an existing approval instead of skipping it', () => {
+    const base = pipelineGraph();
+    const graphWithApproval: GraphIR = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.id === 'a-topic' ? ({ ...node, requiresApproval: true } as ArtifactNode) : node,
+      ),
+    };
+    const result = applyMutationsLenient(graphWithApproval, [
+      { kind: 'setApproval', nodeId: 'a-topic', requiresApproval: false, deliverable: false },
+    ]);
+    // Closing a real checkpoint is a legitimate edit: nothing is skipped, and the flag turns off.
+    expect(result.skipped).toHaveLength(0);
+    expect(nodeOf<ArtifactNode>(result.graph, 'a-topic').requiresApproval).toBe(false);
+  });
+
   it('leaves an empty graph empty when every mutation was skipped — caller decides 4xx', () => {
     // A lone empty setApproval on a node that does not exist is still skipped: it is a no-op,
     // and skipping it is what lets the route answer a friendly 4xx instead of creating a

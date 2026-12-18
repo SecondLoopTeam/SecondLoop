@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { Hono } from 'hono';
 import type {
   BlackboardSnapshot,
-  BrowserProfileSummary,
   CreateWorkflowRequest,
   CreateWorkflowResponse,
   GraphIR,
@@ -15,6 +14,7 @@ import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { proposeMutations } from './agent.js';
 import { listSkills } from './skills.js';
+import { readBrowserProfiles } from './workbench-routes.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
 
 /**
@@ -137,21 +137,9 @@ async function listResponse(deps: Dependencies): Promise<ListWorkflowsResponse> 
 }
 
 /**
- * Read the operator's website-account connections for the model's context.
- *
- * A missing store (hand-built deps in tests) or a listing failure yields none rather than
- * failing creation: account context is a convenience, not a precondition for a workflow.
+ * The operator's website-account connections now live in `workbench-routes.ts` as
+ * `readBrowserProfiles`, shared with the drawer's one-shot mutate and the streaming chat.
  */
-async function readBrowserProfiles(deps: Dependencies): Promise<BrowserProfileSummary[]> {
-  const store = deps.browserProfileStore;
-  if (store === undefined) return [];
-  try {
-    return await store.listProfiles(deps.config.workspaceId, deps.config.actorId);
-  } catch {
-    return [];
-  }
-}
-
 export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
   const requireIdentity = async (context: {
     req: { raw: Request };
@@ -224,39 +212,62 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
           browserProfiles: await readBrowserProfiles(deps),
         });
       } catch (cause: unknown) {
-        return c.json(
-          { error: cause instanceof Error ? cause.message : String(cause) },
-          502,
-        );
+        const message = cause instanceof Error ? cause.message : String(cause);
+        // The home page renders this `error` verbatim, so an English upstream message
+        // ("Internal Server Error", "fetch failed", "429 ...") must never reach it. Keep the
+        // raw text in the server log and answer a clear Chinese sentence; a message that is
+        // already Chinese (our own "模型没有返回任何内容") is safe to pass through.
+        if (!/[\u4e00-\u9fff]/u.test(message)) {
+          console.error('[workflow] proposeMutations failed', { message });
+          return c.json({ error: '模型服务调用失败，请检查模型配置或网络后重试' }, 502);
+        }
+        return c.json({ error: message }, 502);
+      }
+      // An empty proposal is not success: the model returned valid JSON but no mutation, or
+      // an unparseable reply folded to `[]`. Silently creating a blank workflow left the
+      // operator on an empty canvas that looked like a generated one — answer 400 instead.
+      if (proposed.mutations.length === 0) {
+        return c.json({ error: '模型没有生成有效工作流，请重试或换一个模型' }, 400);
       }
       // The proposal is applied here rather than handed back as mutations: a workflow that
       // exists but whose canvas is still empty would be indistinguishable from `blank`, and
       // the client would have to run a second round trip to make it real.
-      if (proposed.mutations.length > 0) {
-        // Lenient on purpose: a model that wires a step and then hangs `setApproval` on that
-        // step (or emits an empty approval no-op) used to throw a MutationError and 500 the
-        // whole one-sentence build. Those wrong-node-kind mistakes are skipped; anything else
-        // still fails.
-        let applied;
-        try {
-          applied = applyMutationsLenient(emptyGraph(graphId), proposed.mutations);
-        } catch (cause: unknown) {
-          if (cause instanceof MutationError) {
-            // The proposal itself is unusable — answer in Chinese (4xx), never a raw English
-            // MutationError as a 500.
-            return c.json({ error: '模型返回的方案无法应用，请调整需求后重试。' }, 400);
-          }
-          throw cause;
+      //
+      // Lenient on purpose: a model that wires a step and then hangs `setApproval` on that
+      // step (or emits an empty approval no-op) used to throw a MutationError and 500 the
+      // whole one-sentence build. Those wrong-node-kind mistakes are skipped; anything else
+      // still fails.
+      let applied;
+      try {
+        applied = applyMutationsLenient(emptyGraph(graphId), proposed.mutations);
+      } catch (cause: unknown) {
+        if (cause instanceof MutationError) {
+          // The proposal itself is unusable — answer in Chinese (4xx), never a raw English
+          // MutationError as a 500.
+          return c.json({ error: '模型返回的方案无法应用，请调整需求后重试。' }, 400);
         }
-        graph = applied.graph;
-        // If every mutation was skipped the canvas is empty, which is the same "workflow
-        // exists but has nothing in it" trap as a blank seed. Answer a friendly 4xx instead.
-        if (applied.skipped.length > 0 && graph.nodes.length === 0) {
-          return c.json(
-            { error: '模型没能生成可用的步骤（部分修改无法应用），请补充更具体的需求后重试。' },
-            400,
-          );
-        }
+        throw cause;
+      }
+      graph = applied.graph;
+      if (applied.skipped.length > 0) {
+        // Record what the lenient apply dropped so a support engineer can see why a node the
+        // model named never appeared, without changing the operator-facing response.
+        console.warn('[workflow] skipped lenient mutations', {
+          graphId,
+          skipped: applied.skipped.map((entry) => ({
+            kind: entry.mutation.kind,
+            nodeId: 'nodeId' in entry.mutation ? entry.mutation.nodeId : undefined,
+            reason: entry.reason,
+          })),
+        });
+      }
+      // If every mutation was skipped the canvas is empty, which is the same "workflow
+      // exists but has nothing in it" trap as a blank seed. Answer a friendly 4xx instead.
+      if (applied.skipped.length > 0 && graph.nodes.length === 0) {
+        return c.json(
+          { error: '模型没能生成可用的步骤（部分修改无法应用），请补充更具体的需求后重试。' },
+          400,
+        );
       }
     }
 

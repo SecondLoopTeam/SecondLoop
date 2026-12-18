@@ -130,6 +130,52 @@ function call(method: string, path: string, body?: unknown): Request {
   });
 }
 
+/**
+ * A minimal, fully-wired agent proposal. Seeded creation refuses an empty mutation list with a
+ * 400, so tests that exercise the attachment/blackboard plumbing must hand the route a real
+ * proposal to reach the save path.
+ */
+const MINIMAL_AGENT_REPLY = {
+  summary: '搭一条最小流程',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: '选题',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '冷萃咖啡' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'write-note',
+        nodeType: 'step',
+        label: '写文案',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: '把简报写成文案' },
+        inputs: [
+          { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: {},
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'note', nodeType: 'artifact', label: '文案', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
+    { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+  ],
+};
+
 describe('GET /workflows', () => {
   it('names the fallback a request without a graphId would resolve to', async () => {
     const { app } = harness([
@@ -188,7 +234,7 @@ describe('POST /workflows', () => {
   });
 
   it('folds agent attachments into the saved blackboard and names them in the prompt', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const attachments = [
       {
         assetUri: 'sl://local/uploads/a/file1.png',
@@ -229,7 +275,7 @@ describe('POST /workflows', () => {
   });
 
   it('leaves the agent path unchanged without attachments', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const response = await app.request(
       call('POST', '/workflows', {
         name: '无附件流程',
@@ -245,7 +291,7 @@ describe('POST /workflows', () => {
   });
 
   it('treats a non-array attachments field as empty', async () => {
-    const { app, savedDrafts, prompts } = harness();
+    const { app, savedDrafts, prompts } = harness([], { reply: MINIMAL_AGENT_REPLY });
     const response = await app.request(
       call('POST', '/workflows', {
         name: '异常附件',
@@ -333,14 +379,28 @@ describe('POST /workflows', () => {
         { kind: 'setApproval', nodeId: 'write-note', requiresApproval: true },
       ],
     };
-    const { app, savedDrafts } = harness([], { reply });
-    const response = await app.request(
-      call('POST', '/workflows', { name: '容错建流', seed: 'agent', instruction: '写一条冷萃咖啡图文' }),
-    );
-    expect(response.status).toBe(201);
-    expect(savedDrafts).toHaveLength(1);
-    // The steps survived; only the bad setApproval was dropped.
-    expect(savedDrafts[0]?.graph.nodes.map((node) => node.id)).toEqual(['brief', 'write-note', 'note']);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { app, savedDrafts } = harness([], { reply });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '容错建流', seed: 'agent', instruction: '写一条冷萃咖啡图文' }),
+      );
+      expect(response.status).toBe(201);
+      expect(savedDrafts).toHaveLength(1);
+      // The steps survived; only the bad setApproval was dropped.
+      expect(savedDrafts[0]?.graph.nodes.map((node) => node.id)).toEqual(['brief', 'write-note', 'note']);
+      // The dropped mutation is recorded to the server log, not silently lost.
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[workflow] skipped lenient mutations',
+        expect.objectContaining({
+          skipped: expect.arrayContaining([
+            expect.objectContaining({ kind: 'setApproval', nodeId: 'write-note' }),
+          ]),
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('answers a friendly 400 (not a 500) when every proposed mutation was skipped', async () => {
@@ -466,6 +526,39 @@ describe('POST /workflows', () => {
     expect(response.status).toBe(502);
     const body = (await response.json()) as { error: string };
     expect(body.error).toContain('模型没有返回任何内容');
+  });
+
+  it('maps an English upstream failure to clear Chinese and keeps the raw text in the server log (M-2)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { app } = harness([], {
+        throwOnPropose: new Error('Internal Server Error: fetch failed, got 429 Too Many Requests'),
+      });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '上游炸了', seed: 'agent', instruction: '写一条' }),
+      );
+      expect(response.status).toBe(502);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/模型服务调用失败/u);
+      // The operator must never see the raw English / status codes.
+      expect(body.error).not.toMatch(/Internal Server|fetch failed|429|Too Many Requests/u);
+      // The raw text went to the server log instead.
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('answers 400 instead of silently creating a blank workflow when the mutation list is empty (M-2)', async () => {
+    const { app, savedDrafts } = harness([], { reply: { summary: '没想法', mutations: [] } });
+    const response = await app.request(
+      call('POST', '/workflows', { name: '空生成', seed: 'agent', instruction: '写一条图文' }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/没有生成有效工作流/u);
+    // No workflow row was left behind.
+    expect(savedDrafts).toHaveLength(0);
   });
 });
 

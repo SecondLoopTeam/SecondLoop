@@ -126,16 +126,24 @@ export interface LenientApplyResult {
 }
 
 /**
- * A `setApproval` asking for neither approval nor deliverable changes nothing an operator
- * would see. Treating it as a no-op (rather than a change) means an all-empty proposal cannot
- * fail a creation, and it is the exact shape a model emits when it misunderstands approval.
+ * A `setApproval` that asks for neither approval nor deliverable is a no-op *only when the
+ * target cannot carry approval, or currently has nothing to turn off*. On an artifact that is
+ * currently flagged (`requiresApproval === true` or `deliverable === true`), `{false,false}`
+ * is a real edit — closing the checkpoint — and must be applied, not skipped.
  */
-function isEmptyApproval(mutation: GraphMutation): boolean {
-  return (
-    mutation.kind === 'setApproval' &&
-    mutation.requiresApproval === false &&
-    mutation.deliverable === false
-  );
+function isEmptyApproval(mutation: GraphMutation, nodes: readonly GraphNode[]): boolean {
+  if (
+    mutation.kind !== 'setApproval' ||
+    mutation.requiresApproval !== false ||
+    mutation.deliverable !== false
+  ) {
+    return false;
+  }
+  const node = nodes.find((candidate) => candidate.id === mutation.nodeId);
+  // A non-artifact target (including one that does not exist) holds no approval, so the
+  // mutation is a no-op there; the step case would also be a type mismatch caught elsewhere.
+  if (node === undefined || !isArtifactNode(node)) return true;
+  return node.requiresApproval !== true && node.deliverable !== true;
 }
 
 /**
@@ -164,7 +172,8 @@ function isTargetKindMismatch(error: MutationError, nodes: readonly GraphNode[])
  *
  * Two mutation shapes are skipped and recorded instead of throwing:
  *
- * - an empty `setApproval` (`requiresApproval:false, deliverable:false`) — a no-op;
+ * - an empty `setApproval` (`requiresApproval:false, deliverable:false`) on a target that could
+ *   not carry approval or has nothing flagged to turn off — a genuine no-op;
  * - a `setApproval` / `setSourceInput` whose target exists but is a step, not an artifact
  *   (the "approval is persisted on an artifact" class of error).
  *
@@ -185,7 +194,7 @@ export function applyMutationsLenient(
   let version = graph.version;
 
   for (const mutation of mutations) {
-    if (isEmptyApproval(mutation)) {
+    if (isEmptyApproval(mutation, nodes)) {
       skipped.push({
         mutation,
         reason: 'setApproval with requiresApproval=false and deliverable=false is a no-op',
