@@ -81,10 +81,18 @@ export async function parseFailure(response: Response): Promise<ApiRequestError>
   }
   // Prefer the human-readable `message` the control plane now attaches (e.g. a 500 from the
   // agent endpoint), but fall back to the stable `error` code so callers that branch on it
-  // (nothing_to_undo / revision_conflict) keep working.
+  // (nothing_to_undo / revision_conflict) keep working. Only when the body carries neither
+  // do we fall back to the HTTP status — mapped to a Chinese phrase, never the English
+  // `response.statusText` (`Internal Server Error`) that used to leak to the operator.
   return new ApiRequestError(response.status, {
-    error: body.message ?? body.error ?? response.statusText,
+    error: body.message ?? body.error ?? statusMessageZh(response.status),
   });
+}
+
+/** A Chinese, operator-readable line for a failure body that carries no message of its own. */
+function statusMessageZh(status: number): string {
+  if (status === 500 || status === 502) return '服务暂时不可用，请稍后重试';
+  return '请求失败，请重试';
 }
 
 async function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {

@@ -53,11 +53,25 @@ describe('empty workbench wiring (module C)', () => {
     expect(app).toMatch(/<EmptyWorkbench[\s\S]*?skillsUnavailable=\{skillsError !== null\}/u);
   });
 
+  it('renders the workspace error only once on the blank graph', () => {
+    // The inline `EmptyWorkbench` error owns the blank state; the canvas-level absolute red
+    // bar must stand down there so the same message is never shown twice (nor covers the
+    // page title/subtitle).
+    expect(app).toMatch(/shellError === null \|\| isBlankGraph \? null : \(/u);
+    expect(app).toMatch(/<EmptyWorkbench[\s\S]*?error=\{shellError\}/u);
+  });
+
   it('forwards prompt attachments to createWorkflow and clears the error banner', () => {
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\?: SourceAttachment\[\]/u);
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?seed: 'agent'/u);
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\.length > 0 \? \{ attachments \}/u);
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?setShellError\(null\)/u);
+  });
+});
+
+describe('node drawer direct-write wiring', () => {
+  it('hands the drawer a direct-write callback backed by applyMutationsDirect', () => {
+    expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onApplyDirect=\{\(mutations, label\) => void applyMutationsDirect\(mutations, label\)\}/u);
   });
 });
 

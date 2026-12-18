@@ -187,6 +187,28 @@ function setTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
   });
 }
 
+function setInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+function pressEnter(input: HTMLInputElement): void {
+  act(() => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+}
+
 const noop = (): void => undefined;
 
 function baseProps(node: StepNode | ArtifactNode, initialTab?: DrawerTab): NodeDetailDrawerProps {
@@ -306,6 +328,55 @@ describe('skill step settings', () => {
     );
     expect(html).toContain('网站账号连接');
     expect(html).toContain('已连接');
+  });
+
+  it('writes a website-account switch straight through onApplyDirect, never a preview', async () => {
+    const onApplyDirect = vi.fn();
+    const onPropose = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(step(), 'settings')}
+        onApplyDirect={onApplyDirect}
+        onPropose={onPropose}
+        browserProfiles={[
+          { id: 'p1', profileKey: 'pk', displayName: '小红书主号', status: 'active', allowedDomains: ['xiaohongshu.com'], createdAt: '', updatedAt: '' } as never,
+        ]}
+      />,
+    );
+    const accountSelect = Array.from(container.querySelectorAll('select')).find((select) =>
+      Array.from(select.options).some((option) => option.textContent?.includes('匿名浏览')),
+    ) as HTMLSelectElement | undefined;
+    expect(accountSelect).toBeTruthy();
+    setSelectValue(accountSelect!, 'pk');
+    expect(onApplyDirect).toHaveBeenCalledWith(
+      [{ kind: 'updateStep', nodeId: 'step-1', patch: { config: { browserProfileKey: 'pk' } } }],
+      '选择网站账号',
+    );
+    expect(onPropose).not.toHaveBeenCalled();
+  });
+
+  it('commits a 技能参数 edit straight through onApplyDirect, never a preview', async () => {
+    const onApplyDirect = vi.fn();
+    const onPropose = vi.fn();
+    const tuned: StepNode = { ...step(), config: { tone: '温柔' } };
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(tuned, 'settings')}
+        onApplyDirect={onApplyDirect}
+        onPropose={onPropose}
+      />,
+    );
+    const toneInput = Array.from(container.querySelectorAll('input')).find(
+      (input) => (input as HTMLInputElement).value === '温柔',
+    ) as HTMLInputElement | undefined;
+    expect(toneInput).toBeTruthy();
+    setInputValue(toneInput!, '活泼');
+    pressEnter(toneInput!);
+    expect(onApplyDirect).toHaveBeenCalledWith(
+      [{ kind: 'updateStep', nodeId: 'step-1', patch: { config: { tone: '活泼' } } }],
+      '修改技能参数',
+    );
+    expect(onPropose).not.toHaveBeenCalled();
   });
 });
 

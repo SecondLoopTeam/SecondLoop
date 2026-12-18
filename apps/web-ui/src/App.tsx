@@ -2997,7 +2997,10 @@ export function App() {
             </div>
           ) : null}
 
-          {shellError === null ? null : (
+          {/* On the blank workspace the inline `EmptyWorkbench` error already carries the
+              message, so this canvas-level banner stands down for that state — one error, not
+              two stacked at the same perch. */}
+          {shellError === null || isBlankGraph ? null : (
             <div className="absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger shadow-lg">
               <span className="min-w-0 break-words">{shellError}</span>
               <button
@@ -3283,6 +3286,7 @@ export function App() {
               setAgentPanelOpen(false);
             }}
             onPropose={(mutations, label) => void propose(mutations, label)}
+            onApplyDirect={(mutations, label) => void applyMutationsDirect(mutations, label)}
             onOpenSettings={() => openSettings('models')}
             onConverse={(instruction, mode) => {
               const nodeId = selectedNode.id;

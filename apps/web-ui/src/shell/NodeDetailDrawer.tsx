@@ -95,6 +95,11 @@ export interface NodeDetailDrawerProps {
   onClose(): void;
   onSelectNode(nodeId: string, tab?: DrawerTab): void;
   onPropose(mutations: GraphMutation[], label: string): void;
+  /**
+   * Apply a 「设置与指令」 manual edit straight to the canvas — no dry-run, no preview sheet —
+   * so it lands in the undo stack as one step. When omitted, callers fall back to `onPropose`.
+   */
+  onApplyDirect?(mutations: GraphMutation[], label: string): void;
   onConverse(instruction: string, mode: 'design' | 'runtime'): void;
   onOpenReview(nodeId: string): void;
   onOpenLogin(nodeId: string): void;
@@ -676,7 +681,7 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
 }
 
 function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
-  const { node, onPropose, skills } = props;
+  const { node, onPropose, onApplyDirect, skills } = props;
   const variant = node.skillRef?.variant;
   const [body, setBody] = useState(variant?.skillMarkdown ?? '');
   const [loading, setLoading] = useState(false);
@@ -724,6 +729,12 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schemaKey]);
 
+  /** 「设置与指令」 manual controls write directly when the shell offers it, else preview. */
+  const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (onApplyDirect !== undefined) onApplyDirect(mutations, label);
+    else onPropose(mutations, label);
+  };
+
   const commitField = (key: string, type: 'string' | 'number' | 'boolean' | 'array' | 'object'): void => {
     const raw = drafts[key] ?? '';
     const parsed = parseConfigValue(raw, type);
@@ -733,7 +744,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
     }
     setFieldError(null);
     const nextConfig = { ...node.config, [key]: parsed.value };
-    onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '修改技能参数');
+    // A manually typed 技能参数 is a direct write: it goes straight into the undo stack, not
+    // through the AI-proposal preview sheet.
+    applySetting([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '修改技能参数');
   };
 
   const browserCapable = skillDeclaresBrowserTools(props.skill?.allowedTools ?? []);
@@ -878,7 +891,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
               const nextConfig = { ...node.config };
               if (event.target.value === '') delete nextConfig['browserProfileKey'];
               else nextConfig['browserProfileKey'] = event.target.value;
-              onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '选择网站账号');
+              // Switching the account is a manual setting: write it directly (undoable),
+              // not through the AI-proposal preview sheet.
+              applySetting([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '选择网站账号');
             }}
           >
             <option value="">不登录（匿名浏览）</option>
