@@ -113,7 +113,7 @@ const emptyPoint = () => {
 1. 同上按住拖到 `p1-cover` 手柄上方，松手前断言 `[data-node-id="p1-cover"]` 的 `className` 含 `opacity-60`。
 2. 松手；等 200ms（提示 2.6s 后自动消失，断言要快）。
 3. 断言页面出现中文轻提示：`『文案』无法连入仅接收『结构化文案』的步骤`（`page.innerText` 包含即可）。
-4. 断言没有新边：`[data-testid="rf__edge-e-p1-brief-p1-cover-source"]` 不存在；原有 `p1-e-draft-cover`（`[data-testid="rf__edge-p1-e-draft-cover"]`）仍在。
+4. 断言没有新边：`[data-testid="rf__edge-e-p1-brief-p1-cover-source"]` 不存在；原有 `e-p1-draft-p1-cover-source`（`[data-testid="rf__edge-e-p1-draft-p1-cover-source"]`）仍在。
 
 ### 2C. 从步骤手柄拖到空白 → 「选择产物类型」浮层
 
@@ -143,7 +143,7 @@ const emptyPoint = () => {
 
 ## 3. 选中连线中点并「断开连线」
 
-- 目标边：`p1-e-brief-write`（`p1-brief` → `p1-write`），React Flow 边容器 `[data-testid="rf__edge-p1-e-brief-write"]`。
+- 目标边：`e-p1-brief-p1-write-brief`（`p1-brief` → `p1-write`），React Flow 边容器 `[data-testid="rf__edge-e-p1-brief-p1-write-brief"]`。
 - 连线路径 `.react-flow__edge-interaction`（20px 透明命中区）；用中点取屏幕坐标：
 
 ```js
@@ -158,14 +158,14 @@ const edgeMidpoint = (edgeId) => {
 
 序列：
 
-1. 用 `edgeMidpoint('p1-e-brief-write')` 得到坐标，`ux_act click x/y`（或 CDP 左键点击）。
-2. 断言 `[data-testid="rf__edge-p1-e-brief-write"]` 的 class 含 `selected`，且页面出现 `button[aria-label="断开连线"]`（`title="断开连线"`），位于中点下方约 20px（`EdgeLabelRenderer` 内 `translate(-50%,-50%) translate(x, y+20)`）。
+1. 用 `edgeMidpoint('e-p1-brief-p1-write-brief')` 得到坐标，`ux_act click x/y`（或 CDP 左键点击）。
+2. 断言 `[data-testid="rf__edge-e-p1-brief-p1-write-brief"]` 的 class 含 `selected`，且页面出现 `button[aria-label="断开连线"]`（`title="断开连线"`），位于中点下方约 20px（`EdgeLabelRenderer` 内 `translate(-50%,-50%) translate(x, y+20)`）。
 3. 点该按钮（`ux_act click target: 'button[aria-label="断开连线"]'`）；等 800ms。
 4. 断言：
-   - `[data-testid="rf__edge-p1-e-brief-write"]` 已从 DOM 消失，`button[aria-label="断开连线"]` 也消失；
+   - `[data-testid="rf__edge-e-p1-brief-p1-write-brief"]` 已从 DOM 消失，`button[aria-label="断开连线"]` 也消失；
    - 卡片仍在（`[data-node-id="p1-brief"]`、`[data-node-id="p1-write"]` 存在）；
    - 顶栏 `button[title="撤销上一次修改工作流"]` 不再 `disabled`；
-   - `GET /api/workbench?graphId=p1-workbench` 的 `graph.edges` 不含 `p1-e-brief-write`，`revision` 比操作前 +1。
+   - `GET /api/workbench?graphId=p1-workbench` 的 `graph.edges` 不含 `e-p1-brief-p1-write-brief`，`revision` 比操作前 +1。
 5. 重新 `seed` 还原。
 
 补充：点击画布空白会清除选中边，`断开连线` 按钮随之消失；只有普通 `data` 边、非 ghost 边才出现该按钮。
