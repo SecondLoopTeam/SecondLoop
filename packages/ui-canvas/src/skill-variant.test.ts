@@ -235,6 +235,20 @@ describe('configFields', () => {
     // change what the step receives.
     expect(fields.find((field) => field.key === 'extra')?.type).toBe('object');
   });
+
+  it('never surfaces a dedicated-control key as a bare 技能参数 field', () => {
+    // `browserProfileKey` is owned by the 「网站账号连接」 dropdown, so the generic config
+    // form must not also render it as a JSON text field.
+    const fields = configFields(step({ config: { browserProfileKey: 'xhs-account' } }), []);
+    expect(fields.find((field) => field.key === 'browserProfileKey')).toBeUndefined();
+  });
+
+  it('hides a reserved key even when a skill schema declares it', () => {
+    const fields = configFields(step({ config: { browserProfileKey: 'xhs-account' } }), [
+      { key: 'browserProfileKey', label: '账号', type: 'string', required: false },
+    ]);
+    expect(fields).toHaveLength(0);
+  });
 });
 
 describe('parseConfigValue', () => {

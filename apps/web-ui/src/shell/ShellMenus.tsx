@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import type { RunHistoryEntry, WorkflowSummary } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatRunTime } from './run-time-format.js';
+import { ConfirmDialog } from './ConfirmDialog.js';
 
 /**
  * The two dropdowns the top bar opens.
@@ -35,76 +37,150 @@ export interface WorkflowMenuProps {
 }
 
 export function WorkflowMenu(props: WorkflowMenuProps) {
+  // Inline rename: the name becomes an editable field in the row itself, committed on Enter
+  // and abandoned on Escape. Escape also stops here so it never reaches an outer handler.
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WorkflowSummary | null>(null);
+
+  const startRename = (workflow: WorkflowSummary) => {
+    setRenamingId(workflow.graphId);
+    setRenameDraft(workflow.name);
+    setRenameError(null);
+  };
+
+  const cancelRename = () => {
+    setRenamingId(null);
+    setRenameError(null);
+  };
+
+  const commitRename = (workflow: WorkflowSummary) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed === '') {
+      setRenameError('工作流名称不能为空');
+      return;
+    }
+    setRenamingId(null);
+    setRenameError(null);
+    // An unchanged name is not a rename: never fire a needless mutation.
+    if (trimmed !== workflow.name) props.onRename(workflow.graphId, trimmed);
+  };
+
   return (
-    <MenuShell width="w-[300px]">
-      <div className="max-h-[320px] overflow-y-auto p-1">
-        {props.workflows.map((workflow) => {
-          const active = workflow.graphId === props.activeGraphId;
-          return (
-            <div
-              key={workflow.graphId}
-              className={`group flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 ${
-                active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => props.onSelect(workflow.graphId)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+    <>
+      <MenuShell width="w-[300px]">
+        <div className="max-h-[320px] overflow-y-auto p-1">
+          {props.workflows.map((workflow) => {
+            const active = workflow.graphId === props.activeGraphId;
+            const renaming = renamingId === workflow.graphId;
+            return (
+              <div
+                key={workflow.graphId}
+                className={`group flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 ${
+                  active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
+                }`}
               >
-                <Icon
-                  name="account_tree"
-                  size={14}
-                  className={active ? 'text-accent' : 'text-text-secondary'}
-                />
-                <span
-                  className={`truncate font-label-md text-label-md ${
-                    active ? 'text-accent' : 'text-text-primary'
-                  }`}
-                >
-                  {workflow.name}
-                </span>
-                {active ? (
-                  <Icon name="check" size={14} className="shrink-0 text-accent" />
-                ) : null}
-              </button>
-              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                <button
-                  type="button"
-                  aria-label={`重命名 ${workflow.name}`}
-                  onClick={() => {
-                    const next = globalThis.prompt('工作流名称', workflow.name);
-                    if (next !== null && next.trim() !== '') props.onRename(workflow.graphId, next.trim());
-                  }}
-                  className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-surface hover:text-text-primary"
-                >
-                  <Icon name="edit" size={12} />
-                </button>
-                <button
-                  type="button"
-                  aria-label={`删除 ${workflow.name}`}
-                  disabled={props.workflows.length <= 1}
-                  onClick={() => props.onDelete(workflow.graphId)}
-                  className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger disabled:opacity-30"
-                >
-                  <Icon name="delete" size={12} />
-                </button>
+                {renaming ? (
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <input
+                      autoFocus
+                      aria-label={`重命名 ${workflow.name}`}
+                      value={renameDraft}
+                      onChange={(event) => {
+                        setRenameDraft(event.target.value);
+                        if (renameError !== null) setRenameError(null);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          commitRename(workflow);
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          cancelRename();
+                        }
+                      }}
+                      className="h-6 min-w-0 rounded-lg border border-accent bg-surface px-2 font-label-md text-label-md text-text-primary focus:outline-none"
+                    />
+                    {renameError === null ? null : (
+                      <span className="font-label-sm text-label-sm text-danger">{renameError}</span>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => props.onSelect(workflow.graphId)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <Icon
+                      name="account_tree"
+                      size={14}
+                      className={active ? 'text-accent' : 'text-text-secondary'}
+                    />
+                    <span
+                      className={`truncate font-label-md text-label-md ${
+                        active ? 'text-accent' : 'text-text-primary'
+                      }`}
+                    >
+                      {workflow.name}
+                    </span>
+                    {active ? (
+                      <Icon name="check" size={14} className="shrink-0 text-accent" />
+                    ) : null}
+                  </button>
+                )}
+                {renaming ? null : (
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                    <button
+                      type="button"
+                      aria-label={`重命名 ${workflow.name}`}
+                      onClick={() => startRename(workflow)}
+                      className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-surface hover:text-text-primary"
+                    >
+                      <Icon name="edit" size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`删除 ${workflow.name}`}
+                      disabled={props.workflows.length <= 1}
+                      onClick={() => setDeleteTarget(workflow)}
+                      className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger disabled:opacity-30"
+                    >
+                      <Icon name="delete" size={12} />
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
-          );
-        })}
-      </div>
-      <div className="border-t border-border/60 p-1">
-        <button
-          type="button"
-          onClick={props.onCreate}
-          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 font-label-md text-label-md text-accent hover:bg-surface-sunken"
-        >
-          <Icon name="add" size={14} />
-          <span>新建工作流</span>
-        </button>
-      </div>
-    </MenuShell>
+            );
+          })}
+        </div>
+        <div className="border-t border-border/60 p-1">
+          <button
+            type="button"
+            onClick={props.onCreate}
+            className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 font-label-md text-label-md text-accent hover:bg-surface-sunken"
+          >
+            <Icon name="add" size={14} />
+            <span>新建工作流</span>
+          </button>
+        </div>
+      </MenuShell>
+      {deleteTarget === null ? null : (
+        <ConfirmDialog
+          title="删除工作流"
+          message={`确定要删除工作流「${deleteTarget.name}」吗？删除后无法恢复。`}
+          confirmLabel="删除"
+          tone="danger"
+          onConfirm={() => {
+            const target = deleteTarget;
+            setDeleteTarget(null);
+            props.onDelete(target.graphId);
+          }}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+    </>
   );
 }
 

@@ -272,23 +272,32 @@ export type ConfigSchemaEntry = {
   description?: string;
 };
 
+/**
+ * Config keys a dedicated control owns, so they must never fall back to a bare 「技能参数」
+ * text field: `browserProfileKey` is chosen by the step drawer's 「网站账号连接」 dropdown.
+ */
+const RESERVED_CONFIG_KEYS = new Set<string>(['browserProfileKey']);
+
 export function configFields(
   node: StepNode,
   schema: readonly ConfigSchemaEntry[],
 ): ConfigField[] {
-  const fields: ConfigField[] = schema.map((entry) => ({
-    key: entry.key,
-    label: entry.label,
-    type: entry.type,
-    required: entry.required,
-    value: node.config[entry.key] ?? entry.default,
-    ...(entry.description === undefined ? {} : { description: entry.description }),
-    declared: true,
-  }));
+  const fields: ConfigField[] = schema
+    .filter((entry) => !RESERVED_CONFIG_KEYS.has(entry.key))
+    .map((entry) => ({
+      key: entry.key,
+      label: entry.label,
+      type: entry.type,
+      required: entry.required,
+      value: node.config[entry.key] ?? entry.default,
+      ...(entry.description === undefined ? {} : { description: entry.description }),
+      declared: true,
+    }));
 
   const declared = new Set(schema.map((entry) => entry.key));
   for (const [key, value] of Object.entries(node.config)) {
     if (declared.has(key)) continue;
+    if (RESERVED_CONFIG_KEYS.has(key)) continue;
     fields.push({
       key,
       label: key,
