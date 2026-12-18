@@ -164,7 +164,7 @@ export function renderLiveViewHtml(params: {
   return `<!doctype html><html><head><meta charset="utf-8"><title>SecondLoop Live View</title>
 <style>html,body{margin:0;padding:0;background:#0b0f14;overflow:hidden;height:100%}
 #cv{display:block;margin:0 auto;touch-action:none}#hint{position:fixed;left:8px;bottom:6px;font:12px sans-serif;color:#678}</style>
-</head><body><canvas id="cv"></canvas><div id="hint">点击或输入即可直接操作此网页，完成扫码或账号密码登录</div>
+</head><body><canvas id="cv"></canvas><div id="hint"></div>
 <textarea id="ime" aria-hidden="true" style="position:fixed;opacity:0;left:-9999px;top:-9999px"></textarea>
 <script>
 const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),ime=document.getElementById('ime');

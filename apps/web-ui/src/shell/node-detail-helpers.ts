@@ -287,7 +287,15 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       }
       case 'tool_start': {
         const name = readString(payload, ['toolName', 'name', 'tool']) ?? '';
-        entries.push({ seq: event.seq, title: toolTitle(name), tone: 'info' });
+        // A browser tool's redacted summary (host+path / ref / selector / mode) belongs under
+        // the action line so the operator can tell consecutive calls apart.
+        const detail = readString(payload, ['detail']);
+        entries.push({
+          seq: event.seq,
+          title: toolTitle(name),
+          ...(detail === undefined ? {} : { detail }),
+          tone: 'info',
+        });
         break;
       }
       case 'tool_update': {

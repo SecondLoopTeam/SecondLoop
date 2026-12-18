@@ -54,6 +54,23 @@ export interface IssueBrowserMcpTokenParams {
   ttlSec?: number;
 }
 
+export interface BrowserToolEvent {
+  /** The MCP tool name, e.g. `browser_goto`. */
+  tool: string;
+  /** `start` fires before the tool runs, `end` after it settles. */
+  phase: 'start' | 'end';
+  /** A redacted, single-line summary: host+path / ref / selector / mode / reason. */
+  detail: string;
+  /** Job identity the event belongs to, so the control plane can publish it. */
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  /** The MCP tool-call id, letting a `start` pair with its `end`. */
+  toolCallId?: string;
+  /** Whether the completed call succeeded (only set on `phase: 'end'`). */
+  ok?: boolean;
+}
+
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
@@ -62,6 +79,12 @@ export interface BrowserMcpGatewayOptions {
   profileStore?: BrowserProfileStorePort;
   /** Called when a Skill asks for human login, so the control plane can publish a checkpoint. */
   onCheckpointWaiting?: (checkpoint: BrowserLoginCheckpoint) => Promise<void>;
+  /**
+   * Called before and after every semantic browser tool call, so the operator's execution log
+   * can show browser progress while the step is still running. The event carries only the
+   * tool name and a redacted summary — never cookies, storage, a CDP endpoint or a screenshot.
+   */
+  onToolEvent?: (event: BrowserToolEvent) => void | Promise<void>;
   /** Default token lifetime; matches a node budget. */
   tokenTtlSec?: number;
   /** Default browser session lifetime. */
@@ -223,6 +246,58 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+/** The semantic tools whose calls are surfaced in the operator's execution log. */
+const BROWSER_TOOL_NAMES = new Set([
+  'browser_goto',
+  'browser_snapshot',
+  'browser_click',
+  'browser_fill',
+  'browser_extract',
+  'request_human_login',
+]);
+
+/**
+ * A redacted, single-line summary of a browser tool call.
+ *
+ * Deliberately coarse: a goto exposes only host+path (the query/hash can carry a token), a
+ * click/fill exposes the ref/selector (never a filled value), an extract its mode, and a
+ * login request its reason. `redact()` runs over the result so a reason that happens to
+ * echo a credential cannot leak.
+ */
+function toolEventDetail(name: string, args: Record<string, unknown>): string {
+  const clean = (value: string): string => redact(value).replace(/\s+/gu, ' ').trim();
+  switch (name) {
+    case 'browser_goto': {
+      const url = asString(args.url);
+      if (url === undefined) return '';
+      try {
+        const parsed = new URL(url);
+        return clean(`${parsed.host}${parsed.pathname}`);
+      } catch {
+        return clean(url);
+      }
+    }
+    case 'browser_click':
+    case 'browser_fill': {
+      const ref = asString(args.ref);
+      if (ref !== undefined) return clean(`ref: ${ref}`);
+      const selector = asString(args.selector);
+      if (selector !== undefined) return clean(`selector: ${selector}`);
+      return '';
+    }
+    case 'browser_extract': {
+      const mode = asString(args.mode);
+      return mode === undefined ? '' : clean(`mode: ${mode}`);
+    }
+    case 'request_human_login': {
+      const reason = asString(args.reason);
+      return reason === undefined ? '' : clean(reason);
+    }
+    default:
+      return '';
+  }
+}
+
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
   const provider = options.provider;
   const tokenKey = deriveSecret(options.signingSecret, TOKEN_PURPOSE);
@@ -358,7 +433,55 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     });
   }
 
+  async function emitToolEvent(
+    phase: 'start' | 'end',
+    tool: string,
+    detail: string,
+    claims: BrowserMcpTokenClaims,
+    toolCallId: string | undefined,
+    ok?: boolean,
+  ): Promise<void> {
+    if (options.onToolEvent === undefined) return;
+    try {
+      await options.onToolEvent({
+        tool,
+        phase,
+        detail,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...(toolCallId === undefined ? {} : { toolCallId }),
+        ...(phase === 'end' ? { ok: ok !== false } : {}),
+      });
+    } catch {
+      // Observability must never break the tool call it observes.
+    }
+  }
+
   async function executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    claims: BrowserMcpTokenClaims,
+    toolCallId?: string,
+  ): Promise<Record<string, unknown>> {
+    // Emit a redacted start/end for the semantic browser tools so the operator's execution
+    // log shows progress while the step runs. The detail carries only a scrubbed summary —
+    // never cookies, storage, CDP endpoints or a screenshot payload.
+    const tracked = BROWSER_TOOL_NAMES.has(name);
+    const detail = tracked ? toolEventDetail(name, args) : '';
+    if (tracked) await emitToolEvent('start', name, detail, claims, toolCallId);
+    let ok = true;
+    try {
+      return await runTool(name, args, claims);
+    } catch (error) {
+      ok = false;
+      throw error;
+    } finally {
+      if (tracked) await emitToolEvent('end', name, detail, claims, toolCallId, ok);
+    }
+  }
+
+  async function runTool(
     name: string,
     args: Record<string, unknown>,
     claims: BrowserMcpTokenClaims,
@@ -498,8 +621,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         typeof params.arguments === 'object' && params.arguments !== null
           ? (params.arguments as Record<string, unknown>)
           : {};
+      const toolCallId = typeof id === 'string' ? id : String(id);
       try {
-        const result = await executeTool(toolName, toolArgs, claims);
+        const result = await executeTool(toolName, toolArgs, claims, toolCallId);
         return { jsonrpc: '2.0', id, result };
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);

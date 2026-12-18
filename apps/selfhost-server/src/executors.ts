@@ -38,6 +38,15 @@ import type { Dependencies } from './deps.js';
 // tokens are capped too — so a generous timeout does not buy a runaway run.
 export const DEFAULT_BUDGET: NodeBudget = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
 
+/**
+ * Default step ceiling for a browser (agentic) step.
+ *
+ * Browsing spends many steps on navigation, snapshots and extraction that a normal skill
+ * never needs; the generic 15 ran a real research step out of budget before it finished. Only
+ * the default is raised — a higher explicit budget still wins.
+ */
+export const BROWSER_DEFAULT_MAX_STEPS = 45;
+
 export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
 
 /**
@@ -53,8 +62,15 @@ export function stepPath(step: StepNode): StepPath {
   return step.executionTier === 'fast' ? 'fast' : 'agentic';
 }
 
-function budgetFor(context: NodeExecutionContext): NodeBudget {
-  return context.planned.node.budget ?? DEFAULT_BUDGET;
+function budgetFor(
+  context: NodeExecutionContext,
+  options: { browser?: boolean } = {},
+): NodeBudget {
+  const base = context.planned.node.budget ?? DEFAULT_BUDGET;
+  if (options.browser !== true) return base;
+  return base.maxSteps >= BROWSER_DEFAULT_MAX_STEPS
+    ? base
+    : { ...base, maxSteps: BROWSER_DEFAULT_MAX_STEPS };
 }
 
 /**
@@ -333,9 +349,14 @@ async function readArtifactValue(
 export async function startSandboxStep(
   deps: Dependencies,
   context: NodeExecutionContext,
-): Promise<{ jobId: string; sandboxSessionId?: string }> {  const step = context.planned.node;
+): Promise<{ jobId: string; sandboxSessionId?: string }> {
+  const step = context.planned.node;
   const attempt = context.attempt;
-  const budget = budgetFor(context);
+
+  // Resolve the browser capability first: a browser step gets a larger default step ceiling,
+  // and the LLM proxy budget must agree with what the container is told.
+  const browserMcp = await maybeIssueBrowserMcp(deps, context);
+  const budget = budgetFor(context, { browser: browserMcp !== undefined });
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
     actorId: deps.config.actorId,
@@ -351,8 +372,6 @@ export async function startSandboxStep(
 
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
-  const browserMcp = await maybeIssueBrowserMcp(deps, context);
-
   const dispatched = await deps.sandbox.dispatchSkillJob({
     runId: context.runId,
     nodeId: step.id,

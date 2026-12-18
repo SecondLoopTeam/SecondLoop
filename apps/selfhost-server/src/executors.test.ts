@@ -233,3 +233,100 @@ describe('executeFastStep — empty output', () => {
     expect(outcome.status === 'failed' ? outcome.error : '').toContain('empty response');
   });
 });
+
+/**
+ * A browser step spends many more steps than a normal skill: navigating, snapshotting and
+ * extracting across a site. The default ceiling is raised for browser steps only, and the
+ * raised value must reach both the dispatcher (the container's `SECONDLOOP_MAX_STEPS`) and the
+ * proxy token's budget.
+ */
+describe('startSandboxStep — browser step budget', () => {
+  const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
+    baseSkillId: 'web-researcher',
+    baseSkillVersion: '0.1.0',
+    variantId: 'variant-1',
+    inputs: [],
+    outputs: [],
+    skillMarkdown: [
+      '---',
+      'name: web-researcher',
+      'description: research through the controlled browser',
+      'allowedTools:',
+      '  - browser_goto',
+      '  - browser_snapshot',
+      '---',
+      '',
+      '# Role',
+      'Research.',
+    ].join('\n'),
+  };
+
+  function browserContext(): NodeExecutionContext {
+    const base = context();
+    return {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...base.planned.node,
+          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+        },
+      },
+    };
+  }
+
+  function browserHarness() {
+    const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
+    const recordActiveJob = vi.fn(async () => {});
+    const issueSandboxProxyToken = vi.fn(async (_params: unknown) => 'token');
+    const deps = {
+      config: {
+        actorId: 'operator',
+        workspaceId: 'ws-1',
+        publicBaseUrl: 'http://127.0.0.1:3099',
+        signingSecret: 'secret',
+      },
+      sandbox: { dispatchSkillJob },
+      repository: { recordActiveJob },
+      llmGateway: { issueSandboxProxyToken },
+      browserGateway: {
+        issueToken: () => ({
+          token: 'browser-token',
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        }),
+      },
+      browserProfileStore: {
+        getProfile: async () => null,
+      },
+    } as unknown as Dependencies;
+    return { deps, dispatchSkillJob, issueSandboxProxyToken };
+  }
+
+  it('raises a browser step to 45 when it carries the default 15', async () => {
+    const { deps, dispatchSkillJob, issueSandboxProxyToken } = browserHarness();
+
+    await startSandboxStep(deps, browserContext());
+
+    const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    };
+    expect(dispatched.budget.maxSteps).toBe(45);
+    // The proxy token must be minted against the same budget, or the container's own step
+    // counter and the gateway's would disagree.
+    const proxyBudget = (issueSandboxProxyToken.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    }).budget;
+    expect(proxyBudget.maxSteps).toBe(45);
+  });
+
+  it('keeps a non-browser step at the default 15', async () => {
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, context());
+
+    const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      budget: { maxSteps: number };
+    };
+    expect(dispatched.budget.maxSteps).toBe(15);
+  });
+});

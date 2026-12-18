@@ -291,6 +291,34 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         console.error('[browser] failed to publish checkpoint_waiting', error);
       }
     },
+    onToolEvent: async (event) => {
+      // Surface every browser tool call in the operator's execution log while the step runs.
+      // The interpreter is suspended inside the sandbox wait while its browser tools call
+      // back here, so append at max+1 exactly like the checkpoint publisher and the abort
+      // routes do; the resumed run-function reads a fresh max before it emits again, and
+      // `(runId, seq)` is the primary key, so a replayed publish is a no-op.
+      try {
+        const priorEvents = await eventBus.replayAfterSeq(event.runId, 0);
+        const seq = priorEvents.reduce((max, existing) => Math.max(max, existing.seq), 0) + 1;
+        await eventBus.publish(event.runId, {
+          runId: event.runId,
+          nodeId: event.nodeId,
+          attempt: event.attempt,
+          seq,
+          ts: Date.now(),
+          kind: event.phase === 'start' ? 'tool_start' : 'tool_end',
+          payload: {
+            toolName: event.tool,
+            detail: event.detail,
+            ...(event.toolCallId === undefined ? {} : { toolCallId: event.toolCallId }),
+            ...(event.phase === 'end' && event.ok === false ? { status: 'failed' } : {}),
+          },
+        });
+      } catch (error) {
+        // Observability must never break the tool call it observes.
+        console.error('[browser] failed to publish tool event', error);
+      }
+    },
   });
 
   const inngest = createInngestClient(config.inngest);

@@ -354,3 +354,116 @@ describe('abandoning a human login does not resurrect a suspended checkpoint (F-
     expect(checkpoints).toHaveLength(1);
   });
 });
+
+/**
+ * Execution-log observability: every browser tool call emits a redacted start/end pair so the
+ * operator can watch a browser step while it runs. The event must never carry a filled value,
+ * a query string, a cookie or a screenshot — only a coarse summary and the call identity.
+ */
+describe('browser MCP gateway tool events', () => {
+  function newToken(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 3,
+      allowedDomains: ['example.com'],
+    }).token;
+  }
+
+  it('emits a start and end for goto carrying only host+path', async () => {
+    const calls = newCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+
+    await callTool(gateway, newToken(gateway), 'browser_goto', {
+      url: 'https://example.com/account?token=super-secret-value#frag',
+    });
+
+    expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
+    expect(events[0]).toMatchObject({
+      tool: 'browser_goto',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 3,
+      detail: 'example.com/account',
+    });
+    expect(events[1]).toMatchObject({ phase: 'end', ok: true });
+    // The query string (a token) must not survive into the event.
+    expect(JSON.stringify(events)).not.toContain('super-secret-value');
+    expect(JSON.stringify(events)).not.toContain('frag');
+  });
+
+  it('summarises a fill by selector without ever including the filled value', async () => {
+    const calls = newCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+
+    await callTool(gateway, newToken(gateway), 'browser_fill', {
+      selector: '#account-field',
+      value: 'hunter2-do-not-leak',
+    });
+
+    expect(events[0]?.['detail']).toBe('selector: #account-field');
+    expect(JSON.stringify(events)).not.toContain('hunter2-do-not-leak');
+  });
+
+  it('summarises an extract by mode', async () => {
+    const calls = newCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+
+    await callTool(gateway, newToken(gateway), 'browser_extract', { mode: 'table_json' });
+    expect(events[0]?.['detail']).toBe('mode: table_json');
+  });
+
+  it('emits a start before a login wait and an end after it settles', async () => {
+    const calls = newCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      humanLoginWaitMs: 20,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+
+    await callTool(gateway, newToken(gateway), 'request_human_login', { reason: '需要登录' });
+    expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
+    expect(events[0]?.['detail']).toBe('需要登录');
+  });
+
+  it('never lets a throwing observer break the tool call', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      onToolEvent: () => {
+        throw new Error('observer exploded');
+      },
+    });
+
+    const { isError } = await toolText(await callTool(gateway, newToken(gateway), 'browser_snapshot'));
+    expect(isError).toBe(false);
+  });
+});

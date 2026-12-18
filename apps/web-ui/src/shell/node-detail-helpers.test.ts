@@ -255,3 +255,21 @@ describe('artifactFailureMessage', () => {
     });
   });
 });
+
+describe('buildTraceTimeline — browser tool detail', () => {
+  it('shows the redacted tool detail under the action line', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'browser_goto', detail: 'example.com/pricing' }),
+      event(2, 'tool_start', { toolName: 'browser_fill', detail: 'selector: #q' }),
+    ]);
+    expect(timeline[0]?.title).toBe('打开网页');
+    expect(timeline[0]?.detail).toBe('example.com/pricing');
+    expect(timeline[1]?.detail).toBe('selector: #q');
+  });
+
+  it('leaves detail undefined when the tool event carries none', () => {
+    const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName: 'browser_snapshot' })]);
+    expect(timeline[0]?.title).toBe('打开网页');
+    expect(timeline[0]?.detail).toBeUndefined();
+  });
+});
