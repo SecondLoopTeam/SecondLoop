@@ -31,6 +31,9 @@ ux_close()
 | `flows/pending-approval-focus.json` | 待拍板徽标点击聚焦节点 | 跑不了：本地无活跃待拍板 Run（见下） |
 | `flows/run-history-pagination.json` | 运行历史「加载更早」翻页 | 绿：追加在列表末尾，按钮与末行重叠已修 |
 | `flows/run-failure-surface.json` | 失败产物卡与抽屉：错误文案、「仅重试此步」「重跑下游」「去检查模型设置」 | 需先 `p0-fixtures seed`；不点真实重跑 |
+| `flows/p1-cmdk.json` | P1 命令面板：`Cmd/Ctrl+K` 三组标题、搜索过滤/空结果、Esc 关闭、输入框聚焦按 Backspace 不误删节点；1280/1440 × 明暗双主题 | 需先 `p1-fixtures.mjs seed`；不触发真实运行 |
+| `flows/p1-run-data-panel.json` | P1 运行数据面板：底部胶囊、顶栏「整理画布」中文化、展开后输入/产出/「用这次的输入再跑一遍」/总耗时/缓存命中与左栏节点、入口内容与产出归属预览；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不点重放 |
+| `flows/p1-topbar-history.json` | P1 顶栏运行历史：「第 N 次 · 今天/昨天」序号、中文状态徽标与待拍板计数、切换历史 Run 后面板/画布同步；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不触发真实运行 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 
@@ -64,6 +67,24 @@ node .ux-audit/p0-fixtures.mjs clean   # 删除夹具并恢复 provider_credenti
 每个 P0 剧本自己设 1280 与 1440 两档 viewport，并在 1280/1440 各做一次明暗切换：按钮 `aria-label` 为 `切换到暗色` / `切换到明色`。`assert` 只允许 `expect.text` 或 `probe:['overlap']`，不写会随数据变化的数字；断言文案取自固定夹具或稳定的控件文案。
 
 清理：`node .ux-audit/p0-fixtures.mjs clean`。它删除 4 张图、3 条 Run 及其 artifacts/events/approvals 和 `p0-needs-login` 账号、PNG 目录，并恢复 seed 前的 provider_credentials；重复执行不会报错。
+
+## P1 验收夹具与剧本（Issue #14）
+
+```
+node .ux-audit/p1-fixtures.mjs seed    # 写入 p1-workbench、今天/昨天两条 Run 与 draft.json / cover.png
+node .ux-audit/p1-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
+```
+
+数据库与存储路径约定同 P0（`DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`）。`seed` 会先备份 `provider_credentials` 到 `.ux-audit/.p1-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），以便 CDP 重放场景不花真实额度；`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `p1-workbench` | `flows/p1-cmdk.json`、`flows/p1-run-data-panel.json`、`flows/p1-topbar-history.json` | 命令面板三组与搜索/Esc/Backspace 安全、运行数据面板与入口内容/产出预览、顶栏运行历史「第 N 次 · 今天/昨天」与切换同步；1280/1440 × 明暗双主题与 overlap |
+| `p1-workbench` | `.ux-audit/p1-cdp-scenarios.md` | 流程 DSL 不支持的动作：右键节点菜单差异、拖线分组浮层/绿环/暗化/中文拒绝提示、连线中点断开、F2 重命名（Enter/Esc/空串）、命令面板 ↑↓/⏎ 与跳转居中、用本次输入重放生成新 Run 且原 Run 不变 |
+
+夹具写入的固定数据：`p1-workbench`（`p1-brief` 入口 → `p1-write` → `p1-draft`（审批点）→ `p1-cover` → `p1-cover-out`（交付物）；`p1-polish` 输入未连接，用于兼容拖线绿环）；`p1-run-2`（今天，`succeeded`，缓存命中 + 耗时 + 2 个产物）与 `p1-run-1`（昨天，`waiting_approval`，1 处待拍板）。默认打开页面选中 `p1-run-2`。
+
+运行 `p1-cdp-scenarios.md` 里的重放场景前需先 `node .ux-audit/mock-provider.mjs`；该场景会新建第 3 条 Run，跑完重新 `seed` 恢复两条固定历史。任何写草稿的 CDP 场景（拖线、断开连线、F2 重命名、右键菜单的复制/删除/切换）结束后同样重新 `seed`。
 
 ## 不花真实额度地跑 Run
 

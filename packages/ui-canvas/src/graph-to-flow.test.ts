@@ -113,6 +113,32 @@ describe('graphToFlow', () => {
     ]);
   });
 
+  it('folds per-node port hints into the node data when they are supplied', () => {
+    const g = graph({
+      nodes: [
+        artifact('brief', { media: 'markdown', cardinality: 'single' }),
+        step('render'),
+        artifact('card', { media: 'image', cardinality: 'single' }),
+      ],
+    });
+    const { nodes } = graphToFlow(g, {}, { portHints: { render: 'warning' } });
+    const render = nodes.find((node) => node.id === 'render');
+    expect(render !== undefined && render.type === STEP_NODE_TYPE ? render.data.portHint : undefined).toBe(
+      'warning',
+    );
+    // A node without an entry in the map carries no portHint field at all.
+    const brief = nodes.find((node) => node.id === 'brief');
+    expect(
+      brief !== undefined && brief.type === ARTIFACT_NODE_TYPE ? brief.data.portHint : undefined,
+    ).toBeUndefined();
+
+    // No `portHints` option at all leaves every node without the field.
+    const plain = graphToFlow(g, {}).nodes.find((node) => node.id === 'render');
+    expect(
+      plain !== undefined && plain.type === STEP_NODE_TYPE ? plain.data.portHint : undefined,
+    ).toBeUndefined();
+  });
+
   it('uses the stored position and falls back to a deterministic grid when it is missing', () => {
     const g = graph({ nodes: [artifact('a', { media: 'text', cardinality: 'single' }), step('b')] });
     const stored = graphToFlow(g, { a: { x: 40, y: 60 } });

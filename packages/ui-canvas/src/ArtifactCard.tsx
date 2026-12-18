@@ -101,6 +101,11 @@ function statusOf(state: string): Status {
 
 export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const { id, data, selected } = props;
+  // While a connection is dragged from another card, this node reports how well it would
+  // receive it. A valid/warning hint lights the input port; an incompatible one dims the
+  // whole card, so a refusal is visible before the drop.
+  const portHint = data.portHint;
+  const receivesConnection = portHint === 'valid' || portHint === 'warning';
   const runtime = useCanvasRuntime();
   const {
     runId,
@@ -409,6 +414,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         topAccent,
         pruned ? 'slc-node--pruned' : '',
         data.ghost ? 'slc-node--ghost' : '',
+        portHint === 'incompatible' ? 'opacity-60' : '',
       ]
         .filter((name) => name.length > 0)
         .join(' ')}
@@ -423,6 +429,11 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         type="target"
         position={Position.Left}
         className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
+        style={
+          receivesConnection
+            ? { boxShadow: '0 0 0 3px var(--sl-success-soft), 0 0 0 1px var(--sl-success)' }
+            : undefined
+        }
       />
 
       {/*

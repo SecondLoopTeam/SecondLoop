@@ -1,3 +1,4 @@
+import type { GraphIR } from '@secondloop/core';
 import { describe, expect, it } from 'vitest';
 import { testBlackboard, testGraph, withDb } from './test-support.js';
 import { createWorkbenchStore } from './workbench.js';
@@ -51,6 +52,43 @@ describe('workflow store', () => {
       expect((await store.list(mine)).map((row) => row.name)).toEqual(['Mine']);
       expect(await store.get(mine, 'g2')).toBeNull();
       expect(await store.latest(other)).toMatchObject({ graphId: 'g2', name: 'Other' });
+    });
+  });
+
+  it('derives nodeCount from the draft, and 0 when there is no draft', async () => {
+    await withDb(async (db) => {
+      const workflows = createWorkflowStore(db);
+      const workbench = createWorkbenchStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      const graph: GraphIR = {
+        ...testGraph(1),
+        nodes: [
+          { id: 'n1', nodeType: 'artifact', label: 'A', dataType: { media: 'text', cardinality: 'single' } },
+          { id: 'n2', nodeType: 'artifact', label: 'B', dataType: { media: 'text', cardinality: 'single' } },
+        ],
+      };
+
+      await workflows.create({ workspaceId, graphId: 'with-draft', name: 'With draft' });
+      await workflows.create({ workspaceId, graphId: 'no-draft', name: 'No draft' });
+      await workbench.save({
+        workspaceId,
+        graphId: 'with-draft',
+        graph,
+        blackboard: testBlackboard(),
+        positions: {},
+      });
+
+      const listed = await workflows.list(workspaceId);
+      const withDraft = listed.find((row) => row.graphId === 'with-draft');
+      const noDraft = listed.find((row) => row.graphId === 'no-draft');
+      expect(withDraft?.nodeCount).toBe(2);
+      expect(typeof withDraft?.nodeCount).toBe('number');
+      expect(noDraft?.nodeCount).toBe(0);
+      expect((await workflows.get(workspaceId, 'with-draft'))?.nodeCount).toBe(2);
+      expect((await workflows.get(workspaceId, 'no-draft'))?.nodeCount).toBe(0);
+
+      await workflows.touch(workspaceId, 'with-draft');
+      expect((await workflows.latest(workspaceId))?.nodeCount).toBe(2);
     });
   });
 

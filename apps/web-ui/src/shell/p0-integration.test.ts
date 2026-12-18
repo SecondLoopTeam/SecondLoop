@@ -15,6 +15,7 @@ function read(relative: string): string {
 }
 
 const app = read('../App.tsx');
+const canvas = read('../../../../packages/ui-canvas/src/Canvas.tsx');
 const settingsDialog = read('./SettingsDialog.tsx');
 const profilesTab = read('./BrowserProfilesTab.tsx');
 const agentShared = read('./workflow-agent-shared.ts');
@@ -218,9 +219,162 @@ describe('AI change preview wiring (module B)', () => {
   });
 });
 
+describe('canvas deletion and edge-selection wiring (F2)', () => {
+  it('disables React Flow local deletion so server mutations stay the only path', () => {
+    expect(canvas).toContain('deleteKeyCode={null}');
+  });
+
+  it('reports edge-selection changes up on select, pane clear and node select', () => {
+    expect(canvas).toContain('onEdgeSelectionChange?(edgeId: string | null): void;');
+    // An edge React Flow cannot cut (a branch, a ghost) reports a cleared selection instead
+    // of arming 断开连线 for it.
+    expect(canvas).toContain('onEdgeSelectionChange?.(nextId)');
+    expect(canvas).toContain('onEdgeSelectionChange?.(null)');
+    expect(canvas).toMatch(
+      /const handleNodeClick = useCallback\([\s\S]*?onEdgeSelectionChange\?\.\(null\)/u,
+    );
+  });
+
+  it('derives edge selection from the id so a re-derive cannot clear it (E1)', () => {
+    expect(canvas).toContain('const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);');
+    // The rendered edges are a pure function of the derived list and the selected id, so
+    // selecting an edge (which clears the node selection and re-runs graphToFlow) keeps it.
+    expect(canvas).toMatch(
+      /const derivedEdges = useMemo\([\s\S]*?applyEdgeSelection\(derived\.edges, selectedEdgeId\)/u,
+    );
+    expect(canvas).toContain('setEdges(derivedEdges)');
+    expect(canvas).not.toContain('setEdges(derived.edges)');
+    expect(canvas).toContain('export function applyEdgeSelection(');
+  });
+
+  it('only arms 断开连线 on a plain data edge (E2)', () => {
+    const clickBody = canvas.slice(
+      canvas.indexOf('const handleEdgeClick = useCallback('),
+      canvas.indexOf('const handlePaneClick = useCallback('),
+    );
+    expect(clickBody.length).toBeGreaterThan(0);
+    expect(clickBody).toContain("edge.data?.kind === 'data'");
+    expect(clickBody).toContain('edge.data?.ghost !== true');
+    expect(clickBody).toContain('const nextId = deletable ? edge.id : null;');
+  });
+
+  it('drops the edge selection when the edge is cut or the view moves (E3)', () => {
+    const disconnectBody = app.slice(
+      app.indexOf('const handleDisconnectEdge = useCallback('),
+      app.indexOf('const handleStopRun = useCallback('),
+    );
+    expect(disconnectBody).toContain('buildDisconnectMutations(edgeId)');
+    expect(disconnectBody).toContain('setSelectedEdgeId(null);');
+    const paletteBody = app.slice(
+      app.indexOf('const handlePaletteExecute = useCallback('),
+      app.indexOf('// The palette\'s contents'),
+    );
+    const nodeBranch = paletteBody.slice(
+      paletteBody.indexOf("if (id.startsWith('node:'))"),
+      paletteBody.indexOf("if (id.startsWith('workflow:'))"),
+    );
+    expect(nodeBranch).toContain('setSelectedEdgeId(null);');
+    const runBranch = paletteBody.slice(paletteBody.indexOf("if (id.startsWith('run:'))"));
+    expect(runBranch).toContain('setSelectedEdgeId(null);');
+    // The canvas drops its own selection once the edge leaves the graph, so a cut that
+    // arrives from a shortcut or an undo cannot resurrect the button.
+    expect(canvas).toContain('if (derived.edges.some((edge) => edge.id === selectedEdgeId)) return;');
+  });
+});
+
 describe('drawer and settings shortcuts', () => {
   it('hands the drawer a settings shortcut and keeps runtime converse on the selected run', () => {
     expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onOpenSettings=\{\(\) => openSettings\('models'\)\}/u);
     expect(app).toMatch(/mode === 'runtime' && selectedRunId !== null[\s\S]*?mode: 'runtime', runId: selectedRunId/u);
+  });
+});
+
+describe('WP-FIX2 interaction/state wiring (F1, F3, F4, F6)', () => {
+  it('restores preview state and serialises applyMutationsDirect (F1)', () => {
+    const body = app.slice(
+      app.indexOf('const applyMutationsDirect = useCallback('),
+      app.indexOf('const handleUndo = useCallback('),
+    );
+    expect(body.length).toBeGreaterThan(0);
+    // A real (non-409) error flips the machine off `applying`, or panels stay latched busy.
+    expect(body).toContain("dispatch({ type: 'applyFailed', error: messageOf(cause) })");
+    // An in-flight lock drops a second overlapping gesture instead of racing the revision.
+    expect(body).toContain('if (directApplyingRef.current) return;');
+    expect(body).toContain('directApplyingRef.current = true;');
+    expect(body).toContain('directApplyingRef.current = false;');
+    expect(app).toContain('const directApplyingRef = useRef(false);');
+  });
+
+  it('deletes a selected edge through the server mutation path (F3)', () => {
+    expect(app).toContain('const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);');
+    expect(app).toContain('onEdgeSelectionChange={(edgeId) => {');
+    const deleteBody = app.slice(
+      app.indexOf('onDeleteSelected: () => {'),
+      app.indexOf('enabled: graph !== null,'),
+    );
+    expect(deleteBody).toContain('if (selectedEdgeId !== null) {');
+    expect(deleteBody).toContain('handleDisconnectEdge(selectedEdgeId);');
+    expect(deleteBody).toContain('setSelectedEdgeId(null);');
+    expect(deleteBody).toContain("handleNodeAction({ kind: 'delete', nodeId: selectedNodeId })");
+    // Selecting a node clears any edge selection so Delete has one target.
+    expect(app).toMatch(/onSelectNode=\{\(nodeId\) => \{[\s\S]*?setSelectedEdgeId\(null\)/u);
+  });
+
+  it('lets every centred modal/overlay own the keyboard (F4)', () => {
+    const stateBody = app.slice(
+      app.indexOf('modalOpen:'),
+      app.indexOf('if (workbench.loading)'),
+    );
+    expect(stateBody).toContain('settingsOpen');
+    expect(stateBody).toContain('preflight !== null');
+    expect(stateBody).toContain('reviewNodeId !== null');
+    expect(stateBody).toContain('deliverablesOpen');
+    expect(stateBody).toContain('loginDrawer !== null');
+  });
+
+  it('guards handleReplay against re-entrant starts (F6)', () => {
+    const replayBody = app.slice(
+      app.indexOf('const handleReplay = useCallback('),
+      app.indexOf('const handlePreflightAction = useCallback('),
+    );
+    expect(replayBody.length).toBeGreaterThan(0);
+    expect(replayBody).toContain('if (startingRef.current) return;');
+    expect(replayBody).toContain('startingRef.current = true;');
+    expect(replayBody).toContain('startingRef.current = false;');
+  });
+});
+
+describe('run data panel docking (P1-4)', () => {
+  it('renders the expanded panel as a flex-none block below the canvas row', () => {
+    // The shell column is `main`: the canvas row is its flex-1 child, and the expanded panel
+    // is the flex-none block that is left. It must be in the flow, not an overlay — an
+    // absolutely positioned sheet covered the zoom cluster, the minimap and the
+    // "修改工作流" capsule that live on the canvas floor.
+    expect(app).toContain(
+      'data-run-data-dock="" className="flex-none border-t border-border bg-surface"',
+    );
+    expect(app).toMatch(/data-run-data-dock=""[\s\S]{0,160}?renderRunDataPanel\(true\)/u);
+    expect(app).not.toContain('absolute inset-x-0 bottom-0');
+  });
+
+  it('keeps the panel below every piece of canvas chrome it used to cover', () => {
+    const dock = app.indexOf('data-run-data-dock');
+    expect(dock).toBeGreaterThan(app.indexOf('</section>'));
+    expect(app.indexOf('<ZoomCluster')).toBeLessThan(dock);
+    expect(app.indexOf('<WorkflowAgentPanel')).toBeLessThan(dock);
+  });
+
+  it('draws only the collapsed capsule inside the canvas, and only while collapsed', () => {
+    expect(app).not.toContain('expanded={dataPanelExpanded}');
+    expect(app).toContain('{dataPanelExpanded ? null : (');
+    expect(app).toMatch(
+      /dataPanelExpanded \? null : \(\s*<div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-\[calc\(50%\+8px\)\]">\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}/u,
+    );
+  });
+
+  it('mounts both placements from one helper so their wiring cannot drift', () => {
+    expect(app).toContain('const renderRunDataPanel = (expanded: boolean) => (');
+    expect(app).toContain('expanded={expanded}');
+    expect(app).toContain('onToggleExpanded={() => setDataPanelExpanded((value) => !value)}');
   });
 });

@@ -119,6 +119,7 @@ function toSummary(row: WorkflowRow): WorkflowSummary {
     name: row.name,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    nodeCount: row.nodeCount,
   };
 }
 
@@ -254,6 +255,7 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
         name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
+        nodeCount: graph.nodes.length,
       },
       ...(body.seed === 'agent' ? { graph } : {}),
     };

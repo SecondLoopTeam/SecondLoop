@@ -8,6 +8,7 @@ import type {
   TypeMatchState,
 } from '@secondloop/core';
 import {
+  MEDIA_LABEL_ZH,
   compareDataTypes,
   defaultEdgeId,
   isArtifactNode,
@@ -133,4 +134,53 @@ export function portDataType(step: StepNode, slot: string, side: 'inputs' | 'out
 
 export function isStep(step: StepNode | ArtifactNode): step is StepNode {
   return isStepNode(step);
+}
+
+/**
+ * A human-readable, all-Chinese explanation of a connection attempt.
+ *
+ * `checkConnection` returns an internal English `message` for logs and tests; that string
+ * never reaches the operator. This wraps the same decision in plain Chinese so the canvas
+ * can surface *why* a drop was refused (or accepted) without leaking enum names or an
+ * English sentence. Every branch below returns Chinese text; the media names come from the
+ * shared `MEDIA_LABEL_ZH` map so no media code leaks either.
+ */
+export function describeConnectionCheck(graph: GraphIR, request: ConnectionRequest): string {
+  if (request.source === request.target) return '不能连接到自身';
+
+  const source = graph.nodes.find((node) => node.id === request.source);
+  const target = graph.nodes.find((node) => node.id === request.target);
+  if (source === undefined || target === undefined) return '连接的一端已不存在';
+
+  const sourceIsArtifact = isArtifactNode(source);
+  if (sourceIsArtifact === isArtifactNode(target)) return '连线只能在产物与步骤之间';
+
+  const artifact = sourceIsArtifact ? (source as ArtifactNode) : (target as ArtifactNode);
+  const step = sourceIsArtifact ? (target as StepNode) : (source as StepNode);
+  const ports = sourceIsArtifact ? step.inputs : step.outputs;
+  if (ports.length === 0) {
+    return sourceIsArtifact ? '该步骤没有可接收的端口' : '该步骤没有可产出的端口';
+  }
+
+  const check = checkConnection(graph, request);
+  // Every refusal with no bound slot is one where the port is already occupied; the
+  // structural refusals above were handled before we got here.
+  if (check.slot === null) return '该端口已经连过了';
+
+  const port = ports.find((candidate) => candidate.slot === check.slot);
+  const portLabel = port?.label ?? check.slot;
+  const portMedia = port === undefined ? '' : MEDIA_LABEL_ZH[port.dataType.media];
+  const artifactMedia = MEDIA_LABEL_ZH[artifact.dataType.media];
+
+  if (check.state === 'incompatible') {
+    return sourceIsArtifact
+      ? `『${artifactMedia}』无法连入仅接收『${portMedia}』的步骤`
+      : `该步骤产出的『${portMedia}』无法作为『${artifactMedia}』产物`;
+  }
+  if (check.state === 'warning') {
+    return sourceIsArtifact
+      ? `『${artifactMedia}』连入『${portLabel}』需检查字段`
+      : `『${portLabel}』连入『${artifactMedia}』需检查字段`;
+  }
+  return sourceIsArtifact ? `连入『${portLabel}』` : `产出到『${portLabel}』`;
 }

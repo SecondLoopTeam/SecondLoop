@@ -1,5 +1,6 @@
 import type { RunHistoryEntry, WorkflowSummary } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
+import { formatRunTime } from './run-time-format.js';
 
 /**
  * The two dropdowns the top bar opens.
@@ -156,7 +157,7 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[run.status] ?? 'bg-text-muted'}`} />
                   <span className="truncate font-label-md text-label-md text-text-primary">
-                    {run.entrySummary === '' ? '（无入口摘要）' : run.entrySummary}
+                    第 {run.runNumber} 次 · {formatRunTime(run.createdAt)}
                   </span>
                 </div>
                 <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
@@ -164,10 +165,12 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
                 </span>
               </div>
               <div className="flex items-center justify-between gap-1.5 pl-3">
-                <span className="truncate font-mono-sm text-mono-sm text-text-muted">{run.runId}</span>
+                <span className="truncate font-body-sm text-body-sm text-text-muted">
+                  {run.entrySummary === '' ? '（无入口摘要）' : run.entrySummary}
+                </span>
                 {run.pendingApprovals > 0 &&
                 (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
-                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning">
+                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
                     {run.pendingApprovals} 处待拍板
                   </span>
                 ) : null}

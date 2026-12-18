@@ -65,13 +65,24 @@ import {
 } from './workbench-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
-import { listRunHistory } from './run-history.js';
+import { listRunHistory, runNumberFor } from './run-history.js';
+import {
+  checkpointStatus,
+  deriveRunStatus,
+  hasOwnTerminalEvent,
+  stateFromEvents,
+  stateFromProducedArtifacts,
+} from './run-status.js';
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
 import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
 import { buildZip } from './zip.js';
 import type { ZipEntry } from './zip.js';
+
+// `stateFromEvents` now lives in `run-status.ts` so the history list can share it; the
+// re-export keeps the existing `import { stateFromEvents } from './routes.js'` callers whole.
+export { stateFromEvents };
 
 /**
  * The control-plane HTTP surface.
@@ -987,10 +998,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
       ) ?? (await resolveCachedArtifact(deps, events, node.id));
     const execution = executions.find((entry) => entry.nodeId === node.id);
-    const awaiting = events.some(
-      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
-    );
-    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
     artifactStateById.set(
       node.id,
       execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined),
@@ -1002,10 +1010,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     const result = resultRows.find((entry) => entry.nodeId === node.id);
     const reported = (result?.artifacts ?? []) as ArtifactEnvelope[];
 
-    const awaiting = events.some(
-      (event) => event.nodeId === node.id && event.kind === 'checkpoint_waiting',
-    );
-    const answered = approvalRows.some((entry) => entry.nodeId === node.id);
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
 
     // State is derived from the event log, which is the record the interpreter actually
     // writes. `node_executions` is a cache-fill table nothing populates per run, so
@@ -1024,14 +1029,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // A step reports through its artifacts: if it recorded no terminal event of its own,
     // its state is the state of everything it produced. `running` is kept when the step
     // has started but no output has resolved yet, which is the honest reading.
-    const ownTerminal = events.some(
-      (event) =>
-        event.nodeId === node.id &&
-        (event.kind === 'artifact_ready' ||
-          event.kind === 'node_failed' ||
-          event.kind === 'node_aborted' ||
-          event.kind === 'node_skipped'),
-    );
+    //
+    // Shared with the history list (`run-status.ts`) rather than duplicated here: the two
+    // surfaces drifted apart once already, which is how a finished run kept reading 运行中
+    // in the switcher while its detail said `succeeded`.
     const ownEvents = events.filter((event) => event.nodeId === node.id);
     const producedIds = graph.edges
       .filter((edge) => edge.source === node.id && edge.direction === 'step_to_artifact')
@@ -1040,20 +1041,8 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       .map((id) => artifactStateById.get(id))
       .filter((value): value is string => value !== undefined);
     const derivedState =
-      !isArtifactNode(node) && !ownTerminal && producedStates.length > 0
-        ? producedStates.every((value) => value === 'succeeded')
-          ? 'succeeded'
-          : producedStates.some((value) => value === 'failed')
-            ? 'failed'
-            : producedStates.some((value) => value === 'waiting_approval')
-              ? 'waiting_approval'
-              : // Not `running` blindly: a step whose output is merely absent has not
-                // necessarily started. Claiming it runs leaves a node spinning that the
-                // planner has not reached yet — what a downstream node showed while an
-                // upstream checkpoint was still waiting on a human.
-                ownEvents.some((event) => event.kind === 'node_started')
-                ? 'running'
-                : 'queued'
+      !isArtifactNode(node) && !hasOwnTerminalEvent(events, node.id) && producedStates.length > 0
+        ? stateFromProducedArtifacts(producedStates, ownEvents)
         : undefined;
 
     const state =
@@ -1162,8 +1151,68 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 
     const error = failureReasonFromEvents(events, node.id);
 
+    // Timing for the run-data panel. A node's own `node_started` and terminal event carry
+    // the wall-clock `ts`, so the pair gives a real elapsed time. A step reports its terminal
+    // (`artifact_ready`) under the artifact it fills, not under its own id, so its log often
+    // has only the start; in that case the executed duration lives in the usage report and
+    // is used instead of fabricating a finish.
+    const TERMINAL_KINDS = new Set(['artifact_ready', 'node_failed', 'node_aborted', 'node_skipped']);
+    // Both ends of the pair come from the attempt being shown. A retried node keeps the failed
+    // attempt's terminal event in the log while the fresh `node_started` carries `attempt + 1`,
+    // so "last start" against "last terminal" read across two attempts and could hand back a
+    // `finishedAt` earlier than the `startedAt` the panel then drew as a negative duration.
+    // `attemptForNode === 0` means the log has no attempt information (no events at all, or
+    // only attempt-less legacy rows), and then there is nothing to disambiguate.
+    const attemptLog =
+      attemptForNode > 0
+        ? events.filter((event) => event.nodeId === node.id && event.attempt === attemptForNode)
+        : events.filter((event) => event.nodeId === node.id);
+    const startedEvent = attemptLog.filter((event) => event.kind === 'node_started').at(-1);
+    const finishedEvent = attemptLog.filter((event) => TERMINAL_KINDS.has(event.kind)).at(-1);
+    const startedTs = startedEvent?.ts;
+    const finishedTs = finishedEvent?.ts;
+    const startedAt = typeof startedTs === 'number' ? new Date(startedTs).toISOString() : undefined;
+    const finishedAt = typeof finishedTs === 'number' ? new Date(finishedTs).toISOString() : undefined;
+    const durationMs =
+      typeof startedTs === 'number' && typeof finishedTs === 'number' && finishedTs >= startedTs
+        ? finishedTs - startedTs
+        : usage?.durationMs;
+
+    // A step's inputs are its `artifact_to_step` upstream artifacts, read straight off the
+    // frozen snapshot so the panel can name what it consumed without re-deriving the graph.
+    // A step with no inputs still gets the (empty) array: `undefined` is what tells the panel
+    // "this is an artifact node", so the discriminator has to be the node kind, not emptiness.
+    const inputArtifactNodeIds = isArtifactNode(node)
+      ? undefined
+      : graph.edges
+          .filter((edge) => edge.direction === 'artifact_to_step' && edge.target === node.id)
+          .map((edge) => edge.source);
+
+    // An artifact names the step that produced it so the panel can say “由「…」生成”. An
+    // entry artifact has no producing step; it carries the run's `sourceInput` instead, which
+    // is what a replay samples.
+    const producerStepId = isArtifactNode(node)
+      ? graph.edges.find(
+          (edge) => edge.direction === 'step_to_artifact' && edge.target === node.id,
+        )?.source
+      : undefined;
+    const stepToArtifactTargets = new Set(
+      graph.edges.filter((edge) => edge.direction === 'step_to_artifact').map((edge) => edge.target),
+    );
+    const isEntryArtifact =
+      isArtifactNode(node) &&
+      // Entry when nothing points at it, or when the only thing that could (a producing
+      // step) does not — i.e. it is not a `step_to_artifact` target. Either is enough.
+      (!graph.edges.some((edge) => edge.target === node.id) ||
+        !stepToArtifactTargets.has(node.id));
+    const entrySourceInput =
+      isEntryArtifact && isArtifactNode(node) && node.sourceInput !== undefined
+        ? node.sourceInput
+        : undefined;
+
     return {
       nodeId: node.id,
+      nodeType: node.nodeType,
       state: state as RunNodeState,
       attempt: attemptForNode,
       ...(usage === undefined ? {} : { usage }),
@@ -1174,6 +1223,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(mediaUrls === undefined ? {} : { mediaUrls }),
       ...(items === undefined ? {} : { items }),
       ...(fromCache ? { fromCache: true } : {}),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(finishedAt === undefined ? {} : { finishedAt }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
+      ...(producerStepId === undefined ? {} : { producerStepId }),
+      ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
@@ -1188,30 +1243,25 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     };
   }));
 
-  // The ordinal the top bar shows, counted over the runs of this workflow that are not
-  // newer than this one. Counting per workflow rather than per workspace keeps `Run #3`
-  // meaningful when the operator switches workflows.
-  const olderSiblings = await deps.db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(
-      and(
-        eq(runs.workspaceId, row.workspaceId),
-        eq(runs.graphId, row.graphId),
-        lte(runs.createdAt, row.createdAt),
-      ),
-    );
+  // The ordinal the top bar shows, counted in SQL against the run's stored microsecond
+  // `created_at`. Comparing a JS `Date` (millisecond truncation) against Postgres'
+  // timestamptz excluded the row itself, so a freshly replayed run reported one short.
+  // `runNumberFor` is the same computation the history list uses, so the two agree.
+  const runNumber = await runNumberFor(deps, row.id);
 
   return {
     runId: row.id,
     workspaceId: row.workspaceId,
     graphId: row.graphId,
     graphVersion: row.graphVersion,
-    runNumber: olderSiblings.length,
+    runNumber,
     // The stored column only records terminal transitions, so a run parked on a checkpoint
     // (or one that just started) would report the stale `queued` it was inserted with.
     // The node states are derived from events, so they are the authoritative summary.
-    status: deriveRunStatus(row.status, nodes),
+    status: deriveRunStatus(
+      row.status,
+      nodes.map((node) => node.state),
+    ),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     nodes,
@@ -1751,64 +1801,4 @@ export function branchCandidatesOf(graph: GraphIR, artifactNodeId: string): stri
   return graph.edges
     .filter((edge) => edge.kind === 'branch' && producers.has(edge.source))
     .map((edge) => edge.target);
-}
-
-export function stateFromEvents(
-  events: CanvasStreamEvent[],
-  nodeId: string,
-  awaiting: boolean,
-  answered: boolean,
-  hasRecordedArtifact: boolean,
-): string {
-  const own = events.filter((event) => event.nodeId === nodeId);
-  const last = own[own.length - 1];
-  if (last === undefined) return 'queued';
-  // An artifact row means the node finished, whatever the log managed to record.
-  if (hasRecordedArtifact && last.kind !== 'node_failed' && last.kind !== 'node_aborted') {
-    return awaiting && !answered ? 'waiting_approval' : 'succeeded';
-  }
-  switch (last.kind) {
-    case 'artifact_ready':
-      return 'succeeded';
-    case 'node_failed':
-      return last.payload?.['reason'] === 'rejected' ? 'aborted' : 'failed';
-    case 'node_aborted':
-      return 'aborted';
-    case 'checkpoint_waiting':
-      return awaiting && !answered ? 'waiting_approval' : 'succeeded';
-    case 'node_skipped':
-      // Without this the `default` branch reported a skipped node as `running`, so a node
-      // the planner deliberately did not run stayed spinning on the canvas forever.
-      return 'skipped';
-    case 'node_started':
-      return 'running';
-    case 'node_queued':
-      return 'queued';
-    default:
-      // assistant_delta / tool_* mean the node is mid-flight.
-      return 'running';
-  }
-}
-
-/**
- * Summarise node states into the run-level status the canvas badges.
- *
- * A terminal stored status wins: once the run function has written `succeeded` or
- * `failed`, no derived state should override it. Before that, the nodes tell the story —
- * most importantly `waiting_approval`, which is exactly when the operator must act.
- */
-function deriveRunStatus(
-  stored: string,
-  nodes: RunNodeView[],
-): RunView['status'] {
-  if (stored === 'succeeded' || stored === 'failed' || stored === 'aborted') {
-    return stored;
-  }
-  if (nodes.some((node) => node.state === 'waiting_approval')) return 'waiting_approval';
-  if (nodes.some((node) => node.state === 'failed')) return 'failed';
-  if (nodes.some((node) => node.state === 'running')) return 'running';
-  if (nodes.every((node) => node.state === 'succeeded' || node.state === 'skipped')) {
-    return 'succeeded';
-  }
-  return 'queued';
 }

@@ -18,6 +18,7 @@ export interface WorkflowRow {
   name: string;
   createdAt: Date;
   updatedAt: Date;
+  nodeCount: number;
 }
 
 const COLUMNS = {
@@ -27,20 +28,29 @@ const COLUMNS = {
   updatedAt: workflows.updatedAt,
 };
 
+const NODE_COUNT = sql<number>`coalesce(jsonb_array_length(${workbenchDrafts.graph} -> 'nodes'), 0)`.mapWith(Number);
+
+const DRAFT_JOIN = and(
+  eq(workbenchDrafts.workspaceId, workflows.workspaceId),
+  eq(workbenchDrafts.graphId, workflows.graphId),
+);
+
 export function createWorkflowStore(db: WorkflowDb) {
   return {
     async list(workspaceId: string): Promise<WorkflowRow[]> {
       return await db
-        .select(COLUMNS)
+        .select({ ...COLUMNS, nodeCount: NODE_COUNT })
         .from(workflows)
+        .leftJoin(workbenchDrafts, DRAFT_JOIN)
         .where(eq(workflows.workspaceId, workspaceId))
         .orderBy(desc(workflows.updatedAt));
     },
 
     async get(workspaceId: string, graphId: string): Promise<WorkflowRow | null> {
       const rows = await db
-        .select(COLUMNS)
+        .select({ ...COLUMNS, nodeCount: NODE_COUNT })
         .from(workflows)
+        .leftJoin(workbenchDrafts, DRAFT_JOIN)
         .where(and(eq(workflows.workspaceId, workspaceId), eq(workflows.graphId, graphId)))
         .limit(1);
       return rows[0] ?? null;
@@ -48,8 +58,9 @@ export function createWorkflowStore(db: WorkflowDb) {
 
     async latest(workspaceId: string): Promise<WorkflowRow | null> {
       const rows = await db
-        .select(COLUMNS)
+        .select({ ...COLUMNS, nodeCount: NODE_COUNT })
         .from(workflows)
+        .leftJoin(workbenchDrafts, DRAFT_JOIN)
         .where(eq(workflows.workspaceId, workspaceId))
         .orderBy(desc(workflows.updatedAt))
         .limit(1);

@@ -125,6 +125,47 @@ export function filterSkills(
   );
 }
 
+/**
+ * The skill picker's three sections, split by how well each skill receives the upstream
+ * artifact. The split reuses `rankSkillsForArtifact`, so the "no input/output port" filter
+ * and the best-port comparison are the same ones the drop pre-check already applies — the
+ * picker cannot promise a section the graph validator would then refuse.
+ */
+export interface SkillGroups {
+  /** `valid` — the artifact fits a port outright (green 「完全匹配」). */
+  compatible: RankedSkill[];
+  /** `warning` — a port is close but fields need a tweak (amber 「需微调字段」). */
+  needsTweak: RankedSkill[];
+  /** `incompatible` — no port can receive it (folded 「其他技能 (N)」). */
+  others: RankedSkill[];
+}
+
+export function groupSkillsForArtifact(
+  upstream: DataTypeSpec | null,
+  skills: readonly SkillOption[],
+): SkillGroups {
+  const groups: SkillGroups = { compatible: [], needsTweak: [], others: [] };
+  for (const entry of rankSkillsForArtifact(upstream, skills)) {
+    if (entry.state === 'valid') groups.compatible.push(entry);
+    else if (entry.state === 'warning') groups.needsTweak.push(entry);
+    else groups.others.push(entry);
+  }
+  return groups;
+}
+
+/**
+ * The media the artifact picker offers, with the upstream step's own output media lifted to
+ * the front.
+ *
+ * A step already declares what it produces, so the common next artifact is that same media;
+ * surfacing it first turns the picker's default answer into a one-click choice instead of a
+ * scan of seven equally-weighted buttons. The rest keep the design's order.
+ */
+export function orderMediaForStep(stepOutputMedia: MediaKind | null): MediaKind[] {
+  if (stepOutputMedia === null) return [...MEDIA_OPTIONS];
+  return [stepOutputMedia, ...MEDIA_OPTIONS.filter((media) => media !== stepOutputMedia)];
+}
+
 /** The card's top-left, placed so the drop point lands near its centre. */
 export function dropNodePosition(
   point: { x: number; y: number },

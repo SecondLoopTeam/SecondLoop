@@ -1,14 +1,15 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, lt, lte, or } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { approvals, runs } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
   GraphIR,
   ListRunsResponse,
   RunHistoryEntry,
-  RunSummary,
 } from '@secondloop/core';
 import { entryArtifactIds } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { deriveStatusFromEvents } from './run-status.js';
 
 /**
  * Run history: one workflow's runs, newest first, as a page.
@@ -42,6 +43,38 @@ export interface ListRunHistoryParams {
   limit?: string;
 }
 
+/**
+ * A run's 1-based ordinal within its workflow (workspace + graph): how many runs sort at or
+ * before it by `created_at` ascending, `id` as the tie-breaker.
+ *
+ * Computed in SQL so the comparison is against the stored microsecond `timestamptz`, never a
+ * JS `Date`. Feeding `row.createdAt` back into the query truncated it to milliseconds while
+ * the row itself is stored with microseconds — the row compared greater than itself and was
+ * excluded, so a freshly replayed run reported one short. Here `r1` is joined to the target
+ * run and both `created_at` and `id` stay server-side, preserving full precision. This is
+ * the one place both the detail view (`buildRunView`) and the history list get the ordinal,
+ * so the two cannot drift.
+ */
+export async function runNumberFor(deps: Dependencies, runId: string): Promise<number> {
+  const r2 = alias(runs, 'r2');
+  const r1 = alias(runs, 'r1');
+  const rows = await deps.db
+    .select({ total: count() })
+    .from(r2)
+    .innerJoin(r1, eq(r1.id, runId))
+    .where(
+      and(
+        eq(r2.workspaceId, r1.workspaceId),
+        eq(r2.graphId, r1.graphId),
+        or(
+          lt(r2.createdAt, r1.createdAt),
+          and(eq(r2.createdAt, r1.createdAt), lte(r2.id, r1.id)),
+        ),
+      ),
+    );
+  return Number(rows[0]?.total ?? 0);
+}
+
 export async function listRunHistory(
   deps: Dependencies,
   params: ListRunHistoryParams,
@@ -63,11 +96,18 @@ export async function listRunHistory(
   // The offset is part of the query, not just of the cursor arithmetic: without it every
   // page re-read the newest rows and `nextCursor` advanced on its own, so "load more"
   // appended the same runs again and the list could never reach the older ones.
+  //
+  // `id` is the tie-breaker because `created_at` alone does not define an order. Two runs
+  // inserted inside the same microsecond are indistinguishable by timestamp, so Postgres
+  // was free to return them in either order — a page boundary could then repeat one and
+  // drop the other. Descending `id` pairs with `runNumberFor`'s ascending one: under an
+  // equal `created_at` the larger id has the larger ordinal, so the run numbered higher is
+  // listed first and a row's position still matches its `#N`.
   const rows = await deps.db
     .select()
     .from(runs)
     .where(and(...filters))
-    .orderBy(desc(runs.createdAt))
+    .orderBy(desc(runs.createdAt), desc(runs.id))
     .limit(limit + 1)
     .offset(offset);
 
@@ -88,10 +128,19 @@ export async function listRunHistory(
       );
       for (const entry of decided) waiting.delete(`${entry.nodeId}#${entry.attempt}`);
 
+      // The ordinal is the run's real position in the whole workflow, computed against the
+      // stored microseconds in SQL. It deliberately ignores the status filter: the filter
+      // narrows which runs are on the page, not where each sits in the workflow.
       return {
         runId: row.id,
         graphId: row.graphId,
-        status: row.status as RunSummary['status'],
+        runNumber: await runNumberFor(deps, row.id),
+        status: deriveStatusFromEvents(
+          row.graphSnapshot as GraphIR,
+          events,
+          decided,
+          row.status,
+        ),
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
         entrySummary: describeEntry(

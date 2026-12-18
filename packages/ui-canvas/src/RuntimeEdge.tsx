@@ -1,8 +1,20 @@
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, useInternalNode } from '@xyflow/react';
 import type { EdgeProps, InternalNode } from '@xyflow/react';
+import { createContext, useContext } from 'react';
 import type { EdgePillBox } from './edge-pill.js';
 import { EDGE_PILL_GAP, estimatePillSize, placeEdgePill } from './edge-pill.js';
 import type { FlowEdge, FlowEdgeData } from './graph-to-flow.js';
+
+/**
+ * The disconnect callback, handed down out-of-band.
+ *
+ * React Flow passes edge components only their edge props, so a callback cannot ride on
+ * `data` (which is derived from the saved graph). A context the canvas provides around the
+ * flow keeps `RuntimeEdge` a pure view of `data` while still letting the selected edge's
+ * button reach the shell. `null` means the canvas has not wired a disconnect handler — in
+ * which case no button is drawn, so the canvas keeps working with no new props.
+ */
+export const EdgeDisconnectContext = createContext<((edgeId: string) => void) | null>(null);
 
 /**
  * The one edge component the canvas draws.
@@ -111,8 +123,10 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
     targetY,
     sourcePosition,
     targetPosition,
+    selected,
     data,
   } = props;
+  const onDisconnectEdge = useContext(EdgeDisconnectContext);
   const sourceNode = useInternalNode(source);
   const targetNode = useInternalNode(target);
   const [edgePath, labelX, labelY] = getBezierPath({
@@ -154,6 +168,10 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           gap: EDGE_PILL_GAP,
         });
   const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
+  // Only a healthy data edge offers a quick disconnect; a branch's handle and a ghost's
+  // removal are structural edits, not a single connection to cut.
+  const showDisconnect =
+    selected === true && onDisconnectEdge !== null && data.kind === 'data' && !data.ghost;
 
   return (
     <>
@@ -197,6 +215,25 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
             {staticLabel}
           </div>
         )}
+        {showDisconnect ? (
+          <button
+            type="button"
+            className="nodrag nopan pointer-events-auto absolute flex h-6 w-6 items-center justify-center rounded-full border border-danger/40 bg-surface text-danger-ink shadow-sm hover:bg-danger-soft"
+            style={{
+              transform: `translate(-50%, -50%) translate(${String(labelX)}px, ${String(labelY + 20)}px)`,
+            }}
+            title="断开连线"
+            aria-label="断开连线"
+            onClick={(event) => {
+              event.stopPropagation();
+              onDisconnectEdge?.(id);
+            }}
+          >
+            <svg aria-hidden="true" focusable="false" width={13} height={13} viewBox="0 -960 960 960" fill="currentColor">
+              <path d="M256-200l-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z" />
+            </svg>
+          </button>
+        ) : null}
       </EdgeLabelRenderer>
     </>
   );

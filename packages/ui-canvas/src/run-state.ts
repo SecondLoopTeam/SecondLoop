@@ -342,7 +342,7 @@ export function formatCost(micros: number): string {
 }
 
 /**
- * The top bar's run badge, in the shape the design uses: `Run #14 · 10:28 · 待拍板`.
+ * The top bar's run badge, in the shape the design uses: `第 14 次 · 10:28 · 待拍板`.
  *
  * The three parts are deliberate. The ordinal identifies the run within its workflow in a
  * way a human can say out loud; the clock time says *when*; the status word is what the
@@ -364,7 +364,29 @@ export function formatRunLabel(
         ...(timeZone === undefined ? {} : { timeZone }),
       });
   const status = statusLabels[run.status] ?? run.status;
-  return `Run #${String(run.runNumber)} · ${clock} · ${status}`;
+  return `第 ${String(run.runNumber)} 次 · ${clock} · ${status}`;
+}
+
+/**
+ * Total time a run spent, summed across its *step* nodes.
+ *
+ * Each node reports its own elapsed time — either as a top-level `durationMs` on the view
+ * or inside its `usage`. Only steps are counted: a step and the artifact it produces carry
+ * the same `durationMs`, so summing every node double-counted each step's time. A node
+ * that reported nothing adds zero rather than poisoning the sum.
+ */
+export function totalRunDurationMs(run: RunView): number {
+  let total = 0;
+  for (const node of run.nodes) {
+    if (node.nodeType !== 'step') continue;
+    total += node.durationMs ?? node.usage?.durationMs ?? 0;
+  }
+  return total;
+}
+
+/** How many *step* nodes were served from cache instead of recomputed. */
+export function cacheHitCount(run: RunView): number {
+  return run.nodes.filter((node) => node.nodeType === 'step' && node.fromCache === true).length;
 }
 
 /**

@@ -32,7 +32,7 @@ export type {
   StepFlowNode,
 } from './graph-to-flow.js';
 
-export { checkConnection, connectionMutation, portDataType } from './edge-check.js';
+export { checkConnection, connectionMutation, describeConnectionCheck, portDataType } from './edge-check.js';
 export type { ConnectionCheck, ConnectionRequest } from './edge-check.js';
 
 export { AGENT_MODE_COPY, GRAPH_MODE_COPY, isApplicableReply, resolveAgentScope } from './agent-scope.js';
@@ -72,6 +72,15 @@ export type {
   NodeCreationDirection,
   RankedSkill,
 } from './node-creation.js';
+
+export {
+  buildApprovalToggleMutations,
+  buildCopyMutations,
+  buildDeleteMutations,
+  buildDisconnectMutations,
+  buildRenameMutations,
+} from './node-actions.js';
+export type { NodeAction, NodeMenuNode } from './node-actions-types.js';
 
 export {
   SOURCE_BADGE,
@@ -135,6 +144,8 @@ export {
   formatRunLabel,
   readUsage,
   runtimesFromRunView,
+  totalRunDurationMs,
+  cacheHitCount,
 } from './run-state.js';
 export type { NodeRuntime, NodeStream, NodeUsage, ToolActivity, ToolActivityStatus } from './run-state.js';
 

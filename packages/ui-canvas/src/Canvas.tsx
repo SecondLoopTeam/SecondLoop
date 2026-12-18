@@ -12,12 +12,14 @@ import {
 } from '@xyflow/react';
 import type { Connection, FinalConnectionState, OnConnectStartParams } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import type {
   ArtifactPreviewResponse,
   CanvasPositions,
   CanvasStreamEvent,
   DataTypeSpec,
   GraphIR,
+  MediaKind,
   RunView,
   TypeDiagnostic,
 } from '@secondloop/core';
@@ -33,12 +35,16 @@ import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasActions } from './canvas-context.js';
 import { ArtifactCard } from './ArtifactCard.js';
 import { StepCard } from './StepCard.js';
-import { checkConnection } from './edge-check.js';
+import { checkConnection, describeConnectionCheck } from './edge-check.js';
+import { deriveDragPortHints } from './drag-hints.js';
 import { lodForZoom } from './lod.js';
 import { deriveNodeStreams, runtimesFromRunView } from './run-state.js';
 import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
-import { RuntimeEdge } from './RuntimeEdge.js';
+import { NodeContextMenu } from './NodeContextMenu.js';
+import { NodeRenameEditor } from './NodeRenameEditor.js';
+import { RuntimeEdge, EdgeDisconnectContext } from './RuntimeEdge.js';
+import type { NodeAction, NodeMenuNode } from './node-actions-types.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
 import type { NodeSize, NodeSizeMap } from './node-size.js';import { hasOverlappingCards, relaxOverlaps } from './physics.js';
@@ -113,6 +119,32 @@ export interface CanvasProps extends CanvasActions {
    * and a batch apply use the real boxes instead of a fixed 260×160 guess.
    */
   onNodeSizesChange?(sizes: NodeSizeMap): void;
+  /**
+   * Called when a connection gesture is refused locally, with a ready-to-show Chinese reason.
+   *
+   * Optional: when the shell does not surface a toast, a refused drop is simply silent — the
+   * edge snaps back and no mutation is sent, which is the behaviour before this prop existed.
+   */
+  onRejectConnection?(message: string): void;
+  /**
+   * Called when the operator picks an item from a node's context menu or confirms a rename.
+   * The shell turns the intent into the frozen `node-actions` mutation builders. Optional so
+   * the canvas still renders (and the menu still opens) while the write path is unwired.
+   */
+  onNodeAction?(action: NodeAction): void;
+  /** Called when the operator clicks a selected edge's 断开连线 button. Optional. */
+  onDisconnectEdge?(edgeId: string): void;
+  /**
+   * Called whenever the edge selection changes (an edge is clicked, or cleared by a pane or
+   * node click). Lets the shell mirror the selection so a global ⌫ can break the connection
+   * through the same undoable mutation instead of React Flow's local delete (F2).
+   */
+  onEdgeSelectionChange?(edgeId: string | null): void;
+  /**
+   * A one-shot request to open the in-place rename editor on a node, keyed by `nonce` so a
+   * repeated poll with the same request cannot keep re-opening it.
+   */
+  renameRequest?: { nodeId: string; nonce: number };
 }
 
 const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepCard };
@@ -166,7 +198,26 @@ function CanvasSurface(props: CanvasProps) {
     onLoadPreview,
     onOpenEdgeWarning,
     onNodeSizesChange,
+    onRejectConnection,
+    onNodeAction,
+    onDisconnectEdge,
+    onEdgeSelectionChange,
+    renameRequest,
   } = props;
+
+  // The node an in-flight connection was dragged from, so every candidate card can report
+  // whether it would accept the drop. Null when no connection is being dragged.
+  const [dragSourceId, setDragSourceId] = useState<string | null>(null);
+
+  /**
+   * The connection the operator picked, as an id rather than a flag on the edge.
+   *
+   * The selected edge must survive a `derived` rebuild: selecting an edge drops the node
+   * selection in the shell, and that prop change re-runs `graphToFlow`, whose edges carry no
+   * selection. Keeping the id here and folding it into every derived edge list is what makes
+   * the 断开连线 button stay put instead of vanishing under the operator's pointer.
+   */
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
   const derived = useMemo(
     () =>
@@ -175,11 +226,20 @@ function CanvasSurface(props: CanvasProps) {
         selectedNodeId,
         run,
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
+        ...(dragSourceId === null
+          ? {}
+          : { portHints: deriveDragPortHints(graph, dragSourceId) }),
       }),
-    [graph, positions, highlight, selectedNodeId, blockedEdgeIds, run],
+    [graph, positions, highlight, selectedNodeId, blockedEdgeIds, run, dragSourceId],
+  );
+  // The rendered edge list: the derived lines plus the one selection, recomputed from the id
+  // so no other pass (a poll, a re-selected node, a diff apply) can quietly clear it.
+  const derivedEdges = useMemo(
+    () => applyEdgeSelection(derived.edges, selectedEdgeId),
+    [derived, selectedEdgeId],
   );
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(derived.nodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derived.edges);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derivedEdges);
 
   const { zoom } = useViewport();
   const lod = lodForZoom(zoom);
@@ -189,8 +249,8 @@ function CanvasSurface(props: CanvasProps) {
   // because those do not change either prop's identity.
   useEffect(() => {
     setNodes(derived.nodes);
-    setEdges(derived.edges);
-  }, [derived, setNodes, setEdges]);
+    setEdges(derivedEdges);
+  }, [derived, derivedEdges, setNodes, setEdges]);
 
 
   const runtimes = useMemo<Record<string, NodeRuntime>>(
@@ -295,16 +355,22 @@ function CanvasSurface(props: CanvasProps) {
 
   const handleConnect = useCallback(
     (connection: Connection) => {
+      setDragSourceId(null);
       const check = checkConnection(graph, {
         source: connection.source,
         target: connection.target,
       });
       // A refused connection never reaches the server: the whole point of the local check
       // is that an incompatible drop does not land and then have to be undone.
-      if (!check.accepted || check.slot === null) return;
+      if (!check.accepted || check.slot === null) {
+        onRejectConnection?.(
+          describeConnectionCheck(graph, { source: connection.source, target: connection.target }),
+        );
+        return;
+      }
       onConnectEdge(connection.source, connection.target, check.slot);
     },
-    [graph, onConnectEdge],
+    [graph, onConnectEdge, onRejectConnection],
   );
 
   /**
@@ -315,7 +381,7 @@ function CanvasSurface(props: CanvasProps) {
    * The start is captured here and the end decides — if `toNode` is null the operator let go
    * over the background, which is the signal to open the picker rather than give up.
    */
-  const { screenToFlowPosition, fitView, fitBounds } = useReactFlow();
+  const { screenToFlowPosition, flowToScreenPosition, fitView, fitBounds } = useReactFlow();
   // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
   // docked agent panel finishes collapsing/expanding the canvas width.
   const flowWrapRef = useRef<HTMLDivElement>(null);
@@ -445,11 +511,14 @@ function CanvasSurface(props: CanvasProps) {
     anchor: { x: number; y: number };
     flow: { x: number; y: number };
     upstream: DataTypeSpec | null;
+    /** The source step's output media, to recommend when building the artifact. */
+    stepOutputMedia: MediaKind | null;
   } | null>(null);
 
   const handleConnectStart = useCallback(
     (event: MouseEvent | TouchEvent, params: OnConnectStartParams) => {
       dragOrigin.current = null;
+      setDragSourceId(null);
       if (params.nodeId === null || params.handleType !== 'source') return;
       const source = graph.nodes.find((node) => node.id === params.nodeId);
       if (source === undefined) return;
@@ -457,6 +526,8 @@ function CanvasSurface(props: CanvasProps) {
       const direction = directionFromSourceNodeType(source.nodeType);
       if (direction === null) return;
       dragOrigin.current = { nodeId: params.nodeId, direction, start: eventPoint(event) };
+      // Light up every candidate card while the connection is in flight.
+      setDragSourceId(params.nodeId);
     },
     [graph],
   );
@@ -465,9 +536,26 @@ function CanvasSurface(props: CanvasProps) {
     (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) => {
       const origin = dragOrigin.current;
       dragOrigin.current = null;
-      // A connection that reached a node is handled by `onConnect`; a drag that reached an
-      // incompatible node is a refusal. Either way `toNode` is set and no card is created.
-      if (origin === null || connectionState.toNode !== null) return;
+      setDragSourceId(null);
+      // A connection that reached a node is handled by `onConnect` when compatible. When it
+      // reached an incompatible node `onConnect` never fires; tell the operator why, then stop
+      // (a card is only created for a drop on empty canvas).
+      if (connectionState.toNode !== null) {
+        if (origin !== null) {
+          const targetId = connectionState.toNode.id;
+          const check = checkConnection(graph, {
+            source: origin.nodeId,
+            target: targetId,
+          });
+          if (!check.accepted) {
+            onRejectConnection?.(
+              describeConnectionCheck(graph, { source: origin.nodeId, target: targetId }),
+            );
+          }
+        }
+        return;
+      }
+      if (origin === null) return;
 
       const point = eventPoint(event);
       // A click that never left the handle also ends with no target; without this the picker
@@ -478,15 +566,18 @@ function CanvasSurface(props: CanvasProps) {
         origin.direction === 'artifact_to_step'
           ? artifactTypeOf(graph, origin.nodeId)
           : null;
+      const stepOutputMedia =
+        origin.direction === 'step_to_artifact' ? stepOutputMediaOf(graph, origin.nodeId) : null;
       setPendingCreate({
         nodeId: origin.nodeId,
         direction: origin.direction,
         anchor: point,
         flow: screenToFlowPosition(point),
         upstream,
+        stepOutputMedia,
       });
     },
-    [graph, screenToFlowPosition],
+    [graph, screenToFlowPosition, onRejectConnection],
   );
 
   const chooseFromPopover = useCallback(
@@ -500,6 +591,104 @@ function CanvasSurface(props: CanvasProps) {
     },
     [pendingCreate, onCreateNode],
   );
+
+  /*
+   * Edge selection and the node context menu.
+   *
+   * Both are view-local: they decide what the canvas draws, never what the graph is. A
+   * selected edge shows its 断开连线 button; a right-clicked node shows its menu. Neither
+   * mutates on its own — the menu's clicks leave as `onNodeAction`, the disconnect button
+   * as `onDisconnectEdge`.
+   */
+  const [contextMenu, setContextMenu] = useState<{
+    nodeId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renameEditor, setRenameEditor] = useState<{
+    nodeId: string;
+    anchor: { x: number; y: number };
+  } | null>(null);
+
+  const handleEdgeClick = useCallback(
+    (_event: ReactMouseEvent, edge: FlowEdge) => {
+      setContextMenu(null);
+      // Only a plain data edge can be cut from the line itself: a branch/loop/prune edge and
+      // a diff ghost are structural edits, so clicking one must not arm 断开连线.
+      const deletable = edge.data?.kind === 'data' && edge.data?.ghost !== true;
+      const nextId = deletable ? edge.id : null;
+      setSelectedEdgeId(nextId);
+      onEdgeSelectionChange?.(nextId);
+      // React Flow also marks the clicked edge selected on its own; for a non-deletable edge
+      // that highlight has to be taken back, or it outlives the selection it belongs to.
+      setEdges((current) => applyEdgeSelection(current, nextId));
+    },
+    [setEdges, onEdgeSelectionChange],
+  );
+
+  // A connection that is no longer in the graph cannot stay selected: the shell clears its
+  // own mirror when it cuts one, but the cut may arrive from a shortcut or an undo, and a
+  // stale id here would re-arm 断开连线 the moment an undo put the line back.
+  useEffect(() => {
+    if (selectedEdgeId === null) return;
+    if (derived.edges.some((edge) => edge.id === selectedEdgeId)) return;
+    setSelectedEdgeId(null);
+    onEdgeSelectionChange?.(null);
+  }, [derived, selectedEdgeId, onEdgeSelectionChange]);
+
+  const handlePaneClick = useCallback(() => {
+    onSelectNode(null);
+    setSelectedEdgeId(null);
+    onEdgeSelectionChange?.(null);
+    setContextMenu(null);
+    setEdges((current) => applyEdgeSelection(current, null));
+  }, [onSelectNode, setEdges, onEdgeSelectionChange]);
+
+  const handleNodeClick = useCallback(
+    (_event: ReactMouseEvent, node: FlowNode) => {
+      onSelectNode(node.id);
+      // Selecting a node drops any edge selection: React Flow still draws the edge as
+      // selected otherwise, and Delete would have two candidate targets.
+      setSelectedEdgeId(null);
+      onEdgeSelectionChange?.(null);
+      setEdges((current) => applyEdgeSelection(current, null));
+    },
+    [onSelectNode, setEdges, onEdgeSelectionChange],
+  );
+
+  const handleNodeContextMenu = useCallback(
+    (event: ReactMouseEvent, node: FlowNode) => {
+      // Replace the browser menu with ours, positioned at the pointer.
+      event.preventDefault();
+      setContextMenu({ nodeId: node.id, x: event.clientX, y: event.clientY });
+    },
+    [],
+  );
+
+  const handlePaneContextMenu = useCallback((event: ReactMouseEvent | MouseEvent) => {
+    event.preventDefault();
+    setContextMenu(null);
+  }, []);
+
+  // A one-shot rename request from the shell opens the in-place editor, keyed by nonce so a
+  // repeated poll cannot keep re-opening it.
+  const handledRenameNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (renameRequest === undefined) return;
+    if (handledRenameNonce.current === renameRequest.nonce) return;
+    handledRenameNonce.current = renameRequest.nonce;
+    const node = graph.nodes.find((candidate) => candidate.id === renameRequest.nodeId);
+    if (node === undefined) return;
+    const point = positions[renameRequest.nodeId] ?? { x: 0, y: 0 };
+    const screen = flowToScreenPosition(point);
+    setRenameEditor({ nodeId: renameRequest.nodeId, anchor: { x: screen.x, y: screen.y } });
+  }, [renameRequest, graph, positions, flowToScreenPosition]);
+
+  const menuNode = contextMenu === null ? null : menuNodeOf(graph, contextMenu.nodeId);
+  const renameNode =
+    renameEditor === null
+      ? null
+      : (graph.nodes.find((candidate) => candidate.id === renameEditor.nodeId) ?? null);
 
   const runtimeValue = useMemo(
     () => ({
@@ -562,6 +751,7 @@ function CanvasSurface(props: CanvasProps) {
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
       <div ref={flowWrapRef} className="h-full w-full">
+      <EdgeDisconnectContext.Provider value={onDisconnectEdge ?? null}>
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -571,12 +761,18 @@ function CanvasSurface(props: CanvasProps) {
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeDragStop={handleDragStop}
-        onNodeClick={(_event, node) => onSelectNode(node.id)}
-        onPaneClick={() => onSelectNode(null)}
+        onNodeClick={handleNodeClick}
+        onPaneClick={handlePaneClick}
+        onEdgeClick={handleEdgeClick}
+        onNodeContextMenu={handleNodeContextMenu}
+        onPaneContextMenu={handlePaneContextMenu}
         onConnect={handleConnect}
         onConnectStart={handleConnectStart}
         onConnectEnd={handleConnectEnd}
         isValidConnection={isValidConnection}
+        // Deletion always goes through the global shortcut → server mutation, so it stays
+        // undoable. React Flow's own Backspace-driven local delete would bypass that (F2).
+        deleteKeyCode={null}
         snapToGrid
         snapGrid={SNAP_GRID}
         connectionRadius={CONNECTION_RADIUS}
@@ -594,20 +790,77 @@ function CanvasSurface(props: CanvasProps) {
          */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
+      </EdgeDisconnectContext.Provider>
       </div>
       {pendingCreate === null ? null : (
         <NodeCreatorPopover
           direction={pendingCreate.direction}
           anchor={pendingCreate.anchor}
           upstream={pendingCreate.upstream}
+          stepOutputMedia={pendingCreate.stepOutputMedia}
           skills={skills}
           onChooseSkill={(skill) => chooseFromPopover({ kind: 'skill', skill })}
           onChooseMedia={(media) => chooseFromPopover({ kind: 'artifact', media })}
           onCancel={() => setPendingCreate(null)}
         />
       )}
+      {contextMenu === null || menuNode === null ? null : (
+        <NodeContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          node={menuNode}
+          onAction={(action) => {
+            onNodeAction?.(action);
+            setContextMenu(null);
+          }}
+          onRequestRename={(nodeId) => {
+            const anchor =
+              contextMenu === null ? { x: 8, y: 8 } : { x: contextMenu.x, y: contextMenu.y };
+            setRenameEditor({ nodeId, anchor });
+            setContextMenu(null);
+          }}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+      {renameEditor === null || renameNode === null ? null : (
+        <NodeRenameEditor
+          nodeId={renameNode.id}
+          initialLabel={renameNode.label}
+          anchor={renameEditor.anchor}
+          onCommit={(label) => {
+            onNodeAction?.({ kind: 'rename', nodeId: renameNode.id, label });
+            setRenameEditor(null);
+          }}
+          onCancel={() => setRenameEditor(null)}
+        />
+      )}
     </CanvasRuntimeContext.Provider>
   );
+}
+
+/**
+ * The rendered edge list for one selection.
+ *
+ * Selection is a function of `selectedEdgeId` and never of the previous list, so a rebuild of
+ * the derived edges cannot strand a stale flag: the same id yields the same answer no matter
+ * what happened in between. A non-selectable edge (a diff ghost, a preview line) is never
+ * selected, even when its id still matches a connection the operator picked before it became
+ * one — a line that cannot be cut must not offer to cut itself.
+ */
+export function applyEdgeSelection(
+  edges: readonly FlowEdge[],
+  selectedEdgeId: string | null,
+): FlowEdge[] {
+  let changed = false;
+  const next = edges.map((edge) => {
+    const selected = edge.id === selectedEdgeId && edge.selectable !== false;
+    if ((edge.selected === true) === selected) return edge;
+    changed = true;
+    return { ...edge, selected };
+  });
+  // Returning the input itself when nothing moved keeps the sync effect from re-setting the
+  // state on every render of an unselected canvas.
+  return changed ? next : (edges as FlowEdge[]);
 }
 
 /**
@@ -667,6 +920,39 @@ function eventPoint(event: MouseEvent | TouchEvent): { x: number; y: number } {
 function artifactTypeOf(graph: GraphIR, nodeId: string): DataTypeSpec | null {
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   return node !== undefined && node.nodeType === 'artifact' ? node.dataType : null;
+}
+
+/** The source step's first output media, so the artifact picker can recommend it. */
+function stepOutputMediaOf(graph: GraphIR, nodeId: string): MediaKind | null {
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined || node.nodeType !== 'step') return null;
+  return node.outputs[0]?.dataType.media ?? null;
+}
+
+/**
+ * The menu-shaped slice of a graph node.
+ *
+ * An artifact is an entry when nothing feeds it; its `producerStepId` is the source of the
+ * single edge that targets it. This is the only place the canvas decides which menu items a
+ * node gets, so the menu itself never has to read the graph.
+ */
+function menuNodeOf(graph: GraphIR, nodeId: string): NodeMenuNode | null {
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) return null;
+  if (node.nodeType === 'step') {
+    return { id: node.id, nodeType: 'step', label: node.label };
+  }
+  const incoming = graph.edges.find((edge) => edge.target === node.id);
+  const producerStepId = incoming?.source;
+  return {
+    id: node.id,
+    nodeType: 'artifact',
+    label: node.label,
+    requiresApproval: node.requiresApproval === true,
+    deliverable: node.deliverable === true,
+    producerStepId,
+    isEntry: producerStepId === undefined,
+  };
 }
 
 /** The minimap is the only place a card's type state is read without its body. */

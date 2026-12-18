@@ -160,7 +160,7 @@ export function TopBar(props: TopBarProps) {
 
         <BarButton onClick={props.onTidy} title="重新排布卡片">
           <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
-          <span className="hidden lg:inline">Tidy Up</span>
+          <span className="hidden lg:inline">整理画布</span>
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />
@@ -175,8 +175,16 @@ export function TopBar(props: TopBarProps) {
               glyph existed in the closed set, and read as "save file" rather than "the box of
               deliverables". */}
           <Icon name="inventory_2" size={14} className="text-text-secondary" />
-          <span className="hidden lg:inline">交付物 ({props.deliverableCount})</span>
-          <span className="lg:hidden">{props.deliverableCount}</span>
+          {/* One element renders the count once. The old split spans put the number in two
+              elements (`交付物 ({count})` and a `lg:hidden` count) and doubled it to
+              `交付物 (0)0` at the breakpoint; hiding only the surrounding labels keeps the
+              compact number on small screens without ever printing the same number twice. */}
+          <span className="whitespace-nowrap">
+            <span className="hidden lg:inline">交付物 (
+            </span>
+            {props.deliverableCount}
+            <span className="hidden lg:inline">)</span>
+          </span>
         </BarButton>
 
         <button
