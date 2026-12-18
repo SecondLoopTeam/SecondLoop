@@ -21,7 +21,7 @@
     {
       "name": "open-runs",
       "action": "click",
-      "target": "Run #"
+      "target": "第"
     },
     {
       "name": "menu",

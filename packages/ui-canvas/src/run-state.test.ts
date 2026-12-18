@@ -1,15 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cacheHitCount,
   describeSkipReason,
   formatCost,
   formatDuration,
   formatRunLabel,
   runtimesFromRunView,
+  totalRunDurationMs,
 } from './run-state.js';
 
 /**
  * The card and top-bar formatters. Each case pins a string the design prints verbatim —
- * `12.4 s`, `$0.0012`, `Run #14 · 10:28 · 待拍板` — because the string *is* the contract
+ * `12.4 s`, `$0.0012`, `第 14 次 · 10:28 · 待拍板` — because the string *is* the contract
  * here: a wrong unit, or a truncated UUID where an ordinal belongs, is the regression.
  */
 
@@ -43,7 +45,7 @@ describe('formatRunLabel', () => {
       labels,
       'Asia/Shanghai',
     );
-    expect(label).toBe('Run #14 · 10:28 · 待拍板');
+    expect(label).toBe('第 14 次 · 10:28 · 待拍板');
   });
 
   it('falls back to the raw status when no label is registered', () => {
@@ -52,7 +54,38 @@ describe('formatRunLabel', () => {
       labels,
       'Asia/Shanghai',
     );
-    expect(label).toBe('Run #1 · 10:28 · aborted');
+    expect(label).toBe('第 1 次 · 10:28 · aborted');
+  });
+});
+
+describe('totalRunDurationMs', () => {
+  it('sums each node’s elapsed time, preferring the view field then usage', () => {
+    const run = {
+      nodes: [
+        { nodeId: 'a', state: 'succeeded', attempt: 1, durationMs: 1200 },
+        { nodeId: 'b', state: 'succeeded', attempt: 1, usage: { durationMs: 800 } },
+        { nodeId: 'c', state: 'skipped', attempt: 1 },
+      ],
+    } as never;
+    expect(totalRunDurationMs(run)).toBe(2000);
+  });
+
+  it('treats a node that reported nothing as zero rather than NaN', () => {
+    const run = { nodes: [{ nodeId: 'a', state: 'queued', attempt: 1 }] } as never;
+    expect(totalRunDurationMs(run)).toBe(0);
+  });
+});
+
+describe('cacheHitCount', () => {
+  it('counts only the nodes explicitly marked as served from cache', () => {
+    const run = {
+      nodes: [
+        { nodeId: 'a', state: 'succeeded', attempt: 1, fromCache: true },
+        { nodeId: 'b', state: 'succeeded', attempt: 1, fromCache: false },
+        { nodeId: 'c', state: 'succeeded', attempt: 1 },
+      ],
+    } as never;
+    expect(cacheHitCount(run)).toBe(1);
   });
 });
 

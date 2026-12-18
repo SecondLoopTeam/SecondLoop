@@ -9,6 +9,7 @@ import type {
   PortSpec,
   RerunScope,
   SourceAttachment,
+  SourceInput,
   StepNode,
   UsageReport,
 } from '../contracts/graph.js';
@@ -87,6 +88,15 @@ export interface RunNodeView {
    * instead of leaving it looking like live work.
    */
   branchOutcome?: 'selected' | 'rejected';
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  /** step 节点：快照中 artifact_to_step 入边的源产物节点 id 列表；artifact 节点缺省。 */
+  inputArtifactNodeIds?: string[];
+  /** artifact 节点：其上游步骤 id（用于展示「由…生成」）；入口产物缺省。 */
+  producerStepId?: string;
+  /** 入口产物节点：运行快照里的 sourceInput（用于历史重放取样）。 */
+  entrySourceInput?: SourceInput;
 }
 
 export interface RunView {
@@ -551,6 +561,8 @@ export interface RenameWorkflowRequest {
 
 /** A run in the history switcher. */
 export interface RunHistoryEntry extends RunSummary {
+  /** 该工作流内 1-based 序号，最旧的为 1。 */
+  runNumber: number;
   /** A short, human-readable digest of the entry material this run started from. */
   entrySummary: string;
   /** How many nodes in this run are parked on a checkpoint right now. */

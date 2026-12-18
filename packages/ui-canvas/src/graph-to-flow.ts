@@ -69,6 +69,10 @@ export type ArtifactFlowData = {
   sourceInput?: { value?: unknown; assetUri?: string; attachments?: SourceAttachment[] };
   /** Rendered only to show what a pending diff would delete. */
   ghost: boolean;
+  /** While dragging a connection off another card, how well this node receives it. */
+  portHint?: TypeMatchState;
+  /** The slot the port hint refers to, when known. */
+  portHintSlot?: string;
 };
 
 export type StepFlowData = {
@@ -96,6 +100,10 @@ export type StepFlowData = {
    */
   branchOutputs: readonly BranchOutput[];
   ghost: boolean;
+  /** While dragging a connection off another card, how well this node receives it. */
+  portHint?: TypeMatchState;
+  /** The slot the port hint refers to, when known. */
+  portHintSlot?: string;
 };
 
 export type BranchTone = 'success' | 'danger' | 'neutral';
@@ -356,6 +364,7 @@ function artifactData(
   typeState: TypeMatchState,
   entry: boolean,
   ghost: boolean,
+  portHint?: TypeMatchState,
 ): ArtifactFlowData {
   return {
     nodeType: 'artifact',
@@ -374,6 +383,7 @@ function artifactData(
     requiresApproval: node.requiresApproval === true,
     entry,
     ...(node.sourceInput === undefined ? {} : { sourceInput: node.sourceInput }),
+    ...(portHint === undefined ? {} : { portHint }),
     ghost,
   };
 }
@@ -383,6 +393,7 @@ function stepData(
   typeState: TypeMatchState,
   ghost: boolean,
   branchOutputs: readonly BranchOutput[] = [],
+  portHint?: TypeMatchState,
 ): StepFlowData {
   return {
     nodeType: 'step',
@@ -403,6 +414,7 @@ function stepData(
     inputPorts: node.inputs,
     outputPorts: node.outputs,
     branchOutputs,
+    ...(portHint === undefined ? {} : { portHint }),
     ghost,
   };
 }
@@ -495,6 +507,14 @@ export interface GraphToFlowOptions {
    * union of node shapes.
    */
   selectedNodeId?: string | null;
+  /**
+   * Per-node type-match state to surface while a connection is being dragged.
+   *
+   * The drag gesture derives these with `deriveDragPortHints` and folds them into the node
+   * data here, so each candidate card can show whether it would accept the connection
+   * without a second pass over the graph.
+   */
+  portHints?: Readonly<Record<string, TypeMatchState>>;
 }
 
 export function graphToFlow(
@@ -536,9 +556,10 @@ export function graphToFlow(
       .filter((name) => name.length > 0)
       .join(' ');
     const selected = options.selectedNodeId === node.id;
+    const portHint = options.portHints?.[node.id];
 
     if (isArtifactNode(node)) {
-      const data = artifactData(node, typeState, entries.has(node.id), false);
+      const data = artifactData(node, typeState, entries.has(node.id), false, portHint);
       const flow: ArtifactFlowNode = {
         id: node.id,
         type: ARTIFACT_NODE_TYPE,
@@ -550,7 +571,7 @@ export function graphToFlow(
       return flow;
     }
 
-    const data = stepData(node, typeState, false, fork.outputs.get(node.id) ?? []);
+    const data = stepData(node, typeState, false, fork.outputs.get(node.id) ?? [], portHint);
     const flow: StepFlowNode = {
       id: node.id,
       type: STEP_NODE_TYPE,
