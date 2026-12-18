@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { CanvasStreamEvent } from '@secondloop/core';
+import { runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 
@@ -572,5 +574,157 @@ describe('PUT /workbench pushUndo passthrough', () => {
     await app.request(saveRequest({}));
 
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ pushUndo: true }));
+  });
+});
+
+/**
+ * `buildRunView` has to expose the few extra facts the run-data panel reads: per-node timing,
+ * a step's upstream artifact ids, an artifact's producing step, and an entry artifact's
+ * source input. They are additive — every existing field keeps its meaning — but a reader
+ * cannot reconstruct them from the bare node list, so they are derived here and pinned.
+ */
+describe('GET /runs/:runId run-data derivations', () => {
+  function event(
+    seq: number,
+    nodeId: string,
+    kind: CanvasStreamEvent['kind'],
+    ts: number,
+    payload: Record<string, unknown> = {},
+  ): CanvasStreamEvent {
+    return { runId: 'run-1', nodeId, attempt: 1, seq, ts, kind, payload };
+  }
+
+  function graph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'entry',
+          nodeType: 'artifact' as const,
+          label: '需求入口',
+          dataType: { media: 'text' as const, cardinality: 'single' as const },
+          sourceInput: { value: '旧输入' },
+        },
+        {
+          id: 'step-1',
+          nodeType: 'step' as const,
+          label: '改写',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'art-1',
+          nodeType: 'artifact' as const,
+          label: '产物',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'entry', target: 'step-1', direction: 'artifact_to_step' as const, slot: 'in', kind: 'data' as const },
+        { id: 'e2', source: 'step-1', target: 'art-1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
+  function chainFor(rows: unknown[]) {
+    const chain = {
+      from: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return chain;
+  }
+
+  function harness() {
+    const runRow = {
+      id: 'run-1',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: 'succeeded',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      graphSnapshot: graph(),
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+
+    const events: CanvasStreamEvent[] = [
+      event(1, 'step-1', 'node_started', 1000),
+      // An artifact node gets its own timing pair so the derivation can be measured directly.
+      event(2, 'art-1', 'node_started', 2000),
+      event(3, 'art-1', 'artifact_ready', 7000, { usage: { durationMs: 4800 }, artifactId: 'a1' }),
+    ];
+
+    // Only the `runs` table has rows; every other read (executions, results, approvals,
+    // artifacts) is empty for this view. The `select(fields)` form is the older-siblings
+    // count, which we can leave empty — its value is not what this case asserts.
+    const db = {
+      select: (fields?: unknown) => ({
+        from: (table: unknown) => {
+          if (table === runs && fields === undefined) return chainFor([runRow]);
+          return chainFor([]);
+        },
+      }),
+    };
+
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db,
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => events },
+      storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+    } as unknown as Dependencies;
+
+    return createApiRoutes(deps);
+  }
+
+  async function fetchNodes() {
+    const app = harness();
+    const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { nodes: Array<Record<string, unknown>> };
+    return new Map(body.nodes.map((node) => [node['nodeId'] as string, node]));
+  }
+
+  it('gives a step its upstream artifact ids and its own start time', async () => {
+    const nodes = await fetchNodes();
+    const step = nodes.get('step-1');
+    expect(step?.['inputArtifactNodeIds']).toEqual(['entry']);
+    expect(step?.['startedAt']).toBe(new Date(1000).toISOString());
+    // No terminal event lands under the step id, so the executed duration comes from usage.
+    expect(step?.['finishedAt']).toBeUndefined();
+    expect(step?.['durationMs']).toBe(4800);
+  });
+
+  it('gives an artifact its producing step and its own elapsed time', async () => {
+    const nodes = await fetchNodes();
+    const artifact = nodes.get('art-1');
+    expect(artifact?.['producerStepId']).toBe('step-1');
+    expect(artifact?.['startedAt']).toBe(new Date(2000).toISOString());
+    expect(artifact?.['finishedAt']).toBe(new Date(7000).toISOString());
+    expect(artifact?.['durationMs']).toBe(5000);
+    // An artifact node never carries the step-only upstream list.
+    expect(artifact?.['inputArtifactNodeIds']).toBeUndefined();
+  });
+
+  it('carries an entry artifact’s source input and no producing step', async () => {
+    const nodes = await fetchNodes();
+    const entry = nodes.get('entry');
+    expect(entry?.['entrySourceInput']).toEqual({ value: '旧输入' });
+    expect(entry?.['producerStepId']).toBeUndefined();
   });
 });

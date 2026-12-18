@@ -76,7 +76,11 @@ describe('describeEntry', () => {
  * kept climbing, and the list could never scroll back past the first page.
  */
 describe('listRunHistory paging', () => {
-  function depsFor(rows: Array<Record<string, unknown>>, seen: { offset?: number }): Dependencies {
+  function depsFor(
+    rows: Array<Record<string, unknown>>,
+    seen: { offset?: number },
+    total = rows.length,
+  ): Dependencies {
     const chain = {
       from: () => chain,
       where: () => chain,
@@ -88,9 +92,18 @@ describe('listRunHistory paging', () => {
       },
       then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
     };
+    // `runNumber` needs a `count(*)` read up front. That query is the only `select()` here
+    // that passes a column map, so its presence distinguishes it from the page load and the
+    // per-row approval reads (both of which call `select()` with no arguments).
+    const countChain = {
+      from: () => countChain,
+      where: () => Promise.resolve([{ total }]),
+    };
     return {
       config: { workspaceId: 'ws-1' },
-      db: { select: () => chain },
+      db: {
+        select: (fields?: unknown) => (fields === undefined ? chain : countChain),
+      },
       eventBus: { replayAfterSeq: async () => [] },
     } as unknown as Dependencies;
   }
@@ -125,5 +138,71 @@ describe('listRunHistory paging', () => {
     const seen: { offset?: number } = {};
     await listRunHistory(depsFor([row('r-1')], seen), { graphId: 'graph-1', limit: '20' });
     expect(seen.offset).toBe(0);
+  });
+});
+
+/**
+ * `runNumber` has to be the workflow-wide ordinal, continuous across pages.
+ *
+ * The top bar and the history menu name a run by it, so an off-by-one or a per-page restart
+ * would make two different runs answer to the same label.
+ */
+describe('listRunHistory runNumber', () => {
+  function row(id: string): Record<string, unknown> {
+    return {
+      id,
+      graphId: 'graph-1',
+      status: 'succeeded',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      graphSnapshot: { graphId: 'graph-1', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] },
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+  }
+
+  // The shared stub lives inside the paging describe; rebuild a minimal one here rather than
+  // sharing state between suites.
+  function depsFor(
+    rows: Array<Record<string, unknown>>,
+    total: number,
+  ): Dependencies {
+    const chain = {
+      from: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: () => chain,
+      offset: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    const countChain = {
+      from: () => countChain,
+      where: () => Promise.resolve([{ total }]),
+    };
+    return {
+      config: { workspaceId: 'ws-1' },
+      db: { select: (fields?: unknown) => (fields === undefined ? chain : countChain) },
+      eventBus: { replayAfterSeq: async () => [] },
+    } as unknown as Dependencies;
+  }
+
+  it('numbers the newest page from the total and counts down', async () => {
+    // Five runs total, newest first: r-5 (5) … r-1 (1). First page of two is r-5, r-4.
+    const response = await listRunHistory(depsFor([row('r-5'), row('r-4')], 5), {
+      graphId: 'graph-1',
+      limit: '2',
+    });
+
+    expect(response.runs.map((entry) => entry.runNumber)).toEqual([5, 4]);
+  });
+
+  it('keeps the ordinals continuous on a later page', async () => {
+    // Second page (offset 2) holds r-3, r-2 → ordinals 3, 2.
+    const response = await listRunHistory(depsFor([row('r-3'), row('r-2')], 5), {
+      graphId: 'graph-1',
+      cursor: '2',
+      limit: '2',
+    });
+
+    expect(response.runs.map((entry) => entry.runNumber)).toEqual([3, 2]);
   });
 });

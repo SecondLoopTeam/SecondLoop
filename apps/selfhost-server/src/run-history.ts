@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq } from 'drizzle-orm';
 import { approvals, runs } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
@@ -58,6 +58,17 @@ export async function listRunHistory(
     filters.push(eq(runs.status, params.status));
   }
 
+  // `runNumber` is 1-based within the whole workflow, oldest first, so it matches the
+  // ordinal `buildRunView` derives from its older siblings. That needs the total up front:
+  // the current page alone cannot say how far from the oldest its first row sits. The
+  // count ignores the status filter on purpose — an ordinal is about where a run sits in
+  // the workflow, not about which runs happen to match a filter this request applied.
+  const countRow = await deps.db
+    .select({ total: count() })
+    .from(runs)
+    .where(and(eq(runs.workspaceId, deps.config.workspaceId), eq(runs.graphId, params.graphId)));
+  const total = countRow[0]?.total ?? 0;
+
   // One extra row answers "is there another page" without a second count query.
   //
   // The offset is part of the query, not just of the cursor arithmetic: without it every
@@ -75,7 +86,7 @@ export async function listRunHistory(
   const hasMore = rows.length > limit;
 
   const entries: RunHistoryEntry[] = await Promise.all(
-    page.map(async (row) => {
+    page.map(async (row, index) => {
       const events = await deps.eventBus.replayAfterSeq(row.id, 0);
       const decided = await deps.db.select().from(approvals).where(eq(approvals.runId, row.id));
 
@@ -91,6 +102,9 @@ export async function listRunHistory(
       return {
         runId: row.id,
         graphId: row.graphId,
+        // Oldest run in the workflow is 1; the newest is `total`. The page is sorted
+        // newest-first, so `offset + index` counts from the newest end.
+        runNumber: total - (offset + index),
         status: row.status as RunSummary['status'],
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),

@@ -1162,6 +1162,56 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 
     const error = failureReasonFromEvents(events, node.id);
 
+    // Timing for the run-data panel. A node's own `node_started` and terminal event carry
+    // the wall-clock `ts`, so the pair gives a real elapsed time. A step reports its terminal
+    // (`artifact_ready`) under the artifact it fills, not under its own id, so its log often
+    // has only the start; in that case the executed duration lives in the usage report and
+    // is used instead of fabricating a finish.
+    const TERMINAL_KINDS = new Set(['artifact_ready', 'node_failed', 'node_aborted', 'node_skipped']);
+    const ownEventLog = events.filter((event) => event.nodeId === node.id);
+    const startedEvent = ownEventLog.filter((event) => event.kind === 'node_started').at(-1);
+    const finishedEvent = ownEventLog.filter((event) => TERMINAL_KINDS.has(event.kind)).at(-1);
+    const startedTs = startedEvent?.ts;
+    const finishedTs = finishedEvent?.ts;
+    const startedAt = typeof startedTs === 'number' ? new Date(startedTs).toISOString() : undefined;
+    const finishedAt = typeof finishedTs === 'number' ? new Date(finishedTs).toISOString() : undefined;
+    const durationMs =
+      typeof startedTs === 'number' && typeof finishedTs === 'number' && finishedTs >= startedTs
+        ? finishedTs - startedTs
+        : usage?.durationMs;
+
+    // A step's inputs are its `artifact_to_step` upstream artifacts, read straight off the
+    // frozen snapshot so the panel can name what it consumed without re-deriving the graph.
+    // A step with no inputs still gets the (empty) array: `undefined` is what tells the panel
+    // "this is an artifact node", so the discriminator has to be the node kind, not emptiness.
+    const inputArtifactNodeIds = isArtifactNode(node)
+      ? undefined
+      : graph.edges
+          .filter((edge) => edge.direction === 'artifact_to_step' && edge.target === node.id)
+          .map((edge) => edge.source);
+
+    // An artifact names the step that produced it so the panel can say “由「…」生成”. An
+    // entry artifact has no producing step; it carries the run's `sourceInput` instead, which
+    // is what a replay samples.
+    const producerStepId = isArtifactNode(node)
+      ? graph.edges.find(
+          (edge) => edge.direction === 'step_to_artifact' && edge.target === node.id,
+        )?.source
+      : undefined;
+    const stepToArtifactTargets = new Set(
+      graph.edges.filter((edge) => edge.direction === 'step_to_artifact').map((edge) => edge.target),
+    );
+    const isEntryArtifact =
+      isArtifactNode(node) &&
+      // Entry when nothing points at it, or when the only thing that could (a producing
+      // step) does not — i.e. it is not a `step_to_artifact` target. Either is enough.
+      (!graph.edges.some((edge) => edge.target === node.id) ||
+        !stepToArtifactTargets.has(node.id));
+    const entrySourceInput =
+      isEntryArtifact && isArtifactNode(node) && node.sourceInput !== undefined
+        ? node.sourceInput
+        : undefined;
+
     return {
       nodeId: node.id,
       state: state as RunNodeState,
@@ -1174,6 +1224,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(mediaUrls === undefined ? {} : { mediaUrls }),
       ...(items === undefined ? {} : { items }),
       ...(fromCache ? { fromCache: true } : {}),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(finishedAt === undefined ? {} : { finishedAt }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
+      ...(producerStepId === undefined ? {} : { producerStepId }),
+      ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {
