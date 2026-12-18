@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /**
@@ -17,6 +19,17 @@ const settingsDialog = read('./SettingsDialog.tsx');
 const profilesTab = read('./BrowserProfilesTab.tsx');
 const agentShared = read('./workflow-agent-shared.ts');
 const agentBody = read('./WorkflowAgentPanelBody.tsx');
+
+function walk(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry);
+    const stat = statSync(path);
+    if (stat.isDirectory()) files.push(...walk(path));
+    else if (/\.(tsx?|json)$/u.test(entry)) files.push(path);
+  }
+  return files;
+}
 
 describe('empty workbench wiring (module C)', () => {
   it('mounts EmptyWorkbench on a blank graph and removes the old placeholder card', () => {
@@ -58,6 +71,15 @@ describe('pre-run check wiring (module D)', () => {
     expect(app).toContain('onRunAnyway={() => void handleStartRun(true)}');
   });
 
+  it('leaves no RunGateDialog reference anywhere in the UI sources', () => {
+    const offenders: string[] = [];
+    for (const file of walk(fileURLToPath(new URL('..', import.meta.url)))) {
+      if (file.endsWith('p0-integration.test.ts')) continue;
+      if (readFileSync(file, 'utf8').includes('RunGateDialog')) offenders.push(file);
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it('refreshes skills before evaluating and blocks or warns before starting', () => {
     expect(app).toMatch(/handleStartRun[\s\S]*?await listSkills\(\)/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?report\.blocks\.length > 0/u);
@@ -78,8 +100,12 @@ describe('pre-run check wiring (module D)', () => {
     expect(app).toMatch(/retry-skills[\s\S]*?evaluatePreflight\(/u);
   });
 
-  it('derives blocked edges live from the type diagnostics and passes them to the canvas', () => {
+  it('merges type and structural blocked edges live and passes them to the canvas', () => {
+    // A pre-run structural block (`unknown_slot`, `direction_mismatch`, ...) belongs to the
+    // same highlight as an incompatible type edge, so both sources feed `blockedEdgeIds`.
     expect(app).toMatch(/blockedEdgeIds[\s\S]*?entry\.edgeId/u);
+    expect(app).toMatch(/blockedEdgeIds[\s\S]*?validateGraph\(graph\)[\s\S]*?issue\.edgeId/u);
+    expect(app).toMatch(/import \{[\s\S]*?validateGraph,[\s\S]*?\} from '@secondloop\/core';/u);
     expect(app).toContain('blockedEdgeIds={blockedEdgeIds}');
   });
 });
@@ -116,9 +142,11 @@ describe('canvas focus, approval cycling and rerun follow (module A / E)', () =>
     expect(app).toContain('onFocusApprovals={focusNextApproval}');
   });
 
-  it('follows the new run a rerun created without hijacking a manual switch', () => {
+  it('follows the RerunNodeResponse runId without hijacking a manual switch', () => {
     expect(app).toContain('const sourceRunId = runId;');
     expect(app).toMatch(/const result = await rerunNode\(sourceRunId, nodeId, \{ scope \}\)/u);
+    // The new run id is read from the response, not assumed from the source run.
+    expect(app).toMatch(/result\.runId === undefined/u);
     expect(app).toMatch(/selectedRunIdRef\.current !== sourceRunId/u);
     expect(app).toMatch(/setSelectedRunId\(result\.runId\)/u);
     // The drawer stays on the step the operator retried.
@@ -152,10 +180,19 @@ describe('AI change preview wiring (module B)', () => {
       'issues={preview.preview.issues}',
       'graphIssues={preview.preview.graphIssues}',
       'conflicts={preview.preview.conflicts}',
-      'scopeLabel={preview.preview.label}',
     ]) {
       expect(app).toContain(prop);
     }
+  });
+
+  it('only shows the scope tag for an agent proposal, never a manual edit label', () => {
+    // A manual edit's label ("connect step-<uuid> → …", "entry <uuid>") carries English
+    // engineering words and ids, so the tag is passed only when a summary exists — which
+    // means the proposal came from the agent and the label is already plain Chinese.
+    expect(app).toContain(
+      'scopeLabel={preview.preview.summary === undefined ? undefined : preview.preview.label}',
+    );
+    expect(app).not.toContain('scopeLabel={preview.preview.label}');
   });
 
   it('dismisses a lingering undo highlight after a short beat', () => {
