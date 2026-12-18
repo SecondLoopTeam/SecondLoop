@@ -22,6 +22,8 @@ function harness(
     skillsRoot?: string;
     /** The one-shot model reply to return (defaults to an empty proposal). */
     reply?: unknown;
+    /** A sequence of replies across the bounded repair loop (takes precedence over `reply`). */
+    replies?: unknown[];
     /** Make `proposeMutations` throw, to exercise the 502 path. */
     throwOnPropose?: Error;
     /** Website-account connections the deps' browserProfileStore should list. */
@@ -36,6 +38,7 @@ function harness(
     blackboard: BlackboardSnapshot;
   }> = [];
   const prompts: string[] = [];
+  let replyIndex = 0;
 
   const deps = {
     config: {
@@ -52,7 +55,10 @@ function harness(
         const content = params.messages?.[0]?.content;
         prompts.push(typeof content === 'string' ? content : '');
         if (options.throwOnPropose !== undefined) throw options.throwOnPropose;
-        return { outputText: JSON.stringify(options.reply ?? { summary: '', mutations: [] }) };
+        const seq = options.replies;
+        const reply = seq === undefined ? options.reply : seq[Math.min(replyIndex, seq.length - 1)];
+        replyIndex += 1;
+        return { outputText: JSON.stringify(reply ?? { summary: '', mutations: [] }) };
       },
     },
     ...(options.browserProfiles === undefined
@@ -173,6 +179,81 @@ const MINIMAL_AGENT_REPLY = {
     },
     { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
     { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+  ],
+};
+
+/**
+ * The exact mutation shape the real model returned for the Douyin instruction (captured live):
+ * one step with `inputs: []` and one artifact fed *by* that step, so there is no entry artifact
+ * and the step is orphaned — `applyMutationsLenient` used to reject this with an opaque error.
+ */
+const REAL_FAILURE_AGENT_REPLY = {
+  summary: '抖音前20视频点赞',
+  mutations: [
+    {
+      kind: 'addStep',
+      node: {
+        id: 'step_douyin_scrape',
+        nodeType: 'step',
+        label: '抓取抖音',
+        kind: 'skill',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        executionTier: 'agentic',
+        inputs: [],
+        outputs: [
+          { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'artifact_douyin', nodeType: 'artifact', label: '报告', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'step_douyin_scrape', target: 'artifact_douyin', slot: 'report', kind: 'data' } },
+  ],
+};
+
+/** A repaired, valid build with a real entry artifact and a properly fed step. */
+const CORRECTED_AGENT_REPLY = {
+  summary: '抖音视频抓取：入口需求 → 抓取 → JSON 报告',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'douyin-brief',
+        nodeType: 'artifact',
+        label: '抓取需求',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '抓取抖音账号前20视频点赞' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'douyin-scraper',
+        nodeType: 'step',
+        label: '登录抖音并抓取',
+        kind: 'skill',
+        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        executionTier: 'agentic',
+        inputs: [
+          { slot: 'target', label: '需求', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
+        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'douyin-report', nodeType: 'artifact', label: '报告', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'douyin-brief', target: 'douyin-scraper', slot: 'target' } },
+    { kind: 'connect', edge: { source: 'douyin-scraper', target: 'douyin-report', slot: 'report' } },
   ],
 };
 
@@ -514,6 +595,68 @@ describe('POST /workflows', () => {
     expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
       'douyin-test',
     );
+  });
+
+  it('repairs the real failure payload into a valid draft bound to douyin-test (P0-1)', async () => {
+    // First turn is the exact shape that used to 400 with "方案无法应用"; the repair loop must
+    // feed the validator error back and accept the corrected second turn.
+    const { app, savedDrafts, prompts } = harness([], {
+      replies: [REAL_FAILURE_AGENT_REPLY, CORRECTED_AGENT_REPLY],
+      browserProfiles: [
+        {
+          id: 'p1',
+          workspaceId: 'ws-test',
+          ownerActorId: 'operator',
+          profileKey: 'douyin-test',
+          displayName: '抖音测试号',
+          startUrl: 'https://www.douyin.com',
+          allowedDomains: ['douyin.com'],
+          status: 'active',
+          stateVersion: 0,
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '抖音抓取',
+        seed: 'agent',
+        instruction: '登录抖音，随便找一个账号，进入他的主页，抓取前 20 个视频，获取每个视频的点赞数量',
+      }),
+    );
+    expect(response.status).toBe(201);
+    // The second turn was told the exact first-turn rejection.
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toMatch(/REJECTED/u);
+    // A draft was saved, wired, and carries the bound connection.
+    const draft = savedDrafts[0];
+    expect(draft).toBeDefined();
+    expect(draft?.graph.nodes.length).toBeGreaterThan(0);
+    const step = draft?.graph.nodes.find((node) => node.nodeType === 'step');
+    expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(
+      'douyin-test',
+    );
+  });
+
+  it('answers a clear Chinese 400 (never the raw English validator) when repair is exhausted', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { app, savedDrafts } = harness([], { replies: [REAL_FAILURE_AGENT_REPLY] });
+      const response = await app.request(
+        call('POST', '/workflows', { name: '抖音', seed: 'agent', instruction: '登录抖音抓取视频点赞' }),
+      );
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/无法应用/u);
+      // No raw English validator prefix leaked to the operator.
+      expect(body.error).not.toMatch(/the resulting graph is not well formed/u);
+      // The exact rejection reason went to the server log.
+      expect(errorSpy).toHaveBeenCalled();
+      // No half-created workflow left behind.
+      expect(savedDrafts).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('answers 502 with the model error when proposeMutations throws', async () => {

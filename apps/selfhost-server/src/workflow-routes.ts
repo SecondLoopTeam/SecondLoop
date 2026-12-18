@@ -243,7 +243,13 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       } catch (cause: unknown) {
         if (cause instanceof MutationError) {
           // The proposal itself is unusable — answer in Chinese (4xx), never a raw English
-          // MutationError as a 500.
+          // MutationError as a 500. Log the exact rejection and the mutations that caused it
+          // so a support engineer can see what the model emitted without changing the reply.
+          console.error('[workflow] agent proposal rejected by applyMutations', {
+            graphId,
+            message: cause.message,
+            mutations: proposed.mutations,
+          });
           return c.json({ error: '模型返回的方案无法应用，请调整需求后重试。' }, 400);
         }
         throw cause;
