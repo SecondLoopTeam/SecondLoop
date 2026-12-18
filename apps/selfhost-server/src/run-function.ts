@@ -12,10 +12,12 @@ import {
 } from '@secondloop/adapters-selfhost';
 import {
   GraphInterpreter,
+  onceOnlyEventKey,
   pickArtifactRow,
   type ApprovalRequester,
   type ArtifactEnvelope,
   type BlackboardSnapshot,
+  type CanvasStreamEvent,
   type GraphIR,
   type NodeExecutionContext,
   type NodeOutcome,
@@ -98,9 +100,13 @@ export function createRunFunction(deps: Dependencies) {
       //
       // `loadExistingArtifacts` below is read inline for the same reason, and it is the
       // precedent this follows.
-      const highestSeq = (
-        await deps.eventBus.replayAfterSeq(runId, 0)
-      ).reduce((max, item) => Math.max(max, item.seq), 0);
+      const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
+      const highestSeq = priorEvents.reduce((max, item) => Math.max(max, item.seq), 0);
+      // What this run already published, as once-only lifecycle keys. A replay re-runs this
+      // body and `interpreter.run` re-emits every step's `node_queued`/`node_started` under a
+      // fresh seq; handing it this set lets it suppress the pairs already in the log instead
+      // of stacking another "排队→开始" group on every durable slice.
+      const alreadyEmitted = replayOnceOnlyKeys(priorEvents);
 
       /**
        * Attempt numbers already used for each artifact node in this run.
@@ -328,6 +334,7 @@ export function createRunFunction(deps: Dependencies) {
         seedArtifacts,
         workspaceId: row.workspaceId,
         startSeq: highestSeq,
+        alreadyEmitted,
         nextAttemptByNode: new Map(nextAttemptByNode),
         configDefaultsBySkill: await deps.skillConfigDefaults(),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
@@ -354,6 +361,20 @@ export function createRunFunction(deps: Dependencies) {
       return { runId, status: result.status, executed: result.executed.length };
     },
   );
+}
+
+/**
+ * The once-only lifecycle events a run has already published, as `nodeId:attempt:kind`
+ * keys. Fed to `interpreter.run` so a durable replay suppresses the `node_queued` and
+ * `node_started` pairs the log already holds, rather than appending a duplicate of each.
+ */
+export function replayOnceOnlyKeys(events: readonly CanvasStreamEvent[]): Set<string> {
+  const keys = new Set<string>();
+  for (const event of events) {
+    const key = onceOnlyEventKey(event.nodeId, event.attempt, event.kind);
+    if (key !== undefined) keys.add(key);
+  }
+  return keys;
 }
 
 /**

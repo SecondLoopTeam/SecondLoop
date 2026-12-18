@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import {
+  GraphInterpreter,
+  type ArtifactEnvelope,
+  type BipartiteEdge,
+  type BlackboardSnapshot,
+  type CanvasStreamEvent,
+  type DataTypeSpec,
+  type EventBusPort,
+  type GraphIR,
+  type RepositoryPort,
+  type SandboxPort,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { loadExistingArtifacts } from './run-function.js';
+import { loadExistingArtifacts, replayOnceOnlyKeys } from './run-function.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 
 /**
@@ -205,5 +217,142 @@ describe('loadRecordedSandboxResult', () => {
     expect(
       await loadRecordedSandboxResult(depsWithRows([]), 'run-1', 'make-cover', 1),
     ).toBeNull();
+  });
+});
+
+/**
+ * P0-2b wiring: `replayOnceOnlyKeys` feeds `interpreter.run`, so a durable replay does not
+ * stack "排队→开始" pairs.
+ *
+ * The interpreter test pins the suppression itself. This one pins the run-function side —
+ * that the keys are collected from the durable log and that a replay driven by them emits
+ * no second `node_queued`/`node_started`.
+ */
+const MD: DataTypeSpec = { media: 'markdown', cardinality: 'single' };
+
+function tinyGraph(): GraphIR {
+  const nodes = [
+    { id: 'a-topic', nodeType: 'artifact' as const, label: 'topic', dataType: { ...MD } },
+    {
+      id: 's-draft',
+      nodeType: 'step' as const,
+      label: 'draft',
+      kind: 'skill' as const,
+      executionTier: 'agentic' as const,
+      skillRef: { skillId: 'skill-draft', skillVersion: '1.0.0' },
+      inputs: [{ slot: 'topic', label: 'topic', required: true, dataType: { ...MD } }],
+      outputs: [{ slot: 'draft', label: 'draft', required: true, dataType: { ...MD } }],
+      config: {},
+      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 180 },
+    },
+    {
+      id: 'a-draft',
+      nodeType: 'artifact' as const,
+      label: 'draft',
+      dataType: { ...MD },
+      deliverable: true,
+    },
+  ];
+  const edges: BipartiteEdge[] = [
+    { id: 'e-topic', source: 'a-topic', target: 's-draft', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+    { id: 'e-draft', source: 's-draft', target: 'a-draft', direction: 'step_to_artifact', slot: 'draft', kind: 'data' },
+  ];
+  return { graphId: 'g-replay', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+}
+
+function recordingBus(): EventBusPort & { events: CanvasStreamEvent[] } {
+  const events: CanvasStreamEvent[] = [];
+  return {
+    events,
+    async publish(_runId, event) {
+      events.push(event);
+    },
+    async replayAfterSeq(_runId, afterSeq) {
+      return events.filter((event) => event.seq > afterSeq);
+    },
+    async subscribe() {
+      return () => {};
+    },
+  };
+}
+
+const replayRepository: RepositoryPort = {
+  async transitionNodeStateCas() {
+    return true;
+  },
+  async saveRunSnapshot() {},
+  async findCachedArtifactByInputHash() {
+    return null;
+  },
+  async recordActiveJob() {},
+  async getActiveJobId() {
+    return null;
+  },
+};
+
+const replaySandbox: SandboxPort = {
+  async dispatchSkillJob() {
+    return { jobId: 'unused' };
+  },
+  async steerRunningJob() {},
+  async abortJob() {},
+  async killJob() {},
+};
+
+function envelopeOf(nodeId: string, inputHash: string): ArtifactEnvelope {
+  return {
+    artifactId: `artifact-${nodeId}`,
+    runId: 'run-replay',
+    nodeId,
+    attempt: 1,
+    inputHash,
+    type: 'markdown',
+    summary: `summary ${nodeId}`,
+    storageUri: `artifacts/${nodeId}.md`,
+    sizeBytes: 100,
+  };
+}
+
+describe('replayOnceOnlyKeys', () => {
+  it('collects the queued/started keys a run already published', () => {
+    const keys = replayOnceOnlyKeys([
+      { runId: 'r', nodeId: 's1', attempt: 1, seq: 1, ts: 0, kind: 'node_queued', payload: {} },
+      { runId: 'r', nodeId: 's1', attempt: 1, seq: 2, ts: 0, kind: 'node_started', payload: {} },
+      { runId: 'r', nodeId: 'a1', attempt: 1, seq: 3, ts: 0, kind: 'artifact_ready', payload: {} },
+    ]);
+    expect([...keys].sort()).toEqual(['s1:1:node_queued', 's1:1:node_started']);
+  });
+
+  it('keeps a replay from stacking a second queued→started pair', async () => {
+    const bus = recordingBus();
+    const interpreter = new GraphInterpreter({
+      sandbox: replaySandbox,
+      eventBus: bus,
+      repository: replayRepository,
+    });
+    const blackboard: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: { topic: 'x' }, assetUris: {} };
+    const execute = async (context: { planned: { node: { id: string }; inputHash: string } }) => ({
+      status: 'succeeded' as const,
+      artifact: envelopeOf(context.planned.node.id, context.planned.inputHash),
+    });
+
+    await interpreter.run({ runId: 'run-replay', graph: tinyGraph(), blackboard, workspaceId: 'ws', executeNode: execute });
+    expect(bus.events.filter((event) => event.kind === 'node_queued')).toHaveLength(1);
+
+    const alreadyEmitted = replayOnceOnlyKeys(bus.events);
+    bus.events.length = 0;
+
+    await interpreter.run({
+      runId: 'run-replay',
+      graph: tinyGraph(),
+      blackboard,
+      workspaceId: 'ws',
+      startSeq: 100,
+      alreadyEmitted,
+      executeNode: execute,
+    });
+
+    expect(bus.events.filter((event) => event.kind === 'node_queued')).toHaveLength(0);
+    expect(bus.events.filter((event) => event.kind === 'node_started')).toHaveLength(0);
   });
 });

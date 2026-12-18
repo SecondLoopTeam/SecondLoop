@@ -18,7 +18,7 @@ import type {
   StepNode,
   UsageReport,
 } from '../index.js';
-import { GraphInterpreter } from './interpreter.js';
+import { GraphInterpreter, onceOnlyEventKey } from './interpreter.js';
 import { planExecution } from './plan.js';
 
 /**
@@ -799,5 +799,89 @@ describe('GraphInterpreter checkpoints', () => {
     expect(draftSeenByFinal).toEqual(['manual-draft']);
     expect(result.artifactsByNode.get('a-draft')?.artifactId).toBe('manual-draft');
     expect(result.status).toBe('succeeded');
+  });
+});
+
+/**
+ * P0-2b: a durable replay must not stack lifecycle events.
+ *
+ * Inngest re-runs the function body on every 15s `waitForEvent` slice. `interpreter.run`
+ * is called fresh each time, so its `attempted` set starts empty and it would re-publish
+ * each step's `node_queued`/`node_started` under a new seq — the "多组排队→开始" the issue
+ * tracks. Handing it the keys of what the log already holds lets it suppress those pairs.
+ */
+describe('GraphInterpreter lifecycle idempotency', () => {
+  it('does not republish node_queued or node_started a prior pass already emitted', async () => {
+    const { interpreter, eventBus } = harness();
+
+    const first = await interpreter.run({
+      runId: 'run-idem',
+      graph: linearGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: succeed(),
+    });
+    // What run-function.ts builds from `replayAfterSeq`: once-only keys per node:attempt:kind.
+    const alreadyEmitted = new Set<string>();
+    for (const event of eventBus.events) {
+      const key = onceOnlyEventKey(event.nodeId, event.attempt, event.kind);
+      if (key !== undefined) alreadyEmitted.add(key);
+    }
+    expect(alreadyEmitted.has('s-draft:1:node_queued')).toBe(true);
+    expect(alreadyEmitted.has('s-draft:1:node_started')).toBe(true);
+
+    // Simulate the replay: same run, same attempt, a cache that no longer hits (a fresh
+    // interpreter process would find the recorded artifacts, but the emit path is what is
+    // under test, so force the executor to run and re-emit its terminal event).
+    eventBus.events.length = 0;
+    let executions = 0;
+    await interpreter.run({
+      runId: 'run-idem',
+      graph: linearGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startSeq: 999,
+      alreadyEmitted,
+      executeNode: async (context) => {
+        executions += 1;
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
+    });
+
+    // The replay still did the work ...
+    expect(executions).toBeGreaterThan(0);
+    expect(first.executed.sort()).toEqual(['s-draft', 's-final']);
+    // ... but re-emitted no queued/started pair.
+    expect(eventBus.events.filter((event) => event.kind === 'node_queued')).toHaveLength(0);
+    expect(eventBus.events.filter((event) => event.kind === 'node_started')).toHaveLength(0);
+    // Non-lifecycle kinds still flow, so the run's terminal state is not silently lost.
+    expect(eventBus.events.some((event) => event.kind === 'artifact_ready')).toBe(true);
+  });
+
+  it('skips a duplicate emit without consuming a seq, so the log stays contiguous', async () => {
+    const { interpreter, eventBus } = harness();
+    const startSeq = 500;
+
+    await interpreter.run({
+      runId: 'run-idem-seq',
+      graph: linearGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startSeq,
+      // s-draft's pair is already published; s-final's is not.
+      alreadyEmitted: new Set(['s-draft:1:node_queued', 's-draft:1:node_started']),
+      executeNode: succeed(),
+    });
+
+    // No hole where the suppressed events would have been: every published event takes the
+    // next integer. A gap would make an SSE client resume from a seq it never receives.
+    const seqs = eventBus.events.map((event) => event.seq);
+    expect(seqs).toEqual(seqs.map((_seq, index) => startSeq + 1 + index));
+    // s-draft's queued/started were dropped; s-final's own pair survives.
+    expect(eventBus.events.some((event) => event.nodeId === 's-draft' && event.kind === 'node_started')).toBe(false);
+    expect(eventBus.events.some((event) => event.nodeId === 's-final' && event.kind === 'node_started')).toBe(true);
   });
 });

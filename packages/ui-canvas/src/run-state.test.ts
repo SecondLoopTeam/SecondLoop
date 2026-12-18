@@ -88,6 +88,78 @@ describe('totalRunDurationMs', () => {
     } as never;
     expect(totalRunDurationMs(run)).toBe(0);
   });
+
+  it('falls back to the wall-clock span for a failed step that reported no duration', () => {
+    // A container that died before finishing leaves no usage report, so both `durationMs`
+    // and `usage.durationMs` are absent. The view still has the start/finish marks; using
+    // them keeps a run that really ran for ~12s from reading "0.0 秒".
+    const run = {
+      nodes: [
+        { nodeId: 'ok', nodeType: 'step', state: 'succeeded', attempt: 1, durationMs: 5000 },
+        {
+          nodeId: 'bad',
+          nodeType: 'step',
+          state: 'failed',
+          attempt: 1,
+          startedAt: '2026-12-05T02:28:00.000Z',
+          finishedAt: '2026-12-05T02:28:12.500Z',
+        },
+      ],
+    } as never;
+    expect(totalRunDurationMs(run)).toBe(17_500);
+  });
+
+  it('also covers an aborted step and a failed step that reported only zeros', () => {
+    const run = {
+      nodes: [
+        {
+          nodeId: 'gone',
+          nodeType: 'step',
+          state: 'aborted',
+          attempt: 1,
+          durationMs: 0,
+          usage: { durationMs: 0 },
+          startedAt: '2026-12-05T02:28:00.000Z',
+          finishedAt: '2026-12-05T02:28:03.000Z',
+        },
+      ],
+    } as never;
+    expect(totalRunDurationMs(run)).toBe(3000);
+  });
+
+  it('keeps a non-zero usage even when the view’s durationMs is zero', () => {
+    const run = {
+      nodes: [
+        {
+          nodeId: 'partial',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          durationMs: 0,
+          usage: { durationMs: 4200 },
+        },
+      ],
+    } as never;
+    expect(totalRunDurationMs(run)).toBe(4200);
+  });
+
+  it('does not invent a duration for a succeeded step that genuinely reported zero', () => {
+    const run = {
+      nodes: [
+        {
+          nodeId: 'instant',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          startedAt: '2026-12-05T02:28:00.000Z',
+          finishedAt: '2026-12-05T02:28:09.000Z',
+        },
+      ],
+    } as never;
+    // A success with no reported time stays zero: a timestamp pair alone is not proof the
+    // step measured its own cost, and guessing here would restate the bug in the other direction.
+    expect(totalRunDurationMs(run)).toBe(0);
+  });
 });
 
 describe('cacheHitCount', () => {

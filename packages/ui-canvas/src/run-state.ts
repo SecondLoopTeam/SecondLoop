@@ -379,9 +379,47 @@ export function totalRunDurationMs(run: RunView): number {
   let total = 0;
   for (const node of run.nodes) {
     if (node.nodeType !== 'step') continue;
-    total += node.durationMs ?? node.usage?.durationMs ?? 0;
+    total += stepDurationMs(node);
   }
   return total;
+}
+
+/**
+ * One step's elapsed time, with a fallback for a failure that reported none.
+ *
+ * A step that failed or was aborted often has no usage report — the container died before
+ * it could finish — so `durationMs` and `usage.durationMs` are both absent or zero. Left at
+ * zero it pulled the whole run's total toward “0.0 秒” even though real wall-clock time
+ * passed. The view already stamps `startedAt`/`finishedAt`, so the span between them is a
+ * faithful stand-in. Succeeded steps keep the reported value: a genuine 0 there is a
+ * measurement, not a gap, and must not be overwritten with a guess.
+ */
+function stepDurationMs(node: RunView['nodes'][number]): number {
+  // Either source may carry a real value; only when *both* are absent or zero is there a
+  // gap to fill. A zero `durationMs` with a non-zero `usage.durationMs` must keep the usage.
+  const fromView = node.durationMs;
+  const fromUsage = node.usage?.durationMs;
+  const reported =
+    fromView !== undefined && fromView > 0
+      ? fromView
+      : fromUsage !== undefined && fromUsage > 0
+        ? fromUsage
+        : undefined;
+  if (reported !== undefined) return reported;
+  if (node.state === 'failed' || node.state === 'aborted') {
+    const span = spanBetween(node.startedAt, node.finishedAt);
+    if (span !== undefined && span > 0) return span;
+  }
+  return fromView ?? fromUsage ?? 0;
+}
+
+/** `finishedAt - startedAt` in ms, when both are present and parseable. */
+function spanBetween(startedAt?: string, finishedAt?: string): number | undefined {
+  if (startedAt === undefined || finishedAt === undefined) return undefined;
+  const start = Date.parse(startedAt);
+  const end = Date.parse(finishedAt);
+  if (Number.isNaN(start) || Number.isNaN(end)) return undefined;
+  return end - start;
 }
 
 /** How many *step* nodes were served from cache instead of recomputed. */
