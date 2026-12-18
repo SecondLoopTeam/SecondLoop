@@ -68,3 +68,12 @@ export {
   normalizeHostname,
   skillDeclaresBrowserTools,
 } from './browser.js';
+
+export type {
+  PreflightAction,
+  PreflightCategory,
+  PreflightInput,
+  PreflightItem,
+  PreflightReport,
+  PreflightSeverity,
+} from './preflight.js';

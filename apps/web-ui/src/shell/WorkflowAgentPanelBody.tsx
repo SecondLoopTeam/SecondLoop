@@ -143,8 +143,8 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   );
 
   const previewProposal = useCallback(
-    (mutations: GraphMutation[], summary: string) => {
-      props.onPreviewProposal(mutations, summary);
+    (mutations: GraphMutation[], summary: string, conflicts?: string[]) => {
+      props.onPreviewProposal(mutations, summary, conflicts);
       // On a phone the panel is a bottom sheet over the canvas; collapse it so the operator
       // sees the diff preview and the highlighted cards it just opened.
       if (typeof window !== 'undefined' && window.matchMedia('(max-width: 639px)').matches) {
@@ -172,7 +172,11 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
         autoPreviewed.current.add(id);
         const output = toProposeOutput(part.output);
         if (output === null || output.ok !== true || output.mutations === undefined) continue;
-        previewProposal(output.mutations, output.summary ?? 'Agent 建议的修改');
+        previewProposal(
+          output.mutations,
+          output.summary ?? 'Agent 建议的修改',
+          output.conflicts ?? [],
+        );
         return; // trigger one, then stop — do not open a pile of previews.
       }
     }
@@ -371,7 +375,7 @@ function MessageBubble(props: {
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string): void;
+  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const isUser = props.message.role === 'user';
@@ -417,7 +421,7 @@ function AssistantPart(props: {
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string): void;
+  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { part } = props;
@@ -501,7 +505,7 @@ function ToolCard(props: {
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string): void;
+  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { part, name } = props;
@@ -573,7 +577,7 @@ function ProposalCard(props: {
   applied: boolean;
   feedback?: string;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string): void;
+  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { output, status, part } = props;
@@ -674,7 +678,11 @@ function ProposalCard(props: {
               onClick={() =>
                 output?.mutations === undefined
                   ? undefined
-                  : props.onPreview(output.mutations, output.summary ?? 'Agent 建议的修改')
+                  : props.onPreview(
+                      output.mutations,
+                      output.summary ?? 'Agent 建议的修改',
+                      output.conflicts ?? [],
+                    )
               }
               className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
             >

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { GraphDiff } from '@secondloop/core';
+import type { GraphDiff, GraphIssue } from '@secondloop/core';
 import {
   canApply,
   initialPreviewState,
@@ -60,7 +60,7 @@ describe('preview state machine', () => {
     expect(canApply(state)).toBe(false);
   });
 
-  it('advances the revision and keeps the diff on apply', () => {
+  it('advances the revision and clears the diff highlight on apply', () => {
     const diff = emptyDiff();
     const state = previewReducer(ready(4), {
       type: 'applied',
@@ -73,7 +73,21 @@ describe('preview state machine', () => {
     expect(state.canUndo).toBe(true);
     expect(state.canRedo).toBe(false);
     expect(state.preview).toBeNull();
-    expect(state.lastDiff).toBe(diff);
+    expect(state.lastDiff).toBeNull();
+  });
+
+  it('keeps structured graph issues on the ready preview', () => {
+    const graphIssues: GraphIssue[] = [
+      { code: 'unbounded_cycle', message: 'raw english issue' },
+    ];
+    const state = previewReducer(
+      previewReducer(initialPreviewState(4, false, false), { type: 'previewStarted' }),
+      {
+        type: 'previewReady',
+        preview: { ...preview(4), graphIssues },
+      },
+    );
+    expect(state.preview?.graphIssues).toEqual(graphIssues);
   });
 
   it('adopts the newer revision and drops the preview on a conflict', () => {

@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import type { CanvasStreamEvent, GraphIR, RunView } from '@secondloop/core';
 import {
   DEFAULT_TRANSFORM_OP,
   TRANSFORM_OP_LABEL,
   TRANSFORM_OPS,
+  artifactFailureMessage,
   buildTraceTimeline,
   consumerStepsOf,
   downstreamArtifactsOf,
@@ -162,5 +163,95 @@ describe('buildTraceTimeline', () => {
     const timeline = buildTraceTimeline([event(1, 'artifact_ready', { fromCache: true })]);
     expect(timeline[0]?.title).toBe('命中缓存，复用产出');
     expect(timeline[0]?.tone).toBe('success');
+  });
+
+  it('translates a node_failed error through describeRunError instead of leaking it raw', () => {
+    const timeline = buildTraceTimeline([event(1, 'node_failed', { message: 'fetch failed' })]);
+    expect(timeline[0]?.title).toBe('执行失败');
+    expect(timeline[0]?.detail).toBe('连不上模型服务，请检查设置里的 Base URL 与网络');
+    expect(timeline[0]?.detail).not.toBe('fetch failed');
+  });
+
+  it('keeps a Chinese checkpoint reason but replaces an English enum with a Chinese fallback', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'checkpoint_waiting', { checkpointKind: 'browser_login', reason: 'browser_login_required' }),
+      event(2, 'checkpoint_waiting', { reason: '请在弹出的窗口完成登录' }),
+    ]);
+    expect(timeline[0]?.title).toBe('等待人工登录');
+    expect(timeline[0]?.detail).toBe('需要人工处理，请按提示完成确认');
+    expect(timeline[0]?.detail).not.toContain('browser_login_required');
+    expect(timeline[1]?.title).toBe('等待人工确认');
+    expect(timeline[1]?.detail).toBe('请在弹出的窗口完成登录');
+  });
+});
+
+describe('artifactFailureMessage', () => {
+  function runWith(nodes: RunView['nodes']): RunView {
+    return {
+      runId: 'run-1',
+      workspaceId: 'ws',
+      graphId: 'g-1',
+      graphVersion: 1,
+      runNumber: 1,
+      status: 'failed',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      lastSeq: 1,
+      nodes,
+    };
+  }
+
+  it('returns null when the artifact node did not fail and has no error', () => {
+    const run = runWith([{ nodeId: 'art-1', state: 'succeeded', attempt: 1 }]);
+    expect(artifactFailureMessage(graph(), 'art-1', run)).toBeNull();
+    expect(artifactFailureMessage(graph(), 'art-1', null)).toBeNull();
+  });
+
+  it('uses the artifact node’s own error and flags model-config failures', () => {
+    const run = runWith([{ nodeId: 'art-1', state: 'failed', attempt: 1, error: 'fetch failed' }]);
+    const failure = artifactFailureMessage(graph(), 'art-1', run);
+    expect(failure).toEqual({
+      message: '连不上模型服务，请检查设置里的 Base URL 与网络',
+      modelConfig: true,
+      rawError: 'fetch failed',
+    });
+  });
+
+  it('attributes a missing artifact error to the producing step', () => {
+    const run = runWith([
+      { nodeId: 'art-1', state: 'failed', attempt: 1 },
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+    ]);
+    const failure = artifactFailureMessage(graph(), 'art-1', run);
+    expect(failure).toEqual({
+      message: '上游「改写文案」执行失败：连不上模型服务，请检查设置里的 Base URL 与网络',
+      modelConfig: true,
+      rawError: 'fetch failed',
+    });
+  });
+
+  it('keeps business failures out of the model-settings shortcut', () => {
+    const run = runWith([
+      {
+        nodeId: 'art-1',
+        state: 'failed',
+        attempt: 1,
+        error: 'cannot read output manifest at /tmp/run/out.json',
+      },
+    ]);
+    const failure = artifactFailureMessage(graph(), 'art-1', run);
+    expect(failure?.message).toBe('这个节点没有产出约定的产物文件，请重跑一次');
+    expect(failure?.modelConfig).toBe(false);
+  });
+
+  it('falls back to a plain Chinese retry sentence when no error was recorded', () => {
+    const run = runWith([
+      { nodeId: 'art-1', state: 'failed', attempt: 1 },
+      { nodeId: 'step-1', state: 'succeeded', attempt: 1 },
+    ]);
+    expect(artifactFailureMessage(graph(), 'art-1', run)).toEqual({
+      message: '这个产物没有运行成功，请重试',
+      modelConfig: false,
+    });
   });
 });

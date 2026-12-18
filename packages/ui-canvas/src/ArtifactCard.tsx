@@ -17,7 +17,7 @@ import type { ArtifactFlowData, ArtifactFlowNode } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
-import { describeRunError } from './error-text.js';
+import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
@@ -85,6 +85,7 @@ type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad';
 function statusOf(state: string): Status {
   switch (state) {
     case 'running':
+    case 'queued':
       return 'busy';
     case 'waiting_approval':
       return 'waiting';
@@ -101,15 +102,55 @@ function statusOf(state: string): Status {
 export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const { id, data, selected } = props;
   const runtime = useCanvasRuntime();
-  const { runId, lod, runtimes, previews, previewErrors, streams, onLoadPreview } = runtime;
+  const {
+    runId,
+    lod,
+    runtimes,
+    previews,
+    previewErrors,
+    streams,
+    onLoadPreview,
+    highlight,
+    graph,
+  } = runtime;
   const node = runtimes[id];
   const stream = streams[id];
   const preview = previews[id];
   const [switchingType, setSwitchingType] = useState(false);
 
   const state = node?.state ?? 'queued';
-  const status = statusOf(state);
+  const status = node === undefined ? 'idle' : statusOf(state);
   const attempt = node?.attempt ?? 0;
+  const pruned = node?.state === 'skipped' || node?.branchOutcome === 'rejected';
+  const diffBadge: 'added' | 'modified' | 'removed' | null = data.ghost
+    ? 'removed'
+    : highlight.addedNodes.some((candidate) => candidate.id === id)
+      ? 'added'
+      : highlight.modifiedNodeIds.includes(id)
+        ? 'modified'
+        : null;
+  /*
+   * A failed artifact often has no error of its own: the producing step is what failed,
+   * and only the step node carries the message. Fall back to the graph's producing step so
+   * the card can name it in plain Chinese instead of claiming the artifact mysteriously
+   * failed.
+   */
+  const producerEdge = graph?.edges.find(
+    (edge) => edge.direction === 'step_to_artifact' && edge.target === id,
+  );
+  const producerId = producerEdge?.source;
+  const producerError = producerId === undefined ? undefined : runtimes[producerId]?.error;
+  const producerLabel =
+    producerId === undefined
+      ? undefined
+      : graph?.nodes.find((candidate) => candidate.id === producerId)?.label;
+  const rawError = node?.error ?? producerError;
+  const failureMessage =
+    node?.error !== undefined
+      ? describeRunError(node.error)
+      : producerError !== undefined && producerLabel !== undefined
+        ? `上游「${producerLabel}」执行失败：${describeRunError(producerError)}`
+        : '这个产物没有生成成功';
   /*
    * A *branch loser* is folded away, as the design draws it: a muted capsule whose title
    * still names it ("备选视觉方案 B") and whose one action is "展开".
@@ -259,7 +300,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const manual = isManualArtifact(node?.artifact);
   // A header badge row exists only for a special role or a type problem; when it is absent
   // the title is the first element and must not carry the gap the badge row would need.
-  const showHeader = role !== null || data.typeState !== 'valid';
+  const showHeader = role !== null || data.typeState !== 'valid' || diffBadge !== null;
 
   /*
    * The border carries the run state, and only one thing at a time: a card that is both
@@ -302,7 +343,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   if (foldedReason && !expandedPruned) {
     return (
       <article
-        className="group relative flex h-[44px] w-[276px] items-center rounded-[8px] border border-dashed border-border-step bg-surface-sunken/70 px-3"
+        className="slc-node--pruned group relative flex h-[44px] w-[276px] items-center rounded-[8px] border border-dashed border-border-step bg-surface-sunken/70 px-3"
         data-node-id={id}
         data-node-kind="artifact"
         data-lod={lod}
@@ -331,6 +372,13 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {diffBadge === null ? null : (
+              <span
+                className={`inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
+              >
+                {diffBadgeLabel(diffBadge)}
+              </span>
+            )}
             <span className="rounded-[4px] bg-skip-soft px-1.5 py-0.5 font-label-sm text-label-sm text-skip-ink">
               已跳过
             </span>
@@ -359,7 +407,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         'group relative w-[276px] rounded-[6px] bg-card-artifact',
         surface,
         topAccent,
-        data.ghost ? 'border-dashed opacity-40' : '',
+        pruned ? 'slc-node--pruned' : '',
+        data.ghost ? 'slc-node--ghost' : '',
       ]
         .filter((name) => name.length > 0)
         .join(' ')}
@@ -430,6 +479,13 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 {role}
               </span>
             )}
+            {diffBadge === null ? null : (
+              <span
+                className={`inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
+              >
+                {diffBadgeLabel(diffBadge)}
+              </span>
+            )}
             {data.typeState === 'valid' ? null : (
               <button
                 type="button"
@@ -468,6 +524,20 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               : '上游输出的字段需要核对，点上方「告警」查看差异。'}
           </p>
         )}
+
+        {status === 'busy' ? (
+          <div
+            className="mt-2 flex items-center gap-1.5 rounded-[4px] border border-accent/30 bg-accent-soft px-2 py-1.5 font-body-sm text-body-sm text-accent-ink"
+            data-busy="true"
+          >
+            <CardIcon
+              name="refresh"
+              size={14}
+              className="animate-spin motion-reduce:animate-none"
+            />
+            <span>{state === 'queued' ? '等待生成…' : '生成中…'}</span>
+          </div>
+        ) : null}
 
         <div className="mt-2">
           {data.entry ? (
@@ -535,19 +605,45 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         {status === 'bad' ? (
           <div className="mt-2 space-y-1.5">
             <p className="rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
-              {node?.error === undefined ? '这个产物没有生成成功' : describeRunError(node.error)}
+              {failureMessage}
             </p>
             {lod === 'overview' ? null : (
-              <button
-                type="button"
-                className="nodrag nopan flex h-7 w-full items-center justify-center gap-1 rounded-[4px] bg-danger-solid font-label-md text-label-md text-white hover:opacity-90"
-                onClick={() => runtime.onRerun(id, 'single')}
-              >
-                <CardIcon name="refresh" size={14} />
-                重试
-              </button>
+              <div className="nodrag nopan flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-danger-solid px-2 font-label-sm text-label-sm text-white hover:opacity-90"
+                  onClick={() => runtime.onRerun(id, 'single')}
+                >
+                  <CardIcon name="refresh" size={12} />
+                  仅重试此步
+                </button>
+                <button
+                  type="button"
+                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
+                  onClick={() => runtime.onRerun(id, 'downstream')}
+                >
+                  <CardIcon name="fast_forward" size={12} />
+                  重跑下游
+                </button>
+                {errorLooksLikeModelConfig(rawError ?? '') ? (
+                  <button
+                    type="button"
+                    className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
+                    onClick={() => runtime.onOpenSettings?.()}
+                  >
+                    <CardIcon name="tune" size={12} />
+                    去检查模型设置
+                  </button>
+                ) : null}
+              </div>
             )}
           </div>
+        ) : null}
+
+        {pruned && !foldedReason && node?.skipReason !== undefined ? (
+          <p className="mt-2 rounded-[4px] border border-dashed border-border-step px-2 py-1 font-body-sm text-body-sm text-skip-ink">
+            已跳过：{describeSkipReason(node.skipReason)}
+          </p>
         ) : null}
 
         {foldedReason ? (
@@ -616,6 +712,19 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       />
     </article>
   );
+}
+
+/** The diff badge's ground and ink, shared by both card kinds. */
+function diffBadgeClass(badge: 'added' | 'modified' | 'removed'): string {
+  if (badge === 'added') return 'border-success/30 bg-success-soft text-success-ink';
+  if (badge === 'modified') return 'border-warning/40 bg-warning-soft text-warning-ink';
+  return 'border-danger/40 bg-danger-soft text-danger-ink';
+}
+
+function diffBadgeLabel(badge: 'added' | 'modified' | 'removed'): string {
+  if (badge === 'added') return '新增';
+  if (badge === 'modified') return '已修改';
+  return '将移除';
 }
 
 /** The role badge's ground and ink: a special role is the only thing allowed to be loud. */

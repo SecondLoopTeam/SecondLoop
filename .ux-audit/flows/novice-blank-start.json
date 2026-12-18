@@ -1,74 +1,22 @@
 {
   "targetType": "web",
   "name": "novice-blank-start",
-  "description": "暴躁新手视角：拿到一张空图，不看说明先点「运行」。期望被拦住并指出下一步，而不是静默产出一个「已完成」的空 Run。",
+  "description": "暴躁新手视角：打开 p0-empty 空画布，不看说明先点「运行」，应看到「运行前检查」并指出先添加入口节点；Esc 关闭后点空白入口，出现入口节点而不是静默产出一个空 Run。前置：node .ux-audit/p0-fixtures.mjs seed；本剧本最后会向 p0-empty 写入入口节点，重跑前请重新 seed。",
   "steps": [
-    {
-      "name": "desktop",
-      "action": "viewport",
-      "viewport": "desktop"
-    },
-    {
-      "name": "open-blank",
-      "action": "goto",
-      "url": "{{baseUrl}}/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
-    },
-    {
-      "name": "settle",
-      "action": "wait",
-      "ms": 2500
-    },
-    {
-      "name": "empty-hint",
-      "action": "assert",
-      "expect": {
-        "text": "这张工作流还没有节点"
-      }
-    },
-    {
-      "name": "run-empty",
-      "action": "click",
-      "target": "运行"
-    },
-    {
-      "name": "gate-shown",
-      "action": "wait",
-      "ms": 800
-    },
-    {
-      "name": "gate-reason",
-      "action": "assert",
-      "expect": {
-        "text": "先添加一个入口节点再运行"
-      }
-    },
-    {
-      "name": "dismiss",
-      "action": "press",
-      "value": "Escape"
-    },
-    {
-      "name": "gate-closed",
-      "action": "wait",
-      "ms": 600
-    },
-    {
-      "name": "add-entry",
-      "action": "click",
-      "target": "添加入口节点"
-    },
-    {
-      "name": "node-appears",
-      "action": "wait",
-      "ms": 1200
-    },
-    {
-      "name": "node-hint-gone",
-      "action": "assert",
-      "expect": {
-        "text": "共享设定"
-      }
-    }
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open-blank", "action": "goto", "url": "{{baseUrl}}/?graph=p0-empty" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "empty-entry", "action": "assert", "expect": { "text": "描述你想自动完成的任务" } },
+    { "name": "run-empty", "action": "click", "target": "运行" },
+    { "name": "gate-shown", "action": "wait", "ms": 900 },
+    { "name": "gate-title", "action": "assert", "expect": { "text": "运行前检查" } },
+    { "name": "gate-reason", "action": "assert", "expect": { "text": "这张工作流还没有节点，先添加一个入口节点再运行" } },
+    { "name": "dismiss", "action": "press", "value": "Escape" },
+    { "name": "gate-closed", "action": "wait", "ms": 600 },
+    { "name": "add-entry", "action": "click", "target": "或从空白画布开始，手工添加第一个入口节点" },
+    { "name": "node-appears", "action": "wait", "ms": 1400 },
+    { "name": "node-hint-gone", "action": "assert", "expect": { "text": "共享设定" } },
+    { "name": "entry-card", "action": "assert", "expect": { "text": "入口" } }
   ],
-  "url": "{{baseUrl}}/?graph=d7ce220a-a4ac-4f0c-95e6-7956a1ac6ae2"
+  "url": "{{baseUrl}}/?graph=p0-empty"
 }

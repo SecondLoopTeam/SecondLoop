@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeRunError } from './error-text.js';
+import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 
 /**
  * The manifest path a real run leaks: the workdir root is absolute and machine-specific, so
@@ -32,12 +32,15 @@ describe('describeRunError', () => {
     expect(described).not.toContain('/a/b/c');
   });
 
-  it('leaves prose alone', () => {
+  it('leaves Chinese prose alone', () => {
     expect(describeRunError('请检查 src/index.ts 与 24/7 的运行比例')).toBe(
       '请检查 src/index.ts 与 24/7 的运行比例',
     );
+  });
+
+  it('replaces English-only prose with the generic hint', () => {
     expect(describeRunError('see https://example.com/docs/a/b for details')).toBe(
-      'see https://example.com/docs/a/b for details',
+      '这一步运行没有成功，请重试；若持续失败请检查模型设置',
     );
   });
 
@@ -119,5 +122,79 @@ describe('describeRunError', () => {
     expect(described).toContain('生图');
     expect(described).toContain('502');
     expect(described).not.toContain('image upstream responded');
+  });
+
+  it('replaces an unknown pure-English error with a generic Chinese hint', () => {
+    const described = describeRunError(
+      'TypeError: Cannot read properties of undefined (reading "foo")',
+    );
+
+    expect(described).toBe('这一步运行没有成功，请重试；若持续失败请检查模型设置');
+    expect(described).toMatch(/[\u4e00-\u9fff]/u);
+    expect(described).not.toMatch(/[A-Za-z]/);
+  });
+
+  it('keeps a Chinese message unchanged', () => {
+    expect(describeRunError('执行失败，请稍后重试')).toBe('执行失败，请稍后重试');
+  });
+
+  it('keeps a mixed-language message that already contains Chinese', () => {
+    const mixed = '步骤执行失败: ECONNREFUSED 127.0.0.1';
+
+    expect(describeRunError(mixed)).toBe(mixed);
+  });
+});
+
+
+describe('errorLooksLikeModelConfig', () => {
+  it.each([
+    'fetch failed',
+    'fetch failed: ECONNREFUSED 127.0.0.1:443',
+    'LLM stream failed: 500 upstream connect error',
+    'llm upstream responded 502: bad gateway',
+    'image upstream responded 500: internal error',
+    'connect ECONNREFUSED 127.0.0.1:443',
+    'getaddrinfo ETIMEDOUT',
+    'getaddrinfo ENOTFOUND api.example.com',
+    'model returned an empty response (0 completion tokens)',
+    '401 Unauthorized',
+    'invalid API KEY',
+    'API key is missing',
+    'please check Base URL',
+    '连不上模型，请检查网络',
+    '模型服务返回 500',
+    '生图服务暂时不可用',
+    '请检查模型地址',
+    '生图通道未配置',
+    '密钥无效',
+    '凭据缺失',
+  ])('recognizes model configuration error: %s', (message) => {
+    expect(errorLooksLikeModelConfig(message)).toBe(true);
+  });
+
+  it('recognizes the localized text produced by describeRunError', () => {
+    for (const raw of [
+      'fetch failed',
+      'LLM stream failed: 500 upstream connect error',
+      'llm upstream responded 500: failure',
+      'image upstream responded 502: bad gateway',
+      'model returned an empty response (0 completion tokens)',
+    ]) {
+      expect(errorLooksLikeModelConfig(describeRunError(raw)), raw).toBe(true);
+    }
+  });
+
+  it('does not misclassify ordinary business or timeout errors', () => {
+    for (const message of [
+      'cannot read output manifest: ENOENT: no such file or directory',
+      'exceeded 600s budget',
+      'node 28d0e3fb-b589-467f-b104-b87e19b3d7ab timed out',
+      'write failed: /a/b/c/output/manifest.json',
+      '这个节点运行超时，请重试',
+      '这个节点没有产出约定的产物文件，请重跑一次',
+      '',
+    ]) {
+      expect(errorLooksLikeModelConfig(message), message).toBe(false);
+    }
   });
 });

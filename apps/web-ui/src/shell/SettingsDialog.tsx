@@ -57,6 +57,13 @@ export interface SettingsDialogProps {
    * landing on 「模型与生图凭据」 made them hunt for the right tab.
    */
   initialTab?: 'models' | 'accounts';
+  /**
+   * A browser account to locate when the 「账号连接」 tab opens.
+   *
+   * The pre-run check's 「去登录」 points at one specific account, so the matching card is
+   * highlighted and scrolled into view instead of leaving the operator to hunt for it.
+   */
+  focusProfileKey?: string;
 }
 
 export interface SettingsDraft {
@@ -248,7 +255,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </div>
 
           {tab === 'accounts' ? (
-            <BrowserProfilesTab profiles={props.browserProfiles} onReload={props.onReloadBrowserProfiles} />
+            <BrowserProfilesTab
+              profiles={props.browserProfiles}
+              onReload={props.onReloadBrowserProfiles}
+              {...(props.focusProfileKey === undefined
+                ? {}
+                : { focusProfileKey: props.focusProfileKey })}
+            />
           ) : (
             <>
           {(['agent', 'fast_text', 'image'] as const).map((role) => {

@@ -1,6 +1,8 @@
-import React from 'react';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ArtifactNode, GraphIR, RunView, SkillSummary, StepNode } from '@secondloop/core';
 import type { BrokenLink, LinkingAction, SkillOption } from '@secondloop/ui-canvas';
 import { NodeDetailDrawer } from './NodeDetailDrawer.js';
@@ -133,6 +135,56 @@ function runView(): RunView {
       },
     ],
   };
+}
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const mounted: Array<{ unmount(): void }> = [];
+
+afterEach(() => {
+  for (const item of mounted.splice(0)) item.unmount();
+  document.body.innerHTML = '';
+});
+
+async function mount(element: React.ReactElement): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(element);
+  });
+  mounted.push({
+    unmount: () => {
+      act(() => root.unmount());
+      container.remove();
+    },
+  });
+  return container;
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find(
+    (candidate) => (candidate.textContent ?? '').trim() === text,
+  );
+}
+
+function clickButton(container: HTMLElement, text: string): void {
+  const button = buttonByText(container, text);
+  if (button === undefined) throw new Error(`button not found: ${text}`);
+  act(() => {
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+function setTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLTextAreaElement.prototype,
+    'value',
+  )?.set;
+  act(() => {
+    setter?.call(textarea, value);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 const noop = (): void => undefined;
@@ -345,5 +397,161 @@ describe('node switching distinctness', () => {
     expect(artifactHtml).not.toContain('data-drawer-tabs="true"');
     expect(artifactHtml).toContain('展开审校 / 编辑');
     expect(entryHtml).toContain('data-entry-textarea="true"');
+  });
+});
+
+
+function runWithNodes(
+  nodes: RunView['nodes'],
+  status: RunView['status'] = 'failed',
+): RunView {
+  return { ...runView(), status, nodes };
+}
+
+describe('converse block dual mode', () => {
+  it('shows both modes, disables runtime without an active run and explains why', () => {
+    const html = render(lightStep(), 'settings');
+    expect(html).toContain('改流程模板');
+    expect(html).toContain('只改本次结果');
+    expect(html).toContain('当前没有正在进行的运行，启动运行后可只改本次结果');
+    expect(html).toContain('描述你想如何修改这一步…');
+    expect(html).not.toContain('描述本次运行想怎么调整这一步…');
+  });
+
+  it('keeps runtime unavailable in the DOM when the run has ended', async () => {
+    const container = await mount(<NodeDetailDrawer {...baseProps(lightStep(), 'settings')} />);
+    const runtime = buttonByText(container, '只改本次结果') as HTMLButtonElement;
+    expect(runtime.disabled).toBe(true);
+    expect(runtime.getAttribute('aria-disabled')).toBe('true');
+    expect(container.textContent).toContain('当前没有正在进行的运行');
+  });
+
+  it('sends design-mode instructions by default', async () => {
+    const onConverse = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(lightStep(), 'settings')} onConverse={onConverse} />,
+    );
+    const textarea = container.querySelector('textarea[data-converse-input="true"]') as HTMLTextAreaElement;
+    setTextareaValue(textarea, '把提示词改得更口语化');
+    clickButton(container, '发送');
+    expect(onConverse).toHaveBeenCalledWith('把提示词改得更口语化', 'design');
+  });
+
+  it('allows switching to runtime and sends the runtime mode while a run is active', async () => {
+    const onConverse = vi.fn();
+    const activeRun: RunView = { ...runView(), status: 'running' };
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(lightStep(), 'settings')}
+        run={activeRun}
+        onConverse={onConverse}
+      />,
+    );
+    const runtime = buttonByText(container, '只改本次结果') as HTMLButtonElement;
+    expect(runtime.disabled).toBe(false);
+    clickButton(container, '只改本次结果');
+    const textarea = container.querySelector('textarea[data-converse-input="true"]') as HTMLTextAreaElement;
+    expect(textarea.placeholder).toBe('描述本次运行想怎么调整这一步…');
+    setTextareaValue(textarea, '这次只把语气调轻松');
+    clickButton(container, '发送');
+    expect(onConverse).toHaveBeenCalledWith('这次只把语气调轻松', 'runtime');
+  });
+});
+
+describe('artifact drawer failure state', () => {
+  it('shows the failure pill, plain-Chinese reason, both retry scopes and the settings shortcut', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'succeeded', attempt: 1 },
+      { nodeId: 'art-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(artifact())} run={failedRun} />,
+    );
+    expect(html).toContain('运行失败');
+    expect(html).toContain('连不上模型服务，请检查设置里的 Base URL 与网络');
+    expect(html).toContain('仅重试此步');
+    expect(html).toContain('重跑下游');
+    expect(html).toContain('去检查模型设置');
+    expect(html).toContain('data-artifact-failure="true"');
+  });
+
+  it('attributes a missing artifact error to the producing step', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+      { nodeId: 'art-1', state: 'failed', attempt: 1 },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(artifact())} run={failedRun} />,
+    );
+    expect(html).toContain('上游「小红书爆款图文改写」执行失败：连不上模型服务');
+  });
+
+  it('omits the model-settings shortcut for a business failure', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'succeeded', attempt: 1 },
+      {
+        nodeId: 'art-1',
+        state: 'failed',
+        attempt: 1,
+        error: 'cannot read output manifest: missing',
+      },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(artifact())} run={failedRun} />,
+    );
+    expect(html).toContain('这个节点没有产出约定的产物文件，请重跑一次');
+    expect(html).not.toContain('去检查模型设置');
+  });
+
+  it('invokes the retry and settings callbacks from the failure block', async () => {
+    const onRerun = vi.fn();
+    const onOpenSettings = vi.fn();
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'succeeded', attempt: 1 },
+      { nodeId: 'art-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+    ]);
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(artifact())}
+        run={failedRun}
+        onRerun={onRerun}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    clickButton(container, '仅重试此步');
+    clickButton(container, '重跑下游');
+    clickButton(container, '去检查模型设置');
+    expect(onRerun).toHaveBeenCalledWith('art-1', 'single');
+    expect(onRerun).toHaveBeenCalledWith('art-1', 'downstream');
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('step drawer failure state', () => {
+  it('offers both explicit retry scopes and the conditional settings shortcut', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+      { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(step())} run={failedRun} />,
+    );
+    expect(html).toContain('连不上模型服务，请检查设置里的 Base URL 与网络');
+    expect(html).toContain('仅重试此步');
+    expect(html).toContain('重跑下游');
+    expect(html).toContain('去检查模型设置');
+    expect(html).not.toContain('重试此步骤');
+  });
+
+  it('hides the settings shortcut when the step failed for a business reason', () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'node n1 timed out' },
+      { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+    ]);
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(step())} run={failedRun} />,
+    );
+    expect(html).toContain('这个节点运行超时，请重试');
+    expect(html).not.toContain('去检查模型设置');
   });
 });

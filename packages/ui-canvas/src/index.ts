@@ -142,7 +142,19 @@ export { useRunStream } from './useRunStream.js';
 export type { RunStreamOptions, RunStreamState } from './useRunStream.js';
 
 export { ApiRequestError } from './http-error.js';
-export { describeRunError } from './error-text.js';
+export { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
+
+export { deriveEdgeRuntimes } from './edge-runtime.js';
+export type { EdgeRunState, EdgeRuntimeView } from './edge-runtime.js';
+
+export { describeDiffDetail } from './diff-detail.js';
+export type {
+  DiffDetail,
+  DiffDetailCounts,
+  DiffDetailDiagnostic,
+  DiffDetailItem,
+  DiffDetailTone,
+} from './diff-detail.js';
 
 
 export { ArtifactCard } from './ArtifactCard.js';

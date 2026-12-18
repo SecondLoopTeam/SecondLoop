@@ -39,7 +39,7 @@ export const FOLDED_ARTIFACT_SIZE: NodeSize = { width: 276, height: 44 };
 
 const STEP_IDLE_HEIGHT = 68;
 const STEP_RUNNING_HEIGHT = 196;
-const STEP_FAILED_HEIGHT = 184;
+const STEP_FAILED_HEIGHT = 196;
 const STEP_BRANCH_HEIGHT = 168;
 /** One extra named-handle row, matching the 22px pill plus its 8px gap. */
 const BRANCH_ROW_HEIGHT = 30;
@@ -48,6 +48,10 @@ const ARTIFACT_TEXT_HEIGHT = 188;
 const ARTIFACT_MEDIA_HEIGHT = 252;
 /** A media artifact awaiting a decision also carries the decision bar. */
 const ARTIFACT_APPROVAL_MEDIA_HEIGHT = 300;
+/** The busy banner (spinner + 生成中…) drawn inside a running/queued artifact card. */
+const ARTIFACT_BUSY_EXTRA = 40;
+/** The error block plus the two compact recovery buttons and optional settings button. */
+const ARTIFACT_FAILED_EXTRA = 72;
 
 const MEDIA_BODY: ReadonlySet<MediaKind> = new Set<MediaKind>(['image', 'video']);
 
@@ -102,9 +106,16 @@ export function estimateNodeSize(node: GraphNode, runtime?: NodeSizeRuntime): No
         height: media ? ARTIFACT_APPROVAL_MEDIA_HEIGHT : ARTIFACT_TEXT_HEIGHT + 56,
       };
     }
+    const state = runtime?.state;
+    const extra =
+      state === 'running' || state === 'queued'
+        ? ARTIFACT_BUSY_EXTRA
+        : state === 'failed' || state === 'aborted'
+          ? ARTIFACT_FAILED_EXTRA
+          : 0;
     return {
       width: ARTIFACT_NODE_SIZE.width,
-      height: media ? ARTIFACT_MEDIA_HEIGHT : ARTIFACT_TEXT_HEIGHT,
+      height: (media ? ARTIFACT_MEDIA_HEIGHT : ARTIFACT_TEXT_HEIGHT) + extra,
     };
   }
 

@@ -13,17 +13,26 @@ import type {
   GraphMutation,
   MutateWorkbenchResponse,
   PendingApproval,
+  PreflightAction,
+  PreflightItem,
+  PreflightReport,
   ProviderRole,
   RunHistoryEntry,
   RunSummary,
   RunView,
   SettingsResponse,
   SkillSummary,
+  SourceAttachment,
   TypeDiagnostic,
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
-import { canRun, sourceInputAttachments, validateTypes } from '@secondloop/core';
+import {
+  evaluatePreflight,
+  sourceInputAttachments,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
 import {
   ApiRequestError,
   Canvas,
@@ -95,9 +104,13 @@ import {
 import type { SettingsDraft } from './shell/SettingsDialog.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
-import { DraftIsolationBanner } from './shell/DiffAndDraft.js';
-import { DiffPreviewPanel } from './shell/DiffAndDraft.js';
-import { LinkingRepairOverlay } from './shell/DiffAndDraft.js';
+import {
+  DraftIsolationBanner,
+  DiffPreviewPanel,
+  LinkingRepairOverlay,
+  PreviewPendingBanner,
+  PreviewingNotice,
+} from './shell/DiffAndDraft.js';
 import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
 import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
@@ -107,8 +120,9 @@ import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
-import { RunGateDialog } from './shell/RunGateDialog.js';
+import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
 import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
+import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
 import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
 import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
@@ -208,7 +222,14 @@ const BLACKBOARD_DEBOUNCE_MS = 600;
  */
 const POSITIONS_DEBOUNCE_MS = 500;
 
-type AgentReply = AgentMutateResponse;
+/**
+ * What the preview machine needs from an agent reply: the sentence to show above the diff and
+ * the conflicts the agent was not allowed to fix. The full `AgentMutateResponse` satisfies it,
+ * and so does the trimmed object the workflow-agent panel's proposal callback builds.
+ */
+type AgentReply = Pick<AgentMutateResponse, 'summary' | 'conflicts'> & {
+  mutations?: GraphMutation[];
+};
 
 export function App() {
   // The active workflow has to be part of the load call, not just of the mutations: a bare
@@ -253,11 +274,20 @@ export function App() {
    * cache with the old run's artifact.
    */
   const activeRunIdRef = useRef(selectedRunId);
+  /**
+   * The selected run, written synchronously alongside `activeRunIdRef`.
+   *
+   * A rerun switches the shell onto the run the server just created — but only if the
+   * operator has not picked another run while the request was in flight. Reading state in
+   * that async continuation would see the value from the render that started the click.
+   */
+  const selectedRunIdRef = useRef(selectedRunId);
   const previewSeqRef = useRef(0);
   const previewReqSeqRef = useRef<Record<string, number>>({});
   const runArtifactIdsRef = useRef<Record<string, string>>({});
   useEffect(() => {
     activeRunIdRef.current = selectedRunId;
+    selectedRunIdRef.current = selectedRunId;
     previewReqSeqRef.current = {};
     runArtifactIdsRef.current = {};
     dispatchPreviewCache({ type: 'runChanged' });
@@ -277,17 +307,25 @@ export function App() {
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   /**
-   * The pre-run gate.
+   * The pre-run check report, when something needs the operator's attention.
    *
-   * `blocked` and `warn` are different outcomes and must not share a dialog. A warning is
-   * the operator's call, so it offers "Run anyway" and sends `acknowledgeWarnings`. An
-   * `incompatible` connection is not a call: the plan treats it as a hard block, so offering
-   * the same button would invite a request the server will refuse — or worse, one it
-   * accepts and then runs against an input the step cannot read.
+   * A blocking item is not the operator's call — the dialog only points back at what to fix.
+   * Suggestions are theirs to skip, so the dialog offers "忽略提醒，仍然运行" and the
+   * acknowledgement travels with the start request.
    */
-  const [runGate, setRunGate] = useState<{ kind: 'blocked' | 'warn'; reasons: string[] } | null>(
-    null,
-  );
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  /**
+   * A one-shot request to bring a node or a set of edges into view. `nonce` makes the same
+   * target focus again when the operator clicks twice.
+   */
+  const [focusRequest, setFocusRequest] = useState<{
+    nodeId?: string;
+    edgeIds?: readonly string[];
+    nonce: number;
+  } | null>(null);
+  const focusNonceRef = useRef(0);
+  /** The last pending approval the top-bar badge focused, so the next click advances. */
+  const lastApprovalKeyRef = useRef<string | null>(null);
 
   /* ---- M1.6 shell state ---- */
 
@@ -347,6 +385,27 @@ export function App() {
   /** Which settings tab a caller asked for; cleared when the dialog closes. */
   const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'accounts' | undefined>(
     undefined,
+  );
+  /** A browser account for the settings dialog to locate on the 「账号连接」 tab. */
+  const [settingsFocusProfileKey, setSettingsFocusProfileKey] = useState<string | undefined>(
+    undefined,
+  );
+
+  /**
+   * Open the settings dialog, optionally on a given tab and account.
+   *
+   * One entry point for every caller — the top bar, the empty workbench, the node drawer's
+   * 「去检查模型设置」 and the pre-run check's 「去配模型 / 去登录」 — so a tab request can
+   * never be left behind by whichever button opened the dialog last.
+   */
+  const openSettings = useCallback(
+    (tab?: 'models' | 'accounts', focusProfileKey?: string) => {
+      if (tab === 'accounts') setSettingsInitialTab('accounts');
+      else setSettingsInitialTab(tab);
+      setSettingsFocusProfileKey(focusProfileKey);
+      setSettingsOpen(true);
+    },
+    [],
   );
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -442,6 +501,18 @@ export function App() {
       canRedo: workbench.canRedo,
     });
   }, [workbench.loading, workbench.loadedRevision, workbench.canUndo, workbench.canRedo]);
+
+  /**
+   * Let an undone diff fade out on its own.
+   *
+   * Applying already clears the highlight in the reducer; undo keeps `lastDiff` so the
+   * operator can see what came back, and this is what stops it lingering forever.
+   */
+  useEffect(() => {
+    if (preview.lastDiff === null) return;
+    const timer = setTimeout(() => dispatch({ type: 'dismissDiff' }), 1200);
+    return () => clearTimeout(timer);
+  }, [preview.lastDiff]);
 
   useEffect(() => {
     let active = true;
@@ -778,6 +849,7 @@ export function App() {
           diagnostics: result.diagnostics,
           issues: result.issues,
           label,
+          ...(result.graphIssues === undefined ? {} : { graphIssues: result.graphIssues }),
           ...(reply === undefined ? {} : { summary: reply.summary }),
           conflicts: reply?.conflicts ?? [],
         };
@@ -997,6 +1069,14 @@ export function App() {
     setFitViewKey((value) => value + 1);
   }, [graph]);
 
+  /**
+   * Start a run, after the pre-run check.
+   *
+   * Clicking 运行 is what triggers the check: when everything passes the run starts straight
+   * away without a dialog, and only blocks or reminders interrupt. The skill list is
+   * re-read on every click so a skill that changed on disk is judged on its current state
+   * rather than whatever was loaded at mount.
+   */
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
       if (graph === null) return;
@@ -1006,41 +1086,109 @@ export function App() {
       // arrives after a fast run has already finished and re-enabled the button.
       if (startingRef.current) return;
       if (Date.now() - lastStartAtRef.current < 1500) return;
-      const gate = canRun(graph);
-      // Only `incompatible` blocks. A warning is the operator's call, so it becomes a
-      // confirmation instead of a refusal — otherwise the acknowledge path is unreachable.
-      if (!gate.ok) {
-        setRunGate({ kind: 'blocked', reasons: gate.reasons });
-        return;
-      }
-      const warnings = validateTypes(graph)
-        .filter((diagnostic) => diagnostic.state === 'warning')
-        .map((diagnostic) => diagnostic.message);
-      if (warnings.length > 0 && !acknowledgeWarnings) {
-        setRunGate({ kind: 'warn', reasons: warnings });
-        return;
-      }
-
+      // Held for the whole check too, not just the start: two clicks arriving while the
+      // skill refresh is in flight would otherwise both pass the guard above and start two
+      // runs, since `starting` only flips after the check returns.
       startingRef.current = true;
-      lastStartAtRef.current = Date.now();
-      setStarting(true);
-      setShellError(null);
       try {
-        const started = await startRun({
-          ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        let latestSkills = skills;
+        let skillsUnavailable = false;
+        try {
+          latestSkills = await listSkills();
+          setSkills(latestSkills);
+          setSkillsError(null);
+        } catch (cause) {
+          skillsUnavailable = true;
+          setSkillsError(messageOf(cause));
+        }
+        const report = evaluatePreflight({
+          graph,
+          settings,
+          skills: latestSkills,
+          skillsUnavailable,
+          browserProfiles,
         });
-        setSelectedRunId(started.runId);
-        setRuns((await listRuns()).runs);
-        setRunGate(null);
-      } catch (cause) {
-        reportError(cause);
+        if (report.blocks.length > 0) {
+          setPreflight(report);
+          return;
+        }
+        if (report.suggestions.length > 0 && !acknowledgeWarnings) {
+          setPreflight(report);
+          return;
+        }
+
+        lastStartAtRef.current = Date.now();
+        setStarting(true);
+        setShellError(null);
+        try {
+          const started = await startRun({
+            ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          setPreflight(null);
+          setSelectedRunId(started.runId);
+          const graphId = activeGraphIdRef.current;
+          setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+        } catch (cause) {
+          reportError(cause);
+        } finally {
+          setStarting(false);
+        }
       } finally {
         startingRef.current = false;
-        setStarting(false);
       }
     },
-    [graph, reportError],
+    [browserProfiles, graph, reportError, settings, skills],
+  );
+
+  /** Run the action a pre-flight item offers: locate on canvas, open settings, or retry skills. */
+  const handlePreflightAction = useCallback(
+    (_item: PreflightItem, action: PreflightAction) => {
+      if (action.kind === 'focus') {
+        setPreflight(null);
+        focusNonceRef.current += 1;
+        setFocusRequest({
+          ...(action.nodeId === undefined ? {} : { nodeId: action.nodeId }),
+          edgeIds: action.edgeIds,
+          nonce: focusNonceRef.current,
+        });
+        return;
+      }
+      if (action.kind === 'open-models') {
+        setPreflight(null);
+        openSettings('models');
+        return;
+      }
+      if (action.kind === 'open-accounts') {
+        setPreflight(null);
+        openSettings('accounts', action.profileKey);
+        return;
+      }
+      // `retry-skills`: re-read the list and judge the draft again. A clean report closes
+      // the dialog; anything still outstanding stays on screen.
+      void (async () => {
+        if (graph === null) return;
+        let latestSkills = skills;
+        let skillsUnavailable = false;
+        try {
+          latestSkills = await listSkills();
+          setSkills(latestSkills);
+          setSkillsError(null);
+        } catch (cause) {
+          skillsUnavailable = true;
+          setSkillsError(messageOf(cause));
+        }
+        const next = evaluatePreflight({
+          graph,
+          settings,
+          skills: latestSkills,
+          skillsUnavailable,
+          browserProfiles,
+        });
+        setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
+      })();
+    },
+    [browserProfiles, graph, openSettings, settings, skills],
   );
 
   /**
@@ -1295,8 +1443,20 @@ export function App() {
   const handleRerun = useCallback(
     async (nodeId: string, scope: 'single' | 'downstream') => {
       if (runId === null) return;
+      const sourceRunId = runId;
       try {
-        await rerunNode(runId, nodeId, { scope });
+        const result = await rerunNode(sourceRunId, nodeId, { scope });
+        if (result.runId === undefined || result.runId === '') return;
+        // A rerun creates a fresh run record. Follow it — but only if the operator has not
+        // picked another run in the meantime, and without dropping the node selection so the
+        // drawer keeps describing the step they just retried.
+        if (selectedRunIdRef.current !== sourceRunId) return;
+        setSelectedRunId(result.runId);
+        const graphId = activeGraphIdRef.current;
+        const page = await listRuns(graphId === null ? undefined : { graphId });
+        setRuns(page.runs);
+        setRunHistory(page.runs);
+        setRunCursor(page.nextCursor ?? null);
       } catch (cause) {
         reportError(cause);
       }
@@ -1436,13 +1596,15 @@ export function App() {
 
   /** Ask the agent for a starting graph, then land on it. */
   const handleCreateFromPrompt = useCallback(
-    async (instruction: string) => {
+    async (instruction: string, attachments?: SourceAttachment[]) => {
       setBootstrapping(true);
+      setShellError(null);
       try {
         const created = await createWorkflow({
           name: instruction.slice(0, 24),
           seed: 'agent',
           instruction,
+          ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
         });
         await refreshWorkflows();
         chooseGraphId(created.workflow.graphId);
@@ -1831,13 +1993,30 @@ export function App() {
   }, [runId]);
 
   const focusNextApproval = useCallback(() => {
-    const next = pendingApprovals[0];
-    if (next === undefined) return;
+    // Cycle through the pending list: the badge is a tour, not a jump back to the first item.
+    const next = nextApprovalTarget(pendingApprovals, lastApprovalKeyRef.current);
+    if (next === null) return;
+    lastApprovalKeyRef.current = approvalKey(next);
     if (next.runId !== selectedRunId) setSelectedRunId(next.runId);
     setSelectedNodeId(next.artifactNodeId);
     // A browser-login checkpoint is answered by the drawer, not the review modal.
     if (next.checkpointKind === 'browser_login') setLoginDrawer(next);
-  }, [pendingApprovals, selectedRunId]);
+    // The drawer and the agent panel share the right edge; keep only the drawer.
+    setAgentPanelOpen(false);
+    // The card the drawer describes is the artifact node; a decision checkpoint that has no
+    // artifact card yet falls back to the step that is waiting on it.
+    const targetNodeId =
+      graph !== null && graph.nodes.some((node) => node.id === next.artifactNodeId)
+        ? next.artifactNodeId
+        : next.nodeId;
+    focusNonceRef.current += 1;
+    setFocusRequest({ nodeId: targetNodeId, nonce: focusNonceRef.current });
+  }, [graph, pendingApprovals, selectedRunId]);
+
+  // Once nothing is pending the cycle starts over from the first item next time.
+  useEffect(() => {
+    if (pendingApprovals.length === 0) lastApprovalKeyRef.current = null;
+  }, [pendingApprovals.length]);
 
   /** Open the login drawer for a step card that shows the "需要登录验证" prompt. */
   /**
@@ -1853,7 +2032,14 @@ export function App() {
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
     setSettingsInitialTab(undefined);
-  }, []);
+    setSettingsFocusProfileKey(undefined);
+    // Best-effort refresh: the pre-run check reads these two, and a credential or account
+    // saved in the dialog must be visible to the next click on 运行 without a page reload.
+    void getSettings()
+      .then((next) => setSettings(next))
+      .catch(() => undefined);
+    void reloadBrowserProfiles();
+  }, [reloadBrowserProfiles]);
 
   const closeLoginDrawer = useCallback(() => {
     setLoginDrawer(null);
@@ -2034,7 +2220,13 @@ export function App() {
           return;
         }
         if (reply.mutations.length > 0) {
-          await propose(reply.mutations, `${mode} agent edit`, reply);
+          const label =
+            scope.kind === 'graph'
+              ? '调整工作流'
+              : mode === 'runtime'
+                ? '只改本次结果'
+                : '修改流程模板';
+          await propose(reply.mutations, label, reply);
         } else {
           // The agent answered with an explanation rather than a change (e.g. "nothing to
           // fix"). Surface it so the turn does not look like it did nothing.
@@ -2117,6 +2309,27 @@ export function App() {
     () => diagnostics.filter((entry) => entry.state === 'warning'),
     [diagnostics],
   );
+  /**
+   * The edges the pre-run check is blocking on, derived live from the draft.
+   *
+   * Two sources, because structure and content are validated separately: `validateTypes`
+   * flags an incompatible connection, while `validateGraph` flags structural breakage such
+   * as an unknown slot or a wrong direction. Both carry the offending edge id, so merging
+   * them means 「画布定位」 actually pulses the line the operator must fix. Derived rather
+   * than stored: fixing the connection changes the graph and the highlight clears by
+   * itself, and nothing about it can block an edit.
+   */
+  const blockedEdgeIds = useMemo(() => {
+    if (graph === null) return [];
+    const ids = new Set<string>();
+    for (const entry of errors) {
+      if (entry.edgeId !== null) ids.add(entry.edgeId);
+    }
+    for (const issue of validateGraph(graph)) {
+      if (issue.edgeId !== undefined) ids.add(issue.edgeId);
+    }
+    return Array.from(ids);
+  }, [errors, graph]);
 
   /**
    * The broken edge the warning overlay is describing.
@@ -2261,9 +2474,17 @@ export function App() {
     value === null ? '未运行' : formatRunLabel(value, RUN_STATUS_LABELS);
 
   const busy = preview.status !== 'idle';
-  // Only type-incompatible errors disable the button; structural blocks go through
-  // `RunGateDialog` so the operator can read the reason and act on it.
-  const runAllowed = graph !== null && errors.length === 0;
+  /*
+   * The in-flight run, if any: the newest queued/running/waiting run. The unapplied-preview
+   * banner offers a shortcut back to it because a draft edit never touches a frozen run.
+   */
+  const activeRun =
+    runs.find(
+      (entry) =>
+        entry.status === 'queued' ||
+        entry.status === 'running' ||
+        entry.status === 'waiting_approval',
+    ) ?? null;
 
   return (
     // `relative` is load-bearing: the step drawer and the trace panel anchor to this box,
@@ -2288,7 +2509,7 @@ export function App() {
         pendingApprovals={pendingApprovals.filter((entry) => entry.checkpointKind !== 'browser_login').length}
         pendingLogins={pendingApprovals.filter((entry) => entry.checkpointKind === 'browser_login').length}
         deliverableCount={deliverables.length}
-        canRun={runAllowed}
+        canRun={graph !== null}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
         onOpenWorkflowMenu={() => {
@@ -2311,8 +2532,26 @@ export function App() {
         canRedo={preview.canRedo}
         onOpenDeliverables={() => setDeliverablesOpen(true)}
         onToggleTheme={theme.toggle}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings()}
       />
+
+      {preview.preview === null ? null : (
+        <PreviewPendingBanner
+          {...(activeRun !== null && activeRun.runId === selectedRunId && run !== null
+            ? { activeRunLabel: runLabel(run) }
+            : {})}
+          {...(activeRun === null
+            ? {}
+            : {
+                onReturnToActiveRun: () => {
+                  setSelectedRunId(activeRun.runId);
+                  setSelectedNodeId(null);
+                  setDrawerTab(null);
+                  setAgentPanelOpen(false);
+                },
+              })}
+        />
+      )}
 
       <DraftIsolationBanner
         frozenRevision={run?.graphVersion ?? 0}
@@ -2415,30 +2654,33 @@ export function App() {
             </div>
           ) : null}
 
-          {isBlankGraph ? (
-            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center p-space-lg">
-              <div className="pointer-events-auto w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg text-center floating-shadow">
-                <p className="font-title-md text-title-md text-text-primary">这张工作流还没有节点</p>
-                <p className="mt-space-xs font-body-sm text-body-sm text-text-secondary">
-                  先放一个入口节点，再把它连到后面的步骤。
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void handleAddStarterNode()}
-                  className="mt-space-md h-9 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
-                >
-                  添加入口节点
-                </button>
-                {shellError === null ? null : (
-                  <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
-                    {shellError}
-                  </p>
-                )}
-              </div>
-            </div>
+          {/* The check is a real server round trip; an idle canvas would read as "nothing
+              happened", so the notice shows the moment the request leaves — from the bottom
+              agent panel or from the node drawer alike. */}
+          {preview.status === 'previewing' ? (
+            <PreviewingNotice className="pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2" />
           ) : null}
 
-          <>
+          {isBlankGraph ? (
+            <EmptyWorkbench
+              onCreateFromPrompt={(instruction, attachments) =>
+                void handleCreateFromPrompt(instruction, attachments)
+              }
+              onStartBlank={() => void handleAddStarterNode()}
+              onOpenSettings={() => openSettings()}
+              templates={workflowTemplates}
+              onCreateFromTemplate={(templateId, name) =>
+                void handleCreateFromTemplate(templateId, name)
+              }
+              busy={bootstrapping}
+              blocked={!(settings?.ready.agent ?? false)}
+              error={shellError}
+              settings={settings}
+              skills={skills}
+              skillsUnavailable={skillsError !== null}
+            />
+          ) : (
+            <>
               <Canvas
                 fitViewKey={fitViewKey}
                 graph={graph}
@@ -2490,6 +2732,9 @@ export function App() {
                 onLoadPreview={handleLoadPreview}
                 onNodeSizesChange={handleNodeSizesChange}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
+                onOpenSettings={() => openSettings('models')}
+                blockedEdgeIds={blockedEdgeIds}
+                focusRequest={focusRequest ?? undefined}
                 onError={(error) => {
                   // React Flow reports a zero-sized parent once on the first paint, before
                   // the flex container has been measured; the graph renders a frame later.
@@ -2528,10 +2773,20 @@ export function App() {
                 onTidy={() => void handleTidy()}
               />
             </>
+          )}
 
           {preview.preview === null ? null : (
             <DiffPreviewPanel
               label={preview.preview.label}
+              // The scope tag is only shown for an AI proposal, whose label is already a
+              // plain-Chinese phrase. A manual edit's label ("connect step-<uuid> → …")
+              // must not leak onto the sheet.
+              scopeLabel={preview.preview.summary === undefined ? undefined : preview.preview.label}
+              graph={graph}
+              summary={preview.preview.summary}
+              issues={preview.preview.issues}
+              graphIssues={preview.preview.graphIssues}
+              conflicts={preview.preview.conflicts}
               diff={preview.preview.diff}
               diagnostics={preview.preview.diagnostics}
               busy={busy}
@@ -2562,10 +2817,16 @@ export function App() {
           }}
           onClose={() => setAgentPanelOpen(false)}
           settingsReady={settings?.ready.agent ?? false}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings()}
           busyCanvas={preview.status !== 'idle'}
           hasOpenPreview={preview.preview !== null}
-          onPreviewProposal={(mutations, summary) => void propose(mutations, summary)}
+          onPreviewProposal={(mutations, summary, conflicts) =>
+            void propose(mutations, '调整工作流', {
+              mutations,
+              summary,
+              conflicts: conflicts ?? [],
+            })
+          }
           onApplyProposal={applyProposalDirect}
           seedInstruction={agentSeed?.text}
           seedNonce={agentSeed?.nonce}
@@ -2596,6 +2857,7 @@ export function App() {
               setAgentPanelOpen(false);
             }}
             onPropose={(mutations, label) => void propose(mutations, label)}
+            onOpenSettings={() => openSettings('models')}
             onConverse={(instruction, mode) => {
               const nodeId = selectedNode.id;
               void submitAgent(
@@ -2610,8 +2872,7 @@ export function App() {
             onOpenLogin={openLoginForNode}
             onCreateProfile={() => {
               // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
-              setSettingsInitialTab('accounts');
-              setSettingsOpen(true);
+              openSettings('accounts');
             }}
             onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
             onSteer={(nodeId, instruction) =>
@@ -2644,6 +2905,9 @@ export function App() {
           browserProfiles={browserProfiles}
           onReloadBrowserProfiles={reloadBrowserProfiles}
           {...(settingsInitialTab === undefined ? {} : { initialTab: settingsInitialTab })}
+          {...(settingsFocusProfileKey === undefined
+            ? {}
+            : { focusProfileKey: settingsFocusProfileKey })}
         />
       ) : null}
 
@@ -2736,16 +3000,13 @@ export function App() {
         />
       ) : null}
 
-      {runGate === null ? null : (
-        <RunGateDialog
-          gate={runGate}
+      {preflight === null ? null : (
+        <RunPreflightDialog
+          report={preflight}
           starting={starting}
+          onClose={() => setPreflight(null)}
           onRunAnyway={() => void handleStartRun(true)}
-          onShowOnCanvas={() => {
-            setRunGate(null);
-            setSelectedNodeId(graph.nodes[0]?.id ?? null);
-          }}
-          onCancel={() => setRunGate(null)}
+          onAction={handlePreflightAction}
         />
       )}
     </main>

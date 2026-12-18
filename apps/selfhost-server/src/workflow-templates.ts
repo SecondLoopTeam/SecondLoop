@@ -1,4 +1,5 @@
 import type { GraphIR, SkillSummary, WorkflowTemplate } from '@secondloop/core';
+import { isStepNode, requiredRolesForGraph, skillDeclaresBrowserTools } from '@secondloop/core';
 
 /**
  * The starter templates an empty workspace can be created from.
@@ -53,12 +54,29 @@ function entryArtifact(id: string): GraphIR['nodes'][number] {
 /** The template list, without graphs — cheap enough to return on every empty-workspace paint. */
 export function listTemplates(skills: readonly SkillSummary[]): WorkflowTemplate[] {
   const available = new Set(skills.map((skill) => skill.name));
-  return SPECS.filter((spec) => spec.skills.every((id) => available.has(id))).map((spec) => ({
-    id: spec.id,
-    name: spec.name,
-    description: spec.description,
-    skills: [...spec.skills],
-  }));
+  const byName = new Map(skills.map((skill) => [skill.name, skill]));
+  return SPECS.filter((spec) => spec.skills.every((id) => available.has(id))).map((spec) => {
+    const graph = buildTemplateGraph(spec.id, `template-${spec.id}`, skills);
+    const browser = graph.nodes.some((node) => {
+      if (!isStepNode(node) || node.kind !== 'skill') return false;
+      const skillId = node.skillRef?.skillId;
+      const skill = skillId === undefined ? undefined : byName.get(skillId);
+      return skill !== undefined && skillDeclaresBrowserTools(skill.allowedTools);
+    });
+    return {
+      id: spec.id,
+      name: spec.name,
+      description: spec.description,
+      skills: [...spec.skills],
+      stepCount: graph.nodes.filter(isStepNode).length,
+      artifactCount: graph.nodes.filter((node) => node.nodeType === 'artifact').length,
+      requirements: {
+        roles: requiredRolesForGraph(graph, skills),
+        browser,
+        skills: [...spec.skills],
+      },
+    };
+  });
 }
 
 /**
@@ -69,7 +87,7 @@ export function listTemplates(skills: readonly SkillSummary[]): WorkflowTemplate
  *
  * The first skill gets an entry artifact on its first declared input; each later skill is
  * fed from the previous skill's first output. That is a chain, not a general graph solver —
- * these three templates are all linear, and a linear chain is what an empty-workspace
+ * these templates are all linear, and a linear chain is what an empty-workspace
  * starter should be. A skill declaring no inputs (`xhs-note-writer`) simply starts the
  * chain without an entry artifact in front of it.
  */

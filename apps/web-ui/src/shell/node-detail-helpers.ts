@@ -4,10 +4,12 @@ import type {
   GraphIR,
   GraphNode,
   LightTransformOp,
+  RunView,
   SkillSummary,
   SourceAttachment,
   StepNode,
 } from '@secondloop/core';
+import { describeRunError, errorLooksLikeModelConfig } from '@secondloop/ui-canvas';
 
 /** The subset of a usage report the drawer prints; both the run view and a stream carry it. */
 export interface UsageLike {
@@ -311,10 +313,18 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       case 'checkpoint_waiting': {
         const login = payload['checkpointKind'] === 'browser_login';
         const reason = readString(payload, ['reason']);
+        // A raw enum reason would leak an English token into the timeline; only a reason
+        // that already reads as Chinese is shown verbatim.
+        const detail =
+          reason === undefined
+            ? undefined
+            : /[\u4e00-\u9fff]/u.test(reason)
+              ? reason
+              : '需要人工处理，请按提示完成确认';
         entries.push({
           seq: event.seq,
           title: login ? '等待人工登录' : '等待人工确认',
-          ...(reason === undefined ? {} : { detail: reason }),
+          ...(detail === undefined ? {} : { detail }),
           tone: 'wait',
         });
         break;
@@ -336,7 +346,7 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         entries.push({
           seq: event.seq,
           title: '执行失败',
-          ...(reason === undefined ? {} : { detail: reason }),
+          ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
           tone: 'error',
         });
         break;
@@ -357,6 +367,66 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
     }
   }
   return entries;
+}
+
+/* ------------------------------------------------------------------ *
+ * Artifact failure attribution
+ * ------------------------------------------------------------------ */
+
+export interface ArtifactFailure {
+  message: string;
+  modelConfig: boolean;
+  rawError?: string;
+}
+
+/**
+ * Why an artifact did not come out, in plain Chinese.
+ *
+ * An artifact's own run node carries the error when the save step failed, but a failed
+ * producer step often leaves the artifact with no error of its own. Walking back along the
+ * producing edge names that step so the drawer says which step actually broke, and keeps
+ * the model-settings shortcut tied to the real raw error rather than to the sentence.
+ */
+export function artifactFailureMessage(
+  graph: GraphIR,
+  nodeId: string,
+  run: RunView | null,
+): ArtifactFailure | null {
+  if (run === null) return null;
+  const runNode = run.nodes.find((entry) => entry.nodeId === nodeId);
+  const directError = runNode?.error?.trim();
+  const hasDirectError = directError !== undefined && directError !== '';
+  if (runNode?.state !== 'failed' && !hasDirectError) return null;
+
+  let rawError: string | undefined = hasDirectError ? directError : undefined;
+  let message: string;
+
+  if (rawError !== undefined) {
+    message = describeRunError(rawError);
+  } else {
+    const producingEdge = graph.edges.find(
+      (edge) => edge.direction === 'step_to_artifact' && edge.target === nodeId,
+    );
+    const producer =
+      producingEdge === undefined
+        ? undefined
+        : graph.nodes.find((node) => node.id === producingEdge.source);
+    const producerRunNode =
+      producer === undefined ? undefined : run.nodes.find((entry) => entry.nodeId === producer.id);
+    const producerError = producerRunNode?.error?.trim();
+    if (producer !== undefined && producerError !== undefined && producerError !== '') {
+      rawError = producerError;
+      message = `上游「${producer.label}」执行失败：${describeRunError(producerError)}`;
+    } else {
+      message = '这个产物没有运行成功，请重试';
+    }
+  }
+
+  return {
+    message,
+    modelConfig: rawError === undefined ? false : errorLooksLikeModelConfig(rawError),
+    ...(rawError === undefined ? {} : { rawError }),
+  };
 }
 
 /* ------------------------------------------------------------------ *

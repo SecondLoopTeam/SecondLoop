@@ -143,7 +143,8 @@ export async function mutateDraft(
 
   const diagnostics = validateTypes(applied.graph);
   const run = canRun(applied.graph);
-  const issues = validateGraph(applied.graph).map((issue) => issue.message);
+  const graphIssues = validateGraph(applied.graph);
+  const issues = graphIssues.map((issue) => issue.message);
 
   if (params.dryRun === true) {
     return {
@@ -152,6 +153,7 @@ export async function mutateDraft(
       diff: applied.diff,
       diagnostics,
       issues,
+      graphIssues,
       canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
       // A preview is not an edit, so the redo cursor cannot have moved: reporting the
       // stored value keeps the button's state honest without a second round trip.
@@ -187,6 +189,7 @@ export async function mutateDraft(
     diff: applied.diff,
     diagnostics,
     issues,
+    graphIssues,
     canUndo: saved.canUndo,
     // A new edit deletes everything past the cursor, so this is false unless the batch
     // itself was a no-op save.

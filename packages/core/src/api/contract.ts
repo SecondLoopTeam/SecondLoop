@@ -13,6 +13,7 @@ import type {
   UsageReport,
 } from '../contracts/graph.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
+import type { GraphIssue } from '../graph/topology.js';
 
 /**
  * The HTTP surface the workbench and the control plane agree on.
@@ -202,6 +203,8 @@ export interface MutateWorkbenchResponse {
   diagnostics: TypeDiagnostic[];
   /** Structural problems that would block a run. Empty for a clean batch. */
   issues: string[];
+  /** Structured form of `issues`, so the client can render plain Chinese instead of raw messages. */
+  graphIssues?: GraphIssue[];
   canUndo: boolean;
   canRedo: boolean;
 }
@@ -290,6 +293,12 @@ export interface StartRunRequest {
 }
 
 export interface StartRunResponse {
+  runId: string;
+  status: RunView['status'];
+}
+
+/** The new run a single-node rerun started. */
+export interface RerunNodeResponse {
   runId: string;
   status: RunView['status'];
 }
@@ -500,6 +509,12 @@ export interface WorkflowTemplate {
   description: string;
   /** The `skills/` directory names this template chains, in order. */
   skills: string[];
+  /** How many processing steps the template graph contains. */
+  stepCount: number;
+  /** How many artifact nodes the template graph contains. */
+  artifactCount: number;
+  /** What the template depends on, so the card can show live readiness badges. */
+  requirements: { roles: ProviderRole[]; browser: boolean; skills: string[] };
 }
 
 export interface ListWorkflowTemplatesResponse {
@@ -517,6 +532,11 @@ export interface CreateWorkflowRequest {
   instruction?: string;
   /** Which `GET /api/workflow-templates` entry to instantiate, when `seed: 'template'`. */
   templateId?: string;
+  /**
+   * Reference material for a one-sentence generated workflow. Only takes effect for
+   * `seed: 'agent'`; the server folds these into the blackboard `assetUris`.
+   */
+  attachments?: SourceAttachment[];
 }
 
 export interface CreateWorkflowResponse {

@@ -71,6 +71,21 @@
   /* The remote-browser canvas behind a live-view iframe: a fixed near-black in both themes
      so the embedded page's own chrome reads against it. */
   --sl-live-view-bg: #0b0f14;
+  --sl-edge-success: #006e2d;
+  --sl-edge-running: #2563eb;
+  --sl-edge-failed: #ba1a1a;
+  --sl-edge-muted: #7b8596;
+  --sl-edge-added: #006e2d;
+  --sl-edge-modified: #a65900;
+  --sl-edge-removed: #ba1a1a;
+  /* The edge data pill: 17.16:1 ink on its own surface, pinned for AA in both themes. */
+  --sl-pill-bg: #ffffff;
+  --sl-pill-border: #c3c6d7;
+  --sl-pill-ink: #131b2e;
+  /* A pruned/skipped card keeps a solid, high-contrast ground instead of card-wide opacity. */
+  --sl-card-pruned-bg: #eef1f7;
+  --sl-card-pruned-border: #cbd5e1;
+  --sl-card-pruned-ink: #3d4658;
   color-scheme: light;
 }
 
@@ -114,6 +129,19 @@
   --sl-skip-ink: #94a3b8;
   --sl-focus-ring: #3b82f6;
   --sl-live-view-bg: #0b0f14;
+  --sl-edge-success: #22c55e;
+  --sl-edge-running: #60a5fa;
+  --sl-edge-failed: #f87171;
+  --sl-edge-muted: #7c8aa0;
+  --sl-edge-added: #22c55e;
+  --sl-edge-modified: #f59e0b;
+  --sl-edge-removed: #ef4444;
+  --sl-pill-bg: #1e293b;
+  --sl-pill-border: #334155;
+  --sl-pill-ink: #f1f5f9;
+  --sl-card-pruned-bg: #141b29;
+  --sl-card-pruned-border: #334155;
+  --sl-card-pruned-ink: #cbd5e1;
   color-scheme: dark;
 }
 
@@ -249,6 +277,19 @@
   --color-skip-ink: var(--sl-skip-ink);
   --color-focus-ring: var(--sl-focus-ring);
   --color-live-view-bg: var(--sl-live-view-bg);
+  --color-edge-success: var(--sl-edge-success);
+  --color-edge-running: var(--sl-edge-running);
+  --color-edge-failed: var(--sl-edge-failed);
+  --color-edge-muted: var(--sl-edge-muted);
+  --color-edge-added: var(--sl-edge-added);
+  --color-edge-modified: var(--sl-edge-modified);
+  --color-edge-removed: var(--sl-edge-removed);
+  --color-pill-bg: var(--sl-pill-bg);
+  --color-pill-border: var(--sl-pill-border);
+  --color-pill-ink: var(--sl-pill-ink);
+  --color-card-pruned-bg: var(--sl-card-pruned-bg);
+  --color-card-pruned-border: var(--sl-card-pruned-border);
+  --color-card-pruned-ink: var(--sl-card-pruned-ink);
 }
 
 /* The dot grid the canvas draws behind the cards, in both themes. */
