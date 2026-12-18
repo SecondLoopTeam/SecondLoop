@@ -46,21 +46,28 @@ function runView(): RunView {
     nodes: [
       {
         nodeId: 's-1',
+        nodeType: 'step',
         state: 'succeeded',
         attempt: 1,
         durationMs: 12_400,
+        fromCache: true,
         inputArtifactNodeIds: ['a-entry'],
       },
       {
         nodeId: 'a-entry',
+        nodeType: 'artifact',
         state: 'succeeded',
         attempt: 1,
         entrySourceInput: { value: '写一篇冷萃咖啡种草文案' },
       },
       {
         nodeId: 'a-out',
+        nodeType: 'artifact',
         state: 'succeeded',
         attempt: 1,
+        // The artifact repeats its step's duration and cache flag; the panel must not
+        // count either a second time. This is the exact shape `buildRunView` emits.
+        durationMs: 12_400,
         fromCache: true,
         producerStepId: 's-1',
         artifact: {
@@ -160,6 +167,18 @@ describe('RunDataPanel expanded', () => {
       row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
     expect(onFocusNode).toHaveBeenCalledWith('a-out');
+  });
+
+  it('counts only step nodes for total time and cache hits, and hides artifact durations', async () => {
+    const container = await mount(<RunDataPanel {...props()} />);
+    // Header: the step alone, not the artifact that repeats its 12.4 s / cache flag.
+    expect(container.textContent).toContain('总耗时 12.4 秒');
+    expect(container.textContent).toContain('缓存命中 1 处');
+    // The step row shows its duration; the artifact row does not print the same value twice.
+    const stepRow = container.querySelector('[data-run-node="s-1"]');
+    const artifactRow = container.querySelector('[data-run-node="a-out"]');
+    expect(stepRow?.textContent).toContain('12.4 秒');
+    expect(artifactRow?.textContent).not.toContain('12.4');
   });
 
   it('shows a Chinese guide when there is no run', async () => {

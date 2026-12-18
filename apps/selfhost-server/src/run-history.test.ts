@@ -148,46 +148,84 @@ describe('listRunHistory paging', () => {
  * would make two different runs answer to the same label.
  */
 describe('listRunHistory runNumber', () => {
-  function row(id: string): Record<string, unknown> {
+  function row(id: string, createdAt: string): Record<string, unknown> {
     return {
       id,
       graphId: 'graph-1',
       status: 'succeeded',
-      createdAt: new Date('2026-01-01T00:00:00Z'),
-      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      createdAt: new Date(createdAt),
+      updatedAt: new Date(createdAt),
       graphSnapshot: { graphId: 'graph-1', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] },
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
     };
   }
 
-  // The shared stub lives inside the paging describe; rebuild a minimal one here rather than
-  // sharing state between suites.
-  function depsFor(
-    rows: Array<Record<string, unknown>>,
-    total: number,
-  ): Dependencies {
-    const chain = {
-      from: () => chain,
-      where: () => chain,
-      orderBy: () => chain,
-      limit: () => chain,
-      offset: () => Promise.resolve(rows),
-      then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
+  // Five runs a second apart, so each has a distinct `createdAt`. `all` is the whole
+  // workflow regardless of any status filter; the caller passes only the page rows.
+  const all = [
+    row('r-1', '2026-01-01T00:00:01Z'),
+    row('r-2', '2026-01-01T00:00:02Z'),
+    row('r-3', '2026-01-01T00:00:03Z'),
+    row('r-4', '2026-01-01T00:00:04Z'),
+    row('r-5', '2026-01-01T00:00:05Z'),
+  ];
+
+  // The per-row count query is not executed as SQL; instead we read the `createdAt` Date it
+  // bound (the row whose ordinal is being computed) and count the full workflow's runs at or
+  // before it — exactly `count(createdAt <= row.createdAt)` with the status filter ignored.
+  function extractCutoff(condition: unknown): Date {
+    let found: Date | undefined;
+    const visit = (node: unknown): void => {
+      if (found !== undefined || node === null || typeof node !== 'object') return;
+      if (node instanceof Date) {
+        found = node;
+        return;
+      }
+      const chunks = (node as { queryChunks?: unknown[] }).queryChunks;
+      if (Array.isArray(chunks)) {
+        for (const chunk of chunks) visit(chunk);
+        return;
+      }
+      const value = (node as { value?: unknown }).value;
+      if (value instanceof Date) found = value;
     };
-    const countChain = {
-      from: () => countChain,
-      where: () => Promise.resolve([{ total }]),
+    visit(condition);
+    if (found === undefined) throw new Error('count condition bound no createdAt');
+    return found;
+  }
+
+  function depsFor(pageRows: Array<Record<string, unknown>>): Dependencies {
+    const pageChain = {
+      from: () => pageChain,
+      where: () => pageChain,
+      orderBy: () => pageChain,
+      limit: () => pageChain,
+      offset: () => Promise.resolve(pageRows),
+      then: (resolve: (value: unknown) => unknown) => Promise.resolve(pageRows).then(resolve),
+    };
+    const countChain = () => {
+      const chain = {
+        from: () => chain,
+        where: (condition: unknown) => {
+          const cutoff = extractCutoff(condition);
+          const total = all.filter(
+            (entry) => (entry.createdAt as Date).getTime() <= cutoff.getTime(),
+          ).length;
+          return Promise.resolve([{ total }]);
+        },
+      };
+      return chain;
     };
     return {
       config: { workspaceId: 'ws-1' },
-      db: { select: (fields?: unknown) => (fields === undefined ? chain : countChain) },
+      db: { select: (fields?: unknown) => (fields === undefined ? pageChain : countChain()) },
       eventBus: { replayAfterSeq: async () => [] },
     } as unknown as Dependencies;
   }
 
-  it('numbers the newest page from the total and counts down', async () => {
-    // Five runs total, newest first: r-5 (5) … r-1 (1). First page of two is r-5, r-4.
-    const response = await listRunHistory(depsFor([row('r-5'), row('r-4')], 5), {
+  it('numbers each run by its true position in the whole workflow', async () => {
+    // Newest page of two: r-5, r-4 → ordinals 5, 4.
+    const response = await listRunHistory(depsFor([all[4]!, all[3]!]), {
       graphId: 'graph-1',
       limit: '2',
     });
@@ -197,12 +235,25 @@ describe('listRunHistory runNumber', () => {
 
   it('keeps the ordinals continuous on a later page', async () => {
     // Second page (offset 2) holds r-3, r-2 → ordinals 3, 2.
-    const response = await listRunHistory(depsFor([row('r-3'), row('r-2')], 5), {
+    const response = await listRunHistory(depsFor([all[2]!, all[1]!]), {
       graphId: 'graph-1',
       cursor: '2',
       limit: '2',
     });
 
     expect(response.runs.map((entry) => entry.runNumber)).toEqual([3, 2]);
+  });
+
+  it('keeps each run’s true ordinal under a status filter', async () => {
+    // Only some runs match the filter, so this page is r-5, r-3. Their true positions are
+    // 5 and 3 — not the 5, 4 a total-based count-down produced by counting page position,
+    // because r-4 is missing from the filtered page but still part of the workflow.
+    const response = await listRunHistory(depsFor([all[4]!, all[2]!]), {
+      graphId: 'graph-1',
+      status: 'failed',
+      limit: '2',
+    });
+
+    expect(response.runs.map((entry) => entry.runNumber)).toEqual([5, 3]);
   });
 });

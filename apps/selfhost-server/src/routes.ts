@@ -1214,6 +1214,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 
     return {
       nodeId: node.id,
+      nodeType: node.nodeType,
       state: state as RunNodeState,
       attempt: attemptForNode,
       ...(usage === undefined ? {} : { usage }),

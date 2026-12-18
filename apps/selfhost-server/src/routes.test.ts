@@ -703,6 +703,7 @@ describe('GET /runs/:runId run-data derivations', () => {
   it('gives a step its upstream artifact ids and its own start time', async () => {
     const nodes = await fetchNodes();
     const step = nodes.get('step-1');
+    expect(step?.['nodeType']).toBe('step');
     expect(step?.['inputArtifactNodeIds']).toEqual(['entry']);
     expect(step?.['startedAt']).toBe(new Date(1000).toISOString());
     // No terminal event lands under the step id, so the executed duration comes from usage.
@@ -713,6 +714,7 @@ describe('GET /runs/:runId run-data derivations', () => {
   it('gives an artifact its producing step and its own elapsed time', async () => {
     const nodes = await fetchNodes();
     const artifact = nodes.get('art-1');
+    expect(artifact?.['nodeType']).toBe('artifact');
     expect(artifact?.['producerStepId']).toBe('step-1');
     expect(artifact?.['startedAt']).toBe(new Date(2000).toISOString());
     expect(artifact?.['finishedAt']).toBe(new Date(7000).toISOString());

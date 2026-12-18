@@ -59,30 +59,46 @@ describe('formatRunLabel', () => {
 });
 
 describe('totalRunDurationMs', () => {
-  it('sums each node’s elapsed time, preferring the view field then usage', () => {
+  it('sums each step’s elapsed time, preferring the view field then usage', () => {
     const run = {
       nodes: [
-        { nodeId: 'a', state: 'succeeded', attempt: 1, durationMs: 1200 },
-        { nodeId: 'b', state: 'succeeded', attempt: 1, usage: { durationMs: 800 } },
-        { nodeId: 'c', state: 'skipped', attempt: 1 },
+        { nodeId: 'a', nodeType: 'step', state: 'succeeded', attempt: 1, durationMs: 1200 },
+        { nodeId: 'b', nodeType: 'step', state: 'succeeded', attempt: 1, usage: { durationMs: 800 } },
+        { nodeId: 'c', nodeType: 'step', state: 'skipped', attempt: 1 },
       ],
     } as never;
     expect(totalRunDurationMs(run)).toBe(2000);
   });
 
+  it('ignores an artifact that repeats its step’s duration', () => {
+    // `buildRunView` stamps the same `durationMs` on the step and the artifact it fills;
+    // summing both doubled the run total (11.0 s of work reported as 22.0 s).
+    const run = {
+      nodes: [
+        { nodeId: 's1', nodeType: 'step', state: 'succeeded', attempt: 1, durationMs: 11_000 },
+        { nodeId: 'a1', nodeType: 'artifact', state: 'succeeded', attempt: 1, durationMs: 11_000 },
+      ],
+    } as never;
+    expect(totalRunDurationMs(run)).toBe(11_000);
+  });
+
   it('treats a node that reported nothing as zero rather than NaN', () => {
-    const run = { nodes: [{ nodeId: 'a', state: 'queued', attempt: 1 }] } as never;
+    const run = {
+      nodes: [{ nodeId: 'a', nodeType: 'step', state: 'queued', attempt: 1 }],
+    } as never;
     expect(totalRunDurationMs(run)).toBe(0);
   });
 });
 
 describe('cacheHitCount', () => {
-  it('counts only the nodes explicitly marked as served from cache', () => {
+  it('counts only step nodes explicitly marked as served from cache', () => {
     const run = {
       nodes: [
-        { nodeId: 'a', state: 'succeeded', attempt: 1, fromCache: true },
-        { nodeId: 'b', state: 'succeeded', attempt: 1, fromCache: false },
-        { nodeId: 'c', state: 'succeeded', attempt: 1 },
+        { nodeId: 'a', nodeType: 'step', state: 'succeeded', attempt: 1, fromCache: true },
+        { nodeId: 'b', nodeType: 'step', state: 'succeeded', attempt: 1, fromCache: false },
+        { nodeId: 'c', nodeType: 'step', state: 'succeeded', attempt: 1 },
+        // An artifact inherits `fromCache` from its step; counting it doubled the badge.
+        { nodeId: 'd', nodeType: 'artifact', state: 'succeeded', attempt: 1, fromCache: true },
       ],
     } as never;
     expect(cacheHitCount(run)).toBe(1);

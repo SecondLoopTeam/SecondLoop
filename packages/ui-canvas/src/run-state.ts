@@ -368,23 +368,25 @@ export function formatRunLabel(
 }
 
 /**
- * Total time a run spent, summed across its nodes.
+ * Total time a run spent, summed across its *step* nodes.
  *
  * Each node reports its own elapsed time — either as a top-level `durationMs` on the view
- * or inside its `usage`. A node that reported nothing adds zero rather than poisoning the
- * sum: the badge should under-count an unknown step, not turn into `NaN`.
+ * or inside its `usage`. Only steps are counted: a step and the artifact it produces carry
+ * the same `durationMs`, so summing every node double-counted each step's time. A node
+ * that reported nothing adds zero rather than poisoning the sum.
  */
 export function totalRunDurationMs(run: RunView): number {
   let total = 0;
   for (const node of run.nodes) {
+    if (node.nodeType !== 'step') continue;
     total += node.durationMs ?? node.usage?.durationMs ?? 0;
   }
   return total;
 }
 
-/** How many nodes were served from cache instead of recomputed. */
+/** How many *step* nodes were served from cache instead of recomputed. */
 export function cacheHitCount(run: RunView): number {
-  return run.nodes.filter((node) => node.fromCache === true).length;
+  return run.nodes.filter((node) => node.nodeType === 'step' && node.fromCache === true).length;
 }
 
 /**

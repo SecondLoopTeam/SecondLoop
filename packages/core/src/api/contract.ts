@@ -37,6 +37,11 @@ export type RunNodeState =
 export interface RunNodeView {
   /** The *artifact* node id for a produced artifact; the step id for a step event. */
   nodeId: string;
+  /**
+   * 节点类型，供面板区分步骤/产物，避免重复统计：一个步骤和它产出的产物会携带同一份
+   * `usage.durationMs`／`fromCache`，只有步骤应计入总耗时与缓存命中。
+   */
+  nodeType?: 'artifact' | 'step';
   state: RunNodeState;
   attempt: number;
   /** Present once the node produced (or reused) an artifact. */

@@ -1,4 +1,4 @@
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, lte } from 'drizzle-orm';
 import { approvals, runs } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
@@ -58,17 +58,6 @@ export async function listRunHistory(
     filters.push(eq(runs.status, params.status));
   }
 
-  // `runNumber` is 1-based within the whole workflow, oldest first, so it matches the
-  // ordinal `buildRunView` derives from its older siblings. That needs the total up front:
-  // the current page alone cannot say how far from the oldest its first row sits. The
-  // count ignores the status filter on purpose — an ordinal is about where a run sits in
-  // the workflow, not about which runs happen to match a filter this request applied.
-  const countRow = await deps.db
-    .select({ total: count() })
-    .from(runs)
-    .where(and(eq(runs.workspaceId, deps.config.workspaceId), eq(runs.graphId, params.graphId)));
-  const total = countRow[0]?.total ?? 0;
-
   // One extra row answers "is there another page" without a second count query.
   //
   // The offset is part of the query, not just of the cursor arithmetic: without it every
@@ -86,7 +75,7 @@ export async function listRunHistory(
   const hasMore = rows.length > limit;
 
   const entries: RunHistoryEntry[] = await Promise.all(
-    page.map(async (row, index) => {
+    page.map(async (row) => {
       const events = await deps.eventBus.replayAfterSeq(row.id, 0);
       const decided = await deps.db.select().from(approvals).where(eq(approvals.runId, row.id));
 
@@ -99,12 +88,26 @@ export async function listRunHistory(
       );
       for (const entry of decided) waiting.delete(`${entry.nodeId}#${entry.attempt}`);
 
+      // `runNumber` is the run's *real* ordinal within its whole workflow: how many runs
+      // were created at or before it (oldest = 1), matching `buildRunView`'s `olderSiblings`.
+      // Computing it per row rather than from a page-wide total keeps it correct under a
+      // status filter: the filter narrows which rows are on the page, not where each run
+      // sits in the workflow, so this count deliberately ignores it.
+      const olderSiblings = await deps.db
+        .select({ total: count() })
+        .from(runs)
+        .where(
+          and(
+            eq(runs.workspaceId, deps.config.workspaceId),
+            eq(runs.graphId, params.graphId),
+            lte(runs.createdAt, row.createdAt),
+          ),
+        );
+
       return {
         runId: row.id,
         graphId: row.graphId,
-        // Oldest run in the workflow is 1; the newest is `total`. The page is sorted
-        // newest-first, so `offset + index` counts from the newest end.
-        runNumber: total - (offset + index),
+        runNumber: olderSiblings[0]?.total ?? 0,
         status: row.status as RunSummary['status'],
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),

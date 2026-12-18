@@ -8,7 +8,7 @@ import type {
   SourceInput,
 } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
-import { artifactPreviewView, describeRunError } from '@secondloop/ui-canvas';
+import { artifactPreviewView, cacheHitCount, describeRunError, totalRunDurationMs } from '@secondloop/ui-canvas';
 import { getArtifactPreview } from '../api.js';
 import { Icon } from '../icons/Icon.js';
 import { formatDurationZh } from './node-detail-helpers.js';
@@ -355,11 +355,8 @@ export function RunDataPanel(props: RunDataPanelProps) {
     );
   }
 
-  const totalDurationMs = nodes.reduce(
-    (sum, node) => sum + (node.durationMs ?? node.usage?.durationMs ?? 0),
-    0,
-  );
-  const cacheCount = nodes.filter((node) => node.fromCache === true).length;
+  const totalDurationMs = run === null ? 0 : totalRunDurationMs(run);
+  const cacheCount = run === null ? 0 : cacheHitCount(run);
 
   const previewCopyText = (node: RunNodeView): string => {
     const artifact = node.artifact;
@@ -567,7 +564,12 @@ export function RunDataPanel(props: RunDataPanelProps) {
           >
             {nodes.map((node) => {
               const active = selected?.nodeId === node.nodeId;
-              const durationMs = node.durationMs ?? node.usage?.durationMs;
+              // Only a step carries a real elapsed time. The artifact it produced repeats the
+              // same value, so showing it there would read as a second identical duration.
+              const durationMs =
+                nodeKindOf(graph, node) === 'step'
+                  ? (node.durationMs ?? node.usage?.durationMs)
+                  : undefined;
               return (
                 <div
                   key={node.nodeId}
