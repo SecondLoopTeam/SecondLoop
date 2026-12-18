@@ -1,4 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import type { BlackboardSnapshot } from '@secondloop/core';
+import { computeBlackboardContentHash } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
@@ -11,19 +14,30 @@ import { createApiRoutes } from './routes.js';
  * workbench cannot open, and the list has to name the same fallback a request without a
  * `graphId` would resolve to.
  */
-function harness(rows: WorkflowRow[] = []) {
+const REPO_SKILLS = fileURLToPath(new URL('../../../skills', import.meta.url));
+
+function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}) {
   const store = [...rows];
-  const savedDrafts: Array<{ graphId: string; nodes: number }> = [];
+  const savedDrafts: Array<{ graphId: string; nodes: number; blackboard: BlackboardSnapshot }> = [];
+  const prompts: string[] = [];
 
   const deps = {
     config: {
       workspaceId: 'ws-test',
       signingSecret: 'secret',
-      skillsRoot: '/tmp/no-skills',
+      skillsRoot: options.skillsRoot ?? '/tmp/no-skills',
+      actorId: 'operator',
       llm: { baseUrl: '', apiKey: '', defaultModel: '' },
       imageModel: '',
     },
     auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+    llmGateway: {
+      invokeFastNode: async (params: { messages?: Array<{ content?: unknown }> }) => {
+        const content = params.messages?.[0]?.content;
+        prompts.push(typeof content === 'string' ? content : '');
+        return { outputText: '{"summary":"","mutations":[]}' };
+      },
+    },
     workflows: {
       async list() {
         return store;
@@ -53,8 +67,16 @@ function harness(rows: WorkflowRow[] = []) {
       },
     },
     workbench: {
-      async save(params: { graphId: string; graph: { nodes: unknown[] } }) {
-        savedDrafts.push({ graphId: params.graphId, nodes: params.graph.nodes.length });
+      async save(params: {
+        graphId: string;
+        graph: { nodes: unknown[] };
+        blackboard: BlackboardSnapshot;
+      }) {
+        savedDrafts.push({
+          graphId: params.graphId,
+          nodes: params.graph.nodes.length,
+          blackboard: params.blackboard,
+        });
         return { ok: true, revision: 1, canUndo: false, canRedo: false };
       },
     },
@@ -64,7 +86,7 @@ function harness(rows: WorkflowRow[] = []) {
     repository: { getActiveJobId: async () => null },
   } as unknown as Dependencies;
 
-  return { app: createApiRoutes(deps), store, savedDrafts };
+  return { app: createApiRoutes(deps), store, savedDrafts, prompts };
 }
 
 function row(graphId: string, name: string, updatedAt: Date): WorkflowRow {
@@ -135,6 +157,109 @@ describe('POST /workflows', () => {
     expect(response.status).toBe(201);
     const body = (await response.json()) as { workflow: { name: string } };
     expect(body.workflow.name).toBe('未命名工作流');
+  });
+
+  it('folds agent attachments into the saved blackboard and names them in the prompt', async () => {
+    const { app, savedDrafts, prompts } = harness();
+    const attachments = [
+      {
+        assetUri: 'sl://local/uploads/a/file1.png',
+        name: 'file1.png',
+        mimeType: 'image/png',
+        sizeBytes: 1200,
+      },
+      { assetUri: 'sl://local/uploads/b/file2.pdf' },
+      // Same display name later: the newer attachment wins, but the key keeps its position.
+      { assetUri: 'sl://local/uploads/c/file1.png', name: ' file1.png ' },
+      // Malformed entries are skipped rather than failing the whole creation.
+      { assetUri: '   ' },
+      'not-an-object',
+    ];
+
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '生成流程',
+        seed: 'agent',
+        instruction: '做一套冷萃咖啡图文',
+        attachments,
+      }),
+    );
+    expect(response.status).toBe(201);
+
+    const assetUris = {
+      'file1.png': 'sl://local/uploads/c/file1.png',
+      'file2.pdf': 'sl://local/uploads/b/file2.pdf',
+    };
+    expect(savedDrafts).toHaveLength(1);
+    expect(savedDrafts[0]?.blackboard.assetUris).toEqual(assetUris);
+    expect(savedDrafts[0]?.blackboard.contentHash).toBe(
+      computeBlackboardContentHash({}, assetUris),
+    );
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Instruction: 做一套冷萃咖啡图文');
+    expect(prompts[0]).toContain('参考素材：file1.png、file2.pdf');
+  });
+
+  it('leaves the agent path unchanged without attachments', async () => {
+    const { app, savedDrafts, prompts } = harness();
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '无附件流程',
+        seed: 'agent',
+        instruction: '写一条笔记',
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Instruction: 写一条笔记');
+    expect(prompts[0]).not.toContain('参考素材');
+  });
+
+  it('treats a non-array attachments field as empty', async () => {
+    const { app, savedDrafts, prompts } = harness();
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '异常附件',
+        seed: 'agent',
+        instruction: '写一条笔记',
+        attachments: 'not-an-array',
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
+    expect(prompts[0]).not.toContain('参考素材');
+  });
+
+  it('ignores attachments for a blank canvas', async () => {
+    const { app, savedDrafts, prompts } = harness();
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '空白流程',
+        seed: 'blank',
+        attachments: [{ assetUri: 'sl://local/uploads/a/file1.png', name: 'file1.png' }],
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
+    expect(prompts).toEqual([]);
+  });
+
+  it('ignores attachments for a template and keeps its sample blackboard', async () => {
+    const { app, savedDrafts, prompts } = harness([], { skillsRoot: REPO_SKILLS });
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '模板流程',
+        seed: 'template',
+        templateId: 'xhs-image-note',
+        attachments: [{ assetUri: 'sl://local/uploads/a/file1.png', name: 'file1.png' }],
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts[0]?.nodes).toBeGreaterThan(0);
+    expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
+    expect(savedDrafts[0]?.blackboard.entries.topic).toBeDefined();
+    expect(prompts).toEqual([]);
   });
 });
 
