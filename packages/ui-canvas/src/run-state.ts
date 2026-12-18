@@ -394,7 +394,7 @@ export function totalRunDurationMs(run: RunView): number {
  * faithful stand-in. Succeeded steps keep the reported value: a genuine 0 there is a
  * measurement, not a gap, and must not be overwritten with a guess.
  */
-function stepDurationMs(node: RunView['nodes'][number]): number {
+export function stepDurationMs(node: RunView['nodes'][number]): number {
   // Either source may carry a real value; only when *both* are absent or zero is there a
   // gap to fill. A zero `durationMs` with a non-zero `usage.durationMs` must keep the usage.
   const fromView = node.durationMs;

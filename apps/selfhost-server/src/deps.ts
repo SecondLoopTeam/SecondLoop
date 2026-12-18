@@ -293,18 +293,16 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     },
     onToolEvent: async (event) => {
       // Surface every browser tool call in the operator's execution log while the step runs.
-      // The interpreter is suspended inside the sandbox wait while its browser tools call
-      // back here, so append at max+1 exactly like the checkpoint publisher and the abort
-      // routes do; the resumed run-function reads a fresh max before it emits again, and
-      // `(runId, seq)` is the primary key, so a replayed publish is a no-op.
+      // The event bus owns seq allocation now (one monotonic counter per run), so this only
+      // has to describe the event: re-reading the log for `max(seq)+1` here used to race the
+      // interpreter and other writers and lose whichever event lost the `(runId, seq)` race.
+      // `seq: 0` is a placeholder the bus overwrites with the seq it assigns.
       try {
-        const priorEvents = await eventBus.replayAfterSeq(event.runId, 0);
-        const seq = priorEvents.reduce((max, existing) => Math.max(max, existing.seq), 0) + 1;
         await eventBus.publish(event.runId, {
           runId: event.runId,
           nodeId: event.nodeId,
           attempt: event.attempt,
-          seq,
+          seq: 0,
           ts: Date.now(),
           kind: event.phase === 'start' ? 'tool_start' : 'tool_end',
           payload: {

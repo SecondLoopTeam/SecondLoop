@@ -144,6 +144,7 @@ export {
   formatRunLabel,
   readUsage,
   runtimesFromRunView,
+  stepDurationMs,
   totalRunDurationMs,
   cacheHitCount,
 } from './run-state.js';
