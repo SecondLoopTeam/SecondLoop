@@ -307,8 +307,9 @@ export interface ArtifactEnvelope {
   sizeBytes: number;
   manifestUri?: string;
   previewMeta?: Record<string, unknown>;
-  /** `manual` marks an artifact a human edited or adopted instead of a step output. */
-  origin?: 'run' | 'manual';
+  /** `manual` marks an artifact a human edited or adopted instead of a step output;
+   * `human_relay` marks an artifact a human supplied in place of a failed step's output. */
+  origin?: 'run' | 'manual' | 'human_relay';
 }
 
 export interface ApprovalPayload {

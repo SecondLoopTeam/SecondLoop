@@ -86,6 +86,32 @@ node .ux-audit/p1-fixtures.mjs clean   # 删除夹具并恢复 provider_credenti
 
 运行 `p1-cdp-scenarios.md` 里的重放场景前需先 `node .ux-audit/mock-provider.mjs`；该场景会新建第 3 条 Run，跑完重新 `seed` 恢复两条固定历史。任何写草稿的 CDP 场景（拖线、断开连线、F2 重命名、右键菜单的复制/删除/切换）结束后同样重新 `seed`。
 
+## P1.5 验收夹具与剧本（Issue #16）
+
+```
+node .ux-audit/p15-fixtures.mjs seed    # 写入三张图、三条固定 Run 与产物/事件/执行态
+node .ux-audit/p15-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
+```
+
+数据库与存储路径约定同 P0/P1（`DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`）。`seed` 先备份 `provider_credentials` 到 `.ux-audit/.p15-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `p15-manual` | `flows/p15-artifact-card-actions.json`、`flows/p15-diff-compare.json` | 手动改稿文案卡：悬浮条「复制文案 / 对比 AI 原稿 / 恢复 AI 原稿」、页脚「已手动改稿」徽标；「对比 AI 原稿」的「共修改」计数、红删绿增图例与差异正文，恢复后卡片回到 AI 原稿正文 |
+| `p15-branches` | `flows/p15-artifact-card-actions.json` | 同生产者两张候选图片卡：「并排比稿 (2 方案)」与「替换本地图」 |
+| `p15-failure` | `flows/p15-retry-instruction.json`、`flows/p15-relay-skip.json` | 失败抽屉三区：「带修改意见重试」两枚按钮、填入意见后重试跟随新 Run；「跳过此步 · 用我手填的替代内容继续跑」粘贴替代内容后提交，产物出现「已人工接力」、下游跑出、跟随新 Run |
+
+夹具固定数据：`p15-manual`（`p15m-brief` 入口 → `p15m-write` → `p15m-note`，`p15m-note` 同时有 `origin=run` 的 AI 原稿行与 `origin=manual`、`inputHash=manual:p15m-note-ai:1` 的手动行）；`p15-failure`（`p15f-brief` → `p15f-write`（失败，`node_failed` 事件 + `node_executions` 失败态）→ `p15f-draft` → `p15f-polish` → `p15f-final`，下游待执行）；`p15-branches`（`p15c-brief` → `p15c-gen` → `p15c-a` / `p15c-b` 两张 `step_to_artifact` 候选图片）。
+
+跑法与分辨率/主题：四个剧本都自带 `viewport` 步骤，默认从 1280 起；只读剧本（`p15-artifact-card-actions`、`p15-diff-compare`）在内部已切到暗色并升到 1440 再断言，可直接一次跑完。两个会真实起 Run 的剧本（`p15-retry-instruction`、`p15-relay-skip`）只在 1280 明色跑交互，**每换一档分辨率或明暗主题重跑前都要重新 `node .ux-audit/p15-fixtures.mjs seed`**（它们会新增 Run 并自动跟随）。四个剧本都在栈上按上述方式跑，全程走 mock，不花外部模型额度。
+
+已知限制（用真实栈才能确认，故先记于此）：
+
+1. **禁用态无法用 DSL 断言**：`assert` 只有 `expect.text` 与 `probe`，「空输入时按钮 `disabled`」要用 CDP 读 `button.disabled` / `opacity-50` 复核（见 `p1-cdp-scenarios.md` 的能力缺口）。
+2. **「原失败 Run 仍失败」**：DSL 没有「断言不出现」，需在切到新 Run 后用 `GET /api/runs?graphId=p15-failure` 或运行历史核对第 1 次仍为 `failed`。
+2b. **「恢复后无差异空态」在弹窗内看不到**：`TextReviewModal.handleRestore` 在手动改稿时执行 `onRestore()` 后随即 `onClose()` 关闭审校弹窗，所以点「恢复 AI 原稿」后回到画布、看不到 `ArtifactDiffView` 的空态（「当前内容与 AI 原稿一致，暂无改动差异」）。`p15-diff-compare` 因此断言卡片正文已回到 AI 原稿（「也不用找店」）来验证恢复生效；空态渲染由 `ArtifactDiffView.test.tsx` 单测覆盖，若要浏览器内看到空态，可用 CDP 打开一个手动行内容与 AI 原稿相同的产物（无差异时展示中文空态）。
+3. **接力提交的步骤→产物映射（已修正）**：单产出失败步时 `FailureRelayPanel` 不传 `artifactNodeId`，`handleRelayStep` 把失败**步骤** id 直接当作 URL 的 `nodeId` 交给 `submitRelay`；`POST /runs/:runId/nodes/:nodeId/relay` 现已按 `RelayStepRequest` 注释里的约定把步骤 id 解析到其 `step_to_artifact` 产出（多产出步骤需显式 `artifactNodeId`），不再返回 400。`p15-relay-skip` 可正常转绿；夹具无需改。
+
 ## 不花真实额度地跑 Run
 
 `mock-provider.mjs` 是一个 OpenAI 兼容桩，聊天与生图都即时返回固定内容：

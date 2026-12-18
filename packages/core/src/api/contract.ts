@@ -102,6 +102,10 @@ export interface RunNodeView {
   producerStepId?: string;
   /** 入口产物节点：运行快照里的 sourceInput（用于历史重放取样）。 */
   entrySourceInput?: SourceInput;
+  /** 该节点若当前生效行是 manual，指向其不可变 AI 原稿行的 artifactId。 */
+  aiOriginalArtifactId?: string;
+  /** 与 aiOriginalArtifactId 对应的签名下载 URL。 */
+  aiOriginalArtifactUrl?: string;
 }
 
 export interface RunView {
@@ -328,6 +332,23 @@ export interface RerunNodeResponse {
  */
 export interface RerunNodeRequest {
   scope?: RerunScope;
+  /** 带修改意见重试，注入该步运行期上下文，不改草稿模板。 */
+  revisionInstruction?: string;
+}
+
+export interface RelayStepRequest {
+  storageUri: string;
+  type: MediaKind;
+  summary: string;
+  sizeBytes: number;
+  mimeType: string;
+  /** 多输出步骤可显式指定失败产出产物节点；缺省取该失败步的产出产物节点。 */
+  artifactNodeId?: string;
+}
+
+export interface RelayStepResponse {
+  runId: string;
+  status: RunView['status'];
 }
 
 export interface SubmitApprovalRequest extends ApprovalPayload {}

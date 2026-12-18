@@ -1,4 +1,5 @@
 import { Inngest } from 'inngest';
+import type { ArtifactEnvelope } from '@secondloop/core';
 import type { InngestConfig } from '../config.js';
 
 /**
@@ -33,6 +34,10 @@ export interface RunRequestedData {
   scope?: 'single' | 'downstream';
   /** Mirrors `TriggerRunParams.baseRunId`; the run a partial re-run continues. */
   baseRunId?: string;
+  /** 镜像 `TriggerRunParams.revisionInstruction`；带修改意见重试。 */
+  revisionInstruction?: string;
+  /** 镜像 `TriggerRunParams.humanRelay`；人工接力替代产物。 */
+  humanRelay?: { nodeId: string; artifact: ArtifactEnvelope };
 }
 
 export interface ApprovalSubmittedData {

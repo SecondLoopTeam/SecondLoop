@@ -1,0 +1,46 @@
+{
+  "targetType": "web",
+  "name": "p15-artifact-card-actions",
+  "description": "P1.5 改稿文案卡的悬浮操作条与多候选图片卡的比稿入口：选中 p15-manual 的手动改稿文案卡后，断言悬浮条出现「复制文案 / 对比 AI 原稿 / 恢复 AI 原稿」与页脚「已手动改稿」徽标；切到 p15-branches，断言两张同生产者候选图片卡都给出「并排比稿 (2 方案)」与「替换本地图」。仅选中卡片，不打开审校弹窗、不写草稿。前置：node .ux-audit/p15-fixtures.mjs seed；1280/1440 × 明暗双主题均可跑（本剧本末尾演示暗色与 1440）。",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open-manual", "action": "goto", "url": "{{baseUrl}}/?graph=p15-manual" },
+    { "name": "manual-settle", "action": "wait", "ms": 2600 },
+    { "name": "manual-name", "action": "assert", "expect": { "text": "P1.5 验收 · 手动改稿" } },
+
+    { "name": "select-note-card", "action": "click", "target": "[data-node-id=\"p15m-note\"] h3" },
+    { "name": "note-select-settle", "action": "wait", "ms": 500 },
+    { "name": "action-copy", "action": "assert", "expect": { "text": "复制文案" } },
+    { "name": "action-compare", "action": "assert", "expect": { "text": "对比 AI 原稿" } },
+    { "name": "action-restore", "action": "assert", "expect": { "text": "恢复 AI 原稿" } },
+    { "name": "manual-badge", "action": "assert", "expect": { "text": "已手动改稿" } },
+
+    { "name": "open-branches", "action": "goto", "url": "{{baseUrl}}/?graph=p15-branches" },
+    { "name": "branches-settle", "action": "wait", "ms": 2600 },
+    { "name": "branches-name", "action": "assert", "expect": { "text": "P1.5 验收 · 多方案比稿" } },
+    { "name": "branch-compare", "action": "assert", "expect": { "text": "并排比稿" } },
+    { "name": "branch-count", "action": "assert", "expect": { "text": "2 方案" } },
+    { "name": "branch-replace", "action": "assert", "expect": { "text": "替换本地图" } },
+    { "name": "probe-light-1280", "action": "assert", "probe": ["overlap"] },
+
+    { "name": "to-dark-1280", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-1280-settle", "action": "wait", "ms": 500 },
+    { "name": "dark-1280-compare", "action": "assert", "expect": { "text": "并排比稿" } },
+    { "name": "probe-dark-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "to-light-1280", "action": "click", "target": "切换到明色" },
+    { "name": "light-1280-settle", "action": "wait", "ms": 500 },
+    { "name": "light-1280-compare", "action": "assert", "expect": { "text": "并排比稿" } },
+
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 500 },
+    { "name": "probe-light-1440", "action": "assert", "probe": ["overlap"] },
+    { "name": "wide-compare", "action": "assert", "expect": { "text": "并排比稿" } },
+    { "name": "to-dark-1440", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-1440-settle", "action": "wait", "ms": 500 },
+    { "name": "dark-1440-compare", "action": "assert", "expect": { "text": "并排比稿" } },
+    { "name": "probe-dark-1440", "action": "assert", "probe": ["overlap"] },
+    { "name": "to-light-1440", "action": "click", "target": "切换到明色" },
+    { "name": "light-1440-settle", "action": "wait", "ms": 500 }
+  ],
+  "url": "{{baseUrl}}/?graph=p15-manual"
+}

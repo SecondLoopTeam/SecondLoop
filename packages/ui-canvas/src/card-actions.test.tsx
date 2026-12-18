@@ -452,3 +452,29 @@ describe('pruned cards and diff badges', () => {
     expect(removed).toContain('slc-node--ghost');
   });
 });
+
+describe('floating action bar layout', () => {
+  // The bar floats above the card and used to be pinned to the card's left edge, so a wide
+  // set of actions wrapped into a vertical brick that covered the connection pill below. The
+  // contract now is a single horizontal capsule, centred over the card, that never wraps.
+  const containerClass =
+    'bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2';
+
+  it('lays the artifact floating bar out as a centred, single-line capsule', () => {
+    const html = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
+
+    expect(html).toContain(containerClass);
+    // The button row must not wrap into stacked labels.
+    expect(html).toContain('floating-shadow flex flex-nowrap items-center gap-1');
+    // Each action keeps its label on one line.
+    expect(html).toContain('whitespace-nowrap shrink-0');
+  });
+
+  it('lays the step floating bar out as a centred, single-line capsule', () => {
+    const html = render(React.createElement(StepCard, props(stepData())), runtime('detail'));
+
+    expect(html).toContain(containerClass);
+    expect(html).toContain('floating-shadow flex flex-nowrap items-center gap-1');
+    expect(html).toContain('whitespace-nowrap shrink-0');
+  });
+});

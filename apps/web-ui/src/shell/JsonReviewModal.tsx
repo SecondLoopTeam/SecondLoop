@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
+import { ArtifactDiffView } from '@secondloop/ui-canvas';
+import { diffJson } from '../lib/textDiff.js';
 
 /**
  * The structured-JSON review.
@@ -34,6 +36,43 @@ export interface JsonReviewModalProps {
   onRestore(): void;
   onClose(): void;
   busy: boolean;
+  /** 打开即定位到的页签；'readable' 对应「字段表单」。缺省字段表单。 */
+  initialTab?: 'readable' | 'raw' | 'compare';
+  /** 已由 App 拉取的 AI 原稿内容（对比基线）。 */
+  aiOriginal?: { text?: string; json?: unknown } | null;
+  /** AI 原稿仍在读取中。 */
+  aiOriginalLoading?: boolean;
+  /**
+   * 该节点是否存在不可变的 AI 原稿（`aiOriginalArtifactId !== undefined`）。
+   * 「对比 / 恢复 AI 原稿」一律以此为守卫，不能只凭 `manual`。
+   */
+  hasAiOriginal?: boolean;
+}
+
+type JsonTab = 'form' | 'raw' | 'compare';
+
+/** 顶部三页签：字段表单 / 原始文本 / 对比 AI 原稿。 */
+const JSON_TABS: ReadonlyArray<{ id: JsonTab; label: string }> = [
+  { id: 'form', label: '字段表单' },
+  { id: 'raw', label: '原始文本' },
+  { id: 'compare', label: '对比 AI 原稿' },
+];
+
+/** 把 `aiOriginal` 归一成 JSON 值；优先用已解析的 json，否则尝试解析原稿文本。 */
+function resolveAiJson(original: { text?: string; json?: unknown } | null | undefined): {
+  present: boolean;
+  value: unknown;
+} {
+  if (original === null || original === undefined) return { present: false, value: undefined };
+  if (original.json !== undefined) return { present: true, value: original.json };
+  if (typeof original.text === 'string') {
+    try {
+      return { present: true, value: JSON.parse(original.text) as unknown };
+    } catch {
+      return { present: false, value: undefined };
+    }
+  }
+  return { present: false, value: undefined };
 }
 
 type ParseResult =
@@ -56,16 +95,53 @@ function summarize(value: unknown): string {
 
 export function JsonReviewModal(props: JsonReviewModalProps) {
   const [mode, setMode] = useState<'form' | 'raw'>('form');
+  const [comparing, setComparing] = useState<boolean>(props.initialTab === 'compare');
   const [draft, setDraft] = useState(props.text);
 
   useEffect(() => {
     setDraft(props.text);
   }, [props.text]);
 
+  // 外部再次要求定位到某个页签时同步过去。
+  useEffect(() => {
+    if (props.initialTab === 'compare') {
+      setComparing(true);
+    } else if (props.initialTab === 'readable') {
+      setComparing(false);
+      setMode('form');
+    } else if (props.initialTab === 'raw') {
+      setComparing(false);
+      setMode('raw');
+    }
+  }, [props.initialTab]);
+
+  const tab: JsonTab = comparing ? 'compare' : mode;
+  const selectTab = (next: JsonTab): void => {
+    if (next === 'compare') {
+      setComparing(true);
+    } else {
+      setComparing(false);
+      setMode(next);
+    }
+  };
+
   const parsed = parseDraft(draft);
   const changed = draft !== props.text;
   // A malformed body forces the raw editor: the form has nothing to draw.
-  const showForm = mode === 'form' && parsed.ok && typeof parsed.value === 'object' && parsed.value !== null;
+  const showForm = tab === 'form' && parsed.ok && typeof parsed.value === 'object' && parsed.value !== null;
+
+  const aiJson = resolveAiJson(props.aiOriginal);
+  // 是否展示「对比 AI 原稿」：显式非 human_relay（hasAiOriginal=false 且无基线）时隐藏。
+  const canCompare =
+    props.aiOriginalLoading === true || props.aiOriginal !== null && props.aiOriginal !== undefined || props.hasAiOriginal !== false;
+  // 仅激活「对比」页签才计算差异；否则每次击键/复制都会全量重跑。
+  const compareDiff = useMemo(() => {
+    if (tab !== 'compare') return null;
+    const original = resolveAiJson(props.aiOriginal);
+    const current = parseDraft(draft);
+    if (!original.present || !current.ok) return null;
+    return diffJson(original.value, current.value);
+  }, [tab, props.aiOriginal, draft]);
 
   const updateField = (key: string, next: unknown) => {
     if (!parsed.ok) return;
@@ -133,30 +209,22 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
       headerActions={
         <>
           <div className="inline-flex items-center rounded-lg border border-border/60 bg-surface-sunken p-0.5">
-            <button
-              type="button"
-              onClick={() => setMode('form')}
-              className={
-                mode === 'form'
-                  ? 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
-                  : 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
-              }
-            >
-              字段表单
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('raw')}
-              className={
-                mode === 'raw'
-                  ? 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
-                  : 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
-              }
-            >
-              原始文本
-            </button>
+            {(canCompare ? JSON_TABS : JSON_TABS.filter((item) => item.id !== 'compare')).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectTab(item.id)}
+                className={
+                  tab === item.id
+                    ? 'rounded-md bg-surface px-2.5 py-1 font-label-md text-label-md text-text-primary shadow-sm'
+                    : 'rounded-md px-2.5 py-1 font-label-md text-label-md text-text-secondary hover:text-text-primary'
+                }
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
-          {props.manual || changed ? (
+          {props.hasAiOriginal === true && (props.manual || changed) ? (
             <button
               type="button"
               onClick={handleRestore}
@@ -173,6 +241,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
+          hasAiOriginal={props.hasAiOriginal}
           canSave
           changed={changed && parsed.ok}
           invalid={!parsed.ok}
@@ -212,7 +281,43 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
           </div>
         )}
 
-        {showForm ? (
+        {tab === 'compare' && canCompare ? (
+          <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col">
+            {props.aiOriginalLoading === true ? (
+              <div
+                data-diff-loading="true"
+                className="flex flex-1 items-center justify-center gap-2 font-body-md text-body-md text-text-secondary"
+              >
+                <Icon name="progress_activity" size={16} className="animate-spin text-accent motion-reduce:animate-none" />
+                正在读取 AI 原稿…
+              </div>
+            ) : aiJson.present === false ? (
+              <div
+                data-diff-no-original="true"
+                className="flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-surface-sunken/40 px-space-lg py-space-xl text-center"
+              >
+                <p className="font-body-md text-body-md text-text-secondary">
+                  该产物无 AI 原稿，暂无对比内容
+                </p>
+              </div>
+            ) : parsed.ok === false ? (
+              <div
+                data-diff-invalid="true"
+                className="flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-surface-sunken/40 px-space-lg py-space-xl text-center"
+              >
+                <p className="font-body-md text-body-md text-text-secondary">
+                  当前草稿不是有效的 JSON，无法对比
+                </p>
+              </div>
+            ) : compareDiff !== null ? (
+              <ArtifactDiffView
+                mode="json"
+                fields={compareDiff.fields}
+                count={compareDiff.count}
+              />
+            ) : null}
+          </div>
+        ) : showForm ? (
           <div className="mx-auto w-full max-w-[640px] space-y-space-sm">
             {entries.length === 0 ? (
               <p className="font-body-sm text-body-sm text-text-muted">这个 JSON 没有字段。</p>

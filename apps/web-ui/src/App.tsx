@@ -36,6 +36,7 @@ import {
 } from '@secondloop/core';
 import {
   ApiRequestError,
+  BranchCompareModal,
   Canvas,
   canApply,
   deriveNodeStreams,
@@ -64,6 +65,7 @@ import {
 import type {
   AgentMode,
   ApprovalSubmission,
+  BranchCompareCandidate,
   BrokenLink,
   DecisionOptions,
   FlowHighlight,
@@ -105,9 +107,12 @@ import {
   startRun,
   steerNode,
   submitApproval,
+  submitRelay,
   testSettings,
   undoWorkbench,
 } from './api.js';
+import type { RelayPayload } from './lib/useRelay.js';
+import { groupForArtifact, groupImageCandidates } from './lib/branchGroups.js';
 import type { SettingsDraft } from './shell/SettingsDialog.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
@@ -467,6 +472,24 @@ export function App() {
   const [zoom, setZoom] = useState(1);
   const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
+  /** 从画布直接打开「对比 AI 原稿」时定位到的审校弹窗页签。 */
+  const [reviewInitialTab, setReviewInitialTab] = useState<
+    'readable' | 'raw' | 'compare' | undefined
+  >(undefined);
+  /** 已拉取的 AI 原稿内容，供审校大弹窗的对比页签使用。 */
+  const [aiOriginal, setAiOriginal] = useState<{ text?: string; json?: unknown } | null>(null);
+  const [aiOriginalLoading, setAiOriginalLoading] = useState(false);
+  /** 分支对比弹窗：要并排比较的一组图片候选与高亮的当前项。 */
+  const [branchCompare, setBranchCompare] = useState<{
+    nodeIds: string[];
+    currentId: string;
+  } | null>(null);
+  /**
+   * 「替换本地图」是选本地文件，不是拉候选图：卡片只负责报上被点的候选，隐藏的
+   * file input 负责取文件，两者以 ref 记住目标节点。
+   */
+  const branchReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const branchReplaceNodeIdRef = useRef<string | null>(null);
   const [deliverablesOpen, setDeliverablesOpen] = useState(false);
   const [deliverables, setDeliverables] = useState<DeliverableEntry[]>([]);
 
@@ -807,6 +830,80 @@ export function App() {
   const reportError = useCallback((cause: unknown) => {
     setShellError(cause instanceof Error ? cause.message : String(cause));
   }, []);
+
+  // ---- AI 原稿基线（审校弹窗的「对比 AI 原稿」） ----
+  const reviewNode =
+    reviewNodeId === null ? undefined : run?.nodes.find((node) => node.nodeId === reviewNodeId);
+  const reviewAiOriginalArtifactId = reviewNode?.aiOriginalArtifactId;
+  const reviewOrigin = reviewNode?.artifact?.origin;
+  const reviewPreview = reviewNodeId === null ? undefined : previews[reviewNodeId];
+  const reviewPreviewText = reviewPreview?.text;
+  const reviewPreviewJson = reviewPreview?.json;
+  const reviewHasAiOriginal = reviewAiOriginalArtifactId !== undefined;
+  // 选中节点的「恢复 AI 原稿」入口也以同一个 hasAiOriginal 为守卫。
+  const selectedHasAiOriginal =
+    selectedNodeId === null
+      ? false
+      : run?.nodes.find((node) => node.nodeId === selectedNodeId)?.aiOriginalArtifactId !== undefined;
+
+  /*
+   * 一个 effect 统一负责当前审校节点的 AI 原稿基线，无论是常规打开还是直接落到对比页签。
+   * 普通 AI 产出（origin === 'run'）没有单独的 AI 行，就用它自己的 preview 作为基线
+   * （产品裁定 4），让未保存草稿能实时对比。`cancelled` 防止切换节点后慢请求回来污染状态。
+   */
+  useEffect(() => {
+    if (reviewNodeId === null) {
+      setAiOriginal(null);
+      setAiOriginalLoading(false);
+      return;
+    }
+    if (reviewAiOriginalArtifactId === undefined) {
+      if (
+        reviewOrigin === 'run' &&
+        (reviewPreviewText !== undefined || reviewPreviewJson !== undefined)
+      ) {
+        setAiOriginal({
+          ...(reviewPreviewText === undefined ? {} : { text: reviewPreviewText }),
+          ...(reviewPreviewJson === undefined ? {} : { json: reviewPreviewJson }),
+        });
+      } else {
+        setAiOriginal(null);
+      }
+      setAiOriginalLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setAiOriginal(null);
+    setAiOriginalLoading(true);
+    getArtifactPreview(reviewAiOriginalArtifactId)
+      .then((result) => {
+        if (cancelled) return;
+        setAiOriginal({
+          ...(result.text === undefined ? {} : { text: result.text }),
+          ...(result.json === undefined ? {} : { json: result.json }),
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAiOriginal(null);
+      })
+      .finally(() => {
+        if (cancelled) return;
+        setAiOriginalLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    reviewNodeId,
+    reviewAiOriginalArtifactId,
+    selectedRunId,
+    reviewOrigin,
+    reviewPreviewText,
+    reviewPreviewJson,
+  ]);
+
+  // 分支对比弹窗的 Escape 关闭由 BranchCompareModal 自己处理（P2-3：不在此重复监听）。
 
   /**
    * Re-sync after a refused undo/redo without crying conflict.
@@ -1582,11 +1679,17 @@ export function App() {
    * the canvas marks), while "重跑下游" continues through them.
    */
   const handleRerun = useCallback(
-    async (nodeId: string, scope: 'single' | 'downstream') => {
+    async (nodeId: string, scope: 'single' | 'downstream', revisionInstruction?: string) => {
       if (runId === null) return;
       const sourceRunId = runId;
       try {
-        const result = await rerunNode(sourceRunId, nodeId, { scope });
+        const result = await rerunNode(
+          sourceRunId,
+          nodeId,
+          revisionInstruction === undefined || revisionInstruction.trim() === ''
+            ? { scope }
+            : { scope, revisionInstruction: revisionInstruction.trim() },
+        );
         if (result.runId === undefined || result.runId === '') return;
         // A rerun creates a fresh run record. Follow it — but only if the operator has not
         // picked another run in the meantime, and without dropping the node selection so the
@@ -2184,10 +2287,89 @@ export function App() {
 
   const openReview = useCallback(
     (nodeId: string) => {
+      setReviewInitialTab(undefined);
       setReviewNodeId(nodeId);
       handleLoadPreview(nodeId);
     },
     [handleLoadPreview],
+  );
+
+  /** 复制产物的可读内容（文本或 JSON 序列化）到剪贴板。 */
+  const handleCopyArtifactText = useCallback(
+    (nodeId: string) => {
+      const preview = previews[nodeId];
+      const artifact = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact;
+      const value =
+        preview?.text ??
+        (preview?.json === undefined ? undefined : JSON.stringify(preview.json, null, 2)) ??
+        artifact?.summary;
+      if (value === undefined || value === '') return;
+      void navigator.clipboard?.writeText(value).then(() => setToast('已复制文案')).catch(() => {});
+    },
+    [previews, run],
+  );
+
+  /**
+   * 打开审校大弹窗的「对比 AI 原稿」页签。AI 原稿基线由统一的 `useEffect`（依赖
+   * reviewNodeId / aiOriginalArtifactId / activeRunId）拉取，这里只负责定位页签。
+   */
+  const handleOpenCompareOriginal = useCallback(
+    (nodeId: string) => {
+      setReviewNodeId(nodeId);
+      setReviewInitialTab('compare');
+      handleLoadPreview(nodeId);
+    },
+    [handleLoadPreview],
+  );
+
+  /** 打开分支对比弹窗：取该产物所在图片组，并预取各候选的预览图。 */
+  const handleOpenBranchCompare = useCallback(
+    (nodeId: string) => {
+      if (graph === null) return;
+      const branchCandidatesByNode: Record<string, string[]> = {};
+      for (const node of run?.nodes ?? []) {
+        const candidates = node.awaitingApproval?.branchCandidates;
+        if (candidates !== undefined && candidates.length > 0) {
+          branchCandidatesByNode[node.nodeId] = candidates;
+        }
+      }
+      const group = groupForArtifact(
+        groupImageCandidates(graph.nodes, graph.edges, branchCandidatesByNode),
+        nodeId,
+      );
+      if (group === undefined) return;
+      setBranchCompare({ nodeIds: group.nodeIds, currentId: nodeId });
+      for (const id of group.nodeIds) {
+        if (previews[id]?.url === undefined && previewErrors[id] === undefined) {
+          handleLoadPreview(id);
+        }
+      }
+    },
+    [graph, run, previews, previewErrors, handleLoadPreview],
+  );
+
+  /** 人工接力：用人工产物替代失败步骤产出，成功后跟随新 Run。 */
+  const handleRelayStep = useCallback(
+    async (nodeId: string, payload: RelayPayload) => {
+      const sourceRunId = runId;
+      if (sourceRunId === null) return;
+      try {
+        const result = await submitRelay(sourceRunId, nodeId, payload);
+        if (result.runId === undefined || result.runId === '') return;
+        if (selectedRunIdRef.current !== sourceRunId) return;
+        setSelectedRunId(result.runId);
+        const graphId = activeGraphIdRef.current;
+        const page = await listRuns(graphId === null ? undefined : { graphId });
+        setRuns(page.runs);
+        setRunHistory(page.runs);
+        setRunCursor(page.nextCursor ?? null);
+      } catch (cause) {
+        reportError(cause);
+        // 上抛，让 useRelay 判定失败（返回 false）并保留用户手填内容。
+        throw cause;
+      }
+    },
+    [reportError, runId],
   );
 
   const handleDownloadZip = useCallback(async () => {
@@ -2723,6 +2905,7 @@ export function App() {
         settingsOpen ||
         preflight !== null ||
         reviewNodeId !== null ||
+        branchCompare !== null ||
         deliverablesOpen ||
         loginDrawer !== null,
     },
@@ -2876,6 +3059,23 @@ export function App() {
         entry.status === 'running' ||
         entry.status === 'waiting_approval',
     ) ?? null;
+
+  /*
+   * The checkpoint an image comparison may answer: a branch group is actionable only when one
+   * of its nodes is awaiting a decision. Without such a node there is no run to write the
+   * pick back to, so the modal stays read-only and 「采纳放行」 is not surfaced (P1-3).
+   */
+  const branchCompareApprovalNodeId =
+    branchCompare === null
+      ? undefined
+      : run?.nodes.find(
+          (node) =>
+            node.awaitingApproval !== undefined &&
+            (branchCompare.nodeIds.includes(node.nodeId) ||
+              node.awaitingApproval.branchCandidates.some((id) =>
+                branchCompare.nodeIds.includes(id),
+              )),
+        )?.nodeId;
 
   return (
     // `relative` is load-bearing: the step drawer and the trace panel anchor to this box,
@@ -3133,6 +3333,11 @@ export function App() {
                 onEditSourceInput={handleEditSourceInput}
                 onUploadSourceAsset={handleUploadSourceAsset}
                 onLoadPreview={handleLoadPreview}
+                onCopyArtifactText={handleCopyArtifactText}
+                onOpenCompareOriginal={handleOpenCompareOriginal}
+                onRestoreOriginal={(nodeId) => void handleRestoreArtifact(nodeId)}
+                onOpenBranchCompare={handleOpenBranchCompare}
+                onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
                 onNodeSizesChange={handleNodeSizesChange}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
                 onOpenSettings={() => openSettings('models')}
@@ -3274,6 +3479,7 @@ export function App() {
             previewErrors={previewErrors}
             initialTab={drawerTab ?? undefined}
             busy={agentPending}
+            hasAiOriginal={selectedHasAiOriginal}
             error={agentError}
             notice={agentNotice}
             onClose={() => setSelectedNodeId(null)}
@@ -3300,7 +3506,10 @@ export function App() {
               // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
               openSettings('accounts');
             }}
-            onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
+            onRerun={(nodeId, scope, revisionInstruction) =>
+              void handleRerun(nodeId, scope, revisionInstruction)
+            }
+            onRelay={handleRelayStep}
             onSteer={(nodeId, instruction) =>
               void withNode(nodeId, (targetRunId, targetNodeId) =>
                 steerNode(targetRunId, targetNodeId, { instruction }),
@@ -3410,13 +3619,75 @@ export function App() {
             textDrafts.current[nodeId] = text;
           }}
           onSaveOnly={(nodeId) => void handleSaveArtifactText(nodeId)}
-          onClose={() => setReviewNodeId(null)}
+          initialTab={reviewInitialTab}
+          aiOriginal={aiOriginal}
+          aiOriginalLoading={aiOriginalLoading}
+          hasAiOriginal={reviewHasAiOriginal}
+          onClose={() => {
+            setReviewNodeId(null);
+            setReviewInitialTab(undefined);
+            setAiOriginal(null);
+            setAiOriginalLoading(false);
+          }}
           busy={decisionPending}
           sharedSettings={Object.entries(blackboard.entries).map(([key, value]) => ({
             key,
             value: typeof value === 'string' ? value : JSON.stringify(value),
           }))}
         />
+      )}
+
+      {branchCompare === null ? null : (
+        <>
+          <input
+            ref={branchReplaceInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            data-branch-replace-input="true"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              const nodeId = branchReplaceNodeIdRef.current;
+              branchReplaceNodeIdRef.current = null;
+              event.target.value = '';
+              if (file === undefined || nodeId === null) return;
+              void handleReplaceArtifact(nodeId, file);
+              setBranchCompare(null);
+            }}
+          />
+          <BranchCompareModal
+            candidates={branchCompare.nodeIds.map((id) => {
+              const graphNode = graph?.nodes.find((candidate) => candidate.id === id);
+              const runNode = run?.nodes.find((candidate) => candidate.nodeId === id);
+              const url = previews[id]?.url ?? runNode?.artifactUrl;
+              return {
+                nodeId: id,
+                label: graphNode?.label ?? id,
+                ...(url === undefined ? {} : { url }),
+                isCurrent: id === branchCompare.currentId,
+              };
+            })}
+            onClose={() => setBranchCompare(null)}
+            {...(branchCompareApprovalNodeId === undefined
+              ? {}
+              : {
+                  // 「采纳放行」：仅当组内存在待拍板审批节点时才出现，点击向该审批节点
+                  // 提交 branch_select（selectedBranchNodeId 为被采纳的候选）(P1-3)。
+                  onSelect: (candidate: BranchCompareCandidate) => {
+                    handleCardDecision(branchCompareApprovalNodeId, 'branch_select', {
+                      idempotencyKey: `branch-compare-select-${candidate.nodeId}-${String(Date.now())}`,
+                      selectedBranchNodeId: candidate.nodeId,
+                    });
+                    setBranchCompare(null);
+                  },
+                })}
+            onReplace={(candidate: BranchCompareCandidate) => {
+              // 「替换本地图」：弹本地图片文件选择器，而不是拉候选图覆盖 (P1-3)。
+              branchReplaceNodeIdRef.current = candidate.nodeId;
+              branchReplaceInputRef.current?.click();
+            }}
+          />
+        </>
       )}
 
       {deliverablesOpen ? (

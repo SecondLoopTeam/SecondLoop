@@ -69,7 +69,16 @@ export function createSelfhostDurableRunner(
 
   const runner: DurableRunnerPort = {
     async triggerRun(params: TriggerRunParams): Promise<void> {
-      const { runId, graphSnapshot, blackboardSnapshot, startNodeIds, scope, baseRunId } = params;
+      const {
+        runId,
+        graphSnapshot,
+        blackboardSnapshot,
+        startNodeIds,
+        scope,
+        baseRunId,
+        revisionInstruction,
+        humanRelay,
+      } = params;
 
       const inserted = await insertOnce(() =>
         db
@@ -110,6 +119,11 @@ export function createSelfhostDurableRunner(
           ...(startNodeIds === undefined ? {} : { startNodeIds }),
           ...(scope === undefined ? {} : { scope }),
           ...(baseRunId === undefined ? {} : { baseRunId }),
+          // Not written to a run column, same reasoning as `scope`: Inngest replays the same
+          // event payload into every step, so the steer/relay is as stable as a frozen column
+          // without a migration for a value that never changes after trigger.
+          ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+          ...(humanRelay === undefined ? {} : { humanRelay }),
         },
       });
     },

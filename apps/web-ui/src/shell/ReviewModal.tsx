@@ -38,6 +38,14 @@ export interface ReviewModalProps {
   onClose(): void;
   busy: boolean;
   sharedSettings: Array<{ key: string; value: string }>;
+  /** 打开即定位到的页签（例如从画布直接打开「对比 AI 原稿」）。 */
+  initialTab?: 'readable' | 'raw' | 'compare';
+  /** 已由 App 拉取的 AI 原稿内容，供文本/JSON 审校对比。 */
+  aiOriginal?: { text?: string; json?: unknown } | null;
+  /** AI 原稿仍在读取中。 */
+  aiOriginalLoading?: boolean;
+  /** 该节点是否存在不可变 AI 原稿（`aiOriginalArtifactId !== undefined`）。 */
+  hasAiOriginal?: boolean;
 }
 
 /** Media whose body is fetched as text and reviewed by reading / editing. */
@@ -212,6 +220,7 @@ export function ReviewModal(props: ReviewModalProps) {
         activeNodeId={nodeId}
         manual={manual}
         waitingApproval={waitingApproval}
+        hasAiOriginal={props.hasAiOriginal === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onSelect={(id) => {
           if (id !== nodeId) {
@@ -247,6 +256,7 @@ export function ReviewModal(props: ReviewModalProps) {
         sizeLabel={mediaView.sizeLabel}
         manual={manual}
         waitingApproval={waitingApproval}
+        hasAiOriginal={props.hasAiOriginal === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         busy={props.busy}
         onApprove={() => approve(nodeId)}
@@ -275,6 +285,7 @@ export function ReviewModal(props: ReviewModalProps) {
         {...(preview?.items?.[0]?.mimeType === undefined ? {} : { mimeType: preview.items[0].mimeType })}
         manual={manual}
         waitingApproval={waitingApproval}
+        hasAiOriginal={props.hasAiOriginal === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         busy={props.busy}
         onApprove={() => approve(nodeId)}
@@ -310,6 +321,12 @@ export function ReviewModal(props: ReviewModalProps) {
         onRestore={() => props.onRestore(nodeId)}
         onClose={props.onClose}
         busy={props.busy}
+        {...(props.initialTab === undefined ? {} : { initialTab: props.initialTab })}
+        aiOriginal={props.aiOriginal ?? null}
+        hasAiOriginal={props.hasAiOriginal === true}
+        {...(props.aiOriginalLoading === undefined
+          ? {}
+          : { aiOriginalLoading: props.aiOriginalLoading })}
       />
     );
   }
@@ -338,6 +355,12 @@ export function ReviewModal(props: ReviewModalProps) {
         onRestore={() => props.onRestore(nodeId)}
         onClose={props.onClose}
         busy={props.busy}
+        {...(props.initialTab === undefined ? {} : { initialTab: props.initialTab })}
+        aiOriginal={props.aiOriginal ?? null}
+        hasAiOriginal={props.hasAiOriginal === true}
+        {...(props.aiOriginalLoading === undefined
+          ? {}
+          : { aiOriginalLoading: props.aiOriginalLoading })}
       />
     );
   }

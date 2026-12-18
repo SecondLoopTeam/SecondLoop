@@ -29,6 +29,8 @@ import type {
   MutateWorkbenchResponse,
   ListRunsResponse,
   RerunNodeRequest,
+  RelayStepRequest,
+  RelayStepResponse,
   RunNodeState,
   UsageReport,
   RunNodeView,
@@ -48,6 +50,7 @@ import {
   isArtifactNode,
   mergeSourceInput,
   pickArtifactRow,
+  relayInputHash,
   sourceInputAttachments,
   validateGraph,
   validateTypes,
@@ -520,11 +523,24 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (scope !== 'single' && scope !== 'downstream') {
       return c.json({ error: 'scope must be single or downstream' }, 400);
     }
+    // Blank or whitespace-only means "no steer": passing it on would fold an empty
+    // instruction into the input hash and change it for nothing.
+    const revisionInstruction =
+      typeof body.revisionInstruction === 'string' && body.revisionInstruction.trim() !== ''
+        ? body.revisionInstruction.trim()
+        : undefined;
 
-    // A manual version describes the output of the run being replaced. Leaving it in place
+    // A manual version describes the output of the run being replaced: leaving it in place
     // would make the fresh AI row lose the selection rule to a stale edit, so the rerun
     // would appear to change nothing. Deleting it is what makes "restore the AI original"
     // and "rerun" mean the same thing: the AI row is all that is left.
+    //
+    // A `human_relay` row is deliberately *not* deleted. A relayed step is re-run by the
+    // interpreter's own `runId` guard, which refuses to skip a cross-run relay row
+    // (`interpreter.ts`, P0-1): re-entering the step therefore re-computes it and writes a
+    // fresh AI row, so a stale relay can no longer outrank the new output. Deleting the old
+    // relay row would only erase the sole artifact of a historical relay run, breaking that
+    // run's immutability, without gaining anything the guard does not already give us.
     await deps.db
       .delete(artifactsTable)
       .where(
@@ -546,9 +562,241 @@ export function createApiRoutes(deps: Dependencies): Hono {
       // step dispatched with an empty `/workspace/input` and the container failed on
       // `cannot read output manifest` rather than on anything the operator could act on.
       baseRunId: runId,
+      ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
     });
 
     return c.json({ runId: nextRunId, status: 'queued' }, 201);
+  });
+
+  /**
+   * Skip a failed step and continue its downstream from an operator-supplied artifact.
+   *
+   * The step that would produce `targetArtifactNodeId` deliberately does not run: the
+   * operator is supplying the bytes it should have produced, so re-executing it would
+   * overwrite the substitute and pay for the work the relay exists to avoid. The relay row is
+   * written as `origin: 'human_relay'` on a *new* run seeded at that producer step; the
+   * interpreter sees the seeded relay artifact, emits a `relayed` skip instead of executing,
+   * and lets the downstream subtree consume it.
+   *
+   * Two details are load-bearing:
+   *  - the target artifact node does NOT need a failed artifact row to exist yet. A step that
+   *    failed before it recorded anything has no row, and requiring one would make relay
+   *    unreachable exactly when it is needed most.
+   *  - `nodeId` may be the failed *step* id (what the canvas actually sends), so it is resolved
+   *    to that step's produced artifact node; a multi-output step must name the artifact via
+   *    `artifactNodeId`.
+   *  - the write and the trigger are sequenced without a transaction: insert the relay row
+   *    first so the run, once it starts, already reads it; if the trigger throws, compensate
+   *    by deleting the row just written. A relay row on a run that never started is an orphan.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/relay', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+
+    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as Partial<RelayStepRequest>;
+    if (
+      typeof body.storageUri !== 'string' ||
+      typeof body.summary !== 'string' ||
+      typeof body.sizeBytes !== 'number' ||
+      body.type === undefined
+    ) {
+      return c.json({ error: 'storageUri, type, summary and sizeBytes are required' }, 400);
+    }
+
+    // A run belongs to exactly one workspace. Checking it before anything else stops a
+    // caller who guesses another workspace's run id from reading or replacing its artifact.
+    if (row.workspaceId !== deps.config.workspaceId) {
+      return c.json({ error: 'not found' }, 404);
+    }
+
+    // The relay only accepts a file the operator uploaded through our own upload channel:
+    // the key is always minted under `uploads/<workspace>/`, so any other `sl://local/...`
+    // key (a crafted path, another run's artifact, another workspace's object) is rejected
+    // rather than trusted.
+    const uploadPrefix = `sl://local/uploads/${deps.config.workspaceId}/`;
+    if (!body.storageUri.startsWith(uploadPrefix)) {
+      return c.json({ error: 'storageUri must be an uploaded file for this workspace' }, 400);
+    }
+    // The same ceiling the upload channel enforces, and a positive finite byte count: a
+    // relay replaces one artifact, not a bulk import.
+    if (
+      !Number.isFinite(body.sizeBytes) ||
+      body.sizeBytes <= 0 ||
+      body.sizeBytes > 64 * 1024 * 1024
+    ) {
+      return c.json({ error: 'sizeBytes must be between 1 and 67108864' }, 400);
+    }
+    // The media kind is a closed set the canvas and the download path both branch on; an
+    // unknown string would become an artifact nothing can render.
+    if (!Object.prototype.hasOwnProperty.call(MEDIA_MIME_TYPES, body.type)) {
+      return c.json({ error: 'type must be a known media kind' }, 400);
+    }
+
+    const graph = row.graphSnapshot as GraphIR;
+
+    // Resolve which produced artifact node the relay replaces, and the step it stands in for.
+    // The canvas addresses a failed node by the id of whatever failed, which for a failed step
+    // is the *step* id, not its output artifact. So a step id has to be mapped to the artifact
+    // node it produces; only then can the interpreter's `human_relay` skip land on the right
+    // node. Three cases, in order:
+    //   (1) `artifactNodeId` is explicit — use it (a multi-output step must pass this).
+    //   (2) `nodeId` is itself a produced artifact node — use it.
+    //   (3) `nodeId` is a step — use its single `step_to_artifact` output.
+    let targetArtifactNodeId: string;
+    let producerStepId: string;
+    if (body.artifactNodeId !== undefined) {
+      const node = graph.nodes.find((candidate) => candidate.id === body.artifactNodeId);
+      const inEdge = graph.edges.find(
+        (edge) =>
+          edge.direction === 'step_to_artifact' && edge.target === body.artifactNodeId,
+      );
+      if (node === undefined || !isArtifactNode(node) || inEdge === undefined) {
+        return c.json({ error: 'artifactNodeId is not a produced artifact node' }, 400);
+      }
+      // The explicit artifact node must belong to the node the URL addressed: either the URL
+      // names the artifact itself, or it names the step that produces it. Without this the
+      // route would silently relay an unrelated step whenever the two disagree (P0-3).
+      if (nodeId !== body.artifactNodeId && inEdge.source !== nodeId) {
+        return c.json({ error: 'artifactNodeId does not belong to the addressed node' }, 400);
+      }
+      targetArtifactNodeId = body.artifactNodeId;
+      producerStepId = inEdge.source;
+    } else {
+      const addressed = graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (addressed === undefined) return c.json({ error: 'unknown node' }, 400);
+      const producingEdge = graph.edges.find(
+        (edge) => edge.direction === 'step_to_artifact' && edge.target === nodeId,
+      );
+      if (isArtifactNode(addressed)) {
+        // An artifact addressed directly: its producing in-edge names the step to skip. A
+        // node with no such edge is an entry, which has nothing to relay.
+        if (producingEdge === undefined) {
+          return c.json({ error: 'target artifact has no producing step' }, 400);
+        }
+        targetArtifactNodeId = nodeId;
+        producerStepId = producingEdge.source;
+      } else {
+        // A step addressed by its own id: its out-edges name the artifact(s) it produces.
+        const outputs = graph.edges.filter(
+          (edge) => edge.direction === 'step_to_artifact' && edge.source === nodeId,
+        );
+        if (outputs.length === 0) {
+          return c.json({ error: 'step produces no artifact to relay' }, 400);
+        }
+        if (outputs.length > 1) {
+          return c.json(
+            {
+              error:
+                'multi-output step requires explicit artifactNodeId（多产出步骤需显式指定 artifactNodeId）',
+            },
+            400,
+          );
+        }
+        targetArtifactNodeId = outputs[0]!.target;
+        producerStepId = nodeId;
+      }
+    }
+
+    // A relay only stands in for a step that is actually in a failed state. Relaying a step
+    // that already succeeded would silently replace a good output; relaying one that is still
+    // running races the container about to write that very artifact, and one parked on an
+    // approval is waiting for a decision rather than a substitute. `queued`/`skipped` have
+    // produced nothing to replace either, so this is a whitelist: only `failed` or `aborted`
+    // may be relayed. The state is read from the event log via the run view, never from the
+    // artifact table: a step can fail before it records any row, and requiring one would make
+    // relay unreachable exactly when it is needed most (ruling 8).
+    const view = await buildRunView(deps, runId);
+    const targetState =
+      view?.nodes.find((entry) => entry.nodeId === producerStepId)?.state ??
+      view?.nodes.find((entry) => entry.nodeId === targetArtifactNodeId)?.state;
+    if (targetState !== 'failed' && targetState !== 'aborted') {
+      return c.json({ error: '只能对失败的步骤发起接力' }, 400);
+    }
+
+    const newRunId = randomUUID();
+    const relayArtifactId = randomUUID();
+    const inputHash = relayInputHash(targetArtifactNodeId, newRunId);
+    const relayEnvelope: ArtifactEnvelope = {
+      artifactId: relayArtifactId,
+      runId: newRunId,
+      nodeId: targetArtifactNodeId,
+      attempt: 1,
+      inputHash,
+      type: body.type,
+      summary: body.summary,
+      storageUri: body.storageUri,
+      sizeBytes: body.sizeBytes,
+      origin: 'human_relay',
+    };
+
+    // The row is keyed by a private `relay:<run>:<node>:1` hash, so it can never collide
+    // with a real cache key; `onConflictDoNothing` turns a replayed insert of the same row
+    // into a no-op instead of a unique-index error.
+    await deps.db
+      .insert(artifactsTable)
+      .values({
+        id: relayArtifactId,
+        workspaceId: deps.config.workspaceId,
+        runId: newRunId,
+        nodeId: targetArtifactNodeId,
+        attempt: 1,
+        inputHash,
+        type: body.type,
+        summary: body.summary,
+        storageUri: body.storageUri,
+        sizeBytes: body.sizeBytes,
+        origin: 'human_relay',
+      })
+      .onConflictDoNothing();
+
+    try {
+      await deps.durableRunner.runner.triggerRun({
+        runId: newRunId,
+        graphSnapshot: graph,
+        blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
+        startNodeIds: [producerStepId],
+        scope: 'downstream',
+        baseRunId: runId,
+        humanRelay: { nodeId: targetArtifactNodeId, artifact: relayEnvelope },
+      });
+    } catch (error) {
+      // Compensate: the relay row was attached to a run that was never triggered.
+      try {
+        await deps.db
+          .delete(artifactsTable)
+          .where(
+            and(
+              eq(artifactsTable.runId, newRunId),
+              eq(artifactsTable.nodeId, targetArtifactNodeId),
+              eq(artifactsTable.origin, 'human_relay'),
+            ),
+          );
+      } catch {
+        // Best effort; the trigger error is what the caller needs to see.
+      }
+      // `triggerRun` inserts a `queued` run row before it sends the Inngest event. If the
+      // send is what failed, that row is an orphan: a run in the history that never started.
+      // Delete it only while it is still `queued`, so a run that somehow did start is never
+      // removed out from under it.
+      try {
+        await deps.db
+          .delete(runs)
+          .where(and(eq(runs.id, newRunId), eq(runs.status, 'queued')));
+      } catch {
+        // Best effort; the trigger error is what the caller needs to see.
+      }
+      const message = error instanceof Error ? error.message : 'failed to trigger run';
+      return c.json({ error: message }, 500);
+    }
+
+    return c.json({ runId: newRunId, status: 'queued' } satisfies RelayStepResponse, 201);
   });
 
   /**
@@ -1022,10 +1270,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // Grouped then picked, rather than `find`: a node can carry both an AI row and a
     // manual one, and `find` returns whichever the database happened to order first. The
     // canvas would then show one version while a downstream step consumed the other.
-    const recorded =
-      pickArtifactRow(
-        artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
-      ) ?? (await resolveCachedArtifact(deps, events, node.id));
+    const picked = pickArtifactRow(
+      artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
+    );
+    const recorded = picked ?? (await resolveCachedArtifact(deps, events, node.id));
     // A step reports through its artifacts: if it recorded no terminal event of its own,
     // its state is the state of everything it produced. `running` is kept when the step
     // has started but no output has resolved yet, which is the honest reading.
@@ -1089,6 +1337,33 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
         ? undefined
         : await browserUrlFor(primary.storageUri);
+
+    // When the shown version is a `manual` edit, the immutable AI original it was made over
+    // stays a separate row. The card offers "restore the AI original", so it needs the id and
+    // a download URL for it — derived here from the rows already read for this run, never a
+    // fresh query. Read off `picked` (the same selector the interpreter uses), not the cache
+    // fallback: an AI draft never lives at `origin === 'manual'`.
+    //
+    // Product rule 7: only set it when a real AI row exists. An edit with no surviving AI
+    // row has nothing to restore to, and fabricating an id by parsing `inputHash` would
+    // hand the card a link to a row that is not there.
+    const aiOriginalRow =
+      isArtifactNode(node) && picked?.origin === 'manual'
+        ? artifactRows
+            .filter((entry) => entry.nodeId === node.id)
+            .map(toEnvelope)
+            .filter((entry) => entry.origin !== 'manual' && entry.origin !== 'human_relay')
+            .reduce<ArtifactEnvelope | undefined>((best, candidate) => {
+              if (best === undefined) return candidate;
+              if (candidate.attempt !== best.attempt) {
+                return candidate.attempt > best.attempt ? candidate : best;
+              }
+              return candidate.artifactId > best.artifactId ? candidate : best;
+            }, undefined)
+        : undefined;
+    const aiOriginalArtifactId = aiOriginalRow?.artifactId;
+    const aiOriginalArtifactUrl =
+      aiOriginalRow === undefined ? undefined : await browserUrlFor(aiOriginalRow.storageUri);
 
     // Every fetchable file of the *version being shown* (same origin + attempt), so a
     // list-cardinality product — several artifact rows sharing one node — can be drawn as an
@@ -1229,6 +1504,8 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
       ...(producerStepId === undefined ? {} : { producerStepId }),
       ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
+      ...(aiOriginalArtifactId === undefined ? {} : { aiOriginalArtifactId }),
+      ...(aiOriginalArtifactUrl === undefined ? {} : { aiOriginalArtifactUrl }),
       ...(awaiting && !answered
         ? {
             awaitingApproval: {

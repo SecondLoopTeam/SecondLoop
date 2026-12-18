@@ -74,7 +74,7 @@ export interface PlannedArtifact {
  * the canvas has to be able to say so rather than implying the node was pruned by a branch
  * decision or was never in scope.
  */
-export type SkipReason = 'not_reachable' | 'pruned' | 'branch_not_selected' | 'stale';
+export type SkipReason = 'not_reachable' | 'pruned' | 'branch_not_selected' | 'stale' | 'relayed';
 
 export interface ExecutionPlan {
   /** Waves in execution order; nodes inside a wave may run in parallel. */

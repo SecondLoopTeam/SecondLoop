@@ -71,6 +71,46 @@ describe('loadExistingArtifacts', () => {
     const seeded = await loadExistingArtifacts(depsWithRows([first, second]), 'run-1');
     expect(seeded.get('a-draft')?.artifactId).toBe('second');
   });
+
+  it('seeds a human_relay row over the AI row from the base run it replaced', async () => {
+    const ai = row({ id: 'ai-row', runId: 'run-base', origin: 'run' });
+    const relay = row({
+      id: 'relay-row',
+      runId: 'run-next',
+      origin: 'human_relay',
+      inputHash: 'relay:run-next:a-draft:1',
+    });
+
+    // A continuation reads both runs; the relay is the current output for this node and must
+    // be what downstream consumes, ahead of the base run's AI draft.
+    const seeded = await loadExistingArtifacts(
+      depsWithRows([ai, relay]),
+      'run-next',
+      'run-base',
+    );
+    expect(seeded.get('a-draft')?.artifactId).toBe('relay-row');
+  });
+
+  it('prefers this run’s AI row over the base run’s relay on a replay', async () => {
+    // A downstream re-run (run3) re-computed the step and wrote its own AI row; the base run
+    // (run2) still holds the older human_relay it superseded. On an Inngest replay the two
+    // rows are read together, and `originRank` would pick run2's relay (rank 1) over run3's
+    // fresh AI row (rank 0). Preferring this run's rows keeps the new AI output (P0-A).
+    const freshAi = row({ id: 'run3-ai', runId: 'run3', origin: 'run' });
+    const staleRelay = row({
+      id: 'run2-relay',
+      runId: 'run2',
+      origin: 'human_relay',
+      inputHash: 'relay:run2:a-draft:1',
+    });
+
+    const seeded = await loadExistingArtifacts(
+      depsWithRows([staleRelay, freshAi]),
+      'run3',
+      'run2',
+    );
+    expect(seeded.get('a-draft')?.artifactId).toBe('run3-ai');
+  });
 });
 
 

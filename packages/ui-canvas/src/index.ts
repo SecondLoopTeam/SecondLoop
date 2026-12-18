@@ -169,6 +169,17 @@ export type {
 
 
 export { ArtifactCard } from './ArtifactCard.js';
+export { BranchCompareModal } from './BranchCompareModal.js';
+export type {
+  BranchCompareCandidate,
+  BranchCompareModalProps,
+} from './BranchCompareModal.js';
+export { ArtifactDiffView } from './ArtifactDiffView.js';
+export type {
+  ArtifactDiffViewProps,
+  JsonDiffField,
+  TextDiffSegment,
+} from './ArtifactDiffView.js';
 export { StepCard } from './StepCard.js';
 export { Canvas } from './Canvas.js';
 export type { CanvasProps } from './Canvas.js';

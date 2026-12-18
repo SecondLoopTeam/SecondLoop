@@ -26,6 +26,12 @@ export interface ReviewModalFooterProps {
   busy: boolean;
   /** The artifact is currently a human-edited version. */
   manual: boolean;
+  /**
+   * Whether the artifact actually has an immutable AI original to go back to
+   * (`aiOriginalArtifactId !== undefined`). Restoring is gated on this, not on `manual`
+   * alone — a relay artifact edited by hand has no AI row to restore.
+   */
+  hasAiOriginal?: boolean;
   /** The media can be edited and persisted from this modal (text / JSON). */
   canSave: boolean;
   /** There is an uncommitted local draft. */
@@ -99,7 +105,10 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
   }
 
   const quietButtons: ReactNode[] = [];
-  if (props.manual) {
+  // `manual` alone is not enough: a hand-edited relay artifact is manual but has no AI row.
+  // Only an explicit `true` (the node has an immutable AI original) surfaces restore; a
+  // caller that omits the flag is treated as "no original", matching the P1-2 requirement.
+  if (props.manual && props.hasAiOriginal === true) {
     quietButtons.push(
       <button
         key="restore"

@@ -128,12 +128,34 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   const workdirRoot = resolve(options.workdirRoot);
 
   function composePrompt(params: DispatchSkillJobParams): string {
-    if (options.composeSkillPrompt !== undefined) return options.composeSkillPrompt(params);
-    return [
-      `Run skill ${params.skillUri} for run ${params.runId}, node ${params.nodeId},`,
-      `attempt ${params.attempt}.`,
-      'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
-    ].join(' ');
+    const base =
+      options.composeSkillPrompt !== undefined
+        ? options.composeSkillPrompt(params)
+        : [
+            `Run skill ${params.skillUri} for run ${params.runId}, node ${params.nodeId},`,
+            `attempt ${params.attempt}.`,
+            'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
+          ].join(' ');
+    return `${base}${correctionsBlock(params)}`;
+  }
+
+  /**
+   * Append an operator-corrections section to the job prompt.
+   *
+   * A "retry with a revision note" folds the notes into `inputHash` and hands them to the
+   * executor; the fast tier already inlines them into its message list. The sandbox tier
+   * used to drop them on the floor, so an agentic step ignored the operator's correction and
+   * regenerated the same thing. Appending them to `SECONDLOOP_SKILL_PROMPT` (also written to
+   * `prompt.txt`) is the smallest way to make the container actually see them without
+   * touching the container's own protocol. Same header and bullet shape as `executors.ts`'s
+   * fast path so the two tiers read identically.
+   */
+  function correctionsBlock(params: DispatchSkillJobParams): string {
+    const revisions = params.revisionInstructions;
+    if (revisions === undefined || revisions.length === 0) return '';
+    return `\n\nOperator corrections (apply all of them):\n${revisions
+      .map((steer) => `- ${steer}`)
+      .join('\n')}`;
   }
 
   function signatureFor(secret: string, rawBody: string): string {

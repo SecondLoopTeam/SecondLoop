@@ -274,9 +274,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
        */}
       {showFloatingBar ? (
         <div
-          className={`nodrag nopan absolute bottom-full left-0 z-20 pb-2 transition-opacity ${floatingBarVisible}`}
+          className={`nodrag nopan absolute bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2 transition-opacity ${floatingBarVisible}`}
         >
-          <div className="floating-shadow flex items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
+          <div className="floating-shadow flex flex-nowrap items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
             <FloatingAction
               icon="play_arrow"
               label="仅重试此步"
@@ -555,7 +555,7 @@ function FloatingAction(props: {
   return (
     <button
       type="button"
-      className="inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+      className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
       onClick={onClick}
     >
       <CardIcon name={icon} size={13} />

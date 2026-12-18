@@ -76,6 +76,17 @@ export interface NodeRuntime {
   artifactUrl?: string;
   error?: string;
   skipReason?: string;
+  /**
+   * The immutable AI-original row's artifact id, when the currently effective row is a
+   * `manual` edit of an AI draft.
+   *
+   * Carried through from `RunNodeView` so the card can guard "对比/恢复 AI 原稿": a manual
+   * artifact with no AI original to fall back to (e.g. a relay that was then hand-edited)
+   * must not offer an action that would land on an empty comparison.
+   */
+  aiOriginalArtifactId?: string;
+  /** Signed download URL for `aiOriginalArtifactId`. */
+  aiOriginalArtifactUrl?: string;
   /** Cost read back from the run view, so a refreshed page still shows it. */
   usage?: NodeUsage;
   awaitingApproval: boolean;
@@ -121,6 +132,12 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
       ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
       ...(node.error === undefined ? {} : { error: node.error }),
       ...(node.skipReason === undefined ? {} : { skipReason: node.skipReason }),
+      ...(node.aiOriginalArtifactId === undefined
+        ? {}
+        : { aiOriginalArtifactId: node.aiOriginalArtifactId }),
+      ...(node.aiOriginalArtifactUrl === undefined
+        ? {}
+        : { aiOriginalArtifactUrl: node.aiOriginalArtifactUrl }),
       ...(node.usage === undefined ? {} : { usage: usageFromReport(node.usage) }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
@@ -405,6 +422,7 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   not_reachable: '不在本次运行范围内',
   branch_not_selected: '未选中此分支',
   pruned: '已剪枝：该分支未被采纳',
+  relayed: '已人工接力跳过',
 };
 
 export function describeSkipReason(reason: string): string {
