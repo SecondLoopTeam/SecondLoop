@@ -27,7 +27,12 @@ import type {
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
-import { evaluatePreflight, sourceInputAttachments, validateTypes } from '@secondloop/core';
+import {
+  evaluatePreflight,
+  sourceInputAttachments,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
 import {
   ApiRequestError,
   Canvas,
@@ -2305,22 +2310,26 @@ export function App() {
     [diagnostics],
   );
   /**
-   * The edges the pre-run check is blocking on, derived live from the draft's type errors.
+   * The edges the pre-run check is blocking on, derived live from the draft.
    *
-   * Derived rather than stored: fixing the connection changes `errors` and the highlight
-   * clears by itself, and nothing about it can block an edit.
+   * Two sources, because structure and content are validated separately: `validateTypes`
+   * flags an incompatible connection, while `validateGraph` flags structural breakage such
+   * as an unknown slot or a wrong direction. Both carry the offending edge id, so merging
+   * them means 「画布定位」 actually pulses the line the operator must fix. Derived rather
+   * than stored: fixing the connection changes the graph and the highlight clears by
+   * itself, and nothing about it can block an edit.
    */
-  const blockedEdgeIds = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          errors
-            .map((entry) => entry.edgeId)
-            .filter((edgeId): edgeId is string => edgeId !== null),
-        ),
-      ),
-    [errors],
-  );
+  const blockedEdgeIds = useMemo(() => {
+    if (graph === null) return [];
+    const ids = new Set<string>();
+    for (const entry of errors) {
+      if (entry.edgeId !== null) ids.add(entry.edgeId);
+    }
+    for (const issue of validateGraph(graph)) {
+      if (issue.edgeId !== undefined) ids.add(issue.edgeId);
+    }
+    return Array.from(ids);
+  }, [errors, graph]);
 
   /**
    * The broken edge the warning overlay is describing.
@@ -2769,7 +2778,10 @@ export function App() {
           {preview.preview === null ? null : (
             <DiffPreviewPanel
               label={preview.preview.label}
-              scopeLabel={preview.preview.label}
+              // The scope tag is only shown for an AI proposal, whose label is already a
+              // plain-Chinese phrase. A manual edit's label ("connect step-<uuid> → …")
+              // must not leak onto the sheet.
+              scopeLabel={preview.preview.summary === undefined ? undefined : preview.preview.label}
               graph={graph}
               summary={preview.preview.summary}
               issues={preview.preview.issues}
