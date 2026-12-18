@@ -105,11 +105,11 @@ describe('detail tier action buttons', () => {
     const detail = render(React.createElement(StepCard, props(stepData())), runtime('detail'));
     const standard = render(React.createElement(StepCard, props(stepData())), runtime('standard'));
 
-    expect(labels(detail, '单跑')).toBe(1);
+    expect(labels(detail, '仅重试此步')).toBe(1);
     expect(labels(detail, '重跑下游')).toBe(1);
     expect(labels(detail, '查看详情')).toBe(1);
     // The detail tier is not allowed to grow a second row of the same actions.
-    expect(labels(detail, '单跑')).toBe(labels(standard, '单跑'));
+    expect(labels(detail, '仅重试此步')).toBe(labels(standard, '仅重试此步'));
     expect(labels(detail, '重跑下游')).toBe(labels(standard, '重跑下游'));
   });
 
@@ -170,20 +170,26 @@ describe('branch handles across zoom tiers', () => {
 });
 
 describe('direction A interaction regressions', () => {
-  // `fetch failed` renders copy without the word 重试, so a `>重试<` count isolates the button.
-  const failedRuntime = (lod: LodTier): CanvasRuntimeValue =>
+  const failedRuntime = (
+    lod: LodTier,
+    error = 'fetch failed',
+    extra: Partial<CanvasRuntimeValue> = {},
+  ): CanvasRuntimeValue =>
     runtime(lod, {
       runtimes: {
-        n1: { state: 'failed', attempt: 0, error: 'fetch failed', awaitingApproval: false, branchCandidates: [] },
+        n1: { state: 'failed', attempt: 0, error, awaitingApproval: false, branchCandidates: [] },
       },
+      ...extra,
     });
 
-  it('hides the failed step retry button at overview zoom', () => {
+  it('hides the failed step recovery buttons at overview zoom', () => {
     const overview = render(React.createElement(StepCard, props(stepData())), failedRuntime('overview'));
     const standard = render(React.createElement(StepCard, props(stepData())), failedRuntime('standard'));
 
-    expect(labels(overview, '重试')).toBe(0);
-    expect(labels(standard, '重试')).toBe(1);
+    expect(labels(overview, '仅重试此步')).toBe(0);
+    expect(labels(overview, '重跑下游')).toBe(0);
+    expect(labels(standard, '仅重试此步')).toBeGreaterThanOrEqual(1);
+    expect(labels(standard, '重跑下游')).toBeGreaterThanOrEqual(1);
   });
 
   it('does not repeat the cache-hit lightning as a literal glyph, and tags the switch with the node id', () => {
@@ -208,5 +214,165 @@ describe('direction A interaction regressions', () => {
     // another card's trigger can be told apart and closes this switcher.
     expect(cached).toContain('data-type-switcher-trigger="n1"');
     expect(cached).not.toContain('data-type-switcher-trigger="true"');
+  });
+});
+
+
+describe('failure recovery actions', () => {
+  const failedRuntime = (
+    state: { state: 'failed'; error: string },
+    extra: Partial<CanvasRuntimeValue> = {},
+  ): CanvasRuntimeValue =>
+    runtime('detail', {
+      runtimes: {
+        n1: { ...state, attempt: 0, awaitingApproval: false, branchCandidates: [] },
+      },
+      ...extra,
+    });
+
+  it('offers both explicit rerun scopes on a failed artifact card', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      failedRuntime({ state: 'failed', error: 'fetch failed' }),
+    );
+    expect(labels(html, '仅重试此步')).toBe(1);
+    expect(labels(html, '重跑下游')).toBe(1);
+    expect(html).toContain('去检查模型设置');
+    expect(html).toContain('连不上模型服务');
+  });
+
+  it('offers both explicit rerun scopes on a failed step card', () => {
+    const html = render(
+      React.createElement(StepCard, props(stepData())),
+      failedRuntime({ state: 'failed', error: 'cannot read output manifest' }),
+    );
+    // One pair in the floating bar and one pair in the failure block.
+    expect(labels(html, '仅重试此步')).toBe(2);
+    expect(labels(html, '重跑下游')).toBe(2);
+    // A business failure (missing manifest) must not send the operator to credentials.
+    expect(html).not.toContain('去检查模型设置');
+    expect(html).toContain('没有产出约定的产物文件');
+  });
+
+  it('shows the settings shortcut only for model/credential-looking errors', () => {
+    const model = render(
+      React.createElement(StepCard, props(stepData())),
+      failedRuntime({ state: 'failed', error: 'llm upstream responded 401' }),
+    );
+    const business = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      failedRuntime({ state: 'failed', error: 'node s1 timed out' }),
+    );
+    expect(model).toContain('去检查模型设置');
+    expect(business).not.toContain('去检查模型设置');
+  });
+});
+
+describe('artifact busy state', () => {
+  it('shows a visible busy indicator while running or queued', () => {
+    const running = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        runtimes: {
+          n1: { state: 'running', attempt: 0, awaitingApproval: false, branchCandidates: [] },
+        },
+      }),
+    );
+    expect(running).toContain('data-busy="true"');
+    expect(running).toContain('生成中…');
+    expect(running).toContain('animate-spin');
+
+    const queued = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        runtimes: {
+          n1: { state: 'queued', attempt: 0, awaitingApproval: false, branchCandidates: [] },
+        },
+      }),
+    );
+    expect(queued).toContain('data-busy="true"');
+  });
+
+  it('stays idle when there is no run at all', () => {
+    const idle = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
+    expect(idle).not.toContain('data-busy="true"');
+    expect(idle).not.toContain('生成中…');
+  });
+});
+
+describe('pruned cards and diff badges', () => {
+  it('marks skipped and rejected cards with the pruned class', () => {
+    const skippedArtifact = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        runtimes: {
+          n1: {
+            state: 'skipped',
+            attempt: 0,
+            skipReason: 'stale',
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+        },
+      }),
+    );
+    expect(skippedArtifact).toContain('slc-node--pruned');
+    expect(skippedArtifact).toContain('已跳过');
+
+    const rejectedStep = render(
+      React.createElement(StepCard, props(stepData())),
+      runtime('detail', {
+        runtimes: {
+          n1: {
+            state: 'skipped',
+            attempt: 0,
+            branchOutcome: 'rejected',
+            skipReason: 'branch_not_selected',
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+        },
+      }),
+    );
+    expect(rejectedStep).toContain('slc-node--pruned');
+  });
+
+  it('shows added, modified and removed diff badges', () => {
+    const added = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        highlight: {
+          addedNodes: [{ id: 'n1' } as never],
+          modifiedNodeIds: [],
+          removedNodes: [],
+          addedEdges: [],
+          modifiedEdgeIds: [],
+          removedEdges: [],
+        },
+      }),
+    );
+    expect(added).toContain('新增');
+
+    const modified = render(
+      React.createElement(StepCard, props(stepData())),
+      runtime('detail', {
+        highlight: {
+          addedNodes: [],
+          modifiedNodeIds: ['n1'],
+          removedNodes: [],
+          addedEdges: [],
+          modifiedEdgeIds: [],
+          removedEdges: [],
+        },
+      }),
+    );
+    expect(modified).toContain('已修改');
+
+    const removed = render(
+      React.createElement(ArtifactCard, props(artifactData({ ghost: true }))),
+      runtime('detail'),
+    );
+    expect(removed).toContain('将移除');
+    expect(removed).toContain('slc-node--ghost');
   });
 });

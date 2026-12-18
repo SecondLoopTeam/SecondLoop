@@ -7,7 +7,7 @@ import { describeSkipReason, formatCost, formatDuration } from './run-state.js';
 import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
-import { describeRunError } from './error-text.js';
+import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
@@ -65,7 +65,7 @@ const BRANCH_PILL: Record<BranchOutput['tone'], string> = {
 export function StepCard(props: NodeProps<StepFlowNode>) {
   const { id, data, selected } = props;
   const runtime = useCanvasRuntime();
-  const { lod, runtimes, streams } = runtime;
+  const { lod, runtimes, streams, highlight } = runtime;
   const node = runtimes[id];
   const stream = streams[id];
   const [steering, setSteering] = useState(false);
@@ -73,6 +73,14 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
+  const pruned = node?.state === 'skipped' || node?.branchOutcome === 'rejected';
+  const diffBadge: 'added' | 'modified' | 'removed' | null = data.ghost
+    ? 'removed'
+    : highlight.addedNodes.some((candidate) => candidate.id === id)
+      ? 'added'
+      : highlight.modifiedNodeIds.includes(id)
+        ? 'modified'
+        : null;
   const source = sourceOf(data.kind, data.variantBase !== undefined);
   const sourceBadge = SOURCE_BADGE[source];
   // A `request_human_login` checkpoint parks the step until the operator completes a live
@@ -208,6 +216,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     usageLine,
     errorText,
     data.label,
+    diffBadge,
   ]);
 
   const iconBg =
@@ -226,7 +235,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         borderClass,
         ringClass,
         expandedCard ? 'flex flex-col gap-2.5 p-3.5' : 'flex min-h-[68px] items-center gap-3 px-3.5 py-2.5',
-        data.ghost ? 'border-dashed opacity-40' : '',
+        pruned ? 'slc-node--pruned' : '',
+        data.ghost ? 'slc-node--ghost' : '',
       ]
         .filter((name) => name.length > 0)
         .join(' ')}
@@ -258,7 +268,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           <div className="floating-shadow flex items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
             <FloatingAction
               icon="play_arrow"
-              label="单跑"
+              label="仅重试此步"
               onClick={() => runtime.onRerun(id, 'single')}
             />
             <FloatingDivider />
@@ -317,6 +327,13 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             {subtitle.text}
           </span>
+          {diffBadge === null ? null : (
+            <span
+              className={`mt-1 inline-flex w-fit items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
+            >
+              {diffBadgeLabel(diffBadge)}
+            </span>
+          )}
         </div>
       </div>
 
@@ -388,14 +405,34 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             </p>
           </div>
           {detailed ? (
-            <button
-              type="button"
-              className="nodrag nopan flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-danger-solid font-label-md text-label-md text-white hover:opacity-90"
-              onClick={() => runtime.onRerun(id, 'downstream')}
-            >
-              <CardIcon name="refresh" size={14} />
-              重试
-            </button>
+            <div className="nodrag nopan flex flex-wrap gap-1">
+              <button
+                type="button"
+                className="flex h-6 flex-1 items-center justify-center gap-1 rounded-[6px] bg-danger-solid px-2 font-label-sm text-label-sm text-white hover:opacity-90"
+                onClick={() => runtime.onRerun(id, 'single')}
+              >
+                <CardIcon name="refresh" size={12} />
+                仅重试此步
+              </button>
+              <button
+                type="button"
+                className="flex h-6 flex-1 items-center justify-center gap-1 rounded-[6px] border border-step-fail-border bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
+                onClick={() => runtime.onRerun(id, 'downstream')}
+              >
+                <CardIcon name="fast_forward" size={12} />
+                重跑下游
+              </button>
+              {errorLooksLikeModelConfig(node?.error ?? '') ? (
+                <button
+                  type="button"
+                  className="flex h-6 items-center justify-center gap-1 rounded-[6px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
+                  onClick={() => runtime.onOpenSettings?.()}
+                >
+                  <CardIcon name="tune" size={12} />
+                  去检查模型设置
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : errorText !== undefined && !skipped ? (
@@ -483,6 +520,19 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       />
     </article>
   );
+}
+
+/** The diff badge's ground and ink, shared by both card kinds. */
+function diffBadgeClass(badge: 'added' | 'modified' | 'removed'): string {
+  if (badge === 'added') return 'border-success/30 bg-success-soft text-success-ink';
+  if (badge === 'modified') return 'border-warning/40 bg-warning-soft text-warning-ink';
+  return 'border-danger/40 bg-danger-soft text-danger-ink';
+}
+
+function diffBadgeLabel(badge: 'added' | 'modified' | 'removed'): string {
+  if (badge === 'added') return '新增';
+  if (badge === 'modified') return '已修改';
+  return '将移除';
 }
 
 function FloatingAction(props: {

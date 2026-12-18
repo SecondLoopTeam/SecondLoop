@@ -1,0 +1,203 @@
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, useInternalNode } from '@xyflow/react';
+import type { EdgeProps, InternalNode } from '@xyflow/react';
+import type { EdgePillBox } from './edge-pill.js';
+import { EDGE_PILL_GAP, estimatePillSize, placeEdgePill } from './edge-pill.js';
+import type { FlowEdge, FlowEdgeData } from './graph-to-flow.js';
+
+/**
+ * The one edge component the canvas draws.
+ *
+ * React Flow's default edge can paint a stroke and a text label, but the run path needs
+ * more than that: a state-coloured line, a flowing dash for the running path, an arrow
+ * whose colour matches the line, and a data pill that is clamped clear of the cards it
+ * connects. Doing all of that here keeps `graph-to-flow` a pure data mapping: the edge's
+ * priority (ghost > diff highlight > runtime > static type) is encoded in its class list,
+ * and the styling lives in the stylesheet's semantic tokens.
+ */
+
+type VisualState =
+  | 'ghost'
+  | 'diff-added'
+  | 'diff-modified'
+  | 'succeeded'
+  | 'running'
+  | 'failed'
+  | 'muted'
+  | 'valid'
+  | 'warning'
+  | 'incompatible';
+
+function visualStateOf(data: FlowEdgeData): VisualState {
+  if (data.ghost || data.diffHighlight === 'removed') return 'ghost';
+  if (data.diffHighlight === 'added') return 'diff-added';
+  if (data.diffHighlight === 'modified') return 'diff-modified';
+  const runtime = data.runtime?.state ?? 'idle';
+  if (runtime === 'succeeded' || runtime === 'running' || runtime === 'failed' || runtime === 'muted') {
+    return runtime;
+  }
+  return data.typeState;
+}
+
+/** Arrow fill per visual state, always a token so both themes follow. */
+const MARKER_COLOR: Record<VisualState, string> = {
+  ghost: 'var(--sl-edge-removed)',
+  'diff-added': 'var(--sl-edge-added)',
+  'diff-modified': 'var(--sl-edge-modified)',
+  succeeded: 'var(--sl-edge-success)',
+  running: 'var(--sl-edge-running)',
+  failed: 'var(--sl-edge-failed)',
+  muted: 'var(--sl-edge-muted)',
+  valid: 'var(--sl-success)',
+  warning: 'var(--sl-warning)',
+  incompatible: 'var(--sl-danger)',
+};
+
+function staticLabelOf(data: FlowEdgeData): string | undefined {
+  switch (data.kind) {
+    case 'data':
+      return data.typeState === 'valid'
+        ? undefined
+        : `${data.slot} · ${data.typeState === 'incompatible' ? '格式不匹配' : '请检查字段'}`;
+    case 'branch':
+      return data.condition ?? data.slot;
+    case 'loop':
+      return data.maxIterations === undefined ? '循环' : `最多循环 ${data.maxIterations} 次`;
+    case 'prune':
+      return data.condition ?? '未采用分支';
+  }
+}
+
+function diffLabelOf(data: FlowEdgeData): string | undefined {
+  if (data.ghost || data.diffHighlight === 'removed') return '将移除';
+  if (data.diffHighlight === 'added') return '新增';
+  if (data.diffHighlight === 'modified') return '格式已变更';
+  return undefined;
+}
+
+const LABEL_TONE: Record<VisualState, string> = {
+  ghost: 'border-danger/40 text-danger-ink',
+  'diff-added': 'border-success/40 text-success-ink',
+  'diff-modified': 'border-warning/40 text-warning-ink',
+  succeeded: 'border-success/40 text-success-ink',
+  running: 'border-accent/40 text-accent-ink',
+  failed: 'border-danger/40 text-danger-ink',
+  muted: 'border-border-step text-text-muted',
+  valid: 'border-border-step text-success-ink',
+  warning: 'border-warning/40 text-warning-ink',
+  incompatible: 'border-danger/40 text-danger-ink',
+};
+
+function measuredBox(node: InternalNode | undefined): EdgePillBox | null {
+  if (node === undefined) return null;
+  const width = node.measured.width ?? 0;
+  const height = node.measured.height ?? 0;
+  if (width <= 0 || height <= 0) return null;
+  return {
+    x: node.internals.positionAbsolute.x,
+    y: node.internals.positionAbsolute.y,
+    width,
+    height,
+  };
+}
+
+export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
+  const {
+    id,
+    source,
+    target,
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    sourcePosition,
+    targetPosition,
+    data,
+  } = props;
+  const sourceNode = useInternalNode(source);
+  const targetNode = useInternalNode(target);
+  const [edgePath, labelX, labelY] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+  });
+
+  if (data === undefined) {
+    return <BaseEdge id={id} path={edgePath} />;
+  }
+
+  const visual = visualStateOf(data);
+  const markerColor = MARKER_COLOR[visual];
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const markerId = `slc-arrow-${safeId}-${visual}`;
+  const markerUrl = `url(#${markerId})`;
+  const isLoop = data.kind === 'loop';
+
+  const diffLabel = diffLabelOf(data);
+  const runtime = data.runtime;
+  const showPill =
+    diffLabel === undefined &&
+    data.ghost !== true &&
+    runtime?.state === 'succeeded' &&
+    runtime.pill !== undefined;
+  const pill = showPill ? runtime?.pill : undefined;
+  const placement =
+    pill === undefined
+      ? null
+      : placeEdgePill({
+          source: measuredBox(sourceNode),
+          target: measuredBox(targetNode),
+          midpoint: { x: labelX, y: labelY },
+          pill: estimatePillSize(pill.text),
+          gap: EDGE_PILL_GAP,
+        });
+  const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
+
+  return (
+    <>
+      <defs>
+        <marker
+          id={markerId}
+          viewBox="0 0 12 12"
+          refX="10"
+          refY="6"
+          markerWidth="12"
+          markerHeight="12"
+          markerUnits="userSpaceOnUse"
+          orient="auto-start-reverse"
+        >
+          <path className="slc-edge-marker" d="M 1 1 L 11 6 L 1 11 Z" fill={markerColor} />
+        </marker>
+      </defs>
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        {...(isLoop ? { markerStart: markerUrl } : { markerEnd: markerUrl })}
+      />
+      <EdgeLabelRenderer>
+        {pill !== undefined && placement?.visible === true ? (
+          <div
+            className="nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border border-pill-border bg-pill-bg px-2 py-0.5 font-mono-sm text-mono-sm text-pill-ink"
+            style={{
+              transform: `translate(-50%, -50%) translate(${String(placement.x)}px, ${String(placement.y)}px)`,
+            }}
+            data-edge-pill={id}
+          >
+            {pill.text}
+          </div>
+        ) : staticLabel === undefined ? null : (
+          <div
+            className={`nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm ${LABEL_TONE[visual]}`}
+            style={{
+              transform: `translate(-50%, -50%) translate(${String(labelX)}px, ${String(labelY)}px)`,
+            }}
+          >
+            {staticLabel}
+          </div>
+        )}
+      </EdgeLabelRenderer>
+    </>
+  );
+}

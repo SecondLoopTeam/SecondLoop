@@ -5,6 +5,8 @@ import type {
   DataTypeSpec,
   GraphIR,
   PortSpec,
+  RunNodeView,
+  RunView,
   StepNode,
 } from '@secondloop/core';
 import {
@@ -67,6 +69,21 @@ function graph(overrides: Partial<GraphIR> = {}): GraphIR {
     edges: [],
     blackboardSchemaVersion: 1,
     ...overrides,
+  };
+}
+
+function runView(nodes: RunNodeView[]): RunView {
+  return {
+    runId: 'run-1',
+    workspaceId: 'ws-1',
+    graphId: 'g',
+    graphVersion: 1,
+    runNumber: 1,
+    status: 'succeeded',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    nodes,
+    lastSeq: 1,
   };
 }
 
@@ -136,11 +153,11 @@ describe('graphToFlow', () => {
     const { edges, nodes } = graphToFlow(g, {});
     expect(edges[0]?.data?.typeState).toBe('incompatible');
     expect(edges[0]?.data?.diagnostics.length).toBeGreaterThan(0);
-    // The run-blocking state must be visibly different from a plain red-free edge: it is
-    // thicker and dashed as well as red.
-    expect(edges[0]?.style?.stroke).toBe('var(--sl-danger)');
-    expect(edges[0]?.style?.strokeWidth).toBe(3);
-    expect(edges[0]?.style?.strokeDasharray).toBeDefined();
+    // The custom edge reads its colours and dashes from the semantic class, never inline hex.
+    expect(edges[0]?.type).toBe('slc');
+    expect(edges[0]?.className).toContain('slc-edge--incompatible');
+    expect(edges[0]?.label).toContain('格式不匹配');
+    expect(edges[0]?.data?.runtime?.state).toBe('idle');
     expect(artifactData(nodes[0]?.data).typeState).toBe('incompatible');
     expect(stepData(nodes[1]?.data).typeState).toBe('incompatible');
   });
@@ -185,7 +202,7 @@ describe('graphToFlow', () => {
     expect(graphToFlow(declared, {}).edges[0]?.data?.typeState).toBe('valid');
   });
 
-  it('keeps the edge kind as the line style and the type state as the colour', () => {
+  it('keeps the edge kind and the static type state as semantic classes', () => {
     const g = graph({
       nodes: [
         artifact('a', { media: 'markdown', cardinality: 'single' }),
@@ -200,18 +217,15 @@ describe('graphToFlow', () => {
       ],
     });
     const byId = new Map(graphToFlow(g, {}).edges.map((entry) => [entry.id, entry]));
-    // Solid data edge carries no dash at all; each other kind has its own.
-    expect(byId.get('data')?.style?.strokeDasharray).toBeUndefined();
-    expect(byId.get('branch')?.style?.strokeDasharray).toBe('7 4');
-    expect(byId.get('loop')?.style?.strokeDasharray).toBe('3 5');
-    expect(byId.get('prune')?.style?.strokeDasharray).toBe('4 4');
-    // A loop edge points backwards, so its arrowhead is at the source.
-    expect(byId.get('loop')?.markerStart).toBeDefined();
-    expect(byId.get('loop')?.markerEnd).toBeUndefined();
-    // All four are valid, so all four share the valid colour.
-    expect(new Set([...byId.values()].map((entry) => entry.style?.stroke))).toEqual(
-      new Set(['var(--sl-success)']),
-    );
+    for (const entry of byId.values()) {
+      expect(entry.type).toBe('slc');
+      expect(entry.data?.runtime?.state).toBe('idle');
+      expect(entry.className).toContain('slc-edge--valid');
+    }
+    expect(byId.get('data')?.className).toContain('slc-edge--kind-data');
+    expect(byId.get('branch')?.className).toContain('slc-edge--kind-branch');
+    expect(byId.get('loop')?.className).toContain('slc-edge--kind-loop');
+    expect(byId.get('prune')?.className).toContain('slc-edge--kind-prune');
   });
 
   it('reports an edge whose step no longer declares the slot as incompatible', () => {
@@ -251,7 +265,12 @@ describe('graphToFlow', () => {
     expect(stepData(ghost?.data).ghost).toBe(true);
     expect(ghost?.draggable).toBe(false);
     expect(ghost?.connectable).toBe(false);
-    expect(edges.find((entry) => entry.id === 'e1')?.data?.ghost).toBe(true);
+    const ghostEdge = edges.find((entry) => entry.id === 'e1');
+    expect(ghostEdge?.type).toBe('slc');
+    expect(ghostEdge?.data?.ghost).toBe(true);
+    expect(ghostEdge?.data?.diffHighlight).toBe('removed');
+    expect(ghostEdge?.className).toContain('slc-edge--ghost');
+    expect(ghostEdge?.label).toBe('将移除');
   });
 
   it('draws a node a pending diff would add, with the type state of the edges it would get', () => {
@@ -273,8 +292,11 @@ describe('graphToFlow', () => {
     // server will refuse.
     expect(stepData(writer?.data).typeState).toBe('incompatible');
     expect(stepData(writer?.data).ghost).toBe(false);
-    expect(edges.find((entry) => entry.id === 'e2')?.data?.typeState).toBe('incompatible');
-    expect(edges.find((entry) => entry.id === 'e2')?.className).toContain('slc-edge--added');
+    const renderedAddedEdge = edges.find((entry) => entry.id === 'e2');
+    expect(renderedAddedEdge?.type).toBe('slc');
+    expect(renderedAddedEdge?.data?.typeState).toBe('incompatible');
+    expect(renderedAddedEdge?.data?.diffHighlight).toBe('added');
+    expect(renderedAddedEdge?.className).toContain('slc-edge--added');
   });
 
   it('does not draw an added node twice once the batch has landed', () => {
@@ -333,6 +355,142 @@ describe('graphToFlow', () => {
     const positions = flowNodesToPositions(nodes);
     expect(Object.keys(positions).sort()).toEqual(['a', 'b']);
     expect(positions.gone).toBeUndefined();
+  });
+});
+
+describe('edge runtime state and priority', () => {
+  function runtimeGraph(): GraphIR {
+    return graph({
+      nodes: [
+        artifact('brief', { media: 'markdown', cardinality: 'single' }),
+        step('render', {
+          outputs: [port('card', { media: 'image', cardinality: 'list' })],
+        }),
+        artifact('card', { media: 'image', cardinality: 'list' }, { label: '配图' }),
+      ],
+      edges: [
+        { id: 'e1', source: 'brief', target: 'render', slot: 'source', kind: 'data', direction: 'artifact_to_step' },
+        { id: 'e2', source: 'render', target: 'card', slot: 'card', kind: 'data', direction: 'step_to_artifact' },
+      ],
+    });
+  }
+
+  it('injects the derived runtime state and pill when a run is selected', () => {
+    const g = runtimeGraph();
+    const run = runView([
+      { nodeId: 'brief', state: 'succeeded', attempt: 1 },
+      { nodeId: 'render', state: 'succeeded', attempt: 1 },
+      {
+        nodeId: 'card',
+        state: 'succeeded',
+        attempt: 1,
+        fromCache: true,
+        mediaUrls: ['/a.png', '/b.png', '/c.png'],
+      },
+    ]);
+    const { edges } = graphToFlow(g, {}, { run });
+    const byId = new Map(edges.map((entry) => [entry.id, entry]));
+    expect(byId.get('e1')?.data?.runtime?.state).toBe('succeeded');
+    expect(byId.get('e1')?.className).toContain('slc-edge--run-succeeded');
+    expect(byId.get('e2')?.data?.runtime?.pill?.text).toBe('配图 · 3 张 · 缓存');
+    expect(byId.get('e2')?.data?.runtime?.pill?.cached).toBe(true);
+    expect(byId.get('e2')?.className).toContain('slc-edge--run-succeeded');
+  });
+
+  it('keeps every edge idle when no run is selected', () => {
+    const { edges } = graphToFlow(runtimeGraph(), {}, { run: null });
+    for (const entry of edges) {
+      expect(entry.data?.runtime?.state).toBe('idle');
+      expect(entry.data?.runtime?.pill).toBeUndefined();
+      expect(entry.className).toContain('slc-edge--valid');
+    }
+  });
+
+  it('gives a diff highlight priority over the runtime state and hides its pill', () => {
+    const g = runtimeGraph();
+    const run = runView([
+      { nodeId: 'brief', state: 'succeeded', attempt: 1 },
+      { nodeId: 'render', state: 'succeeded', attempt: 1 },
+      { nodeId: 'card', state: 'succeeded', attempt: 1, fromCache: true },
+    ]);
+    const modified = g.edges[1]!;
+    const { edges } = graphToFlow(g, {}, {
+      run,
+      highlight: { ...emptyHighlight(), modifiedEdgeIds: [modified.id] },
+    });
+    const edge = edges.find((entry) => entry.id === 'e2');
+    expect(edge?.data?.diffHighlight).toBe('modified');
+    expect(edge?.data?.runtime?.state).toBe('succeeded');
+    expect(edge?.className).toContain('slc-edge--modified');
+    expect(edge?.className).not.toContain('slc-edge--run-succeeded');
+  });
+
+  it('gives ghost removal the highest priority over both diff and runtime', () => {
+    const g = runtimeGraph();
+    const run = runView([
+      { nodeId: 'brief', state: 'succeeded', attempt: 1 },
+      { nodeId: 'render', state: 'succeeded', attempt: 1 },
+      { nodeId: 'card', state: 'succeeded', attempt: 1, fromCache: true },
+    ]);
+    const removed = g.edges[1]!;
+    const { edges } = graphToFlow(g, {}, {
+      run,
+      highlight: { ...emptyHighlight(), modifiedEdgeIds: [removed.id], removedEdges: [removed] },
+    });
+    const edge = edges.find((entry) => entry.id === 'e2');
+    expect(edge?.data?.ghost).toBe(true);
+    expect(edge?.className).toContain('slc-edge--ghost');
+    expect(edge?.className).not.toContain('slc-edge--run-succeeded');
+    expect(edge?.className).not.toContain('slc-edge--modified');
+    expect(edge?.label).toBe('将移除');
+  });
+
+  it('adds the blocked class on top of the edge state', () => {
+    const g = runtimeGraph();
+    const { edges } = graphToFlow(g, {}, { blockedEdgeIds: ['e1'] });
+    const blocked = edges.find((entry) => entry.id === 'e1');
+    expect(blocked?.className).toContain('slc-edge--blocked');
+    expect(blocked?.className).toContain('slc-edge--valid');
+  });
+});
+
+describe('Chinese static edge labels', () => {
+  it('translates the machine-ish labels while keeping branch conditions', () => {
+    const g = graph({
+      nodes: [
+        artifact('img', { media: 'image', cardinality: 'single' }),
+        artifact('note', {
+          media: 'json',
+          cardinality: 'single',
+        }),
+        step('writer', {
+          inputs: [port('source', { media: 'markdown', cardinality: 'single' })],
+        }),
+        step('jsonStep', {
+          inputs: [
+            port('note', {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { coverPrompt: 'string' },
+            }),
+          ],
+        }),
+        artifact('card', { media: 'image', cardinality: 'single' }),
+      ],
+      edges: [
+        edge('bad', 'img', 'writer', 'source', 'data'),
+        edge('warn', 'note', 'jsonStep', 'note', 'data'),
+        { id: 'loop', source: 'writer', target: 'card', slot: 'card', kind: 'loop', direction: 'step_to_artifact', maxIterations: 3 },
+        { id: 'prune', source: 'writer', target: 'card', slot: 'card', kind: 'prune', direction: 'step_to_artifact' },
+        { id: 'branch', source: 'writer', target: 'card', slot: 'card', kind: 'branch', direction: 'step_to_artifact', condition: '审核通过' },
+      ],
+    });
+    const byId = new Map(graphToFlow(g, {}).edges.map((entry) => [entry.id, entry]));
+    expect(byId.get('bad')?.label).toBe('source · 格式不匹配');
+    expect(byId.get('warn')?.label).toBe('note · 请检查字段');
+    expect(byId.get('loop')?.label).toBe('最多循环 3 次');
+    expect(byId.get('prune')?.label).toBe('未采用分支');
+    expect(byId.get('branch')?.label).toBe('审核通过');
   });
 });
 

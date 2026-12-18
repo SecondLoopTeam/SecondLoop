@@ -71,6 +71,13 @@ describe('estimateNodeSize', () => {
     );
   });
 
+  it('grows an artifact estimate for the busy banner and the failure recovery area', () => {
+    const idle = estimateNodeSize(artifact()).height;
+    expect(estimateNodeSize(artifact(), { state: 'running' }).height).toBeGreaterThan(idle);
+    expect(estimateNodeSize(artifact(), { state: 'queued' }).height).toBeGreaterThan(idle);
+    expect(estimateNodeSize(artifact(), { state: 'failed' }).height).toBeGreaterThan(idle);
+  });
+
   it('adds a row per named handle once a step forks', () => {
     expect(estimateNodeSize(step(), { branchCount: 2 }).height).toBeGreaterThan(
       estimateNodeSize(step()).height,

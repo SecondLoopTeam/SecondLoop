@@ -1,5 +1,4 @@
 import type { Edge, Node } from '@xyflow/react';
-import type { CSSProperties } from 'react';
 import type {
   ArtifactNode,
   BipartiteEdge,
@@ -16,10 +15,13 @@ import type {
   MediaKind,
   NodeBudget,
   PortSpec,
+  RunView,
   SourceAttachment,
   StepNode,
   TypeMatchState,
 } from '@secondloop/core';
+import { deriveEdgeRuntimes } from './edge-runtime.js';
+import type { EdgeRuntimeView } from './edge-runtime.js';
 import {
   compareDataTypes,
   entryArtifactIds,
@@ -124,6 +126,10 @@ export type FlowEdgeData = {
   /** Operator-facing explanations, one line per failed layer. */
   diagnostics: readonly string[];
   ghost: boolean;
+  /** Runtime state derived from the selected run; idle when no run is selected. */
+  runtime?: EdgeRuntimeView;
+  /** Diff preview state; a diff highlight outranks the runtime and hides its data pill. */
+  diffHighlight?: 'added' | 'modified' | 'removed';
 };
 
 export type FlowEdge = Edge<FlowEdgeData>;
@@ -175,32 +181,6 @@ export function emptyHighlight(): FlowHighlight {
 const FALLBACK_COLUMNS = 4;
 const FALLBACK_COLUMN_WIDTH = 320;
 const FALLBACK_ROW_HEIGHT = 220;
-
-/**
- * Edge colour per type state, read from the semantic tokens.
- *
- * The values live in the stylesheet's `:root` / `.dark` blocks and nowhere else, so an
- * edge follows the theme without this module knowing which theme is on — and a single
- * definition of "warning" covers the edge, the badge and the card border.
- */
-const TYPE_STROKE: Record<TypeMatchState, string> = {
-  valid: 'var(--sl-success)',
-  warning: 'var(--sl-warning)',
-  incompatible: 'var(--sl-danger)',
-};
-
-/** Line style per edge kind; `undefined` means solid. */
-const KIND_DASH: Record<EdgeKind, string | undefined> = {
-  data: undefined,
-  branch: '7 4',
-  loop: '3 5',
-  prune: '4 4',
-};
-
-/** An `incompatible` edge always reads as dashed, even when its kind is solid. */
-const INCOMPATIBLE_DASH = '6 3';
-
-const GHOST_STROKE = 'var(--sl-text-muted)';
 
 function fallbackPosition(index: number): { x: number; y: number } {
   return {
@@ -288,92 +268,86 @@ function isPreviewEntry(
   return !previewEdges.some((edge) => edge.target === nodeId);
 }
 
+type EdgeDiffHighlight = NonNullable<FlowEdgeData['diffHighlight']>;
+
+/**
+ * The operator-facing label of a static edge, in plain Chinese.
+ *
+ * `branch` keeps the author's condition/slot verbatim; the other kinds translate the
+ * machine-ish English labels that used to leak onto the canvas.
+ */
+function staticEdgeLabel(edge: BipartiteEdge, state: TypeMatchState): string | undefined {
+  switch (edge.kind) {
+    case 'data':
+      return state === 'valid'
+        ? undefined
+        : `${edge.slot} · ${state === 'incompatible' ? '格式不匹配' : '请检查字段'}`;
+    case 'branch':
+      return edge.condition ?? edge.slot;
+    case 'loop':
+      return edge.maxIterations === undefined ? '循环' : `最多循环 ${edge.maxIterations} 次`;
+    case 'prune':
+      return edge.condition ?? '未采用分支';
+  }
+}
+
+/**
+ * The class list that encodes the edge's visual priority.
+ *
+ * Ghost removal outranks a diff highlight, which outranks the run state, which outranks
+ * the static type tri-state. `blocked` is an overlay that is always appended so a run-gate
+ * refusal stays visible even on an otherwise healthy edge. The actual colours and dashes
+ * live in `styles.css`, read from the semantic tokens.
+ */
+function edgeClassName(options: {
+  state: TypeMatchState;
+  kind: EdgeKind;
+  blocked: boolean;
+  runtime: EdgeRuntimeView | undefined;
+  diffHighlight: EdgeDiffHighlight | undefined;
+  ghost?: boolean;
+}): string {
+  const classes = ['slc-edge'];
+  const ghost = options.ghost === true || options.diffHighlight === 'removed';
+  if (ghost) {
+    classes.push('slc-edge--ghost', 'slc-edge--removed');
+  } else if (options.diffHighlight === 'added' || options.diffHighlight === 'modified') {
+    classes.push(`slc-edge--${options.diffHighlight}`);
+  } else {
+    const runState = options.runtime?.state ?? 'idle';
+    if (runState !== 'idle') classes.push(`slc-edge--run-${runState}`);
+    else classes.push(`slc-edge--${options.state}`);
+  }
+  if (!ghost) classes.push(`slc-edge--kind-${options.kind}`);
+  if (options.blocked) classes.push('slc-edge--blocked');
+  return classes.join(' ');
+}
+
 function edgePresentation(
   edge: BipartiteEdge,
   state: TypeMatchState,
   blocked: boolean,
+  runtime: EdgeRuntimeView | undefined,
+  diffHighlight: EdgeDiffHighlight | undefined,
 ): Partial<FlowEdge> {
-  const stroke = TYPE_STROKE[state];
-  const style: CSSProperties = { stroke, strokeWidth: state === 'incompatible' ? 3 : 1.5 };
-  const dash =
-    state === 'incompatible' ? (KIND_DASH[edge.kind] ?? INCOMPATIBLE_DASH) : KIND_DASH[edge.kind];
-  if (dash !== undefined) style.strokeDasharray = dash;
-  if (edge.kind === 'prune') style.opacity = 0.55;
-
-  const arrow = { type: 'arrowclosed' as const, color: stroke, width: 18, height: 18 };
-  const labelBgStyle = { fill: 'var(--sl-surface)', fillOpacity: 0.9 };
-  const labelStyle = { fill: stroke, fontSize: 11, fontWeight: 600 };
-
-  const className = ['slc-edge', `slc-edge--${state}`, blocked ? 'slc-edge--blocked' : '']
-    .filter((name) => name.length > 0)
-    .join(' ');
-
-  switch (edge.kind) {
-    case 'data':
-      return {
-        style,
-        className,
-        markerEnd: arrow,
-        ...(state === 'valid'
-          ? {}
-          : {
-              label: `${edge.slot} · ${state === 'incompatible' ? 'type mismatch' : 'check fields'}`,
-              labelShowBg: true,
-              labelStyle,
-              labelBgStyle,
-            }),
-      };
-
-    case 'branch':
-      return {
-        style,
-        className,
-        markerEnd: arrow,
-        label: edge.condition ?? edge.slot,
-        labelShowBg: true,
-        labelStyle,
-        labelBgStyle,
-      };
-
-    case 'loop':
-      // A bounded back-edge carries data backwards, so the arrowhead sits at its source.
-      return {
-        style,
-        className,
-        markerStart: arrow,
-        label: edge.maxIterations === undefined ? 'loop' : `loop <= ${edge.maxIterations}`,
-        labelShowBg: true,
-        labelStyle,
-        labelBgStyle,
-      };
-
-    case 'prune':
-      return {
-        style,
-        className,
-        markerEnd: arrow,
-        label: edge.condition ?? 'prune',
-        labelShowBg: true,
-        labelStyle,
-        labelBgStyle,
-      };
-  }
+  const label = staticEdgeLabel(edge, state);
+  const className = edgeClassName({
+    state,
+    kind: edge.kind,
+    blocked,
+    runtime,
+    diffHighlight,
+  });
+  return {
+    className,
+    ...(label === undefined ? {} : { label }),
+  };
 }
 
-function ghostEdgePresentation(edge: BipartiteEdge): Partial<FlowEdge> {
-  const style: CSSProperties = {
-    stroke: GHOST_STROKE,
-    strokeWidth: 1.5,
-    strokeDasharray: '2 6',
-    opacity: 0.7,
-  };
+function ghostEdgePresentation(): Partial<FlowEdge> {
   return {
-    style,
-    className: 'slc-edge slc-edge--ghost',
-    label: 'removed',
-    labelShowBg: true,
-    labelStyle: { fill: GHOST_STROKE, fontSize: 10 },
-    labelBgStyle: { fill: 'var(--sl-surface)', fillOpacity: 0.9 },
+    className: 'slc-edge slc-edge--ghost slc-edge--removed',
+    label: '将移除',
   };
 }
 
@@ -511,6 +485,8 @@ export interface GraphToFlowOptions {
   highlight?: FlowHighlight;
   /** Edges the run gate refuses to start on, so the canvas can pulse them. */
   blockedEdgeIds?: readonly string[];
+  /** The selected run, used to derive per-edge runtime state; absent/null means idle. */
+  run?: RunView | null;
   /**
    * Folded into the derived nodes rather than patched onto them afterwards.
    *
@@ -533,6 +509,7 @@ export function graphToFlow(
   const addedEdgeIds = new Set((highlight?.addedEdges ?? []).map((edge) => edge.id));
   const modifiedEdges = new Set(highlight?.modifiedEdgeIds ?? []);
   const blockedEdges = new Set(options.blockedEdgeIds ?? []);
+  const edgeRuntimes = deriveEdgeRuntimes(graph, options.run ?? null);
   const previewEdges = highlight?.addedEdges ?? [];
   const removedEdgeIds = new Set((highlight?.removedEdges ?? []).map((edge) => edge.id));
   // The fork is computed over the saved edges *and* the ones a pending batch would add, so
@@ -668,6 +645,12 @@ export function graphToFlow(
 
   const edges: FlowEdge[] = graph.edges.map((edge) => {
     const compared = edgeTypeState(graph, edge);
+    const runtime = edgeRuntimes[edge.id] ?? { state: 'idle' };
+    const diffHighlight: EdgeDiffHighlight | undefined = addedEdgeIds.has(edge.id)
+      ? 'added'
+      : modifiedEdges.has(edge.id)
+        ? 'modified'
+        : undefined;
     const data: FlowEdgeData = {
       kind: edge.kind,
       direction: edge.direction,
@@ -677,33 +660,25 @@ export function graphToFlow(
       ...(edge.maxIterations === undefined ? {} : { maxIterations: edge.maxIterations }),
       diagnostics: compared.diagnostics,
       ghost: false,
+      runtime,
+      ...(diffHighlight === undefined ? {} : { diffHighlight }),
     };
-    // Edge highlight classes, not the node ones: a diff-touched edge painted with
-    // `slc-node--added` styles as if it were a card, and a CSS rule scoped to edges never
-    // matches it.
-    const className = [
-      addedEdgeIds.has(edge.id) ? 'slc-edge--added' : '',
-      modifiedEdges.has(edge.id) ? 'slc-edge--modified' : '',
-    ]
-      .filter((name) => name.length > 0)
-      .join(' ');
-
-    // `edgePresentation` carries the presentation class (`slc-edge--valid` and friends), so
-    // the diff classes have to be merged into it rather than spread over it — the latter
-    // silently dropped the highlight and left the edge looking untouched.
-    const presentation = edgePresentation(edge, compared.state, blockedEdges.has(edge.id));
+    const presentation = edgePresentation(
+      edge,
+      compared.state,
+      blockedEdges.has(edge.id),
+      runtime,
+      diffHighlight,
+    );
     const sourceHandle = fork.handles.get(edge.id);
     return {
       id: edge.id,
       source: edge.source,
       target: edge.target,
-      type: 'default',
+      type: 'slc',
       data,
       ...(sourceHandle === undefined ? {} : { sourceHandle }),
       ...presentation,
-      ...(className.length === 0
-        ? {}
-        : { className: [presentation.className, className].filter(Boolean).join(' ') }),
     } satisfies FlowEdge;
   });
 
@@ -718,13 +693,14 @@ export function graphToFlow(
     if (!renderedNodeIds.has(edge.source) || !renderedNodeIds.has(edge.target)) continue;
     if (graph.edges.some((existing) => existing.id === edge.id)) continue;
     const compared = edgeTypeState(graph, edge, highlight?.addedNodes ?? []);
-    const presentation = edgePresentation(edge, compared.state, false);
+    const runtime = edgeRuntimes[edge.id] ?? { state: 'idle' };
+    const presentation = edgePresentation(edge, compared.state, false, runtime, 'added');
     const sourceHandle = fork.handles.get(edge.id);
     edges.push({
       id: edge.id,
       source: edge.source,
       target: edge.target,
-      type: 'default',
+      type: 'slc',
       ...(sourceHandle === undefined ? {} : { sourceHandle }),
       data: {
         kind: edge.kind,
@@ -735,11 +711,12 @@ export function graphToFlow(
         ...(edge.maxIterations === undefined ? {} : { maxIterations: edge.maxIterations }),
         diagnostics: compared.diagnostics,
         ghost: false,
+        runtime,
+        diffHighlight: 'added',
       },
       selectable: false,
       focusable: false,
       ...presentation,
-      className: [presentation.className, 'slc-edge--added'].filter(Boolean).join(' '),
     } satisfies FlowEdge);
   }
 
@@ -751,11 +728,12 @@ export function graphToFlow(
     // `graph`, so the loop above already rendered it as a live line. Pushing a second edge
     // with the same id left the live one in place and the ghost invisible.
     const existingEdge = edges.findIndex((candidate) => candidate.id === edge.id);
+    const runtime = edgeRuntimes[edge.id];
     const ghostEdge = {
       id: edge.id,
       source: edge.source,
       target: edge.target,
-      type: 'default',
+      type: 'slc',
       data: {
         kind: edge.kind,
         direction: edge.direction,
@@ -763,10 +741,12 @@ export function graphToFlow(
         typeState: 'valid' as const,
         diagnostics: [],
         ghost: true,
+        diffHighlight: 'removed' as const,
+        ...(runtime === undefined ? {} : { runtime }),
       },
       selectable: false,
       focusable: false,
-      ...ghostEdgePresentation(edge),
+      ...ghostEdgePresentation(),
     } satisfies FlowEdge;
     if (existingEdge === -1) edges.push(ghostEdge);
     else edges[existingEdge] = ghostEdge;

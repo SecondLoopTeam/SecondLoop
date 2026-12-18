@@ -38,6 +38,7 @@ import { lodForZoom } from './lod.js';
 import { deriveNodeStreams, runtimesFromRunView } from './run-state.js';
 import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
+import { RuntimeEdge } from './RuntimeEdge.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
 import type { NodeSize, NodeSizeMap } from './node-size.js';import { hasOverlappingCards, relaxOverlaps } from './physics.js';
@@ -91,6 +92,14 @@ export interface CanvasProps extends CanvasActions {
   /** Edges that are blocking a run; the canvas marks them as blocked. */
   blockedEdgeIds?: readonly string[];
   /**
+   * A one-shot request to bring a node or the endpoints of some edges into view.
+   *
+   * Keyed by `nonce` so a polling re-render with the same request cannot keep moving the
+   * viewport: the effect runs once per nonce, after two animation frames so React Flow has
+   * measured the cards.
+   */
+  focusRequest?: { nodeId?: string; edgeIds?: readonly string[]; nonce: number };
+  /**
    * Bumped by the shell when the graph should be re-framed (first load, Tidy Up, undo of a
    * layout change). React Flow's own `fitView` prop only runs on mount, so a re-layout
    * otherwise leaves cards outside the viewport.
@@ -107,6 +116,7 @@ export interface CanvasProps extends CanvasActions {
 }
 
 const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepCard };
+const EDGE_TYPES = { slc: RuntimeEdge };
 
 /**
  * Grid snap plus a wide connection radius is the magnetic behaviour: a connection
@@ -148,6 +158,7 @@ function CanvasSurface(props: CanvasProps) {
     onOpenAgent,
     onOpenReview,
     onOpenLogin,
+    onOpenSettings,
     onSelectNode,
     onEditArtifactType,
     onEditSourceInput,
@@ -162,9 +173,10 @@ function CanvasSurface(props: CanvasProps) {
       graphToFlow(graph, positions, {
         highlight: highlight ?? emptyHighlight(),
         selectedNodeId,
+        run,
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
       }),
-    [graph, positions, highlight, selectedNodeId, blockedEdgeIds],
+    [graph, positions, highlight, selectedNodeId, blockedEdgeIds, run],
   );
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(derived.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derived.edges);
@@ -303,7 +315,7 @@ function CanvasSurface(props: CanvasProps) {
    * The start is captured here and the end decides — if `toNode` is null the operator let go
    * over the background, which is the signal to open the picker rather than give up.
    */
-  const { screenToFlowPosition, fitView } = useReactFlow();
+  const { screenToFlowPosition, fitView, fitBounds } = useReactFlow();
   // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
   // docked agent panel finishes collapsing/expanding the canvas width.
   const flowWrapRef = useRef<HTMLDivElement>(null);
@@ -334,6 +346,79 @@ function CanvasSurface(props: CanvasProps) {
       window.clearTimeout(settle);
     };
   }, [props.fitViewKey, fitView]);
+
+  /**
+   * One-shot viewport focus for a node or a set of edges.
+   *
+   * The `nonce` is the identity of the request: polling can hand us a fresh object with the
+   * same nonce on every tick, and re-framing the canvas on each tick would fight the
+   * operator's pan. Marking the nonce inside the second frame keeps a re-render from
+   * cancelling a pending focus before it runs.
+   */
+  const handledFocusNonce = useRef<number | null>(null);
+  useEffect(() => {
+    const request = props.focusRequest;
+    if (request === undefined) return;
+    const nonce = request.nonce;
+    if (handledFocusNonce.current === nonce) return;
+    let first = 0;
+    let second = 0;
+    first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => {
+        if (handledFocusNonce.current === nonce) return;
+        handledFocusNonce.current = nonce;
+        const currentNodes = nodesRef.current;
+        const edgeNodeIds = new Set<string>();
+        for (const edgeId of request.edgeIds ?? []) {
+          const edge = graph.edges.find((candidate) => candidate.id === edgeId);
+          if (edge === undefined) continue;
+          edgeNodeIds.add(edge.source);
+          edgeNodeIds.add(edge.target);
+        }
+        if (edgeNodeIds.size === 0) {
+          const nodeId = request.nodeId;
+          if (nodeId === undefined) return;
+          if (!graph.nodes.some((node) => node.id === nodeId)) return;
+          void fitView({
+            nodes: [{ id: nodeId }],
+            padding: 0.35,
+            duration: 250,
+            maxZoom: 1.2,
+          });
+          return;
+        }
+        if (request.nodeId !== undefined) edgeNodeIds.add(request.nodeId);
+        const boxes: { x: number; y: number; width: number; height: number }[] = [];
+        for (const nodeId of edgeNodeIds) {
+          const node = currentNodes.find((candidate) => candidate.id === nodeId);
+          if (node === undefined) continue;
+          const fallback = node.type === ARTIFACT_NODE_TYPE ? ARTIFACT_NODE_SIZE : STEP_NODE_SIZE;
+          const width =
+            node.measured?.width !== undefined && node.measured.width > 0
+              ? node.measured.width
+              : fallback.width;
+          const height =
+            node.measured?.height !== undefined && node.measured.height > 0
+              ? node.measured.height
+              : fallback.height;
+          boxes.push({ x: node.position.x, y: node.position.y, width, height });
+        }
+        if (boxes.length === 0) return;
+        const minX = Math.min(...boxes.map((box) => box.x));
+        const minY = Math.min(...boxes.map((box) => box.y));
+        const maxX = Math.max(...boxes.map((box) => box.x + box.width));
+        const maxY = Math.max(...boxes.map((box) => box.y + box.height));
+        void fitBounds(
+          { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+          { padding: 0.35, duration: 250 },
+        );
+      });
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [props.focusRequest, graph, fitView, fitBounds]);
 
   // While a fit is pending, refit whenever the canvas width changes (panel open/close), so
   // the frame is computed against the width the nodes are actually drawn into.
@@ -426,6 +511,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenAgent,
       onOpenReview,
       onOpenLogin,
+      onOpenSettings,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,
@@ -433,6 +519,7 @@ function CanvasSurface(props: CanvasProps) {
       onLoadPreview,
       onOpenEdgeWarning,
       runId: run?.runId ?? null,
+      runStatus: run?.status,
       lod,
       runtimes,
       streams,
@@ -451,6 +538,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenAgent,
       onOpenReview,
       onOpenLogin,
+      onOpenSettings,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,
@@ -477,6 +565,7 @@ function CanvasSurface(props: CanvasProps) {
         nodes={nodes}
         edges={edges}
         nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeDragStop={handleDragStop}
