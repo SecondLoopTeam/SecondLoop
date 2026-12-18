@@ -504,6 +504,7 @@ export interface WorkflowSummary {
   name: string;
   createdAt: string;
   updatedAt: string;
+  nodeCount: number;
 }
 
 export interface ListWorkflowsResponse {

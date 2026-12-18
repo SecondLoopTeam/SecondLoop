@@ -2639,9 +2639,7 @@ export function App() {
         workflows: workflows.map((workflow) => ({
           graphId: workflow.graphId,
           name: workflow.name,
-          // Only the active workflow's graph is loaded client-side; the others have no count
-          // until opened, so they report 0 rather than borrowing this one's.
-          nodeCount: workflow.graphId === activeGraphId ? (graph?.nodes.length ?? 0) : 0,
+          nodeCount: workflow.nodeCount,
         })),
         runs: runHistory.map((entry) => ({
           runId: entry.runId,
@@ -2651,7 +2649,7 @@ export function App() {
         })),
         dataPanelExpanded,
       }),
-    [graph, workflows, activeGraphId, runHistory, dataPanelExpanded],
+    [graph, workflows, runHistory, dataPanelExpanded],
   );
 
   // Global keybindings (⌘K, ⌘⏎, undo/redo, F2/⌘D/⌫ …). Disabled until a graph is loaded;

@@ -55,6 +55,7 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
           name: params.name,
           createdAt: new Date(),
           updatedAt: new Date(),
+          nodeCount: 0,
         } as WorkflowRow);
       },
       async rename(_workspaceId: string, graphId: string, name: string) {
@@ -89,13 +90,14 @@ function harness(rows: WorkflowRow[] = [], options: { skillsRoot?: string } = {}
   return { app: createApiRoutes(deps), store, savedDrafts, prompts };
 }
 
-function row(graphId: string, name: string, updatedAt: Date): WorkflowRow {
+function row(graphId: string, name: string, updatedAt: Date, nodeCount = 0): WorkflowRow {
   return {
     workspaceId: 'ws-test',
     graphId,
     name,
     createdAt: updatedAt,
     updatedAt,
+    nodeCount,
   } as WorkflowRow;
 }
 
@@ -110,18 +112,20 @@ function call(method: string, path: string, body?: unknown): Request {
 describe('GET /workflows', () => {
   it('names the fallback a request without a graphId would resolve to', async () => {
     const { app } = harness([
-      row('graph-newest', '最新', new Date('2026-01-02T00:00:00Z')),
+      row('graph-newest', '最新', new Date('2026-01-02T00:00:00Z'), 3),
       row('graph-older', '较早', new Date('2026-01-01T00:00:00Z')),
     ]);
 
     const body = (await (await app.request(call('GET', '/workflows'))).json()) as {
-      workflows: Array<{ graphId: string }>;
+      workflows: Array<{ graphId: string; nodeCount: number }>;
       activeGraphId: string | null;
     };
 
     // The store returns `updated_at` descending, so the first row is the fallback. Naming
     // it here is what keeps the switcher's highlight and the run list's default in step.
     expect(body.workflows[0]?.graphId).toBe('graph-newest');
+    expect(body.workflows[0]?.nodeCount).toBe(3);
+    expect(body.workflows[1]?.nodeCount).toBe(0);
     expect(body.activeGraphId).toBe('graph-newest');
   });
 
@@ -142,9 +146,12 @@ describe('POST /workflows', () => {
 
     const response = await app.request(call('POST', '/workflows', { name: '新流程' }));
     expect(response.status).toBe(201);
-    const body = (await response.json()) as { workflow: { graphId: string; name: string } };
+    const body = (await response.json()) as {
+      workflow: { graphId: string; name: string; nodeCount: number };
+    };
 
     expect(body.workflow.name).toBe('新流程');
+    expect(body.workflow.nodeCount).toBe(0);
     expect(savedDrafts).toHaveLength(1);
     expect(savedDrafts[0]?.graphId).toBe(body.workflow.graphId);
     // A blank canvas, not a missing one.
