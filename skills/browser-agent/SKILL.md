@@ -128,6 +128,11 @@ Read the step configuration from the prompt or blackboard:
     视频列表是否加载完整时，截图会叠加清晰编号框。编号 `[eN]` 与**最近一次 `browser_snapshot`
     的 Ref 一一对应**，所以**必须先 `browser_snapshot` 再 `annotate`**。纯文本模型会自动
     跳过标注（零额外开销）。
+  - SoM 编号与 Ref 的映射：截图结果的 `som.labels` 给出「`eN` → 真实 ref」的对照表。若你从
+    图上确认要操作 `[e3]`，既可以直接把它作为 `ref` 传给 `browser_click` / `browser_fill` /
+    `browser_hover` / `browser_select`（例如 `browser_click({ ref: "e3" })`），系统会按当前世代的
+    编号映射解析为真实元素；也可以查 `som.labels` 用对应的真实 ref 操作。该编号映射只对生成它
+    的那次快照有效，一旦重新 `browser_snapshot` 就失效，需要重新 `annotate` 取新编号。
 - `request_human_login({ reason, currentUrl?, hint? })` — the moment a page blocks you with a
   login wall, QR scan, 2FA, OAuth consent, CAPTCHA, slider/拼图 or an access-restricted page,
   hand it to the operator instead of fighting it. Call it early and once; it opens a live

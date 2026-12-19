@@ -62,11 +62,13 @@ import {
   type CollectSnapshotResult,
   type Offset,
   type RawSnapshotElement,
+  type SnapshotRect,
 } from './browser-snapshot.js';
 import {
   annotateScreenshotWithSom,
   collectLiveSomElementsInPage,
   isValidNormalizedPoint,
+  resolveSomLabel,
   type LiveSomElement,
   type ScreenshotTransform,
 } from './browser-som.js';
@@ -364,6 +366,14 @@ interface SessionRecord {
   snapshotFrameByRef?: Map<string, Frame>;
   /** Ordered refs of the most recent snapshot, used to keep SoM label numbering stable. */
   snapshotRefOrder?: string[];
+  /**
+   * `[eN]` → snapshot ref map persisted by the most recent `annotate` screenshot, so a model
+   * that echoes an SoM label back as a ref resolves to the real element (Issue #26 P2-2).
+   * Cleared whenever a new snapshot generation is minted (labels expire with the generation).
+   */
+  snapshotSomLabels?: Map<string, string>;
+  /** Refs whose owning iframe offset was unreachable: readable only, never clickable (Issue #26 P1-4). */
+  snapshotUnclickableRefs?: Set<string>;
 }
 
 /** The subset of a session record needed to measure active (non-paused) lifetime. */
@@ -1837,6 +1847,16 @@ export function createSelfhostBrowserProvider(
   function setActiveTab(record: SessionRecord, tabId: string): void {
     const page = record.pages.get(tabId);
     if (page === undefined) throw new Error(`标签页不存在：${tabId}`);
+    // Issue #26 P1-5: snapshot refs are scoped to the page that minted them. Switching tabs
+    // must invalidate the previous generation so a stale ref can never drive (or click into)
+    // the background tab's iframe; the model has to re-snapshot on the new tab.
+    if (record.page !== page) {
+      record.snapshotGeneration = undefined;
+      record.snapshotFrameByRef = undefined;
+      record.snapshotRefOrder = undefined;
+      record.snapshotSomLabels = undefined;
+      record.snapshotUnclickableRefs = undefined;
+    }
     record.activeTabId = tabId;
     record.page = page;
     emitActivePage(record, page);
@@ -2620,6 +2640,13 @@ export function createSelfhostBrowserProvider(
           y = screenshotOptions.clip.y;
           width = screenshotOptions.clip.width;
           height = screenshotOptions.clip.height;
+        } else if (!fullPage) {
+          // Issue #26 P1-2: a scale-only *viewport* capture still sends a CDP clip, and CDP's
+          // clip origin is document-relative — anchor it at the current scroll so the capture
+          // shows what the user sees. `transform.clip` is NOT recorded for this case, so
+          // `viewportRectToScreenshotPx` uses the scroll origin and adds no scroll offset.
+          x = scroll.x;
+          y = scroll.y;
         }
         let scale = Math.min(1, maxEdge / Math.max(width, height, 1));
         if (
@@ -2643,7 +2670,12 @@ export function createSelfhostBrowserProvider(
               scale,
               scroll,
               fullPage,
-              clip: { x, y, width, height },
+              // Only an explicit user clip may pin the transform origin to the clip (otherwise
+              // the viewport/full-page scroll origin applies). Setting it for a scale-only
+              // viewport capture shifted every SoM box by `scroll * scale` (#26 P1-2).
+              ...(screenshotOptions.clip !== undefined
+                ? { clip: { x, y, width, height } }
+                : {}),
               viewport: { width: viewport.width, height: viewport.height },
             };
           }
@@ -2681,6 +2713,11 @@ export function createSelfhostBrowserProvider(
           ref: placement.ref,
         })),
       };
+      // P2-2: persist the `[eN]` → ref map for this generation so a ref echoed back as a
+      // label resolves in locateTarget. buildSnapshot clears it when a new generation is minted.
+      record.snapshotSomLabels = new Map(
+        annotated.labels.map((placement) => [placement.label, placement.ref] as const),
+      );
     }
     const metadata: BrowserScreenshotMetadata & { som?: BrowserScreenshotSom } = {
       url,
@@ -2736,13 +2773,21 @@ export function createSelfhostBrowserProvider(
       return { locator: record.page.locator(target.selector).first(), frame: null };
     }
     if (target.ref !== undefined && target.ref !== '') {
-      if (isRefStale(target.ref, record.snapshotGeneration)) {
+      // Issue #26 P2-2: the model may echo an SoM `[eN]` label as the ref. Resolve it through
+      // the label map persisted for the current generation before the staleness/iframe checks.
+      const ref = resolveSomLabel(record.snapshotSomLabels, target.ref) ?? target.ref;
+      if (record.snapshotUnclickableRefs?.has(ref) === true) {
+        throw new Error(
+          '该元素位于无法访问的 iframe 中（坐标不可得），仅可读，无法点击；请重新获取页面快照或改用主页面上的可交互元素。',
+        );
+      }
+      if (isRefStale(ref, record.snapshotGeneration)) {
         throw new Error('ref 过期，请重新获取页面快照（快照世代已更新）');
       }
-      const frame = record.snapshotFrameByRef?.get(target.ref) ?? null;
+      const frame = record.snapshotFrameByRef?.get(ref) ?? null;
       const base = frame !== null ? frame : record.page;
       return {
-        locator: base.locator(`[data-sl-ref=${JSON.stringify(target.ref)}]`).first(),
+        locator: base.locator(`[data-sl-ref=${JSON.stringify(ref)}]`).first(),
         frame,
       };
     }
@@ -2778,28 +2823,52 @@ export function createSelfhostBrowserProvider(
           ) {
             return { kind: 'offscreen' };
           }
-          const top = doc?.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
-          if (top === null || top === undefined) return { kind: 'none' };
-          if (
-            top === element ||
-            (element as any).contains(top) ||
-            top.contains(element)
-          ) {
-            return { kind: 'ok' };
-          }
-          // elementFromPoint retargets an element inside an open shadow root to its host, so a
-          // hit on the host of the target's shadow tree is the target, not an obscurer (#26).
-          const shadowRootOf = (node: any): any =>
-            node && node.nodeType === 11 && node.host ? node : null;
-          let shadowRoot = element.getRootNode ? shadowRootOf(element.getRootNode()) : null;
-          let climb = 0;
-          while (shadowRoot !== null && climb < 8) {
-            if (shadowRoot.host === top) return { kind: 'ok' };
-            shadowRoot =
-              shadowRoot.host && shadowRoot.host.getRootNode
-                ? shadowRootOf(shadowRoot.host.getRootNode())
+          // Pierce nested open shadow roots: elementFromPoint retargets an inner node to its
+          // shadow host, so drill into each shadowRoot until the deepest real hit (#26 P1-6a).
+          const pierce = (start: any): any => {
+            let hit = start;
+            let guard = 0;
+            while (
+              hit !== null &&
+              hit !== undefined &&
+              hit.shadowRoot !== null &&
+              hit.shadowRoot !== undefined &&
+              guard < 20
+            ) {
+              const inner = hit.shadowRoot.elementFromPoint
+                ? hit.shadowRoot.elementFromPoint(cx, cy)
                 : null;
-            climb += 1;
+              if (inner === null || inner === undefined || inner === hit) break;
+              hit = inner;
+              guard += 1;
+            }
+            return hit;
+          };
+          const top = pierce(doc?.elementFromPoint ? doc.elementFromPoint(cx, cy) : null);
+          if (top === null || top === undefined) return { kind: 'none' };
+          // Composed-tree ancestor walk: a shadow root's host and a slot's assigned node are
+          // transparent boundaries, so a hit that is the target / descendant / ancestor across
+          // shadow+slot projection is the target, not an obscurer (#26 P1-6a).
+          const composedParent = (node: any): any => {
+            if (node === null || node === undefined) return null;
+            if (node.assignedSlot) return node.assignedSlot;
+            const parent = node.parentNode;
+            if (parent === null || parent === undefined) return null;
+            if (parent.nodeType === 11 && parent.host) return parent.host;
+            return parent;
+          };
+          const composedContains = (ancestor: any, node: any): boolean => {
+            let current = node;
+            let guard = 0;
+            while (current !== null && current !== undefined && guard < 200) {
+              if (current === ancestor) return true;
+              current = composedParent(current);
+              guard += 1;
+            }
+            return false;
+          };
+          if (composedContains(element, top) || composedContains(top, element)) {
+            return { kind: 'ok' };
           }
           const style = view !== null ? view.getComputedStyle(top) : null;
           if (style !== null && style !== undefined && style.pointerEvents === 'none') {
@@ -2839,7 +2908,7 @@ export function createSelfhostBrowserProvider(
     }
   }
 
-  /** Translate a Playwright action error into a bounded Chinese diagnosis when it timed out. */
+  /** Translate a Playwright action error into a bounded, fixed Chinese diagnosis (Issue #26 P1-3). */
   function actionError(error: unknown, verb: string): Error {
     const raw = error instanceof Error ? error.message : String(error);
     if (
@@ -2847,9 +2916,15 @@ export function createSelfhostBrowserProvider(
         raw,
       )
     ) {
-      return new Error(
-        `${verb}未完成：目标元素不可交互或仍被遮挡（${raw.replace(/\s+/gu, ' ').slice(0, 150)}），请重新获取页面快照或先关闭上层弹窗。`,
-      );
+      // Map the failure category to a fixed sentence. Never echo the raw Playwright message:
+      // it can carry the `[data-sl-ref=…]` selector, CSS classes or an English stack.
+      let reason = '目标元素当前不可交互';
+      if (/intercept|obscur/i.test(raw)) reason = '目标元素被上层弹窗或遮罩遮挡';
+      else if (/detached|not attached/i.test(raw)) reason = '目标元素已从页面移除';
+      else if (/not visible|hidden/i.test(raw)) reason = '目标元素当前不可见';
+      else if (/outside of the viewport|failed to scroll/i.test(raw)) reason = '目标元素不在可视区域';
+      else if (/timeout/i.test(raw)) reason = '操作等待超时';
+      return new Error(`${verb}未完成：${reason}，请重新获取页面快照或先关闭上层弹窗后再试。`);
     }
     return error instanceof Error ? error : new Error(raw);
   }
@@ -2878,6 +2953,7 @@ export function createSelfhostBrowserProvider(
     const elements: RawSnapshotElement[] = [...main.elements];
     let elementsTruncated = main.truncated;
     const snapshotFrameByRef = new Map<string, Frame>();
+    const snapshotUnclickableRefs = new Set<string>();
 
     // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames. Elements
     // inside accessible frames reuse the same collector with a frame-scoped ref prefix and a
@@ -2941,14 +3017,20 @@ export function createSelfhostBrowserProvider(
         const framePath = `f${currentIndex}:${frame.url()}`;
         for (const element of collected.elements) {
           if (offset !== null) {
-            element.rect = offsetRect(element.rect, offset);
+            element.rect = offsetRect(element.rect as SnapshotRect, offset);
             element.inViewport = isInViewport(element.rect, record.handle.viewport);
+            snapshotFrameByRef.set(element.ref, frame);
           } else {
+            // Issue #26 P1-4: no reachable iframe offset means there is no valid top-page
+            // coordinate — drop the frame-local rect entirely and never register the ref as
+            // clickable, so a later locateTarget fails fast in Chinese instead of clicking
+            // a stale local coordinate.
             element.clickable = false;
+            delete element.rect;
             element.name = `${element.name}（iframe 坐标不可得，仅可读）`.slice(0, 120);
+            snapshotUnclickableRefs.add(element.ref);
           }
           element.frame = framePath;
-          snapshotFrameByRef.set(element.ref, frame);
           elements.push(element);
         }
       }
@@ -2956,6 +3038,9 @@ export function createSelfhostBrowserProvider(
     record.snapshotGeneration = generation;
     record.snapshotFrameByRef = snapshotFrameByRef;
     record.snapshotRefOrder = elements.map((element) => element.ref);
+    record.snapshotUnclickableRefs = snapshotUnclickableRefs;
+    // A new generation invalidates any previous annotate `[eN]` labels (P2-2).
+    record.snapshotSomLabels = undefined;
 
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
     // DOM extraction above stays the fallback if the CDP call fails.
@@ -3350,7 +3435,26 @@ export function createSelfhostBrowserProvider(
           ({ px, py }: { px: number; py: number }) => {
             const g = globalThis as unknown as { document?: any };
             const doc = g.document;
-            const hit = doc?.elementFromPoint ? doc.elementFromPoint(px, py) : null;
+            let hit: any = doc?.elementFromPoint ? doc.elementFromPoint(px, py) : null;
+            // Issue #26 P0-1: elementFromPoint retargets an element inside an open shadow root
+            // to its host (which usually has no descendant text), so a sensitive button would
+            // reverse-resolve to an empty summary and bypass the keyword gate. Pierce each
+            // nested open shadow root down to the deepest real hit before reading it.
+            let shadowGuard = 0;
+            while (
+              hit !== null &&
+              hit !== undefined &&
+              hit.shadowRoot !== null &&
+              hit.shadowRoot !== undefined &&
+              shadowGuard < 20
+            ) {
+              const inner = hit.shadowRoot.elementFromPoint
+                ? hit.shadowRoot.elementFromPoint(px, py)
+                : null;
+              if (inner === null || inner === undefined || inner === hit) break;
+              hit = inner;
+              shadowGuard += 1;
+            }
             if (hit === null || hit === undefined) {
               return { kind: 'element', summary: '', text: '', tag: '' };
             }
@@ -3375,6 +3479,16 @@ export function createSelfhostBrowserProvider(
               if (clickable !== null && clickable !== undefined) {
                 container = clickable;
               } else {
+                // Climb the composed tree (through a shadow root's host and slots) so a clickable
+                // ancestor that wraps the shadow tree is still found (Issue #26 P0-1).
+                const composedParentOf = (node: any): any => {
+                  if (node === null || node === undefined) return null;
+                  if (node.assignedSlot) return node.assignedSlot;
+                  const parent = node.parentNode;
+                  if (parent === null || parent === undefined) return null;
+                  if (parent.nodeType === 11 && parent.host) return parent.host;
+                  return parent;
+                };
                 let node: any = hit;
                 let climb = 0;
                 while (node !== null && node !== undefined && climb < 6) {
@@ -3383,7 +3497,7 @@ export function createSelfhostBrowserProvider(
                     container = node;
                     break;
                   }
-                  node = node.parentElement;
+                  node = composedParentOf(node);
                   climb += 1;
                 }
               }
@@ -3678,7 +3792,14 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      await record.page.hover(resolveSelector(target), { timeout: 10_000 });
+      // Issue #26 P1-5: same quick-fail location path as click/fill — a stale-generation or
+      // inaccessible-iframe ref fails fast in Chinese instead of a 10s blind Playwright wait.
+      const { locator } = locateTarget(record, target);
+      try {
+        await locator.hover({ timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '悬停');
+      }
       touch(record);
       return { url: record.page.url(), title: await record.page.title().catch(() => '') };
     },
@@ -3690,9 +3811,13 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserSelectResult> {
       const record = require(sessionId);
       touch(record);
-      const selected = await record.page.selectOption(resolveSelector(target), values, {
-        timeout: 10_000,
-      });
+      const { locator } = locateTarget(record, target);
+      let selected: string[];
+      try {
+        selected = await locator.selectOption(values, { timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '选择下拉项');
+      }
       touch(record);
       return {
         url: record.page.url(),
@@ -3962,10 +4087,4 @@ export function createSelfhostBrowserProvider(
       return removed;
     },
   };
-}
-
-function resolveSelector(target: { ref?: string; selector?: string }): string {
-  if (target.selector !== undefined && target.selector !== '') return target.selector;
-  if (target.ref !== undefined && target.ref !== '') return `[data-sl-ref="${target.ref}"]`;
-  throw new Error('an element ref or CSS selector is required');
 }

@@ -229,6 +229,27 @@ describe('collectSnapshotInPage (DOM fixture)', () => {
     expect(result.elements[0]?.name).toBe('关闭');
   });
 
+  it('scans a portal dialog close icon before the bounded generic icon budget (P1-1)', () => {
+    // Many ordinary interactive icon carriers exhaust a tiny generic scan budget under the old
+    // document-order scan; a bare × inside a portal dialog appended at the end of <body> must
+    // still be collected because overlay subtrees are scanned first.
+    const filler = Array.from(
+      { length: 20 },
+      (_, index) => `<span class="dot-${index}" style="cursor:pointer">·</span>`,
+    ).join('');
+    doc.body.innerHTML = `${filler}
+      <div role="dialog" aria-modal="true">
+        <span id="popup-close" style="cursor:pointer">×</span>
+      </div>`;
+    const result = collectSnapshotInPage({
+      mode: 'text',
+      cap: 300,
+      refPrefix: 'g9:',
+      iconScanCap: 2,
+    });
+    expect(result.elements.some((element) => element.name === '×')).toBe(true);
+  });
+
   it('never echoes the value of a password input', () => {
     doc.body.innerHTML = `<input id="pw" type="password" value="s3cr3t-value" />`;
     const result: CollectSnapshotResult = collectSnapshotInPage({

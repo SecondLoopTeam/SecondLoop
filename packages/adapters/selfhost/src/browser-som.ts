@@ -9,8 +9,58 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { existsSync } from 'node:fs';
+import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas';
 import type { SnapshotRect } from './browser-snapshot.js';
+
+/**
+ * Font availability guard for the server-side SoM rasteriser (Issue #26 P1-6b).
+ *
+ * `node:22-bookworm-slim` ships no fonts, so on a bare container `measureText` can return
+ * 0 and every chip renders blank. The production image installs `fonts-dejavu-core` +
+ * `fontconfig` (see apps/selfhost-server/Dockerfile); here we additionally try to register
+ * a bundled/system DejaVu face so the rasteriser never depends on fontconfig alone. The
+ * candidate list is best-effort: on a dev machine (macOS) none exist and the default
+ * `sans-serif` family is used, which @napi-rs/canvas resolves from the OS.
+ */
+const SOM_FONT_CANDIDATES = [
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+  '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf',
+  '/usr/share/fonts/dejavu/DejaVuSans.ttf',
+  '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf',
+];
+const SOM_FONT_FAMILY = 'SomSans';
+let somFontFamily = 'sans-serif';
+let somFontResolved = false;
+
+/** Resolve (once) the font family the SoM chips use, registering a DejaVu face when present. */
+export function ensureSomFont(): string {
+  if (somFontResolved) return somFontFamily;
+  somFontResolved = true;
+  for (const path of SOM_FONT_CANDIDATES) {
+    try {
+      if (existsSync(path) && GlobalFonts.registerFromPath(path, SOM_FONT_FAMILY) !== null) {
+        somFontFamily = SOM_FONT_FAMILY;
+        break;
+      }
+    } catch {
+      // Try the next candidate; a bad face must never break annotation.
+    }
+  }
+  return somFontFamily;
+}
+
+/** True when `measureText` reports a positive advance for a chip label (font actually loaded). */
+export function somLabelMeasurable(fontFamily: string = ensureSomFont()): boolean {
+  try {
+    const probe = createCanvas(8, 8).getContext('2d');
+    probe.font = `bold 12px ${fontFamily}`;
+    return probe.measureText('[e1]').width > 0;
+  } catch {
+    return false;
+  }
+}
 
 export interface ScreenshotViewport {
   width: number;
@@ -135,6 +185,23 @@ export function denormalizeViewportPoint(
     x: normalized.nx * positiveOr(viewport.width, 1),
     y: normalized.ny * positiveOr(viewport.height, 1),
   };
+}
+
+/**
+ * Resolve a `[eN]`-style SoM label to the real snapshot ref it was drawn for (Issue #26 P2-2).
+ *
+ * The model sees `[e1]` in an annotated screenshot but the snapshot ref is e.g.
+ * `gabc:1f3x`. When it passes `e1` back as a ref, the provider looks it up in the label map
+ * persisted for the current snapshot generation. Returns undefined for a real ref or an
+ * unknown/expired label so callers fall through to the normal generation check.
+ */
+export function resolveSomLabel(
+  labels: ReadonlyMap<string, string> | undefined,
+  ref: string,
+): string | undefined {
+  if (labels === undefined) return undefined;
+  if (!/^e\d+$/u.test(ref)) return undefined;
+  return labels.get(ref);
 }
 
 export function clampUnit(value: number): number {
@@ -435,7 +502,10 @@ export async function annotateScreenshotWithSom(
   const ctx = canvas.getContext('2d');
   ctx.drawImage(image, 0, 0);
   const fontSize = 12;
-  ctx.font = `bold ${fontSize}px sans-serif`;
+  // Resolve a usable font first (registers a bundled DejaVu face when present) so chips are
+  // never blank on a font-less container (Issue #26 P1-6b).
+  const fontFamily = ensureSomFont();
+  ctx.font = `bold ${fontSize}px ${fontFamily}`;
   const labels = layoutSomLabels(elements, {
     transform: options.transform,
     imageWidth: width,
@@ -443,7 +513,12 @@ export async function annotateScreenshotWithSom(
     ...(options.maxLabels === undefined ? {} : { maxLabels: options.maxLabels }),
     ...(options.gap === undefined ? {} : { gap: options.gap }),
     ...(options.padding === undefined ? {} : { padding: options.padding }),
-    measureLabel: (text) => Math.ceil(ctx.measureText(text).width),
+    // Fall back to a deterministic width estimate if the runtime reports 0 (no font loaded),
+    // so a missing face degrades to a readable chip instead of a zero-width blank.
+    measureLabel: (text) => {
+      const measured = Math.ceil(ctx.measureText(text).width);
+      return measured > 0 ? measured : text.length * 7 + 8;
+    },
   });
 
   for (const placement of labels) {
@@ -464,7 +539,7 @@ export async function annotateScreenshotWithSom(
     ctx.fillStyle = '#e60039';
     ctx.fillRect(chip.x, chip.y, chip.width, chip.height);
     ctx.fillStyle = '#ffffff';
-    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.font = `bold ${fontSize}px ${fontFamily}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(placement.text, chip.x + chip.width / 2, chip.y + chip.height / 2);

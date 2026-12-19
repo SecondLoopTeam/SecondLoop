@@ -35,7 +35,7 @@ export interface RawSnapshotElement {
   value?: string;
   checked?: boolean;
   disabled?: boolean;
-  rect: SnapshotRect;
+  rect?: SnapshotRect;
   inViewport: boolean;
   visible: boolean;
   obscuredBy?: string;
@@ -63,6 +63,12 @@ export interface CollectSnapshotOptions {
   mode: 'text' | 'structured';
   /** Maximum elements to keep after tier sorting. */
   cap: number;
+  /**
+   * Optional override for the bounded `svg/span/i` icon-carrier scan budget (default 2000).
+   * Overlay subtrees and high-confidence close/dismiss controls are scanned *first* and do
+   * not consume this budget (Issue #26 P1-1).
+   */
+  iconScanCap?: number;
   /**
    * Prefix for every generated ref. The provider passes `"<generation>:"` for the main frame
    * and `"<generation>:f<i>:"` for iframe #i so refs stay unique across frames and encode the
@@ -384,7 +390,10 @@ export function collectSnapshotInPage(opts: CollectSnapshotOptions): CollectSnap
   const ICON_CLASS_RE = /(?:^|[-_\s])(close|btn|button|icon|dismiss|caret|arrow|prev|next|toggle)(?:[-_\s]|$)/i;
   // Bound the icon-carrier scan so a huge page cannot turn one snapshot into tens of
   // thousands of style reads; the actionable pool is already included regardless.
-  const MAX_ICON_SCAN = 2_000;
+  const MAX_ICON_SCAN =
+    Number.isFinite(Number(opts.iconScanCap)) && Number(opts.iconScanCap) > 0
+      ? Math.floor(Number(opts.iconScanCap))
+      : 2_000;
 
   // --- clear stale refs across the document and every open shadow root -------------
   const roots: any[] = [];
@@ -451,12 +460,34 @@ export function collectSnapshotInPage(opts: CollectSnapshotOptions): CollectSnap
   };
   for (const root of roots) {
     for (const element of qsa(root, ACTIONABLE)) addCandidate(element);
-    let scanned = 0;
+  }
+  // Issue #26 P1-1: scan top-layer overlays and high-confidence close/dismiss controls FIRST,
+  // outside the bounded generic svg/span/i budget, so a portal dialog's bare `×` appended at
+  // the end of <body> is never starved by thousands of earlier icon-carrier nodes before the
+  // tier sort runs.
+  const OVERLAY_SUBTREE = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  const HIGH_CONF_CLOSE = '[class*="close" i], [class*="dismiss" i]';
+  for (const root of roots) {
+    for (const overlay of qsa(root, OVERLAY_SUBTREE)) {
+      for (const element of qsa(overlay, ACTIONABLE)) addCandidate(element);
+      for (const element of qsa(overlay, ICON_CARRIERS)) {
+        if (isInteractiveCarrier(element)) addCandidate(element);
+      }
+    }
+    for (const element of qsa(root, HIGH_CONF_CLOSE)) {
+      if (isInteractiveCarrier(element)) addCandidate(element);
+    }
+  }
+  // Remaining budget: ordinary icon carriers in document order (same selector as before, so
+  // class-only carriers like `[class*="btn"]` outside an overlay are still covered).
+  let scanned = 0;
+  for (const root of roots) {
     for (const element of qsa(root, ICON_CARRIERS)) {
       if (scanned >= MAX_ICON_SCAN) break;
       scanned += 1;
       if (isInteractiveCarrier(element)) addCandidate(element);
     }
+    if (scanned >= MAX_ICON_SCAN) break;
   }
 
   const hasLayout = (() => {
@@ -663,37 +694,49 @@ export function collectSnapshotInPage(opts: CollectSnapshotOptions): CollectSnap
       try {
         const cx = entry.rect.x + entry.rect.width / 2;
         const cy = entry.rect.y + entry.rect.height / 2;
-        const top = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+        let top: any = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
         if (top !== null && top !== undefined) {
-          const contains = (parent: any, child: any): boolean => {
-            try {
-              return Boolean(parent && child && parent.contains && parent.contains(child));
-            } catch {
-              return false;
-            }
-          };
-          const isTarget = top === entry.el;
-          const topContains = contains(top, entry.el);
-          const targetContains = contains(entry.el, top);
-          // elementFromPoint retargets an open-shadow-root element to its host, so a host hit
-          // is the target, not an obscurer (Issue #26).
-          const shadowRootOf = (node: any): any =>
-            node && node.nodeType === 11 && node.host ? node : null;
-          let shadowRoot = entry.el.getRootNode ? shadowRootOf(entry.el.getRootNode()) : null;
-          let shadowHit = false;
-          let climb = 0;
-          while (shadowRoot !== null && climb < 8) {
-            if (shadowRoot.host === top) {
-              shadowHit = true;
-              break;
-            }
-            shadowRoot =
-              shadowRoot.host && shadowRoot.host.getRootNode
-                ? shadowRootOf(shadowRoot.host.getRootNode())
-                : null;
-            climb += 1;
+          // Pierce nested open shadow roots to the deepest real hit (Issue #26 P1-6a):
+          // elementFromPoint otherwise returns the shadow host, whose text/containment is not
+          // the target's.
+          let shadowGuard = 0;
+          while (
+            top !== null &&
+            top !== undefined &&
+            top.shadowRoot !== null &&
+            top.shadowRoot !== undefined &&
+            shadowGuard < 20
+          ) {
+            const inner = top.shadowRoot.elementFromPoint
+              ? top.shadowRoot.elementFromPoint(cx, cy)
+              : null;
+            if (inner === null || inner === undefined || inner === top) break;
+            top = inner;
+            shadowGuard += 1;
           }
-          if (!isTarget && !topContains && !targetContains && !shadowHit) {
+          // Composed-tree containment: a shadow root's host and a slot's assigned node are
+          // transparent boundaries, so an ancestor/descendant relationship across a shadow or
+          // `<slot>` projection still counts as “the same element”, not an obscurer (P1-6a).
+          const composedParent = (node: any): any => {
+            if (node === null || node === undefined) return null;
+            if (node.assignedSlot) return node.assignedSlot;
+            const parent = node.parentNode;
+            if (parent === null || parent === undefined) return null;
+            if (parent.nodeType === 11 && parent.host) return parent.host;
+            return parent;
+          };
+          const composedContains = (ancestor: any, node: any): boolean => {
+            let current = node;
+            let guard = 0;
+            while (current !== null && current !== undefined && guard < 200) {
+              if (current === ancestor) return true;
+              current = composedParent(current);
+              guard += 1;
+            }
+            return false;
+          };
+          const covers = composedContains(entry.el, top) || composedContains(top, entry.el);
+          if (!covers) {
             const topStyle = getStyle(top);
             if (topStyle === null || topStyle === undefined || topStyle.pointerEvents !== 'none') {
               const topRole = attr(top, 'role') !== '' ? attr(top, 'role') : String(top.tagName ?? '').toLowerCase();

@@ -804,10 +804,38 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
   }
 }
 
+/** Classify a browser action failure into a stable reason + actionable next step (Issue #26). */
+function classifyBrowserActionError(message: string): { reason: string; nextStep: string } {
+  const reason = /过期/u.test(message)
+    ? 'stale_ref'
+    : /遮挡|弹窗|遮罩/u.test(message)
+      ? 'obscured'
+      : /未找到|不可交互|无法访问|坐标不可得|不可见|不可点击/u.test(message)
+        ? 'not_actionable'
+        : 'action_failed';
+  const nextStep =
+    reason === 'obscured'
+      ? '请先关闭上层弹窗/遮罩，或请求人工登录后重新获取页面快照。'
+      : '请重新调用 browser_snapshot 获取最新元素引用（ref）后再重试。';
+  return { reason, nextStep };
+}
+
 /** A redacted, single-line, bounded error summary for a failed tool call. */
 function summariseToolError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  const summary = redact(raw).replace(/\s+/gu, ' ').trim().slice(0, 200);
+  // Issue #26 P1-3: a quick-fail tool returns a structured JSON error object as its result
+  // text. Surface only its human `message`, never the raw JSON (which can carry refs/selectors).
+  let text = raw;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed !== null && typeof parsed === 'object') {
+      const message = (parsed as { message?: unknown }).message;
+      if (typeof message === 'string' && message !== '') text = message;
+    }
+  } catch {
+    // Not JSON: summarise the plain string as before.
+  }
+  const summary = redact(text).replace(/\s+/gu, ' ').trim().slice(0, 200);
   return summary === '' ? '浏览器工具调用失败' : summary;
 }
 
@@ -1529,8 +1557,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             .join(' ');
     const haystack = `${description?.summary ?? ''} ${description?.text ?? ''} ${rawTarget}`;
     const keyword = matchSensitiveKeyword(haystack);
-    if (keyword === undefined) return undefined;
-    if (consumeSensitiveApproval(session.sessionId, keyword)) return undefined;
+    // Issue #26 P0-1: a coordinate click whose point cannot be resolved (describePoint missing,
+    // threw, or returned an empty description) must FAIL CLOSED. An empty description would
+    // otherwise skip the keyword gate entirely and let a high-risk button behind a shadow host
+    // be clicked without confirmation. Force the human confirmation instead of silently allowing.
+    const pointUnresolved =
+      target.point !== undefined &&
+      (describeFailed ||
+        description === undefined ||
+        `${description.summary ?? ''}${description.text ?? ''}`.trim() === '');
+    if (keyword === undefined && !pointUnresolved) return undefined;
+    if (keyword !== undefined && consumeSensitiveApproval(session.sessionId, keyword)) {
+      return undefined;
+    }
 
     const currentUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
     const siteDomain = domainFromUrl(currentUrl);
@@ -1538,9 +1577,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       description?.summary ||
       description?.text ||
       rawTarget ||
-      keyword
+      keyword ||
+      '坐标位置（无法解析元素）'
     ).slice(0, 120);
     const profileKey = explicitProfileKey(claims);
+    const reasonText =
+      keyword === undefined
+        ? `即将${verb}画布坐标位置，但无法解析该位置对应的元素，请确认这确实是你想操作的位置。`
+        : `即将${verb}「${elementSummary}」，该操作可能不可撤销，请确认。`;
+    const intentText =
+      keyword === undefined
+        ? '坐标点击位置无法解析对应元素，已强制人工确认以防误触高危操作'
+        : describeFailed
+          ? `目标元素无法解析（可能使用了扩展选择器），选择器命中高危动作关键词「${keyword}」`
+          : `页面元素命中高危动作关键词「${keyword}」`;
     const result = await awaitInterruption({
       session,
       timeoutOutcome: 'cancel',
@@ -1555,14 +1605,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         nodeId: claims.nodeId,
         attempt: claims.attempt,
         ...(profileKey === undefined ? {} : { profileKey }),
-        reason: `即将${verb}「${elementSummary}」，该操作可能不可撤销，请确认。`,
+        reason: reasonText,
         action: `${verb}「${elementSummary}」`,
         ...(siteDomain === undefined ? {} : { targetSite: siteDomain }),
         ...(siteDomain === undefined ? {} : { siteDomain }),
         ...(currentUrl === undefined ? {} : { currentUrl }),
-        intent: describeFailed
-          ? `目标元素无法解析（可能使用了扩展选择器），选择器命中高危动作关键词「${keyword}」`
-          : `页面元素命中高危动作关键词「${keyword}」`,
+        intent: intentText,
         elementSummary,
       }),
     });
@@ -1985,22 +2033,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           // Issue #26: quick-fail diagnosis in Chinese (stale ref / obscured / missing), instead
           // of making the model wait for a 10s actionability timeout or guess a CSS class.
           const message = error instanceof Error ? error.message : String(error);
-          const reason = /过期/u.test(message)
-            ? 'stale_ref'
-            : /遮挡|弹窗|遮罩/u.test(message)
-              ? 'obscured'
-              : /未找到|不可交互/u.test(message)
-                ? 'not_actionable'
-                : 'action_failed';
+          const { reason, nextStep } = classifyBrowserActionError(message);
           return toolResult(
             {
               status: 'failed',
               reason,
               message,
-              nextStep:
-                reason === 'obscured'
-                  ? '请先关闭上层弹窗/遮罩，或请求人工登录后重新获取页面快照。'
-                  : '请重新调用 browser_snapshot 获取最新元素引用（ref）后再重试。',
+              nextStep,
             },
             true,
           );
@@ -2022,10 +2061,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           const denied = await guardSensitiveAction(session, claims, target, '在输入框按回车提交');
           if (denied !== undefined) return toolResult(denied);
         }
-        const result = await provider.fill(session.sessionId, target, value, {
-          ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
-          ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
-        });
+        let result: BrowserActionResult;
+        try {
+          result = await provider.fill(session.sessionId, target, value, {
+            ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
+            ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
+          });
+        } catch (error) {
+          // Issue #26 P2-4: browser_fill quick-fails with the same structured
+          // `{ status, reason, nextStep }` shape as browser_click, instead of a bare throw.
+          const message = error instanceof Error ? error.message : String(error);
+          const { reason, nextStep } = classifyBrowserActionError(message);
+          return toolResult({ status: 'failed', reason, message, nextStep }, true);
+        }
         return toolResult(result);
       }
       case 'browser_extract': {

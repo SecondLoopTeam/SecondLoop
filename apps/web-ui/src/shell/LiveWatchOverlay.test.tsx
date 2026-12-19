@@ -336,4 +336,43 @@ describe('LiveWatchOverlay pointer highlight (Issue #26)', () => {
     await flush();
     expect(postMessage).toHaveBeenCalledTimes(1);
   });
+
+  it('re-checks the freshness window before re-posting on iframe (re)load (P2-5)', async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    vi.setSystemTime(now);
+    try {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      roots.push(root);
+
+      await act(async () => {
+        renderInto(root, { nx: 0.1, ny: 0.2, ts: now });
+      });
+      await flush();
+
+      const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+      const postMessage = vi.fn();
+      Object.defineProperty(iframe, 'contentWindow', {
+        configurable: true,
+        get: () => ({ postMessage }),
+      });
+
+      // A load within the freshness window re-posts the highlight.
+      await act(async () => {
+        iframe.dispatchEvent(new Event('load'));
+      });
+      expect(postMessage).toHaveBeenCalledTimes(1);
+
+      // A load well past the 1.5s window must NOT replay a stale pointer.
+      vi.setSystemTime(now + 5_000);
+      await act(async () => {
+        iframe.dispatchEvent(new Event('load'));
+      });
+      expect(postMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

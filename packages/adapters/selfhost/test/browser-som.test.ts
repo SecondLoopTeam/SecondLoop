@@ -10,12 +10,15 @@ import {
   annotateScreenshotWithSom,
   clampUnit,
   denormalizeViewportPoint,
+  ensureSomFont,
   isNormalizedCoordinate,
   isRectVisibleInViewport,
   isValidNormalizedPoint,
   layoutSomLabels,
   normalizeViewportPoint,
   overlapArea,
+  resolveSomLabel,
+  somLabelMeasurable,
   viewportRectToScreenshotPx,
   type ScreenshotTransform,
 } from '../src/browser-som.js';
@@ -202,6 +205,43 @@ describe('canvas SoM rasteriser smoke test', () => {
   });
 });
 
+
+describe('SoM label → ref mapping (P2-2)', () => {
+  it('resolves an [eN] label through the persisted map and ignores real/unknown refs', () => {
+    const labels = new Map([
+      ['e1', 'gabc:foo-1'],
+      ['e2', 'gabc:foo-2'],
+    ]);
+    expect(resolveSomLabel(labels, 'e1')).toBe('gabc:foo-1');
+    expect(resolveSomLabel(labels, 'e2')).toBe('gabc:foo-2');
+    // A real generation ref is NOT a label, an unknown label resolves to nothing, and an
+    // absent map (before any annotate) never pretends to resolve.
+    expect(resolveSomLabel(labels, 'gabc:foo-1')).toBeUndefined();
+    expect(resolveSomLabel(labels, 'e9')).toBeUndefined();
+    expect(resolveSomLabel(undefined, 'e1')).toBeUndefined();
+  });
+});
+
+describe('viewport capture scroll origin (P1-2)', () => {
+  it('does not add the scroll offset to a scrolled scale-only viewport capture (no clip)', () => {
+    // A viewport capture on a scrolled page: the transform carries the scroll but NO clip, so
+    // the origin is the scroll position and the box maps by rect*scale only. The old code
+    // pinned a `{0,0}` clip and shifted every box by scroll*scale.
+    const box = viewportRectToScreenshotPx(
+      { x: 100, y: 50, width: 200, height: 40 },
+      { scale: 0.5, scroll: { x: 0, y: 600 }, fullPage: false, viewport },
+    );
+    expect(box).toEqual({ x: 50, y: 25, width: 100, height: 20 });
+  });
+});
+
+describe('SoM font availability (P1-6b)', () => {
+  it('measures a chip label with a positive advance so it never renders blank', () => {
+    const family = ensureSomFont();
+    expect(family.length).toBeGreaterThan(0);
+    expect(somLabelMeasurable(family)).toBe(true);
+  });
+});
 
 interface GatewayCalls {
   screenshotOptions: Array<Record<string, unknown>>;

@@ -187,10 +187,9 @@ function renderHighlight(){
   if(age>=DUR){hlState=null;return false;}
   const p=1-age/DUR;
   const cx=clamp01(hlState.nx)*imgW,cy=clamp01(hlState.ny)*imgH,r=hlRadius();
-  // Sample the pixel under the target so the ring colour reads on either theme: amber on a
-  // dark page, orange on a light one. A white outer stroke keeps it visible on busy footage.
-  let dark=true;
-  try{const sx=Math.round(clamp01(hlState.nx)*cv.width),sy=Math.round(clamp01(hlState.ny)*cv.height);const d=ctx.getImageData(sx,sy,1,1).data;dark=(0.2126*d[0]+0.7152*d[1]+0.0722*d[2])/255<0.5;}catch(e){dark=true;}
+  // Colour is sampled ONCE per frame arrival (see sampleDark/layout), never per rAF tick: the
+  // old per-frame getImageData forced ~48 GPU→CPU readbacks during an 800ms fade (P2-3).
+  const dark=hlState.dark!==false;
   const core=dark?'#f59e0b':'#ea580c';
   hctx.save();
   hctx.globalAlpha=0.35+0.65*p;
@@ -204,9 +203,12 @@ function renderHighlight(){
   hctx.restore();
   return true;
 }
+function sampleDark(nx,ny){try{const sx=Math.round(clamp01(nx)*cv.width),sy=Math.round(clamp01(ny)*cv.height);const d=ctx.getImageData(sx,sy,1,1).data;return (0.2126*d[0]+0.7152*d[1]+0.0722*d[2])/255<0.5;}catch(e){return true;}}
 function tickHighlight(){hlRaf=0;if(renderHighlight())hlRaf=requestAnimationFrame(tickHighlight);}
-function startHighlight(nx,ny){hlState={nx:nx,ny:ny,start:Date.now()};if(hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);}
-function layout(){const aspect=imgW/imgH;const cw=Math.min(window.innerWidth,window.innerHeight*aspect);const ch=cw/aspect;stage.style.width=cw+'px';stage.style.height=ch+'px';cv.style.width=cw+'px';cv.style.height=ch+'px';cv.width=cw;cv.height=ch;hl.style.width=cw+'px';hl.style.height=ch+'px';hl.width=imgW;hl.height=imgH;if(last)ctx.drawImage(last,0,0,cw,ch);renderHighlight();}
+function startHighlight(nx,ny){hlState={nx:nx,ny:ny,start:Date.now(),dark:sampleDark(nx,ny)};if(hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);}
+// layout runs on every new frame and resize: sample the ring colour once, draw, then make sure
+// the rAF loop is running so a highlight started before the first frame still fades out (P2-3).
+function layout(){const aspect=imgW/imgH;const cw=Math.min(window.innerWidth,window.innerHeight*aspect);const ch=cw/aspect;stage.style.width=cw+'px';stage.style.height=ch+'px';cv.style.width=cw+'px';cv.style.height=ch+'px';cv.width=cw;cv.height=ch;hl.style.width=cw+'px';hl.style.height=ch+'px';hl.width=imgW;hl.height=imgH;if(last)ctx.drawImage(last,0,0,cw,ch);if(hlState!==null&&last!==null)hlState.dark=sampleDark(hlState.nx,hlState.ny);renderHighlight();if(hlState!==null&&hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);}
 function draw(b64){const img=new Image();img.onload=()=>{imgW=img.naturalWidth||imgW;imgH=img.naturalHeight||imgH;last=img;layout();};img.src='data:image/jpeg;base64,'+b64;}
 function send(o){try{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}catch(e){}}
 function coords(e){const r=cv.getBoundingClientRect();return {x:Math.round((e.clientX-r.left)*(imgW/r.width)),y:Math.round((e.clientY-r.top)*(imgH/r.height))};}

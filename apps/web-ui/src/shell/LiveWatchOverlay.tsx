@@ -13,6 +13,7 @@ import {
   displayUrl,
   filterNoiseLog,
   liveWatchPhasePill,
+  POINTER_HIGHLIGHT_FRESHNESS_MS,
   takeoverBar,
   type LiveWatchPhase,
 } from './live-watch-helpers.js';
@@ -339,7 +340,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                   ref={iframeRef}
                   onLoad={() => {
                     const pointer = highlightRef.current;
-                    if (pointer !== undefined) postHighlight(pointer);
+                    // Issue #26 P2-5: re-posting on (re)load must re-check the freshness window,
+                    // so a stale pointer captured just before the iframe reloaded is not replayed.
+                    if (
+                      pointer !== undefined &&
+                      Date.now() - pointer.ts < POINTER_HIGHLIGHT_FRESHNESS_MS
+                    ) {
+                      postHighlight(pointer);
+                    }
                   }}
                   title={`实时观看：${props.stepLabel}`}
                   src={embedUrl}
