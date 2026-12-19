@@ -1822,18 +1822,51 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             ? (wallFlow.snapshot as SelfhostBrowserSnapshot)
             : (snapshot as SelfhostBrowserSnapshot);
         const { screenshotBase64, ...rest } = effective;
+        // Issue #26: surface tier-sorted truncation so the model knows the cap was hit and
+        // that top-layer/off-screen elements were prioritised rather than silently dropped.
+        const payload: Record<string, unknown> = { ...rest };
+        if (rest.elementsTruncated === true) {
+          payload['notice'] =
+            '元素数量超出上限，已按顶层弹窗/视口内优先排序后截断；如需更多元素请滚动或关闭弹窗后重新获取页面快照。';
+        }
         if (typeof screenshotBase64 === 'string' && screenshotBase64 !== '') {
-          return toolResult(rest, false, [
+          return toolResult(payload, false, [
             { type: 'image', data: screenshotBase64, mimeType: BROWSER_SCREENSHOT_MIME },
           ]);
         }
-        return toolResult(rest);
+        return toolResult(payload);
       }
       case 'browser_click': {
         const target = targetOf(args);
         const denied = await guardSensitiveAction(session, claims, target, '点击');
         if (denied !== undefined) return toolResult(denied);
-        const result = await provider.click(session.sessionId, target);
+        let result: BrowserActionResult;
+        try {
+          result = await provider.click(session.sessionId, target);
+        } catch (error) {
+          // Issue #26: quick-fail diagnosis in Chinese (stale ref / obscured / missing), instead
+          // of making the model wait for a 10s actionability timeout or guess a CSS class.
+          const message = error instanceof Error ? error.message : String(error);
+          const reason = /过期/u.test(message)
+            ? 'stale_ref'
+            : /遮挡|弹窗|遮罩/u.test(message)
+              ? 'obscured'
+              : /未找到|不可交互/u.test(message)
+                ? 'not_actionable'
+                : 'action_failed';
+          return toolResult(
+            {
+              status: 'failed',
+              reason,
+              message,
+              nextStep:
+                reason === 'obscured'
+                  ? '请先关闭上层弹窗/遮罩，或请求人工登录后重新获取页面快照。'
+                  : '请重新调用 browser_snapshot 获取最新元素引用（ref）后再重试。',
+            },
+            true,
+          );
+        }
         if (result.newTab !== undefined) {
           return toolResult({
             ...result,

@@ -6,6 +6,8 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type Frame,
+  type Locator,
   type Page,
 } from 'playwright-core';
 import type {
@@ -46,6 +48,18 @@ import {
   type LiveViewTicketAuthority,
   type LiveViewTicketClaims,
 } from './browser-live-view.js';
+import {
+  accumulateFrameOffsets,
+  collectSnapshotInPage,
+  createSnapshotGeneration,
+  isInViewport,
+  isRefStale,
+  offsetRect,
+  type CollectSnapshotOptions,
+  type CollectSnapshotResult,
+  type Offset,
+  type RawSnapshotElement,
+} from './browser-snapshot.js';
 
 /**
  * `BrowserProviderPort` for the self-hosted Playwright/Chromium runtime.
@@ -105,6 +119,14 @@ export interface BrowserSnapshotElement {
   value?: string;
   checked?: boolean;
   disabled?: boolean;
+  /** Bounding box in CSS viewport pixels, top-page relative (Issue #26). */
+  rect?: { x: number; y: number; width: number; height: number };
+  inViewport?: boolean;
+  visible?: boolean;
+  obscuredBy?: string;
+  clickable?: boolean;
+  /** Serialized frame path for a same-origin/accessible iframe element (Issue #26). */
+  frame?: string;
 }
 
 export interface BrowserSnapshotFrame {
@@ -133,6 +155,8 @@ export interface SelfhostBrowserSnapshot extends BrowserPageSnapshot {
   /** Bounded summary of the CDP accessibility tree (DOM extraction stays the fallback). */
   axSummary?: string;
   truncated?: boolean;
+  /** True when the element pool exceeded the cap and was truncated after tier sorting (Issue #26). */
+  elementsTruncated?: boolean;
 }
 
 export interface BrowserScrollOptions {
@@ -222,6 +246,8 @@ export interface SelfhostBrowserProviderOptions {
   defaultIdleTimeoutSec?: number;
   reaperIntervalMs?: number;
   cdpReadyTimeoutMs?: number;
+  /** Maximum interactive elements kept per snapshot after tier sorting (Issue #26, default 300). */
+  snapshotElementCap?: number;
   /**
    * Resolver used by the SSRF check. Defaults to `node:dns/promises` `lookup`.
    *
@@ -297,6 +323,10 @@ interface SessionRecord {
   /** Temporary same-origin bootstrap pages used to seed IndexedDB (never guarded/tabbed). */
   bootstrapPages: WeakSet<Page>;
   bootstrapInFlight: number;
+  /** Generation id of the most recent snapshot; refs from an older generation fail fast (Issue #26). */
+  snapshotGeneration?: string;
+  /** Maps a ref minted inside an iframe to the live Frame used to re-locate it on click (Issue #26). */
+  snapshotFrameByRef?: Map<string, Frame>;
 }
 
 /** The subset of a session record needed to measure active (non-paused) lifetime. */
@@ -1264,6 +1294,7 @@ export function createSelfhostBrowserProvider(
     }
   }
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 2);
+  const snapshotElementCap = Math.max(1, Math.floor(options.snapshotElementCap ?? 300));
   const defaultMaxDurationSec = options.defaultMaxDurationSec ?? 900;
   const defaultIdleTimeoutSec = options.defaultIdleTimeoutSec ?? 120;
   const cdpReadyTimeoutMs = options.cdpReadyTimeoutMs ?? 20_000;
@@ -2491,6 +2522,152 @@ export function createSelfhostBrowserProvider(
     return { metadata, base64 };
   }
 
+  /**
+   * Offset from an iframe's document viewport to the top-page viewport (Issue #26).
+   *
+   * Walks up the frame chain summing each owning iframe's `getBoundingClientRect()` (relative
+   * to its parent frame's viewport) through the live frame element. Returns null when any
+   * owning frame element cannot be reached (detached/sandboxed), so the caller marks the
+   * frame's elements non-clickable instead of inventing a coordinate.
+   */
+  async function frameOffset(frame: Frame): Promise<Offset | null> {
+    const rects: Offset[] = [];
+    let current: Frame | null = frame;
+    const main = frame.page().mainFrame();
+    while (current !== null && current !== main) {
+      const handle = await current.frameElement().catch(() => null);
+      if (handle === null) return null;
+      const rect = await handle
+        .evaluate((element: any) => {
+          const box = element.getBoundingClientRect();
+          return { x: box.left, y: box.top };
+        })
+        .catch(() => null);
+      await handle.dispose().catch(() => undefined);
+      if (rect === null || rect === undefined) return null;
+      rects.push(rect as Offset);
+      current = current.parentFrame();
+    }
+    return accumulateFrameOffsets(rects);
+  }
+
+  /**
+   * Resolve a click/fill/describe target to a Playwright locator, rejecting a ref minted by an
+   * older snapshot generation immediately (Issue #26) and routing iframe refs to the live
+   * `Frame` recorded at collection time.
+   */
+  function locateTarget(
+    record: SessionRecord,
+    target: { ref?: string; selector?: string },
+  ): { locator: Locator; frame: Frame | null } {
+    if (target.selector !== undefined && target.selector !== '') {
+      return { locator: record.page.locator(target.selector).first(), frame: null };
+    }
+    if (target.ref !== undefined && target.ref !== '') {
+      if (isRefStale(target.ref, record.snapshotGeneration)) {
+        throw new Error('ref 过期，请重新获取页面快照（快照世代已更新）');
+      }
+      const frame = record.snapshotFrameByRef?.get(target.ref) ?? null;
+      const base = frame !== null ? frame : record.page;
+      return {
+        locator: base.locator(`[data-sl-ref=${JSON.stringify(target.ref)}]`).first(),
+        frame,
+      };
+    }
+    throw new Error('an element ref or CSS selector is required');
+  }
+
+  /**
+   * 1–2s actionability preflight (Issue #26): bounded count, scroll into view, then a
+   * same-document `elementFromPoint` hit test at the target centre. A missing element fails
+   * with "未找到" instead of waiting 10s; a covered element fails with a Chinese diagnosis of
+   * what covers it. `pointer-events:none` decorations never hit-test, so they cannot be
+   * reported as occluders.
+   */
+  async function preflightAction(locator: Locator): Promise<void> {
+    const count = await Promise.race([
+      locator.count().catch(() => 0),
+      sleep(1_000).then(() => -1),
+    ]);
+    if (count === 0) throw new Error('未找到目标元素（可能已过期，请重新获取页面快照）');
+    await locator.scrollIntoViewIfNeeded({ timeout: 1_000 }).catch(() => undefined);
+    const diag = (await locator
+      .evaluate(
+        (element: any) => {
+          const box = element.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) return { kind: 'zero' };
+          const doc = element.ownerDocument;
+          const view = doc?.defaultView ?? null;
+          const cx = box.left + box.width / 2;
+          const cy = box.top + box.height / 2;
+          if (
+            view !== null &&
+            (cx < 0 || cy < 0 || cx > view.innerWidth || cy > view.innerHeight)
+          ) {
+            return { kind: 'offscreen' };
+          }
+          const top = doc?.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+          if (top === null || top === undefined) return { kind: 'none' };
+          if (
+            top === element ||
+            (element as any).contains(top) ||
+            top.contains(element)
+          ) {
+            return { kind: 'ok' };
+          }
+          const style = view !== null ? view.getComputedStyle(top) : null;
+          if (style !== null && style !== undefined && style.pointerEvents === 'none') {
+            return { kind: 'ok' };
+          }
+          const role =
+            (top.getAttribute('role') ?? '') !== ''
+              ? top.getAttribute('role')
+              : String(top.tagName ?? '').toLowerCase();
+          const label = String(
+            top.getAttribute('aria-label') ||
+              top.getAttribute('title') ||
+              top.innerText ||
+              '',
+          )
+            .trim()
+            .slice(0, 30);
+          return { kind: 'obscured', role, label };
+        },
+        undefined,
+        { timeout: 1_500 },
+      )
+      .catch(() => ({ kind: 'unknown' }))) as {
+      kind: string;
+      role?: string;
+      label?: string;
+    };
+    if (diag.kind === 'zero' || diag.kind === 'offscreen' || diag.kind === 'none') {
+      throw new Error('未找到目标元素（可能已过期，请重新获取页面快照）');
+    }
+    if (diag.kind === 'obscured') {
+      const label =
+        diag.label !== undefined && diag.label !== ''
+          ? `${diag.role ?? '元素'}「${diag.label}」`
+          : (diag.role ?? '元素');
+      throw new Error(`该元素被 ${label} 遮挡，请先关闭上层弹窗或请求人工登录`);
+    }
+  }
+
+  /** Translate a Playwright action error into a bounded Chinese diagnosis when it timed out. */
+  function actionError(error: unknown, verb: string): Error {
+    const raw = error instanceof Error ? error.message : String(error);
+    if (
+      /timeout|intercept|not visible|not stable|outside of the viewport|failed to scroll|element is not|detached/i.test(
+        raw,
+      )
+    ) {
+      return new Error(
+        `${verb}未完成：目标元素不可交互或仍被遮挡（${raw.replace(/\s+/gu, ' ').slice(0, 150)}），请重新获取页面快照或先关闭上层弹窗。`,
+      );
+    }
+    return error instanceof Error ? error : new Error(raw);
+  }
+
   // ---------------------------------------------------------------------------
   // Snapshot
   // ---------------------------------------------------------------------------
@@ -2501,161 +2678,97 @@ export function createSelfhostBrowserProvider(
   ): Promise<SelfhostBrowserSnapshot> {
     touch(record);
     const page = record.page;
-    const data = await page.evaluate(
-      (opts: { mode: string }) => {
-        const g = globalThis as unknown as {
-          document: any;
-          location: { href: string };
-          getComputedStyle(element: any): { visibility: string; display: string; opacity: string };
-        };
-        const doc = g.document;
-        // Clear refs from the previous snapshot so a stale ref never resolves to a new node.
-        for (const old of Array.from(doc.querySelectorAll('[data-sl-ref]') as any[])) {
-          old.removeAttribute('data-sl-ref');
-        }
-        const selector = [
-          'input',
-          'button',
-          'a',
-          'select',
-          'textarea',
-          'summary',
-          'label',
-          '[role]',
-          '[contenteditable="true"]',
-          '[onclick]',
-          '[tabindex]:not([tabindex="-1"])',
-          '[data-testid]',
-        ].join(',');
-        const raw = Array.from(doc.querySelectorAll(selector) as any[]);
-        const visible = raw
-          .filter((element: any) => {
-            if (element.tagName === 'INPUT' && element.type === 'hidden') return false;
-            const rect = element.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return false;
-            const style = g.getComputedStyle(element);
-            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
-          })
-          .slice(0, 300);
-        visible.forEach((element: any, index: number) => {
-          element.setAttribute('data-sl-ref', `e${index + 1}`);
-        });
-        const elements = visible.map((element: any, index: number) => {
-          const tag = element.tagName.toLowerCase();
-          const role =
-            element.getAttribute('role') ??
-            (tag === 'a'
-              ? 'link'
-              : tag === 'button'
-                ? 'button'
-                : tag === 'input'
-                  ? element.type === 'checkbox'
-                    ? 'checkbox'
-                    : element.type === 'radio'
-                      ? 'radio'
-                      : 'textbox'
-                  : tag === 'select'
-                    ? 'combobox'
-                    : tag === 'textarea'
-                      ? 'textbox'
-                      : tag === 'summary'
-                        ? 'button'
-                        : tag === 'label'
-                          ? 'label'
-                          : tag);
-          // First *non-empty* candidate wins. `??` alone stopped at `innerText`, which is ''
-          // for every form control, so no input ever got a usable name and a Skill could not
-          // tell a username field from a search box.
-          const nameCandidates: unknown[] = [
-            element.getAttribute('aria-label'),
-            element.innerText,
-            element.getAttribute('placeholder'),
-            element.getAttribute('title'),
-            element.getAttribute('name'),
-            element.getAttribute('data-testid'),
-            // A password field's `value` is live credential material the operator may
-            // have typed into the Live View; the snapshot must never echo it to the Skill.
-            tag === 'input' && element.type === 'password' ? undefined : element.value,
-          ];
-          const name =
-            nameCandidates
-              .map((candidate) => (candidate === null || candidate === undefined ? '' : String(candidate).trim()))
-              .find((candidate) => candidate !== '')
-              ?.slice(0, 120) ?? '';
-          const out: Record<string, unknown> = { ref: `e${index + 1}`, role, name, tag };
-          if (tag === 'input') out['inputType'] = element.type;
-          if (
-            (tag === 'input' || tag === 'textarea' || tag === 'select') &&
-            element.type !== 'password'
-          ) {
-            out['value'] = String(element.value ?? '').slice(0, 120);
-          }
-          if (element.type === 'checkbox' || element.type === 'radio') out['checked'] = Boolean(element.checked);
-          if (element.disabled === true) out['disabled'] = true;
-          return out;
-        });
-        const bodyText = String(doc.body?.innerText ?? '').slice(0, 12_000);
-        let cards: Array<{ title: string; text: string; href?: string }> | undefined;
-        if (opts.mode === 'structured') {
-          const seen = new Set<string>();
-          const candidates = Array.from(
-            doc.querySelectorAll('article, li, [role="listitem"], [class*="card"], [class*="item"]') as any[],
-          );
-          const list: Array<{ title: string; text: string; href?: string }> = [];
-          for (const node of candidates) {
-            if (list.length >= 30) break;
-            const text = String(node.innerText ?? '').trim();
-            if (text.length < 8 || text.length > 1200) continue;
-            if (seen.has(text)) continue;
-            seen.add(text);
-            const link = node.querySelector('a[href]');
-            const heading = node.querySelector('h1, h2, h3, h4, [class*="title"], [class*="name"]');
-            const title = String(heading?.innerText ?? text.split('\n')[0] ?? '').trim().slice(0, 120);
-            const card: { title: string; text: string; href?: string } = {
-              title,
-              text: text.slice(0, 300),
-            };
-            if (link !== null && typeof link.href === 'string' && link.href !== '') {
-              card.href = link.href.slice(0, 300);
-            }
-            list.push(card);
-          }
-          if (list.length > 0) cards = list;
-        }
-        return {
-          url: g.location.href,
-          title: doc.title,
-          bodyText,
-          elements,
-          ...(cards === undefined ? {} : { cards }),
-        };
-      },
-      { mode: snapshotOptions?.mode ?? 'text' },
+    const generation = createSnapshotGeneration();
+    const mainOptions: CollectSnapshotOptions = {
+      mode: snapshotOptions?.mode ?? 'text',
+      cap: snapshotElementCap,
+      refPrefix: `${generation}:`,
+    };
+    const main = await page.evaluate<CollectSnapshotResult, CollectSnapshotOptions>(
+      collectSnapshotInPage,
+      mainOptions,
     );
 
-    // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames.
+    const elements: RawSnapshotElement[] = [...main.elements];
+    let elementsTruncated = main.truncated;
+    const snapshotFrameByRef = new Map<string, Frame>();
+
+    // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames. Elements
+    // inside accessible frames reuse the same collector with a frame-scoped ref prefix and a
+    // rect shifted into top-page coordinates by the accumulated frame-element offset.
     const frames: BrowserSnapshotFrame[] = [];
-    for (const frame of page.frames()) {
-      if (frames.length >= 4) break;
-      if (frame === page.mainFrame()) continue;
-      let depth = 0;
-      let parent = frame.parentFrame();
-      while (parent !== null) {
-        depth += 1;
-        parent = parent.parentFrame();
-      }
-      if (depth > 2) continue;
+    const frameCandidates = page
+      .frames()
+      .filter((frame) => frame !== page.mainFrame())
+      .map((frame) => {
+        let depth = 0;
+        let parent = frame.parentFrame();
+        while (parent !== null) {
+          depth += 1;
+          parent = parent.parentFrame();
+        }
+        return { frame, depth };
+      })
+      .filter((entry) => entry.depth <= 2)
+      .sort((a, b) => a.depth - b.depth);
+    let frameIndex = 0;
+    for (const { frame } of frameCandidates) {
+      if (frameIndex >= 4) break;
+      const currentIndex = frameIndex;
+      frameIndex += 1;
+      const remaining = Math.max(0, snapshotElementCap - elements.length);
+      let collected: CollectSnapshotResult | null = null;
       try {
-        const text = await frame.evaluate(() =>
-          String((globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? '').slice(0, 2000),
+        collected = await frame.evaluate<CollectSnapshotResult, CollectSnapshotOptions>(
+          collectSnapshotInPage,
+          {
+            mode: 'text',
+            cap: remaining,
+            refPrefix: `${generation}:f${currentIndex}:`,
+          },
         );
-        if (text.trim() === '') continue;
-        const title = await frame.title().catch(() => '');
-        frames.push({ path: frame.url(), url: frame.url(), title, text });
       } catch {
-        // A detached or sandboxed frame that refuses evaluation is skipped.
+        collected = null;
+      }
+      let text = collected?.bodyText ?? '';
+      if (text.trim() === '') {
+        try {
+          text = await frame.evaluate(() =>
+            String(
+              (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document
+                ?.body?.innerText ?? '',
+            ).slice(0, 2000),
+          );
+        } catch {
+          text = '';
+        }
+      }
+      if (text.trim() !== '') {
+        const title = await frame.title().catch(() => '');
+        frames.push({ path: frame.url(), url: frame.url(), title, text: text.slice(0, 2000) });
+      }
+      if (collected !== null) {
+        elementsTruncated = elementsTruncated || collected.truncated;
+      }
+      if (collected !== null && collected.elements.length > 0 && remaining > 0) {
+        const offset = await frameOffset(frame);
+        const framePath = `f${currentIndex}:${frame.url()}`;
+        for (const element of collected.elements) {
+          if (offset !== null) {
+            element.rect = offsetRect(element.rect, offset);
+            element.inViewport = isInViewport(element.rect, record.handle.viewport);
+          } else {
+            element.clickable = false;
+            element.name = `${element.name}（iframe 坐标不可得，仅可读）`.slice(0, 120);
+          }
+          element.frame = framePath;
+          snapshotFrameByRef.set(element.ref, frame);
+          elements.push(element);
+        }
       }
     }
+    record.snapshotGeneration = generation;
+    record.snapshotFrameByRef = snapshotFrameByRef;
 
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
     // DOM extraction above stays the fallback if the CDP call fails.
@@ -2704,7 +2817,7 @@ export function createSelfhostBrowserProvider(
     // verdict rather than failing the whole snapshot.
     let authWall: BrowserPageSnapshot['authWall'];
     try {
-      const detected = (await page.evaluate(detectAuthWall, data.url)) as AuthWallDetection | null;
+      const detected = (await page.evaluate(detectAuthWall, main.url)) as AuthWallDetection | null;
       if (detected !== null && detected !== undefined) authWall = detected;
     } catch {
       // Deterministic detection is best-effort.
@@ -2717,17 +2830,19 @@ export function createSelfhostBrowserProvider(
     }
 
     const tabs = await listTabs(record);
-    const bodyText = String(data.bodyText ?? '');
+    const bodyText = String(main.bodyText ?? '');
     return {
-      url: data.url,
-      title: data.title,
+      url: main.url,
+      title: main.title,
       accessibilityTree: bodyText,
-      elements: data.elements as unknown as BrowserSnapshotElement[],
+      elements: elements as unknown as BrowserSnapshotElement[],
       visibleText: bodyText,
       truncated: bodyText.length >= 12_000,
+      snapshotId: generation,
+      elementsTruncated,
       tabs,
       ...(frames.length > 0 ? { frames } : {}),
-      ...(data.cards === undefined ? {} : { cards: data.cards }),
+      ...(main.cards === undefined ? {} : { cards: main.cards }),
       ...(axSummary === undefined ? {} : { axSummary }),
       ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
       ...(authWall === undefined ? {} : { authWall }),
@@ -2938,10 +3053,16 @@ export function createSelfhostBrowserProvider(
     async click(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      const page = record.page;
-      const selector = resolveSelector(target);
       const knownTabs = new Set(record.pages.keys());
-      await page.click(selector, { timeout: 10_000 });
+      // Issue #26: quick-fail preflight (stale ref / not found / obscured) before the 2s click.
+      // Navigation/loading timeouts stay on `goto`; this only bounds the actionability wait.
+      const { locator } = locateTarget(record, target);
+      await preflightAction(locator);
+      try {
+        await locator.click({ timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '点击');
+      }
       // A click can open a new tab / popup (`target="_blank"`, OAuth window). Give it a moment
       // to register so the result can tell the agent about it immediately.
       let newTab: BrowserNewTabInfo | undefined;
@@ -2974,19 +3095,24 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      const page = record.page;
-      const selector = resolveSelector(target);
-      if (fillOptions?.clear === false) {
-        await page.click(selector, { timeout: 10_000 });
-        await page.type(selector, value);
-      } else {
-        await page.fill(selector, value);
-      }
-      if (fillOptions?.pressEnter === true) {
-        await page.press(selector, 'Enter');
-        // Enter is a navigation trigger: a search box that posts to an internal host must be
-        // caught here, because `press` bypasses `goto` entirely.
-        await assertStillAllowed(record, 'fill+Enter');
+      // Issue #26: same quick-fail preflight as click; bound the fill/type wait to 2s.
+      const { locator } = locateTarget(record, target);
+      await preflightAction(locator);
+      try {
+        if (fillOptions?.clear === false) {
+          await locator.click({ timeout: 2_000 });
+          await locator.pressSequentially(value);
+        } else {
+          await locator.fill(value, { timeout: 2_000 });
+        }
+        if (fillOptions?.pressEnter === true) {
+          await locator.press('Enter');
+          // Enter is a navigation trigger: a search box that posts to an internal host must be
+          // caught here, because `press` bypasses `goto` entirely.
+          await assertStillAllowed(record, 'fill+Enter');
+        }
+      } catch (error) {
+        throw actionError(error, '填写');
       }
       touch(record);
       return { url: record.page.url(), title: await record.page.title().catch(() => '') };
@@ -3232,11 +3358,11 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserTargetDescription> {
       const record = require(sessionId);
       touch(record);
-      const selector = resolveSelector(target);
       // P0-3: resolve with the same Playwright locator engine `click`/`fill` use, so
       // Playwright-only selectors (`text=立即支付`, `button:has-text("删除")`,
       // `role=button[name="发布"]`) describe the exact element that would be clicked.
-      const locator = record.page.locator(selector).first();
+      // Issue #26: stale refs fail fast and iframe refs route through their recorded Frame.
+      const { locator } = locateTarget(record, target);
       const count = await locator.count();
       if (count === 0) throw new Error('未找到目标元素');
       return locator.evaluate(
@@ -3266,7 +3392,7 @@ export function createSelfhostBrowserProvider(
           };
         },
         undefined,
-        { timeout: 5_000 },
+        { timeout: 1_000 },
       );
     },
 
