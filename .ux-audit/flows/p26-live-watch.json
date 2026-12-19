@@ -85,6 +85,55 @@
       ]
     },
     {
+      "name": "light-1280-expand-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"放大全屏\"]"
+    },
+    {
+      "name": "light-1280-fullscreen-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "light-1280-fullscreen-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "light-1280-fullscreen-log-beside-frame",
+      "action": "assert",
+      "expect": {
+        "text": "实时执行日志"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "light-1280-fullscreen-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "暂停并接管"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1280-fullscreen",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "light-1280-collapse-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"退出全屏\"]"
+    },
+    {
+      "name": "light-1280-collapse-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
       "name": "close-watch",
       "action": "click",
       "target": "[aria-label=\"关闭观看窗口\"]"
@@ -175,6 +224,48 @@
       "probe": [
         "overlap"
       ]
+    },
+    {
+      "name": "dark-1440-expand-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"放大全屏\"]"
+    },
+    {
+      "name": "dark-1440-fullscreen-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "dark-1440-fullscreen-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "dark-1440-fullscreen-log-beside-frame",
+      "action": "assert",
+      "expect": {
+        "text": "实时执行日志"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-overlap-dark-1440-fullscreen",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "dark-1440-collapse-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"退出全屏\"]"
+    },
+    {
+      "name": "dark-1440-collapse-settle",
+      "action": "wait",
+      "ms": 500
     },
     {
       "name": "close-watch-wide",
