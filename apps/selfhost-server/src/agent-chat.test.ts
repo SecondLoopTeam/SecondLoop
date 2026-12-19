@@ -581,11 +581,17 @@ describe('website account connections', () => {
     expect(result.accounts).toEqual([CONNECTION]);
   });
 
-  it('buildSystemPrompt names the connections and how to bind them', () => {
+  it('buildSystemPrompt names the connections and the default-no-binding rule', () => {
     const prompt = buildSystemPrompt({ kind: 'graph' }, [CONNECTION]);
     expect(prompt).toContain('douyin-test');
     expect(prompt).toContain('抖音测试号');
     expect(prompt).toContain('browserProfileKey');
+    expect(prompt).toContain('默认不绑账号');
+    expect(prompt).toContain('pending_login');
+    expect(prompt).toContain('Target URL 可选');
+    expect(prompt).toContain('browser-agent');
+    expect(prompt).toContain('web-researcher');
+    expect(prompt).not.toContain('命中上述某个站点');
   });
 
   it('keeps a browserProfileKey a browser step binds in the accepted proposal', () => {

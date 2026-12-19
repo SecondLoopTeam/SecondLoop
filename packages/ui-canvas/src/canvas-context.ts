@@ -54,6 +54,15 @@ export interface CanvasActions {
   onOpenReview(nodeId: string): void;
   /** Opens the Live View login drawer for a step parked on a `browser_login` checkpoint. */
   onOpenLogin(nodeId: string): void;
+  /**
+   * Opens the dialog for a non-login browser interruption: the local-network access grant
+   * dialog (`local_network_access`) or the high-risk action confirmation dialog
+   * (`sensitive_action`).
+   *
+   * Optional so a shell that has not wired the dedicated dialogs yet still renders; the card
+   * falls back to `onOpenLogin` so the action is never a dead end.
+   */
+  onOpenInterruption?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
   onSelectNode(nodeId: string | null): void;
   /**
    * A type edit is a server round-trip, never a local `graph` write: the resulting

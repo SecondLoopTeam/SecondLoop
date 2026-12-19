@@ -392,5 +392,185 @@ export function describeBrowserProfileStoreContract(
       const fetched = await store.getProfile(workspaceId, ownerActorId, profileKey);
       expect(fetched).toEqual(saved);
     });
+
+    it('saveEncryptedState applies the default 30-day TTL when no expiresAt is given', async () => {
+      const { store } = await factory();
+      const { workspaceId, ownerActorId, profileKey } = newKey();
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey,
+        displayName: 'Default TTL',
+        startUrl: 'https://app.example.com',
+        allowedDomains: ['app.example.com'],
+      });
+
+      const before = Date.now();
+      const saved = await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey,
+        expectedVersion: 0,
+        state: makeFullState('ttl'),
+      });
+      expect(typeof saved.expiresAt).toBe('string');
+      const deltaDays = (Date.parse(saved.expiresAt as string) - before) / 86_400_000;
+      expect(deltaDays).toBeGreaterThan(29);
+      expect(deltaDays).toBeLessThan(31);
+    });
+
+    it('loadDecryptedState returns null and flips the profile to expired once expiresAt has passed', async () => {
+      const { store } = await factory();
+      const { workspaceId, ownerActorId, profileKey } = newKey();
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey,
+        displayName: 'Expired',
+        startUrl: 'https://app.example.com',
+        allowedDomains: ['app.example.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey,
+        expectedVersion: 0,
+        state: makeFullState('expired'),
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+
+      const loaded = await store.loadDecryptedState(workspaceId, ownerActorId, profileKey);
+      expect(loaded).toBeNull();
+      const profile = await store.getProfile(workspaceId, ownerActorId, profileKey);
+      expect(profile?.status).toBe('expired');
+    });
+
+    it('findActiveProfileForSite prefers auto.<domain>, falls back to matching active profiles, and skips revoked/expired/local', async () => {
+      const { store } = await factory();
+      const { workspaceId, ownerActorId } = newKey();
+      const other = newKey();
+
+      // A manually pre-logged account under its own key for the same site.
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'github-main',
+        displayName: 'GitHub',
+        startUrl: 'https://github.com/login',
+        allowedDomains: ['github.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'github-main',
+        expectedVersion: 0,
+        state: makeFullState('manual'),
+      });
+
+      // The implicit site session for the same domain.
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'auto.github.com',
+        displayName: 'github.com',
+        startUrl: 'https://github.com/session',
+        allowedDomains: ['github.com', '*.github.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'auto.github.com',
+        expectedVersion: 0,
+        state: makeFullState('auto'),
+      });
+
+      const autoFound = await store.findActiveProfileForSite?.(workspaceId, ownerActorId, 'github.com');
+      expect(autoFound?.profileKey).toBe('auto.github.com');
+
+      // Revoking the implicit session falls back to the still-active manual profile.
+      await store.markStatus(workspaceId, ownerActorId, 'auto.github.com', 'revoked');
+      const fallback = await store.findActiveProfileForSite?.(
+        workspaceId,
+        ownerActorId,
+        'www.github.com',
+      );
+      expect(fallback?.profileKey).toBe('github-main');
+
+      // Tenant isolation: another workspace/owner sees nothing.
+      expect(
+        await store.findActiveProfileForSite?.(other.workspaceId, other.ownerActorId, 'github.com'),
+      ).toBeNull();
+
+      // Local hosts never own a site session.
+      expect(await store.findActiveProfileForSite?.(workspaceId, ownerActorId, 'localhost')).toBeNull();
+      expect(await store.findActiveProfileForSite?.(workspaceId, ownerActorId, '127.0.0.1')).toBeNull();
+
+      // An expired implicit session is skipped without being loaded.
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'auto.douyin.com',
+        displayName: 'douyin.com',
+        startUrl: 'https://douyin.com/',
+        allowedDomains: ['douyin.com', '*.douyin.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'auto.douyin.com',
+        expectedVersion: 0,
+        state: makeFullState('douyin-expired'),
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      });
+      expect(
+        await store.findActiveProfileForSite?.(workspaceId, ownerActorId, 'douyin.com'),
+      ).toBeNull();
+    });
+
+    it('findActiveProfileForSite returns the newest active profile for the same site', async () => {
+      const { store } = await factory();
+      const { workspaceId, ownerActorId } = newKey();
+      const state = makeFullState('order');
+
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'linkedin-old',
+        displayName: 'LinkedIn old',
+        startUrl: 'https://www.linkedin.com/login',
+        allowedDomains: ['linkedin.com', '*.linkedin.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'linkedin-old',
+        expectedVersion: 0,
+        state,
+      });
+      // Distinct `lastVerifiedAt` values: Postgres timestamps have sub-millisecond precision.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await store.upsertProfile({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'linkedin-new',
+        displayName: 'LinkedIn new',
+        startUrl: 'https://www.linkedin.com/feed',
+        allowedDomains: ['linkedin.com', '*.linkedin.com'],
+      });
+      await store.saveEncryptedState({
+        workspaceId,
+        ownerActorId,
+        profileKey: 'linkedin-new',
+        expectedVersion: 0,
+        state,
+      });
+
+      const found = await store.findActiveProfileForSite?.(
+        workspaceId,
+        ownerActorId,
+        'linkedin.com',
+      );
+      expect(found?.profileKey).toBe('linkedin-new');
+    });
   });
 }

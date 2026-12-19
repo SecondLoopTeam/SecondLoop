@@ -50,10 +50,17 @@ export { decryptSecret, encryptSecret } from './credential-crypto.js';
 export { decryptWithOptions, encryptWithOptions, type SecretCryptoOptions } from './credential-crypto.js';
 
 export {
+  DEFAULT_BROWSER_PROFILE_TTL_DAYS,
   createSelfhostBrowserProfileStore,
   type SelfhostBrowserProfileStore,
   type SelfhostBrowserProfileStoreOptions,
 } from './browser-profile-store.js';
+
+export {
+  createSelfhostLocalAccessGrantStore,
+  type SelfhostLocalAccessGrantStore,
+  type SelfhostLocalAccessGrantStoreOptions,
+} from './local-access-grant-store.js';
 
 export {
   createSelfhostBrowserProvider,

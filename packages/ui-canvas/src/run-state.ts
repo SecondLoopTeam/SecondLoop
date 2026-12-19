@@ -37,6 +37,39 @@ export interface NodeUsage {
   stepsUsed?: number;
 }
 
+/**
+ * The card-facing shape of a `checkpoint_waiting` payload.
+ *
+ * Covers the unified browser checkpoint protocol: `browser_login` (`loginUrl`,
+ * `profileDisplayName`, `hint`), `local_network_access` (`origin`, `host`, `port`,
+ * `protocol`) and `sensitive_action` (`action`, `targetSite`, `intent`,
+ * `elementSummary`) all share identity, site and timing fields.
+ */
+export interface NodeCheckpoint {
+  checkpointKind?: string;
+  checkpointId?: string;
+  browserSessionId?: string;
+  profileKey?: string;
+  reason?: string;
+  loginUrl?: string;
+  currentUrl?: string;
+  stepLabel?: string;
+  profileDisplayName?: string;
+  hint?: string;
+  siteDomain?: string;
+  origin?: string;
+  host?: string;
+  port?: number;
+  protocol?: string;
+  action?: string;
+  targetSite?: string;
+  intent?: string;
+  elementSummary?: string;
+  waitTimeoutSec?: number;
+  deadlineAt?: string;
+  suspended?: boolean;
+}
+
 export interface NodeStream {
   attempt: number;
   text: string;
@@ -51,22 +84,11 @@ export interface NodeStream {
   /**
    * The waiting checkpoint's structured payload, when one exists.
    *
-   * Carries the `request_human_login` fields so a step card can offer "打开登录窗口" without
-   * a second round trip; cleared by the first terminal event that resolves the checkpoint.
+   * Carries the fields of all three unified checkpoint kinds so a step card can render its
+   * Chinese state and action without a second round trip; cleared by the first terminal
+   * event that resolves the checkpoint.
    */
-  checkpoint?: {
-    checkpointKind?: string;
-    browserSessionId?: string;
-    profileKey?: string;
-    reason?: string;
-    loginUrl?: string;
-    currentUrl?: string;
-    stepLabel?: string;
-    profileDisplayName?: string;
-    waitTimeoutSec?: number;
-    deadlineAt?: string;
-    suspended?: boolean;
-  };
+  checkpoint?: NodeCheckpoint;
 }
 
 export interface NodeRuntime {
@@ -194,6 +216,30 @@ export function deriveNodeStreams(
         streams[producer] = { ...streams[producer]!, waiting: false, checkpoint: undefined };
       }
     }
+
+    // An in-place decision (login completed / local access answered / sensitive action
+    // approved) resolves the waiting checkpoint without waiting for the step's artifact.
+    // Match by `checkpointId` when present, falling back to nodeId + attempt for legacy
+    // checkpoints that predate the id. A stale resolve for an earlier pause must not clear a
+    // newer one.
+    if (event.kind === 'checkpoint_resolved') {
+      const targetNodeId = readString(event.payload, ['nodeId']) ?? event.nodeId;
+      const targetAttempt =
+        typeof event.payload['attempt'] === 'number' ? event.payload['attempt'] : event.attempt;
+      const resolvedId = readString(event.payload, ['checkpointId']);
+      const target = streams[targetNodeId];
+      if (target !== undefined) {
+        const checkpoint = target.checkpoint;
+        const matchesCheckpointId =
+          resolvedId !== undefined &&
+          (checkpoint?.checkpointId === undefined || checkpoint.checkpointId === resolvedId);
+        const matchesNodeAttempt =
+          resolvedId === undefined && target.attempt === targetAttempt;
+        if (checkpoint === undefined || matchesCheckpointId || matchesNodeAttempt) {
+          streams[targetNodeId] = { ...target, waiting: false, checkpoint: undefined };
+        }
+      }
+    }
   }
 
   return streams;
@@ -215,10 +261,16 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'tool_start': {
       const name = readString(event.payload, ['toolName', 'name', 'tool']) ?? 'tool';
       const id = readString(event.payload, ['toolCallId', 'id']) ?? `${name}-${String(event.seq)}`;
+      // Keep the redacted Chinese action summary the gateway emits on start; the card shows
+      // it instead of the raw English tool name.
+      const detail = readString(event.payload, ['detail', 'message', 'progress']);
       return {
         ...stream,
         lastSeq: event.seq,
-        tools: [...stream.tools, { id, name, status: 'running' }],
+        tools: [
+          ...stream.tools,
+          { id, name, status: 'running', ...(detail === undefined ? {} : { detail }) },
+        ],
       };
     }
 
@@ -251,6 +303,11 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'checkpoint_waiting':
       return { ...stream, lastSeq: event.seq, waiting: true, checkpoint: readCheckpoint(event.payload) };
 
+    // Clearing is handled in `deriveNodeStreams` so the payload's optional target nodeId /
+    // attempt can route a resolve published under another node. Here we only advance seq.
+    case 'checkpoint_resolved':
+      return { ...stream, lastSeq: event.seq };
+
     case 'artifact_ready':
       return {
         ...stream,
@@ -275,9 +332,10 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
 }
 
 /** Read the checkpoint payload into the card-facing shape, dropping unknown fields. */
-function readCheckpoint(payload: Record<string, unknown>): NodeStream['checkpoint'] {
-  const checkpoint: NonNullable<NodeStream['checkpoint']> = {};
+function readCheckpoint(payload: Record<string, unknown>): NodeCheckpoint | undefined {
+  const checkpoint: NodeCheckpoint = {};
   if (typeof payload['checkpointKind'] === 'string') checkpoint.checkpointKind = payload['checkpointKind'];
+  if (typeof payload['checkpointId'] === 'string') checkpoint.checkpointId = payload['checkpointId'];
   if (typeof payload['browserSessionId'] === 'string') checkpoint.browserSessionId = payload['browserSessionId'];
   if (typeof payload['profileKey'] === 'string') checkpoint.profileKey = payload['profileKey'];
   if (typeof payload['reason'] === 'string') checkpoint.reason = payload['reason'];
@@ -285,6 +343,16 @@ function readCheckpoint(payload: Record<string, unknown>): NodeStream['checkpoin
   if (typeof payload['currentUrl'] === 'string') checkpoint.currentUrl = payload['currentUrl'];
   if (typeof payload['stepLabel'] === 'string') checkpoint.stepLabel = payload['stepLabel'];
   if (typeof payload['profileDisplayName'] === 'string') checkpoint.profileDisplayName = payload['profileDisplayName'];
+  if (typeof payload['hint'] === 'string') checkpoint.hint = payload['hint'];
+  if (typeof payload['siteDomain'] === 'string') checkpoint.siteDomain = payload['siteDomain'];
+  if (typeof payload['origin'] === 'string') checkpoint.origin = payload['origin'];
+  if (typeof payload['host'] === 'string') checkpoint.host = payload['host'];
+  if (typeof payload['port'] === 'number' && Number.isFinite(payload['port'])) checkpoint.port = payload['port'];
+  if (typeof payload['protocol'] === 'string') checkpoint.protocol = payload['protocol'];
+  if (typeof payload['action'] === 'string') checkpoint.action = payload['action'];
+  if (typeof payload['targetSite'] === 'string') checkpoint.targetSite = payload['targetSite'];
+  if (typeof payload['intent'] === 'string') checkpoint.intent = payload['intent'];
+  if (typeof payload['elementSummary'] === 'string') checkpoint.elementSummary = payload['elementSummary'];
   if (typeof payload['waitTimeoutSec'] === 'number') checkpoint.waitTimeoutSec = payload['waitTimeoutSec'];
   if (typeof payload['deadlineAt'] === 'string') checkpoint.deadlineAt = payload['deadlineAt'];
   if (payload['suspended'] === true) checkpoint.suspended = true;
@@ -343,6 +411,39 @@ function readString(
     if (typeof value === 'string' && value.length > 0) return value;
   }
   return undefined;
+}
+
+/**
+ * A plain-Chinese action label for a raw tool name.
+ *
+ * The step card's running capsule used to print `browser_scroll` / `browser_screenshot`
+ * verbatim, which leaked English engineering identifiers into the operator's UI. The
+ * gateway already sends a Chinese `detail` on `tool_start`; this is the fallback when a
+ * tool reported none, and it mirrors the timeline's translation table.
+ */
+export function toolActionLabel(name: string): string {
+  const lower = name.toLowerCase();
+  if (/request_sensitive_action|sensitive_action/.test(lower)) return '请求确认高危操作';
+  if (/request_local_network_access|local_network_access/.test(lower)) return '请求本地地址授权';
+  if (/request_human_login|human_login|human-login/.test(lower)) return '请求人工登录';
+  if (/screenshot|capture/.test(lower)) return '查看页面截图';
+  if (/snapshot|inspect/.test(lower)) return '检查页面';
+  if (/extract|scrape|crawl|read_page/.test(lower)) return '提取网页信息';
+  if (/(?:^|_)(?:switch_tab|tabs?)(?:$|_)/.test(lower)) return '切换标签页';
+  if (/scroll/.test(lower)) return '滚动页面';
+  if (/press_key|keypress/.test(lower)) return '按下按键';
+  if (/hover/.test(lower)) return '悬停';
+  if (/select/.test(lower)) return '下拉选择';
+  if (/(?:^|_)back(?:$|_)/.test(lower)) return '后退';
+  if (/(?:^|_)forward(?:$|_)/.test(lower)) return '前进';
+  if (/(?:^|_)wait(?:$|_)/.test(lower)) return '等待页面';
+  if (/click|tap/.test(lower)) return '点击页面元素';
+  if (/fill|type|input/.test(lower)) return '填写页面表单';
+  if (/goto|navigat|open_page|visit/.test(lower)) return '打开网页';
+  if (/image|draw|diffus|generate_pic/.test(lower)) return '生成图片';
+  if (/search/.test(lower)) return '搜索资料';
+  if (/save|write|store|upload|persist/.test(lower)) return '保存产出';
+  return '调用工具';
 }
 
 /** `12.4 s` or `840 ms`, whichever reads better at card size. */

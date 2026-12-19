@@ -14,14 +14,14 @@ export function describeBrowserError(error: unknown): string {
       case 429:
         return '浏览器并发上限已满：请稍后重试，或先关闭已有登录窗口（每个登录窗口占用一个浏览器容器）。';
       case 409:
-        return '该登录断点已被处理过，请刷新页面后重试。';
+        return '该待处理事项已被处理过，请刷新页面后重试。';
       case 400:
         return error.message === '' ? '请求参数不合法，请检查后重试。' : `请求不合法：${error.message}`;
       case 401:
       case 403:
-        return '没有权限访问该账号连接，请确认登录身份后重试。';
+        return '没有权限访问该网站会话，请确认登录身份后重试。';
       case 404:
-        return '账号连接或登录会话已不存在，请刷新页面后重试。';
+        return '网站会话或登录窗口已不存在，请刷新页面后重试。';
       case 503:
         return '服务端尚未启用浏览器能力，请联系管理员检查配置。';
       case 500:

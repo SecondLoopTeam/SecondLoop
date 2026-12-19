@@ -1,0 +1,197 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-local-access-dialog",
+  "description": "Issue #20 本地地址授权弹窗：展示完整来源地址（协议+主机+端口）、当前步骤名与中文原因，提供「仅本次允许 / 允许并记住该地址 / 拒绝访问」三按钮；明暗双主题与 1280/1440 排版、对比度、Escape 作用域。前置：node .ux-audit/p20-fixtures.mjs seed（graph p20-local 固定夹具），验收结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-local",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-local"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "title",
+      "action": "assert",
+      "expect": {
+        "text": "本地地址访问授权"
+      }
+    },
+    {
+      "name": "origin-label",
+      "action": "assert",
+      "expect": {
+        "text": "请求访问的来源地址"
+      }
+    },
+    {
+      "name": "origin",
+      "action": "assert",
+      "expect": {
+        "text": "http://localhost:3000"
+      }
+    },
+    {
+      "name": "step",
+      "action": "assert",
+      "expect": {
+        "text": "当前步骤：检查本地首页标题与表单提交状态"
+      }
+    },
+    {
+      "name": "allow-once",
+      "action": "assert",
+      "expect": {
+        "text": "仅本次允许"
+      }
+    },
+    {
+      "name": "allow-remember",
+      "action": "assert",
+      "expect": {
+        "text": "允许并记住该地址"
+      }
+    },
+    {
+      "name": "deny",
+      "action": "assert",
+      "expect": {
+        "text": "拒绝访问"
+      }
+    },
+    {
+      "name": "hint",
+      "action": "assert",
+      "expect": {
+        "text": "该地址位于本机或局域网"
+      }
+    },
+    {
+      "name": "probe-contrast",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "probe-trunc",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    },
+    {
+      "name": "shot-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "esc",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "esc-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "closed",
+      "action": "assert",
+      "expect": {
+        "text": "任务对象"
+      }
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-local"
+    },
+    {
+      "name": "dark-open-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "dark-title",
+      "action": "assert",
+      "expect": {
+        "text": "本地地址访问授权"
+      }
+    },
+    {
+      "name": "dark-contrast",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "shot-dark-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-title",
+      "action": "assert",
+      "expect": {
+        "text": "拒绝访问"
+      }
+    },
+    {
+      "name": "shot-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-wide",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 400
+    }
+  ]
+}

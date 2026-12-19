@@ -222,18 +222,28 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
           </div>
         </header>
 
-        {/* 2. Body: read-only address bar + 16:10 remote viewport */}
+        {/* 2. Body: visible guidance (reason + hint), read-only address bar + 16:10 viewport */}
         <div className="flex min-h-0 flex-col overflow-hidden bg-surface-sunken/40 p-3">
+          <p
+            data-live-view-guidance="true"
+            className="mb-2 shrink-0 rounded-lg border border-warning/40 bg-warning-soft/50 px-3 py-1.5 font-body-sm text-body-sm leading-snug text-warning-ink"
+          >
+            {props.guidance}
+          </p>
           <div className="flex shrink-0 items-center justify-between gap-3 rounded-t-xl border border-b-0 border-border bg-surface-sunken/60 px-3.5 py-2">
-            <div className="flex h-7 flex-1 items-center gap-2 rounded-lg border border-border bg-surface px-2.5">
-              <Icon name="verified_user" size={14} className="text-success" />
-              <span className="truncate font-mono-md text-mono-md text-text-secondary select-all">
+            <div className="flex h-7 min-w-0 flex-1 items-center gap-2 overflow-hidden truncate rounded-lg border border-border bg-surface px-2.5">
+              <Icon name="verified_user" size={14} className="shrink-0 text-success" />
+              <span
+                className="min-w-0 truncate font-mono-md text-mono-md text-text-secondary select-all"
+                title={props.addressUrl ?? props.guidance}
+                data-live-view-address="true"
+              >
                 {props.addressUrl ?? props.guidance}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5 rounded-lg bg-accent-soft/40 px-2.5 py-1 font-label-sm text-label-sm text-accent-ink">
-              <Icon name="edit" size={14} />
-              <span>点击或输入即可直接操作此网页，完成扫码或账号密码登录</span>
+              <Icon name="edit" size={14} className="shrink-0" />
+              <span data-live-view-hint="true">点击或输入即可直接操作此网页，完成扫码或账号密码登录</span>
             </div>
           </div>
 
@@ -290,7 +300,7 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
           <div className="flex items-center gap-2 text-text-secondary">
             <Icon name="verified_user" size={17} className="text-success" />
             <span className="font-body-sm text-body-sm">
-              登录态仅加密保存在服务端，前端不会接触任何 Cookie
+              登录态仅加密保存在服务端，前端不会接触任何登录凭据
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2.5">

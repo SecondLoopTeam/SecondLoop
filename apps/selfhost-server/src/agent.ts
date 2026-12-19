@@ -327,15 +327,20 @@ export function summarizeBrowserProfiles(
 
 /**
  * The "可用账号连接" block shared by the one-shot and streaming agents, so both tell the model
- * the same thing: bind a real profileKey to a browser step, or tell the operator to create one.
+ * the same thing: browser steps need no pre-bound account by default (login state is matched
+ * and reused by site domain at run time), and only an explicit operator request binds a real
+ * active profileKey.
  */
 export function describeAccountConnections(
   connections: readonly AccountConnectionSummary[],
 ): string {
+  const rules =
+    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。Target URL 可选：需求没有给出具体网址时不要编造固定网址，由浏览器步骤自主搜索站点或进入目标官网。浏览器类任务优先推荐 `browser-agent` 技能，兼容使用 `web-researcher`。';
   if (connections.length === 0) {
     return [
       '可用账号连接：（暂无）',
-      '当需求明确要求登录某网站但这里没有匹配的账号连接时，请在 summary 中提示操作者先去「网站账号」新建并登录该连接，不要凭空编造 profileKey，也不要给步骤绑定不存在的账号。',
+      '不要凭空编造 profileKey，也不要给步骤绑定不存在的账号。',
+      rules,
     ].join('\n');
   }
   const lines = connections.map(
@@ -345,9 +350,9 @@ export function describeAccountConnections(
       } | 允许域名=${connection.allowedDomains.join(',')} | 状态=${connection.status}`,
   );
   return [
-    '可用账号连接（真实存在，可用于浏览器步骤）：',
+    '可用账号连接（真实存在，默认无需绑定，仅作操作者明确指定时参考）：',
     ...lines,
-    '绑定规则：当需求命中上述某个站点或某个连接名称时，找到对应的浏览器步骤（技能 allowedTools 含 browser_*），在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上设为匹配的 profileKey，一个步骤只绑定一个连接。没有匹配连接时不要硬塞 profileKey，改为在 summary 中提示操作者新建连接。',
+    rules,
   ].join('\n');
 }
 

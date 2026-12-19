@@ -1,0 +1,188 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-login-drawer",
+  "description": "Issue #20 运行中人工登录 Live View：不依赖预绑 profileKey 的匿名运行断点也能拉起登录窗口，顶栏展示站点域名、中文原因、操作提示与步骤名，无硬拦截报错，底部「我已完成登录，继续运行」「放弃等待」齐全；关闭后回画布步骤卡显示「需要登录 / 站点 douyin.com / 打开登录窗口」。明暗双主题与 1280/1440。前置：需置入 graph p20-login 的 browser_login 断点夹具与可用 browser 镜像（本次验收用临时 DB 夹具，验收后清理会话与自动记忆会话）。 前置：node .ux-audit/p20-fixtures.mjs seed；结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-login",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-login"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 12000
+    },
+    {
+      "name": "title",
+      "action": "assert",
+      "expect": {
+        "text": "请登录目标网站以继续运行"
+      }
+    },
+    {
+      "name": "domain",
+      "action": "assert",
+      "expect": {
+        "text": "douyin.com"
+      }
+    },
+    {
+      "name": "reason",
+      "action": "assert",
+      "expect": {
+        "text": "需要完成滑块验证后继续"
+      }
+    },
+    {
+      "name": "hint",
+      "action": "assert",
+      "expect": {
+        "text": "请在窗口中完成拼图验证"
+      }
+    },
+    {
+      "name": "step",
+      "action": "assert",
+      "expect": {
+        "text": "步骤：打开抖音用户主页抓取最近20个视频点赞数"
+      }
+    },
+    {
+      "name": "save",
+      "action": "assert",
+      "expect": {
+        "text": "我已完成登录，继续运行"
+      }
+    },
+    {
+      "name": "abort",
+      "action": "assert",
+      "expect": {
+        "text": "放弃等待"
+      }
+    },
+    {
+      "name": "shot-light-1280",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "close",
+      "action": "click",
+      "target": "[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "close-settle",
+      "action": "wait",
+      "ms": 4000
+    },
+    {
+      "name": "card-needs-login",
+      "action": "assert",
+      "expect": {
+        "text": "需要登录"
+      }
+    },
+    {
+      "name": "card-open",
+      "action": "assert",
+      "expect": {
+        "text": "打开登录窗口"
+      }
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-login"
+    },
+    {
+      "name": "dark-open-settle",
+      "action": "wait",
+      "ms": 12000
+    },
+    {
+      "name": "dark-title",
+      "action": "assert",
+      "expect": {
+        "text": "请登录目标网站以继续运行"
+      }
+    },
+    {
+      "name": "dark-domain",
+      "action": "assert",
+      "expect": {
+        "text": "需要完成滑块验证后继续"
+      }
+    },
+    {
+      "name": "shot-dark-1280",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "wide-save",
+      "action": "assert",
+      "expect": {
+        "text": "我已完成登录，继续运行"
+      }
+    },
+    {
+      "name": "shot-dark-1440",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "close-wide",
+      "action": "click",
+      "target": "[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "close-wide-settle",
+      "action": "wait",
+      "ms": 4000
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 400
+    }
+  ]
+}

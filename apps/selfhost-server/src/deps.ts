@@ -1,4 +1,5 @@
 import { mkdir } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import {
   createDatabase,
   createDockerEngine,
@@ -11,7 +12,9 @@ import {
   createSelfhostLlmGateway,
   createSelfhostRepository,
   createSelfhostSandbox,
+  DEFAULT_BROWSER_PROFILE_TTL_DAYS,
   createSelfhostBrowserProfileStore,
+  createSelfhostLocalAccessGrantStore,
   createSelfhostBrowserProvider,
   createBrowserMcpGateway,
   storageUriFor,
@@ -19,6 +22,7 @@ import {
   type LocalStorage,
   type SandboxProxyTokenClaims,
   type SelfhostBrowserProfileStore,
+  type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
   type SelfhostSandbox,
 } from '@secondloop/adapters-selfhost';
@@ -31,11 +35,16 @@ import {
 } from '@secondloop/db';
 import type {
   ArtifactEnvelope,
+  BrowserCheckpointKind,
+  BrowserProfileStorePort,
+  CanvasStreamEvent,
   EventBusPort,
   GraphIR,
   LlmGatewayPort,
   RepositoryPort,
+  SerializedBrowserState,
 } from '@secondloop/core';
+import { registrableDomain } from '@secondloop/core';
 import { eq } from 'drizzle-orm';
 import { artifacts, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
@@ -70,6 +79,8 @@ export interface Dependencies {
   llmGateway: LlmGatewayPort;
   /** Encrypted browser login-state store. Absent only in unit tests that build deps by hand. */
   browserProfileStore?: SelfhostBrowserProfileStore;
+  /** Persisted "allow and remember" grants for local/private origins. */
+  browserLocalAccessGrantStore?: SelfhostLocalAccessGrantStore;
   /** Browser session runtime. Absent only in unit tests that build deps by hand. */
   browserProvider?: SelfhostBrowserProvider;
   /** Zero-key Browser MCP gateway. Absent only in unit tests that build deps by hand. */
@@ -102,6 +113,209 @@ export interface Dependencies {
    */
   writeSkillPackage: (nodeId: string, targetSkillId: string, graph: GraphIR) => Promise<void>;
   close: () => Promise<void>;
+}
+
+/** Port of a URL string, or undefined when it cannot be parsed. */
+function urlPort(raw: unknown): number | undefined {
+  if (typeof raw !== 'string' || raw === '') return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.port !== '') return Number(parsed.port);
+    return parsed.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Static infrastructure port defaults, mirroring the browser adapter's own list. Included here
+ * so the server-side grant validation rejects the same ports the runtime hard-blocks.
+ */
+const STATIC_BLOCKED_LOCAL_PORTS: readonly number[] = [
+  3000, // control plane API default
+  3080, // compose app
+  3099, // dev API
+  5174, // Vite dev web
+  5432, // Postgres default
+  55432, // dev Postgres
+  8288, // Inngest default
+  9222, // Chromium CDP inside the container
+  9223, // CDP forwarder inside the container
+];
+
+type LocalPortConfig = Partial<
+  Pick<ServerConfig, 'port' | 'databaseUrl'> & { inngest?: { baseUrl?: string } }
+>;
+
+/**
+ * Infrastructure ports that must never be reachable through the browser: the adapter's static
+ * defaults, this deployment's own control-plane / Postgres / Inngest ports, and anything the
+ * operator appended via `SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS`.
+ */
+export function deploymentBlockedLocalPorts(config: LocalPortConfig | undefined): number[] {
+  const ports = new Set<number>(STATIC_BLOCKED_LOCAL_PORTS);
+  if (typeof config?.port === 'number' && Number.isInteger(config.port) && config.port > 0) {
+    ports.add(config.port);
+  }
+  const dbPort = urlPort(config?.databaseUrl);
+  if (dbPort !== undefined) ports.add(dbPort);
+  const inngestPort = urlPort(config?.inngest?.baseUrl);
+  if (inngestPort !== undefined) ports.add(inngestPort);
+  for (const raw of (process.env.SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS ?? '').split(',')) {
+    const port = Number(raw.trim());
+    if (Number.isInteger(port) && port > 0 && port <= 65535) ports.add(port);
+  }
+  return [...ports].filter((port) => Number.isInteger(port) && port > 0 && port <= 65535);
+}
+
+/** True for loopback addresses that a browser never needs a host-interface rule for. */
+function isLoopbackAddress(address: string): boolean {
+  const normalized = address.trim().toLowerCase();
+  if (normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') return true;
+  if (normalized.startsWith('127.')) return true;
+  // IPv4-mapped loopback (`::ffff:127.0.0.1`).
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(normalized);
+  if (mapped !== null && mapped[1] !== undefined && mapped[1].startsWith('127.')) return true;
+  return false;
+}
+
+/**
+ * Non-loopback IPv4/IPv6 addresses assigned to this host's network interfaces.
+ *
+ * Passed to the browser runtime as `hostInterfaceIps` so infrastructure ports bound on a
+ * host's public NIC address (not just loopback/LAN) are still hard-blocked instead of being
+ * classified as public. Exported (with an injectable interface table) for tests.
+ */
+export function collectHostInterfaceIps(
+  interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
+): string[] {
+  const ips = new Set<string>();
+  for (const entries of Object.values(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (entry === undefined || entry === null) continue;
+      if (entry.internal === true) continue;
+      const address = entry.address;
+      if (typeof address !== 'string' || address === '') continue;
+      if (isLoopbackAddress(address)) continue;
+      ips.add(address.trim().toLowerCase());
+    }
+  }
+  return [...ips].sort();
+}
+
+/**
+ * Resolve an active, unexpired site session for a target domain and decrypt its state.
+ *
+ * A lookup failure is logged and treated as a miss; a decryption failure is logged (message
+ * only — never ciphertext or credential material) and rethrown so a corrupt/mismatched row
+ * fails loudly instead of silently degrading the run to an anonymous session.
+ */
+export async function resolveSiteSessionState(
+  store: Pick<BrowserProfileStorePort, 'findActiveProfileForSite' | 'loadDecryptedState'>,
+  params: { workspaceId: string; actorId: string; registrableDomain: string },
+): Promise<{ profileKey: string; state: SerializedBrowserState } | null> {
+  const { workspaceId, actorId, registrableDomain: domain } = params;
+  let profile;
+  try {
+    profile = await store.findActiveProfileForSite?.(workspaceId, actorId, domain);
+  } catch (error) {
+    console.error(
+      `[browser] site-session lookup failed for ${domain}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
+  if (profile === undefined || profile === null) return null;
+  let loaded;
+  try {
+    loaded = await store.loadDecryptedState(workspaceId, actorId, profile.profileKey);
+  } catch (error) {
+    console.error(
+      `[browser] site-session state decryption failed for ${profile.profileKey}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    throw error;
+  }
+  if (loaded === null || loaded.state === null) return null;
+  return { profileKey: profile.profileKey, state: loaded.state };
+}
+
+/**
+ * `auto.<domain>` is the implicit site-session convention, not an explicit binding. Only an
+ * explicit binding is published on a checkpoint; an implicit site session is derived from the
+ * current page when the human decision arrives.
+ */
+export function explicitProfileKeyForCheckpoint(key: string | undefined): string | undefined {
+  return key !== undefined && /^auto\./u.test(key) ? undefined : key;
+}
+
+/** Identity a `checkpoint_resolved` publish needs, captured when the checkpoint was announced. */
+export interface CheckpointResolutionContext {
+  checkpointId?: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  checkpointKind: BrowserCheckpointKind;
+}
+
+export interface CheckpointResolutionPublisher {
+  /** Remember the run/node/attempt behind a checkpoint id, from `onCheckpointWaiting`. */
+  record(checkpoint: CheckpointResolutionContext): void;
+  /** Publish `checkpoint_resolved` for a checkpoint id, at most once per id. */
+  publish(
+    checkpointId: string | undefined,
+    checkpointKind: BrowserCheckpointKind,
+    decision: string,
+  ): Promise<void>;
+}
+
+/**
+ * Bridge the gateway's `onCheckpointResolved` callback to a canvas `checkpoint_resolved` event.
+ *
+ * The gateway callback only carries `(checkpointId, kind, decision)`, so the run location is
+ * captured from the earlier `onCheckpointWaiting` call. Publishing a checkpoint id more than
+ * once is suppressed, which keeps a timeout-then-abort sequence from writing two resolutions.
+ */
+export function createCheckpointResolutionPublisher(
+  eventBus: EventBusPort,
+): CheckpointResolutionPublisher {
+  const contexts = new Map<string, CheckpointResolutionContext>();
+  const published = new Set<string>();
+  return {
+    record(checkpoint) {
+      if (checkpoint.checkpointId === undefined || checkpoint.checkpointId === '') return;
+      contexts.set(checkpoint.checkpointId, checkpoint);
+    },
+    async publish(checkpointId, checkpointKind, decision) {
+      if (typeof checkpointId !== 'string' || checkpointId === '') return;
+      if (published.has(checkpointId)) return;
+      published.add(checkpointId);
+      const context = contexts.get(checkpointId);
+      contexts.delete(checkpointId);
+      if (context === undefined) return;
+      const event = {
+        runId: context.runId,
+        nodeId: context.nodeId,
+        attempt: context.attempt,
+        seq: 0,
+        ts: Date.now(),
+        kind: 'checkpoint_resolved',
+        payload: {
+          checkpointId,
+          checkpointKind,
+          decision,
+          nodeId: context.nodeId,
+          attempt: context.attempt,
+        },
+      } as unknown as CanvasStreamEvent;
+      try {
+        await eventBus.publish(context.runId, event);
+      } catch (error) {
+        console.error(
+          '[browser] failed to publish checkpoint_resolved',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
+  };
 }
 
 export async function createDependencies(config: ServerConfig): Promise<Dependencies> {
@@ -199,10 +413,18 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   });
 
   // --- Browser Use: encrypted login-state store, session runtime and the zero-key gateway ---
+  const ttlDaysRaw = Number(process.env.SECONDLOOP_BROWSER_PROFILE_TTL_DAYS);
+  const browserProfileTtlDays =
+    Number.isFinite(ttlDaysRaw) && ttlDaysRaw > 0 ? ttlDaysRaw : DEFAULT_BROWSER_PROFILE_TTL_DAYS;
   const browserProfileStore = createSelfhostBrowserProfileStore({
     db,
     signingSecret: config.signingSecret,
+    defaultTtlDays: browserProfileTtlDays,
   });
+  const browserLocalAccessGrantStore = createSelfhostLocalAccessGrantStore({ db });
+  const checkpointResolutionPublisher = createCheckpointResolutionPublisher(eventBus);
+  const hostInterfaceIps = collectHostInterfaceIps();
+  const blockedLocalPorts = deploymentBlockedLocalPorts(config);
   const browserProvider = createSelfhostBrowserProvider({
     docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
     image: config.browserImage,
@@ -210,6 +432,23 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     maxConcurrency: config.browserMaxConcurrency,
     ...(config.browserNetwork === '' ? {} : { network: config.browserNetwork }),
     db,
+    // Self-hosted local mode: loopback/LAN targets pause for an explicit operator grant.
+    localNetworkMode: 'selfhost',
+    // Infrastructure ports derived from this deployment's config, on top of the adapter's
+    // static defaults, so a custom control-plane/DB/Inngest port is hard-blocked too.
+    blockedLocalPorts,
+    // Host NIC addresses (non-loopback): infrastructure ports on a host's public interface
+    // address must be hard-blocked too, not classified as a public website.
+    ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
+    rememberLocalAccess: async ({ workspaceId, ownerActorId, origin }) => {
+      await browserLocalAccessGrantStore.addGrant(workspaceId, ownerActorId, origin);
+    },
+    hasLocalAccessGrant: async ({ workspaceId, ownerActorId, origin }) => {
+      const grants = await browserLocalAccessGrantStore
+        .listGrants(workspaceId, ownerActorId)
+        .catch(() => []);
+      return grants.some((grant) => grant.origin === origin);
+    },
   });
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
@@ -221,12 +460,40 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // Keep the gateway's wait window in step with the value the canvas is told about, so the
     // drawer's countdown reaches zero exactly when the container is released.
     humanLoginWaitMs: config.browserHumanLoginWaitSec * 1000,
+    // Host NIC addresses for the same hard-block rule on the gateway side (when it
+    // classifies navigation targets itself).
+    ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
+    // Gateway-reported resolutions (non-login timeout/abort) still have to clear the history
+    // badge and the canvas wait, so mirror them as a `checkpoint_resolved` event.
+    ...{
+      onCheckpointResolved: (
+        checkpointId: string | undefined,
+        checkpointKind: BrowserCheckpointKind,
+        decision: string,
+      ) => checkpointResolutionPublisher.publish(checkpointId, checkpointKind, decision),
+    },
+    // Product-manager boundary 1: a session with no fixed profile looks up an active,
+    // unexpired site session for the *target page's* registrable domain right before its
+    // first navigation there. Only that domain's state is injected, so A-site credentials
+    // never travel to B-site; a miss leaves the session anonymous.
+    resolveSiteSession: (params) => resolveSiteSessionState(browserProfileStore, params),
     onCheckpointWaiting: async (checkpoint) => {
       // Publish a real canvas `checkpoint_waiting` event so the top-bar badge and the step
-      // card learn about the login wall without polling. The event is kept per-run in the
-      // log, which is what makes the pending aggregation and a refreshed page consistent.
-      // Published against the *step* node (not its artifact) so the step card is the one that
-      // shows "需要登录验证" — the artifact does not exist yet on a login wall.
+      // card learn about the pause without polling. The event is kept per-run in the log,
+      // which is what makes the pending aggregation and a refreshed page consistent. All
+      // three checkpoint kinds share this one publish path; the payload carries the common
+      // identity/timing fields plus the kind-specific ones the UI needs.
+      // Record the run location first, so a later `onCheckpointResolved` can publish its
+      // event even though that callback only names the checkpoint id.
+      checkpointResolutionPublisher.record({
+        ...(checkpoint.checkpointId === undefined
+          ? {}
+          : { checkpointId: checkpoint.checkpointId }),
+        runId: checkpoint.runId,
+        nodeId: checkpoint.nodeId,
+        attempt: checkpoint.attempt,
+        checkpointKind: checkpoint.checkpointKind,
+      });
       try {
         const runRows = await db
           .select({ graphSnapshot: runs.graphSnapshot })
@@ -238,20 +505,50 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         const stepExists = graph?.nodes.some((node) => node.id === stepNodeId) ?? false;
         if (!stepExists) return;
 
-        let loginUrl: string | undefined;
-        let profileDisplayName: string | undefined;
-        if (checkpoint.profileKey !== undefined) {
-          const profile = await browserProfileStore
-            .getProfile(config.workspaceId, config.actorId, checkpoint.profileKey)
-            .catch(() => null);
-          loginUrl = profile?.startUrl;
-          profileDisplayName = profile?.displayName;
-        }
-
-        // The step's label is what the login drawer's heading shows; the step node always
-        // exists because this handler bails above when it does not.
+        // The step's label is what the drawer's heading shows; the step node always exists
+        // because this handler bails above when it does not.
         const stepNode = graph?.nodes.find((node) => node.id === stepNodeId);
         const stepLabel = stepNode?.label;
+
+        // Anonymous / no-profile checkpoints derive the site domain from the current URL so
+        // the drawer can show which site is asking for a login.
+        let siteDomain = checkpoint.siteDomain;
+        if (siteDomain === undefined && checkpoint.currentUrl !== undefined) {
+          try {
+            siteDomain = registrableDomain(new URL(checkpoint.currentUrl).hostname) ?? undefined;
+          } catch {
+            siteDomain = undefined;
+          }
+        }
+
+        // Only an explicit profile binding is published as `profileKey`. An implicit
+        // `auto.<domain>` session is derived from the page at decision time, so baking it
+        // into the checkpoint would mislabel a cross-site login as belonging to the old site.
+        const explicitProfileKey = explicitProfileKeyForCheckpoint(checkpoint.profileKey);
+
+        const kindFields: Record<string, unknown> = {};
+        if (checkpoint.checkpointKind === 'browser_login') {
+          if (explicitProfileKey !== undefined) {
+            const profile = await browserProfileStore
+              .getProfile(config.workspaceId, config.actorId, explicitProfileKey)
+              .catch(() => null);
+            if (profile?.startUrl !== undefined) kindFields['loginUrl'] = profile.startUrl;
+            if (profile?.displayName !== undefined) kindFields['profileDisplayName'] = profile.displayName;
+          }
+          if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
+        } else if (checkpoint.checkpointKind === 'local_network_access') {
+          kindFields['origin'] = checkpoint.origin;
+          kindFields['host'] = checkpoint.host;
+          kindFields['port'] = checkpoint.port;
+          kindFields['protocol'] = checkpoint.protocol;
+        } else {
+          kindFields['action'] = checkpoint.action;
+          if (checkpoint.targetSite !== undefined) kindFields['targetSite'] = checkpoint.targetSite;
+          if (checkpoint.intent !== undefined) kindFields['intent'] = checkpoint.intent;
+          if (checkpoint.elementSummary !== undefined) {
+            kindFields['elementSummary'] = checkpoint.elementSummary;
+          }
+        }
 
         // The wait window and its deadline. A suspended re-publish happens *after* the window
         // elapsed, so its deadline is not meaningful; only the initial (path A) publish
@@ -272,14 +569,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           ts: Date.now(),
           kind: 'checkpoint_waiting',
           payload: {
-            checkpointKind: 'browser_login',
+            checkpointKind: checkpoint.checkpointKind,
+            ...(checkpoint.checkpointId === undefined
+              ? {}
+              : { checkpointId: checkpoint.checkpointId }),
             browserSessionId: checkpoint.browserSessionId,
-            ...(checkpoint.profileKey === undefined ? {} : { profileKey: checkpoint.profileKey }),
+            ...(explicitProfileKey === undefined ? {} : { profileKey: explicitProfileKey }),
             reason: checkpoint.reason,
             ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
-            ...(loginUrl === undefined ? {} : { loginUrl }),
+            ...(siteDomain === undefined ? {} : { siteDomain }),
             ...(stepLabel === undefined ? {} : { stepLabel }),
-            ...(profileDisplayName === undefined ? {} : { profileDisplayName }),
+            ...kindFields,
             ...(checkpoint.suspended === true
               ? { suspended: true }
               : { waitTimeoutSec, deadlineAt }),
@@ -415,6 +715,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     sandbox,
     llmGateway,
     browserProfileStore,
+    browserLocalAccessGrantStore,
     browserProvider,
     browserGateway,
     inngest,

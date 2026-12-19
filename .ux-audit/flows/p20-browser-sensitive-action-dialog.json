@@ -1,0 +1,204 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-sensitive-action-dialog",
+  "description": "Issue #20 高危操作确认弹窗：展示目标网站、动作摘要、操作意图、操作对象与当前步骤，提供「取消 / 确认执行」；明暗双主题与 1280/1440 排版与对比度、Escape 作用域。前置：node .ux-audit/p20-fixtures.mjs seed（graph p20-sensitive 固定夹具），验收结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-sensitive",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-sensitive"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "title",
+      "action": "assert",
+      "expect": {
+        "text": "确认执行高危操作"
+      }
+    },
+    {
+      "name": "site",
+      "action": "assert",
+      "expect": {
+        "text": "shop.example.com"
+      }
+    },
+    {
+      "name": "action",
+      "action": "assert",
+      "expect": {
+        "text": "点击「确认支付」"
+      }
+    },
+    {
+      "name": "intent",
+      "action": "assert",
+      "expect": {
+        "text": "完成订单支付"
+      }
+    },
+    {
+      "name": "element",
+      "action": "assert",
+      "expect": {
+        "text": "按钮：确认支付"
+      }
+    },
+    {
+      "name": "step",
+      "action": "assert",
+      "expect": {
+        "text": "当前步骤：提交订单并完成支付"
+      }
+    },
+    {
+      "name": "cancel",
+      "action": "assert",
+      "expect": {
+        "text": "取消"
+      }
+    },
+    {
+      "name": "confirm",
+      "action": "assert",
+      "expect": {
+        "text": "确认执行"
+      }
+    },
+    {
+      "name": "hint",
+      "action": "assert",
+      "expect": {
+        "text": "该操作可能无法撤销"
+      }
+    },
+    {
+      "name": "probe-contrast",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "probe-trunc",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    },
+    {
+      "name": "shot-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "esc",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "esc-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "closed",
+      "action": "assert",
+      "expect": {
+        "text": "任务对象"
+      }
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-sensitive"
+    },
+    {
+      "name": "dark-open-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "dark-title",
+      "action": "assert",
+      "expect": {
+        "text": "确认执行高危操作"
+      }
+    },
+    {
+      "name": "dark-contrast",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "shot-dark-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-confirm",
+      "action": "assert",
+      "expect": {
+        "text": "确认执行"
+      }
+    },
+    {
+      "name": "shot-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-wide",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 400
+    }
+  ]
+}

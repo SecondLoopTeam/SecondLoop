@@ -130,6 +130,23 @@ async function ensureContainers() {
   }
 }
 
+/**
+ * Applies pending database migrations before the control plane boots.
+ *
+ * Local dev used to rely on the operator remembering `pnpm --filter @secondloop/db migrate`,
+ * which meant a new migration (0007) could leave an existing dev database behind and make the
+ * API fail on a missing table. `drizzle-kit migrate` is idempotent: on an up-to-date database
+ * it applies nothing, and on an existing one it applies only the new files.
+ */
+async function applyMigrations(databaseUrl) {
+  log('applying database migrations');
+  await run('pnpm', ['--filter', '@secondloop/db', 'migrate'], {
+    cwd: ROOT,
+    env: { ...process.env, DATABASE_URL: databaseUrl },
+    maxBuffer: 8 * 1024 * 1024,
+  });
+}
+
 /** Builds the sandbox image only when it is missing or its inputs changed. */
 async function ensureSandboxImage() {
   // The record is kept per input-content-hash under the shared state directory rather
@@ -338,13 +355,17 @@ async function main() {
   }
 
   await ensureContainers();
-  await ensureSandboxImage();
-  await ensureBrowserImage();
 
   // The control plane talks to the same Postgres the containers expose, but from the
   // host, so it uses the published port rather than the compose service name.
+  const databaseUrl = `postgresql://secondloop:secondloop@127.0.0.1:${String(PG_PORT)}/secondloop`;
+  await applyMigrations(databaseUrl);
+
+  await ensureSandboxImage();
+  await ensureBrowserImage();
+
   const serverEnv = {
-    SECONDLOOP_DATABASE_URL: `postgresql://secondloop:secondloop@127.0.0.1:${String(PG_PORT)}/secondloop`,
+    SECONDLOOP_DATABASE_URL: databaseUrl,
     SECONDLOOP_INNGEST_BASE_URL: `http://127.0.0.1:${String(INNGEST_PORT)}`,
     // Inngest runs in a container and must reach this process on the host.
     SECONDLOOP_INNGEST_SERVE_URL: `http://host.docker.internal:${String(API_PORT)}/inngest`,

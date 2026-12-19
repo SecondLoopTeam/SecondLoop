@@ -111,6 +111,12 @@ export interface DispatchSkillJobParams {
    * an unchanged dispatch stays byte-for-byte identical.
    */
   revisionInstructions?: readonly string[];
+  /**
+   * Effective skill configuration delivered into the sandbox (e.g. `targetUrl`, `objective`,
+   * `maxPages`, optional `scope`). Absent for non-browser steps so an unchanged dispatch stays
+   * byte-for-byte identical.
+   */
+  effectiveConfig?: Record<string, unknown>;
 }
 
 export interface DispatchSkillJobResult {

@@ -11,6 +11,7 @@
  */
 import type {
   BrowserLiveViewTicket,
+  BrowserNewTabInfo,
   BrowserPageSnapshot,
   BrowserProfileStatus,
   BrowserProfileSummary,
@@ -25,6 +26,11 @@ export interface BrowserActionResult {
   title: string;
   /** Structured hint when navigation was redirected off-allowlist or landed on a login page. */
   notice?: string;
+  /**
+   * Set by `browser_click` when the action opened a new tab or popup (target=_blank, OAuth
+   * window). The agent can switch to it immediately with `browser_switch_tab`.
+   */
+  newTab?: BrowserNewTabInfo;
 }
 
 export interface BrowserExtractParams {
@@ -140,8 +146,47 @@ export interface BrowserProfileStorePort {
     status: BrowserProfileStatus,
   ): Promise<void>;
   deleteProfile(workspaceId: string, ownerActorId: string, profileKey: string): Promise<void>;
+  /**
+   * Optional implicit site-session lookup for no-URL / cross-site runs.
+   *
+   * Returns the newest active, unexpired profile whose `startUrl` or `allowedDomains` matches
+   * the given hostname's registrable domain (covering manually pre-logged profiles whose key
+   * is not the `auto.<domain>` convention). Optional so existing adapters keep compiling; the
+   * selfhost adapter implements it in the storage wave.
+   */
+  findActiveProfileForSite?(
+    workspaceId: string,
+    ownerActorId: string,
+    hostname: string,
+  ): Promise<BrowserProfileSummary | null>;
+}
+
+/**
+ * One persisted "allow and remember" grant for a local/private origin.
+ *
+ * Keyed by `(workspaceId, ownerActorId, origin)` where `origin` is normalized by
+ * `normalizeOrigin` (`scheme://host[:port]`, default ports omitted).
+ */
+export interface LocalAccessGrant {
+  workspaceId: string;
+  ownerActorId: string;
+  origin: string;
+  createdAt: string;
+}
+
+/**
+ * Storage port for local-network access grants (table `browser_local_access_grants`).
+ *
+ * Every write is a single statement — no `db.transaction()` — so it stays compatible with
+ * `drizzle-orm/neon-http`. Origins are stored verbatim after `normalizeOrigin`.
+ */
+export interface LocalAccessGrantStorePort {
+  listGrants(workspaceId: string, ownerActorId: string): Promise<LocalAccessGrant[]>;
+  addGrant(workspaceId: string, ownerActorId: string, origin: string): Promise<LocalAccessGrant>;
+  removeGrant(workspaceId: string, ownerActorId: string, origin: string): Promise<void>;
 }
 
 /** Documentation-alignment aliases (`I*` in the architecture doc, `*Port` in code). */
 export type IBrowserProvider = BrowserProviderPort;
 export type IBrowserProfileStore = BrowserProfileStorePort;
+export type ILocalAccessGrantStore = LocalAccessGrantStorePort;

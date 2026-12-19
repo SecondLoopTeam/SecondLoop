@@ -327,8 +327,9 @@ describe('skill step settings', () => {
         ]}
       />,
     );
-    expect(html).toContain('网站账号连接');
-    expect(html).toContain('已连接');
+    expect(html).toContain('指定登录会话（可选）');
+    expect(html).toContain('自动按网站匹配');
+    expect(html).toContain('已登录');
   });
 
   it('writes a website-account switch straight through onApplyDirect, never a preview', async () => {
@@ -345,7 +346,7 @@ describe('skill step settings', () => {
       />,
     );
     const accountSelect = Array.from(container.querySelectorAll('select')).find((select) =>
-      Array.from(select.options).some((option) => option.textContent?.includes('匿名浏览')),
+      Array.from(select.options).some((option) => option.textContent?.includes('自动按网站匹配')),
     ) as HTMLSelectElement | undefined;
     expect(accountSelect).toBeTruthy();
     setSelectValue(accountSelect!, 'pk');

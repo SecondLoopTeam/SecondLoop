@@ -132,34 +132,171 @@ export interface BrowserPageSnapshot {
 }
 
 /**
- * The structured payload the gateway publishes as a `checkpoint_waiting` event when the page
- * hits a login wall, 2FA prompt or CAPTCHA and the Skill calls `request_human_login`.
+ * The three kinds of human intervention a browser step can park on.
+ *
+ * `browser_login`: a login wall, 2FA prompt, QR scan or CAPTCHA needs the operator in the
+ * Live View. `local_network_access`: a self-hosted run wants to reach a loopback/LAN origin
+ * and needs an explicit allow/deny decision. `sensitive_action`: an irreversible write is
+ * about to run and needs confirmation.
  */
-export interface BrowserLoginCheckpoint {
-  checkpointKind: 'browser_login';
+export type BrowserCheckpointKind =
+  | 'browser_login'
+  | 'local_network_access'
+  | 'sensitive_action';
+
+/**
+ * Fields every browser checkpoint carries, regardless of why it paused.
+ *
+ * `checkpointId` is optional on the wire only for backwards compatibility with checkpoints
+ * persisted before the unified protocol; the gateway always populates it so concurrent or
+ * successive pauses on the same session never collide.
+ */
+export interface BrowserCheckpointBase {
+  checkpointKind: BrowserCheckpointKind;
+  /** Unique id for this pause, used to route a decision back to the waiting tool call. */
+  checkpointId?: string;
   browserSessionId: string;
   /** Run / step node / attempt the checkpoint belongs to, so the control plane can publish
    * a canvas `checkpoint_waiting` event against the right card. */
   runId: string;
   nodeId: string;
   attempt: number;
-  profileKey?: string;
-  reason: string;
-  currentUrl?: string;
-  /** The profile's configured login entry URL, so the drawer can show "去登录" guidance. */
-  loginUrl?: string;
   /** Human-friendly name of the step the checkpoint belongs to, for the drawer's heading. */
   stepLabel?: string;
-  /** The profile's display name, so the operator knows which account to log into. */
-  profileDisplayName?: string;
-  /** How long the backend will wait for a human login before releasing the container, in seconds. */
+  reason: string;
+  currentUrl?: string;
+  /** Registrable site domain (e.g. `douyin.com`) the pause concerns, when known. */
+  siteDomain?: string;
+  /** How long the backend will wait for a human decision before releasing the container, in seconds. */
   waitTimeoutSec?: number;
   /** ISO timestamp of when that wait window closes, so the drawer can count down precisely. */
   deadlineAt?: string;
   /** `true` once the online wait window elapsed and the browser container was released; the
-   * checkpoint then stays pending until the operator logs in later and resumes the step. */
+   * checkpoint then stays pending until the operator answers later and resumes the step. */
   suspended?: boolean;
+  profileKey?: string;
 }
+
+/**
+ * The structured payload the gateway publishes as a `checkpoint_waiting` event when the page
+ * hits a login wall, 2FA prompt or CAPTCHA and the Skill calls `request_human_login`.
+ */
+export interface BrowserLoginCheckpointVariant extends BrowserCheckpointBase {
+  checkpointKind: 'browser_login';
+  /** The profile's configured login entry URL, so the drawer can show "去登录" guidance. */
+  loginUrl?: string;
+  /** The profile's display name, so the operator knows which account to log into. */
+  profileDisplayName?: string;
+  /** Operator-facing hint passed through from `request_human_login`, in plain Chinese. */
+  hint?: string;
+}
+
+/**
+ * A self-hosted run wants to navigate to a loopback/LAN origin and needs the operator to
+ * choose allow-once / allow-and-remember / deny.
+ */
+export interface LocalNetworkAccessCheckpoint extends BrowserCheckpointBase {
+  checkpointKind: 'local_network_access';
+  /** Exact normalized origin, e.g. `http://localhost:3000`. */
+  origin: string;
+  host: string;
+  port: number;
+  /** URL scheme, e.g. `http:` or `https:`. */
+  protocol: string;
+}
+
+/** An irreversible write action is about to run and needs operator confirmation. */
+export interface SensitiveActionCheckpoint extends BrowserCheckpointBase {
+  checkpointKind: 'sensitive_action';
+  /** Short action summary, e.g. "点击「确认支付」". */
+  action: string;
+  /** Site the action targets, when known. */
+  targetSite?: string;
+  /** Why the agent believes the action is needed, in plain Chinese. */
+  intent?: string;
+  /** Visible label / selector summary of the element that would be clicked. */
+  elementSummary?: string;
+}
+
+/**
+ * Unified in-run human pause protocol for every browser intervention.
+ *
+ * Discriminated on `checkpointKind`; each variant adds only the fields its UI needs while
+ * sharing identity, session, run location and timing fields.
+ */
+export type BrowserCheckpoint =
+  | BrowserLoginCheckpointVariant
+  | LocalNetworkAccessCheckpoint
+  | SensitiveActionCheckpoint;
+
+/** Backwards-compatible alias for the login variant of the unified checkpoint union. */
+export type BrowserLoginCheckpoint = Extract<
+  BrowserCheckpoint,
+  { checkpointKind: 'browser_login' }
+>;
+
+/**
+ * Info about a tab opened as a side effect of an action (a link with `target=_blank` or an
+ * OAuth popup). `browser_click` returns it so the agent can switch to the new tab at once.
+ */
+export interface BrowserNewTabInfo {
+  tabId: string;
+  url: string;
+  title: string;
+}
+
+/** MIME type used for `browser_screenshot` image blocks. */
+export const BROWSER_SCREENSHOT_MIME = 'image/jpeg';
+
+/** MCP `image` content block returned by `browser_screenshot`. */
+export interface BrowserImageBlock {
+  type: 'image';
+  /** Base64-encoded image bytes (never redacted). */
+  data: string;
+  mimeType: string;
+}
+
+/** Text block that carries the screenshot metadata alongside the image. */
+export interface BrowserTextBlock {
+  type: 'text';
+  text: string;
+}
+
+/** Content blocks a browser tool result can carry (screenshots emit `[text, image]`). */
+export type BrowserToolContentBlock = BrowserTextBlock | BrowserImageBlock;
+
+/** Screenshot metadata accompanying the image block. */
+export interface BrowserScreenshotMetadata {
+  url: string;
+  title: string;
+  viewport: { width: number; height: number };
+  scroll: { x: number; y: number };
+  fullPage: boolean;
+  mimeType: string;
+}
+
+/**
+ * Narrow Chinese keyword table for irreversible high-risk web actions.
+ *
+ * The gateway's safety net matches these against a click target's visible text/aria-label
+ * before running `browser_click` or `browser_fill(pressEnter=true)`. Deliberately excludes
+ * read/navigation/login words (搜索/查询/筛选/翻页/展开/关闭/登录/继续) so routine browsing
+ * never pauses.
+ */
+export const SENSITIVE_ACTION_KEYWORDS: readonly string[] = [
+  '发布',
+  '发送',
+  '提交订单',
+  '立即购买',
+  '支付',
+  '付款',
+  '下单',
+  '删除',
+  '注销',
+  '解绑',
+  '修改密码',
+  '确认退出',
+];
 
 // ---------------------------------------------------------------------------
 // Pure validation helpers
@@ -347,6 +484,164 @@ export function isBlockedHostLikelyInternal(host: string): boolean {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Navigation target policy (public / local-private / hard-block)
+// ---------------------------------------------------------------------------
+
+/**
+ * How a navigation target is classified before any socket is opened.
+ *
+ * - `hard_block`: never allowed, never offered to the operator (non-http(s) top-level
+ *   protocols, cloud metadata, internal infrastructure service names/ports).
+ * - `local_private`: loopback/private/LAN/local names. On self-hosted deployments this pauses
+ *   for an explicit operator grant; on cloud deployments it is promoted to `hard_block`.
+ * - `public`: any other http(s) host, allowed freely unless an explicit scope narrows it.
+ */
+export type BrowserNavigationTargetClass = 'hard_block' | 'local_private' | 'public';
+
+/** `selfhost` allows operator-granted local access; `cloud` hard-blocks all of it. */
+export type BrowserLocalNetworkMode = 'selfhost' | 'cloud';
+
+export interface ClassifyNavigationTargetParams {
+  url: string;
+  /**
+   * Host-side infrastructure ports that must never be reachable, e.g. control-plane, DB, CDP.
+   * Only enforced when the target actually reaches this host (loopback/private/local host or
+   * one of `hostInterfaceIps`); a public site on port 3000 stays `public`.
+   */
+  portBlacklist?: readonly number[] | ReadonlySet<number>;
+  /**
+   * Non-loopback IPs assigned to this host's network interfaces (from `os.networkInterfaces()`).
+   * A target matching one of these is the host itself: it is hard-blocked when its port is in
+   * `portBlacklist` or when `mode === 'cloud'`.
+   */
+  hostInterfaceIps?: readonly string[];
+  /** Defaults to `selfhost`. */
+  mode?: BrowserLocalNetworkMode;
+}
+
+/** Internal service hostnames that are always hard-blocked, in every deployment mode. */
+const HARD_BLOCKED_INTERNAL_HOSTNAMES = new Set([
+  'host.docker.internal',
+  'gateway.docker.internal',
+  'app',
+  'postgres',
+  'inngest',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
+
+function ipv4Octets(host: string): number[] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/u.test(part)) return null;
+    const value = Number(part);
+    if (value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+  return octets;
+}
+
+/** True for cloud metadata endpoints (link-local 169.254.0.0/16 and provider hostnames). */
+function isCloudMetadataHost(host: string): boolean {
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data'
+  ) {
+    return true;
+  }
+  const octets = ipv4Octets(host);
+  if (octets !== null && octets[0] === 169 && octets[1] === 254) return true;
+  if (host.includes(':')) {
+    const bytes = ipv6Bytes(host);
+    if (bytes === null) return false;
+    // IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) forms.
+    let mapped: number[] | null = null;
+    if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff) {
+      mapped = bytes.slice(12, 16);
+    } else if (bytes.slice(0, 12).every((byte) => byte === 0)) {
+      mapped = bytes.slice(12, 16);
+    }
+    if (mapped !== null && mapped[0] === 169 && mapped[1] === 254) return true;
+  }
+  return false;
+}
+
+function effectivePort(parsed: URL): number {
+  if (parsed.port !== '') return Number(parsed.port);
+  return parsed.protocol === 'https:' ? 443 : 80;
+}
+
+function portIsBlacklisted(
+  port: number,
+  blacklist: readonly number[] | ReadonlySet<number> | undefined,
+): boolean {
+  if (blacklist === undefined) return false;
+  if (Array.isArray(blacklist)) return blacklist.includes(port);
+  return (blacklist as ReadonlySet<number>).has(port);
+}
+
+function hostMatchesInterfaceIps(
+  host: string,
+  interfaceIps: readonly string[] | undefined,
+): boolean {
+  if (interfaceIps === undefined) return false;
+  for (const candidate of interfaceIps) {
+    if (normalizeHostname(candidate) === host) return true;
+  }
+  return false;
+}
+
+/**
+ * Classify a navigation target for the browser access policy.
+ *
+ * Order matters: invalid URL / non-http(s) protocol first, then cloud metadata and internal
+ * infrastructure names (always hard-blocked). The infrastructure port blacklist applies only
+ * when the target actually reaches this host — a loopback/private/LAN host or one of
+ * `hostInterfaceIps` — so a public site on a non-standard port (e.g. `https://example.com:3000`)
+ * stays `public`. In `cloud` mode every local/private target and every host-interface IP is
+ * promoted to `hard_block`, so cloud never offers a local-access grant. Explicit operator
+ * scopes are enforced separately by `evaluateBrowserNavigation`.
+ */
+export function classifyNavigationTarget(
+  params: ClassifyNavigationTargetParams,
+): BrowserNavigationTargetClass {
+  const mode = params.mode ?? 'selfhost';
+  let parsed: URL;
+  try {
+    parsed = new URL(params.url);
+  } catch {
+    return 'hard_block';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'hard_block';
+
+  const host = normalizeHostname(parsed.hostname);
+  if (host === '') return 'hard_block';
+
+  if (HARD_BLOCKED_INTERNAL_HOSTNAMES.has(host)) return 'hard_block';
+  if (isCloudMetadataHost(host)) return 'hard_block';
+
+  const port = effectivePort(parsed);
+  const portBlocked = portIsBlacklisted(port, params.portBlacklist);
+
+  // The host's own non-loopback interface IP (e.g. a LAN or public NIC address): its
+  // infrastructure ports are still SecondLoop's own services, and cloud hard-blocks it.
+  if (hostMatchesInterfaceIps(host, params.hostInterfaceIps)) {
+    if (mode === 'cloud' || portBlocked) return 'hard_block';
+  }
+
+  if (isBlockedHostLikelyInternal(host)) {
+    if (mode === 'cloud') return 'hard_block';
+    if (portBlocked) return 'hard_block';
+    return 'local_private';
+  }
+  return 'public';
+}
+
 /**
  * The controlled browser tools a Skill declares to be browser-capable.
  *
@@ -354,12 +649,25 @@ export function isBlockedHostLikelyInternal(host: string): boolean {
  * cannot drift apart: a tool added here becomes browser-capable in both places at once.
  */
 export const BROWSER_TOOL_NAMES: readonly string[] = [
+  // The original six Phase 1 tools keep their order for stable diffs and test assertions.
   'browser_goto',
   'browser_snapshot',
   'browser_click',
   'browser_fill',
   'browser_extract',
   'request_human_login',
+  // General autonomous interaction tools added by the Issue #20 redesign.
+  'browser_scroll',
+  'browser_press_key',
+  'browser_wait',
+  'browser_back',
+  'browser_forward',
+  'browser_hover',
+  'browser_select',
+  'browser_tabs',
+  'browser_switch_tab',
+  'browser_screenshot',
+  'request_sensitive_action',
 ];
 
 /** True when a Skill's declared tools include any controlled browser tool. */

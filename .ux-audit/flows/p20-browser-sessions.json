@@ -1,0 +1,316 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-sessions",
+  "description": "Issue #20 设置页重塑：设置弹窗「网站会话」页签标题副标题语义正确，展示已保存/预登站点、状态「需重新登录」、最近验证、有效期与「重新登录/清除登录态/编辑域名/删除」；「清除登录态」「删除」均走自研 ConfirmDialog（非原生 confirm），取消后会话仍在；「已放行的本地地址」区块空态清晰。稳定数据：graph p20-sessions + 未登录会话 p20-douyin-test。 前置：node .ux-audit/p20-fixtures.mjs seed；结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-sessions",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-sessions"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "tab-sessions",
+      "action": "click",
+      "target": "网站会话"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "title",
+      "action": "assert",
+      "expect": {
+        "text": "网站会话"
+      }
+    },
+    {
+      "name": "subtitle",
+      "action": "assert",
+      "expect": {
+        "text": "自动记住已登录的网站"
+      }
+    },
+    {
+      "name": "profile",
+      "action": "assert",
+      "expect": {
+        "text": "测试抖音会话"
+      }
+    },
+    {
+      "name": "status",
+      "action": "assert",
+      "expect": {
+        "text": "需重新登录"
+      }
+    },
+    {
+      "name": "last-verified",
+      "action": "assert",
+      "expect": {
+        "text": "最近验证"
+      }
+    },
+    {
+      "name": "expiry",
+      "action": "assert",
+      "expect": {
+        "text": "有效期至"
+      }
+    },
+    {
+      "name": "btn-relogin",
+      "action": "assert",
+      "expect": {
+        "text": "重新登录"
+      }
+    },
+    {
+      "name": "btn-clear",
+      "action": "assert",
+      "expect": {
+        "text": "清除登录态"
+      }
+    },
+    {
+      "name": "btn-domain",
+      "action": "assert",
+      "expect": {
+        "text": "编辑域名"
+      }
+    },
+    {
+      "name": "btn-delete",
+      "action": "assert",
+      "expect": {
+        "text": "删除"
+      }
+    },
+    {
+      "name": "grants-title",
+      "action": "assert",
+      "expect": {
+        "text": "已放行的本地地址"
+      }
+    },
+    {
+      "name": "grants-empty",
+      "action": "assert",
+      "expect": {
+        "text": "尚未放行任何本地地址"
+      }
+    },
+    {
+      "name": "prelogin",
+      "action": "assert",
+      "expect": {
+        "text": "提前预登录站点"
+      }
+    },
+    {
+      "name": "shot-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "clear-open",
+      "action": "click",
+      "target": "清除登录态"
+    },
+    {
+      "name": "clear-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "clear-title",
+      "action": "assert",
+      "expect": {
+        "text": "清除登录态"
+      }
+    },
+    {
+      "name": "clear-msg",
+      "action": "assert",
+      "expect": {
+        "text": "清除后下次运行需要重新登录"
+      }
+    },
+    {
+      "name": "shot-confirm",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "clear-cancel",
+      "action": "click",
+      "target": "[role=\"alertdialog\"] button:first-child"
+    },
+    {
+      "name": "clear-closed",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "still-profile",
+      "action": "assert",
+      "expect": {
+        "text": "测试抖音会话"
+      }
+    },
+    {
+      "name": "delete-open",
+      "action": "click",
+      "target": "删除"
+    },
+    {
+      "name": "delete-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "delete-title",
+      "action": "assert",
+      "expect": {
+        "text": "删除网站会话"
+      }
+    },
+    {
+      "name": "delete-cancel",
+      "action": "click",
+      "target": "[role=\"alertdialog\"] button:first-child"
+    },
+    {
+      "name": "delete-closed",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "still-profile-2",
+      "action": "assert",
+      "expect": {
+        "text": "测试抖音会话"
+      }
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "probe-trunc",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    },
+    {
+      "name": "close-settings",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "closed-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "reopen-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-tab",
+      "action": "click",
+      "target": "网站会话"
+    },
+    {
+      "name": "dark-tab-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "dark-title",
+      "action": "assert",
+      "expect": {
+        "text": "网站会话"
+      }
+    },
+    {
+      "name": "shot-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-dark",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "to-light-2",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle-2",
+      "action": "wait",
+      "ms": 400
+    }
+  ]
+}

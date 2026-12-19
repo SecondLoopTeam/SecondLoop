@@ -7,6 +7,7 @@ import type {
   BlackboardSnapshot,
   BrowserProfileSummary,
   CanvasPositions,
+  CanvasStreamEvent,
   DataTypeSpec,
   DeliverableEntry,
   GraphIR,
@@ -75,6 +76,7 @@ import type {
   NodeCreationDirection,
   NodeSizeMap,
   NodeSizeRuntime,
+  NodeStream,
   PendingPreview,
   SkillOption,
 } from '@secondloop/ui-canvas';
@@ -130,6 +132,8 @@ import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
+import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
+import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
@@ -444,6 +448,22 @@ export function App() {
   const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileSummary[]>([]);
   /** The login drawer's target, when a `browser_login` checkpoint is being answered. */
   const [loginDrawer, setLoginDrawer] = useState<PendingApproval | null>(null);
+  /** The local-origin grant dialog's target, for a `local_network_access` checkpoint. */
+  const [localAccessDialog, setLocalAccessDialog] = useState<PendingApproval | null>(null);
+  /** The high-risk action confirmation dialog's target, for a `sensitive_action` checkpoint. */
+  const [sensitiveActionDialog, setSensitiveActionDialog] = useState<PendingApproval | null>(null);
+  /**
+   * Checkpoint keys the operator manually closed (or answered), so the auto-open effect never
+   * pops the same interruption back in their face. The pending badge and step cards can still
+   * reopen it deliberately.
+   */
+  const dismissedCheckpointsRef = useRef<Set<string>>(new Set());
+  /**
+   * Checkpoint keys already resolved (SSE `checkpoint_resolved`, an in-place decision, or the
+   * pending list dropping them). Kept apart from manual dismissals so a stale pending poll
+   * cannot auto-pop an interruption the operator already answered.
+   */
+  const resolvedCheckpointsRef = useRef<Set<string>>(new Set());
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -572,9 +592,13 @@ export function App() {
 
   const stream = useRunStream(selectedRunId, { token: operatorToken() });
   const { run: fetchedRun, refresh: refreshRun } = useRunView(selectedRunId, stream.events);
+  // Defensive: legacy servers may still publish `suspended: true` for a non-login checkpoint.
+  // Such a pause can no longer be answered (its container is gone and only login checkpoints
+  // are resumable), so hide it from the canvas rather than showing dead buttons.
+  const displayEvents = useMemo(() => sanitizeStreamEvents(stream.events), [stream.events]);
   const streams = useMemo(
-    () => deriveNodeStreams(stream.events, workbench.graph ?? undefined),
-    [stream.events, workbench.graph],
+    () => deriveNodeStreams(displayEvents, workbench.graph ?? undefined),
+    [displayEvents, workbench.graph],
   );
 
   // The draft's revision seeds the preview machine once, on load. Seeding it on every
@@ -743,7 +767,7 @@ export function App() {
           if (!active) return;
           setRunHistory(page.runs);
           setRunCursor(page.nextCursor ?? null);
-          setPendingApprovals(pending.approvals);
+          setPendingApprovals(pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)));
         })
         .catch((cause: unknown) => {
           if (active) setShellError(messageOf(cause));
@@ -2433,8 +2457,10 @@ export function App() {
     lastApprovalKeyRef.current = approvalKey(next);
     if (next.runId !== selectedRunId) setSelectedRunId(next.runId);
     setSelectedNodeId(next.artifactNodeId);
-    // A browser-login checkpoint is answered by the drawer, not the review modal.
+    // Browser interruptions open their own layer instead of the artifact review modal.
     if (next.checkpointKind === 'browser_login') setLoginDrawer(next);
+    else if (next.checkpointKind === 'local_network_access') setLocalAccessDialog(next);
+    else if (next.checkpointKind === 'sensitive_action') setSensitiveActionDialog(next);
     // The drawer and the agent panel share the right edge; keep only the drawer.
     setAgentPanelOpen(false);
     // The card the drawer describes is the artifact node; a decision checkpoint that has no
@@ -2476,7 +2502,24 @@ export function App() {
   }, [reloadBrowserProfiles]);
 
   const closeLoginDrawer = useCallback(() => {
-    setLoginDrawer(null);
+    setLoginDrawer((current) => {
+      if (current !== null) dismissedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
+  }, []);
+
+  const closeLocalAccessDialog = useCallback(() => {
+    setLocalAccessDialog((current) => {
+      if (current !== null) dismissedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
+  }, []);
+
+  const closeSensitiveActionDialog = useCallback(() => {
+    setSensitiveActionDialog((current) => {
+      if (current !== null) dismissedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
   }, []);
 
   const openLoginForNode = useCallback(
@@ -2488,24 +2531,141 @@ export function App() {
       // belongs to the run on screen, so prefer that one instead of an arbitrary older run.
       const match =
         candidates.find((entry) => entry.runId === selectedRunId) ?? candidates[0];
-      if (match === undefined) {
-        setShellError('该登录断点已结束或尚未同步，请稍后在待办中重试');
+      if (match !== undefined) {
+        setLoginDrawer(match);
         return;
       }
-      setLoginDrawer(match);
+      // The SSE stream can deliver `checkpoint_waiting` before the 5s pending poll lands.
+      // Build the drawer payload straight from the live stream so the card is never a dead end.
+      const live = streams[nodeId];
+      const checkpoint = live?.checkpoint;
+      if (checkpoint?.checkpointKind === 'browser_login') {
+        setLoginDrawer(
+          approvalFromCheckpoint(nodeId, checkpoint, selectedRunId, live?.attempt ?? 1),
+        );
+        return;
+      }
+      setShellError('该登录断点已结束或尚未同步，请稍后在待办中重试');
     },
-    [pendingApprovals, selectedRunId],
+    [pendingApprovals, selectedRunId, streams],
+  );
+
+  /** Open the dialog for a non-login browser interruption triggered from a step card. */
+  const openInterruptionForNode = useCallback(
+    (nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>) => {
+      const kind = checkpoint.checkpointKind;
+      if (kind === 'browser_login') {
+        openLoginForNode(nodeId);
+        return;
+      }
+      // A non-login checkpoint that timed out and was suspended has no live container to
+      // answer; do not open a dialog whose buttons can only 404.
+      if (checkpoint.suspended === true) return;
+      const candidates = pendingApprovals.filter(
+        (entry) => entry.nodeId === nodeId && entry.checkpointKind === kind,
+      );
+      const match = candidates.find((entry) => entry.runId === selectedRunId) ?? candidates[0];
+      // Same SSE-vs-poll race as login: use the live checkpoint when pending has not synced.
+      const approval =
+        match ?? approvalFromCheckpoint(nodeId, checkpoint, selectedRunId, streams[nodeId]?.attempt ?? 1);
+      if (kind === 'local_network_access') setLocalAccessDialog(approval);
+      else if (kind === 'sensitive_action') setSensitiveActionDialog(approval);
+    },
+    [pendingApprovals, openLoginForNode, selectedRunId, streams],
   );
 
   /** Re-read the pending-approval badge after a checkpoint is resolved elsewhere (abort/login). */
   const refreshPendingApprovals = useCallback(async () => {
     try {
       const pending = await listPendingApprovals(activeGraphId ?? undefined);
-      setPendingApprovals(pending.approvals);
+      setPendingApprovals(pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)));
     } catch {
       // A transient poll failure is not worth a toast; the poll retries on its own.
     }
   }, [activeGraphId]);
+
+  /** Record one checkpoint as resolved: remember it, drop it locally, refresh run + pending. */
+  const markCheckpointResolved = useCallback(
+    (entry: PendingApproval) => {
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(entry));
+      setPendingApprovals((current) => current.filter((item) => !sameApprovalEntry(item, entry)));
+      void refreshRun();
+      void refreshPendingApprovals();
+    },
+    [refreshPendingApprovals, refreshRun],
+  );
+
+  /**
+   * React to the run's SSE stream immediately instead of waiting for the 5s poll:
+   * - `checkpoint_waiting` triggers an instant pending-approvals refresh (P1-4 auto-open);
+   * - `checkpoint_resolved` closes the matching dialog, removes the pending entry, records it
+   *   as resolved so a stale poll cannot re-pop it, and refreshes the canvas (P0-5).
+   */
+  const streamCursorRef = useRef<{ runId: string | null; seq: number }>({ runId: null, seq: 0 });
+  useEffect(() => {
+    if (selectedRunId === null) {
+      streamCursorRef.current = { runId: null, seq: 0 };
+      return;
+    }
+    if (streamCursorRef.current.runId !== selectedRunId) {
+      streamCursorRef.current = { runId: selectedRunId, seq: 0 };
+    }
+    const since = streamCursorRef.current.seq;
+    const fresh = stream.events.filter(
+      (event) => event.runId === selectedRunId && event.seq > since,
+    );
+    if (fresh.length === 0) return;
+    const nextSeq = fresh.reduce((max, event) => Math.max(max, event.seq), since);
+    streamCursorRef.current = { runId: selectedRunId, seq: nextSeq };
+
+    const hasWaiting = fresh.some((event) => event.kind === 'checkpoint_waiting');
+    const resolutions = fresh
+      .filter((event) => event.kind === 'checkpoint_resolved')
+      .map((event) => {
+        const payload = event.payload ?? {};
+        return {
+          checkpointId:
+            typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined,
+          checkpointKind:
+            typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined,
+          nodeId: typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId,
+          attempt: typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt,
+        };
+      });
+
+    if (hasWaiting || resolutions.length > 0) void refreshPendingApprovals();
+    if (resolutions.length === 0) return;
+
+    const matchesResolved = (entry: PendingApproval): boolean =>
+      resolutions.some((resolution) => approvalMatchesResolution(entry, resolution));
+    for (const resolution of resolutions) {
+      if (resolution.checkpointId !== undefined) {
+        resolvedCheckpointsRef.current.add(resolution.checkpointId);
+      }
+      resolvedCheckpointsRef.current.add(
+        `${selectedRunId}:${resolution.nodeId}:${String(resolution.attempt)}:${
+          resolution.checkpointKind ?? 'artifact'
+        }`,
+      );
+    }
+    setPendingApprovals((current) => current.filter((entry) => !matchesResolved(entry)));
+    setLoginDrawer((current) => {
+      if (current === null || !matchesResolved(current)) return current;
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
+    setLocalAccessDialog((current) => {
+      if (current === null || !matchesResolved(current)) return current;
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
+    setSensitiveActionDialog((current) => {
+      if (current === null || !matchesResolved(current)) return current;
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(current));
+      return null;
+    });
+    void refreshRun();
+  }, [stream.events, selectedRunId, refreshPendingApprovals, refreshRun]);
 
   /**
    * Close the login drawer once its checkpoint leaves the pending list.
@@ -2531,8 +2691,112 @@ export function App() {
       loginDrawerSeenRef.current = true;
       return;
     }
-    if (loginDrawerSeenRef.current) setLoginDrawer(null);
-  }, [pendingApprovals, loginDrawer]);
+    if (loginDrawerSeenRef.current) {
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(loginDrawer));
+      setLoginDrawer(null);
+      void refreshRun();
+    }
+  }, [pendingApprovals, loginDrawer, refreshRun]);
+
+  // Forget dismissals for checkpoints that left the pending list so the set stays bounded.
+  useEffect(() => {
+    if (pendingApprovals.length === 0) return;
+    const live = new Set(pendingApprovals.map(pendingCheckpointKey));
+    for (const key of dismissedCheckpointsRef.current) {
+      if (!live.has(key)) dismissedCheckpointsRef.current.delete(key);
+    }
+  }, [pendingApprovals]);
+
+  /**
+   * Auto-open the matching window when a new browser interruption arrives while the operator
+   * is on the workbench. A checkpoint the operator already closed is skipped so it never
+   * fights them; the pending badge and step card remain the deliberate way to reopen it.
+   */
+  useEffect(() => {
+    const modalBusy =
+      settingsOpen ||
+      preflight !== null ||
+      reviewNodeId !== null ||
+      branchCompare !== null ||
+      deliverablesOpen;
+    if (modalBusy) return;
+    if (loginDrawer !== null || localAccessDialog !== null || sensitiveActionDialog !== null) {
+      return;
+    }
+    const candidate = pendingApprovals.find((entry) => {
+      const kind = entry.checkpointKind;
+      if (kind !== 'browser_login' && kind !== 'local_network_access' && kind !== 'sensitive_action') {
+        return false;
+      }
+      const key = pendingCheckpointKey(entry);
+      return (
+        !dismissedCheckpointsRef.current.has(key) && !resolvedCheckpointsRef.current.has(key)
+      );
+    });
+    if (candidate === undefined) return;
+    if (candidate.checkpointKind === 'browser_login') setLoginDrawer(candidate);
+    else if (candidate.checkpointKind === 'local_network_access') setLocalAccessDialog(candidate);
+    else if (candidate.checkpointKind === 'sensitive_action') setSensitiveActionDialog(candidate);
+  }, [
+    pendingApprovals,
+    settingsOpen,
+    preflight,
+    reviewNodeId,
+    branchCompare,
+    deliverablesOpen,
+    loginDrawer,
+    localAccessDialog,
+    sensitiveActionDialog,
+  ]);
+
+  // Local-access / sensitive-action dialogs can be opened from a live SSE checkpoint before
+  // the pending poll lands, so — like the login drawer — only close on absence after we have
+  // actually seen the entry in the pending list (an explicit resolve closes them immediately).
+  const localAccessSeenRef = useRef(false);
+  useEffect(() => {
+    if (localAccessDialog === null) {
+      localAccessSeenRef.current = false;
+      return;
+    }
+    const present = pendingApprovals.some(
+      (entry) =>
+        entry.runId === localAccessDialog.runId &&
+        entry.nodeId === localAccessDialog.nodeId &&
+        entry.checkpointKind === 'local_network_access',
+    );
+    if (present) {
+      localAccessSeenRef.current = true;
+      return;
+    }
+    if (localAccessSeenRef.current) {
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(localAccessDialog));
+      setLocalAccessDialog(null);
+      void refreshRun();
+    }
+  }, [pendingApprovals, localAccessDialog, refreshRun]);
+
+  const sensitiveActionSeenRef = useRef(false);
+  useEffect(() => {
+    if (sensitiveActionDialog === null) {
+      sensitiveActionSeenRef.current = false;
+      return;
+    }
+    const present = pendingApprovals.some(
+      (entry) =>
+        entry.runId === sensitiveActionDialog.runId &&
+        entry.nodeId === sensitiveActionDialog.nodeId &&
+        entry.checkpointKind === 'sensitive_action',
+    );
+    if (present) {
+      sensitiveActionSeenRef.current = true;
+      return;
+    }
+    if (sensitiveActionSeenRef.current) {
+      resolvedCheckpointsRef.current.add(pendingCheckpointKey(sensitiveActionDialog));
+      setSensitiveActionDialog(null);
+      void refreshRun();
+    }
+  }, [pendingApprovals, sensitiveActionDialog, refreshRun]);
 
   const loadMoreRuns = useCallback(async () => {
     if (runCursor === null) return;
@@ -2937,7 +3201,9 @@ export function App() {
         reviewNodeId !== null ||
         branchCompare !== null ||
         deliverablesOpen ||
-        loginDrawer !== null,
+        loginDrawer !== null ||
+        localAccessDialog !== null ||
+        sensitiveActionDialog !== null,
     },
   );
 
@@ -3127,8 +3393,18 @@ export function App() {
         }
         warnings={warnings.length}
         errors={errors.length}
-        pendingApprovals={pendingApprovals.filter((entry) => entry.checkpointKind !== 'browser_login').length}
-        pendingLogins={pendingApprovals.filter((entry) => entry.checkpointKind === 'browser_login').length}
+        pendingApprovals={
+          pendingApprovals.filter((entry) => entry.checkpointKind === undefined).length
+        }
+        pendingLogins={
+          pendingApprovals.filter((entry) => entry.checkpointKind === 'browser_login').length
+        }
+        pendingLocalAccess={
+          pendingApprovals.filter((entry) => entry.checkpointKind === 'local_network_access').length
+        }
+        pendingSensitiveActions={
+          pendingApprovals.filter((entry) => entry.checkpointKind === 'sensitive_action').length
+        }
         deliverableCount={deliverables.length}
         canRun={graph !== null}
         isRunning={run?.status === 'running' || starting}
@@ -3320,7 +3596,7 @@ export function App() {
                 graph={graph}
                 positions={workbench.positions}
                 run={run}
-                events={stream.events}
+                events={displayEvents}
                 previews={previews}
                 previewErrors={previewErrors}
                 selectedNodeId={selectedNodeId}
@@ -3362,6 +3638,7 @@ export function App() {
                 }}
                 onOpenReview={openReview}
                 onOpenLogin={openLoginForNode}
+                onOpenInterruption={openInterruptionForNode}
                 onEditArtifactType={handleEditArtifactType}
                 onEditSourceInput={handleEditSourceInput}
                 onUploadSourceAsset={handleUploadSourceAsset}
@@ -3502,7 +3779,7 @@ export function App() {
             node={selectedNode}
             graph={graph}
             run={run}
-            events={stream.events}
+            events={displayEvents}
             runtimes={runtimes}
             streams={streams}
             skills={skills}
@@ -3601,9 +3878,14 @@ export function App() {
             ? {}
             : { browserSessionId: loginDrawer.browserSessionId })}
           {...(loginDrawer.profileKey === undefined ? {} : { profileKey: loginDrawer.profileKey })}
+          {...(loginDrawer.checkpointId === undefined
+            ? {}
+            : { checkpointId: loginDrawer.checkpointId })}
           {...(loginDrawer.reason === undefined ? {} : { reason: loginDrawer.reason })}
           {...(loginDrawer.loginUrl === undefined ? {} : { loginUrl: loginDrawer.loginUrl })}
           {...(loginDrawer.currentUrl === undefined ? {} : { currentUrl: loginDrawer.currentUrl })}
+          {...(loginDrawer.siteDomain === undefined ? {} : { siteDomain: loginDrawer.siteDomain })}
+          {...(loginDrawer.hint === undefined ? {} : { hint: loginDrawer.hint })}
           {...(loginDrawer.stepLabel === undefined ? {} : { stepLabel: loginDrawer.stepLabel })}
           {...(loginDrawer.profileDisplayName === undefined
             ? {}
@@ -3614,10 +3896,12 @@ export function App() {
           {...(loginDrawer.deadlineAt === undefined ? {} : { deadlineAt: loginDrawer.deadlineAt })}
           {...(loginDrawer.suspended === true ? { suspended: true } : {})}
           onClose={closeLoginDrawer}
-          onInPlaceResumed={() => refreshRun()}
+          onInPlaceResumed={() => {
+            markCheckpointResolved(loginDrawer);
+            void reloadBrowserProfiles();
+          }}
           onAborted={() => {
-            void refreshRun();
-            void refreshPendingApprovals();
+            markCheckpointResolved(loginDrawer);
             void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
               .then((page) => setRuns(page.runs))
               .catch(() => undefined);
@@ -3625,13 +3909,84 @@ export function App() {
           onResumed={(newRunId) => {
             // Path B re-ran the step into a *new* run; jump the shell onto it so the operator
             // sees the rerun progress instead of being left on the finished old run.
+            markCheckpointResolved(loginDrawer);
             setSelectedRunId(newRunId);
             void reloadBrowserProfiles();
-            void refreshPendingApprovals();
             void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
               .then((page) => setRuns(page.runs))
               .catch(() => undefined);
           }}
+        />
+      )}
+
+      {localAccessDialog === null ? null : (
+        <LocalAccessDialog
+          runId={localAccessDialog.runId}
+          nodeId={localAccessDialog.nodeId}
+          attempt={localAccessDialog.attempt}
+          {...(localAccessDialog.browserSessionId === undefined
+            ? {}
+            : { browserSessionId: localAccessDialog.browserSessionId })}
+          {...(localAccessDialog.checkpointId === undefined
+            ? {}
+            : { checkpointId: localAccessDialog.checkpointId })}
+          {...(localAccessDialog.origin === undefined ? {} : { origin: localAccessDialog.origin })}
+          {...(localAccessDialog.host === undefined ? {} : { host: localAccessDialog.host })}
+          {...(localAccessDialog.port === undefined ? {} : { port: localAccessDialog.port })}
+          {...(localAccessDialog.protocol === undefined
+            ? {}
+            : { protocol: localAccessDialog.protocol })}
+          {...(localAccessDialog.stepLabel === undefined
+            ? {}
+            : { stepLabel: localAccessDialog.stepLabel })}
+          {...(localAccessDialog.reason === undefined ? {} : { reason: localAccessDialog.reason })}
+          {...(localAccessDialog.deadlineAt === undefined
+            ? {}
+            : { deadlineAt: localAccessDialog.deadlineAt })}
+          {...(localAccessDialog.suspended === true ? { suspended: true } : {})}
+          onClose={closeLocalAccessDialog}
+          onResolved={() => markCheckpointResolved(localAccessDialog)}
+        />
+      )}
+
+      {sensitiveActionDialog === null ? null : (
+        <SensitiveActionDialog
+          runId={sensitiveActionDialog.runId}
+          nodeId={sensitiveActionDialog.nodeId}
+          attempt={sensitiveActionDialog.attempt}
+          {...(sensitiveActionDialog.browserSessionId === undefined
+            ? {}
+            : { browserSessionId: sensitiveActionDialog.browserSessionId })}
+          {...(sensitiveActionDialog.checkpointId === undefined
+            ? {}
+            : { checkpointId: sensitiveActionDialog.checkpointId })}
+          {...(sensitiveActionDialog.action === undefined
+            ? {}
+            : { action: sensitiveActionDialog.action })}
+          {...(sensitiveActionDialog.targetSite === undefined
+            ? {}
+            : { targetSite: sensitiveActionDialog.targetSite })}
+          {...(sensitiveActionDialog.intent === undefined
+            ? {}
+            : { intent: sensitiveActionDialog.intent })}
+          {...(sensitiveActionDialog.elementSummary === undefined
+            ? {}
+            : { elementSummary: sensitiveActionDialog.elementSummary })}
+          {...(sensitiveActionDialog.siteDomain === undefined
+            ? {}
+            : { siteDomain: sensitiveActionDialog.siteDomain })}
+          {...(sensitiveActionDialog.stepLabel === undefined
+            ? {}
+            : { stepLabel: sensitiveActionDialog.stepLabel })}
+          {...(sensitiveActionDialog.reason === undefined
+            ? {}
+            : { reason: sensitiveActionDialog.reason })}
+          {...(sensitiveActionDialog.deadlineAt === undefined
+            ? {}
+            : { deadlineAt: sensitiveActionDialog.deadlineAt })}
+          {...(sensitiveActionDialog.suspended === true ? { suspended: true } : {})}
+          onClose={closeSensitiveActionDialog}
+          onResolved={() => markCheckpointResolved(sensitiveActionDialog)}
         />
       )}
 
@@ -3773,6 +4128,117 @@ export function App() {
 function readGraphIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get('graph');
   return value === null || value === '' ? null : value;
+}
+
+function pendingCheckpointKey(entry: PendingApproval): string {
+  return (
+    entry.checkpointId ??
+    `${entry.runId}:${entry.nodeId}:${String(entry.attempt)}:${entry.checkpointKind ?? 'artifact'}`
+  );
+}
+
+/** Non-login checkpoints cannot be resumed after a timeout; hide legacy suspended entries. */
+function isHiddenSuspendedInterruption(entry: {
+  checkpointKind?: string;
+  suspended?: boolean;
+}): boolean {
+  return (
+    entry.suspended === true &&
+    entry.checkpointKind !== undefined &&
+    entry.checkpointKind !== 'browser_login'
+  );
+}
+
+/** Drop legacy non-login `suspended` checkpoint events before they reach the canvas. */
+function sanitizeStreamEvents(events: readonly CanvasStreamEvent[]): CanvasStreamEvent[] {
+  return events.filter((event) => {
+    if (event.kind !== 'checkpoint_waiting') return true;
+    const payload = event.payload ?? {};
+    const kind = payload['checkpointKind'];
+    return !(payload['suspended'] === true && typeof kind === 'string' && kind !== 'browser_login');
+  });
+}
+
+function sameApprovalEntry(a: PendingApproval, b: PendingApproval): boolean {
+  if (a.checkpointId !== undefined && b.checkpointId !== undefined) {
+    return a.checkpointId === b.checkpointId;
+  }
+  return (
+    a.runId === b.runId &&
+    a.nodeId === b.nodeId &&
+    a.attempt === b.attempt &&
+    a.checkpointKind === b.checkpointKind
+  );
+}
+
+interface CheckpointResolution {
+  checkpointId?: string;
+  checkpointKind?: string;
+  nodeId: string;
+  attempt: number;
+}
+
+function approvalMatchesResolution(
+  entry: PendingApproval,
+  resolution: CheckpointResolution,
+): boolean {
+  if (resolution.checkpointId !== undefined && entry.checkpointId !== undefined) {
+    return entry.checkpointId === resolution.checkpointId;
+  }
+  if (entry.nodeId !== resolution.nodeId) return false;
+  if (
+    resolution.checkpointKind !== undefined &&
+    entry.checkpointKind !== resolution.checkpointKind
+  ) {
+    return false;
+  }
+  return resolution.checkpointId === undefined || entry.checkpointId === undefined;
+}
+
+/** Build a dialog payload from a live stream checkpoint before pending-approvals syncs. */
+function approvalFromCheckpoint(
+  nodeId: string,
+  checkpoint: NonNullable<NodeStream['checkpoint']>,
+  runId: string | null,
+  attempt: number,
+): PendingApproval {
+  const kind = checkpoint.checkpointKind as PendingApproval['checkpointKind'] | undefined;
+  return {
+    runId: runId ?? '',
+    nodeId,
+    attempt,
+    artifactNodeId: nodeId,
+    ...(kind === undefined ? {} : { checkpointKind: kind }),
+    ...(checkpoint.checkpointId === undefined ? {} : { checkpointId: checkpoint.checkpointId }),
+    ...(checkpoint.browserSessionId === undefined
+      ? {}
+      : { browserSessionId: checkpoint.browserSessionId }),
+    ...(checkpoint.profileKey === undefined ? {} : { profileKey: checkpoint.profileKey }),
+    ...(checkpoint.reason === undefined ? {} : { reason: checkpoint.reason }),
+    ...(checkpoint.loginUrl === undefined ? {} : { loginUrl: checkpoint.loginUrl }),
+    ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
+    ...(checkpoint.stepLabel === undefined ? {} : { stepLabel: checkpoint.stepLabel }),
+    ...(checkpoint.profileDisplayName === undefined
+      ? {}
+      : { profileDisplayName: checkpoint.profileDisplayName }),
+    ...(checkpoint.hint === undefined ? {} : { hint: checkpoint.hint }),
+    ...(checkpoint.siteDomain === undefined ? {} : { siteDomain: checkpoint.siteDomain }),
+    ...(checkpoint.origin === undefined ? {} : { origin: checkpoint.origin }),
+    ...(checkpoint.host === undefined ? {} : { host: checkpoint.host }),
+    ...(checkpoint.port === undefined ? {} : { port: checkpoint.port }),
+    ...(checkpoint.protocol === undefined ? {} : { protocol: checkpoint.protocol }),
+    ...(checkpoint.action === undefined ? {} : { action: checkpoint.action }),
+    ...(checkpoint.targetSite === undefined ? {} : { targetSite: checkpoint.targetSite }),
+    ...(checkpoint.intent === undefined ? {} : { intent: checkpoint.intent }),
+    ...(checkpoint.elementSummary === undefined
+      ? {}
+      : { elementSummary: checkpoint.elementSummary }),
+    ...(checkpoint.waitTimeoutSec === undefined
+      ? {}
+      : { waitTimeoutSec: checkpoint.waitTimeoutSec }),
+    ...(checkpoint.deadlineAt === undefined ? {} : { deadlineAt: checkpoint.deadlineAt }),
+    ...(checkpoint.suspended === true ? { suspended: true } : {}),
+  };
 }
 
 function messageOf(cause: unknown): string {

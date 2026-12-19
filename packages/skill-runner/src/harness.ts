@@ -1,6 +1,8 @@
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
+import type { McpOutputSaver } from '@earendil-works/pi-mcp';
 import type { ArtifactType, OutputManifest } from '@secondloop/core';
 import {
   collectOutput,
@@ -31,6 +33,8 @@ import {
 export const SKILL_DIR_NAME = 'skill';
 export const INPUT_DIR_NAME = 'input';
 export const OUTPUT_DIR_NAME = 'output';
+/** Directory where oversized MCP text results are saved for the model to read back. */
+export const MCP_OUTPUT_DIR_NAME = 'mcp-output';
 
 export interface CreateHarnessOptions {
   /** Directory holding `SKILL.md`. Defaults to `<workspaceDir>/skill`. */
@@ -62,6 +66,12 @@ export interface CreateHarnessOptions {
    * count exceeds this the agent is aborted immediately and `run()` throws a clear error.
    */
   maxSteps?: number;
+  /**
+   * Where oversized MCP text results are written. Defaults to `<workspaceDir>/mcp-output/`
+   * so the model can read the full output back with `read_file` instead of losing the
+   * middle of a long snapshot to the 20KiB inline limit.
+   */
+  saveOutput?: McpOutputSaver;
 }
 
 export interface HarnessRunResult {
@@ -172,8 +182,10 @@ export class SkillHarness {
         options.prefetchThresholdBytes ?? DEFAULT_PREFETCH_THRESHOLD_BYTES,
     });
 
+    const saveOutput = options.saveOutput ?? createWorkspaceOutputSaver(workspaceDir);
     const mcp = toAgentTools(options.mcpConnections ?? [], {
       allowedTools: skillManifest.frontmatter.allowedTools,
+      saveOutput,
     });
 
     const allowed = new Set(skillManifest.frontmatter.allowedTools);
@@ -361,6 +373,28 @@ export function summarizeCollectedOutput(validated: ValidatedOutput): CollectedO
       mimeType: artifact.mimeType,
       sizeBytes: artifact.sizeBytes,
     })),
+  };
+}
+
+/**
+ * Save oversized MCP output under the workspace so the model can read it back.
+ *
+ * The filename carries a timestamp and a per-harness counter: two long tool results in the
+ * same millisecond must not overwrite each other, and the extension stays inert on disk.
+ */
+function createWorkspaceOutputSaver(workspaceDir: string): McpOutputSaver {
+  const dir = join(workspaceDir, MCP_OUTPUT_DIR_NAME);
+  let sequence = 0;
+  return async (data, extension) => {
+    await mkdir(dir, { recursive: true });
+    sequence += 1;
+    const safeExtension = /^\.[A-Za-z0-9]{1,8}$/u.test(extension) ? extension : '.txt';
+    const filePath = join(
+      dir,
+      `mcp-output-${String(Date.now())}-${String(sequence)}${safeExtension}`,
+    );
+    await writeFile(filePath, data);
+    return filePath;
   };
 }
 

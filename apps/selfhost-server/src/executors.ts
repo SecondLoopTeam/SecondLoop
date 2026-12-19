@@ -388,6 +388,9 @@ export async function startSandboxStep(
       artifacts.map((artifact) => ({ slot, artifact })),
     ),
     blackboardSnapshot: context.blackboard,
+    // The step's complete effective config (targetUrl / objective / maxPages / optional
+    // scope) must reach the sandbox so the Skill can read it without a second lookup.
+    effectiveConfig: context.planned.effectiveConfig,
     budget,
     llmProxyToken,
     // `controlBaseUrl`, not `publicBaseUrl`: the watcher POSTs this from *this* process, and
@@ -419,47 +422,119 @@ export async function startSandboxStep(
 }
 
 /**
- * The domains an anonymous (no-profile) browser step may open, derived from its entry URL.
+ * The optional domain restriction a browser step explicitly asked for.
  *
- * A profile-less `web-researcher` has no `allowedDomains` in its config, so the allowlist came
- * out empty and `matchesAllowedDomain(host, [])` refused everything — even the skill's own
- * `targetUrl` (`https://www.douyin.com`). When the operator configured no domains, derive them
- * from that entry URL: the apex plus its wildcard subdomain, so `www.douyin.com` allows
- * `www.douyin.com`, `douyin.com` and any `*.douyin.com`. Only http/https is accepted. A host the
- * SSRF gate itself refuses (loopback / private / link-local ranges, `localhost`, bare service
- * names) derives nothing, so an anonymous run cannot be allowlisted into the internal network; a
- * public IP literal is allowed by its exact host alone.
+ * Browser steps browse the public web freely by default; only an explicit `scope` or
+ * `allowedDomains` in the step config narrows navigation. Missing `targetUrl` no longer
+ * produces an empty allowlist that would deny everything — no explicit scope returns `[]`,
+ * meaning "no extra restriction" (the provider still enforces protocol and hard-block rules).
+ *
+ * Explicit entries are normalised and validated the same way as before: a URL becomes its
+ * host + apex + wildcard, a bare domain/wildcard stays as written, non-http protocols and
+ * internal hosts (loopback / private / link-local / bare service names) are rejected.
  */
 export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>): string[] {
-  const rawUrl = config['targetUrl'];
-  if (typeof rawUrl !== 'string' || rawUrl.trim() === '') return [];
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return [];
+  const entries = [
+    ...scopeEntries(config['scope']),
+    ...scopeEntries(config['allowedDomains']),
+  ];
+  const domains = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== 'string') continue;
+    for (const domain of normalizeExplicitDomain(entry)) domains.add(domain);
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
-  const host = normalizeHostname(parsed.hostname);
-  if (host === '') return [];
-  // Never derive a domain the SSRF gate would itself block: loopback, private and link-local
-  // addresses, `localhost`, and bare service names are all internal targets.
-  if (isBlockedHostLikelyInternal(host)) return [];
-  // A public IP literal has no apex or subdomain; allow the exact address only.
-  if (isIP(host) !== 0) return [host];
-  // A single-label host is not a public FQDN (`localhost`, `redis`, ...). Reject it even if it
-  // was not named in the block list.
-  if (!host.includes('.')) return [];
-  const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
-  return [...new Set([host, apex, `*.${apex}`])];
+  return [...domains];
+}
+
+function scopeEntries(value: unknown): unknown[] {
+  if (value === undefined || value === null) return [];
+  if (typeof value === 'string') {
+    return value.split(',').map((part) => part.trim()).filter((part) => part !== '');
+  }
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const inner = record['allowedDomains'] ?? record['domains'] ?? record['hosts'];
+    if (inner !== undefined) return scopeEntries(inner);
+  }
+  return [];
+}
+
+function normalizeExplicitDomain(raw: string): string[] {
+  const value = raw.trim();
+  if (value === '') return [];
+  if (value.includes('://')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return [];
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
+    const host = normalizeHostname(parsed.hostname);
+    if (host === '' || isBlockedHostLikelyInternal(host)) return [];
+    if (isIP(host) !== 0) return [host];
+    if (!host.includes('.')) return [];
+    const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
+    return [...new Set([host, apex, `*.${apex}`])];
+  }
+  const normalized = normalizeHostname(value);
+  if (normalized === '') return [];
+  if (normalized.startsWith('*.')) {
+    const suffix = normalized.slice(2);
+    if (suffix === '' || !suffix.includes('.') || isBlockedHostLikelyInternal(suffix)) return [];
+    return [normalized];
+  }
+  if (isBlockedHostLikelyInternal(normalized)) return [];
+  if (isIP(normalized) !== 0) return [normalized];
+  if (!normalized.includes('.')) return [];
+  return [normalized];
+}
+
+function profileIsExpired(expiresAt: string | undefined, now: number): boolean {
+  if (expiresAt === undefined || expiresAt === '') return false;
+  const ms = Date.parse(expiresAt);
+  return Number.isFinite(ms) && ms <= now;
+}
+
+/**
+ * Resolve only an explicitly configured browserProfileKey.
+ *
+ * A step with no `browserProfileKey` must NOT pin an implicit `auto.<domain>` session into the
+ * token: doing so binds the whole run to the target URL's site and makes a later cross-site
+ * login overwrite the wrong site session. Implicit per-domain sessions are injected lazily by
+ * the gateway/provider from the page actually being navigated to, using the current page's
+ * registrable domain. An explicit binding is honoured only when the profile exists, is active
+ * and has not expired; otherwise it is ignored (preflight only warns) so the run still starts
+ * and the gateway can lazily inject the right site session at navigation time.
+ */
+async function resolveExplicitBrowserProfileKey(
+  deps: Dependencies,
+  config: Record<string, unknown>,
+): Promise<string | undefined> {
+  const rawProfileKey = config['browserProfileKey'];
+  const explicit =
+    typeof rawProfileKey === 'string' && rawProfileKey.trim() !== ''
+      ? rawProfileKey.trim()
+      : undefined;
+  if (explicit === undefined) return undefined;
+  const store = deps.browserProfileStore;
+  if (store === undefined) return undefined;
+  const profile = await store
+    .getProfile(deps.config.workspaceId, deps.config.actorId, explicit)
+    .catch(() => null);
+  if (profile === null) return undefined;
+  if (profile.status !== 'active') return undefined;
+  if (profileIsExpired(profile.expiresAt, Date.now())) return undefined;
+  return explicit;
 }
 
 /**
  * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
  * tools. Returns undefined for every non-browser step, so their container env stays identical.
  *
- * The allowlist comes from the named browser profile (or the step's own `allowedDomains`), and
- * the token itself carries no Cookie, storage or CDP endpoint — only the semantic tool surface.
+ * The token carries no Cookie, storage or CDP endpoint — only the semantic tool surface, an
+ * optional explicitly-bound profileKey, and the step's explicit scope constraints.
  */
 async function maybeIssueBrowserMcp(
   deps: Dependencies,
@@ -492,36 +567,8 @@ async function maybeIssueBrowserMcp(
   if (!skillDeclaresBrowserTools(allowedTools)) return undefined;
 
   const config = context.planned.effectiveConfig;
-  const rawProfileKey = config['browserProfileKey'];
-  // An empty string is "no profile", not a profile named "": treating it as a key skipped the
-  // `allowedDomains` fallback below and issued a token with no domains at all.
-  const profileKey =
-    typeof rawProfileKey === 'string' && rawProfileKey.trim() !== ''
-      ? rawProfileKey.trim()
-      : undefined;
-  let allowedDomains: string[] = [];
-  if (profileKey !== undefined && deps.browserProfileStore !== undefined) {
-    const profile = await deps.browserProfileStore.getProfile(
-      deps.config.workspaceId,
-      deps.config.actorId,
-      profileKey,
-    );
-    allowedDomains = profile?.allowedDomains ?? [];
-  } else {
-    const declared = config['allowedDomains'];
-    if (Array.isArray(declared)) {
-      allowedDomains = declared.filter((value): value is string => typeof value === 'string');
-    } else if (typeof declared === 'string') {
-      allowedDomains = declared.split(',').map((value) => value.trim()).filter((value) => value !== '');
-    }
-  }
-
-  // A profile-less run whose config declares no domains has an empty allowlist, which refused
-  // every navigation — including the skill's own entry URL. Fall back to deriving the domains
-  // from the step's `targetUrl` so an anonymous web-researcher can actually open its site.
-  if (allowedDomains.length === 0) {
-    allowedDomains = deriveAllowedDomainsFromConfig(config);
-  }
+  const profileKey = await resolveExplicitBrowserProfileKey(deps, config);
+  const allowedDomains = deriveAllowedDomainsFromConfig(config);
 
   const issued = gateway.issueToken({
     actorId: deps.config.actorId,

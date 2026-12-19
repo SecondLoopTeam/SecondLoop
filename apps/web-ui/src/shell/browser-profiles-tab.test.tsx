@@ -13,6 +13,9 @@ const apiMocks = vi.hoisted(() => ({
   createBrowserProfile: vi.fn(),
   updateBrowserProfile: vi.fn(),
   deleteBrowserProfile: vi.fn(),
+  revokeBrowserProfile: vi.fn(),
+  listLocalAccessGrants: vi.fn(),
+  deleteLocalAccessGrant: vi.fn(),
 }));
 
 vi.mock('../api.js', () => ({ ...apiMocks }));
@@ -35,6 +38,9 @@ beforeEach(() => {
   for (const mock of Object.values(apiMocks)) mock.mockReset();
   apiMocks.releaseBrowserSession.mockResolvedValue(undefined);
   apiMocks.deleteBrowserProfile.mockResolvedValue(undefined);
+  apiMocks.revokeBrowserProfile.mockResolvedValue({ ok: true });
+  apiMocks.listLocalAccessGrants.mockResolvedValue({ grants: [] });
+  apiMocks.deleteLocalAccessGrant.mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
@@ -156,7 +162,7 @@ describe('pre-login Live View (prelogin mode)', () => {
     const { container } = await mount();
 
     await act(async () => {
-      buttonByText(container, '去登录').click();
+      buttonByText(container, '重新登录').click();
     });
     await flush();
 
@@ -178,7 +184,7 @@ describe('pre-login Live View (prelogin mode)', () => {
     const { container } = await mount();
 
     await act(async () => {
-      buttonByText(container, '去登录').click();
+      buttonByText(container, '重新登录').click();
     });
     await flush();
     const before = countdownSeconds(container);
@@ -229,9 +235,9 @@ describe('delete uses the shared ConfirmDialog, not native dialogs', () => {
     });
     expect(confirmSpy).not.toHaveBeenCalled();
 
-    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除账号连接"]');
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站会话"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('确定要删除账号连接「小红书账号」吗？');
+    expect(dialog?.textContent).toContain('确定要删除网站会话「小红书账号」吗？');
 
     await act(async () => {
       buttonByText(dialog as HTMLElement, '删除').click();
@@ -250,7 +256,7 @@ describe('delete uses the shared ConfirmDialog, not native dialogs', () => {
     await act(async () => {
       buttonByText(container, '删除').click();
     });
-    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除账号连接"]') as HTMLElement;
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站会话"]') as HTMLElement;
     await act(async () => {
       buttonByText(dialog, '删除').click();
     });
@@ -258,5 +264,105 @@ describe('delete uses the shared ConfirmDialog, not native dialogs', () => {
 
     expect(alertSpy).not.toHaveBeenCalled();
     expect(dialog.textContent).toContain('网络开小差了，请稍后重试');
+  });
+});
+
+describe('website sessions status, expiry and clearing', () => {
+  it('labels 已登录 / 需重新登录 / 已过期 and shows last verified and expiry times', async () => {
+    const { container } = await mount(undefined, [
+      profile({
+        id: 'p1',
+        profileKey: 'auto.douyin.com',
+        displayName: 'douyin.com',
+        status: 'active',
+        lastVerifiedAt: '2026-01-02T03:04:05Z',
+        expiresAt: '2026-02-01T03:04:05Z',
+      }),
+      profile({ id: 'p2', profileKey: 'auto.xhs.com', displayName: 'xhs.com', status: 'pending_login' }),
+      profile({ id: 'p3', profileKey: 'auto.weibo.com', displayName: 'weibo.com', status: 'expired' }),
+    ]);
+    expect(container.textContent).toContain('网站会话');
+    expect(container.textContent).toContain('已登录');
+    expect(container.textContent).toContain('需重新登录');
+    expect(container.textContent).toContain('已过期');
+    expect(container.textContent).toContain('自动记忆');
+    expect(container.textContent).toContain('最近验证：');
+    expect(container.textContent).toContain('有效期至：');
+  });
+
+  it('clears a session through the shared ConfirmDialog and calls revoke', async () => {
+    apiMocks.revokeBrowserProfile.mockResolvedValue({ ok: true });
+    const { container, onReload } = await mount(undefined, [profile({ status: 'active' })]);
+    await act(async () => {
+      buttonByText(container, '清除登录态').click();
+    });
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="清除登录态"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('确定要清除网站会话「小红书账号」的登录态吗？');
+    await act(async () => {
+      buttonByText(dialog as HTMLElement, '清除登录态').click();
+    });
+    await flush();
+    expect(apiMocks.revokeBrowserProfile).toHaveBeenCalledWith('xhs');
+    expect(onReload).toHaveBeenCalled();
+  });
+
+  it('accepts dotted auto keys when adding a pre-login site', async () => {
+    const { container } = await mount(undefined, []);
+    const inputs = container.querySelectorAll<HTMLInputElement>('input');
+    const name = inputs[0]!;
+    const key = inputs[1]!;
+    const url = container.querySelector<HTMLInputElement>('input[placeholder="https://github.com/login"]')!;
+    await act(async () => {
+      setValue(name, '抖音');
+    });
+    await act(async () => {
+      setValue(key, 'auto.douyin.com');
+    });
+    await act(async () => {
+      setValue(url, 'https://www.douyin.com/');
+    });
+    await act(async () => {
+      buttonByText(container, '添加预登录站点').click();
+    });
+    await flush();
+    expect(apiMocks.createBrowserProfile).toHaveBeenCalledWith({
+      profileKey: 'auto.douyin.com',
+      displayName: '抖音',
+      startUrl: 'https://www.douyin.com/',
+      allowedDomains: ['douyin.com', '*.douyin.com'],
+    });
+  });
+});
+
+describe('allowed local addresses', () => {
+  it('lists persisted grants and revokes one after confirmation', async () => {
+    apiMocks.listLocalAccessGrants.mockResolvedValue({
+      grants: [
+        { workspaceId: 'ws', ownerActorId: 'owner', origin: 'http://localhost:3000', createdAt: '2026-01-01T00:00:00Z' },
+      ],
+    });
+    const { container } = await mount(undefined, []);
+    await flush();
+    expect(container.textContent).toContain('已放行的本地地址');
+    expect(container.textContent).toContain('http://localhost:3000');
+
+    await act(async () => {
+      buttonByText(container, '撤销放行').click();
+    });
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="撤销本地地址放行"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('http://localhost:3000');
+    await act(async () => {
+      buttonByText(dialog as HTMLElement, '撤销放行').click();
+    });
+    await flush();
+    expect(apiMocks.deleteLocalAccessGrant).toHaveBeenCalledWith('http://localhost:3000');
+  });
+
+  it('shows an empty state when no local address has been granted', async () => {
+    const { container } = await mount(undefined, []);
+    await flush();
+    expect(container.textContent).toContain('尚未放行任何本地地址');
   });
 });

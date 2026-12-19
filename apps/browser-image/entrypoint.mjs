@@ -118,11 +118,241 @@ function upstreamPath(rawUrl) {
   return `${url.pathname}${url.search}`;
 }
 
+/**
+ * On-demand loopback TCP relays (`POST /local-relay`, `DELETE /local-relay/:port`).
+ *
+ * The browser container lives on its own Docker network, so a page that asks for
+ * `http://localhost:3000` would dial the container's own loopback instead of the host. Rewriting
+ * the URL to `host.docker.internal` would change Origin/Host/Cookie/sessionStorage/TLS, so the
+ * control plane instead asks this forwarder to listen on the container's loopback and pipe raw
+ * TCP to the host port. The page keeps its original URL and origin.
+ */
+const RELAY_TARGET_HOSTS = new Set(
+  (process.env.BROWSER_RELAY_TARGET_HOSTS ?? 'host.docker.internal')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== ''),
+);
+/** Container-internal ports a relay may never occupy or dial. */
+const RELAY_ALWAYS_BLOCKED = new Set([CDP_PORT, FORWARD_PORT]);
+/** listenPort -> { servers, sockets, targetHost, targetPort } */
+const relays = new Map();
+/** listenPort -> { targetHost, targetPort, promise } while a relay is being set up. */
+const pendingRelays = new Map();
+
+function parsePort(value) {
+  const port = typeof value === 'number' ? value : Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function readBody(req, limitBytes = 65_536) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limitBytes) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function listenRelayServer(server, host, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (error) => {
+      server.removeListener('listening', onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen({ host, port, exclusive: true });
+  });
+}
+
+function startRelayConnectionPump(relay, client, targetHost, targetPort) {
+  const upstream = net.connect({ host: targetHost, port: targetPort });
+  relay.sockets.add(client);
+  relay.sockets.add(upstream);
+  const closeBoth = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  client.on('error', closeBoth);
+  upstream.on('error', closeBoth);
+  client.on('close', () => {
+    relay.sockets.delete(client);
+    upstream.destroy();
+  });
+  upstream.on('close', () => {
+    relay.sockets.delete(upstream);
+    client.destroy();
+  });
+  client.pipe(upstream);
+  upstream.pipe(client);
+}
+
+async function handleLocalRelayCreate(req, res) {
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)) || '{}');
+  } catch {
+    sendJson(res, 400, { error: 'invalid JSON body' });
+    return;
+  }
+  const listenPort = parsePort(body.listenPort);
+  const targetPort = parsePort(body.targetPort ?? body.listenPort);
+  const targetHost = typeof body.targetHost === 'string' && body.targetHost !== '' ? body.targetHost : 'host.docker.internal';
+  if (!RELAY_TARGET_HOSTS.has(targetHost)) {
+    sendJson(res, 400, { error: 'targetHost is not in the relay allowlist' });
+    return;
+  }
+  if (listenPort === null || targetPort === null) {
+    sendJson(res, 400, { error: 'listenPort and targetPort must be integers between 1 and 65535' });
+    return;
+  }
+  const blocked = new Set(RELAY_ALWAYS_BLOCKED);
+  if (Array.isArray(body.blockedPorts)) {
+    for (const entry of body.blockedPorts) {
+      const port = parsePort(entry);
+      if (port !== null) blocked.add(port);
+    }
+  }
+  if (blocked.has(listenPort) || blocked.has(targetPort)) {
+    sendJson(res, 403, { error: 'port is blocked by the infrastructure port policy' });
+    return;
+  }
+  const sameTarget = (entry) => entry.targetHost === targetHost && entry.targetPort === targetPort;
+  const existing = relays.get(listenPort);
+  if (existing !== undefined) {
+    if (sameTarget(existing)) {
+      // Idempotent: a concurrent or retried setup for the same target reuses the live relay.
+      sendJson(res, 200, { ok: true, listenPort, targetHost, targetPort, existing: true });
+    } else {
+      sendJson(res, 409, { error: 'a relay already listens on this port for a different target' });
+    }
+    return;
+  }
+  const pending = pendingRelays.get(listenPort);
+  if (pending !== undefined) {
+    if (!sameTarget(pending)) {
+      sendJson(res, 409, { error: 'a relay is already being set up on this port for a different target' });
+      return;
+    }
+    try {
+      await pending.promise;
+      sendJson(res, 200, { ok: true, listenPort, targetHost, targetPort, existing: true });
+    } catch (error) {
+      sendJson(res, 409, { error: `cannot listen on 127.0.0.1:${listenPort}: ${error?.code ?? error?.message ?? 'unknown'}` });
+    }
+    return;
+  }
+
+  const relay = { servers: [], sockets: new Set(), targetHost, targetPort };
+  const creation = (async () => {
+    const onConnection = (client) => startRelayConnectionPump(relay, client, targetHost, targetPort);
+    const v4 = net.createServer(onConnection);
+    await listenRelayServer(v4, '127.0.0.1', listenPort);
+    relay.servers.push(v4);
+    // `[::1]` is best-effort: a runtime without IPv6 loopback still gets the v4 relay.
+    const v6 = net.createServer(onConnection);
+    try {
+      await listenRelayServer(v6, '::1', listenPort);
+      relay.servers.push(v6);
+    } catch {
+      // IPv6 loopback unavailable; keep the v4 listener.
+    }
+    relays.set(listenPort, relay);
+    log(`local relay 127.0.0.1:${listenPort} -> ${targetHost}:${targetPort}`);
+  })();
+  pendingRelays.set(listenPort, { targetHost, targetPort, promise: creation });
+  try {
+    await creation;
+    sendJson(res, 200, { ok: true, listenPort, targetHost, targetPort });
+  } catch (error) {
+    closeRelay(relay);
+    sendJson(res, 409, { error: `cannot listen on 127.0.0.1:${listenPort}: ${error?.code ?? error?.message ?? 'unknown'}` });
+  } finally {
+    pendingRelays.delete(listenPort);
+  }
+}
+
+function closeRelay(relay) {
+  for (const server of relay.servers) {
+    try {
+      server.close();
+    } catch {
+      // already closed
+    }
+  }
+  for (const socket of relay.sockets) {
+    try {
+      socket.destroy();
+    } catch {
+      // already gone
+    }
+  }
+  relay.sockets.clear();
+}
+
+function handleLocalRelayDelete(rawUrl, res) {
+  const pathname = new URL(rawUrl ?? '/', 'http://x').pathname;
+  const port = parsePort(pathname.slice('/local-relay/'.length));
+  if (port === null) {
+    sendJson(res, 400, { error: 'invalid port' });
+    return;
+  }
+  const relay = relays.get(port);
+  if (relay === undefined) {
+    sendJson(res, 404, { error: 'no relay on this port' });
+    return;
+  }
+  relays.delete(port);
+  closeRelay(relay);
+  log(`local relay on port ${port} closed`);
+  sendJson(res, 200, { ok: true, listenPort: port });
+}
+
 const proxy = http.createServer((req, res) => {
   if (!tokenOk(req)) {
     log(`rejected ${req.method ?? 'GET'} ${redactUrl(req.url)} (bad token)`);
     res.writeHead(401, { 'content-type': 'text/plain' });
     res.end('unauthorized');
+    return;
+  }
+  let pathname = '';
+  try {
+    pathname = new URL(req.url ?? '/', 'http://x').pathname;
+  } catch {
+    pathname = '';
+  }
+  if (pathname === '/local-relay' && req.method === 'POST') {
+    void handleLocalRelayCreate(req, res).catch(() => {
+      try {
+        sendJson(res, 500, { error: 'relay setup failed' });
+      } catch {
+        // response already finished
+      }
+    });
+    return;
+  }
+  if (pathname.startsWith('/local-relay/') && req.method === 'DELETE') {
+    handleLocalRelayDelete(req.url, res);
     return;
   }
   const upstream = http.request(
@@ -203,6 +433,8 @@ function shutdown(reason, code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`${reason}; shutting down`);
+  for (const relay of relays.values()) closeRelay(relay);
+  relays.clear();
   try {
     proxy.close();
   } catch {

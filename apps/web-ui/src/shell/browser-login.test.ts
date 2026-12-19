@@ -65,19 +65,22 @@ describe('browser login UI wiring', () => {
     expect(api).toContain('/live-view-ticket');
     expect(api).toContain('/complete-login');
     expect(api).toContain('/resume');
+    expect(api).toContain('/interruption-decision');
+    expect(api).toContain('/local-access-grants');
+    expect(api).toContain('/revoke');
   });
 
   it('renders status badges and a guarded create form on the accounts tab', () => {
-    expect(profiles).toContain('已连接');
+    expect(profiles).toContain('已登录');
     expect(profiles).toContain('需重新登录');
-    expect(profiles).toContain('已撤销');
+    expect(profiles).toContain('已过期');
     expect(profiles).toContain('请至少填写一个允许域名');
   });
 
   it('offers an anonymous option and a create shortcut in the step profile picker', () => {
-    expect(inspector).toContain('不登录（匿名浏览）');
+    expect(inspector).toContain('自动按网站匹配');
     expect(inspector).toContain('browserProfileKey');
-    expect(inspector).toContain('新建连接');
+    expect(inspector).toContain('新建网站会话');
   });
 
   it('resolves path A in place and path B by re-running the step', () => {
@@ -96,7 +99,7 @@ describe('browser login UI wiring', () => {
   });
 
   it('adds an 账号连接 tab to the settings dialog', () => {
-    expect(settings).toContain('账号连接');
+    expect(settings).toContain('网站会话');
     expect(settings).toContain('BrowserProfilesTab');
   });
 });

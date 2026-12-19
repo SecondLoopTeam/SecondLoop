@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
-import type { BrowserProfileSummary } from '@secondloop/core';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BrowserProfileSummary, LocalAccessGrant } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import {
   completeBrowserLogin,
   createBrowserProfile,
   deleteBrowserProfile,
+  deleteLocalAccessGrant,
   issueBrowserLiveViewTicket,
+  listLocalAccessGrants,
   releaseBrowserSession,
+  revokeBrowserProfile,
   startBrowserLoginSession,
   updateBrowserProfile,
   type BrowserLoginSession,
@@ -16,12 +19,13 @@ import { ConfirmDialog } from './ConfirmDialog.js';
 import { describeBrowserError } from './browser-errors.js';
 
 /**
- * 设置 → 账号连接.
+ * 设置 → 网站会话.
  *
- * Lists the workspace's browser login profiles, lets the operator create one, re-login
- * through the interactive Live View, edit the domain allowlist, or revoke/delete. It never
- * shows or requests a cookie: the login happens entirely inside the remote page, and only the
- * control plane ever decrypts the saved state.
+ * Lists the workspace's remembered site sessions (auto-saved by main domain and optional
+ * pre-login entries), lets the operator re-login through the interactive Live View, edit the
+ * domain allowlist, clear saved state (revoke), or delete the row; and manages the persisted
+ * 「已放行的本地地址」 grants. It never shows or requests a cookie: the login happens entirely
+ * inside the remote page, and only the control plane ever decrypts the saved state.
  */
 export interface BrowserProfilesTabProps {
   profiles: BrowserProfileSummary[];
@@ -34,14 +38,14 @@ const STATUS_COPY: Record<
   BrowserProfileSummary['status'],
   { label: string; className: string; dot: string }
 > = {
-  active: { label: '已连接', className: 'bg-success/15 text-success', dot: 'bg-success' },
+  active: { label: '已登录', className: 'bg-success/15 text-success', dot: 'bg-success' },
   pending_login: {
-    label: '需登录',
+    label: '需重新登录',
     className: 'bg-warning-soft/50 text-warning',
     dot: 'bg-warning',
   },
-  expired: { label: '需重新登录', className: 'bg-warning-soft/50 text-warning', dot: 'bg-warning' },
-  revoked: { label: '已撤销', className: 'bg-danger-soft/50 text-danger', dot: 'bg-danger' },
+  expired: { label: '已过期', className: 'bg-warning-soft/50 text-warning', dot: 'bg-warning' },
+  revoked: { label: '需重新登录', className: 'bg-danger-soft/50 text-danger', dot: 'bg-danger' },
 };
 
 const FIELD_CLASS =
@@ -80,6 +84,13 @@ function formatTime(iso: string | undefined): string {
   if (iso === undefined) return '尚未验证';
   const at = Date.parse(iso);
   if (Number.isNaN(at)) return '尚未验证';
+  return new Date(at).toLocaleString('zh-CN', { hour12: false });
+}
+
+function formatExpiry(iso: string | undefined): string {
+  if (iso === undefined) return '未设置';
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return '未设置';
   return new Date(at).toLocaleString('zh-CN', { hour12: false });
 }
 
@@ -123,12 +134,40 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
+  const [revokeTarget, setRevokeTarget] = useState<BrowserProfileSummary | null>(null);
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const [grants, setGrants] = useState<LocalAccessGrant[]>([]);
+  const [grantsLoading, setGrantsLoading] = useState(true);
+  const [grantsError, setGrantsError] = useState<string | null>(null);
+  const [grantTarget, setGrantTarget] = useState<LocalAccessGrant | null>(null);
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantError, setGrantError] = useState<string | null>(null);
+
+  const reloadGrants = useCallback(async () => {
+    setGrantsLoading(true);
+    try {
+      const result = await listLocalAccessGrants();
+      setGrants(result.grants);
+      setGrantsError(null);
+    } catch (error) {
+      setGrantsError(describeBrowserError(error));
+    } finally {
+      setGrantsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadGrants();
+  }, [reloadGrants]);
+
   /**
    * The session this tab opened and therefore owns.
    *
    * Closing the settings dialog unmounts this component without running `cancelLogin`, and a
    * browser container that nobody released holds a concurrency slot for ten minutes — two of
-   * those and every later "去登录" answers 429. The ref is read on unmount, including for a
+   * those and every later "重新登录" answers 429. The ref is read on unmount, including for a
    * session whose creation was still in flight when the dialog closed.
    */
   const ownedSessionRef = useRef<string | null>(null);
@@ -169,11 +208,11 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     const startUrl = form.startUrl.trim();
     const allowedDomains = parseDomains(form.allowedDomains);
     if (profileKey === '' || displayName === '' || startUrl === '') {
-      setCreateError('请填写名称、Profile Key 与登录入口 URL');
+      setCreateError('请填写名称、会话标识与登录入口地址');
       return;
     }
-    if (!/^[a-zA-Z0-9_-]+$/u.test(profileKey)) {
-      setCreateError('Profile Key 只能包含字母、数字、下划线与连字符');
+    if (!/^[a-zA-Z0-9._-]{1,200}$/u.test(profileKey)) {
+      setCreateError('会话标识只能包含字母、数字、点、下划线与连字符（最长 200 个字符）');
       return;
     }
     if (allowedDomains.length === 0) {
@@ -218,7 +257,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     }
   };
 
-  // A pre-run 「去登录」 hands this tab one account to open. Launch it exactly once per request
+  // A pre-run 「去登录」 hands this tab one session to open. Launch it exactly once per request
   // so a profiles reload (or any re-render) cannot pop a second login window.
   const autoLoginForRef = useRef<string | null>(null);
   useEffect(() => {
@@ -323,29 +362,65 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     }
   };
 
+  const openRevoke = (profile: BrowserProfileSummary) => {
+    setRevokeTarget(profile);
+    setRevokeError(null);
+  };
+
+  const confirmRevoke = async () => {
+    if (revokeTarget === null) return;
+    setRevokeBusy(true);
+    setRevokeError(null);
+    try {
+      await revokeBrowserProfile(revokeTarget.profileKey);
+      setRevokeTarget(null);
+      await props.onReload();
+    } catch (error) {
+      setRevokeError(describeBrowserError(error));
+    } finally {
+      setRevokeBusy(false);
+    }
+  };
+
+  const confirmRemoveGrant = async () => {
+    if (grantTarget === null) return;
+    setGrantBusy(true);
+    setGrantError(null);
+    try {
+      await deleteLocalAccessGrant(grantTarget.origin);
+      setGrantTarget(null);
+      await reloadGrants();
+    } catch (error) {
+      setGrantError(describeBrowserError(error));
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-space-md">
       <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
         <div className="flex items-center gap-1.5">
           <Icon name="verified_user" size={16} className="text-accent" />
-          <h2 className="font-title-md text-title-md text-text-primary">账号连接</h2>
+          <h2 className="font-title-md text-title-md text-text-primary">网站会话</h2>
           <span className="font-body-sm text-body-sm text-text-secondary">
-            预登录常用站点，工作流即可复用登录态浏览与采集
+            自动记住已登录的站点，工作流按网站自动复用登录态
           </span>
         </div>
         <p className="font-body-sm text-body-sm text-text-muted">
-          登录态以 AES-256-GCM 加密保存在服务端，前端与技能沙盒都无法接触 Cookie/Storage 明文。
+          登录态以加密方式保存在服务端，前端与技能沙盒都无法接触登录凭据与本地存储的明文。
         </p>
 
         {props.profiles.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-4 text-center font-body-sm text-body-sm text-text-muted">
-            还没有任何账号连接，请在下方新建。
+            还没有已记住的网站会话；运行遇到登录页时可在弹窗内完成登录，或在下方的「提前预登录站点」里手动添加。
           </p>
         ) : (
           <ul className="flex flex-col gap-space-xs">
             {props.profiles.map((profile) => {
               const status = STATUS_COPY[profile.status];
               const focused = profile.profileKey === props.focusProfileKey;
+              const automatic = profile.profileKey.startsWith('auto.');
               return (
                 <li
                   key={profile.id}
@@ -363,6 +438,9 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                       <span className="rounded bg-surface px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary">
                         {profile.profileKey}
                       </span>
+                      <span className="rounded bg-surface px-1.5 py-0.5 font-label-sm text-label-sm text-text-muted">
+                        {automatic ? '自动记忆' : '提前预登录'}
+                      </span>
                       <span
                         className={`inline-flex h-5 items-center gap-1.5 rounded-lg px-2 font-label-sm text-label-sm ${status.className}`}
                       >
@@ -376,7 +454,14 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                         onClick={() => void startLogin(profile)}
                         className="h-6 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
                       >
-                        {profile.status === 'active' ? '重新登录' : '去登录'}
+                        重新登录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openRevoke(profile)}
+                        className="h-6 rounded-lg border border-warning/40 bg-warning-soft/40 px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
+                      >
+                        清除登录态
                       </button>
                       <button
                         type="button"
@@ -401,6 +486,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                       允许域名：{profile.allowedDomains.join('、') || '（无）'}
                     </span>
                     <span className="text-text-muted">最近验证：{formatTime(profile.lastVerifiedAt)}</span>
+                    <span className="text-text-muted">有效期至：{formatExpiry(profile.expiresAt)}</span>
                   </div>
                   {editingKey === profile.profileKey ? (
                     <div className="flex flex-col gap-1 rounded-lg border border-border bg-surface p-2">
@@ -444,8 +530,66 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
       <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
         <div className="flex items-center gap-1.5">
+          <Icon name="network_check" size={16} className="text-accent" />
+          <h2 className="font-title-md text-title-md text-text-primary">已放行的本地地址</h2>
+          <span className="font-body-sm text-body-sm text-text-secondary">
+            允许浏览器访问的本机或局域网来源地址
+          </span>
+        </div>
+        <p className="font-body-sm text-body-sm text-text-muted">
+          仅对下列来源地址放行；撤销后再次访问会重新询问授权。
+        </p>
+        {grantsError === null ? null : (
+          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+            {grantsError}
+          </p>
+        )}
+        {grantsLoading ? (
+          <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
+            正在读取已放行的本地地址…
+          </p>
+        ) : grants.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
+            尚未放行任何本地地址。
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-space-xs">
+            {grants.map((grant) => (
+              <li
+                key={grant.origin}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-surface-sunken/50 p-space-sm"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="break-all font-mono-md text-mono-md text-text-primary">
+                    {grant.origin}
+                  </span>
+                  <span className="font-body-sm text-body-sm text-text-muted">
+                    放行时间：{formatTime(grant.createdAt)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGrantTarget(grant);
+                    setGrantError(null);
+                  }}
+                  className="h-6 rounded-lg border border-danger/40 bg-danger-soft/40 px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+                >
+                  撤销放行
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
+        <div className="flex items-center gap-1.5">
           <Icon name="add" size={16} className="text-accent" />
-          <h2 className="font-title-md text-title-md text-text-primary">新建账号连接</h2>
+          <h2 className="font-title-md text-title-md text-text-primary">提前预登录站点</h2>
+          <span className="font-body-sm text-body-sm text-text-secondary">
+            可选：提前登录常用站点，运行时自动按网站复用
+          </span>
         </div>
         <div className="grid grid-cols-2 gap-x-space-md gap-y-space-xs">
           <div className="flex flex-col gap-0.5">
@@ -458,7 +602,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
             />
           </div>
           <div className="flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">Profile Key</label>
+            <label className="font-label-sm text-label-sm text-text-primary">会话标识</label>
             <input
               className={`${FIELD_CLASS} font-mono-sm`}
               value={form.profileKey}
@@ -467,7 +611,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
             />
           </div>
           <div className="col-span-2 flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">登录入口 URL</label>
+            <label className="font-label-sm text-label-sm text-text-primary">登录入口地址</label>
             <input
               className={`${FIELD_CLASS} font-mono-sm`}
               value={form.startUrl}
@@ -503,7 +647,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
             onClick={() => void submitCreate()}
             className="h-7 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
           >
-            {creating ? '创建中…' : '新建连接'}
+            {creating ? '创建中…' : '添加预登录站点'}
           </button>
         </div>
       </section>
@@ -528,7 +672,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
         <BrowserLiveViewModal
           title={`登录「${login.displayName}」`}
           accountLabel={login.displayName}
-          guidance="在此窗口内完成该站点的登录（账号密码 / OAuth / 二次验证 / 人机验证），完成后点击「保存登录态」。"
+          guidance="在此窗口内完成该站点的登录（账号密码 / 第三方授权 / 二次验证 / 人机验证），完成后点击「保存登录态」。"
           embedUrl={session.embedUrl}
           deadlineAt={deadlineAt}
           mode="prelogin"
@@ -544,8 +688,8 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
       {deleteTarget === null ? null : (
         <ConfirmDialog
-          title="删除账号连接"
-          message={`确定要删除账号连接「${deleteTarget.displayName}」吗？这会一并删除已加密保存的登录态，无法恢复。`}
+          title="删除网站会话"
+          message={`确定要删除网站会话「${deleteTarget.displayName}」吗？这会一并删除已加密保存的登录态，无法恢复。`}
           confirmLabel="删除"
           tone="danger"
           busy={deleteBusy}
@@ -553,6 +697,36 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           onConfirm={() => void confirmDelete()}
           onCancel={() => {
             if (!deleteBusy) setDeleteTarget(null);
+          }}
+        />
+      )}
+
+      {revokeTarget === null ? null : (
+        <ConfirmDialog
+          title="清除登录态"
+          message={`确定要清除网站会话「${revokeTarget.displayName}」的登录态吗？清除后下次运行需要重新登录，可再次登录恢复。`}
+          confirmLabel="清除登录态"
+          tone="danger"
+          busy={revokeBusy}
+          error={revokeError}
+          onConfirm={() => void confirmRevoke()}
+          onCancel={() => {
+            if (!revokeBusy) setRevokeTarget(null);
+          }}
+        />
+      )}
+
+      {grantTarget === null ? null : (
+        <ConfirmDialog
+          title="撤销本地地址放行"
+          message={`确定要撤销对「${grantTarget.origin}」的访问放行吗？撤销后再次访问该地址会重新询问授权。`}
+          confirmLabel="撤销放行"
+          tone="danger"
+          busy={grantBusy}
+          error={grantError}
+          onConfirm={() => void confirmRemoveGrant()}
+          onCancel={() => {
+            if (!grantBusy) setGrantTarget(null);
           }}
         />
       )}

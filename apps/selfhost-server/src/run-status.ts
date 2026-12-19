@@ -78,6 +78,44 @@ export interface CheckpointStatus {
 }
 
 /**
+ * True when a `checkpoint_resolved` event answered the given checkpoint mark.
+ *
+ * Matching is by explicit `checkpointId` when both sides have one; otherwise by
+ * `(nodeId, attempt, checkpointKind)`. A resolution only counts when it was logged after the
+ * checkpoint was announced (`seq >`), so a new wait after an earlier resolution stays pending.
+ */
+export function checkpointResolvedByEvents(
+  events: readonly CanvasStreamEvent[],
+  mark: {
+    nodeId: string;
+    attempt: number;
+    seq: number;
+    checkpointId?: string;
+    checkpointKind?: string;
+  },
+): boolean {
+  return events.some((event) => {
+    if ((event.kind as string) !== 'checkpoint_resolved' || event.seq <= mark.seq) return false;
+    const payload = event.payload ?? {};
+    const resolvedId =
+      typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined;
+    if (mark.checkpointId !== undefined && resolvedId !== undefined) {
+      // Both sides name a checkpoint: the id decides, never the (node, attempt, kind) tuple.
+      return resolvedId === mark.checkpointId;
+    }
+    const resolvedKind =
+      typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined;
+    if (resolvedKind === undefined || mark.checkpointKind === undefined) return false;
+    if (resolvedKind !== mark.checkpointKind) return false;
+    const resolvedNodeId =
+      typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId;
+    const resolvedAttempt =
+      typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt;
+    return resolvedNodeId === mark.nodeId && resolvedAttempt === mark.attempt;
+  });
+}
+
+/**
  * Whether a node is parked on a checkpoint, and whether that specific attempt was decided.
  *
  * The attempt belongs in the key, not beside it: a rejection re-enters the node as attempt
@@ -86,6 +124,10 @@ export interface CheckpointStatus {
  * `pendingApprovals` still counted one — a run that claimed to be done beside a badge asking
  * for a decision. `GET /approvals/pending` has always keyed these by (node, attempt); this is
  * the same key, so the badge, the run status and the pending count cannot disagree.
+ *
+ * An in-place answer is recorded as a `checkpoint_resolved` event rather than an approval
+ * row, so it also has to clear the wait here; otherwise a resolved browser checkpoint keeps
+ * a finished run reading `waiting_approval`.
  */
 export function checkpointStatus(
   events: readonly CanvasStreamEvent[],
@@ -96,12 +138,28 @@ export function checkpointStatus(
     .filter((event) => event.nodeId === nodeId && event.kind === 'checkpoint_waiting')
     .at(-1);
   if (latest === undefined) return { awaiting: false, answered: false };
-  return {
-    awaiting: true,
-    answered: approvals.some(
-      (entry) => entry.nodeId === nodeId && entry.attempt === latest.attempt,
-    ),
-  };
+  const checkpointKind =
+    typeof latest.payload?.['checkpointKind'] === 'string'
+      ? (latest.payload['checkpointKind'] as string)
+      : undefined;
+  const checkpointId =
+    typeof latest.payload?.['checkpointId'] === 'string'
+      ? (latest.payload['checkpointId'] as string)
+      : undefined;
+  const answeredByApproval = approvals.some(
+    (entry) => entry.nodeId === nodeId && entry.attempt === latest.attempt,
+  );
+  const answeredByResolved =
+    answeredByApproval
+      ? false
+      : checkpointResolvedByEvents(events, {
+          nodeId,
+          attempt: latest.attempt,
+          seq: latest.seq,
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          ...(checkpointKind === undefined ? {} : { checkpointKind }),
+        });
+  return { awaiting: true, answered: answeredByApproval || answeredByResolved };
 }
 
 /**

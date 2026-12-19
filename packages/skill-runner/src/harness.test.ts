@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -527,5 +527,46 @@ describe('browser anti-idle guard', () => {
 
     const result = await harness.run('go');
     expect(result.outputText).toBe('done');
+  });
+});
+
+describe('SkillHarness — oversized MCP output', () => {
+  it('saves text past the 20KiB inline limit under mcp-output and exposes fullOutputPath', async () => {
+    const longText = `snapshot-start-${'x'.repeat(30_000)}-snapshot-end`;
+    const client = {
+      callTool: async () => ({ content: [{ type: 'text', text: longText }] }),
+      close: async () => {},
+    };
+    const connection: McpServerConnection = {
+      server: 'files',
+      client: client as unknown as McpClient,
+      tools: [{ name: 'read_file', inputSchema: {} }] as McpToolDefinition[],
+    };
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+      mcpConnections: [connection],
+    });
+    try {
+      const tool = harness.agent.state.tools.find(
+        (candidate) => candidate.name === 'mcp__files__read_file',
+      );
+      expect(tool).toBeDefined();
+      const result = await tool?.execute('call-1', {});
+      const details = result?.details as { fullOutputPath?: string; isError?: boolean };
+      expect(details.isError).toBe(false);
+      expect(details.fullOutputPath).toBeDefined();
+      const savedPath = details.fullOutputPath ?? '';
+      expect(savedPath).toContain(`${join(workspaceDir, 'mcp-output')}`);
+
+      // The inline text is truncated and points at the saved file; the file holds everything.
+      const inlineText = (result?.content[0] as { text?: string } | undefined)?.text ?? '';
+      expect(inlineText).toContain('truncated');
+      expect(inlineText).toContain(savedPath);
+      expect(await readFile(savedPath, 'utf8')).toBe(longText);
+    } finally {
+      await harness.close();
+    }
   });
 });

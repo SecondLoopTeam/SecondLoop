@@ -27,6 +27,10 @@ export interface TopBarProps {
   pendingApprovals: number;
   /** browser_login checkpoints awaiting a human login (distinct from 待拍板 decisions). */
   pendingLogins: number;
+  /** local_network_access checkpoints awaiting an allow/deny decision. */
+  pendingLocalAccess?: number;
+  /** sensitive_action checkpoints awaiting a confirmation. */
+  pendingSensitiveActions?: number;
   deliverableCount: number;
   canRun: boolean;
   isRunning: boolean;
@@ -74,6 +78,32 @@ function BarButton(props: {
   return (
     <button type="button" className={`${base} ${look}`} onClick={onClick} title={title} disabled={disabled}>
       {children}
+    </button>
+  );
+}
+
+/** One Chinese count phrase per pending kind, joined without stray separators. */
+function pendingLabels(props: TopBarProps): string {
+  const parts: string[] = [];
+  if (props.pendingApprovals > 0) parts.push(`${props.pendingApprovals} 处待拍板`);
+  if (props.pendingLogins > 0) parts.push(`${props.pendingLogins} 处待登录`);
+  if ((props.pendingLocalAccess ?? 0) > 0) parts.push(`${props.pendingLocalAccess} 处待授权`);
+  if ((props.pendingSensitiveActions ?? 0) > 0) {
+    parts.push(`${props.pendingSensitiveActions} 处待确认`);
+  }
+  return parts.join(' · ');
+}
+
+function PendingButton(props: { labels: string; onFocusApprovals(): void }) {
+  return (
+    <button
+      type="button"
+      onClick={props.onFocusApprovals}
+      title="跳转到下一处待处理事项"
+      className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
+    >
+      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-warning" />
+      <span className="hidden sm:inline">{props.labels}</span>
     </button>
   );
 }
@@ -141,19 +171,15 @@ export function TopBar(props: TopBarProps) {
         </BarButton>
 
         {props.pendingApprovals > 0 || props.pendingLogins > 0 ? (
-          <button
-            type="button"
-            onClick={props.onFocusApprovals}
-            title="跳转到下一处待处理事项"
-            className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
-          >
-            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-warning" />
-            <span className="hidden sm:inline">
-              {props.pendingApprovals > 0 ? `${props.pendingApprovals} 处待拍板` : ''}
-              {props.pendingApprovals > 0 && props.pendingLogins > 0 ? ' · ' : ''}
-              {props.pendingLogins > 0 ? `${props.pendingLogins} 处待登录` : ''}
-            </span>
-          </button>
+          <PendingButton
+            labels={pendingLabels(props)}
+            onFocusApprovals={props.onFocusApprovals}
+          />
+        ) : (props.pendingLocalAccess ?? 0) > 0 || (props.pendingSensitiveActions ?? 0) > 0 ? (
+          <PendingButton
+            labels={pendingLabels(props)}
+            onFocusApprovals={props.onFocusApprovals}
+          />
         ) : null}
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />

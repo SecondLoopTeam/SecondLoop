@@ -946,15 +946,18 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
       {browserCapable ? (
         <section className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <label className="block font-label-md text-label-md text-text-primary">网站账号连接</label>
+            <label className="block font-label-md text-label-md text-text-primary">指定登录会话（可选）</label>
             <button
               type="button"
               onClick={props.onCreateProfile}
               className="font-label-sm text-label-sm text-accent hover:underline"
             >
-              + 新建连接
+              + 新建网站会话
             </button>
           </div>
+          <p className="font-body-sm text-body-sm text-text-muted">
+            默认按网站自动匹配并复用已记住的登录态；仅需固定使用某个会话时再手动指定。
+          </p>
           <select
             className={INPUT_CLASS}
             value={profileMissing ? '' : selectedProfile}
@@ -962,12 +965,12 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
               const nextConfig = { ...node.config };
               if (event.target.value === '') delete nextConfig['browserProfileKey'];
               else nextConfig['browserProfileKey'] = event.target.value;
-              // Switching the account is a manual setting: write it directly (undoable),
+              // Switching the session is a manual setting: write it directly (undoable),
               // not through the AI-proposal preview sheet.
               applySetting([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '选择网站账号');
             }}
           >
-            <option value="">不登录（匿名浏览）</option>
+            <option value="">自动按网站匹配</option>
             {props.browserProfiles.map((profile) => (
               <option key={profile.id} value={profile.profileKey}>
                 {profile.displayName} · {profileStatusLabel(profile.status)}
@@ -976,7 +979,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           </select>
           {profileMissing ? (
             <p className="font-label-sm text-label-sm text-warning-ink">
-              原选择的账号已被删除，已回退为匿名浏览，请重新选择。
+              原指定的登录会话已被删除，已回退为自动按网站匹配，请重新选择。
             </p>
           ) : null}
         </section>
@@ -988,10 +991,11 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
 }
 
 function profileStatusLabel(status: string): string {
-  if (status === 'active') return '已连接';
-  if (status === 'needs_login') return '需登录';
-  if (status === 'expired') return '需重新登录';
-  return '未连接';
+  if (status === 'active') return '已登录';
+  if (status === 'pending_login') return '需重新登录';
+  if (status === 'expired') return '已过期';
+  if (status === 'revoked') return '需重新登录';
+  return '未登录';
 }
 
 const ACTIVE_RUN_STATUSES: readonly RunView['status'][] = [

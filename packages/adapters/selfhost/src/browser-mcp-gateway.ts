@@ -1,18 +1,44 @@
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import type {
   BrowserActionResult,
+  BrowserCheckpoint,
+  BrowserCheckpointKind,
+  BrowserImageBlock,
   BrowserLoginCheckpoint,
   BrowserProfileStorePort,
   BrowserProviderPort,
+  BrowserToolContentBlock,
+  LocalNetworkAccessCheckpoint,
+  SensitiveActionCheckpoint,
   SerializedBrowserState,
 } from '@secondloop/core';
+import {
+  BROWSER_SCREENSHOT_MIME,
+  SENSITIVE_ACTION_KEYWORDS,
+  registrableDomain,
+} from '@secondloop/core';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
+import type {
+  BrowserScrollOptions,
+  BrowserScrollResult,
+  BrowserScreenshotOptions,
+  BrowserScreenshotResult,
+  BrowserSelectResult,
+  BrowserTabInfo,
+  BrowserTargetDescription,
+  BrowserWaitOptions,
+  BrowserWaitResult,
+  BrowserWaitUntil,
+  SelfhostBrowserSnapshot,
+} from './browser-provider.js';
+import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-access.js';
 
 /**
  * Zero-key Browser MCP Gateway.
  *
  * A Skill reaches a real browser only through this endpoint. It speaks the MCP Streamable
- * HTTP protocol the `@earendil-works/pi-mcp` client uses, and exposes exactly six semantic
+ * HTTP protocol the `@earendil-works/pi-mcp` client uses, and exposes only semantic browser
  * tools — never cookies, localStorage, a raw CDP URL or an eval escape hatch. Every request
  * presents a short-lived `slpx.<payload>.<sig>` bearer token signed under the `browser-mcp`
  * purpose subkey, so an LLM proxy token (signed under `sandbox-proxy-token`) is rejected even
@@ -21,6 +47,11 @@ import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
  * A browser session is created lazily on the first tool call and keyed by the token's job
  * identity `(workspace, run, node, attempt)`, so every tool call of one step shares one
  * container and the next step gets a fresh, isolated one.
+ *
+ * Human pauses all share one protocol: `browser_login` (Live View), `local_network_access`
+ * (operator grant for a local/private origin) and `sensitive_action` (irreversible write
+ * confirmation) each park the session through the same `awaitInterruption` helper, keyed by
+ * `${sessionId}:${checkpointId}` so two pauses on one session never collide.
  */
 
 const TOKEN_PREFIX = 'slpx';
@@ -35,9 +66,18 @@ export interface BrowserMcpTokenClaims {
   runId: string;
   nodeId: string;
   attempt: number;
-  /** Optional browser profile whose encrypted login state is injected on session create. */
+  /**
+   * Optional browser profile key. Only an explicit binding is loaded at session create;
+   * an implicit `auto.<domain>` site-session key is treated as anonymous and resolved lazily
+   * per navigation target domain, so a login on site B never overwrites `auto.<A>`.
+   */
   profileKey?: string;
-  /** Domain allowlist this job may navigate; enforced again by the provider. */
+  /**
+   * Whether `profileKey` is an explicit step binding or an implicit site-session hint.
+   * When omitted, an `auto.` prefixed key is treated as implicit for backwards compatibility.
+   */
+  profileBinding?: 'explicit' | 'implicit';
+  /** Domain allowlist this job may navigate; an empty array means public-open. */
   allowedDomains: string[];
   /** Unix seconds. */
   expiresAtSec: number;
@@ -51,6 +91,8 @@ export interface IssueBrowserMcpTokenParams {
   attempt: number;
   allowedDomains: string[];
   profileKey?: string;
+  /** See `BrowserMcpTokenClaims.profileBinding`. */
+  profileBinding?: 'explicit' | 'implicit';
   ttlSec?: number;
 }
 
@@ -71,14 +113,73 @@ export interface BrowserToolEvent {
   ok?: boolean;
 }
 
+/** Parameters passed to the lazy per-domain site-session resolver. */
+export interface BrowserSiteSessionResolverParams {
+  workspaceId: string;
+  actorId: string;
+  url: string;
+  /** eTLD+1 of the target URL, e.g. `douyin.com`. */
+  registrableDomain: string;
+}
+
+export interface BrowserResolvedSiteSession {
+  profileKey: string;
+  state: SerializedBrowserState;
+}
+
+/**
+ * Lazy site-session resolver for no-URL / cross-site runs.
+ *
+ * Before the first navigation to a public registrable domain of a session that is not bound
+ * to a fixed profile, the gateway asks this callback for an active, unexpired site session
+ * and injects it before the page loads. The server wires it to `BrowserProfileStorePort`
+ * (WP4); the gateway only depends on this narrow callback shape.
+ */
+export type BrowserSiteSessionResolver = (
+  params: BrowserSiteSessionResolverParams,
+) => Promise<BrowserResolvedSiteSession | null>;
+
+/** Outcome accepted by `resolveInterruption`, matching every browser checkpoint kind. */
+export type BrowserInterruptionOutcome =
+  | 'resumed'
+  | 'suspended_for_later'
+  | 'aborted'
+  | 'allow_once'
+  | 'allow_remember'
+  | 'deny'
+  | 'approve'
+  | 'cancel';
+
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
   signingSecret: string;
   /** Optional profile store; when a token names a profileKey its state is injected. */
   profileStore?: BrowserProfileStorePort;
-  /** Called when a Skill asks for human login, so the control plane can publish a checkpoint. */
-  onCheckpointWaiting?: (checkpoint: BrowserLoginCheckpoint) => Promise<void>;
+  /**
+   * Called when a browser step pauses for a human, so the control plane can publish a
+   * `checkpoint_waiting` event. All three checkpoint kinds share this one callback.
+   */
+  onCheckpointWaiting?: (checkpoint: BrowserCheckpoint) => Promise<void>;
+  /**
+   * Called when a non-login human pause (`local_network_access` / `sensitive_action`) ends
+   * without an operator decision — a wait timeout or an aborted navigation. WP4 wires this to
+   * publish `checkpoint_resolved` so the top-bar badge and step card clear the moment the pause
+   * is over. Login pauses keep their `suspended` semantics and never call this.
+   */
+  onCheckpointResolved?: (
+    checkpointId: string,
+    checkpointKind: BrowserCheckpointKind,
+    decision: BrowserInterruptionOutcome,
+  ) => void | Promise<void>;
+  /** Lazy site-session resolver invoked before the first navigation to a public domain. */
+  resolveSiteSession?: BrowserSiteSessionResolver;
+  /**
+   * Non-loopback host interface addresses (from `os.networkInterfaces()`). Accepted for
+   * alignment with the provider's hard-block policy; the provider itself enforces the
+   * infrastructure-port blacklist on these addresses.
+   */
+  hostInterfaceIps?: readonly string[];
   /**
    * Called before and after every semantic browser tool call, so the operator's execution log
    * can show browser progress while the step is still running. The event carries only the
@@ -91,7 +192,7 @@ export interface BrowserMcpGatewayOptions {
   maxSessionTtlSec?: number;
   /** Default session idle timeout. */
   idleTimeoutSec?: number;
-  /** How long `request_human_login` waits for an in-place resume before suspending (ms). */
+  /** How long any interruption waits for a human decision before releasing the session (ms). */
   humanLoginWaitMs?: number;
 }
 
@@ -102,6 +203,16 @@ export interface BrowserMcpGateway {
   issueToken(params: IssueBrowserMcpTokenParams): { token: string; expiresAt: string };
   /** Wake a `request_human_login` waiting for this session; true when one was resumed. */
   resumePendingLogin(sessionId: string, currentUrl?: string): boolean;
+  /**
+   * Resolve a pending interruption (any kind) by `checkpointId`, or by kind when the caller
+   * only knows the session and kind. Returns true when a waiting call was resolved.
+   */
+  resolveInterruption(
+    sessionId: string,
+    checkpointIdOrKind: string | undefined,
+    outcome: BrowserInterruptionOutcome,
+    extra?: { currentUrl?: string },
+  ): boolean;
   /**
    * Release the browser container a job step owns, right now.
    *
@@ -129,21 +240,71 @@ interface GatewaySession {
   createdAtMs: number;
 }
 
-interface PendingLogin {
-  resolve: (result: { status: 'resumed' | 'suspended_for_later' | 'aborted'; currentUrl?: string; message: string }) => void;
+interface PendingInterruption {
+  kind: BrowserCheckpointKind;
+  checkpointId: string;
+  sessionId: string;
+  resolve: (result: InterruptionResult) => void;
   timer: ReturnType<typeof setTimeout>;
   currentUrl?: string;
+}
+
+interface InterruptionResult {
+  outcome: BrowserInterruptionOutcome;
+  message: string;
+  currentUrl?: string;
+  /** True only when a browser_login wait elapsed, the container was released and the
+   * checkpoint is re-published as suspended. Local/sensitive timeouts never set this. */
+  suspended?: boolean;
+}
+
+/** Extra provider capabilities the selfhost runtime implements; optional for fakes. */
+interface GatewayProviderExtras {
+  setLocalAccessHandler?(
+    handler: ((request: LocalAccessRequest) => Promise<LocalAccessDecision>) | undefined,
+  ): void;
+  scroll(sessionId: string, options: BrowserScrollOptions): Promise<BrowserScrollResult>;
+  pressKey(sessionId: string, key: string, modifiers?: string[]): Promise<BrowserActionResult>;
+  waitFor(sessionId: string, options: BrowserWaitOptions): Promise<BrowserWaitResult>;
+  back(sessionId: string): Promise<BrowserActionResult>;
+  forward(sessionId: string): Promise<BrowserActionResult>;
+  hover(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult>;
+  select(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    values: string[],
+  ): Promise<BrowserSelectResult>;
+  tabs(sessionId: string): Promise<BrowserTabInfo[]>;
+  switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
+  screenshot(sessionId: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult>;
+  describeTarget(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+  ): Promise<BrowserTargetDescription>;
+  currentUrl(sessionId: string): Promise<string>;
+  injectState(
+    sessionId: string,
+    state: SerializedBrowserState,
+    options?: { targetUrl?: string },
+  ): Promise<void>;
+  snapshot(
+    sessionId: string,
+    options?: { includeScreenshot?: boolean; mode?: 'text' | 'structured' },
+  ): Promise<SelfhostBrowserSnapshot>;
 }
 
 const TOOL_DEFINITIONS = [
   {
     name: 'browser_goto',
-    description: 'Navigate the sandboxed browser to an allowlisted URL.',
+    description: 'Navigate the sandboxed browser to a URL (public sites are open by default).',
     inputSchema: {
       type: 'object',
       properties: {
         url: { type: 'string' },
-        waitUntil: { type: 'string', enum: ['load', 'domcontentloaded', 'networkidle'] },
+        waitUntil: {
+          type: 'string',
+          enum: ['load', 'domcontentloaded', 'networkidle', 'commit'],
+        },
         timeoutMs: { type: 'number' },
       },
       required: ['url'],
@@ -151,15 +312,20 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_snapshot',
-    description: 'Return the current page URL, title, readability text and interactive element refs.',
+    description:
+      'Return the current page URL, title, readable visible text, interactive element refs, tabs and visible iframe content.',
     inputSchema: {
       type: 'object',
-      properties: { includeScreenshot: { type: 'boolean' } },
+      properties: {
+        includeScreenshot: { type: 'boolean' },
+        mode: { type: 'string', enum: ['text', 'structured'] },
+      },
     },
   },
   {
     name: 'browser_click',
-    description: 'Click an element by the ref from browser_snapshot, or a CSS selector.',
+    description:
+      'Click an element by the ref from browser_snapshot, or a CSS selector. Reports a newly opened tab when one appears.',
     inputSchema: {
       type: 'object',
       properties: { ref: { type: 'string' }, selector: { type: 'string' } },
@@ -193,6 +359,115 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'browser_scroll',
+    description:
+      'Scroll the page or a scrollable element down/up/to top/to bottom; bottom supports infinite lists via maxScrolls.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['down', 'up', 'top', 'bottom'] },
+        amount: { type: 'number' },
+        selector: { type: 'string' },
+        maxScrolls: { type: 'number' },
+      },
+      required: ['direction'],
+    },
+  },
+  {
+    name: 'browser_press_key',
+    description: 'Press a keyboard key (Enter, Escape, Tab, ArrowDown, PageDown, …), optionally with modifiers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string' },
+        modifiers: {
+          type: 'array',
+          items: { type: 'string', enum: ['Control', 'Shift', 'Alt', 'Meta'] },
+        },
+      },
+      required: ['key'],
+    },
+  },
+  {
+    name: 'browser_wait',
+    description: 'Wait for an element, a text string, network idle, or a fixed timeout.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['selector', 'text', 'networkidle', 'timeout'] },
+        value: { type: 'string' },
+        timeoutMs: { type: 'number' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    name: 'browser_back',
+    description: 'Navigate back in the browser history.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_forward',
+    description: 'Navigate forward in the browser history.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_hover',
+    description: 'Hover over an element by ref or CSS selector (for hover menus).',
+    inputSchema: {
+      type: 'object',
+      properties: { ref: { type: 'string' }, selector: { type: 'string' } },
+    },
+  },
+  {
+    name: 'browser_select',
+    description: 'Select one or more options in a native <select> element.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string' },
+        selector: { type: 'string' },
+        values: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['values'],
+    },
+  },
+  {
+    name: 'browser_tabs',
+    description: 'List every open tab with its tabId, URL, title and which one is active.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_switch_tab',
+    description: 'Switch the active tab to the given tabId from browser_tabs.',
+    inputSchema: {
+      type: 'object',
+      properties: { tabId: { type: 'string' } },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    description:
+      'Capture a compressed JPEG screenshot of the current page and return it as an image block with metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fullPage: { type: 'boolean' },
+        scale: { type: 'number' },
+        clip: {
+          type: 'object',
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            width: { type: 'number' },
+            height: { type: 'number' },
+          },
+        },
+      },
+    },
+  },
+  {
     name: 'request_human_login',
     description:
       'Ask the operator to complete a login / 2FA / CAPTCHA via the interactive Live View, then resume or suspend.',
@@ -204,6 +479,20 @@ const TOOL_DEFINITIONS = [
         hint: { type: 'string' },
       },
       required: ['reason'],
+    },
+  },
+  {
+    name: 'request_sensitive_action',
+    description:
+      'Ask the operator to confirm an irreversible high-risk web action (publish/post/pay/delete/change password) before performing it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string' },
+        action: { type: 'string' },
+        target: { type: 'string' },
+      },
+      required: ['reason', 'action'],
     },
   },
 ] as const;
@@ -258,6 +547,17 @@ const BROWSER_TOOL_NAMES = new Set([
   'browser_fill',
   'browser_extract',
   'request_human_login',
+  'browser_scroll',
+  'browser_press_key',
+  'browser_wait',
+  'browser_back',
+  'browser_forward',
+  'browser_hover',
+  'browser_select',
+  'browser_tabs',
+  'browser_switch_tab',
+  'browser_screenshot',
+  'request_sensitive_action',
 ]);
 
 /**
@@ -289,6 +589,8 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
         return clean(`打开 ${stripped}`);
       }
     }
+    case 'browser_snapshot':
+      return '读取页面快照';
     case 'browser_click': {
       const where = target();
       return where === undefined ? '' : clean(`点击元素 ${where}`);
@@ -299,11 +601,65 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
     }
     case 'browser_extract': {
       const mode = asString(args.mode);
-      return mode === undefined ? '提取网页内容' : clean(`提取（${mode}）`);
+      const labels: Record<string, string> = {
+        text: '提取网页文本',
+        markdown: '提取网页内容',
+        links: '提取页面链接',
+        table_json: '提取表格数据',
+      };
+      return clean(mode === undefined ? '提取网页内容' : (labels[mode] ?? '提取网页内容'));
     }
+    case 'browser_scroll': {
+      const direction = asString(args.direction) ?? 'down';
+      const labels: Record<string, string> = {
+        down: '向下滚动页面',
+        up: '向上滚动页面',
+        top: '滚动到页面顶部',
+        bottom: '滚动到页面底部',
+      };
+      return clean(labels[direction] ?? '滚动页面');
+    }
+    case 'browser_press_key': {
+      const key = asString(args.key);
+      return key === undefined ? '按下按键' : clean(`按下按键 ${key}`);
+    }
+    case 'browser_wait': {
+      const mode = asString(args.mode);
+      const labels: Record<string, string> = {
+        selector: '等待页面元素出现',
+        text: '等待页面出现指定文本',
+        networkidle: '等待页面加载完成',
+        timeout: '等待固定时长',
+      };
+      return clean(mode === undefined ? '等待页面' : (labels[mode] ?? '等待页面'));
+    }
+    case 'browser_back':
+      return '后退到上一页';
+    case 'browser_forward':
+      return '前进到下一页';
+    case 'browser_hover': {
+      const where = target();
+      return where === undefined ? '' : clean(`悬停元素 ${where}`);
+    }
+    case 'browser_select': {
+      const where = target();
+      return where === undefined ? '选择下拉选项' : clean(`选择下拉选项 ${where}`);
+    }
+    case 'browser_tabs':
+      return '查看标签页';
+    case 'browser_switch_tab': {
+      const tabId = asString(args.tabId);
+      return tabId === undefined ? '切换标签页' : clean(`切换标签页 ${tabId}`);
+    }
+    case 'browser_screenshot':
+      return '查看页面截图';
     case 'request_human_login': {
       const reason = asString(args.reason);
       return reason === undefined ? '' : clean(reason);
+    }
+    case 'request_sensitive_action': {
+      const action = asString(args.action);
+      return action === undefined ? '请求确认高危操作' : clean(`请求确认高危操作：${action}`);
     }
     default:
       return '';
@@ -331,8 +687,61 @@ function resultText(result: Record<string, unknown>): string {
   return '';
 }
 
+/**
+ * The explicitly bound profile key, or undefined.
+ *
+ * `auto.<domain>` keys are implicit site-session hints produced by site matching: they must
+ * never bind `handle.profileId`, seed the context or be echoed on a checkpoint (a login on
+ * site B would otherwise overwrite `auto.<A>`). Only a step's explicit binding does that.
+ */
+function explicitProfileKey(claims: BrowserMcpTokenClaims): string | undefined {
+  if (claims.profileKey === undefined || claims.profileKey === '') return undefined;
+  if (claims.profileBinding === 'implicit') return undefined;
+  if (claims.profileKey.startsWith('auto.')) return undefined;
+  return claims.profileKey;
+}
+
+function domainFromUrl(url: string | undefined): string | undefined {
+  if (url === undefined || url === '') return undefined;
+  try {
+    return registrableDomain(new URL(url).hostname) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
+  switch (outcome) {
+    case 'resumed':
+      return '人工处理完成，浏览器会话已原位恢复。';
+    case 'suspended_for_later':
+      return '等待人工处理超时，浏览器会话已释放，可稍后继续。';
+    case 'aborted':
+      return '操作员放弃了本次等待，浏览器会话已释放。';
+    case 'allow_once':
+      return '用户已允许本次访问本地地址。';
+    case 'allow_remember':
+      return '用户已允许并记住该本地地址。';
+    case 'deny':
+      return '用户拒绝了访问本地地址。';
+    case 'approve':
+      return '用户已确认执行该操作。';
+    case 'cancel':
+      return '用户取消了该操作。';
+  }
+}
+
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
   const provider = options.provider;
+  const extras = provider as unknown as Partial<GatewayProviderExtras>;
+  const gotoProvider = provider as unknown as {
+    goto(
+      sessionId: string,
+      url: string,
+      timeoutMs?: number,
+      waitUntil?: BrowserWaitUntil,
+    ): Promise<BrowserActionResult>;
+  };
   const tokenKey = deriveSecret(options.signingSecret, TOKEN_PURPOSE);
   const tokenTtlSec = options.tokenTtlSec ?? 600;
   const maxSessionTtlSec = options.maxSessionTtlSec ?? 900;
@@ -341,7 +750,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
-  const pendingLogins = new Map<string, PendingLogin>();
+  /** Claims of sessions still being created, so a local-access pause during creation finds them. */
+  const creatingClaims = new Map<string, BrowserMcpTokenClaims>();
+  const pendingInterruptions = new Map<string, PendingInterruption>();
+  /** Per-session approved sensitive actions (from request_sensitive_action). */
+  const sensitiveApprovals = new Map<string, Array<{ action: string; keywords: string[] }>>();
+  /** Per-session registrable domains already lazily injected. */
+  const injectedDomains = new Map<string, Set<string>>();
 
   function claimIdentity(claims: BrowserMcpTokenClaims): string {
     return `${claims.workspaceId}\u0000${claims.runId}\u0000${claims.nodeId}\u0000${String(claims.attempt)}`;
@@ -384,14 +799,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       let initialUrl: string | undefined;
       let state: SerializedBrowserState | undefined;
       let profileId: string | undefined;
-      if (claims.profileKey !== undefined && options.profileStore !== undefined) {
+      const boundProfileKey = explicitProfileKey(claims);
+      if (boundProfileKey !== undefined && options.profileStore !== undefined) {
         // Deliberately *not* `.catch(() => null)`. A tampered ciphertext, a wrong key or a
         // mismatched AAD has to abort the session loudly; degrading to an empty login state
         // silently ran the step as an anonymous visitor and hid the corruption.
         const loaded = await options.profileStore.loadDecryptedState(
           claims.workspaceId,
           claims.actorId,
-          claims.profileKey,
+          boundProfileKey,
         );
         if (loaded !== null) {
           initialUrl = loaded.profile.startUrl;
@@ -399,25 +815,30 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           if (loaded.state !== null) state = loaded.state;
         }
       }
-      const handle = await provider.createSession({
-        workspaceId: claims.workspaceId,
-        ownerActorId: claims.actorId,
-        mode: 'automation',
-        ...(profileId === undefined ? {} : { profileId }),
-        ...(state === undefined ? {} : { initialState: state }),
-        allowedDomains: claims.allowedDomains,
-        ...(initialUrl === undefined ? {} : { initialUrl }),
-        runContext: { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
-        maxDurationSec: maxSessionTtlSec,
-        idleTimeoutSec,
-      });
-      const session: GatewaySession = {
-        sessionId: handle.sessionId,
-        claims,
-        createdAtMs: Date.now(),
-      };
-      sessions.set(identity, session);
-      return session;
+      creatingClaims.set(identity, claims);
+      try {
+        const handle = await provider.createSession({
+          workspaceId: claims.workspaceId,
+          ownerActorId: claims.actorId,
+          mode: 'automation',
+          ...(profileId === undefined ? {} : { profileId }),
+          ...(state === undefined ? {} : { initialState: state }),
+          allowedDomains: claims.allowedDomains,
+          ...(initialUrl === undefined ? {} : { initialUrl }),
+          runContext: { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+          maxDurationSec: maxSessionTtlSec,
+          idleTimeoutSec,
+        });
+        const session: GatewaySession = {
+          sessionId: handle.sessionId,
+          claims,
+          createdAtMs: Date.now(),
+        };
+        sessions.set(identity, session);
+        return session;
+      } finally {
+        creatingClaims.delete(identity);
+      }
     })();
 
     creating.set(identity, creation);
@@ -428,42 +849,364 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
   }
 
-  function toolResult(value: unknown, isError = false): Record<string, unknown> {
+  function toolResult(
+    value: unknown,
+    isError = false,
+    images: BrowserImageBlock[] = [],
+  ): Record<string, unknown> {
     const safe = redactResultValue(value);
+    const content: BrowserToolContentBlock[] = [
+      { type: 'text', text: typeof safe === 'string' ? safe : JSON.stringify(safe) },
+      ...images,
+    ];
     return {
-      content: [
-        { type: 'text', text: typeof safe === 'string' ? safe : JSON.stringify(safe) },
-      ],
+      content,
       ...(isError ? { isError: true } : {}),
     };
   }
 
-  function waitForHumanLogin(sessionId: string, currentUrl: string | undefined): Promise<{
-    status: 'resumed' | 'suspended_for_later' | 'aborted';
-    currentUrl?: string;
-    message: string;
-  }> {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pendingLogins.delete(sessionId);
-        // Path B: nobody came online in the window; release the container to stop spend and
-        // let the orchestrator persist the step for a later resume. Await the release so the
-        // tool does not resolve (and the process not exit) before the container is gone.
-        void (async () => {
-          await provider.releaseSession(sessionId, 'login_wait_timeout').catch(() => undefined);
-          resolve({
-            status: 'suspended_for_later',
-            message: 'No operator completed the login in time; the session was released for a later resume.',
-          });
-        })();
+  function findSessionBySessionId(
+    sessionId: string,
+  ): { sessionId: string; claims: BrowserMcpTokenClaims } | undefined {
+    for (const session of sessions.values()) {
+      if (session.sessionId === sessionId) return session;
+    }
+    return undefined;
+  }
+
+  function findSessionForLocalAccess(
+    request: LocalAccessRequest,
+  ): { sessionId: string; claims: BrowserMcpTokenClaims } | undefined {
+    const known = findSessionBySessionId(request.sessionId);
+    if (known !== undefined) return known;
+    if (request.runContext !== undefined) {
+      const identity = `${request.workspaceId}\u0000${request.runContext.runId}\u0000${request.runContext.nodeId}\u0000${String(request.runContext.attempt)}`;
+      const claims = creatingClaims.get(identity);
+      if (claims !== undefined) return { sessionId: request.sessionId, claims };
+    }
+    return undefined;
+  }
+
+  /**
+   * The single human-pause channel.
+   *
+   * Publishes the checkpoint, parks the session as `awaiting_human_login` (which exempts it
+   * from the idle reaper), waits for `resolveInterruption` or the timeout, restores `active`,
+   * and — when the wait elapsed — releases the container and re-publishes the checkpoint as
+   * `suspended` so a later resume can still pick it up.
+   */
+  async function awaitInterruption(params: {
+    session: { sessionId: string; claims: BrowserMcpTokenClaims };
+    build: (checkpointId: string) => BrowserCheckpoint;
+    timeoutOutcome: BrowserInterruptionOutcome;
+    timeoutMessage: string;
+    releaseReason: string;
+    /**
+     * Only `browser_login` suspends on timeout (releases the container and re-publishes the
+     * checkpoint as `suspended`). `local_network_access` / `sensitive_action` timeouts resolve
+     * as deny/cancel and keep the container alive so the model can retry.
+     */
+    suspendOnTimeout: boolean;
+    /** Aborted when the triggering navigation ended; cancels the wait without suspending. */
+    signal?: AbortSignal;
+  }): Promise<InterruptionResult> {
+    const checkpointId = randomUUID();
+    const checkpoint = params.build(checkpointId);
+    await options.onCheckpointWaiting?.(checkpoint);
+    const sessionId = params.session.sessionId;
+    await provider.setSessionStatus(sessionId, 'awaiting_human_login').catch(() => undefined);
+    const key = `${sessionId}:${checkpointId}`;
+    const result = await new Promise<InterruptionResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const finish = (value: InterruptionResult): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort !== undefined) params.signal?.removeEventListener('abort', onAbort);
+        pendingInterruptions.delete(key);
+        resolve(value);
+      };
+      /**
+       * Tell the control plane this non-login pause is over without an operator decision, so
+       * it can publish `checkpoint_resolved` and clear the badge/card. Login pauses keep the
+       * suspended semantics and are handled by the `suspended: true` re-publish below.
+       */
+      const notifyResolved = async (): Promise<void> => {
+        if (params.suspendOnTimeout) return;
+        try {
+          await options.onCheckpointResolved?.(
+            checkpointId,
+            checkpoint.checkpointKind,
+            params.timeoutOutcome,
+          );
+        } catch {
+          // The pause is already answered; a notification failure must not fail the tool.
+        }
+      };
+      timer = setTimeout(() => {
+        if (params.suspendOnTimeout) {
+          // Path B: nobody answered the login window; release the container to stop spend and
+          // let the orchestrator keep the checkpoint for a later resume. Await the release so
+          // the tool does not resolve before the container is gone.
+          void (async () => {
+            await provider.releaseSession(sessionId, params.releaseReason).catch(() => undefined);
+            finish({ outcome: params.timeoutOutcome, message: params.timeoutMessage, suspended: true });
+          })();
+        } else {
+          // A local-access / sensitive-action timeout is a deny/cancel answer: keep the
+          // container, publish nothing suspended, and let the model retry or wrap up. Remove
+          // the pending entry first so a late operator decision cannot race the timeout.
+          pendingInterruptions.delete(key);
+          void (async () => {
+            await notifyResolved();
+            finish({ outcome: params.timeoutOutcome, message: params.timeoutMessage, suspended: false });
+          })();
+        }
       }, humanLoginWaitMs);
       timer.unref?.();
-      pendingLogins.set(sessionId, {
-        resolve: (result) => resolve(result),
+      onAbort = () => {
+        if (settled) return;
+        pendingInterruptions.delete(key);
+        void (async () => {
+          await notifyResolved();
+          finish({
+            outcome: params.timeoutOutcome,
+            message: '导航已结束，已自动取消本次等待。',
+            suspended: false,
+          });
+        })();
+      };
+      pendingInterruptions.set(key, {
+        kind: checkpoint.checkpointKind,
+        checkpointId,
+        sessionId,
+        resolve: finish,
         timer,
-        ...(currentUrl === undefined ? {} : { currentUrl }),
+        ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
       });
+      if (params.signal !== undefined) {
+        if (params.signal.aborted) onAbort();
+        else params.signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
+    // A release (operator abort or timeout) may already have torn the session down.
+    await provider.setSessionStatus(sessionId, 'active').catch(() => undefined);
+    if (result.suspended === true) {
+      await options.onCheckpointWaiting?.({ ...checkpoint, suspended: true });
+    }
+    return result;
+  }
+
+  function resolveInterruptionImpl(
+    sessionId: string,
+    checkpointIdOrKind: string | undefined,
+    outcome: BrowserInterruptionOutcome,
+    extra?: { currentUrl?: string },
+  ): boolean {
+    let found: PendingInterruption | undefined;
+    if (checkpointIdOrKind === undefined || checkpointIdOrKind === '') {
+      found = [...pendingInterruptions.values()].find((entry) => entry.sessionId === sessionId);
+    } else {
+      const byKey = pendingInterruptions.get(`${sessionId}:${checkpointIdOrKind}`);
+      if (byKey !== undefined) found = byKey;
+      else {
+        found = [...pendingInterruptions.values()].find(
+          (entry) => entry.sessionId === sessionId && entry.kind === checkpointIdOrKind,
+        );
+      }
+    }
+    if (found === undefined) return false;
+    clearTimeout(found.timer);
+    pendingInterruptions.delete(`${found.sessionId}:${found.checkpointId}`);
+    const resolvedUrl = extra?.currentUrl ?? found.currentUrl;
+    found.resolve({
+      outcome,
+      ...(resolvedUrl === undefined ? {} : { currentUrl: resolvedUrl }),
+      message: outcomeMessage(outcome),
+    });
+    return true;
+  }
+
+  async function handleLocalAccessRequest(request: LocalAccessRequest): Promise<LocalAccessDecision> {
+    const session = findSessionForLocalAccess(request);
+    if (session === undefined) return 'deny';
+    const siteDomain = domainFromUrl(request.url);
+    const profileKey = explicitProfileKey(session.claims);
+    const result = await awaitInterruption({
+      session,
+      timeoutOutcome: 'deny',
+      timeoutMessage: '等待本地地址授权超时，已拒绝访问该地址。',
+      releaseReason: 'local_access_timeout',
+      suspendOnTimeout: false,
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+      build: (checkpointId): LocalNetworkAccessCheckpoint => ({
+        checkpointKind: 'local_network_access',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: session.claims.runId,
+        nodeId: session.claims.nodeId,
+        attempt: session.claims.attempt,
+        ...(profileKey === undefined ? {} : { profileKey }),
+        reason: `请求访问本地地址 ${request.origin}`,
+        currentUrl: request.url,
+        ...(siteDomain === undefined ? {} : { siteDomain }),
+        origin: request.origin,
+        host: request.host,
+        port: request.port,
+        protocol: request.protocol,
+      }),
+    });
+    if (result.outcome === 'allow_once') return 'allow_once';
+    if (result.outcome === 'allow_remember') return 'allow_remember';
+    return 'deny';
+  }
+
+  // Wire the provider's local-access callback to this gateway's unified pause channel.
+  extras.setLocalAccessHandler?.(handleLocalAccessRequest);
+
+  function matchSensitiveKeyword(text: string): string | undefined {
+    return SENSITIVE_ACTION_KEYWORDS.find((keyword) => text.includes(keyword));
+  }
+
+  function recordSensitiveApproval(sessionId: string, action: string): void {
+    const keywords = SENSITIVE_ACTION_KEYWORDS.filter((keyword) => action.includes(keyword));
+    const list = sensitiveApprovals.get(sessionId) ?? [];
+    list.push({ action, keywords });
+    sensitiveApprovals.set(sessionId, list);
+  }
+
+  function consumeSensitiveApproval(sessionId: string, keyword: string): boolean {
+    const list = sensitiveApprovals.get(sessionId);
+    if (list === undefined || list.length === 0) return false;
+    const index = list.findIndex(
+      (entry) => entry.keywords.includes(keyword) || entry.keywords.length === 0,
+    );
+    if (index < 0) return false;
+    list.splice(index, 1);
+    if (list.length === 0) sensitiveApprovals.delete(sessionId);
+    return true;
+  }
+
+  /**
+   * Safety net for irreversible writes: before a click (or Enter submit), inspect the target
+   * element's visible text / labels. A keyword hit without a prior `request_sensitive_action`
+   * approval pauses for confirmation; a cancel returns a `denied` result to the model.
+   */
+  async function guardSensitiveAction(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    target: { ref?: string; selector?: string },
+    verb: string,
+  ): Promise<{ status: 'denied'; message: string } | undefined> {
+    let description: BrowserTargetDescription | undefined;
+    let describeFailed = false;
+    if (extras.describeTarget !== undefined) {
+      try {
+        description = await extras.describeTarget(session.sessionId, target);
+      } catch {
+        describeFailed = true;
+      }
+    }
+    // P0-3: the raw selector/ref text is part of the match too, so a Playwright-only selector
+    // (`text=立即支付`, `button:has-text("删除")`, `role=button[name="发布"]`) can never slip
+    // through when the element description cannot be resolved.
+    const rawTarget = [target.selector, target.ref]
+      .filter((value): value is string => typeof value === 'string' && value !== '')
+      .join(' ');
+    const haystack = `${description?.summary ?? ''} ${description?.text ?? ''} ${rawTarget}`;
+    const keyword = matchSensitiveKeyword(haystack);
+    if (keyword === undefined) return undefined;
+    if (consumeSensitiveApproval(session.sessionId, keyword)) return undefined;
+
+    const currentUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
+    const siteDomain = domainFromUrl(currentUrl);
+    const elementSummary = (
+      description?.summary ||
+      description?.text ||
+      rawTarget ||
+      keyword
+    ).slice(0, 120);
+    const profileKey = explicitProfileKey(claims);
+    const result = await awaitInterruption({
+      session,
+      timeoutOutcome: 'cancel',
+      timeoutMessage: '等待高危操作确认超时，已取消该操作。',
+      releaseReason: 'sensitive_action_timeout',
+      suspendOnTimeout: false,
+      build: (checkpointId): SensitiveActionCheckpoint => ({
+        checkpointKind: 'sensitive_action',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...(profileKey === undefined ? {} : { profileKey }),
+        reason: `即将${verb}「${elementSummary}」，该操作可能不可撤销，请确认。`,
+        action: `${verb}「${elementSummary}」`,
+        ...(siteDomain === undefined ? {} : { targetSite: siteDomain }),
+        ...(siteDomain === undefined ? {} : { siteDomain }),
+        ...(currentUrl === undefined ? {} : { currentUrl }),
+        intent: describeFailed
+          ? `目标元素无法解析（可能使用了扩展选择器），选择器命中高危动作关键词「${keyword}」`
+          : `页面元素命中高危动作关键词「${keyword}」`,
+        elementSummary,
+      }),
+    });
+    if (result.outcome === 'approve') return undefined;
+    return {
+      status: 'denied',
+      message: '用户取消了该高危操作，请调整方案或收尾。',
+    };
+  }
+
+  async function maybeInjectSiteSession(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    url: string,
+  ): Promise<void> {
+    if (options.resolveSiteSession === undefined) return;
+    if (extras.injectState === undefined) return;
+    // Only an *explicit* profile binding carries its own state; anonymous sessions and
+    // implicit `auto.<domain>` hints are lazily hydrated per target domain (so site B gets
+    // site B's session and never site A's).
+    if (explicitProfileKey(claims) !== undefined) return;
+    let domain: string | null = null;
+    try {
+      domain = registrableDomain(new URL(url).hostname);
+    } catch {
+      domain = null;
+    }
+    if (domain === null) return;
+    let injected = injectedDomains.get(session.sessionId);
+    if (injected === undefined) {
+      injected = new Set<string>();
+      injectedDomains.set(session.sessionId, injected);
+    }
+    if (injected.has(domain)) return;
+    injected.add(domain);
+    let resolved: BrowserResolvedSiteSession | null;
+    try {
+      resolved = await options.resolveSiteSession({
+        workspaceId: claims.workspaceId,
+        actorId: claims.actorId,
+        url,
+        registrableDomain: domain,
+      });
+    } catch (error) {
+      // P2-6: a lookup miss is null (anonymous is fine), but a thrown error (e.g. a corrupt
+      // or mismatched encrypted site session failing authentication) must NOT silently
+      // degrade the run to an anonymous visitor. Fail this navigation loudly instead.
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`读取已记住的网站会话失败，已中止访问 ${domain}：${detail}`);
+    }
+    if (resolved === null) return;
+    try {
+      await extras.injectState(session.sessionId, resolved.state, { targetUrl: url });
+    } catch {
+      // Injection is best-effort; a failure must not break the navigation itself.
+    }
   }
 
   async function emitToolEvent(
@@ -525,6 +1268,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
   }
 
+  function targetOf(args: Record<string, unknown>): { ref?: string; selector?: string } {
+    const ref = asString(args.ref);
+    const selector = asString(args.selector);
+    return {
+      ...(ref === undefined ? {} : { ref }),
+      ...(selector === undefined ? {} : { selector }),
+    };
+  }
+
   async function runTool(
     name: string,
     args: Record<string, unknown>,
@@ -534,38 +1286,34 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       const session = await ensureSession(claims);
       const reason = asString(args.reason) ?? 'login required';
       const currentUrl = asString(args.currentUrl);
-      const baseCheckpoint: BrowserLoginCheckpoint = {
-        checkpointKind: 'browser_login',
-        browserSessionId: session.sessionId,
-        runId: claims.runId,
-        nodeId: claims.nodeId,
-        attempt: claims.attempt,
-        ...(claims.profileKey === undefined ? {} : { profileKey: claims.profileKey }),
-        reason,
-        ...(currentUrl === undefined ? {} : { currentUrl }),
-      };
-      // Publish the online-wait checkpoint first: the operator may complete the login in place
-      // and the skill resumes with no interruption (path A).
-      await options.onCheckpointWaiting?.(baseCheckpoint);
-      // Park the session as `awaiting_human_login` for the duration of the window: the idle
-      // reaper must not kill a container that is waiting on a person (the default idle
-      // timeout is shorter than the wait window). Waking restores `active` and restarts the
-      // idle clock.
-      await provider.setSessionStatus(session.sessionId, 'awaiting_human_login');
-      let outcome: { status: 'resumed' | 'suspended_for_later' | 'aborted'; currentUrl?: string; message: string };
-      try {
-        outcome = await waitForHumanLogin(session.sessionId, currentUrl);
-      } finally {
-        // A release (operator abort or timeout) may already have torn the session down.
-        await provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
-      }
-      // If nobody came online in the window the container was released; re-publish the
-      // checkpoint marked `suspended` so the badge keeps it pending until a later resume
-      // (path B), even if the skill goes on to finish a partial result.
-      if (outcome.status === 'suspended_for_later') {
-        await options.onCheckpointWaiting?.({ ...baseCheckpoint, suspended: true });
-      }
-      return toolResult(outcome);
+      const hint = asString(args.hint);
+      const siteDomain = domainFromUrl(currentUrl);
+      const profileKey = explicitProfileKey(claims);
+      const result = await awaitInterruption({
+        session,
+        timeoutOutcome: 'suspended_for_later',
+        timeoutMessage: '等待人工登录超时，浏览器会话已释放，可稍后继续。',
+        releaseReason: 'login_wait_timeout',
+        suspendOnTimeout: true,
+        build: (checkpointId): BrowserLoginCheckpoint => ({
+          checkpointKind: 'browser_login',
+          checkpointId,
+          browserSessionId: session.sessionId,
+          runId: claims.runId,
+          nodeId: claims.nodeId,
+          attempt: claims.attempt,
+          ...(profileKey === undefined ? {} : { profileKey }),
+          reason,
+          ...(currentUrl === undefined ? {} : { currentUrl }),
+          ...(siteDomain === undefined ? {} : { siteDomain }),
+          ...(hint === undefined ? {} : { hint }),
+        }),
+      });
+      return toolResult({
+        status: result.outcome,
+        ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
+        message: result.message,
+      });
     }
 
     const session = await ensureSession(claims);
@@ -573,40 +1321,66 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       case 'browser_goto': {
         const url = asString(args.url);
         if (url === undefined) return toolResult('browser_goto requires a url', true);
-        const result: BrowserActionResult = await provider.goto(
+        await maybeInjectSiteSession(session, claims, url);
+        const waitUntil = asString(args.waitUntil);
+        const result: BrowserActionResult = await gotoProvider.goto(
           session.sessionId,
           url,
           typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+          waitUntil === 'load' ||
+            waitUntil === 'domcontentloaded' ||
+            waitUntil === 'networkidle' ||
+            waitUntil === 'commit'
+            ? waitUntil
+            : undefined,
         );
         return toolResult(result);
       }
       case 'browser_snapshot': {
-        const snapshot = await provider.snapshot(session.sessionId, {
+        const snapshotOptions = {
           includeScreenshot: args.includeScreenshot === true,
-        });
-        return toolResult(snapshot);
+          ...(args.mode === 'structured' ? { mode: 'structured' as const } : {}),
+        };
+        const snapshot =
+          extras.snapshot !== undefined
+            ? await extras.snapshot.call(provider, session.sessionId, snapshotOptions)
+            : await provider.snapshot(session.sessionId, {
+                includeScreenshot: snapshotOptions.includeScreenshot,
+              });
+        const { screenshotBase64, ...rest } = snapshot as SelfhostBrowserSnapshot;
+        if (typeof screenshotBase64 === 'string' && screenshotBase64 !== '') {
+          return toolResult(rest, false, [
+            { type: 'image', data: screenshotBase64, mimeType: BROWSER_SCREENSHOT_MIME },
+          ]);
+        }
+        return toolResult(rest);
       }
       case 'browser_click': {
-        const result = await provider.click(session.sessionId, {
-          ...(asString(args.ref) === undefined ? {} : { ref: asString(args.ref) }),
-          ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
-        });
+        const target = targetOf(args);
+        const denied = await guardSensitiveAction(session, claims, target, '点击');
+        if (denied !== undefined) return toolResult(denied);
+        const result = await provider.click(session.sessionId, target);
+        if (result.newTab !== undefined) {
+          return toolResult({
+            ...result,
+            notice:
+              result.notice ??
+              `页面打开了新标签页（${result.newTab.title || result.newTab.url}），可使用 browser_switch_tab 切换`,
+          });
+        }
         return toolResult(result);
       }
       case 'browser_fill': {
         const value = typeof args.value === 'string' ? args.value : '';
-        const result = await provider.fill(
-          session.sessionId,
-          {
-            ...(asString(args.ref) === undefined ? {} : { ref: asString(args.ref) }),
-            ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
-          },
-          value,
-          {
-            ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
-            ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
-          },
-        );
+        const target = targetOf(args);
+        if (args.pressEnter === true) {
+          const denied = await guardSensitiveAction(session, claims, target, '在输入框按回车提交');
+          if (denied !== undefined) return toolResult(denied);
+        }
+        const result = await provider.fill(session.sessionId, target, value, {
+          ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
+          ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
+        });
         return toolResult(result);
       }
       case 'browser_extract': {
@@ -619,6 +1393,157 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           ...(typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
         });
         return toolResult(result);
+      }
+      case 'browser_scroll': {
+        const direction = asString(args.direction);
+        if (
+          direction !== 'down' &&
+          direction !== 'up' &&
+          direction !== 'top' &&
+          direction !== 'bottom'
+        ) {
+          return toolResult('browser_scroll 需要 direction（down/up/top/bottom）', true);
+        }
+        if (extras.scroll === undefined) return toolResult('当前浏览器提供方不支持滚动页面', true);
+        const result = await extras.scroll.call(provider, session.sessionId, {
+          direction,
+          ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
+          ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
+          ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
+        });
+        return toolResult(result);
+      }
+      case 'browser_press_key': {
+        const key = asString(args.key);
+        if (key === undefined) return toolResult('browser_press_key 需要 key', true);
+        if (extras.pressKey === undefined) return toolResult('当前浏览器提供方不支持键盘按键', true);
+        const modifiers = Array.isArray(args.modifiers)
+          ? args.modifiers.filter((entry): entry is string => typeof entry === 'string')
+          : undefined;
+        const result = await extras.pressKey.call(provider, session.sessionId, key, modifiers);
+        return toolResult(result);
+      }
+      case 'browser_wait': {
+        const mode = asString(args.mode);
+        if (mode !== 'selector' && mode !== 'text' && mode !== 'networkidle' && mode !== 'timeout') {
+          return toolResult('browser_wait 需要 mode（selector/text/networkidle/timeout）', true);
+        }
+        if (extras.waitFor === undefined) return toolResult('当前浏览器提供方不支持等待条件', true);
+        const result = await extras.waitFor.call(provider, session.sessionId, {
+          mode,
+          ...(asString(args.value) === undefined ? {} : { value: asString(args.value) }),
+          ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        });
+        return toolResult(result);
+      }
+      case 'browser_back': {
+        if (extras.back === undefined) return toolResult('当前浏览器提供方不支持后退', true);
+        return toolResult(await extras.back.call(provider, session.sessionId));
+      }
+      case 'browser_forward': {
+        if (extras.forward === undefined) return toolResult('当前浏览器提供方不支持前进', true);
+        return toolResult(await extras.forward.call(provider, session.sessionId));
+      }
+      case 'browser_hover': {
+        if (extras.hover === undefined) return toolResult('当前浏览器提供方不支持悬停', true);
+        return toolResult(
+          await extras.hover.call(provider, session.sessionId, targetOf(args)),
+        );
+      }
+      case 'browser_select': {
+        const values = Array.isArray(args.values)
+          ? args.values.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+        if (values.length === 0) return toolResult('browser_select 需要 values 数组', true);
+        if (extras.select === undefined) return toolResult('当前浏览器提供方不支持下拉选择', true);
+        return toolResult(
+          await extras.select.call(provider, session.sessionId, targetOf(args), values),
+        );
+      }
+      case 'browser_tabs': {
+        if (extras.tabs === undefined) return toolResult('当前浏览器提供方不支持标签页', true);
+        return toolResult(await extras.tabs.call(provider, session.sessionId));
+      }
+      case 'browser_switch_tab': {
+        const tabId = asString(args.tabId);
+        if (tabId === undefined) return toolResult('browser_switch_tab 需要 tabId', true);
+        if (extras.switchTab === undefined) {
+          return toolResult('当前浏览器提供方不支持切换标签页', true);
+        }
+        return toolResult(await extras.switchTab.call(provider, session.sessionId, tabId));
+      }
+      case 'browser_screenshot': {
+        if (extras.screenshot === undefined) {
+          return toolResult('当前浏览器提供方不支持页面截图', true);
+        }
+        const clip =
+          typeof args.clip === 'object' && args.clip !== null
+            ? (args.clip as Record<string, unknown>)
+            : undefined;
+        const hasClip =
+          clip !== undefined &&
+          typeof clip['x'] === 'number' &&
+          typeof clip['y'] === 'number' &&
+          typeof clip['width'] === 'number' &&
+          typeof clip['height'] === 'number';
+        const shot = await extras.screenshot.call(provider, session.sessionId, {
+          ...(args.fullPage === true ? { fullPage: true } : {}),
+          ...(typeof args.scale === 'number' ? { scale: args.scale } : {}),
+          ...(hasClip
+            ? {
+                clip: {
+                  x: clip['x'] as number,
+                  y: clip['y'] as number,
+                  width: clip['width'] as number,
+                  height: clip['height'] as number,
+                },
+              }
+            : {}),
+        });
+        return toolResult(shot.metadata, false, [
+          {
+            type: 'image',
+            data: shot.base64,
+            mimeType: shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME,
+          },
+        ]);
+      }
+      case 'request_sensitive_action': {
+        const reason = asString(args.reason) ?? '高危操作需要确认';
+        const action = asString(args.action) ?? reason;
+        const target = asString(args.target);
+        const currentUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
+        const siteDomain = domainFromUrl(currentUrl);
+        const profileKey = explicitProfileKey(claims);
+        const result = await awaitInterruption({
+          session,
+          timeoutOutcome: 'cancel',
+          timeoutMessage: '等待高危操作确认超时，已取消该操作。',
+          releaseReason: 'sensitive_action_timeout',
+          suspendOnTimeout: false,
+          build: (checkpointId): SensitiveActionCheckpoint => ({
+            checkpointKind: 'sensitive_action',
+            checkpointId,
+            browserSessionId: session.sessionId,
+            runId: claims.runId,
+            nodeId: claims.nodeId,
+            attempt: claims.attempt,
+            ...(profileKey === undefined ? {} : { profileKey }),
+            reason,
+            action,
+            ...(target === undefined ? {} : { targetSite: target }),
+            ...(target === undefined && siteDomain !== undefined ? { targetSite: siteDomain } : {}),
+            ...(siteDomain === undefined ? {} : { siteDomain }),
+            ...(currentUrl === undefined ? {} : { currentUrl }),
+            intent: reason,
+            elementSummary: action,
+          }),
+        });
+        if (result.outcome === 'approve') {
+          recordSensitiveApproval(session.sessionId, action);
+          return toolResult({ status: 'approved', message: result.message });
+        }
+        return toolResult({ status: 'denied', message: result.message });
       }
       default:
         return toolResult(`unknown tool: ${name}`, true);
@@ -754,6 +1679,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         nodeId: params.nodeId,
         attempt: params.attempt,
         ...(params.profileKey === undefined ? {} : { profileKey: params.profileKey }),
+        ...(params.profileBinding === undefined ? {} : { profileBinding: params.profileBinding }),
         allowedDomains: params.allowedDomains,
         expiresAtSec: Math.floor(Date.now() / 1000) + (params.ttlSec ?? tokenTtlSec),
       };
@@ -765,17 +1691,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     },
 
     resumePendingLogin(sessionId: string, currentUrl?: string) {
-      const pending = pendingLogins.get(sessionId);
-      if (pending === undefined) return false;
-      clearTimeout(pending.timer);
-      pendingLogins.delete(sessionId);
-      const resolvedUrl = currentUrl ?? pending.currentUrl;
-      pending.resolve({
-        status: 'resumed',
-        ...(resolvedUrl === undefined ? {} : { currentUrl: resolvedUrl }),
-        message: 'Login completed; the browser session resumed in place.',
+      return resolveInterruptionImpl(sessionId, 'browser_login', 'resumed', {
+        ...(currentUrl === undefined ? {} : { currentUrl }),
       });
-      return true;
+    },
+
+    resolveInterruption(sessionId, checkpointIdOrKind, outcome, extra) {
+      return resolveInterruptionImpl(sessionId, checkpointIdOrKind, outcome, extra);
     },
 
     async releaseJobSession(workspaceId, runId, nodeId, attempt, reason) {
@@ -790,22 +1712,24 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (attempt > 0 && session.claims.attempt !== attempt) continue;
         sessions.delete(identity);
         // A waiter would otherwise stay parked for the whole human-login window on a
-        // container that is already gone.
-        const pending = pendingLogins.get(session.sessionId);
-        if (pending !== undefined) {
+        // container that is already gone. Resolve every pending interruption of the session.
+        for (const [key, pending] of [...pendingInterruptions.entries()]) {
+          if (pending.sessionId !== session.sessionId) continue;
           clearTimeout(pending.timer);
-          pendingLogins.delete(session.sessionId);
+          pendingInterruptions.delete(key);
           // An explicit operator abort is a terminal answer, not "try again later": resolving
           // it as `suspended_for_later` would let the step re-publish a `checkpoint_waiting
           // {suspended:true}` event right after the abort route cleared the checkpoint.
           const aborted = reason === 'login_aborted_by_operator';
           pending.resolve({
-            status: aborted ? 'aborted' : 'suspended_for_later',
+            outcome: aborted ? 'aborted' : 'suspended_for_later',
             message: aborted
-              ? 'The operator abandoned the login wait; the browser session was released.'
-              : 'The browser session was released; log in later and resume the step.',
+              ? '操作员放弃了等待，浏览器会话已释放。'
+              : '浏览器会话已释放，可稍后继续。',
           });
         }
+        sensitiveApprovals.delete(session.sessionId);
+        injectedDomains.delete(session.sessionId);
         await provider.releaseSession(session.sessionId, reason).catch(() => undefined);
         released = true;
       }
@@ -823,15 +1747,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     },
 
     async cleanup() {
-      for (const pending of pendingLogins.values()) {
+      for (const pending of pendingInterruptions.values()) {
         clearTimeout(pending.timer);
-        pending.resolve({ status: 'suspended_for_later', message: 'gateway shutting down' });
+        pending.resolve({
+          outcome: 'suspended_for_later',
+          message: '浏览器网关正在关闭，等待已中止。',
+        });
       }
-      pendingLogins.clear();
+      pendingInterruptions.clear();
       for (const session of [...sessions.values()]) {
         await provider.releaseSession(session.sessionId, 'gateway_cleanup').catch(() => undefined);
       }
       sessions.clear();
+      sensitiveApprovals.clear();
+      injectedDomains.clear();
     },
   };
 }

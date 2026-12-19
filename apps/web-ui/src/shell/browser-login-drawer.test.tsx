@@ -20,6 +20,8 @@ const apiMocks = vi.hoisted(() => ({
   startBrowserLoginSession: vi.fn(),
   issueBrowserLiveViewTicket: vi.fn(),
   completeBrowserLogin: vi.fn(),
+  createBrowserProfile: vi.fn(),
+  submitInterruptionDecision: vi.fn(),
   releaseBrowserSession: vi.fn(),
   resumeBrowserCheckpoint: vi.fn(),
   abortBrowserCheckpoint: vi.fn(),
@@ -29,11 +31,14 @@ vi.mock('../api.js', () => ({
   startBrowserLoginSession: apiMocks.startBrowserLoginSession,
   issueBrowserLiveViewTicket: apiMocks.issueBrowserLiveViewTicket,
   completeBrowserLogin: apiMocks.completeBrowserLogin,
+  createBrowserProfile: apiMocks.createBrowserProfile,
+  submitInterruptionDecision: apiMocks.submitInterruptionDecision,
   releaseBrowserSession: apiMocks.releaseBrowserSession,
   resumeBrowserCheckpoint: apiMocks.resumeBrowserCheckpoint,
   abortBrowserCheckpoint: apiMocks.abortBrowserCheckpoint,
 }));
 
+import { ApiRequestError } from '@secondloop/ui-canvas';
 import { BrowserLoginDrawer } from './BrowserLoginDrawer.js';
 import { escapeScopeDepth } from './modal-escape-scope.js';
 
@@ -64,6 +69,8 @@ beforeEach(() => {
   for (const mock of Object.values(apiMocks)) mock.mockReset();
   apiMocks.releaseBrowserSession.mockResolvedValue(undefined);
   apiMocks.abortBrowserCheckpoint.mockResolvedValue({ ok: true });
+  apiMocks.submitInterruptionDecision.mockResolvedValue({ status: 'active', resolved: true, resumed: true });
+  apiMocks.createBrowserProfile.mockResolvedValue({ profile: {} });
   const original = console.error;
   errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
     const text = args.map(String).join(' ');
@@ -82,8 +89,17 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(): Promise<{ container: HTMLDivElement; onClose: ReturnType<typeof vi.fn> }> {
+async function mount(
+  overrides: Partial<React.ComponentProps<typeof BrowserLoginDrawer>> = {},
+): Promise<{
+  container: HTMLDivElement;
+  onClose: ReturnType<typeof vi.fn>;
+  onInPlaceResumed: ReturnType<typeof vi.fn>;
+  onResumed: ReturnType<typeof vi.fn>;
+}> {
   const onClose = vi.fn();
+  const onInPlaceResumed = vi.fn();
+  const onResumed = vi.fn();
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -96,6 +112,7 @@ async function mount(): Promise<{ container: HTMLDivElement; onClose: ReturnType
         attempt={1}
         browserSessionId="sess-1"
         profileKey="github"
+        checkpointId="cp-1"
         loginUrl="https://example.com/login"
         currentUrl="https://example.com/login"
         stepLabel="登录后抓取"
@@ -104,11 +121,14 @@ async function mount(): Promise<{ container: HTMLDivElement; onClose: ReturnType
         // Already past the wait window: the drawer opens on the timeout overlay.
         deadlineAt={new Date(Date.now() - 1000).toISOString()}
         onClose={onClose}
+        onInPlaceResumed={onInPlaceResumed}
+        onResumed={onResumed}
+        {...overrides}
       />,
     );
   });
   await flush();
-  return { container, onClose };
+  return { container, onClose, onInPlaceResumed, onResumed };
 }
 
 describe('BrowserLoginDrawer reconnect after timeout (R2-01)', () => {
@@ -178,5 +198,94 @@ describe('BrowserLoginDrawer reconnect after timeout (R2-01)', () => {
     expect(onClose).not.toHaveBeenCalled();
     // Every escape scope registered by the drawer released cleanly.
     expect(escapeScopeDepth()).toBe(1);
+  });
+});
+
+describe('unbound profileKey (anonymous run) login', () => {
+  it('opens the Live View from the session ticket and saves in place via the decision API', async () => {
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      sessionId: 'sess-1',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t1',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    apiMocks.submitInterruptionDecision.mockResolvedValue({
+      status: 'active',
+      resolved: true,
+      resumed: true,
+      profileKey: 'auto.example.com',
+    });
+
+    const { container, onClose, onInPlaceResumed } = await mount({
+      profileKey: undefined,
+      profileDisplayName: undefined,
+      siteDomain: 'example.com',
+      hint: '请用扫码登录',
+      deadlineAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    expect(apiMocks.startBrowserLoginSession).not.toHaveBeenCalled();
+    expect(container.querySelector('iframe')?.getAttribute('src')).toContain('ticket=t1');
+    expect(container.textContent).toContain('example.com');
+    expect(container.textContent).toContain('请用扫码登录');
+
+    await act(async () => {
+      buttonByText(container, '我已完成登录，继续运行').click();
+    });
+    await flush();
+
+    expect(apiMocks.submitInterruptionDecision).toHaveBeenCalledWith('sess-1', {
+      checkpointKind: 'browser_login',
+      decision: 'login_completed',
+      checkpointId: 'cp-1',
+    });
+    expect(onInPlaceResumed).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens a fresh implicit site session when suspended without profileKey, then re-runs the step', async () => {
+    const fresh = {
+      sessionId: 'sess-fresh',
+      embedUrl: '/api/browser/sessions/sess-fresh/live-view?ticket=t2',
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    };
+    apiMocks.startBrowserLoginSession
+      .mockRejectedValueOnce(new ApiRequestError(404, { error: 'profile not found' }))
+      .mockResolvedValueOnce(fresh);
+    apiMocks.submitInterruptionDecision.mockResolvedValue({
+      status: 'active',
+      resolved: false,
+      resumed: false,
+      profileKey: 'auto.example.com',
+    });
+    apiMocks.resumeBrowserCheckpoint.mockResolvedValue({ ok: true, runId: 'run-2' });
+
+    const { container, onResumed } = await mount({
+      profileKey: undefined,
+      profileDisplayName: undefined,
+      siteDomain: 'example.com',
+      suspended: true,
+      deadlineAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    expect(apiMocks.startBrowserLoginSession).toHaveBeenNthCalledWith(1, 'auto.example.com');
+    expect(apiMocks.createBrowserProfile).toHaveBeenCalledWith({
+      profileKey: 'auto.example.com',
+      displayName: 'example.com',
+      startUrl: 'https://example.com/login',
+      allowedDomains: ['example.com', '*.example.com'],
+    });
+    expect(apiMocks.startBrowserLoginSession).toHaveBeenNthCalledWith(2, 'auto.example.com');
+    expect(container.querySelector('iframe')?.getAttribute('src')).toContain('sess-fresh');
+
+    await act(async () => {
+      buttonByText(container, '我已完成登录，继续运行').click();
+    });
+    await flush();
+
+    // A fresh path-B session has no waiter, so the decision omits the checkpointId.
+    expect(apiMocks.submitInterruptionDecision).toHaveBeenCalledWith('sess-fresh', {
+      checkpointKind: 'browser_login',
+      decision: 'login_completed',
+    });
+    expect(apiMocks.resumeBrowserCheckpoint).toHaveBeenCalledWith('run-1', 'step-1', 1);
+    expect(onResumed).toHaveBeenCalledWith('run-2');
   });
 });

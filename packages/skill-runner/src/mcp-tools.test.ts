@@ -136,6 +136,24 @@ describe('toAgentTools', () => {
     expect((result?.details as { isError: boolean }).isError).toBe(true);
   });
 
+  it('passes an MCP image block through untouched alongside text metadata', async () => {
+    const bundle = toAgentTools([
+      stubConnection('browser', [{ name: 'browser_screenshot' }], [], {
+        content: [
+          { type: 'text', text: '{"url":"https://example.com"}' },
+          { type: 'image', data: 'aGVsbG8taW1hZ2U=', mimeType: 'image/jpeg' },
+        ],
+      }),
+    ]);
+
+    const result = await bundle.tools[0]?.execute('call-1', {});
+
+    expect(result?.content).toEqual([
+      { type: 'text', text: '{"url":"https://example.com"}' },
+      { type: 'image', data: 'aGVsbG8taW1hZ2U=', mimeType: 'image/jpeg' },
+    ]);
+  });
+
   it('closes every server transport it was given', async () => {
     const closed: string[] = [];
     const make = (server: string): McpServerConnection => ({

@@ -398,7 +398,143 @@ describe('listRunHistory status', () => {
       expect(entry.pendingApprovals).toBe(1);
     });
   });
+
+  it('drops a checkpoint resolved in place (checkpointId) from the history pending count', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'running',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: stepOnlyGraph(),
+      });
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            event(1, 'step-1', 'node_started'),
+            event(2, 'step-1', 'checkpoint_waiting', 1, {
+              checkpointId: 'cp-1',
+              checkpointKind: 'local_network_access',
+            }),
+            event(3, 'step-1', 'checkpoint_resolved', 1, {
+              checkpointId: 'cp-1',
+              checkpointKind: 'local_network_access',
+              decision: 'allow_once',
+              nodeId: 'step-1',
+              attempt: 1,
+            }),
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const entry = (await listRunHistory(deps, { graphId: 'graph-1', limit: '10' })).runs[0]!;
+      expect(entry.pendingApprovals).toBe(0);
+      // The step resumed in place, so it is running rather than waiting on a human.
+      expect(entry.status).toBe('running');
+    });
+  });
+
+  it('drops a checkpoint resolved in place matched by node+attempt+kind without a checkpointId', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'running',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: stepOnlyGraph(),
+      });
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            event(1, 'step-1', 'checkpoint_waiting', 1, {
+              checkpointId: 'cp-1',
+              checkpointKind: 'sensitive_action',
+            }),
+            event(2, 'step-1', 'checkpoint_resolved', 1, {
+              checkpointKind: 'sensitive_action',
+              decision: 'cancel',
+              nodeId: 'step-1',
+              attempt: 1,
+            }),
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const entry = (await listRunHistory(deps, { graphId: 'graph-1', limit: '10' })).runs[0]!;
+      expect(entry.pendingApprovals).toBe(0);
+    });
+  });
+
+  it('keeps a newer checkpoint waiting after an earlier checkpoint_resolved', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'running',
+        createdAt: '2026-01-01T00:00:00.500000Z',
+        graphSnapshot: stepOnlyGraph(),
+      });
+      const deps = {
+        config: { workspaceId: 'ws-1' },
+        db,
+        eventBus: {
+          replayAfterSeq: async () => [
+            event(1, 'step-1', 'checkpoint_waiting', 1, {
+              checkpointId: 'cp-1',
+              checkpointKind: 'local_network_access',
+            }),
+            event(2, 'step-1', 'checkpoint_resolved', 1, {
+              checkpointId: 'cp-1',
+              checkpointKind: 'local_network_access',
+              decision: 'allow_once',
+              nodeId: 'step-1',
+              attempt: 1,
+            }),
+            event(3, 'step-1', 'checkpoint_waiting', 1, {
+              checkpointId: 'cp-2',
+              checkpointKind: 'local_network_access',
+            }),
+          ],
+        },
+      } as unknown as Dependencies;
+
+      const entry = (await listRunHistory(deps, { graphId: 'graph-1', limit: '10' })).runs[0]!;
+      expect(entry.pendingApprovals).toBe(1);
+      expect(entry.status).toBe('waiting_approval');
+    });
+  });
 });
+
+/** A single-step graph, for checkpoint status tests that emit only step-node events. */
+function stepOnlyGraph(): GraphIR {
+  return {
+    graphId: 'graph-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '改写',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'x', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+      },
+    ],
+    edges: [],
+  } as unknown as GraphIR;
+}
 
 /** A `step_to_artifact` pair, the shape the interpreter emits its terminal events through. */
 function stepAndArtifactGraph(): GraphIR {

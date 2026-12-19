@@ -184,3 +184,267 @@ describe('createProxyStreamFn', () => {
     expect(message.errorMessage).toContain('502');
   });
 });
+
+describe('createProxyStreamFn — image blocks and vision fallback', () => {
+  const IMAGE_DATA = 'aGVsbG8taW1hZ2U=';
+
+  function imageToolContext() {
+    return {
+      messages: [
+        { role: 'system', content: 'You browse the web.' },
+        { role: 'user', content: 'Take a look at this page.' },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'toolCall',
+              id: 'call_shot',
+              name: 'browser_screenshot',
+              arguments: {},
+            },
+          ],
+        },
+        {
+          role: 'toolResult',
+          toolCallId: 'call_shot',
+          toolName: 'browser_screenshot',
+          content: [
+            { type: 'text', text: '{"url":"https://example.com"}' },
+            { type: 'image', data: IMAGE_DATA, mimeType: 'image/jpeg' },
+          ],
+          isError: false,
+          timestamp: Date.now(),
+        },
+      ],
+    } as never;
+  }
+
+  function parsedBody(body: string): {
+    messages: Array<{ role: string; content?: unknown; tool_call_id?: string }>;
+  } {
+    return JSON.parse(body) as {
+      messages: Array<{ role: string; content?: unknown; tool_call_id?: string }>;
+    };
+  }
+
+  it('sends tool result text first and a follow-up user message with image_url data URL', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"seen"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'gpt-x',
+    });
+    const stream = streamFn(model, imageToolContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }> }>;
+    };
+
+    await collect(stream);
+    const message = await stream.result();
+    expect(message.content).toEqual([{ type: 'text', text: 'seen' }]);
+
+    const messages = parsedBody(proxy.received[0]?.body ?? '').messages;
+    const toolMessage = messages.find((entry) => entry.role === 'tool');
+    expect(toolMessage).toEqual({
+      role: 'tool',
+      tool_call_id: 'call_shot',
+      content: '{"url":"https://example.com"}',
+    });
+    const imageMessage = messages.find(
+      (entry) => entry.role === 'user' && Array.isArray(entry.content),
+    );
+    expect(imageMessage?.content).toEqual([
+      { type: 'text', text: 'Attached image(s) from tool result:' },
+      {
+        type: 'image_url',
+        image_url: { url: `data:image/jpeg;base64,${IMAGE_DATA}` },
+      },
+    ]);
+  });
+
+  it('uses the placeholder when a tool result carries only an image', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'gpt-x',
+    });
+    const contextOnlyImage = {
+      messages: [
+        {
+          role: 'toolResult',
+          toolCallId: 'call_shot',
+          content: [{ type: 'image', data: IMAGE_DATA, mimeType: 'image/jpeg' }],
+          isError: false,
+          timestamp: Date.now(),
+        },
+      ],
+    } as never;
+    const stream = streamFn(model, contextOnlyImage) as AsyncIterable<unknown> & {
+      result: () => Promise<unknown>;
+    };
+    await collect(stream);
+    await stream.result();
+
+    const messages = parsedBody(proxy.received[0]?.body ?? '').messages;
+    expect(messages.find((entry) => entry.role === 'tool')?.content).toBe(
+      '(see attached image)',
+    );
+  });
+
+  it('supports image parts on a user message', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'gpt-x',
+    });
+    const userImageContext = {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Describe this' },
+            { type: 'image', data: IMAGE_DATA, mimeType: 'image/png' },
+          ],
+        },
+      ],
+    } as never;
+    const stream = streamFn(model, userImageContext) as AsyncIterable<unknown> & {
+      result: () => Promise<unknown>;
+    };
+    await collect(stream);
+    await stream.result();
+
+    const messages = parsedBody(proxy.received[0]?.body ?? '').messages;
+    expect(messages[0]?.content).toEqual([
+      { type: 'text', text: 'Describe this' },
+      { type: 'image_url', image_url: { url: `data:image/png;base64,${IMAGE_DATA}` } },
+    ]);
+  });
+
+  it('skips an unknown message role without looping and still converts later messages', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'gpt-x',
+    });
+    const contextWithUnknownRole = {
+      messages: [
+        { role: 'user', content: 'first question' },
+        { role: 'mystery', content: 'should be ignored' },
+        { role: 'user', content: 'second question' },
+      ],
+    } as never;
+    const stream = streamFn(model, contextWithUnknownRole) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }> }>;
+    };
+
+    await collect(stream);
+    const message = await stream.result();
+
+    expect(message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(proxy.received).toHaveLength(1);
+    const messages = parsedBody(proxy.received[0]?.body ?? '').messages;
+    expect(messages).toEqual([
+      { role: 'user', content: 'first question' },
+      { role: 'user', content: 'second question' },
+    ]);
+  });
+
+  it('strips every image after a 400, retries once, and never sends images again', async () => {
+    const proxy = await startProxy((body) => {
+      if (body.includes('image_url')) {
+        return { status: 400, frames: ['vision is not supported by this model'] };
+      }
+      return {
+        status: 200,
+        frames: ['data: {"delta":"fallback ok"}\n\n', 'data: {"done":true}\n\n'],
+      };
+    });
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-only-model',
+    });
+    const context = imageToolContext();
+    const first = streamFn(model, context) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }>; stopReason: string }>;
+    };
+    await collect(first);
+    const firstMessage = await first.result();
+
+    expect(firstMessage.stopReason).toBe('stop');
+    expect(firstMessage.content).toEqual([{ type: 'text', text: 'fallback ok' }]);
+    expect(proxy.received).toHaveLength(2);
+    expect(proxy.received[0]?.body).toContain('image_url');
+    expect(proxy.received[1]?.body).not.toContain('image_url');
+    // The tool result text survives and the agent is told, in Chinese, to use snapshots.
+    const retried = parsedBody(proxy.received[1]?.body ?? '').messages;
+    const toolMessage = retried.find((entry) => entry.role === 'tool');
+    expect(String(toolMessage?.content)).toContain('{"url":"https://example.com"}');
+    expect(String(toolMessage?.content)).toContain('当前模型不支持看图');
+    const systemMessage = retried.find((entry) => entry.role === 'system');
+    expect(String(systemMessage?.content)).toContain('当前模型不支持看图');
+
+    // A later turn in the same job must strip proactively: no third 400 round-trip.
+    const second = streamFn(model, context) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }> }>;
+    };
+    await collect(second);
+    await second.result();
+    expect(proxy.received).toHaveLength(3);
+    expect(proxy.received[2]?.body).not.toContain('image_url');
+    const later = parsedBody(proxy.received[2]?.body ?? '').messages;
+    expect(String(later.find((entry) => entry.role === 'system')?.content)).toContain(
+      '当前模型不支持看图',
+    );
+  });
+
+  it('treats an upstream 400 relayed as an SSE error frame as a vision rejection', async () => {
+    const proxy = await startProxy((body) => {
+      if (body.includes('image_url')) {
+        return {
+          status: 200,
+          frames: [
+            `data: ${JSON.stringify({
+              error:
+                'upstream 400: {"error":{"message":"Invalid content type image_url"}}',
+            })}\n\n`,
+          ],
+        };
+      }
+      return {
+        status: 200,
+        frames: ['data: {"delta":"degraded ok"}\n\n', 'data: {"done":true}\n\n'],
+      };
+    });
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-only-model',
+    });
+    const stream = streamFn(model, imageToolContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }>; stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+
+    expect(message.stopReason).toBe('stop');
+    expect(message.content).toEqual([{ type: 'text', text: 'degraded ok' }]);
+    expect(proxy.received).toHaveLength(2);
+    expect(proxy.received[1]?.body).not.toContain('image_url');
+  });
+});

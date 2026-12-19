@@ -1,8 +1,13 @@
+import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { DockerEngine } from '../src/docker.js';
-import { createSelfhostBrowserProvider, type SelfhostBrowserProvider } from '../src/browser-provider.js';
+import {
+  createSelfhostBrowserProvider,
+  isMetadataLinkLocal,
+  type SelfhostBrowserProvider,
+} from '../src/browser-provider.js';
 import { browserImage, probeBrowserDocker } from './support/docker.js';
 
 /**
@@ -32,8 +37,19 @@ let loginUrl = '';
 let offsiteRedirectUrl = '';
 let sameOriginRedirectUrl = '';
 let provider: SelfhostBrowserProvider | undefined;
+/** Separate provider for the local-access policy tests (no LAN exemption, mutable decisions). */
+let localProvider: SelfhostBrowserProvider | undefined;
+/** Cloud-mode provider: every local/private target is hard-blocked without a prompt. */
+let cloudProvider: SelfhostBrowserProvider | undefined;
+let localDecision: 'allow_once' | 'allow_remember' | 'deny' = 'deny';
+const localRequests: Array<{ origin: string; host: string; port: number; protocol: string; url: string }> = [];
+const rememberCalls: string[] = [];
+const rememberedOrigins = new Set<string>();
+let cloudRequests = 0;
 /** Every path the test server actually answered, so "never issued" is observable. */
 const servedPaths: string[] = [];
+/** Host headers observed per path, proving a local relay keeps the page's original Host. */
+const servedHosts: Record<string, string[]> = {};
 
 /**
  * The host's own LAN address.
@@ -58,6 +74,8 @@ beforeAll(async () => {
   server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     servedPaths.push(url.pathname);
+    const hostHeader = String(req.headers.host ?? '');
+    (servedHosts[url.pathname] ??= []).push(hostHeader);
     if (url.pathname === '/offsite') {
       // A hop to a host that is neither allowlisted nor internal-looking: only a check made
       // *before* the request goes out can stop it.
@@ -119,10 +137,63 @@ beforeAll(async () => {
     },
   });
   await provider.reapOrphans();
+
+  localProvider = createSelfhostBrowserProvider({
+    docker: engine,
+    image: IMAGE,
+    signingSecret: 'contract-root-secret',
+    maxConcurrency: 2,
+    extraAllowedInternalHosts: [testHost],
+    reaperIntervalMs: 500,
+    resolveHost: async (host) => {
+      if (host === testHost) return [{ address: '192.168.215.254', family: 4 }];
+      if (host === 'evil.local') return [{ address: '169.254.169.254', family: 4 }];
+      if (host === 'mapped-metadata.local') return [{ address: '::ffff:169.254.169.254', family: 6 }];
+      if (host === 'mapped-private.local') return [{ address: '::ffff:192.168.1.5', family: 6 }];
+      return [{ address: '93.184.216.34', family: 4 }];
+    },
+    localNetworkMode: 'selfhost',
+    blockedLocalPorts: [54321],
+    hostInterfaceIps: lanAddress === undefined ? [] : [lanAddress],
+    requestLocalAccess: async (request) => {
+      localRequests.push({
+        origin: request.origin,
+        host: request.host,
+        port: request.port,
+        protocol: request.protocol,
+        url: request.url,
+      });
+      return localDecision;
+    },
+    rememberLocalAccess: async ({ origin }) => {
+      rememberCalls.push(origin);
+      rememberedOrigins.add(origin);
+    },
+    hasLocalAccessGrant: async ({ origin }) => rememberedOrigins.has(origin),
+  });
+  await localProvider.reapOrphans();
+
+  cloudProvider = createSelfhostBrowserProvider({
+    docker: engine,
+    image: IMAGE,
+    signingSecret: 'contract-root-secret',
+    maxConcurrency: 2,
+    extraAllowedInternalHosts: [testHost],
+    reaperIntervalMs: 500,
+    resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
+    localNetworkMode: 'cloud',
+    requestLocalAccess: async () => {
+      cloudRequests += 1;
+      return 'allow_once';
+    },
+  });
+  await cloudProvider.reapOrphans();
 });
 
 afterAll(async () => {
   if (provider !== undefined) await provider.dispose();
+  if (localProvider !== undefined) await localProvider.dispose();
+  if (cloudProvider !== undefined) await cloudProvider.dispose();
   if (server !== undefined) await new Promise<void>((resolve) => server?.close(() => resolve()));
 });
 
@@ -269,11 +340,29 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
     }
   });
 
-  it('relaxes the document allowlist for human_login but not for automation', async () => {
+  it('opens public browsing by default while an explicit scope still binds every mode', async () => {
     const providerRef = makeProvider();
-    // Same allowlist for both; only the mode differs. A real SSO hop leaves the site's own
-    // domains, and the operator is the one driving, so human_login must be able to follow it
-    // while protocol + SSRF still apply.
+    // Public-open: an empty allowlist lets both automation and human_login reach a public
+    // host, so an OAuth/SSO hop no longer needs a special-case relaxation. An explicit
+    // scope (`allowedDomains` non-empty) binds every mode, and protocol + SSRF still apply.
+    const publicOpen = await providerRef.createSession({
+      workspaceId: 'ws-mode',
+      ownerActorId: 'actor-mode',
+      mode: 'automation',
+      allowedDomains: [],
+      maxDurationSec: 120,
+      idleTimeoutSec: 120,
+    });
+    try {
+      const landed = await providerRef.goto(
+        publicOpen.sessionId,
+        `http://${testHost}:${String(port)}/login`,
+      );
+      expect(landed.url).toContain('/login');
+    } finally {
+      await providerRef.releaseSession(publicOpen.sessionId, 'ssrf-test');
+    }
+
     const automation = await providerRef.createSession({
       workspaceId: 'ws-mode',
       ownerActorId: 'actor-mode',
@@ -294,12 +383,10 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
       await expect(
         providerRef.goto(automation.sessionId, `http://${testHost}:${String(port)}/login`),
       ).rejects.toThrow(/domain_not_allowed/);
-      const landed = await providerRef.goto(
-        humanLogin.sessionId,
-        `http://${testHost}:${String(port)}/login`,
-      );
-      expect(landed.url).toContain('/login');
-      // Even in human_login, the metadata address stays blocked.
+      await expect(
+        providerRef.goto(humanLogin.sessionId, `http://${testHost}:${String(port)}/login`),
+      ).rejects.toThrow(/domain_not_allowed/);
+      // Even in human_login, the metadata address stays hard-blocked.
       await expect(
         providerRef.goto(humanLogin.sessionId, 'http://169.254.169.254/latest/meta-data/'),
       ).rejects.toThrow(/blocked_host/);
@@ -364,4 +451,322 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
       await isolated.dispose();
     }
   }, 90_000);
+});
+
+describe.skipIf(!available)(`browser local-network access (${reason === '' ? 'docker + browser image' : reason})`, () => {
+  async function openLocalSession(providerRef: SelfhostBrowserProvider): Promise<string> {
+    const handle = await providerRef.createSession({
+      workspaceId: 'ws-local',
+      ownerActorId: 'actor-local',
+      mode: 'automation',
+      allowedDomains: [],
+      maxDurationSec: 120,
+      idleTimeoutSec: 120,
+    });
+    return handle.sessionId;
+  }
+
+  it('grants localhost through the in-container relay and keeps the original origin and Host', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    servedHosts['/local-origin'] = [];
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      const target = `http://localhost:${String(port)}/local-origin`;
+      const landed = await localProvider.goto(sessionId, target);
+      expect(landed.url).toBe(target);
+      expect(localRequests.map((entry) => entry.origin)).toEqual([`http://localhost:${String(port)}`]);
+
+      const page = await localProvider.pageFor(sessionId);
+      if (page === null) throw new Error('no page');
+      const location = await page.evaluate(() => {
+        const g = globalThis as unknown as { location: { origin: string; host: string } };
+        return { origin: g.location.origin, host: g.location.host };
+      });
+      expect(location.origin).toBe(`http://localhost:${String(port)}`);
+      expect(location.host).toBe(`localhost:${String(port)}`);
+
+      // sessionStorage is origin-scoped: if the URL had been rewritten to host.docker.internal
+      // the value would be gone after the second navigation.
+      await page.evaluate(() => {
+        const g = globalThis as unknown as { sessionStorage: { setItem(k: string, v: string): void } };
+        g.sessionStorage.setItem('relay-probe', 'kept');
+      });
+      await localProvider.goto(sessionId, `http://localhost:${String(port)}/local-origin?again=1`);
+      const probe = await page.evaluate(() => {
+        const g = globalThis as unknown as { sessionStorage: { getItem(k: string): string | null } };
+        return g.sessionStorage.getItem('relay-probe');
+      });
+      expect(probe).toBe('kept');
+      // The host server saw the page's original Host header, not the relay target.
+      expect(servedHosts['/local-origin']?.at(-1)).toBe(`localhost:${String(port)}`);
+
+      // The IPv6 loopback alias is granted as its own origin and relayed too.
+      const v6Target = `http://[::1]:${String(port)}/local-origin`;
+      const v6Landed = await localProvider.goto(sessionId, v6Target);
+      expect(v6Landed.url).toBe(v6Target);
+      expect(localRequests.map((entry) => entry.origin)).toContain(`http://[::1]:${String(port)}`);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('remembers an allowed local origin and reuses the persisted grant in a new session', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    const origin = `http://127.0.0.1:${String(port)}`;
+    localDecision = 'allow_remember';
+    localRequests.length = 0;
+    rememberCalls.length = 0;
+    const first = await openLocalSession(localProvider);
+    try {
+      await localProvider.goto(first, `${origin}/local-origin`);
+      expect(rememberCalls).toContain(origin);
+      expect(localRequests).toHaveLength(1);
+    } finally {
+      await localProvider.releaseSession(first, 'local-test');
+    }
+
+    // A brand-new session has no in-memory grant; only the persisted grant can let it through.
+    localDecision = 'deny';
+    localRequests.length = 0;
+    const second = await openLocalSession(localProvider);
+    try {
+      const landed = await localProvider.goto(second, `${origin}/local-origin`);
+      expect(landed.url).toBe(`${origin}/local-origin`);
+      expect(localRequests).toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(second, 'local-test');
+    }
+  }, 60_000);
+
+  it('refuses a local origin when the operator denies it, with a Chinese explanation', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'deny';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      const target = `http://localhost:${String(port)}/local-origin`;
+      let message = '';
+      try {
+        await localProvider.goto(sessionId, target);
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toContain('local_access_denied');
+      expect(message).toContain('拒绝');
+      expect(localRequests).toHaveLength(1);
+      const page = await localProvider.pageFor(sessionId);
+      expect(page?.url() ?? '').not.toContain(`localhost:${String(port)}/local-origin`);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('hard-blocks infrastructure ports and cloud-mode local targets without prompting', async () => {
+    if (localProvider === undefined || cloudProvider === undefined) throw new Error('provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    cloudRequests = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      for (const url of [
+        'http://localhost:9222/json/version',
+        'http://127.0.0.1:9223/json/version',
+        'http://localhost:54321/',
+        'http://192.168.1.10:9222/json',
+        'http://169.254.169.254/latest/meta-data/',
+      ]) {
+        await expect(localProvider.goto(sessionId, url), url).rejects.toThrow(/blocked_host/);
+      }
+      expect(localRequests, 'a hard block must never reach the operator').toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+
+    const cloudSession = await openLocalSession(cloudProvider);
+    try {
+      await expect(
+        cloudProvider.goto(cloudSession, `http://localhost:${String(port)}/local-origin`),
+      ).rejects.toThrow(/blocked_host/);
+      expect(cloudRequests, 'cloud mode never offers a local-access prompt').toBe(0);
+    } finally {
+      await cloudProvider.releaseSession(cloudSession, 'local-test');
+    }
+  }, 60_000);
+
+  it('hard-blocks an IPv4-mapped metadata address (dotted ::ffff:) before prompting', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      await expect(
+        localProvider.goto(sessionId, 'http://mapped-metadata.local/latest'),
+      ).rejects.toThrow(/blocked_host/);
+      expect(localRequests, 'mapped metadata must be hard-blocked before any prompt').toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('hard-blocks an IPv4-mapped private address before prompting', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      await expect(
+        localProvider.goto(sessionId, 'http://mapped-private.local/latest'),
+      ).rejects.toThrow(/blocked_host/);
+      expect(localRequests, 'mapped private space must be hard-blocked before any prompt').toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('hard-blocks a .local host resolving to the cloud metadata range before prompting', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      await expect(localProvider.goto(sessionId, 'http://evil.local/latest')).rejects.toThrow(
+        /blocked_host/,
+      );
+      expect(localRequests, 'metadata resolution must be hard-blocked before any prompt').toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('hard-blocks an infrastructure port on a LAN / host-interface IP without prompting', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    if (lanAddress === undefined) return;
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      await expect(
+        localProvider.goto(sessionId, `http://${lanAddress}:54321/`),
+      ).rejects.toThrow(/blocked_host/);
+      expect(localRequests).toHaveLength(0);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('answers concurrent local-relay setups for the same port idempotently (no 409)', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      const handle = await localProvider.getSession(sessionId);
+      if (handle === null) throw new Error('no live session');
+      // Hit the in-container relay endpoint twice concurrently with the session's CDP token,
+      // exactly like two overlapping navigations would: both must get 200, never a 409.
+      const script = [
+        'const token = process.env.BROWSER_CDP_TOKEN;',
+        "const post = () => fetch('http://127.0.0.1:9223/local-relay', {",
+        "  method: 'POST',",
+        "  headers: { 'x-secondloop-cdp-token': token, 'content-type': 'application/json' },",
+        "  body: JSON.stringify({ listenPort: 34567, targetHost: 'host.docker.internal', targetPort: 34567 }),",
+        "}).then(async (r) => ({ status: r.status, body: await r.json() }));",
+        'Promise.all([post(), post()]).then((results) => {',
+        '  console.log(JSON.stringify(results));',
+        '  process.exit(0);',
+        '});',
+      ].join('\n');
+      const output = execFileSync(
+        'docker',
+        ['exec', handle.providerSessionRef, 'node', '-e', script],
+        { encoding: 'utf8', timeout: 30_000 },
+      );
+      const results = JSON.parse(output.trim()) as Array<{
+        status: number;
+        body: { ok?: boolean; existing?: boolean };
+      }>;
+      expect(results.map((entry) => entry.status)).toEqual([200, 200]);
+      expect(results.every((entry) => entry.body.ok === true)).toBe(true);
+      expect(results.some((entry) => entry.body.existing === true)).toBe(true);
+
+      // A repeat request for the same target after the relay exists is also idempotent.
+      const repeatScript = script.replace('Promise.all([post(), post()])', 'Promise.all([post()])');
+      const repeatOutput = execFileSync(
+        'docker',
+        ['exec', handle.providerSessionRef, 'node', '-e', repeatScript],
+        { encoding: 'utf8', timeout: 30_000 },
+      );
+      const repeat = JSON.parse(repeatOutput.trim()) as Array<{
+        status: number;
+        body: { ok?: boolean; existing?: boolean };
+      }>;
+      expect(repeat[0]?.status).toBe(200);
+      expect(repeat[0]?.body.existing).toBe(true);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+
+  it('reaches a LAN private address directly after a grant without a relay', async () => {
+    if (localProvider === undefined) throw new Error('local provider missing');
+    if (lanAddress === undefined) {
+      console.warn('skipping LAN access check: no non-internal IPv4 interface');
+      return;
+    }
+    localDecision = 'allow_once';
+    localRequests.length = 0;
+    const sessionId = await openLocalSession(localProvider);
+    try {
+      const target = `http://${lanAddress}:${String(port)}/local-origin`;
+      const landed = await localProvider.goto(sessionId, target);
+      expect(landed.url).toBe(target);
+      expect(localRequests.map((entry) => entry.origin)).toEqual([`http://${lanAddress}:${String(port)}`]);
+    } finally {
+      await localProvider.releaseSession(sessionId, 'local-test');
+    }
+  }, 60_000);
+});
+
+
+describe('isMetadataLinkLocal', () => {
+  it('detects the cloud metadata address in every spelling', () => {
+    for (const address of [
+      '169.254.169.254',
+      '[::ffff:169.254.169.254]',
+      '::ffff:169.254.169.254',
+      '::ffff:a9fe:a9fe',
+      '::a9fe:a9fe',
+      'fd00:ec2::254',
+    ]) {
+      expect(isMetadataLinkLocal(address), address).toBe(true);
+    }
+  });
+
+  it('blocks IPv4-mapped private/loopback space', () => {
+    for (const address of [
+      '::ffff:127.0.0.1',
+      '::ffff:10.0.0.7',
+      '::ffff:172.16.4.4',
+      '::ffff:192.168.1.5',
+      '::ffff:100.64.0.1',
+      '::ffff:0.0.0.0',
+    ]) {
+      expect(isMetadataLinkLocal(address), address).toBe(true);
+    }
+  });
+
+  it('leaves public addresses and unmapped private IPv4 literals grantable', () => {
+    for (const address of [
+      '93.184.216.34',
+      '::ffff:93.184.216.34',
+      '2606:2800:220:1:248:1893:25c8:1946',
+      '192.168.1.5',
+      '127.0.0.1',
+      '10.0.0.7',
+    ]) {
+      expect(isMetadataLinkLocal(address), address).toBe(false);
+    }
+  });
 });

@@ -14,11 +14,29 @@ export const OVERVIEW_MAX_ZOOM = 0.4;
 /** At or above this zoom a single card is the subject. */
 export const DETAIL_MIN_ZOOM = 1.5;
 
-export function lodForZoom(zoom: number): LodTier {
-  if (!Number.isFinite(zoom)) {
-    throw new RangeError(`zoom must be a finite number, received ${String(zoom)}`);
-  }
-  if (zoom < OVERVIEW_MAX_ZOOM) return 'overview';
-  if (zoom < DETAIL_MIN_ZOOM) return 'standard';
+/** The zoom range the canvas is allowed to hold. Mirrors React Flow's min/max zoom. */
+export const MIN_CANVAS_ZOOM = 0.1;
+export const MAX_CANVAS_ZOOM = 2.5;
+
+/** Where a non-finite zoom lands. One-to-one keeps the card in its normal working tier. */
+export const DEFAULT_CANVAS_ZOOM = 1;
+
+/**
+ * Coerce whatever the viewport store reports into a usable zoom.
+ *
+ * During a fit the store can briefly expose `NaN` (a zero-size container divided against a
+ * zero-size node bbox). Rendering must never throw on that: a transient bad frame is a
+ * reason to draw the normal tier, not to unmount the whole workbench. Finite values outside
+ * the canvas range are clamped; non-finite values fall back to the default.
+ */
+export function safeZoom(zoom: number | undefined | null): number {
+  if (typeof zoom !== 'number' || !Number.isFinite(zoom)) return DEFAULT_CANVAS_ZOOM;
+  return Math.min(MAX_CANVAS_ZOOM, Math.max(MIN_CANVAS_ZOOM, zoom));
+}
+
+export function lodForZoom(zoom: number | undefined | null): LodTier {
+  const value = safeZoom(zoom);
+  if (value < OVERVIEW_MAX_ZOOM) return 'overview';
+  if (value < DETAIL_MIN_ZOOM) return 'standard';
   return 'detail';
 }

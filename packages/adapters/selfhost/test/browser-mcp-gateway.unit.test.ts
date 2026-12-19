@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  BrowserCheckpoint,
   BrowserPageSnapshot,
   BrowserProviderPort,
   BrowserSessionHandle,
   BrowserSessionStatus,
+  SerializedBrowserState,
 } from '@secondloop/core';
 import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
+import type { LocalAccessDecision, LocalAccessRequest } from '../src/browser-local-access.js';
+import { classifyBrowserTarget } from '../src/browser-local-access.js';
+import { filterBrowserStateForScope } from '../src/browser-provider.js';
 
 /**
  * Gateway behaviour that needs no browser container: output redaction, transport methods and
@@ -137,7 +142,10 @@ function callTool(
 }
 
 interface ToolResponse {
-  result?: { content?: Array<{ type: string; text?: string }>; isError?: boolean };
+  result?: {
+    content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+    isError?: boolean;
+  };
 }
 
 async function toolText(response: Response): Promise<{ text: string; isError: boolean }> {
@@ -159,8 +167,14 @@ describe('browser MCP gateway output redaction', () => {
       allowedDomains: ['example.com'],
     });
 
-    const { text, isError } = await toolText(await callTool(gateway, token, 'browser_snapshot'));
-    expect(isError).toBe(false);
+    const response = await callTool(gateway, token, 'browser_snapshot');
+    const body = (await response.json()) as ToolResponse;
+    const blocks = body.result?.content ?? [];
+    const text = blocks.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('\n');
+    const image = blocks.find((block) => block.type === 'image') as
+      | { type: 'image'; data?: string; mimeType?: string }
+      | undefined;
+    expect(body.result?.isError === true).toBe(false);
     expect(text).not.toContain('bearer-token-value');
     expect(text).not.toContain('cookie-session-value');
     expect(text).not.toContain('json-token-value');
@@ -168,8 +182,11 @@ describe('browser MCP gateway output redaction', () => {
     expect(text).not.toContain('payload.signature');
     expect(text).not.toContain('element-name-token');
     expect(text).toContain('[redacted]');
-    // The binary field is not text and must survive intact.
-    expect(text).toContain('"screenshotBase64":"QUJDREVGRw=="');
+    // A screenshot travels as a native MCP image block (never base64 inside the text JSON).
+    expect(text).not.toContain('screenshotBase64');
+    expect(text).not.toContain('QUJDREVGRw==');
+    expect(image?.mimeType).toBe('image/jpeg');
+    expect(image?.data).toBe('QUJDREVGRw==');
   });
 
   it('redacts a string result too', async () => {
@@ -274,10 +291,14 @@ describe('browser MCP gateway failure handling', () => {
 
   it('parks the session as awaiting_human_login for the wait window and restores active', async () => {
     const calls = newCalls();
+    const resolved: unknown[] = [];
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(calls),
       signingSecret: SECRET,
       humanLoginWaitMs: 30,
+      onCheckpointResolved: (...args) => {
+        resolved.push(args);
+      },
     });
     const { token } = gateway.issueToken({
       actorId: 'actor-1',
@@ -293,6 +314,8 @@ describe('browser MCP gateway failure handling', () => {
     expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
     // Path B releases the container when nobody logs in.
     expect(calls.released).toContain('sess-unit');
+    // Login pauses keep the suspended semantics and never emit checkpoint_resolved.
+    expect(resolved).toEqual([]);
   });
 
   it('releases a job session by its token identity', async () => {
@@ -430,8 +453,13 @@ describe('browser MCP gateway tool events', () => {
   it('summarises an extract in Chinese', async () => {
     const { gateway, events } = captureGateway();
     await callTool(gateway, newToken(gateway), 'browser_extract', { mode: 'table_json' });
-    expect(events[0]?.['detail']).toBe('提取（table_json）');
+    expect(events[0]?.['detail']).toBe('提取表格数据');
     expect(JSON.stringify(events)).not.toContain('mode:');
+    expect(JSON.stringify(events)).not.toContain('table_json');
+    await callTool(gateway, newToken(gateway), 'browser_extract', { mode: 'links' });
+    expect(events[2]?.['detail']).toBe('提取页面链接');
+    await callTool(gateway, newToken(gateway), 'browser_extract', { mode: 'markdown' });
+    expect(events[4]?.['detail']).toBe('提取网页内容');
   });
 
   it('emits a start before a login wait and an end after it settles', async () => {
@@ -497,5 +525,922 @@ describe('browser MCP gateway tool events', () => {
 
     const { isError } = await toolText(await callTool(gateway, newToken(gateway), 'browser_snapshot'));
     expect(isError).toBe(false);
+  });
+});
+
+/**
+ * Issue #20: the gateway's unified pause channel, high-risk action safety net, screenshot
+ * image blocks, new semantic tools and lazy site-session injection. These use a fake provider
+ * so they run without Docker; the container-backed behaviour lives in the contract suite.
+ */
+describe('browser MCP gateway unified interruptions', () => {
+  interface RichCalls {
+    statuses: Array<{ sessionId: string; status: BrowserSessionStatus }>;
+    released: string[];
+    created: number;
+    clicks: number;
+    localHandler?: (request: LocalAccessRequest) => Promise<LocalAccessDecision>;
+  }
+
+  function richCalls(): RichCalls {
+    return { statuses: [], released: [], created: 0, clicks: 0 };
+  }
+
+  function richProvider(calls: RichCalls): BrowserProviderPort {
+    const base = fakeProvider(calls);
+    return Object.assign(base, {
+      setLocalAccessHandler(handler: (request: LocalAccessRequest) => Promise<LocalAccessDecision>) {
+        calls.localHandler = handler;
+      },
+      async click() {
+        calls.clicks += 1;
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async describeTarget() {
+        return { summary: '发布', text: '发布', tag: 'button' };
+      },
+      async currentUrl() {
+        return 'https://example.com/account';
+      },
+      async scroll() {
+        return {
+          url: 'https://example.com/account',
+          title: 'Account',
+          scrollY: 400,
+          scrollHeight: 2000,
+          viewportHeight: 800,
+        };
+      },
+      async pressKey() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async waitFor() {
+        return { url: 'https://example.com/account', title: 'Account', ok: true, waitedMs: 5 };
+      },
+      async back() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async forward() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async hover() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async select() {
+        return { url: 'https://example.com/account', title: 'Account', selected: ['red'] };
+      },
+      async tabs() {
+        return [{ tabId: 't1', url: 'https://example.com/account', title: 'Account', active: true }];
+      },
+      async switchTab() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async screenshot() {
+        return {
+          metadata: {
+            url: 'https://example.com/account',
+            title: 'Account',
+            viewport: { width: 1280, height: 800 },
+            scroll: { x: 0, y: 0 },
+            fullPage: false,
+            mimeType: 'image/jpeg',
+          },
+          base64: 'RAW-SCREENSHOT-BYTES',
+        };
+      },
+    });
+  }
+
+  function newToken(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: [],
+    }).token;
+  }
+
+  it('routes a provider local-access request through the unified channel and resolves allow_once', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/' });
+    expect(typeof calls.localHandler).toBe('function');
+
+    const decision = calls.localHandler!({
+      sessionId: 'sess-unit',
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      url: 'http://localhost:3000/page',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({
+      checkpointKind: 'local_network_access',
+      browserSessionId: 'sess-unit',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+    });
+    const checkpointId = checkpoints[0]?.checkpointId;
+    expect(typeof checkpointId).toBe('string');
+    expect(gateway.resolveInterruption('sess-unit', checkpointId, 'allow_once')).toBe(true);
+    await expect(decision).resolves.toBe('allow_once');
+    // A resolved interruption restores the session to active.
+    expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
+  });
+
+  it('denies local access on timeout without destroying the session or publishing a suspended checkpoint', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 30,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
+        resolved.push({ checkpointId, kind: checkpointKind, decision });
+      },
+    });
+    const token = newToken(gateway);
+    await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/' });
+    const decision = await calls.localHandler!({
+      sessionId: 'sess-unit',
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      url: 'http://localhost:3000/page',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+    });
+    expect(decision).toBe('deny');
+    // No suspended re-publish: the checkpoint was answered by the timeout itself.
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({ checkpointKind: 'local_network_access' });
+    expect(calls.released).not.toContain('sess-unit');
+    // The session was parked and restored, never torn down.
+    expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
+    // The control plane is told the pause resolved as a deny, so the badge/card can clear.
+    expect(resolved).toEqual([
+      { checkpointId: checkpoints[0]?.checkpointId, kind: 'local_network_access', decision: 'deny' },
+    ]);
+  });
+
+  it('cancels a local-access wait on abort without suspending or releasing the session', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 60_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
+        resolved.push({ checkpointId, kind: checkpointKind, decision });
+      },
+    });
+    const token = newToken(gateway);
+    await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/' });
+    const controller = new AbortController();
+    const decision = calls.localHandler!({
+      sessionId: 'sess-unit',
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      url: 'http://localhost:3000/page',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    controller.abort();
+    await expect(decision).resolves.toBe('deny');
+    expect(checkpoints).toHaveLength(1);
+    expect(calls.released).not.toContain('sess-unit');
+    // The pending checkpoint was removed, so a late decision finds nothing.
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'allow_once')).toBe(false);
+    expect(resolved).toEqual([
+      { checkpointId: checkpoints[0]?.checkpointId, kind: 'local_network_access', decision: 'deny' },
+    ]);
+  });
+
+  it('cancels a sensitive_action wait on timeout without destroying the session', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 30,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
+        resolved.push({ checkpointId, kind: checkpointKind, decision });
+      },
+    });
+    const token = newToken(gateway);
+    const result = await toolText(
+      await callTool(gateway, token, 'request_sensitive_action', {
+        reason: '准备支付',
+        action: '点击「确认支付」',
+      }),
+    );
+    expect(result.text).toContain('denied');
+    expect(checkpoints).toHaveLength(1);
+    expect(calls.released).not.toContain('sess-unit');
+    expect(resolved).toEqual([
+      { checkpointId: checkpoints[0]?.checkpointId, kind: 'sensitive_action', decision: 'cancel' },
+    ]);
+  });
+
+  it('keeps concurrent interruptions of different kinds apart and resolves each by id/kind', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+
+    const loginPending = callTool(gateway, token, 'request_human_login', { reason: '需要登录' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints[0]).toMatchObject({ checkpointKind: 'browser_login', reason: '需要登录' });
+
+    const localPending = calls.localHandler!({
+      sessionId: 'sess-unit',
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      url: 'http://localhost:3000/page',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(2);
+    expect(checkpoints[1]).toMatchObject({ checkpointKind: 'local_network_access' });
+    // Different checkpoint ids: the two pauses do not collide.
+    expect(checkpoints[0]?.checkpointId).not.toBe(checkpoints[1]?.checkpointId);
+
+    expect(gateway.resolveInterruption('sess-unit', 'local_network_access', 'deny')).toBe(true);
+    await expect(localPending).resolves.toBe('deny');
+    // The login pause is still pending and resolves by its checkpoint id.
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'resumed', { currentUrl: 'https://example.com/after' })).toBe(true);
+    const loginResult = await toolText(await loginPending);
+    expect(loginResult.text).toContain('resumed');
+    expect(loginResult.text).toContain('https://example.com/after');
+    // An unknown checkpoint id resolves nothing.
+    expect(gateway.resolveInterruption('sess-unit', 'missing-id', 'resumed')).toBe(false);
+  });
+
+  it('pauses a keyword click for sensitive_action confirmation and cancels without clicking', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'browser_click', { selector: '#publish' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({
+      checkpointKind: 'sensitive_action',
+      elementSummary: '发布',
+      targetSite: 'example.com',
+    });
+    expect(calls.clicks).toBe(0);
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.text).toContain('denied');
+    expect(calls.clicks).toBe(0);
+  });
+
+  it('approves a keyword click once resolved and proceeds with the click', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'browser_click', { selector: '#publish' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'approve')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.isError).toBe(false);
+    expect(calls.clicks).toBe(1);
+  });
+
+  it('pauses browser_fill(pressEnter) when the field hits a sensitive keyword', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'browser_fill', {
+      selector: '#message',
+      value: 'hello',
+      pressEnter: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({ checkpointKind: 'sensitive_action' });
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.text).toContain('denied');
+  });
+
+  it('does not re-prompt after an explicit request_sensitive_action approval', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const request = callTool(gateway, token, 'request_sensitive_action', {
+      reason: '准备发布内容',
+      action: '点击「发布」按钮',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints[0]).toMatchObject({
+      checkpointKind: 'sensitive_action',
+      action: '点击「发布」按钮',
+      intent: '准备发布内容',
+    });
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'approve')).toBe(true);
+    const approved = await toolText(await request);
+    expect(approved.text).toContain('approved');
+
+    // The following click on the same keyword must proceed without a second checkpoint.
+    const click = await toolText(await callTool(gateway, token, 'browser_click', { selector: '#publish' }));
+    expect(click.isError).toBe(false);
+    expect(checkpoints).toHaveLength(1);
+    expect(calls.clicks).toBe(1);
+  });
+
+  it('blocks a Playwright-only selector whose element description fails to resolve (P0-3)', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = Object.assign(richProvider(calls), {
+      async describeTarget() {
+        throw new Error('locator evaluation failed');
+      },
+    });
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'browser_click', { selector: 'text=立即支付' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({ checkpointKind: 'sensitive_action' });
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.text).toContain('denied');
+    expect(calls.clicks).toBe(0);
+  });
+
+  it('blocks a keyword selector even when the provider has no describeTarget capability', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = fakeProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'browser_click', { selector: 'button:has-text("删除")' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]).toMatchObject({ checkpointKind: 'sensitive_action' });
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    await pending;
+  });
+
+  it('returns denied from request_sensitive_action when the operator cancels', async () => {
+    const calls = richCalls();
+    const checkpoints: BrowserCheckpoint[] = [];
+    const provider = richProvider(calls);
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = newToken(gateway);
+    const pending = callTool(gateway, token, 'request_sensitive_action', {
+      reason: '准备支付',
+      action: '点击「确认支付」',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.text).toContain('denied');
+  });
+});
+
+describe('browser MCP gateway Issue #20 tools, image blocks and lazy site injection', () => {
+  interface ToolCalls {
+    statuses: Array<{ sessionId: string; status: BrowserSessionStatus }>;
+    released: string[];
+    created: number;
+    injected: string[];
+    injectedTargets: string[];
+  }
+
+  function toolCalls(): ToolCalls {
+    return { statuses: [], released: [], created: 0, injected: [], injectedTargets: [] };
+  }
+
+  function toolProvider(calls: ToolCalls): BrowserProviderPort {
+    const base = fakeProvider(calls);
+    return Object.assign(base, {
+      async injectState(
+        _sessionId: string,
+        state: SerializedBrowserState,
+        options?: { targetUrl?: string },
+      ) {
+        calls.injected.push(state.capturedAt);
+        calls.injectedTargets.push(options?.targetUrl ?? '');
+      },
+      async snapshot() {
+        return {
+          ...SNAPSHOT,
+          tabs: [{ tabId: 't1', url: 'https://example.com/account', title: 'Account', active: true }],
+          frames: [{ path: 'https://example.com/frame', url: 'https://example.com/frame', title: 'Frame', text: 'FRAME TEXT' }],
+        };
+      },
+      async scroll() {
+        return { url: 'https://example.com/account', title: 'Account', scrollY: 800, scrollHeight: 3000, viewportHeight: 800 };
+      },
+      async pressKey() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async waitFor() {
+        return { url: 'https://example.com/account', title: 'Account', ok: true, waitedMs: 12 };
+      },
+      async back() {
+        return { url: 'https://example.com/prev', title: 'Prev' };
+      },
+      async forward() {
+        return { url: 'https://example.com/next', title: 'Next' };
+      },
+      async hover() {
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+      async select() {
+        return { url: 'https://example.com/account', title: 'Account', selected: ['blue'] };
+      },
+      async tabs() {
+        return [
+          { tabId: 't1', url: 'https://example.com/account', title: 'Account', active: true },
+          { tabId: 't2', url: 'https://example.com/popup', title: 'Popup', active: false },
+        ];
+      },
+      async switchTab() {
+        return { url: 'https://example.com/popup', title: 'Popup' };
+      },
+      async screenshot() {
+        return {
+          metadata: {
+            url: 'https://example.com/account',
+            title: 'Account',
+            viewport: { width: 1280, height: 800 },
+            scroll: { x: 0, y: 120 },
+            fullPage: false,
+            mimeType: 'image/jpeg',
+          },
+          base64: 'RAW-SCREENSHOT-BYTES',
+        };
+      },
+      async click() {
+        return {
+          url: 'https://example.com/account',
+          title: 'Account',
+          newTab: { tabId: 't2', url: 'https://example.com/popup', title: 'Popup' },
+        };
+      },
+    });
+  }
+
+  function tokenFor(gateway: ReturnType<typeof createBrowserMcpGateway>, extra: Record<string, unknown> = {}): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: [],
+      ...extra,
+    }).token;
+  }
+
+  it('emits Chinese execution-log summaries for every new tool', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(toolCalls()),
+      signingSecret: SECRET,
+      humanLoginWaitMs: 20,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+    const token = tokenFor(gateway);
+    await callTool(gateway, token, 'browser_scroll', { direction: 'bottom' });
+    await callTool(gateway, token, 'browser_press_key', { key: 'Enter' });
+    await callTool(gateway, token, 'browser_wait', { mode: 'text', value: '完成' });
+    await callTool(gateway, token, 'browser_back');
+    await callTool(gateway, token, 'browser_forward');
+    await callTool(gateway, token, 'browser_hover', { ref: 'e3' });
+    await callTool(gateway, token, 'browser_select', { ref: 'e4', values: ['blue'] });
+    await callTool(gateway, token, 'browser_tabs');
+    await callTool(gateway, token, 'browser_switch_tab', { tabId: 't2' });
+    await callTool(gateway, token, 'browser_screenshot');
+    await callTool(gateway, token, 'request_sensitive_action', { reason: '准备发布', action: '点击「发布」' });
+    await callTool(gateway, token, 'browser_snapshot');
+    const details = events.filter((event) => event['phase'] === 'start').map((event) => event['detail']);
+    expect(details).toEqual([
+      '滚动到页面底部',
+      '按下按键 Enter',
+      '等待页面出现指定文本',
+      '后退到上一页',
+      '前进到下一页',
+      '悬停元素 e3',
+      '选择下拉选项 e4',
+      '查看标签页',
+      '切换标签页 t2',
+      '查看页面截图',
+      '请求确认高危操作：点击「发布」',
+      '读取页面快照',
+    ]);
+    expect(JSON.stringify(events)).not.toContain('RAW-SCREENSHOT-BYTES');
+  });
+
+  it('returns screenshot results as a native [text, image] block pair', async () => {
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(toolCalls()),
+      signingSecret: SECRET,
+    });
+    const token = tokenFor(gateway);
+    const response = await callTool(gateway, token, 'browser_screenshot', { fullPage: false });
+    const body = (await response.json()) as ToolResponse;
+    const blocks = body.result?.content ?? [];
+    expect(blocks.map((block) => block.type)).toEqual(['text', 'image']);
+    expect(blocks[0]?.text).toContain('"mimeType":"image/jpeg"');
+    expect(blocks[0]?.text).not.toContain('RAW-SCREENSHOT-BYTES');
+    expect(blocks[1]).toMatchObject({ type: 'image', data: 'RAW-SCREENSHOT-BYTES', mimeType: 'image/jpeg' });
+  });
+
+  it('reports a newly opened tab from browser_click with a Chinese notice', async () => {
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(toolCalls()),
+      signingSecret: SECRET,
+    });
+    const token = tokenFor(gateway);
+    const { text } = await toolText(await callTool(gateway, token, 'browser_click', { selector: '#open' }));
+    const payload = JSON.parse(text) as { newTab?: { tabId: string; url: string; title: string }; notice?: string };
+    expect(payload.newTab).toEqual({ tabId: 't2', url: 'https://example.com/popup', title: 'Popup' });
+    expect(payload.notice).toContain('新标签页');
+  });
+
+  it('lazily resolves and injects a site session once per domain for anonymous sessions', async () => {
+    const calls = toolCalls();
+    const resolvedFor: string[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(calls),
+      signingSecret: SECRET,
+      resolveSiteSession: async ({ registrableDomain }) => {
+        resolvedFor.push(registrableDomain);
+        if (registrableDomain !== 'example.com') return null;
+        return {
+          profileKey: 'auto.example.com',
+          state: {
+            schemaVersion: 1,
+            storageState: { cookies: [], origins: [] },
+            sessionStorageByOrigin: {},
+            capturedAt: 'injected-at',
+          },
+        };
+      },
+    });
+    const token = tokenFor(gateway);
+    await callTool(gateway, token, 'browser_goto', { url: 'https://www.example.com/a' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://shop.example.com/b' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://other.org/' });
+    expect(resolvedFor).toEqual(['example.com', 'other.org']);
+    expect(calls.injected).toEqual(['injected-at']);
+  });
+
+  it('fails the navigation loudly when the site-session resolver throws (no anonymous fallback)', async () => {
+    const calls = toolCalls();
+    let gotoCalls = 0;
+    const provider = Object.assign(toolProvider(calls), {
+      async goto() {
+        gotoCalls += 1;
+        return { url: 'https://www.example.com/a', title: 'Example' };
+      },
+    });
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      resolveSiteSession: async () => {
+        throw new Error('browser state failed its authentication tag');
+      },
+    });
+    const token = tokenFor(gateway);
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_goto', { url: 'https://www.example.com/a' }),
+    );
+    expect(isError).toBe(true);
+    expect(text).toContain('读取已记住的网站会话失败');
+    expect(text).toContain('authentication tag');
+    // The navigation never ran anonymously.
+    expect(gotoCalls).toBe(0);
+  });
+
+  it('skips lazy site resolution when the token is bound to an explicit profile', async () => {
+    const calls = toolCalls();
+    let resolverCalls = 0;
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(calls),
+      signingSecret: SECRET,
+      resolveSiteSession: async () => {
+        resolverCalls += 1;
+        return null;
+      },
+    });
+    const token = tokenFor(gateway, { profileKey: 'github' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://www.example.com/a' });
+    expect(resolverCalls).toBe(0);
+    expect(calls.injected).toEqual([]);
+  });
+
+  it('treats an implicit auto.<domain> claim as anonymous: no profile binding, per-domain lazy injection', async () => {
+    const calls = toolCalls();
+    const createParams: Array<Record<string, unknown>> = [];
+    let loadCalls = 0;
+    const base = toolProvider(calls);
+    const provider = Object.assign(base, {
+      async createSession(params: Record<string, unknown>) {
+        calls.created += 1;
+        createParams.push(params);
+        return handleFor(params as { workspaceId: string; ownerActorId: string });
+      },
+    });
+    const resolvedFor: string[] = [];
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10_000,
+      profileStore: {
+        listProfiles: async () => [],
+        getProfile: async () => null,
+        upsertProfile: async () => {
+          throw new Error('not used');
+        },
+        loadDecryptedState: async () => {
+          loadCalls += 1;
+          return null;
+        },
+        saveEncryptedState: async () => {
+          throw new Error('not used');
+        },
+        markStatus: async () => undefined,
+        deleteProfile: async () => undefined,
+      },
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      resolveSiteSession: async ({ registrableDomain, url }) => {
+        resolvedFor.push(registrableDomain);
+        return {
+          profileKey: `auto.${registrableDomain}`,
+          state: {
+            schemaVersion: 1,
+            storageState: { cookies: [], origins: [] },
+            sessionStorageByOrigin: {},
+            capturedAt: `${registrableDomain}:${url}`,
+          },
+        };
+      },
+    });
+    const token = tokenFor(gateway, { profileKey: 'auto.example.com' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://www.example.com/a' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://other.org/b' });
+    // An implicit auto.<domain> key never binds the context to a profile...
+    expect(loadCalls).toBe(0);
+    expect(createParams[0]?.['profileId']).toBeUndefined();
+    expect(createParams[0]?.['initialState']).toBeUndefined();
+    // ...instead every navigation target domain is resolved and injected independently.
+    expect(resolvedFor).toEqual(['example.com', 'other.org']);
+    expect(calls.injectedTargets).toEqual([
+      'https://www.example.com/a',
+      'https://other.org/b',
+    ]);
+    // A login checkpoint on the anonymous session carries no profileKey (server derives it
+    // from the current page's registrable domain, never auto.<A>).
+    const login = callTool(gateway, token, 'request_human_login', { reason: '需要登录' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints.at(-1)).toMatchObject({ checkpointKind: 'browser_login' });
+    expect((checkpoints.at(-1) as { profileKey?: string }).profileKey).toBeUndefined();
+    gateway.resolveInterruption('sess-unit', checkpoints.at(-1)?.checkpointId, 'resumed');
+    await login;
+  });
+
+  it('honours an explicit profileBinding flag even for a non-auto key', async () => {
+    const calls = toolCalls();
+    let resolverCalls = 0;
+    const gateway = createBrowserMcpGateway({
+      provider: toolProvider(calls),
+      signingSecret: SECRET,
+      resolveSiteSession: async () => {
+        resolverCalls += 1;
+        return null;
+      },
+    });
+    const token = tokenFor(gateway, { profileKey: 'github', profileBinding: 'implicit' });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://www.example.com/a' });
+    expect(resolverCalls).toBe(1);
+  });
+});
+
+/**
+ * P0-1/P0-2: serialized state scoping is the core of cross-site credential isolation.
+ */
+describe('browser state scoping (P0-1/P0-2)', () => {
+  function mixedState(): SerializedBrowserState {
+    return {
+      schemaVersion: 1,
+      storageState: {
+        cookies: [
+          { name: 'a_sid', value: 'a', domain: '.a.example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+          { name: 'b_sid', value: 'b', domain: 'b.other.org', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+          { name: 'other', value: 'c', domain: '.third.test', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+        ],
+        origins: [
+          {
+            origin: 'https://a.example.com',
+            localStorage: [{ name: 'a_ls', value: '1' }],
+            indexedDB: [{ name: 'a_db', version: 1, stores: [] }],
+          },
+          {
+            origin: 'https://b.other.org',
+            localStorage: [{ name: 'b_ls', value: '2' }],
+            indexedDB: [{ name: 'b_db', version: 1, stores: [] }],
+          },
+        ],
+      },
+      sessionStorageByOrigin: {
+        'https://a.example.com': { a_ss: '1' },
+        'https://b.other.org': { b_ss: '2' },
+      },
+      capturedAt: 'now',
+    };
+  }
+
+  it('keeps only the target site across cookies, localStorage, IndexedDB and sessionStorage', () => {
+    const filtered = filterBrowserStateForScope(mixedState(), {
+      targetUrl: 'https://www.b.other.org/login',
+    });
+    expect(filtered.storageState.cookies.map((cookie) => cookie['name'])).toEqual(['b_sid']);
+    expect(filtered.storageState.origins.map((origin) => origin.origin)).toEqual([
+      'https://b.other.org',
+    ]);
+    expect(filtered.storageState.origins[0]?.indexedDB).toHaveLength(1);
+    expect(filtered.sessionStorageByOrigin).toEqual({ 'https://b.other.org': { b_ss: '2' } });
+  });
+
+  it('keeps only allowedDomains when an explicit profile scope is given', () => {
+    const filtered = filterBrowserStateForScope(mixedState(), {
+      allowedDomains: ['a.example.com', '*.a.example.com'],
+      targetUrl: 'https://www.b.other.org/login',
+    });
+    expect(filtered.storageState.cookies.map((cookie) => cookie['name'])).toEqual(['a_sid']);
+    expect(filtered.storageState.origins.map((origin) => origin.origin)).toEqual([
+      'https://a.example.com',
+    ]);
+    expect(filtered.sessionStorageByOrigin).toEqual({ 'https://a.example.com': { a_ss: '1' } });
+  });
+
+  it('returns an empty state when no scope can be resolved (fail closed)', () => {
+    const filtered = filterBrowserStateForScope(mixedState(), { targetUrl: 'http://localhost:3000/' });
+    expect(filtered.storageState.cookies).toEqual([]);
+    expect(filtered.storageState.origins).toEqual([]);
+    expect(filtered.sessionStorageByOrigin).toEqual({});
+  });
+});
+
+/**
+ * P1-2: single classification helper behaviour against the new core contract.
+ */
+describe('browser target classification (P1-2)', () => {
+  it('does not hard-block a public host on an infrastructure port', () => {
+    expect(
+      classifyBrowserTarget({ url: 'https://example.com:3000/a', portBlacklist: [3000] }),
+    ).toBe('public');
+    expect(
+      classifyBrowserTarget({ url: 'https://shop.example.com:9222/a', portBlacklist: [9222] }),
+    ).toBe('public');
+  });
+
+  it('hard-blocks an infrastructure port on an internal or host-interface IP', () => {
+    expect(
+      classifyBrowserTarget({ url: 'http://192.168.1.5:3099/api', portBlacklist: [3099] }),
+    ).toBe('hard_block');
+    expect(
+      classifyBrowserTarget({
+        url: 'http://203.0.113.10:5432/',
+        portBlacklist: [5432],
+        hostInterfaceIps: ['203.0.113.10'],
+      }),
+    ).toBe('hard_block');
+    // A non-infrastructure port on the host's own interface IP is a grantable local target.
+    expect(
+      classifyBrowserTarget({
+        url: 'http://203.0.113.10:8080/',
+        portBlacklist: [5432],
+        hostInterfaceIps: ['203.0.113.10'],
+      }),
+    ).toBe('local_private');
+  });
+
+  it('promotes host-interface and local targets to hard_block in cloud mode', () => {
+    expect(
+      classifyBrowserTarget({
+        url: 'http://203.0.113.10:8080/',
+        mode: 'cloud',
+        hostInterfaceIps: ['203.0.113.10'],
+      }),
+    ).toBe('hard_block');
+    expect(classifyBrowserTarget({ url: 'http://localhost:3000/', mode: 'cloud' })).toBe('hard_block');
   });
 });

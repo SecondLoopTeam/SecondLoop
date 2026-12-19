@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ArtifactEnvelope, NodeExecutionContext, StepNode } from '@secondloop/core';
+import type {
+  ArtifactEnvelope,
+  BrowserProfileSummary,
+  NodeExecutionContext,
+  StepNode,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { deriveAllowedDomainsFromConfig, executeFastStep, startSandboxStep } from './executors.js';
 
@@ -115,17 +120,39 @@ function harness() {
 }
 
 describe('deriveAllowedDomainsFromConfig', () => {
-  it('derives the apex and wildcard subdomain from a www target URL', () => {
-    const domains = deriveAllowedDomainsFromConfig({ targetUrl: 'https://www.douyin.com/' });
-
-    expect(domains).toContain('douyin.com');
-    expect(domains).toContain('*.douyin.com');
-    // The exact host the operator typed must be allowed too, or the entry URL is still refused.
-    expect(domains).toContain('www.douyin.com');
+  it('returns no constraint when no explicit scope or allowedDomains is configured', () => {
+    // Public browsing is open by default; targetUrl alone no longer narrows navigation.
+    expect(deriveAllowedDomainsFromConfig({})).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'https://www.douyin.com/' })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ targetUrl: '   ' })).toEqual([]);
   });
 
-  it('allows only the exact host for a public IP literal', () => {
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'http://93.184.216.34/page' })).toEqual([
+  it('derives explicit scope entries, including a URL turned into host + apex + wildcard', () => {
+    expect(deriveAllowedDomainsFromConfig({ scope: ['douyin.com', '*.douyin.com'] })).toEqual([
+      'douyin.com',
+      '*.douyin.com',
+    ]);
+    expect(deriveAllowedDomainsFromConfig({ scope: 'example.com, *.example.com' })).toEqual([
+      'example.com',
+      '*.example.com',
+    ]);
+    expect(deriveAllowedDomainsFromConfig({ allowedDomains: ['example.com'] })).toEqual([
+      'example.com',
+    ]);
+    expect(deriveAllowedDomainsFromConfig({ scope: { allowedDomains: ['example.com'] } })).toEqual([
+      'example.com',
+    ]);
+    const fromUrl = deriveAllowedDomainsFromConfig({ scope: 'https://www.douyin.com/pricing' });
+    expect(fromUrl).toContain('douyin.com');
+    expect(fromUrl).toContain('*.douyin.com');
+    expect(fromUrl).toContain('www.douyin.com');
+  });
+
+  it('allows only the exact host for a public IP literal in scope', () => {
+    expect(deriveAllowedDomainsFromConfig({ scope: ['93.184.216.34'] })).toEqual([
+      '93.184.216.34',
+    ]);
+    expect(deriveAllowedDomainsFromConfig({ scope: ['http://93.184.216.34/page'] })).toEqual([
       '93.184.216.34',
     ]);
   });
@@ -137,51 +164,55 @@ describe('deriveAllowedDomainsFromConfig', () => {
     'http://[::1]/',
     'http://169.254.169.254/',
     'http://redis:6379/',
-  ])('refuses an internal or single-label host: %s', (targetUrl) => {
-    expect(deriveAllowedDomainsFromConfig({ targetUrl })).toEqual([]);
+    '*.localhost',
+    'localhost',
+  ])('refuses an internal or single-label host in scope: %s', (entry) => {
+    expect(deriveAllowedDomainsFromConfig({ scope: [entry] })).toEqual([]);
   });
 
-  it('ignores a non-http protocol', () => {
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'ftp://example.com/file' })).toEqual([]);
+  it('ignores a non-http protocol in scope', () => {
+    expect(deriveAllowedDomainsFromConfig({ scope: ['ftp://example.com/file'] })).toEqual([]);
   });
 
-  it('returns nothing when the target URL is missing, blank or unparseable', () => {
-    expect(deriveAllowedDomainsFromConfig({})).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: '   ' })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'not a url' })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 42 })).toEqual([]);
+  it('returns nothing for blank or unparseable scope entries', () => {
+    expect(deriveAllowedDomainsFromConfig({ scope: ['   '] })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ scope: ['not a url'] })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ scope: [42] })).toEqual([]);
+    expect(deriveAllowedDomainsFromConfig({ allowedDomains: 42 })).toEqual([]);
   });
 });
 
 /**
- * An anonymous (profile-less) web-researcher must be able to open its own entry URL.
+ * A browser step runs without any pre-bound account and browses the public web by default.
  *
- * Its configSchema declares `targetUrl` but no `allowedDomains`, so the allowlist used to be
- * empty and `matchesAllowedDomain(host, [])` refused even `https://www.douyin.com`. The token
- * must now carry domains derived from `targetUrl`.
+ * Its token carries no domain restriction unless the step explicitly configured a scope, and
+ * it never pins an implicit site session into claims.profileKey — the gateway/provider lazily
+ * injects the right site session per navigated registrable domain.
  */
-describe('startSandboxStep — anonymous browser allowlist', () => {
+describe('startSandboxStep — browser session matching and scope', () => {
   const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
-    baseSkillId: 'web-researcher',
+    baseSkillId: 'browser-agent',
     baseSkillVersion: '0.1.0',
     variantId: 'variant-1',
     inputs: [],
     outputs: [],
     skillMarkdown: [
       '---',
-      'name: web-researcher',
-      'description: research through the controlled browser',
+      'name: browser-agent',
+      'description: general autonomous browser agent',
       'allowedTools:',
       '  - browser_goto',
       '  - browser_snapshot',
       '---',
       '',
       '# Role',
-      'Research.',
+      'Browse.',
     ].join('\n'),
   };
 
-  function anonymousContext(): NodeExecutionContext {
+  function browserContext(
+    effectiveConfig: Record<string, unknown>,
+  ): NodeExecutionContext {
     const base = context();
     return {
       ...base,
@@ -189,15 +220,16 @@ describe('startSandboxStep — anonymous browser allowlist', () => {
         ...base.planned,
         node: {
           ...base.planned.node,
-          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+          skillRef: { skillId: 'browser-agent', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
         },
-        // No `browserProfileKey`, no `allowedDomains`; only the entry URL the skill reads.
-        effectiveConfig: { targetUrl: 'https://www.douyin.com/' },
+        effectiveConfig,
       },
     };
   }
 
-  it('derives the allowlist from targetUrl when no profile or domains are configured', async () => {
+  function browserHarness(
+    store: Partial<NonNullable<Dependencies['browserProfileStore']>> | undefined,
+  ) {
     const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
     const issueToken = vi.fn((_params: unknown) => ({
       token: 'browser-token',
@@ -214,16 +246,200 @@ describe('startSandboxStep — anonymous browser allowlist', () => {
       repository: { recordActiveJob: vi.fn(async () => {}) },
       llmGateway: { issueSandboxProxyToken: async () => 'token' },
       browserGateway: { issueToken },
-      browserProfileStore: { getProfile: async () => null },
+      ...(store === undefined ? {} : { browserProfileStore: store }),
     } as unknown as Dependencies;
+    return { deps, dispatchSkillJob, issueToken };
+  }
 
-    await startSandboxStep(deps, anonymousContext());
+  function issuedClaims(issueToken: ReturnType<typeof vi.fn>): {
+    allowedDomains: string[];
+    profileKey?: string;
+  } {
+    return issueToken.mock.calls[0]?.[0] as unknown as {
+      allowedDomains: string[];
+      profileKey?: string;
+    };
+  }
+
+  function browserProfile(
+    overrides: Partial<BrowserProfileSummary> &
+      Pick<BrowserProfileSummary, 'profileKey' | 'startUrl' | 'status'>,
+  ): BrowserProfileSummary {
+    return {
+      id: `id-${overrides.profileKey}`,
+      workspaceId: 'ws-1',
+      ownerActorId: 'operator',
+      displayName: overrides.profileKey,
+      allowedDomains: [],
+      stateVersion: 1,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      ...overrides,
+    };
+  }
+
+  it('issues an unrestricted public-open token when no scope or profile is configured', async () => {
+    const getProfile = vi.fn(async () => null);
+    const { deps, issueToken } = browserHarness({ getProfile });
+
+    await startSandboxStep(
+      deps,
+      browserContext({ targetUrl: 'https://www.douyin.com/' }),
+    );
 
     expect(issueToken).toHaveBeenCalledTimes(1);
-    const issued = issueToken.mock.calls[0]?.[0] as unknown as { allowedDomains: string[] };
-    expect(issued.allowedDomains).toContain('douyin.com');
-    expect(issued.allowedDomains).toContain('*.douyin.com');
-    expect(issued.allowedDomains).toContain('www.douyin.com');
+    const issued = issuedClaims(issueToken);
+    expect(issued.allowedDomains).toEqual([]);
+    expect(issued.profileKey).toBeUndefined();
+    // No explicit binding means the executor does not look up or pin a site session.
+    expect(getProfile).not.toHaveBeenCalled();
+  });
+
+  it('never writes an implicit auto.<domain> session into claims.profileKey', async () => {
+    const autoProfile = browserProfile({
+      profileKey: 'auto.douyin.com',
+      startUrl: 'https://www.douyin.com/',
+      status: 'active',
+      lastVerifiedAt: '2026-02-01T00:00:00.000Z',
+    });
+    const getProfile = vi.fn(async (_ws: string, _actor: string, key: string) =>
+      key === 'auto.douyin.com' ? autoProfile : null,
+    );
+    const { deps, issueToken } = browserHarness({
+      getProfile,
+      findActiveProfileForSite: async () => autoProfile,
+      listProfiles: async () => [autoProfile],
+    });
+
+    await startSandboxStep(
+      deps,
+      browserContext({ targetUrl: 'https://www.douyin.com/video/1' }),
+    );
+
+    // The gateway/provider injects the site session lazily per navigated domain instead.
+    expect(issuedClaims(issueToken).profileKey).toBeUndefined();
+    expect(getProfile).not.toHaveBeenCalled();
+  });
+
+  it('carries explicit scope constraints into the token', async () => {
+    const { deps, issueToken } = browserHarness({ getProfile: async () => null });
+
+    await startSandboxStep(
+      deps,
+      browserContext({
+        targetUrl: 'https://www.douyin.com/',
+        scope: ['douyin.com', '*.douyin.com'],
+      }),
+    );
+
+    expect(issuedClaims(issueToken).allowedDomains).toEqual(['douyin.com', '*.douyin.com']);
+  });
+
+  it('writes an explicit active unexpired profileKey into the token claims', async () => {
+    const explicit = browserProfile({
+      profileKey: 'douyin-explicit',
+      startUrl: 'https://www.douyin.com/',
+      status: 'active',
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const { deps, issueToken } = browserHarness({
+      getProfile: async (_ws: string, _actor: string, key: string) =>
+        key === 'douyin-explicit' ? explicit : null,
+    });
+
+    await startSandboxStep(
+      deps,
+      browserContext({
+        targetUrl: 'https://www.douyin.com/',
+        browserProfileKey: 'douyin-explicit',
+      }),
+    );
+
+    expect(issuedClaims(issueToken).profileKey).toBe('douyin-explicit');
+  });
+
+  it.each(['pending_login', 'expired', 'revoked'] as const)(
+    'ignores an explicit %s binding without blocking the run',
+    async (status) => {
+      const profile = browserProfile({
+        profileKey: 'bound-account',
+        startUrl: 'https://www.douyin.com/',
+        status,
+      });
+      const { deps, issueToken, dispatchSkillJob } = browserHarness({
+        getProfile: async (_ws: string, _actor: string, key: string) =>
+          key === 'bound-account' ? profile : null,
+      });
+
+      await startSandboxStep(
+        deps,
+        browserContext({
+          targetUrl: 'https://www.douyin.com/',
+          browserProfileKey: 'bound-account',
+        }),
+      );
+
+      expect(dispatchSkillJob).toHaveBeenCalledTimes(1);
+      expect(issueToken).toHaveBeenCalledTimes(1);
+      expect(issuedClaims(issueToken).profileKey).toBeUndefined();
+    },
+  );
+
+  it('ignores an explicit active profile that has expired', async () => {
+    const profile = browserProfile({
+      profileKey: 'bound-expired',
+      startUrl: 'https://www.douyin.com/',
+      status: 'active',
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+    const { deps, issueToken } = browserHarness({
+      getProfile: async (_ws: string, _actor: string, key: string) =>
+        key === 'bound-expired' ? profile : null,
+    });
+
+    await startSandboxStep(
+      deps,
+      browserContext({
+        targetUrl: 'https://www.douyin.com/',
+        browserProfileKey: 'bound-expired',
+      }),
+    );
+
+    expect(issuedClaims(issueToken).profileKey).toBeUndefined();
+  });
+
+  it('ignores a nonexistent explicit profileKey without blocking the run', async () => {
+    const getProfile = vi.fn(async () => null);
+    const { deps, issueToken, dispatchSkillJob } = browserHarness({ getProfile });
+
+    await startSandboxStep(
+      deps,
+      browserContext({
+        targetUrl: 'https://www.douyin.com/',
+        browserProfileKey: 'ghost-account',
+      }),
+    );
+
+    expect(dispatchSkillJob).toHaveBeenCalledTimes(1);
+    expect(issueToken).toHaveBeenCalledTimes(1);
+    expect(issuedClaims(issueToken).profileKey).toBeUndefined();
+    expect(getProfile).toHaveBeenCalledWith('ws-1', 'operator', 'ghost-account');
+  });
+
+  it('passes the complete effectiveConfig to the sandbox dispatch payload', async () => {
+    const { deps, dispatchSkillJob } = browserHarness({ getProfile: async () => null });
+    const effectiveConfig = {
+      targetUrl: 'https://www.douyin.com/',
+      objective: '抓取前 20 个视频点赞数',
+      maxPages: 8,
+      scope: ['douyin.com', '*.douyin.com'],
+    };
+
+    await startSandboxStep(deps, browserContext(effectiveConfig));
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      effectiveConfig?: Record<string, unknown>;
+    };
+    expect(payload.effectiveConfig).toEqual(effectiveConfig);
   });
 });
 

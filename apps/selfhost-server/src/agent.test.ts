@@ -188,7 +188,7 @@ describe('proposeMutations prompt — real account connections', () => {
     return captured;
   }
 
-  it('lists the real connection and marks the browser skill so the model can bind it', async () => {
+  it('lists the real connection, marks the browser skill, and defaults to no binding', async () => {
     const prompt = await capturePrompt({
       skills: [BROWSER_SKILL],
       browserProfiles: [
@@ -213,14 +213,23 @@ describe('proposeMutations prompt — real account connections', () => {
     expect(prompt).toContain('www.douyin.com');
     // The binding field is named explicitly…
     expect(prompt).toContain('browserProfileKey');
+    // …but binding is opt-in only; the old "match the site and bind it" rule is gone.
+    expect(prompt).toContain('默认不绑账号');
+    expect(prompt).toContain('pending_login');
+    expect(prompt).toContain('Target URL 可选');
+    expect(prompt).toContain('browser-agent');
+    expect(prompt).toContain('web-researcher');
+    expect(prompt).not.toContain('命中上述某个站点');
     // …and the browser-capable skill is flagged in the palette.
     expect(prompt).toMatch(/douyin-crawl.*browser/iu);
   });
 
-  it('tells the model to suggest creating a connection when none matches', async () => {
+  it('tells the model to leave browser steps unbound when no connection exists', async () => {
     const prompt = await capturePrompt({ browserProfiles: [] });
     expect(prompt).toContain('（暂无）');
-    expect(prompt).toContain('新建');
+    expect(prompt).toContain('默认不绑账号');
+    expect(prompt).toContain('不要凭空编造 profileKey');
+    expect(prompt).toContain('browser-agent');
   });
 });
 /**

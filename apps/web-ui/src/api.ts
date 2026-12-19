@@ -40,6 +40,8 @@ import type {
   WorkbenchState,
   ListWorkflowTemplatesResponse,
   BrowserProfileSummary,
+  BrowserCheckpointKind,
+  LocalAccessGrant,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 
@@ -494,13 +496,90 @@ export function issueBrowserLiveViewTicket(sessionId: string): Promise<BrowserLo
 /** Export 4/4 state, encrypt-save it, and resume a waiting tool or release the container. */
 export function completeBrowserLogin(
   sessionId: string,
-  profileKey: string,
-): Promise<{ status: string; resumed: boolean; lastVerifiedAt?: string }> {
-  return sendJson<{ status: string; resumed: boolean; lastVerifiedAt?: string }>(
+  profileKey?: string,
+): Promise<{
+  status: string;
+  resumed: boolean;
+  lastVerifiedAt?: string;
+  profileKey?: string;
+}> {
+  return sendJson<{
+    status: string;
+    resumed: boolean;
+    lastVerifiedAt?: string;
+    profileKey?: string;
+  }>(
     `/browser/sessions/${encodeURIComponent(sessionId)}/complete-login`,
     'POST',
-    { profileKey },
+    profileKey === undefined ? {} : { profileKey },
   );
+}
+
+/** Clear a remembered site session's saved state while keeping its row (status → revoked). */
+export function revokeBrowserProfile(
+  profileKey: string,
+): Promise<{ ok: boolean; profile?: BrowserProfileSummary }> {
+  return sendJson<{ ok: boolean; profile?: BrowserProfileSummary }>(
+    `/browser/profiles/${encodeURIComponent(profileKey)}/revoke`,
+    'POST',
+    {},
+  );
+}
+
+export type BrowserInterruptionDecision =
+  | 'login_completed'
+  | 'allow_once'
+  | 'allow_remember'
+  | 'deny'
+  | 'approve'
+  | 'cancel';
+
+export interface BrowserInterruptionDecisionRequest {
+  checkpointId?: string;
+  checkpointKind: BrowserCheckpointKind;
+  decision: BrowserInterruptionDecision;
+  remember?: boolean;
+  profileKey?: string;
+}
+
+export interface BrowserInterruptionDecisionResponse {
+  ok?: boolean;
+  status?: string;
+  resumed?: boolean;
+  resolved?: boolean;
+  decision?: string;
+  lastVerifiedAt?: string;
+  profileKey?: string;
+}
+
+/**
+ * One human decision for any browser interruption checkpoint (login / local access / sensitive
+ * action). The server routes it to the waiting tool call and answers whether it resumed.
+ */
+export function submitInterruptionDecision(
+  sessionId: string,
+  request: BrowserInterruptionDecisionRequest,
+): Promise<BrowserInterruptionDecisionResponse> {
+  return sendJson<BrowserInterruptionDecisionResponse>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/interruption-decision`,
+    'POST',
+    request,
+  );
+}
+
+/** Persisted "allow and remember" local/private origins shown in the settings dialog. */
+export function listLocalAccessGrants(): Promise<{ grants: LocalAccessGrant[] }> {
+  return sendJson<{ grants: LocalAccessGrant[] }>('/browser/local-access-grants', 'GET');
+}
+
+export function addLocalAccessGrant(origin: string): Promise<{ grant: LocalAccessGrant }> {
+  return sendJson<{ grant: LocalAccessGrant }>('/browser/local-access-grants', 'POST', {
+    origin,
+  });
+}
+
+export function deleteLocalAccessGrant(origin: string): Promise<void> {
+  return send(`/browser/local-access-grants?origin=${encodeURIComponent(origin)}`, 'DELETE');
 }
 
 export function releaseBrowserSession(sessionId: string): Promise<void> {

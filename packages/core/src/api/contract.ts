@@ -13,6 +13,7 @@ import type {
   StepNode,
   UsageReport,
 } from '../contracts/graph.js';
+import type { BrowserCheckpointKind } from '../contracts/browser.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { GraphIssue } from '../graph/topology.js';
 
@@ -610,11 +611,14 @@ export interface PendingApproval {
   /** The artifact node whose card the operator should be looking at. */
   artifactNodeId: string;
   /**
-   * Discriminates a workflow approval from a `request_human_login` browser checkpoint. Absent
-   * means the ordinary artifact checkpoint; `'browser_login'` means the operator must complete a
-   * login through the Live View drawer instead of the review modal.
+   * Discriminates a workflow approval from a browser intervention checkpoint. Absent means
+   * the ordinary artifact checkpoint. `'browser_login'` opens the Live View drawer;
+   * `'local_network_access'` opens the local-origin grant dialog; `'sensitive_action'` opens
+   * the high-risk action confirmation dialog.
    */
-  checkpointKind?: 'browser_login';
+  checkpointKind?: BrowserCheckpointKind;
+  /** Unique id of the pending browser checkpoint, used to route a decision back to it. */
+  checkpointId?: string;
   /** Everything the login drawer needs; present only when `checkpointKind === 'browser_login'`. */
   browserSessionId?: string;
   profileKey?: string;
@@ -625,6 +629,26 @@ export interface PendingApproval {
   stepLabel?: string;
   /** The profile's display name, so the operator knows which account to log into. */
   profileDisplayName?: string;
+  /** Operator-facing hint for the browser intervention, in plain Chinese. */
+  hint?: string;
+  /** Registrable site domain the browser checkpoint concerns, when known. */
+  siteDomain?: string;
+  /** Exact origin requested by a `local_network_access` checkpoint. */
+  origin?: string;
+  /** Host requested by a `local_network_access` checkpoint. */
+  host?: string;
+  /** Port requested by a `local_network_access` checkpoint. */
+  port?: number;
+  /** Protocol requested by a `local_network_access` checkpoint (`http:` / `https:`). */
+  protocol?: string;
+  /** Action summary for a `sensitive_action` checkpoint. */
+  action?: string;
+  /** Target site for a `sensitive_action` checkpoint. */
+  targetSite?: string;
+  /** Operator-facing intent for a `sensitive_action` checkpoint. */
+  intent?: string;
+  /** Element label / selector summary for a `sensitive_action` checkpoint. */
+  elementSummary?: string;
   /** How long the backend will wait for a human login before releasing the container, in seconds. */
   waitTimeoutSec?: number;
   /** ISO timestamp of when that wait window closes, for a precise countdown. */
