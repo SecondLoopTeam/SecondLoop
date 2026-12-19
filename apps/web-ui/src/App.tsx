@@ -134,7 +134,7 @@ import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
-import { liveWatchSuppressed } from './shell/live-watch-helpers.js';
+import { latestPointerHighlight, liveWatchSuppressed } from './shell/live-watch-helpers.js';
 import { buildRunLog } from './shell/run-log.js';
 import { StalledDecisionDialog } from './shell/StalledDecisionDialog.js';
 import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
@@ -4071,6 +4071,14 @@ export function App() {
                 : toolActionSummary(lastTool.name, lastTool.detail);
             // W0 wiring stub (Issue #25 Cap4): P4 renders `log`; the projection is already live.
             const liveWatchLog = buildRunLog(displayEvents, target.nodeId);
+            // Issue #26: light the click landing spot. Pick the newest `browser_pointer` for
+            // this session inside a 1.5s fresh window — an SSE replay of historical events is
+            // far older than that, so a reconnect never re-lights an old click.
+            const pointerHighlight = latestPointerHighlight(
+              displayEvents,
+              target.sessionId,
+              Date.now(),
+            );
             return (
               <LiveWatchOverlay
                 key={target.sessionId}
@@ -4078,6 +4086,7 @@ export function App() {
                 stepLabel={node?.label ?? '浏览器步骤'}
                 {...(currentUrl === undefined ? {} : { currentUrl })}
                 {...(actionSummary === undefined ? {} : { actionSummary })}
+                {...(pointerHighlight === undefined ? {} : { pointerHighlight })}
                 log={liveWatchLog}
                 {...(stream?.checkpoint?.checkpointKind === undefined
                   ? {}

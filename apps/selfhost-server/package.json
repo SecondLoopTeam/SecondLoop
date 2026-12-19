@@ -14,11 +14,12 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "build": "tsc --noEmit -p tsconfig.json",
-    "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.js --external:hono --external:@hono/* --external:inngest --external:postgres --external:drizzle-orm --external:playwright-core --external:chromium-bidi --external:ws --banner:js=\"import { createRequire as __secondloopCreateRequire } from 'node:module'; const require = __secondloopCreateRequire(import.meta.url);\""
+    "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.js --external:hono --external:@hono/* --external:inngest --external:postgres --external:drizzle-orm --external:playwright-core --external:chromium-bidi --external:ws --external:@napi-rs/canvas --banner:js=\"import { createRequire as __secondloopCreateRequire } from 'node:module'; const require = __secondloopCreateRequire(import.meta.url);\""
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "3.0.105",
     "@hono/node-server": "2.1.11",
+    "@napi-rs/canvas": "1.2.1",
     "@secondloop/adapters-selfhost": "workspace:*",
     "@secondloop/core": "workspace:*",
     "@secondloop/db": "workspace:*",

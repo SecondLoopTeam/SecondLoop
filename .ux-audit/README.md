@@ -146,6 +146,48 @@ node .ux-audit/p23-fixtures.mjs clean   # 删除全部 p23 夹具行与 .secondl
 4. **“不出现英文工程词”**：DSL 只能断言出现文本、不能断言不存在；各流程逐条断言中文译文，原始 `read_file`/`tool_start`/`assistant_delta` 等标识到中文标题的折叠由 `apps/web-ui/src/shell/node-detail-helpers.ts` 的 `buildTraceTimeline` 负责（对应单测 `Issue #23 full-action Chinese log`），产品经理可在页面上目视复核无英文工程词。
 5. **P2-6 非标红无法用 DSL 断言颜色**：`p23-resumed` 剧本断言正常条目（「人工接管中」→「人工处理已完成」→「打开网页完成 / 检查页面完成 / 保存产出」）；「非失败/非标红」由实现静态核对：`buildTraceTimeline` 的 `checkpoint_resolved` 固定 `tone: 'success'`，正常交回的 `tool_end` 保持 `ok: true`（无 `error`），流程中无 `node_failed`。产品经理运行 `p23-resumed` 时可目视确认绿色成功点、无红色失败行。
 
+## Issue #26 验收夹具与剧本（实时观看落点高亮）
+
+```
+node .ux-audit/p26-fixtures.mjs seed    # 写入 p26-live 图、p26-live-run 运行中 Run 与事件
+node .ux-audit/p26-fixtures.mjs clean   # 删除 p26 夹具行与 .secondloop/storage/p26-fixtures
+```
+
+数据库与存储路径约定同 P0/P1/P1.5/P23（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p26-fixtures`）。`seed` 只写固定的 `p26-live` graph/run，**不触碰**任何真实工作流、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录。
+
+Issue #26 的服务端能力（结构化快照扩容/Shadow/iframe/世代快失败、SoM 标注、受控坐标点击）由**真实 Chromium 契约测试** `packages/adapters/selfhost/test/browser-mcp-gateway.contract.test.ts`（`describe.skipIf(!available)`）覆盖，不走 UI。唯一操作员可见面是只读 **Live Watch 叠加层**与点击**落点高亮圈**，故本目录只保留这一条双主题剧本。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `p26-live` | `flows/p26-live-watch.json` | 运行中浏览器步骤 + `browser_session_started`（含 `browser_pointer` 落点）→ 步骤卡「观看实时画面」打开只读 Live Watch 叠加层：顶栏步骤名、「只读观看中」胶囊、超长 URL 单行省略（`title` 保留全文）且不挤出「暂停并接管」、中文动作摘要；1280×800 / 1440×900 × 明暗双主题 + overlap |
+
+前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。全部只读断言，不点运行/重试/重放/接管，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
+
+已知限制（供 UX 动态验收对照，与 Issue #23 同类）：
+
+1. **落点高亮圈需活浏览器帧**：高亮环由 embed 页 `renderLiveViewHtml` 在收到同源 `secondloop-live-view-highlight` 后绘制到 `#hl` 画布，仅在有真实浏览器画面流时可见。夹具按「不跑真实浏览器」约束不放真实会话，点「观看实时画面」时画面区显示取票错误（`session not found`），叠加层顶栏/胶囊/URL/按钮仍由固定事件完整渲染并可断言。要看真实高亮圈需另有活浏览器会话。
+2. **落点事件用未来时间戳造「新鲜态」**：`App.tsx` 的 `latestPointerHighlight` 只认 `now - ts < 1500ms` 的 `browser_pointer`（避免 SSE 重放历史点亮旧点击）。静态夹具的 `ts` 必然早于验收时刻，故 `p26-fixtures` 把该事件 `ts` 置于未来一天：`now - ts` 为负即恒新鲜，叠加层会持续把落点转发进 embed 页——有活浏览器帧时即可看到高亮圈；无帧时无处绘制。此仅影响高亮演示，不影响事件本身的时间语义之外其他逻辑。
+3. **几何/像素断言用 CDP evaluate**（DSL 只有 `expect.text` 与 `probe`）。示例（`p1-cdp-scenarios.md` 同法，`Runtime.evaluate`）：
+
+```js
+// 叠加层几何：面板完整落在视口内，且顶栏右侧按钮不被长 URL 挤出。
+(() => {
+  const panel = document.querySelector('[data-live-watch="true"] [role="dialog"]');
+  const r = panel.getBoundingClientRect();
+  const btn = document.querySelector('[data-live-watch="true"] [data-live-watch-takeover="true"]');
+  const b = btn.getBoundingClientRect();
+  return { inViewport: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+           takeoverVisible: b.width > 0 && b.right <= innerWidth };
+})()
+
+// 落点高亮像素（需活帧）：切到 embed iframe 的执行上下文读 #hl 画布是否在 (nx,ny) 附近着墨。
+(() => {
+  const hl = document.querySelector('#hl');
+  const d = hl.getContext('2d').getImageData(Math.round(0.42 * hl.width), Math.round(0.58 * hl.height), 1, 1).data;
+  return { alpha: d[3] };   // 高亮环经过时 alpha > 0
+})()
+```
+
 ## 不花真实额度地跑 Run
 
 `mock-provider.mjs` 是一个 OpenAI 兼容桩，聊天与生图都即时返回固定内容：

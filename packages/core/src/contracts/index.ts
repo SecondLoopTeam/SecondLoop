@@ -6,6 +6,7 @@ export type {
   ArtifactType,
   BipartiteEdge,
   BlackboardSnapshot,
+  BrowserPointerPayload,
   CanvasStreamEvent,
   CanvasStreamEventKind,
   Cardinality,

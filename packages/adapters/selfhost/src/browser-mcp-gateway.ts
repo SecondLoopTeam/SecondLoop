@@ -35,6 +35,7 @@ import type {
   SelfhostBrowserSnapshot,
 } from './browser-provider.js';
 import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-access.js';
+import { isValidNormalizedPoint } from './browser-som.js';
 
 /**
  * Zero-key Browser MCP Gateway.
@@ -81,6 +82,12 @@ export interface BrowserMcpTokenClaims {
   profileBinding?: 'explicit' | 'implicit';
   /** Domain allowlist this job may navigate; an empty array means public-open. */
   allowedDomains: string[];
+  /**
+   * Whether the agent model can read images (Issue #26). Absent means `unknown`. The
+   * gateway reads this as the hard gate for vision-only tools/annotations; type-only here
+   * until WP2 wires it.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
   /** Unix seconds. */
   expiresAtSec: number;
 }
@@ -95,6 +102,8 @@ export interface IssueBrowserMcpTokenParams {
   profileKey?: string;
   /** See `BrowserMcpTokenClaims.profileBinding`. */
   profileBinding?: 'explicit' | 'implicit';
+  /** Model vision capability for this step; absent falls back to the gateway option. */
+  supportsVision?: 'true' | 'false' | 'unknown';
   ttlSec?: number;
 }
 
@@ -164,6 +173,11 @@ export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
   signingSecret: string;
+  /**
+   * Whether the agent model can read images (Issue #26). Absent means `unknown`. Used as
+   * the gateway-level fallback/hard gate for vision-only tools and SoM annotation.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
   /** Optional profile store; when a token names a profileKey its state is injected. */
   profileStore?: BrowserProfileStorePort;
   /**
@@ -294,6 +308,11 @@ export interface BrowserMcpGateway {
     attempt: number,
     reason: string,
   ): Promise<boolean>;
+  /**
+   * Update the gateway-level vision fallback after a live settings save/probe (Issue #26).
+   * Per-step tokens still carry their own claims.supportsVision when present.
+   */
+  setSupportsVision?(supportsVision: 'true' | 'false' | 'unknown'): void;
   /** Test/ops helper: live sessions this gateway is holding. */
   listSessions(): Array<{ sessionId: string; workspaceId: string; runId: string; nodeId: string; attempt: number }>;
   /** Release every browser session this gateway created. */
@@ -351,6 +370,12 @@ interface GatewayProviderExtras {
   tabs(sessionId: string): Promise<BrowserTabInfo[]>;
   switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
   screenshot(sessionId: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult>;
+  clickAt?(sessionId: string, x: number, y: number): Promise<BrowserActionResult>;
+  describePoint?(
+    sessionId: string,
+    x: number,
+    y: number,
+  ): Promise<BrowserTargetDescription>;
   describeTarget(
     sessionId: string,
     target: { ref?: string; selector?: string },
@@ -407,6 +432,29 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: { ref: { type: 'string' }, selector: { type: 'string' } },
+    },
+  },
+  {
+    name: 'browser_click_at',
+    description:
+      'Vision-only controlled click at a normalized viewport coordinate: x and y are 0..1 relative to the current viewport screenshot (0,0 top-left; basis is the screenshot viewport, not the page). Use only for targets with no DOM semantics (canvas/image hotspots); prefer browser_click with a snapshot ref. Not available to text-only models.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: {
+          type: 'number',
+          minimum: 0,
+          maximum: 1,
+          description: 'Normalized horizontal position 0..1 from the left edge of the viewport.',
+        },
+        y: {
+          type: 'number',
+          minimum: 0,
+          maximum: 1,
+          description: 'Normalized vertical position 0..1 from the top edge of the viewport.',
+        },
+      },
+      required: ['x', 'y'],
     },
   },
   {
@@ -533,6 +581,11 @@ const TOOL_DEFINITIONS = [
       properties: {
         fullPage: { type: 'boolean' },
         scale: { type: 'number' },
+        annotate: {
+          type: 'boolean',
+          description:
+            'Overlay Set-of-Marks [eN] labels whose refs match the most recent browser_snapshot (vision-capable models only; ignored for text-only models).',
+        },
         clip: {
           type: 'object',
           properties: {
@@ -622,6 +675,7 @@ const BROWSER_TOOL_NAMES = new Set([
   'browser_goto',
   'browser_snapshot',
   'browser_click',
+  'browser_click_at',
   'browser_fill',
   'browser_extract',
   'request_human_login',
@@ -650,6 +704,7 @@ const NAV_URL_TOOLS = new Set([
   'browser_forward',
   'browser_switch_tab',
   'browser_click',
+  'browser_click_at',
 ]);
 
 /**
@@ -681,6 +736,9 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
     case 'browser_click':
       // Never echo the raw CSS selector / internal ref into the operator-facing detail (P1 #5).
       return '点击页面元素';
+    case 'browser_click_at':
+      // Coordinates stay on the control-plane pointer event only; not even the log repeats them.
+      return '按画面坐标点击';
     case 'browser_fill':
       return '填写页面输入框';
     case 'browser_extract': {
@@ -746,10 +804,38 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
   }
 }
 
+/** Classify a browser action failure into a stable reason + actionable next step (Issue #26). */
+function classifyBrowserActionError(message: string): { reason: string; nextStep: string } {
+  const reason = /过期/u.test(message)
+    ? 'stale_ref'
+    : /遮挡|弹窗|遮罩/u.test(message)
+      ? 'obscured'
+      : /未找到|不可交互|无法访问|坐标不可得|不可见|不可点击/u.test(message)
+        ? 'not_actionable'
+        : 'action_failed';
+  const nextStep =
+    reason === 'obscured'
+      ? '请先关闭上层弹窗/遮罩，或请求人工登录后重新获取页面快照。'
+      : '请重新调用 browser_snapshot 获取最新元素引用（ref）后再重试。';
+  return { reason, nextStep };
+}
+
 /** A redacted, single-line, bounded error summary for a failed tool call. */
 function summariseToolError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  const summary = redact(raw).replace(/\s+/gu, ' ').trim().slice(0, 200);
+  // Issue #26 P1-3: a quick-fail tool returns a structured JSON error object as its result
+  // text. Surface only its human `message`, never the raw JSON (which can carry refs/selectors).
+  let text = raw;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed !== null && typeof parsed === 'object') {
+      const message = (parsed as { message?: unknown }).message;
+      if (typeof message === 'string' && message !== '') text = message;
+    }
+  } catch {
+    // Not JSON: summarise the plain string as before.
+  }
+  const summary = redact(text).replace(/\s+/gu, ' ').trim().slice(0, 200);
   return summary === '' ? '浏览器工具调用失败' : summary;
 }
 
@@ -886,8 +972,18 @@ function authWallHintZh(kind: AuthWallKind): string {
   return `检测到${AUTH_WALL_KIND_ZH[kind]}。${action}，完成后在实时画面点击“我已完成登录，继续运行”。`;
 }
 
+type VisionCapability = 'true' | 'false' | 'unknown';
+
+function normalizeVisionCapability(value: unknown): VisionCapability {
+  return value === 'true' || value === 'false' || value === 'unknown' ? value : 'unknown';
+}
+
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
   const provider = options.provider;
+  let fallbackSupportsVision = normalizeVisionCapability(options.supportsVision);
+  function effectiveSupportsVision(claims: BrowserMcpTokenClaims): VisionCapability {
+    return normalizeVisionCapability(claims.supportsVision ?? fallbackSupportsVision);
+  }
   const extras = provider as unknown as Partial<GatewayProviderExtras>;
   const gotoProvider = provider as unknown as {
     goto(
@@ -1421,12 +1517,29 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   async function guardSensitiveAction(
     session: GatewaySession,
     claims: BrowserMcpTokenClaims,
-    target: { ref?: string; selector?: string },
+    target: { ref?: string; selector?: string; point?: { x: number; y: number } },
     verb: string,
   ): Promise<{ status: 'denied'; message: string } | undefined> {
     let description: BrowserTargetDescription | undefined;
     let describeFailed = false;
-    if (extras.describeTarget !== undefined) {
+    if (target.point !== undefined) {
+      // Coordinate clicks have no selector/ref, so reverse-resolve the element under the
+      // point (elementFromPoint → clickable ancestor) and feed the same keyword match below.
+      if (extras.describePoint !== undefined) {
+        try {
+          description = await extras.describePoint.call(
+            provider,
+            session.sessionId,
+            target.point.x,
+            target.point.y,
+          );
+        } catch {
+          describeFailed = true;
+        }
+      } else {
+        describeFailed = true;
+      }
+    } else if (extras.describeTarget !== undefined) {
       try {
         description = await extras.describeTarget(session.sessionId, target);
       } catch {
@@ -1436,13 +1549,27 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     // P0-3: the raw selector/ref text is part of the match too, so a Playwright-only selector
     // (`text=立即支付`, `button:has-text("删除")`, `role=button[name="发布"]`) can never slip
     // through when the element description cannot be resolved.
-    const rawTarget = [target.selector, target.ref]
-      .filter((value): value is string => typeof value === 'string' && value !== '')
-      .join(' ');
+    const rawTarget =
+      target.point !== undefined
+        ? ''
+        : [target.selector, target.ref]
+            .filter((value): value is string => typeof value === 'string' && value !== '')
+            .join(' ');
     const haystack = `${description?.summary ?? ''} ${description?.text ?? ''} ${rawTarget}`;
     const keyword = matchSensitiveKeyword(haystack);
-    if (keyword === undefined) return undefined;
-    if (consumeSensitiveApproval(session.sessionId, keyword)) return undefined;
+    // Issue #26 P0-1: a coordinate click whose point cannot be resolved (describePoint missing,
+    // threw, or returned an empty description) must FAIL CLOSED. An empty description would
+    // otherwise skip the keyword gate entirely and let a high-risk button behind a shadow host
+    // be clicked without confirmation. Force the human confirmation instead of silently allowing.
+    const pointUnresolved =
+      target.point !== undefined &&
+      (describeFailed ||
+        description === undefined ||
+        `${description.summary ?? ''}${description.text ?? ''}`.trim() === '');
+    if (keyword === undefined && !pointUnresolved) return undefined;
+    if (keyword !== undefined && consumeSensitiveApproval(session.sessionId, keyword)) {
+      return undefined;
+    }
 
     const currentUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
     const siteDomain = domainFromUrl(currentUrl);
@@ -1450,9 +1577,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       description?.summary ||
       description?.text ||
       rawTarget ||
-      keyword
+      keyword ||
+      '坐标位置（无法解析元素）'
     ).slice(0, 120);
     const profileKey = explicitProfileKey(claims);
+    const reasonText =
+      keyword === undefined
+        ? `即将${verb}画布坐标位置，但无法解析该位置对应的元素，请确认这确实是你想操作的位置。`
+        : `即将${verb}「${elementSummary}」，该操作可能不可撤销，请确认。`;
+    const intentText =
+      keyword === undefined
+        ? '坐标点击位置无法解析对应元素，已强制人工确认以防误触高危操作'
+        : describeFailed
+          ? `目标元素无法解析（可能使用了扩展选择器），选择器命中高危动作关键词「${keyword}」`
+          : `页面元素命中高危动作关键词「${keyword}」`;
     const result = await awaitInterruption({
       session,
       timeoutOutcome: 'cancel',
@@ -1467,14 +1605,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         nodeId: claims.nodeId,
         attempt: claims.attempt,
         ...(profileKey === undefined ? {} : { profileKey }),
-        reason: `即将${verb}「${elementSummary}」，该操作可能不可撤销，请确认。`,
+        reason: reasonText,
         action: `${verb}「${elementSummary}」`,
         ...(siteDomain === undefined ? {} : { targetSite: siteDomain }),
         ...(siteDomain === undefined ? {} : { siteDomain }),
         ...(currentUrl === undefined ? {} : { currentUrl }),
-        intent: describeFailed
-          ? `目标元素无法解析（可能使用了扩展选择器），选择器命中高危动作关键词「${keyword}」`
-          : `页面元素命中高危动作关键词「${keyword}」`,
+        intent: intentText,
         elementSummary,
       }),
     });
@@ -1811,18 +1947,103 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             ? (wallFlow.snapshot as SelfhostBrowserSnapshot)
             : (snapshot as SelfhostBrowserSnapshot);
         const { screenshotBase64, ...rest } = effective;
+        // Issue #26: surface tier-sorted truncation so the model knows the cap was hit and
+        // that top-layer/off-screen elements were prioritised rather than silently dropped.
+        const payload: Record<string, unknown> = { ...rest };
+        if (rest.elementsTruncated === true) {
+          payload['notice'] =
+            '元素数量超出上限，已按顶层弹窗/视口内优先排序后截断；如需更多元素请滚动或关闭弹窗后重新获取页面快照。';
+        }
         if (typeof screenshotBase64 === 'string' && screenshotBase64 !== '') {
-          return toolResult(rest, false, [
+          return toolResult(payload, false, [
             { type: 'image', data: screenshotBase64, mimeType: BROWSER_SCREENSHOT_MIME },
           ]);
         }
-        return toolResult(rest);
+        return toolResult(payload);
+      }
+      case 'browser_click_at': {
+        if (effectiveSupportsVision(claims) === 'false') {
+          return toolResult(
+            {
+              status: 'rejected',
+              reason: 'vision_unsupported',
+              message:
+                '当前模型不支持识图，browser_click_at 仅对具备识图能力的模型开放；请改用 browser_snapshot 获取元素引用（ref）后调用 browser_click。',
+            },
+            true,
+          );
+        }
+        const rawX = args['x'];
+        const rawY = args['y'];
+        if (!isValidNormalizedPoint(rawX, rawY)) {
+          return toolResult(
+            'browser_click_at 需要归一化坐标 x、y（0 到 1 之间，基准为当前视口截图）',
+            true,
+          );
+        }
+        if (extras.clickAt === undefined) {
+          return toolResult('当前浏览器提供方不支持坐标点击', true);
+        }
+        const denied = await guardSensitiveAction(
+          session,
+          claims,
+          { point: { x: rawX as number, y: rawY as number } },
+          '点击',
+        );
+        if (denied !== undefined) return toolResult(denied);
+        let coordinateResult: BrowserActionResult;
+        try {
+          coordinateResult = await extras.clickAt.call(
+            provider,
+            session.sessionId,
+            rawX as number,
+            rawY as number,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return toolResult(
+            {
+              status: 'failed',
+              reason: 'action_failed',
+              message,
+              nextStep:
+                '请重新调用 browser_screenshot 查看当前画面，或用 browser_snapshot 获取 ref 后使用 browser_click。',
+            },
+            true,
+          );
+        }
+        if (coordinateResult.newTab !== undefined) {
+          return toolResult({
+            ...coordinateResult,
+            notice:
+              coordinateResult.notice ??
+              `页面打开了新标签页（${coordinateResult.newTab.title || coordinateResult.newTab.url}），可使用 browser_switch_tab 切换`,
+          });
+        }
+        return toolResult(coordinateResult);
       }
       case 'browser_click': {
         const target = targetOf(args);
         const denied = await guardSensitiveAction(session, claims, target, '点击');
         if (denied !== undefined) return toolResult(denied);
-        const result = await provider.click(session.sessionId, target);
+        let result: BrowserActionResult;
+        try {
+          result = await provider.click(session.sessionId, target);
+        } catch (error) {
+          // Issue #26: quick-fail diagnosis in Chinese (stale ref / obscured / missing), instead
+          // of making the model wait for a 10s actionability timeout or guess a CSS class.
+          const message = error instanceof Error ? error.message : String(error);
+          const { reason, nextStep } = classifyBrowserActionError(message);
+          return toolResult(
+            {
+              status: 'failed',
+              reason,
+              message,
+              nextStep,
+            },
+            true,
+          );
+        }
         if (result.newTab !== undefined) {
           return toolResult({
             ...result,
@@ -1840,10 +2061,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           const denied = await guardSensitiveAction(session, claims, target, '在输入框按回车提交');
           if (denied !== undefined) return toolResult(denied);
         }
-        const result = await provider.fill(session.sessionId, target, value, {
-          ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
-          ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
-        });
+        let result: BrowserActionResult;
+        try {
+          result = await provider.fill(session.sessionId, target, value, {
+            ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
+            ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
+          });
+        } catch (error) {
+          // Issue #26 P2-4: browser_fill quick-fails with the same structured
+          // `{ status, reason, nextStep }` shape as browser_click, instead of a bare throw.
+          const message = error instanceof Error ? error.message : String(error);
+          const { reason, nextStep } = classifyBrowserActionError(message);
+          return toolResult({ status: 'failed', reason, message, nextStep }, true);
+        }
         return toolResult(result);
       }
       case 'browser_extract': {
@@ -1949,21 +2179,57 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           typeof clip['y'] === 'number' &&
           typeof clip['width'] === 'number' &&
           typeof clip['height'] === 'number';
-        const shot = await extras.screenshot.call(provider, session.sessionId, {
-          ...(args.fullPage === true ? { fullPage: true } : {}),
-          ...(typeof args.scale === 'number' ? { scale: args.scale } : {}),
-          ...(hasClip
+        const wantsAnnotate = args.annotate === true;
+        const annotationAllowed = effectiveSupportsVision(claims) !== 'false';
+        const annotate = wantsAnnotate && annotationAllowed;
+        let shot: BrowserScreenshotResult;
+        try {
+          shot = await extras.screenshot.call(provider, session.sessionId, {
+            ...(args.fullPage === true ? { fullPage: true } : {}),
+            ...(typeof args.scale === 'number' ? { scale: args.scale } : {}),
+            ...(annotate ? { annotate: true } : {}),
+            ...(hasClip
+              ? {
+                  clip: {
+                    x: clip['x'] as number,
+                    y: clip['y'] as number,
+                    width: clip['width'] as number,
+                    height: clip['height'] as number,
+                  },
+                }
+              : {}),
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (annotate) {
+            const noSnapshot = /browser_snapshot/u.test(message);
+            return toolResult(
+              {
+                status: 'failed',
+                reason: noSnapshot ? 'no_snapshot' : 'screenshot_failed',
+                message,
+                ...(noSnapshot
+                  ? {
+                      nextStep:
+                        '请先调用 browser_snapshot 获取元素引用（ref），再使用 browser_screenshot({annotate:true}) 获取 SoM 编号截图。',
+                    }
+                  : {}),
+              },
+              true,
+            );
+          }
+          throw error;
+        }
+        const metadata =
+          wantsAnnotate && !annotationAllowed
             ? {
-                clip: {
-                  x: clip['x'] as number,
-                  y: clip['y'] as number,
-                  width: clip['width'] as number,
-                  height: clip['height'] as number,
-                },
+                ...shot.metadata,
+                annotationSkipped: true,
+                notice:
+                  '当前模型未探测为支持识图，已跳过 SoM 视觉编号标注；请改用 browser_snapshot 获取结构化 ref 或查看原始截图。',
               }
-            : {}),
-        });
-        return toolResult(shot.metadata, false, [
+            : shot.metadata;
+        return toolResult(metadata, false, [
           {
             type: 'image',
             data: shot.base64,
@@ -2044,7 +2310,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: TOOL_DEFINITIONS } };
+      const tools =
+        effectiveSupportsVision(claims) === 'false'
+          ? TOOL_DEFINITIONS.filter((tool) => tool.name !== 'browser_click_at')
+          : TOOL_DEFINITIONS;
+      return { jsonrpc: '2.0', id, result: { tools } };
     }
     if (method === 'tools/call') {
       const params = (message.params ?? {}) as { name?: unknown; arguments?: unknown };
@@ -2144,6 +2414,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         ...(params.profileKey === undefined ? {} : { profileKey: params.profileKey }),
         ...(params.profileBinding === undefined ? {} : { profileBinding: params.profileBinding }),
         allowedDomains: params.allowedDomains,
+        supportsVision: normalizeVisionCapability(params.supportsVision ?? fallbackSupportsVision),
         expiresAtSec: Math.floor(Date.now() / 1000) + (params.ttlSec ?? tokenTtlSec),
       };
       const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
@@ -2205,6 +2476,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         released = true;
       }
       return released;
+    },
+
+    setSupportsVision(supportsVision: 'true' | 'false' | 'unknown') {
+      fallbackSupportsVision = normalizeVisionCapability(supportsVision);
     },
 
     listSessions() {

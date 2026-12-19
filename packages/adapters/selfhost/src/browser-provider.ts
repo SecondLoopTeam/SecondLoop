@@ -6,6 +6,8 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type Frame,
+  type Locator,
   type Page,
 } from 'playwright-core';
 import type {
@@ -16,6 +18,7 @@ import type {
   BrowserLocalNetworkMode,
   BrowserNewTabInfo,
   BrowserPageSnapshot,
+  BrowserPointerPayload,
   BrowserProviderPort,
   BrowserScreenshotMetadata,
   BrowserSessionHandle,
@@ -46,6 +49,29 @@ import {
   type LiveViewTicketAuthority,
   type LiveViewTicketClaims,
 } from './browser-live-view.js';
+import {
+  accumulateFrameOffsets,
+  collectSnapshotInPage,
+  createSnapshotGeneration,
+  cssPointToNormalized,
+  isInViewport,
+  isRefStale,
+  normalizedToCssPoint,
+  offsetRect,
+  type CollectSnapshotOptions,
+  type CollectSnapshotResult,
+  type Offset,
+  type RawSnapshotElement,
+  type SnapshotRect,
+} from './browser-snapshot.js';
+import {
+  annotateScreenshotWithSom,
+  collectLiveSomElementsInPage,
+  isValidNormalizedPoint,
+  resolveSomLabel,
+  type LiveSomElement,
+  type ScreenshotTransform,
+} from './browser-som.js';
 
 /**
  * `BrowserProviderPort` for the self-hosted Playwright/Chromium runtime.
@@ -105,6 +131,14 @@ export interface BrowserSnapshotElement {
   value?: string;
   checked?: boolean;
   disabled?: boolean;
+  /** Bounding box in CSS viewport pixels, top-page relative (Issue #26). */
+  rect?: { x: number; y: number; width: number; height: number };
+  inViewport?: boolean;
+  visible?: boolean;
+  obscuredBy?: string;
+  clickable?: boolean;
+  /** Serialized frame path for a same-origin/accessible iframe element (Issue #26). */
+  frame?: string;
 }
 
 export interface BrowserSnapshotFrame {
@@ -133,6 +167,8 @@ export interface SelfhostBrowserSnapshot extends BrowserPageSnapshot {
   /** Bounded summary of the CDP accessibility tree (DOM extraction stays the fallback). */
   axSummary?: string;
   truncated?: boolean;
+  /** True when the element pool exceeded the cap and was truncated after tier sorting (Issue #26). */
+  elementsTruncated?: boolean;
 }
 
 export interface BrowserScrollOptions {
@@ -182,11 +218,27 @@ export interface BrowserScreenshotOptions {
   fullPage?: boolean;
   scale?: number;
   clip?: { x: number; y: number; width: number; height: number };
+  /** Overlay Set-of-Marks `[eN]` labels for the latest snapshot generation (Issue #26). */
+  annotate?: boolean;
+}
+
+export interface BrowserScreenshotSom {
+  /** Generation id of the snapshot whose refs the labels correspond to. */
+  snapshotId: string;
+  /** One entry per drawn label; the model maps `[e1]` → `ref` through this list. */
+  labels: Array<{ label: string; ref: string }>;
 }
 
 export interface BrowserScreenshotResult {
-  metadata: BrowserScreenshotMetadata;
+  metadata: BrowserScreenshotMetadata & { som?: BrowserScreenshotSom };
   base64: string;
+}
+
+/** Identity carried alongside a pointer highlight so the server can publish it on the run. */
+export interface BrowserPointerEventContext {
+  runId: string;
+  nodeId: string;
+  attempt: number;
 }
 
 export interface BrowserSelectResult extends BrowserActionResult {
@@ -222,6 +274,8 @@ export interface SelfhostBrowserProviderOptions {
   defaultIdleTimeoutSec?: number;
   reaperIntervalMs?: number;
   cdpReadyTimeoutMs?: number;
+  /** Maximum interactive elements kept per snapshot after tier sorting (Issue #26, default 300). */
+  snapshotElementCap?: number;
   /**
    * Resolver used by the SSRF check. Defaults to `node:dns/promises` `lookup`.
    *
@@ -261,6 +315,15 @@ export interface SelfhostBrowserProviderOptions {
     ownerActorId: string;
     origin: string;
   }) => Promise<boolean> | boolean;
+  /**
+   * Called right before a click lands, with normalized viewport coordinates (Issue #26).
+   * Never surfaces in a model-visible tool result; the control plane publishes it as a
+   * `browser_pointer` canvas event for Live Watch highlighter.
+   */
+  onPointerEvent?: (
+    payload: BrowserPointerPayload,
+    context?: BrowserPointerEventContext,
+  ) => void | Promise<void>;
 }
 
 interface SessionRecord {
@@ -297,6 +360,20 @@ interface SessionRecord {
   /** Temporary same-origin bootstrap pages used to seed IndexedDB (never guarded/tabbed). */
   bootstrapPages: WeakSet<Page>;
   bootstrapInFlight: number;
+  /** Generation id of the most recent snapshot; refs from an older generation fail fast (Issue #26). */
+  snapshotGeneration?: string;
+  /** Maps a ref minted inside an iframe to the live Frame used to re-locate it on click (Issue #26). */
+  snapshotFrameByRef?: Map<string, Frame>;
+  /** Ordered refs of the most recent snapshot, used to keep SoM label numbering stable. */
+  snapshotRefOrder?: string[];
+  /**
+   * `[eN]` → snapshot ref map persisted by the most recent `annotate` screenshot, so a model
+   * that echoes an SoM label back as a ref resolves to the real element (Issue #26 P2-2).
+   * Cleared whenever a new snapshot generation is minted (labels expire with the generation).
+   */
+  snapshotSomLabels?: Map<string, string>;
+  /** Refs whose owning iframe offset was unreachable: readable only, never clickable (Issue #26 P1-4). */
+  snapshotUnclickableRefs?: Set<string>;
 }
 
 /** The subset of a session record needed to measure active (non-paused) lifetime. */
@@ -1027,6 +1104,16 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     sessionId: string,
     options?: BrowserScreenshotOptions,
   ): Promise<BrowserScreenshotResult>;
+  /**
+   * Controlled normalized-coordinate click (Issue #26). `x`/`y` are 0..1 relative to the
+   * current viewport (0,0 top-left); returns no coordinates to the caller.
+   */
+  clickAt(sessionId: string, x: number, y: number): Promise<BrowserActionResult>;
+  /**
+   * Resolve the clickable element under a normalized viewport coordinate via
+   * `elementFromPoint`, collecting its text/aria/tag for the sensitive-action guard.
+   */
+  describePoint(sessionId: string, x: number, y: number): Promise<BrowserTargetDescription>;
   describeTarget(
     sessionId: string,
     target: { ref?: string; selector?: string },
@@ -1264,6 +1351,7 @@ export function createSelfhostBrowserProvider(
     }
   }
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 2);
+  const snapshotElementCap = Math.max(1, Math.floor(options.snapshotElementCap ?? 300));
   const defaultMaxDurationSec = options.defaultMaxDurationSec ?? 900;
   const defaultIdleTimeoutSec = options.defaultIdleTimeoutSec ?? 120;
   const cdpReadyTimeoutMs = options.cdpReadyTimeoutMs ?? 20_000;
@@ -1759,6 +1847,16 @@ export function createSelfhostBrowserProvider(
   function setActiveTab(record: SessionRecord, tabId: string): void {
     const page = record.pages.get(tabId);
     if (page === undefined) throw new Error(`标签页不存在：${tabId}`);
+    // Issue #26 P1-5: snapshot refs are scoped to the page that minted them. Switching tabs
+    // must invalidate the previous generation so a stale ref can never drive (or click into)
+    // the background tab's iframe; the model has to re-snapshot on the new tab.
+    if (record.page !== page) {
+      record.snapshotGeneration = undefined;
+      record.snapshotFrameByRef = undefined;
+      record.snapshotRefOrder = undefined;
+      record.snapshotSomLabels = undefined;
+      record.snapshotUnclickableRefs = undefined;
+    }
     record.activeTabId = tabId;
     record.page = page;
     emitActivePage(record, page);
@@ -2401,12 +2499,106 @@ export function createSelfhostBrowserProvider(
   // Screenshot capture (JPEG q55–60, max edge ≤ 1280)
   // ---------------------------------------------------------------------------
 
+  /** Publish a pointer highlight just before a click lands (Issue #26). */
+  async function emitPointerEvent(
+    record: SessionRecord,
+    tool: BrowserPointerPayload['tool'],
+    nx: number,
+    ny: number,
+    viewport: { width: number; height: number },
+  ): Promise<void> {
+    const listener = options.onPointerEvent;
+    if (listener === undefined) return;
+    const payload: BrowserPointerPayload = {
+      browserSessionId: record.handle.sessionId,
+      tool,
+      nx: Math.min(1, Math.max(0, Number.isFinite(nx) ? nx : 0)),
+      ny: Math.min(1, Math.max(0, Number.isFinite(ny) ? ny : 0)),
+      vw: viewport.width,
+      vh: viewport.height,
+    };
+    try {
+      await listener(payload, record.runContext);
+    } catch {
+      // A highlight is observability only; it must never break the click.
+    }
+  }
+
+  /**
+   * Read the refs currently left in the DOM for the most recent snapshot generation.
+   *
+   * Never mints a generation: refs are read from `data-sl-ref` attributes carrying the
+   * generation prefix, including accessible iframe documents with their frame offset added
+   * back into top-page coordinates.
+   */
+  async function collectLiveSnapshotRefs(
+    record: SessionRecord,
+    generation: string,
+  ): Promise<LiveSomElement[]> {
+    const collected = new Map<string, LiveSomElement>();
+    const append = (list: LiveSomElement[]): void => {
+      for (const element of list) {
+        if (!collected.has(element.ref)) collected.set(element.ref, element);
+      }
+    };
+    try {
+      const main = await record.page.evaluate(collectLiveSomElementsInPage, { generation });
+      append(Array.isArray(main) ? main : []);
+    } catch {
+      // A page mid-navigation simply yields no refs.
+    }
+    const frames = new Set<Frame>();
+    if (record.snapshotFrameByRef !== undefined) {
+      for (const frame of record.snapshotFrameByRef.values()) frames.add(frame);
+    }
+    for (const frame of frames) {
+      if (frame.isDetached()) continue;
+      let list: LiveSomElement[] = [];
+      try {
+        const result = await frame.evaluate(collectLiveSomElementsInPage, { generation });
+        if (Array.isArray(result)) list = result;
+      } catch {
+        list = [];
+      }
+      if (list.length === 0) continue;
+      const offset = await frameOffset(frame);
+      if (offset === null) continue;
+      for (const element of list) {
+        element.rect = offsetRect(element.rect, offset);
+        element.inViewport = isInViewport(element.rect, record.handle.viewport);
+      }
+      append(list);
+    }
+    return [...collected.values()];
+  }
+
+  /** Keep SoM labels in the same order as the snapshot's ref list. */
+  function orderLiveRefs(record: SessionRecord, refs: LiveSomElement[]): LiveSomElement[] {
+    const order = record.snapshotRefOrder ?? [];
+    if (order.length === 0) return refs;
+    const indexOf = new Map(order.map((ref, index) => [ref, index]));
+    return refs
+      .map((element, index) => ({ element, index }))
+      .sort((a, b) => {
+        const ai = indexOf.get(a.element.ref);
+        const bi = indexOf.get(b.element.ref);
+        if (ai !== undefined && bi !== undefined) return ai - bi;
+        if (ai !== undefined) return -1;
+        if (bi !== undefined) return 1;
+        return a.index - b.index;
+      })
+      .map((entry) => entry.element);
+  }
+
   async function captureScreenshot(
     record: SessionRecord,
     screenshotOptions: BrowserScreenshotOptions = {},
   ): Promise<BrowserScreenshotResult> {
     const page = record.page;
     const viewport = record.handle.viewport;
+    if (screenshotOptions.annotate === true && record.snapshotGeneration === undefined) {
+      throw new Error('尚未获取页面快照，请先调用 browser_snapshot 获取元素引用后再使用 annotate 截图。');
+    }
     const url = page.url();
     const title = await page.title().catch(() => '');
     const scroll = await page
@@ -2420,6 +2612,12 @@ export function createSelfhostBrowserProvider(
     const fullPage = screenshotOptions.fullPage === true;
     let base64 = '';
     let captured = false;
+    let transform: ScreenshotTransform = {
+      scale: 1,
+      scroll,
+      fullPage,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
     try {
       const client = await record.context.newCDPSession(page);
       try {
@@ -2442,6 +2640,13 @@ export function createSelfhostBrowserProvider(
           y = screenshotOptions.clip.y;
           width = screenshotOptions.clip.width;
           height = screenshotOptions.clip.height;
+        } else if (!fullPage) {
+          // Issue #26 P1-2: a scale-only *viewport* capture still sends a CDP clip, and CDP's
+          // clip origin is document-relative — anchor it at the current scroll so the capture
+          // shows what the user sees. `transform.clip` is NOT recorded for this case, so
+          // `viewportRectToScreenshotPx` uses the scroll origin and adds no scroll offset.
+          x = scroll.x;
+          y = scroll.y;
         }
         let scale = Math.min(1, maxEdge / Math.max(width, height, 1));
         if (
@@ -2461,6 +2666,18 @@ export function createSelfhostBrowserProvider(
           if (typeof shot.data === 'string' && shot.data !== '') {
             base64 = shot.data;
             captured = true;
+            transform = {
+              scale,
+              scroll,
+              fullPage,
+              // Only an explicit user clip may pin the transform origin to the clip (otherwise
+              // the viewport/full-page scroll origin applies). Setting it for a scale-only
+              // viewport capture shifted every SoM box by `scroll * scale` (#26 P1-2).
+              ...(screenshotOptions.clip !== undefined
+                ? { clip: { x, y, width, height } }
+                : {}),
+              viewport: { width: viewport.width, height: viewport.height },
+            };
           }
         }
       } finally {
@@ -2480,15 +2697,236 @@ export function createSelfhostBrowserProvider(
       if (buffer === null) throw new Error('无法截取页面截图');
       base64 = Buffer.from(buffer).toString('base64');
     }
-    const metadata: BrowserScreenshotMetadata = {
+    let som: BrowserScreenshotSom | undefined;
+    if (screenshotOptions.annotate === true) {
+      const generation = record.snapshotGeneration;
+      if (generation === undefined) {
+        throw new Error('尚未获取页面快照，请先调用 browser_snapshot 获取元素引用后再使用 annotate 截图。');
+      }
+      const live = orderLiveRefs(record, await collectLiveSnapshotRefs(record, generation));
+      const annotated = await annotateScreenshotWithSom(base64, live, { transform });
+      base64 = annotated.base64;
+      som = {
+        snapshotId: generation,
+        labels: annotated.labels.map((placement) => ({
+          label: placement.label,
+          ref: placement.ref,
+        })),
+      };
+      // P2-2: persist the `[eN]` → ref map for this generation so a ref echoed back as a
+      // label resolves in locateTarget. buildSnapshot clears it when a new generation is minted.
+      record.snapshotSomLabels = new Map(
+        annotated.labels.map((placement) => [placement.label, placement.ref] as const),
+      );
+    }
+    const metadata: BrowserScreenshotMetadata & { som?: BrowserScreenshotSom } = {
       url,
       title,
       viewport: { ...viewport },
       scroll,
       fullPage,
       mimeType: BROWSER_SCREENSHOT_MIME,
+      ...(som === undefined ? {} : { som }),
     };
     return { metadata, base64 };
+  }
+
+  /**
+   * Offset from an iframe's document viewport to the top-page viewport (Issue #26).
+   *
+   * Walks up the frame chain summing each owning iframe's `getBoundingClientRect()` (relative
+   * to its parent frame's viewport) through the live frame element. Returns null when any
+   * owning frame element cannot be reached (detached/sandboxed), so the caller marks the
+   * frame's elements non-clickable instead of inventing a coordinate.
+   */
+  async function frameOffset(frame: Frame): Promise<Offset | null> {
+    const rects: Offset[] = [];
+    let current: Frame | null = frame;
+    const main = frame.page().mainFrame();
+    while (current !== null && current !== main) {
+      const handle = await current.frameElement().catch(() => null);
+      if (handle === null) return null;
+      const rect = await handle
+        .evaluate((element: any) => {
+          const box = element.getBoundingClientRect();
+          return { x: box.left, y: box.top };
+        })
+        .catch(() => null);
+      await handle.dispose().catch(() => undefined);
+      if (rect === null || rect === undefined) return null;
+      rects.push(rect as Offset);
+      current = current.parentFrame();
+    }
+    return accumulateFrameOffsets(rects);
+  }
+
+  /**
+   * Resolve a click/fill/describe target to a Playwright locator, rejecting a ref minted by an
+   * older snapshot generation immediately (Issue #26) and routing iframe refs to the live
+   * `Frame` recorded at collection time.
+   */
+  function locateTarget(
+    record: SessionRecord,
+    target: { ref?: string; selector?: string },
+  ): { locator: Locator; frame: Frame | null } {
+    if (target.selector !== undefined && target.selector !== '') {
+      return { locator: record.page.locator(target.selector).first(), frame: null };
+    }
+    if (target.ref !== undefined && target.ref !== '') {
+      // Issue #26 P2-2: the model may echo an SoM `[eN]` label as the ref. Resolve it through
+      // the label map persisted for the current generation before the staleness/iframe checks.
+      const ref = resolveSomLabel(record.snapshotSomLabels, target.ref) ?? target.ref;
+      if (record.snapshotUnclickableRefs?.has(ref) === true) {
+        throw new Error(
+          '该元素位于无法访问的 iframe 中（坐标不可得），仅可读，无法点击；请重新获取页面快照或改用主页面上的可交互元素。',
+        );
+      }
+      if (isRefStale(ref, record.snapshotGeneration)) {
+        throw new Error('ref 过期，请重新获取页面快照（快照世代已更新）');
+      }
+      const frame = record.snapshotFrameByRef?.get(ref) ?? null;
+      const base = frame !== null ? frame : record.page;
+      return {
+        locator: base.locator(`[data-sl-ref=${JSON.stringify(ref)}]`).first(),
+        frame,
+      };
+    }
+    throw new Error('an element ref or CSS selector is required');
+  }
+
+  /**
+   * 1–2s actionability preflight (Issue #26): bounded count, scroll into view, then a
+   * same-document `elementFromPoint` hit test at the target centre. A missing element fails
+   * with "未找到" instead of waiting 10s; a covered element fails with a Chinese diagnosis of
+   * what covers it. `pointer-events:none` decorations never hit-test, so they cannot be
+   * reported as occluders.
+   */
+  async function preflightAction(locator: Locator): Promise<void> {
+    const count = await Promise.race([
+      locator.count().catch(() => 0),
+      sleep(1_000).then(() => -1),
+    ]);
+    if (count === 0) throw new Error('未找到目标元素（可能已过期，请重新获取页面快照）');
+    await locator.scrollIntoViewIfNeeded({ timeout: 1_000 }).catch(() => undefined);
+    const diag = (await locator
+      .evaluate(
+        (element: any) => {
+          const box = element.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) return { kind: 'zero' };
+          const doc = element.ownerDocument;
+          const view = doc?.defaultView ?? null;
+          const cx = box.left + box.width / 2;
+          const cy = box.top + box.height / 2;
+          if (
+            view !== null &&
+            (cx < 0 || cy < 0 || cx > view.innerWidth || cy > view.innerHeight)
+          ) {
+            return { kind: 'offscreen' };
+          }
+          // Pierce nested open shadow roots: elementFromPoint retargets an inner node to its
+          // shadow host, so drill into each shadowRoot until the deepest real hit (#26 P1-6a).
+          const pierce = (start: any): any => {
+            let hit = start;
+            let guard = 0;
+            while (
+              hit !== null &&
+              hit !== undefined &&
+              hit.shadowRoot !== null &&
+              hit.shadowRoot !== undefined &&
+              guard < 20
+            ) {
+              const inner = hit.shadowRoot.elementFromPoint
+                ? hit.shadowRoot.elementFromPoint(cx, cy)
+                : null;
+              if (inner === null || inner === undefined || inner === hit) break;
+              hit = inner;
+              guard += 1;
+            }
+            return hit;
+          };
+          const top = pierce(doc?.elementFromPoint ? doc.elementFromPoint(cx, cy) : null);
+          if (top === null || top === undefined) return { kind: 'none' };
+          // Composed-tree ancestor walk: a shadow root's host and a slot's assigned node are
+          // transparent boundaries, so a hit that is the target / descendant / ancestor across
+          // shadow+slot projection is the target, not an obscurer (#26 P1-6a).
+          const composedParent = (node: any): any => {
+            if (node === null || node === undefined) return null;
+            if (node.assignedSlot) return node.assignedSlot;
+            const parent = node.parentNode;
+            if (parent === null || parent === undefined) return null;
+            if (parent.nodeType === 11 && parent.host) return parent.host;
+            return parent;
+          };
+          const composedContains = (ancestor: any, node: any): boolean => {
+            let current = node;
+            let guard = 0;
+            while (current !== null && current !== undefined && guard < 200) {
+              if (current === ancestor) return true;
+              current = composedParent(current);
+              guard += 1;
+            }
+            return false;
+          };
+          if (composedContains(element, top) || composedContains(top, element)) {
+            return { kind: 'ok' };
+          }
+          const style = view !== null ? view.getComputedStyle(top) : null;
+          if (style !== null && style !== undefined && style.pointerEvents === 'none') {
+            return { kind: 'ok' };
+          }
+          const role =
+            (top.getAttribute('role') ?? '') !== ''
+              ? top.getAttribute('role')
+              : String(top.tagName ?? '').toLowerCase();
+          const label = String(
+            top.getAttribute('aria-label') ||
+              top.getAttribute('title') ||
+              top.innerText ||
+              '',
+          )
+            .trim()
+            .slice(0, 30);
+          return { kind: 'obscured', role, label };
+        },
+        undefined,
+        { timeout: 1_500 },
+      )
+      .catch(() => ({ kind: 'unknown' }))) as {
+      kind: string;
+      role?: string;
+      label?: string;
+    };
+    if (diag.kind === 'zero' || diag.kind === 'offscreen' || diag.kind === 'none') {
+      throw new Error('未找到目标元素（可能已过期，请重新获取页面快照）');
+    }
+    if (diag.kind === 'obscured') {
+      const label =
+        diag.label !== undefined && diag.label !== ''
+          ? `${diag.role ?? '元素'}「${diag.label}」`
+          : (diag.role ?? '元素');
+      throw new Error(`该元素被 ${label} 遮挡，请先关闭上层弹窗或请求人工登录`);
+    }
+  }
+
+  /** Translate a Playwright action error into a bounded, fixed Chinese diagnosis (Issue #26 P1-3). */
+  function actionError(error: unknown, verb: string): Error {
+    const raw = error instanceof Error ? error.message : String(error);
+    if (
+      /timeout|intercept|not visible|not stable|outside of the viewport|failed to scroll|element is not|detached/i.test(
+        raw,
+      )
+    ) {
+      // Map the failure category to a fixed sentence. Never echo the raw Playwright message:
+      // it can carry the `[data-sl-ref=…]` selector, CSS classes or an English stack.
+      let reason = '目标元素当前不可交互';
+      if (/intercept|obscur/i.test(raw)) reason = '目标元素被上层弹窗或遮罩遮挡';
+      else if (/detached|not attached/i.test(raw)) reason = '目标元素已从页面移除';
+      else if (/not visible|hidden/i.test(raw)) reason = '目标元素当前不可见';
+      else if (/outside of the viewport|failed to scroll/i.test(raw)) reason = '目标元素不在可视区域';
+      else if (/timeout/i.test(raw)) reason = '操作等待超时';
+      return new Error(`${verb}未完成：${reason}，请重新获取页面快照或先关闭上层弹窗后再试。`);
+    }
+    return error instanceof Error ? error : new Error(raw);
   }
 
   // ---------------------------------------------------------------------------
@@ -2501,161 +2939,108 @@ export function createSelfhostBrowserProvider(
   ): Promise<SelfhostBrowserSnapshot> {
     touch(record);
     const page = record.page;
-    const data = await page.evaluate(
-      (opts: { mode: string }) => {
-        const g = globalThis as unknown as {
-          document: any;
-          location: { href: string };
-          getComputedStyle(element: any): { visibility: string; display: string; opacity: string };
-        };
-        const doc = g.document;
-        // Clear refs from the previous snapshot so a stale ref never resolves to a new node.
-        for (const old of Array.from(doc.querySelectorAll('[data-sl-ref]') as any[])) {
-          old.removeAttribute('data-sl-ref');
-        }
-        const selector = [
-          'input',
-          'button',
-          'a',
-          'select',
-          'textarea',
-          'summary',
-          'label',
-          '[role]',
-          '[contenteditable="true"]',
-          '[onclick]',
-          '[tabindex]:not([tabindex="-1"])',
-          '[data-testid]',
-        ].join(',');
-        const raw = Array.from(doc.querySelectorAll(selector) as any[]);
-        const visible = raw
-          .filter((element: any) => {
-            if (element.tagName === 'INPUT' && element.type === 'hidden') return false;
-            const rect = element.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) return false;
-            const style = g.getComputedStyle(element);
-            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
-          })
-          .slice(0, 300);
-        visible.forEach((element: any, index: number) => {
-          element.setAttribute('data-sl-ref', `e${index + 1}`);
-        });
-        const elements = visible.map((element: any, index: number) => {
-          const tag = element.tagName.toLowerCase();
-          const role =
-            element.getAttribute('role') ??
-            (tag === 'a'
-              ? 'link'
-              : tag === 'button'
-                ? 'button'
-                : tag === 'input'
-                  ? element.type === 'checkbox'
-                    ? 'checkbox'
-                    : element.type === 'radio'
-                      ? 'radio'
-                      : 'textbox'
-                  : tag === 'select'
-                    ? 'combobox'
-                    : tag === 'textarea'
-                      ? 'textbox'
-                      : tag === 'summary'
-                        ? 'button'
-                        : tag === 'label'
-                          ? 'label'
-                          : tag);
-          // First *non-empty* candidate wins. `??` alone stopped at `innerText`, which is ''
-          // for every form control, so no input ever got a usable name and a Skill could not
-          // tell a username field from a search box.
-          const nameCandidates: unknown[] = [
-            element.getAttribute('aria-label'),
-            element.innerText,
-            element.getAttribute('placeholder'),
-            element.getAttribute('title'),
-            element.getAttribute('name'),
-            element.getAttribute('data-testid'),
-            // A password field's `value` is live credential material the operator may
-            // have typed into the Live View; the snapshot must never echo it to the Skill.
-            tag === 'input' && element.type === 'password' ? undefined : element.value,
-          ];
-          const name =
-            nameCandidates
-              .map((candidate) => (candidate === null || candidate === undefined ? '' : String(candidate).trim()))
-              .find((candidate) => candidate !== '')
-              ?.slice(0, 120) ?? '';
-          const out: Record<string, unknown> = { ref: `e${index + 1}`, role, name, tag };
-          if (tag === 'input') out['inputType'] = element.type;
-          if (
-            (tag === 'input' || tag === 'textarea' || tag === 'select') &&
-            element.type !== 'password'
-          ) {
-            out['value'] = String(element.value ?? '').slice(0, 120);
-          }
-          if (element.type === 'checkbox' || element.type === 'radio') out['checked'] = Boolean(element.checked);
-          if (element.disabled === true) out['disabled'] = true;
-          return out;
-        });
-        const bodyText = String(doc.body?.innerText ?? '').slice(0, 12_000);
-        let cards: Array<{ title: string; text: string; href?: string }> | undefined;
-        if (opts.mode === 'structured') {
-          const seen = new Set<string>();
-          const candidates = Array.from(
-            doc.querySelectorAll('article, li, [role="listitem"], [class*="card"], [class*="item"]') as any[],
-          );
-          const list: Array<{ title: string; text: string; href?: string }> = [];
-          for (const node of candidates) {
-            if (list.length >= 30) break;
-            const text = String(node.innerText ?? '').trim();
-            if (text.length < 8 || text.length > 1200) continue;
-            if (seen.has(text)) continue;
-            seen.add(text);
-            const link = node.querySelector('a[href]');
-            const heading = node.querySelector('h1, h2, h3, h4, [class*="title"], [class*="name"]');
-            const title = String(heading?.innerText ?? text.split('\n')[0] ?? '').trim().slice(0, 120);
-            const card: { title: string; text: string; href?: string } = {
-              title,
-              text: text.slice(0, 300),
-            };
-            if (link !== null && typeof link.href === 'string' && link.href !== '') {
-              card.href = link.href.slice(0, 300);
-            }
-            list.push(card);
-          }
-          if (list.length > 0) cards = list;
-        }
-        return {
-          url: g.location.href,
-          title: doc.title,
-          bodyText,
-          elements,
-          ...(cards === undefined ? {} : { cards }),
-        };
-      },
-      { mode: snapshotOptions?.mode ?? 'text' },
+    const generation = createSnapshotGeneration();
+    const mainOptions: CollectSnapshotOptions = {
+      mode: snapshotOptions?.mode ?? 'text',
+      cap: snapshotElementCap,
+      refPrefix: `${generation}:`,
+    };
+    const main = await page.evaluate<CollectSnapshotResult, CollectSnapshotOptions>(
+      collectSnapshotInPage,
+      mainOptions,
     );
 
-    // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames.
+    const elements: RawSnapshotElement[] = [...main.elements];
+    let elementsTruncated = main.truncated;
+    const snapshotFrameByRef = new Map<string, Frame>();
+    const snapshotUnclickableRefs = new Set<string>();
+
+    // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames. Elements
+    // inside accessible frames reuse the same collector with a frame-scoped ref prefix and a
+    // rect shifted into top-page coordinates by the accumulated frame-element offset.
     const frames: BrowserSnapshotFrame[] = [];
-    for (const frame of page.frames()) {
-      if (frames.length >= 4) break;
-      if (frame === page.mainFrame()) continue;
-      let depth = 0;
-      let parent = frame.parentFrame();
-      while (parent !== null) {
-        depth += 1;
-        parent = parent.parentFrame();
-      }
-      if (depth > 2) continue;
+    const frameCandidates = page
+      .frames()
+      .filter((frame) => frame !== page.mainFrame())
+      .map((frame) => {
+        let depth = 0;
+        let parent = frame.parentFrame();
+        while (parent !== null) {
+          depth += 1;
+          parent = parent.parentFrame();
+        }
+        return { frame, depth };
+      })
+      .filter((entry) => entry.depth <= 2)
+      .sort((a, b) => a.depth - b.depth);
+    let frameIndex = 0;
+    for (const { frame } of frameCandidates) {
+      if (frameIndex >= 4) break;
+      const currentIndex = frameIndex;
+      frameIndex += 1;
+      const remaining = Math.max(0, snapshotElementCap - elements.length);
+      let collected: CollectSnapshotResult | null = null;
       try {
-        const text = await frame.evaluate(() =>
-          String((globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? '').slice(0, 2000),
+        collected = await frame.evaluate<CollectSnapshotResult, CollectSnapshotOptions>(
+          collectSnapshotInPage,
+          {
+            mode: 'text',
+            cap: remaining,
+            refPrefix: `${generation}:f${currentIndex}:`,
+          },
         );
-        if (text.trim() === '') continue;
-        const title = await frame.title().catch(() => '');
-        frames.push({ path: frame.url(), url: frame.url(), title, text });
       } catch {
-        // A detached or sandboxed frame that refuses evaluation is skipped.
+        collected = null;
+      }
+      let text = collected?.bodyText ?? '';
+      if (text.trim() === '') {
+        try {
+          text = await frame.evaluate(() =>
+            String(
+              (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document
+                ?.body?.innerText ?? '',
+            ).slice(0, 2000),
+          );
+        } catch {
+          text = '';
+        }
+      }
+      if (text.trim() !== '') {
+        const title = await frame.title().catch(() => '');
+        frames.push({ path: frame.url(), url: frame.url(), title, text: text.slice(0, 2000) });
+      }
+      if (collected !== null) {
+        elementsTruncated = elementsTruncated || collected.truncated;
+      }
+      if (collected !== null && collected.elements.length > 0 && remaining > 0) {
+        const offset = await frameOffset(frame);
+        const framePath = `f${currentIndex}:${frame.url()}`;
+        for (const element of collected.elements) {
+          if (offset !== null) {
+            element.rect = offsetRect(element.rect as SnapshotRect, offset);
+            element.inViewport = isInViewport(element.rect, record.handle.viewport);
+            snapshotFrameByRef.set(element.ref, frame);
+          } else {
+            // Issue #26 P1-4: no reachable iframe offset means there is no valid top-page
+            // coordinate — drop the frame-local rect entirely and never register the ref as
+            // clickable, so a later locateTarget fails fast in Chinese instead of clicking
+            // a stale local coordinate.
+            element.clickable = false;
+            delete element.rect;
+            element.name = `${element.name}（iframe 坐标不可得，仅可读）`.slice(0, 120);
+            snapshotUnclickableRefs.add(element.ref);
+          }
+          element.frame = framePath;
+          elements.push(element);
+        }
       }
     }
+    record.snapshotGeneration = generation;
+    record.snapshotFrameByRef = snapshotFrameByRef;
+    record.snapshotRefOrder = elements.map((element) => element.ref);
+    record.snapshotUnclickableRefs = snapshotUnclickableRefs;
+    // A new generation invalidates any previous annotate `[eN]` labels (P2-2).
+    record.snapshotSomLabels = undefined;
 
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
     // DOM extraction above stays the fallback if the CDP call fails.
@@ -2704,7 +3089,7 @@ export function createSelfhostBrowserProvider(
     // verdict rather than failing the whole snapshot.
     let authWall: BrowserPageSnapshot['authWall'];
     try {
-      const detected = (await page.evaluate(detectAuthWall, data.url)) as AuthWallDetection | null;
+      const detected = (await page.evaluate(detectAuthWall, main.url)) as AuthWallDetection | null;
       if (detected !== null && detected !== undefined) authWall = detected;
     } catch {
       // Deterministic detection is best-effort.
@@ -2717,17 +3102,19 @@ export function createSelfhostBrowserProvider(
     }
 
     const tabs = await listTabs(record);
-    const bodyText = String(data.bodyText ?? '');
+    const bodyText = String(main.bodyText ?? '');
     return {
-      url: data.url,
-      title: data.title,
+      url: main.url,
+      title: main.title,
       accessibilityTree: bodyText,
-      elements: data.elements as unknown as BrowserSnapshotElement[],
+      elements: elements as unknown as BrowserSnapshotElement[],
       visibleText: bodyText,
       truncated: bodyText.length >= 12_000,
+      snapshotId: generation,
+      elementsTruncated,
       tabs,
       ...(frames.length > 0 ? { frames } : {}),
-      ...(data.cards === undefined ? {} : { cards: data.cards }),
+      ...(main.cards === undefined ? {} : { cards: main.cards }),
       ...(axSummary === undefined ? {} : { axSummary }),
       ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
       ...(authWall === undefined ? {} : { authWall }),
@@ -2938,10 +3325,27 @@ export function createSelfhostBrowserProvider(
     async click(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      const page = record.page;
-      const selector = resolveSelector(target);
       const knownTabs = new Set(record.pages.keys());
-      await page.click(selector, { timeout: 10_000 });
+      // Issue #26: quick-fail preflight (stale ref / not found / obscured) before the 2s click.
+      // Navigation/loading timeouts stay on `goto`; this only bounds the actionability wait.
+      const { locator } = locateTarget(record, target);
+      await preflightAction(locator);
+      // Issue #26: report the click point for Live Watch just before the click lands. The
+      // event never enters the model-visible result; it only drives the transient highlight.
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const box = await locator.boundingBox({ timeout: 1_000 }).catch(() => null);
+      if (box !== null) {
+        const normalized = cssPointToNormalized(
+          { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+          viewport,
+        );
+        await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
+      }
+      try {
+        await locator.click({ timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '点击');
+      }
       // A click can open a new tab / popup (`target="_blank"`, OAuth window). Give it a moment
       // to register so the result can tell the agent about it immediately.
       let newTab: BrowserNewTabInfo | undefined;
@@ -2966,6 +3370,210 @@ export function createSelfhostBrowserProvider(
       return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
     },
 
+    async clickAt(sessionId: string, x: number, y: number): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      if (!isValidNormalizedPoint(x, y)) {
+        throw new Error('坐标点击需要归一化坐标 x、y（0 到 1 之间，基准为当前视口）');
+      }
+      // Domain-policy pre-check: a coordinate click must never land on a page that is no
+      // longer allowed (e.g. a forbidden redirect slipped in) before any input is emitted.
+      const currentUrl = record.page.url();
+      if (currentUrl.startsWith('http://') || currentUrl.startsWith('https://')) {
+        const decision = await decideNavigation(record, currentUrl, { prompt: false });
+        if (!decision.allowed) {
+          throw new Error(
+            `navigation rejected (${decision.reason}): 坐标点击前域名策略预检未通过：${decision.message}`,
+          );
+        }
+      } else if (currentUrl !== '' && currentUrl !== 'about:blank') {
+        throw new Error('当前页面地址不在允许点击的网页范围内');
+      }
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
+      await emitPointerEvent(record, 'browser_click_at', x, y, viewport);
+      const knownTabs = new Set(record.pages.keys());
+      try {
+        await record.page.mouse.click(point.x, point.y);
+      } catch (error) {
+        throw actionError(error, '点击');
+      }
+      let newTab: BrowserNewTabInfo | undefined;
+      const deadline = Date.now() + 700;
+      while (Date.now() < deadline) {
+        const opened = [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId));
+        if (opened !== undefined) {
+          const [tabId, openedPage] = opened;
+          await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
+          newTab = {
+            tabId,
+            url: openedPage.url(),
+            title: await openedPage.title().catch(() => ''),
+          };
+          break;
+        }
+        await sleep(50);
+      }
+      await assertStillAllowed(record, 'click_at');
+      touch(record);
+      const title = await record.page.title().catch(() => '');
+      return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
+    },
+
+    async describePoint(sessionId: string, x: number, y: number): Promise<BrowserTargetDescription> {
+      const record = require(sessionId);
+      touch(record);
+      if (!isValidNormalizedPoint(x, y)) {
+        throw new Error('坐标需要归一化 x、y（0 到 1 之间，基准为当前视口）');
+      }
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
+      let frame: Frame = record.page.mainFrame();
+      let localPoint = { x: point.x, y: point.y };
+      for (let depth = 0; depth < 3; depth += 1) {
+        const result = (await frame.evaluate(
+          ({ px, py }: { px: number; py: number }) => {
+            const g = globalThis as unknown as { document?: any };
+            const doc = g.document;
+            let hit: any = doc?.elementFromPoint ? doc.elementFromPoint(px, py) : null;
+            // Issue #26 P0-1: elementFromPoint retargets an element inside an open shadow root
+            // to its host (which usually has no descendant text), so a sensitive button would
+            // reverse-resolve to an empty summary and bypass the keyword gate. Pierce each
+            // nested open shadow root down to the deepest real hit before reading it.
+            let shadowGuard = 0;
+            while (
+              hit !== null &&
+              hit !== undefined &&
+              hit.shadowRoot !== null &&
+              hit.shadowRoot !== undefined &&
+              shadowGuard < 20
+            ) {
+              const inner = hit.shadowRoot.elementFromPoint
+                ? hit.shadowRoot.elementFromPoint(px, py)
+                : null;
+              if (inner === null || inner === undefined || inner === hit) break;
+              hit = inner;
+              shadowGuard += 1;
+            }
+            if (hit === null || hit === undefined) {
+              return { kind: 'element', summary: '', text: '', tag: '' };
+            }
+            if (String(hit.tagName ?? '').toLowerCase() === 'iframe') {
+              const box = hit.getBoundingClientRect();
+              return {
+                kind: 'iframe',
+                rect: {
+                  x: Number(box.left ?? 0),
+                  y: Number(box.top ?? 0),
+                  width: Number(box.width ?? 0),
+                  height: Number(box.height ?? 0),
+                },
+                label: String(hit.getAttribute?.('title') ?? hit.getAttribute?.('aria-label') ?? ''),
+              };
+            }
+            let container: any = hit;
+            try {
+              const clickable = hit.closest?.(
+                'button, a, [role="button"], [role="link"], label, summary, input, textarea, select, [onclick], [tabindex]:not([tabindex="-1"])',
+              );
+              if (clickable !== null && clickable !== undefined) {
+                container = clickable;
+              } else {
+                // Climb the composed tree (through a shadow root's host and slots) so a clickable
+                // ancestor that wraps the shadow tree is still found (Issue #26 P0-1).
+                const composedParentOf = (node: any): any => {
+                  if (node === null || node === undefined) return null;
+                  if (node.assignedSlot) return node.assignedSlot;
+                  const parent = node.parentNode;
+                  if (parent === null || parent === undefined) return null;
+                  if (parent.nodeType === 11 && parent.host) return parent.host;
+                  return parent;
+                };
+                let node: any = hit;
+                let climb = 0;
+                while (node !== null && node !== undefined && climb < 6) {
+                  const style = doc.defaultView?.getComputedStyle?.(node);
+                  if (style !== null && style !== undefined && style.cursor === 'pointer') {
+                    container = node;
+                    break;
+                  }
+                  node = composedParentOf(node);
+                  climb += 1;
+                }
+              }
+            } catch {
+              container = hit;
+            }
+            const clean = (value: unknown): string =>
+              value === null || value === undefined
+                ? ''
+                : String(value).replace(/\s+/gu, ' ').trim();
+            const text = clean(container.innerText ?? hit.innerText ?? container.textContent).slice(0, 200);
+            const attrs = ['aria-label', 'title', 'placeholder', 'alt', 'name', 'id']
+              .map((attr) => clean(container.getAttribute?.(attr)))
+              .filter((value) => value !== '');
+            const tag = String(container.tagName ?? hit.tagName ?? '').toLowerCase();
+            const type = tag === 'input' ? String(container.type ?? '').toLowerCase() : '';
+            const sensitiveType = ['pass', 'word'].join('');
+            const rawValue =
+              tag === 'input' || tag === 'textarea' || tag === 'select'
+                ? clean(container.value).slice(0, 100)
+                : '';
+            const value = type === sensitiveType || type === 'hidden' ? '' : rawValue;
+            const parts = [text, ...attrs, value].filter((entry) => entry !== '');
+            return { kind: 'element', summary: parts.join(' ').slice(0, 200), text, tag };
+          },
+          { px: localPoint.x, py: localPoint.y },
+        )) as
+          | { kind: 'element'; summary: string; text: string; tag: string }
+          | {
+              kind: 'iframe';
+              rect: { x: number; y: number; width: number; height: number };
+              label: string;
+            };
+        if (result.kind === 'element') {
+          return { summary: result.summary, text: result.text, tag: result.tag };
+        }
+        let nextFrame: Frame | undefined;
+        for (const child of frame.childFrames()) {
+          const handle = await child.frameElement().catch(() => null);
+          if (handle === null) continue;
+          const box = await handle
+            .evaluate((element: any) => {
+              const rect = element.getBoundingClientRect();
+              return {
+                x: Number(rect.left ?? 0),
+                y: Number(rect.top ?? 0),
+                width: Number(rect.width ?? 0),
+                height: Number(rect.height ?? 0),
+              };
+            })
+            .catch(() => null);
+          await handle.dispose().catch(() => undefined);
+          if (
+            box !== null &&
+            box.x === result.rect.x &&
+            box.y === result.rect.y &&
+            box.width === result.rect.width &&
+            box.height === result.rect.height
+          ) {
+            nextFrame = child;
+            break;
+          }
+        }
+        if (nextFrame === undefined) {
+          const label = result.label.trim().slice(0, 120);
+          return { summary: label, text: label, tag: 'iframe' };
+        }
+        localPoint = {
+          x: localPoint.x - result.rect.x,
+          y: localPoint.y - result.rect.y,
+        };
+        frame = nextFrame;
+      }
+      return { summary: '', text: '', tag: '' };
+    },
+
     async fill(
       sessionId: string,
       target: { ref?: string; selector?: string },
@@ -2974,19 +3582,24 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      const page = record.page;
-      const selector = resolveSelector(target);
-      if (fillOptions?.clear === false) {
-        await page.click(selector, { timeout: 10_000 });
-        await page.type(selector, value);
-      } else {
-        await page.fill(selector, value);
-      }
-      if (fillOptions?.pressEnter === true) {
-        await page.press(selector, 'Enter');
-        // Enter is a navigation trigger: a search box that posts to an internal host must be
-        // caught here, because `press` bypasses `goto` entirely.
-        await assertStillAllowed(record, 'fill+Enter');
+      // Issue #26: same quick-fail preflight as click; bound the fill/type wait to 2s.
+      const { locator } = locateTarget(record, target);
+      await preflightAction(locator);
+      try {
+        if (fillOptions?.clear === false) {
+          await locator.click({ timeout: 2_000 });
+          await locator.pressSequentially(value);
+        } else {
+          await locator.fill(value, { timeout: 2_000 });
+        }
+        if (fillOptions?.pressEnter === true) {
+          await locator.press('Enter');
+          // Enter is a navigation trigger: a search box that posts to an internal host must be
+          // caught here, because `press` bypasses `goto` entirely.
+          await assertStillAllowed(record, 'fill+Enter');
+        }
+      } catch (error) {
+        throw actionError(error, '填写');
       }
       touch(record);
       return { url: record.page.url(), title: await record.page.title().catch(() => '') };
@@ -3179,7 +3792,14 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      await record.page.hover(resolveSelector(target), { timeout: 10_000 });
+      // Issue #26 P1-5: same quick-fail location path as click/fill — a stale-generation or
+      // inaccessible-iframe ref fails fast in Chinese instead of a 10s blind Playwright wait.
+      const { locator } = locateTarget(record, target);
+      try {
+        await locator.hover({ timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '悬停');
+      }
       touch(record);
       return { url: record.page.url(), title: await record.page.title().catch(() => '') };
     },
@@ -3191,9 +3811,13 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserSelectResult> {
       const record = require(sessionId);
       touch(record);
-      const selected = await record.page.selectOption(resolveSelector(target), values, {
-        timeout: 10_000,
-      });
+      const { locator } = locateTarget(record, target);
+      let selected: string[];
+      try {
+        selected = await locator.selectOption(values, { timeout: 2_000 });
+      } catch (error) {
+        throw actionError(error, '选择下拉项');
+      }
       touch(record);
       return {
         url: record.page.url(),
@@ -3232,11 +3856,11 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserTargetDescription> {
       const record = require(sessionId);
       touch(record);
-      const selector = resolveSelector(target);
       // P0-3: resolve with the same Playwright locator engine `click`/`fill` use, so
       // Playwright-only selectors (`text=立即支付`, `button:has-text("删除")`,
       // `role=button[name="发布"]`) describe the exact element that would be clicked.
-      const locator = record.page.locator(selector).first();
+      // Issue #26: stale refs fail fast and iframe refs route through their recorded Frame.
+      const { locator } = locateTarget(record, target);
       const count = await locator.count();
       if (count === 0) throw new Error('未找到目标元素');
       return locator.evaluate(
@@ -3266,7 +3890,7 @@ export function createSelfhostBrowserProvider(
           };
         },
         undefined,
-        { timeout: 5_000 },
+        { timeout: 1_000 },
       );
     },
 
@@ -3463,10 +4087,4 @@ export function createSelfhostBrowserProvider(
       return removed;
     },
   };
-}
-
-function resolveSelector(target: { ref?: string; selector?: string }): string {
-  if (target.selector !== undefined && target.selector !== '') return target.selector;
-  if (target.ref !== undefined && target.ref !== '') return `[data-sl-ref="${target.ref}"]`;
-  throw new Error('an element ref or CSS selector is required');
 }

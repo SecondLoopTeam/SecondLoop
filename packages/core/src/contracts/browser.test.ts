@@ -8,7 +8,9 @@ import {
   matchesAllowedDomain,
   normalizeHostname,
   skillDeclaresBrowserTools,
+  type BrowserPageSnapshot,
 } from './browser.js';
+import type { BrowserPointerPayload } from './graph.js';
 
 /**
  * The lexical half of the SSRF defence.
@@ -313,11 +315,55 @@ describe('browser tool capability predicate', () => {
       'browser_switch_tab',
       'browser_screenshot',
       'request_sensitive_action',
+      'browser_click_at',
     ]);
-    expect(BROWSER_TOOL_NAMES).toHaveLength(17);
+    expect(BROWSER_TOOL_NAMES).toHaveLength(18);
     expect(skillDeclaresBrowserTools(['browser_goto'])).toBe(true);
     expect(skillDeclaresBrowserTools(['browser_screenshot'])).toBe(true);
+    expect(skillDeclaresBrowserTools(['browser_click_at'])).toBe(true);
     expect(skillDeclaresBrowserTools(['mcp__browser__goto'])).toBe(true);
     expect(skillDeclaresBrowserTools(['read_file', 'write_file'])).toBe(false);
+  });
+});
+
+describe('Issue #26 shared contract shapes', () => {
+  it('extends snapshot elements with optional geometry/diagnosis fields and snapshotId', () => {
+    const snapshot = {
+      url: 'https://example.com/',
+      title: 'Example',
+      accessibilityTree: 'Example',
+      snapshotId: 'gen-1',
+      elements: [
+        {
+          ref: 'e1',
+          role: 'button',
+          name: '关闭',
+          tag: 'svg',
+          rect: { x: 10, y: 20, width: 24, height: 24 },
+          inViewport: true,
+          visible: true,
+          obscuredBy: 'div.login-modal',
+          clickable: false,
+          frame: 'iframe[0]',
+        },
+      ],
+    } satisfies BrowserPageSnapshot;
+    expect(snapshot.snapshotId).toBe('gen-1');
+    expect(snapshot.elements[0]?.rect).toEqual({ x: 10, y: 20, width: 24, height: 24 });
+  });
+
+  it('defines the browser_pointer payload with normalized viewport coordinates', () => {
+    const payload = {
+      browserSessionId: 's1',
+      tool: 'browser_click_at',
+      nx: 0.5,
+      ny: 0.25,
+      vw: 1280,
+      vh: 800,
+      toolCallId: 'call-1',
+    } satisfies BrowserPointerPayload;
+    expect(payload.nx).toBeGreaterThanOrEqual(0);
+    expect(payload.nx).toBeLessThanOrEqual(1);
+    expect(payload.tool).toBe('browser_click_at');
   });
 });

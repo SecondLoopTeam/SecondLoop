@@ -418,6 +418,9 @@ async function main() {
       '--external:playwright-core',
       '--external:chromium-bidi',
       '--external:ws',
+      // Native addon (skia `.node`) cannot be inlined by esbuild; keep it external and a
+      // runtime dependency of the server (see package.json) so `node dist/server.js` resolves it.
+      '--external:@napi-rs/canvas',
       // Some CJS-only transitive deps of `ai` (e.g. @vercel/oidc's token-util) call
       // `require('path')`. Left as-is, the ESM bundle crashes at boot with
       // `Dynamic require of "path" is not supported`. This banner gives the bundle a real

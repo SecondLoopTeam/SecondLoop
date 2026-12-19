@@ -1507,3 +1507,91 @@ describe('browser_scroll real change signal', () => {
     expect(payload.visibleSummary).toBe('item 21 item 22 item 23');
   });
 });
+
+describe('browser_fill structured quick-fail (P2-4)', () => {
+  it('returns {status,reason,nextStep} when fill fails instead of throwing a bare error', async () => {
+    const calls = newCalls();
+    const base = fakeProvider(calls) as unknown as Record<string, unknown>;
+    const provider = {
+      ...base,
+      async fill() {
+        throw new Error('未找到目标元素，请重新获取页面快照');
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_fill', { ref: 'g1:secret-ref', value: 'hello' }),
+    );
+    expect(isError).toBe(true);
+    const payload = JSON.parse(text) as Record<string, unknown>;
+    expect(payload.status).toBe('failed');
+    expect(payload.reason).toBe('not_actionable');
+    expect(typeof payload.nextStep).toBe('string');
+    // The failing result echoes a Chinese diagnosis, never the raw ref.
+    expect(text).not.toContain('g1:secret-ref');
+  });
+});
+
+describe('browser_click_at fail-closed when describePoint cannot resolve (P0-1)', () => {
+  function coordinateProvider(describePoint: () => Promise<{ summary: string; text: string; tag: string }>) {
+    const calls = newCalls();
+    const base = fakeProvider(calls) as unknown as Record<string, unknown>;
+    const state = { clicked: 0 };
+    const checkpoints: Array<{ checkpointKind: string }> = [];
+    const provider = {
+      ...base,
+      describePoint,
+      async clickAt() {
+        state.clicked += 1;
+        return { url: 'https://example.com/account', title: 'Account' };
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      humanLoginWaitMs: 10,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint as unknown as { checkpointKind: string });
+      },
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      supportsVision: 'true',
+    });
+    return { gateway, token, state, checkpoints };
+  }
+
+  it('forces a sensitive_action confirmation when describePoint throws', async () => {
+    const { gateway, token, state, checkpoints } = coordinateProvider(async () => {
+      throw new Error('describePoint boom');
+    });
+    await toolText(await callTool(gateway, token, 'browser_click_at', { x: 0.5, y: 0.5 }));
+    expect(checkpoints.some((entry) => entry.checkpointKind === 'sensitive_action')).toBe(true);
+    expect(state.clicked).toBe(0);
+  });
+
+  it('forces a sensitive_action confirmation when describePoint returns an empty description', async () => {
+    const { gateway, token, state, checkpoints } = coordinateProvider(async () => ({
+      summary: '',
+      text: '',
+      tag: '',
+    }));
+    await toolText(await callTool(gateway, token, 'browser_click_at', { x: 0.4, y: 0.6 }));
+    expect(checkpoints.some((entry) => entry.checkpointKind === 'sensitive_action')).toBe(true);
+    expect(state.clicked).toBe(0);
+  });
+});

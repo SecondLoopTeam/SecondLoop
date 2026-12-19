@@ -94,6 +94,14 @@ ENV NODE_ENV=production \
     SECONDLOOP_PORT=3080
 WORKDIR /app/apps/selfhost-server
 
+# The SoM overlay rasteriser (@napi-rs/canvas) measures and draws `[eN]` chips with a system
+# font. `node:22-bookworm-slim` ships no fonts, so `measureText` can return 0 and every chip
+# renders blank (Issue #26 P1-6b). Install DejaVu + fontconfig so the rasteriser always has a
+# real face; browser-som.ts additionally tries to register this DejaVu file explicitly.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig \
+    && rm -rf /var/lib/apt/lists/*
+
 # /app carries the workspace manifests (apps/selfhost-server/package.json has
 # "type": "module", which Node needs to load dist/server.js as ESM) plus the
 # prod node_modules tree; only the bundle is overlaid from the build stage.

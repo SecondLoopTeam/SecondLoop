@@ -163,13 +163,52 @@ export function renderLiveViewHtml(params: {
   const wsPathLiteral = JSON.stringify(wsPath).replaceAll('</', '<\\/');
   return `<!doctype html><html><head><meta charset="utf-8"><title>SecondLoop Live View</title>
 <style>html,body{margin:0;padding:0;background:#0b0f14;overflow:hidden;height:100%}
-#cv{display:block;margin:0 auto;touch-action:none}#hint{position:fixed;left:8px;bottom:6px;font:12px sans-serif;color:#678}</style>
-</head><body><canvas id="cv"></canvas><div id="hint"></div>
+#stage{position:relative;margin:0 auto;touch-action:none}
+#cv{display:block;width:100%;height:100%}
+#hl{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+#hint{position:fixed;left:8px;bottom:6px;font:12px sans-serif;color:#678}</style>
+</head><body><div id="stage"><canvas id="cv"></canvas><canvas id="hl"></canvas></div><div id="hint"></div>
 <textarea id="ime" aria-hidden="true" style="position:fixed;opacity:0;left:-9999px;top:-9999px"></textarea>
 <script>
-const cv=document.getElementById('cv'),ctx=cv.getContext('2d'),ime=document.getElementById('ime');
+const stage=document.getElementById('stage'),cv=document.getElementById('cv'),ctx=cv.getContext('2d'),hl=document.getElementById('hl'),hctx=hl.getContext('2d'),ime=document.getElementById('ime');
 let imgW=1280,imgH=800,last=null,ws;
-function layout(){const aspect=imgW/imgH;const cw=Math.min(window.innerWidth,window.innerHeight*aspect);const ch=cw/aspect;cv.style.width=cw+'px';cv.style.height=ch+'px';cv.width=cw;cv.height=ch;if(last)ctx.drawImage(last,0,0,cw,ch);}
+// Issue #26 click-location highlight: a separate transparent canvas layer above the frame so
+// the frame's per-frame redraw never overpaints the fading ring. hl is sized to the decoded
+// frame's natural imgW×imgH and CSS-stretched to the same box as cv, so normalized coords
+// map identically at the 960×600 hub and the 1280×800 bridge.
+let hlState=null,hlRaf=0;
+function clamp01(v){return v<0?0:v>1?1:v;}
+function hlRadius(){return Math.max(12,Math.round(Math.min(imgW,imgH)*0.045));}
+function renderHighlight(){
+  if(!hctx)return false;
+  hctx.clearRect(0,0,hl.width,hl.height);
+  if(hlState===null||last===null)return false;
+  const DUR=800,age=Date.now()-hlState.start;
+  if(age>=DUR){hlState=null;return false;}
+  const p=1-age/DUR;
+  const cx=clamp01(hlState.nx)*imgW,cy=clamp01(hlState.ny)*imgH,r=hlRadius();
+  // Colour is sampled ONCE per frame arrival (see sampleDark/layout), never per rAF tick: the
+  // old per-frame getImageData forced ~48 GPU→CPU readbacks during an 800ms fade (P2-3).
+  const dark=hlState.dark!==false;
+  const core=dark?'#f59e0b':'#ea580c';
+  hctx.save();
+  hctx.globalAlpha=0.35+0.65*p;
+  hctx.lineWidth=Math.max(4,r*0.34);
+  hctx.strokeStyle='rgba(255,255,255,'+(0.9*p)+')';
+  hctx.beginPath();hctx.arc(cx,cy,r,0,Math.PI*2);hctx.stroke();
+  hctx.lineWidth=Math.max(2,r*0.18);
+  hctx.strokeStyle=core;
+  hctx.beginPath();hctx.arc(cx,cy,r,0,Math.PI*2);hctx.stroke();
+  hctx.beginPath();hctx.arc(cx,cy,Math.max(2,r*0.12),0,Math.PI*2);hctx.fillStyle=core;hctx.fill();
+  hctx.restore();
+  return true;
+}
+function sampleDark(nx,ny){try{const sx=Math.round(clamp01(nx)*cv.width),sy=Math.round(clamp01(ny)*cv.height);const d=ctx.getImageData(sx,sy,1,1).data;return (0.2126*d[0]+0.7152*d[1]+0.0722*d[2])/255<0.5;}catch(e){return true;}}
+function tickHighlight(){hlRaf=0;if(renderHighlight())hlRaf=requestAnimationFrame(tickHighlight);}
+function startHighlight(nx,ny){hlState={nx:nx,ny:ny,start:Date.now(),dark:sampleDark(nx,ny)};if(hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);}
+// layout runs on every new frame and resize: sample the ring colour once, draw, then make sure
+// the rAF loop is running so a highlight started before the first frame still fades out (P2-3).
+function layout(){const aspect=imgW/imgH;const cw=Math.min(window.innerWidth,window.innerHeight*aspect);const ch=cw/aspect;stage.style.width=cw+'px';stage.style.height=ch+'px';cv.style.width=cw+'px';cv.style.height=ch+'px';cv.width=cw;cv.height=ch;hl.style.width=cw+'px';hl.style.height=ch+'px';hl.width=imgW;hl.height=imgH;if(last)ctx.drawImage(last,0,0,cw,ch);if(hlState!==null&&last!==null)hlState.dark=sampleDark(hlState.nx,hlState.ny);renderHighlight();if(hlState!==null&&hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);}
 function draw(b64){const img=new Image();img.onload=()=>{imgW=img.naturalWidth||imgW;imgH=img.naturalHeight||imgH;last=img;layout();};img.src='data:image/jpeg;base64,'+b64;}
 function send(o){try{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}catch(e){}}
 function coords(e){const r=cv.getBoundingClientRect();return {x:Math.round((e.clientX-r.left)*(imgW/r.width)),y:Math.round((e.clientY-r.top)*(imgH/r.height))};}
@@ -183,6 +222,9 @@ function connect(){ws=new WebSocket((location.protocol==='https:'?'wss':'ws')+':
 // operator gets an explicit hint and the header's 刷新 button instead.
 
 connect();window.addEventListener('resize',layout);
+// Issue #26: accept a click-location highlight from the same-origin parent only. A foreign
+// origin, or any other message shape, is ignored so a third-party page can never paint here.
+window.addEventListener('message',function(e){if(e.origin!==location.origin)return;const d=e.data;if(d===null||typeof d!=='object'||d.type!=='secondloop-live-view-highlight')return;const nx=Number(d.nx),ny=Number(d.ny);if(!isFinite(nx)||!isFinite(ny))return;startHighlight(nx,ny);});
 cv.addEventListener('mousedown',e=>{const c=coords(e);send({type:'mouse',event:{type:'mousePressed',x:c.x,y:c.y,button:'left',clickCount:e.detail||1,modifiers:e.ctrlKey?2:0}});});
 cv.addEventListener('mouseup',e=>{const c=coords(e);send({type:'mouse',event:{type:'mouseReleased',x:c.x,y:c.y,button:'left',clickCount:e.detail||1}});});
 cv.addEventListener('mousemove',e=>{const c=coords(e);send({type:'mouse',event:{type:'mouseMoved',x:c.x,y:c.y,button:'none'}});});

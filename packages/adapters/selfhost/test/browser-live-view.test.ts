@@ -106,6 +106,22 @@ describe('live view embed client', () => {
     expect(source).toContain('(modifiers & 0b111) === 0');
     expect(source).not.toContain('(modifiers & 0b101) === 0');
   });
+
+  it('samples the highlight colour once per frame instead of every rAF tick (P2-3b)', () => {
+    // The old renderHighlight called getImageData on every animation frame (~48 GPU→CPU
+    // readbacks per fade). Only one getImageData remains, inside sampleDark, and renderHighlight
+    // reads the cached flag.
+    const occurrences = html.split('ctx.getImageData').length - 1;
+    expect(occurrences).toBe(1);
+    expect(html).toContain('sampleDark');
+    expect(html).toContain('hlState.dark');
+  });
+
+  it('restarts the highlight rAF when a new frame arrives after an early start (P2-3a)', () => {
+    // A highlight started before the first frame stops the rAF (last===null); layout() runs on
+    // every new frame and must restart it so the ring actually fades to completion.
+    expect(html).toContain('if(hlState!==null&&hlRaf===0)hlRaf=requestAnimationFrame(tickHighlight);');
+  });
 });
 
 describe('live view embed response', () => {

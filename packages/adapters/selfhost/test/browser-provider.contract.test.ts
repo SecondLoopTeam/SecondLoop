@@ -41,6 +41,8 @@ let testHost = 'host.docker.internal';
 let loginUrl = '';
 let offsiteRedirectUrl = '';
 let loginOrigin = '';
+let shadowUrl = '';
+let tallUrl = '';
 
 const SID_COOKIE = 'HTTPONLY-SID-VALUE';
 const LS_VALUE = 'LS-VALUE-123';
@@ -55,6 +57,30 @@ beforeAll(async () => {
     if (url.pathname === '/offsite') {
       res.writeHead(302, { Location: 'https://evil.example.invalid/steal' });
       res.end();
+      return;
+    }
+    if (url.pathname === '/shadow') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Shadow Site</title></head>
+        <body style="margin:0"><div id="host"></div>
+        <script>
+          const host = document.getElementById('host');
+          const sr = host.attachShadow({ mode: 'open' });
+          const btn = document.createElement('button');
+          btn.textContent = '立即支付';
+          btn.style.cssText = 'position:absolute;left:0;top:0;width:240px;height:80px;cursor:pointer';
+          sr.appendChild(btn);
+        </script></body></html>`);
+      return;
+    }
+    if (url.pathname === '/tall') {
+      const blocks = Array.from({ length: 80 }, (_, i) => `<div style="height:60px">row ${i}</div>`).join('');
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Tall Site</title></head>
+        <body style="margin:0">
+        <button id="top-btn" style="display:block;width:200px;height:40px">顶部按钮</button>
+        ${blocks}
+        </body></html>`);
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -72,6 +98,8 @@ beforeAll(async () => {
   const port = typeof address === 'object' && address !== null ? address.port : 0;
   loginUrl = `http://${testHost}:${port}/login`;
   offsiteRedirectUrl = `http://${testHost}:${port}/offsite`;
+  shadowUrl = `http://${testHost}:${port}/shadow`;
+  tallUrl = `http://${testHost}:${port}/tall`;
   loginOrigin = new URL(loginUrl).origin;
 
   database = await createTestDatabase();
@@ -302,6 +330,94 @@ describe.skipIf(!available)(
         await bridge.stop();
       } finally {
         await provider.releaseSession(handle.sessionId, 'live-view-test');
+      }
+    });
+
+    it('P0-1: describePoint pierces an open shadow root and returns the inner button text', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-shadow',
+        ownerActorId: 'actor-shadow',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: shadowUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        // The shadow button occupies (0,0)-(240,80); describe its centre in normalized coords.
+        // elementFromPoint retargets the inner button to the shadow host, so the old
+        // describePoint returned an empty description and the sensitive-action gate was
+        // bypassed. Piercing the shadow root must surface the real button text.
+        const nx = 120 / params.viewport.width;
+        const ny = 40 / params.viewport.height;
+        const description = await provider.describePoint(handle.sessionId, nx, ny);
+        expect(`${description.summary} ${description.text}`).toContain('立即支付');
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'shadow-describe');
+      }
+    });
+
+    it('P1-2: a scaled screenshot on a scrolled page maps and annotates without the scroll offset', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-scroll',
+        ownerActorId: 'actor-scroll',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: tallUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        const page = await provider.pageFor(handle.sessionId);
+        if (page === null) throw new Error('no live page');
+        await page.evaluate(() => {
+          const g = globalThis as unknown as { scrollTo?: (x: number, y: number) => void };
+          g.scrollTo?.(0, 1200);
+        });
+        const snapshot = await provider.snapshot(handle.sessionId);
+        expect(snapshot.elements.length).toBeGreaterThan(0);
+        const shot = await provider.screenshot(handle.sessionId, { scale: 0.5, annotate: true });
+        // The scaled capture is viewport * 0.5; annotate produced SoM labels for the refs.
+        expect(shot.metadata.som).toBeDefined();
+        const decoded = await import('@napi-rs/canvas').then((m) => m.loadImage(Buffer.from(shot.base64, 'base64')));
+        expect(decoded.width).toBe(Math.round(params.viewport.width * 0.5));
+        expect(decoded.height).toBe(Math.round(params.viewport.height * 0.5));
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'scroll-scale');
+      }
+    });
+
+    it('P2-2: a browser_click by SoM [eN] label resolves to the real ref for the current generation', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-som',
+        ownerActorId: 'actor-som',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: loginUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        const snapshot = await provider.snapshot(handle.sessionId);
+        const shot = await provider.screenshot(handle.sessionId, { annotate: true });
+        const first = shot.metadata.som?.labels[0];
+        if (first === undefined) throw new Error('no SoM label produced');
+        expect(snapshot.elements.some((element) => element.ref === first.ref)).toBe(true);
+        // Passing the `eN` label back as a ref must resolve through the persisted map, not fail
+        // as an unknown ref. Describe it via a click preflight-free path: describeTarget resolves.
+        const described = await provider.describeTarget(handle.sessionId, { ref: first.label });
+        expect(described.summary.length + described.text.length).toBeGreaterThan(0);
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'som-label');
       }
     });
   },

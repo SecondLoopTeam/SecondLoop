@@ -1,0 +1,339 @@
+{
+  "targetType": "web",
+  "name": "p26-live-watch",
+  "description": "Issue #26 实时观看落点高亮：点击步骤卡「观看实时画面」打开只读 Live Watch 叠加层，断言顶栏步骤名、「只读观看中」胶囊、超长当前 URL 单行省略（title 保留全文）与常驻「暂停并接管」；在 1280×800 与 1440×900 下分别切明暗主题，均运行 overlap 探针。落点高亮圈由 embed 页在有真实浏览器帧时绘制（见 README 已知限制，需活浏览器会话），几何/像素核对用 CDP evaluate。前置：node .ux-audit/p26-fixtures.mjs seed（graph p26-live）；结束 node .ux-audit/p26-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p26-live",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p26-live"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "open-live-watch",
+      "action": "click",
+      "target": "观看实时画面"
+    },
+    {
+      "name": "watch-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "topbar-step-name",
+      "action": "assert",
+      "expect": {
+        "text": "打开抖音用户主页抓取最近20个视频点赞数"
+      }
+    },
+    {
+      "name": "readonly-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "long-url-tail",
+      "action": "assert",
+      "expect": {
+        "text": "utm_campaign=live_watch_pointer_highlight"
+      }
+    },
+    {
+      "name": "action-summary",
+      "action": "assert",
+      "expect": {
+        "text": "打开抖音用户主页并定位最近作品列表"
+      }
+    },
+    {
+      "name": "takeover-button",
+      "action": "assert",
+      "expect": {
+        "text": "暂停并接管"
+      }
+    },
+    {
+      "name": "hover-long-url",
+      "action": "hover",
+      "target": "[data-live-watch-url=\"true\"]"
+    },
+    {
+      "name": "hover-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-overlap-light-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "light-1280-expand-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"放大全屏\"]"
+    },
+    {
+      "name": "light-1280-fullscreen-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "light-1280-fullscreen-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "light-1280-fullscreen-log-beside-frame",
+      "action": "assert",
+      "expect": {
+        "text": "实时执行日志"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "light-1280-fullscreen-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "暂停并接管"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1280-fullscreen",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "light-1280-collapse-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"退出全屏\"]"
+    },
+    {
+      "name": "light-1280-collapse-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "close-watch",
+      "action": "click",
+      "target": "[aria-label=\"关闭观看窗口\"]"
+    },
+    {
+      "name": "close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-watch-dark",
+      "action": "click",
+      "target": "观看实时画面"
+    },
+    {
+      "name": "watch-dark-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "dark-readonly-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "dark-url-tail",
+      "action": "assert",
+      "expect": {
+        "text": "utm_campaign=live_watch_pointer_highlight"
+      }
+    },
+    {
+      "name": "dark-takeover-button",
+      "action": "assert",
+      "expect": {
+        "text": "暂停并接管"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-dark-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "wide-dark-url-tail",
+      "action": "assert",
+      "expect": {
+        "text": "utm_campaign=live_watch_pointer_highlight"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "dark-1440-expand-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"放大全屏\"]"
+    },
+    {
+      "name": "dark-1440-fullscreen-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "dark-1440-fullscreen-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "dark-1440-fullscreen-log-beside-frame",
+      "action": "assert",
+      "expect": {
+        "text": "实时执行日志"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-overlap-dark-1440-fullscreen",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "dark-1440-collapse-fullscreen",
+      "action": "click",
+      "target": "[aria-label=\"退出全屏\"]"
+    },
+    {
+      "name": "dark-1440-collapse-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "close-watch-wide",
+      "action": "click",
+      "target": "[aria-label=\"关闭观看窗口\"]"
+    },
+    {
+      "name": "close-wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-1440-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-watch-light-1440",
+      "action": "click",
+      "target": "观看实时画面"
+    },
+    {
+      "name": "watch-light-1440-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "light-1440-pill",
+      "action": "assert",
+      "expect": {
+        "text": "只读观看中"
+      }
+    },
+    {
+      "name": "light-1440-action",
+      "action": "assert",
+      "expect": {
+        "text": "打开抖音用户主页并定位最近作品列表"
+      }
+    },
+    {
+      "name": "light-1440-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "暂停并接管"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-watch-light",
+      "action": "click",
+      "target": "[aria-label=\"关闭观看窗口\"]"
+    },
+    {
+      "name": "close-light-settle",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

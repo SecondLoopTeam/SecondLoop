@@ -14,8 +14,10 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = '/Volumes/LogicExt/Git/SecondLoop/.worktrees/issue25-browser-p0';
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '..');
 const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
   ? resolve(process.env.SECONDLOOP_STORAGE_ROOT)
   : join(REPO_ROOT, '.secondloop', 'storage');
