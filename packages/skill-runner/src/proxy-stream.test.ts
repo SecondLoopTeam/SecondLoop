@@ -448,3 +448,57 @@ describe('createProxyStreamFn — image blocks and vision fallback', () => {
     expect(proxy.received[1]?.body).not.toContain('image_url');
   });
 });
+
+/**
+ * Coarse model phases (Issue #23 WP5).
+ *
+ * The canvas shows "正在分析 / 正在生成 / 调用工具" while a step runs. These are transitions,
+ * not a token stream: the caller gets `analyzing` once when the request starts, `generating`
+ * once when the first delta arrives (however many deltas follow), and `tool_call` once when a
+ * tool call is seen. That is what keeps a long generation from becoming a row per token.
+ */
+describe('createProxyStreamFn — coarse phase reporting', () => {
+  it('reports analyzing, generating once, then tool_call', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: [
+        'data: {"delta":"Hello "}\n\n',
+        'data: {"delta":"world"}\n\n',
+        'data: {"toolCalls":[{"index":0,"id":"c1","name":"read_file","argumentsDelta":"{}"}]}\n\n',
+        'data: {"done":true}\n\n',
+      ],
+    }));
+    const phases: string[] = [];
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'proxy-token',
+      modelRef: 'gpt-x',
+      onPhase: (phase) => phases.push(phase),
+    });
+    const stream = streamFn(model, context) as AsyncIterable<unknown>;
+    await collect(stream);
+
+    expect(phases).toEqual(['analyzing', 'generating', 'tool_call']);
+  });
+
+  it('does not let a throwing phase callback break the stream', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"hi"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'proxy-token',
+      modelRef: 'gpt-x',
+      onPhase: () => {
+        throw new Error('observer blew up');
+      },
+    });
+    const stream = streamFn(model, context) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+    expect(message.stopReason).toBe('stop');
+  });
+});

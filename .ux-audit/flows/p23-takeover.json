@@ -1,0 +1,229 @@
+{
+  "targetType": "web",
+  "name": "p23-takeover",
+  "description": "Issue #23 场景 C 暂停并接管状态：步骤卡显示「人工接管中 / 打开接管画面」与中文接管说明；点击「打开接管画面」进入交互式 Live Watch，顶栏「人工接管中」，页内出现人工接管提示文案、「交回 AI 继续」（含可选一句提示输入框）与「停止运行」。不点击交回/停止（避免触发无真实会话的网关），1280/1440 × 明暗双主题与 overlap 探针。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-takeover 固定 operator_takeover 断点）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-takeover",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-takeover"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 人工接管状态"
+      }
+    },
+    {
+      "name": "card-takeover-title",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管中"
+      }
+    },
+    {
+      "name": "card-takeover-reason",
+      "action": "assert",
+      "expect": {
+        "text": "你已暂停自动操作并接管浏览器，正在手动检查作品列表。"
+      }
+    },
+    {
+      "name": "card-open-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "打开接管画面"
+      }
+    },
+    {
+      "name": "click-open-takeover",
+      "action": "click",
+      "target": "打开接管画面"
+    },
+    {
+      "name": "watch-settle",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "pill-interactive",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管中"
+      }
+    },
+    {
+      "name": "topbar-step-name",
+      "action": "assert",
+      "expect": {
+        "text": "打开小红书创作者中心进入作品列表"
+      }
+    },
+    {
+      "name": "guidance",
+      "action": "assert",
+      "expect": {
+        "text": "你现在可以直接点击、滚动或输入操作此网页，完成后点击下方按钮交回 AI 继续。"
+      }
+    },
+    {
+      "name": "continue-button",
+      "action": "assert",
+      "expect": {
+        "text": "交回 AI 继续"
+      }
+    },
+    {
+      "name": "stop-button",
+      "action": "assert",
+      "expect": {
+        "text": "停止运行"
+      }
+    },
+    {
+      "name": "fill-hint",
+      "action": "fill",
+      "target": "[data-live-watch-hint-input=\"true\"]",
+      "value": "已点进作品列表，直接抓前 20 条"
+    },
+    {
+      "name": "hint-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "probe-overlap-light-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-watch",
+      "action": "click",
+      "target": "[aria-label=\"关闭观看窗口\"]"
+    },
+    {
+      "name": "close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-takeover",
+      "action": "click",
+      "target": "打开接管画面"
+    },
+    {
+      "name": "reopen-settle",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "dark-guidance",
+      "action": "assert",
+      "expect": {
+        "text": "你现在可以直接点击、滚动或输入操作此网页，完成后点击下方按钮交回 AI 继续。"
+      }
+    },
+    {
+      "name": "dark-continue",
+      "action": "assert",
+      "expect": {
+        "text": "交回 AI 继续"
+      }
+    },
+    {
+      "name": "dark-stop",
+      "action": "assert",
+      "expect": {
+        "text": "停止运行"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-pill",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管中"
+      }
+    },
+    {
+      "name": "wide-continue",
+      "action": "assert",
+      "expect": {
+        "text": "交回 AI 继续"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-watch-wide",
+      "action": "click",
+      "target": "[aria-label=\"关闭观看窗口\"]"
+    },
+    {
+      "name": "close-wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

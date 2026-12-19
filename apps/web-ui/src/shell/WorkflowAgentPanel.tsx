@@ -34,6 +34,7 @@ export function WorkflowAgentPanel(props: WorkflowAgentPanelProps) {
       <WorkflowAgentTrigger
         running={false}
         hasOpenPreview={props.hasOpenPreview}
+        suppressed={props.suppressed}
         onOpen={() => {
           setActivated(true);
           props.onOpen();
@@ -43,7 +44,7 @@ export function WorkflowAgentPanel(props: WorkflowAgentPanelProps) {
   }
 
   return (
-    <Suspense fallback={<WorkflowAgentTrigger running={false} hasOpenPreview={props.hasOpenPreview} onOpen={props.onOpen} />}>
+    <Suspense fallback={<WorkflowAgentTrigger running={false} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} />}>
       <LazyBody {...props} />
     </Suspense>
   );

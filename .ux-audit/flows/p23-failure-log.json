@@ -1,0 +1,364 @@
+{
+  "targetType": "web",
+  "name": "p23-failure-log",
+  "description": "Issue #23 场景 E 失败自证：失败 run 在卡片与详情抽屉显示中文错误「模型服务返回 500，请稍后重试或检查设置里的模型地址」，保留「仅重试此步 / 重跑下游 / 去检查模型设置」；「执行记录」完整留痕到「执行失败」（含浏览器/沙箱中文动作与失败原因）；展开「运行数据」面板显示由 usage/metrics 推出的「总耗时 12.0 秒」。只读断言，不点击重试/重跑。1280/1440 × 明暗双主题与 overlap 探针。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-fail）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-fail",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-fail"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 失败留痕自证"
+      }
+    },
+    {
+      "name": "card-failed-subtitle",
+      "action": "assert",
+      "expect": {
+        "text": "公共 · 执行失败"
+      }
+    },
+    {
+      "name": "card-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"p23f-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "drawer-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "drawer-retry-single",
+      "action": "assert",
+      "expect": {
+        "text": "仅重试此步"
+      }
+    },
+    {
+      "name": "drawer-retry-downstream",
+      "action": "assert",
+      "expect": {
+        "text": "重跑下游"
+      }
+    },
+    {
+      "name": "drawer-settings-link",
+      "action": "assert",
+      "expect": {
+        "text": "去检查模型设置"
+      }
+    },
+    {
+      "name": "history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "trace-start",
+      "action": "assert",
+      "expect": {
+        "text": "开始执行"
+      }
+    },
+    {
+      "name": "trace-browser-session",
+      "action": "assert",
+      "expect": {
+        "text": "浏览器会话已建立"
+      }
+    },
+    {
+      "name": "trace-goto-done",
+      "action": "assert",
+      "expect": {
+        "text": "打开网页完成"
+      }
+    },
+    {
+      "name": "trace-read-done",
+      "action": "assert",
+      "expect": {
+        "text": "读取输入内容完成"
+      }
+    },
+    {
+      "name": "trace-generating",
+      "action": "assert",
+      "expect": {
+        "text": "模型正在生成内容…"
+      }
+    },
+    {
+      "name": "trace-write-failed",
+      "action": "assert",
+      "expect": {
+        "text": "保存中间结果失败"
+      }
+    },
+    {
+      "name": "trace-write-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "写入失败：output/likes.md 目录不存在"
+      }
+    },
+    {
+      "name": "scroll-history",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "trace-failed",
+      "action": "assert",
+      "expect": {
+        "text": "执行失败"
+      }
+    },
+    {
+      "name": "trace-failed-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-run-data",
+      "action": "click",
+      "target": "运行数据"
+    },
+    {
+      "name": "run-data-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "run-data-title",
+      "action": "assert",
+      "expect": {
+        "text": "运行数据 · 第 1 次运行"
+      }
+    },
+    {
+      "name": "run-data-total-duration",
+      "action": "assert",
+      "expect": {
+        "text": "总耗时 12.0 秒"
+      }
+    },
+    {
+      "name": "run-data-cache",
+      "action": "assert",
+      "expect": {
+        "text": "缓存命中 0 处"
+      }
+    },
+    {
+      "name": "select-failed-step-row",
+      "action": "click",
+      "target": "[data-run-node=\"p23f-step\"]"
+    },
+    {
+      "name": "row-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "run-data-node-duration",
+      "action": "assert",
+      "expect": {
+        "text": "12.0 秒"
+      }
+    },
+    {
+      "name": "probe-overlap-panel",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "collapse-run-data",
+      "action": "click",
+      "target": "[aria-label=\"收起运行数据\"]"
+    },
+    {
+      "name": "collapse-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "dark-card-error",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-step-dark",
+      "action": "click",
+      "target": "[data-node-id=\"p23f-step\"] h3"
+    },
+    {
+      "name": "wide-drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "wide-history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "wide-history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "wide-trace-failed",
+      "action": "assert",
+      "expect": {
+        "text": "执行失败"
+      }
+    },
+    {
+      "name": "wide-trace-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer-wide",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "wide-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "light-card-error",
+      "action": "assert",
+      "expect": {
+        "text": "模型服务返回 500，请稍后重试或检查设置里的模型地址"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

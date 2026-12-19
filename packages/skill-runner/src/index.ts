@@ -59,3 +59,11 @@ export {
   type ControlPoller,
   type ControlPollerOptions,
 } from './control-poll.js';
+
+export {
+  createAgentEventReporter,
+  type AgentEventReporter,
+  type AgentEventReporterOptions,
+  type AgentEventWire,
+  type AgentPhase,
+} from './agent-event-reporter.js';

@@ -1,0 +1,123 @@
+{
+  "targetType": "web",
+  "name": "p23-live-entry",
+  "description": "Issue #23 场景 A 实时观看入口：运行中的浏览器步骤在 browser_session_started（payload {browserSessionId,currentUrl}）之后，步骤卡与节点详情抽屉都出现「观看实时画面」入口，卡片显示「公共 · 运行中」与当前中文动作摘要「打开抖音用户主页并定位最近作品列表」，抽屉显示「正在运行浏览器步骤」与同一中文动作。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-live 固定夹具，不跑真实浏览器/模型）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-live",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-live"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 实时观看入口"
+      }
+    },
+    {
+      "name": "card-running",
+      "action": "assert",
+      "expect": {
+        "text": "公共 · 运行中"
+      }
+    },
+    {
+      "name": "card-action-summary",
+      "action": "assert",
+      "expect": {
+        "text": "打开抖音用户主页并定位最近作品列表"
+      }
+    },
+    {
+      "name": "card-live-entry",
+      "action": "assert",
+      "expect": {
+        "text": "观看实时画面"
+      }
+    },
+    {
+      "name": "probe-canvas",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"p23live-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "drawer-running-box",
+      "action": "assert",
+      "expect": {
+        "text": "正在运行浏览器步骤"
+      }
+    },
+    {
+      "name": "drawer-live-entry",
+      "action": "assert",
+      "expect": {
+        "text": "观看实时画面"
+      }
+    },
+    {
+      "name": "drawer-action-summary",
+      "action": "assert",
+      "expect": {
+        "text": "打开抖音用户主页并定位最近作品列表"
+      }
+    },
+    {
+      "name": "drawer-status",
+      "action": "assert",
+      "expect": {
+        "text": "运行中"
+      }
+    },
+    {
+      "name": "probe-drawer",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "card-back",
+      "action": "assert",
+      "expect": {
+        "text": "观看实时画面"
+      }
+    }
+  ]
+}

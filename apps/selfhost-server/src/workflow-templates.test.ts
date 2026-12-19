@@ -165,4 +165,11 @@ describe('workflow-templates', () => {
     // brief→document, card→card: one deliverable artifact per step output.
     expect(deliverables.length).toBe(2);
   });
+
+  it('creates template steps with the 900s active wall-clock default (P1-3)', () => {
+    const graph = buildTemplateGraph('brief-to-card', 'g-test', ALL);
+    for (const node of graph.nodes) {
+      if (node.nodeType === 'step') expect(node.budget?.timeoutSec).toBe(900);
+    }
+  });
 });

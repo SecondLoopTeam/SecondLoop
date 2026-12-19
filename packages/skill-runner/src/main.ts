@@ -2,15 +2,18 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
 import { connectMcpServer, type McpServerConnection } from './mcp-tools.js';
 import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
-import { createCheckControlTool, createControlPoller } from './control-poll.js';
+import { createCheckControlTool, createControlPoller, type ControlPoller } from './control-poll.js';
 import { createFileTools } from './file-tools.js';
+import { createAgentEventReporter, type AgentPhase } from './agent-event-reporter.js';
 import { OutputManifestError } from './output-manifest.js';
+import { renderInputContext } from './workspace-input.js';
 
 /**
  * Container entrypoint for the trusted outer harness.
@@ -27,36 +30,53 @@ const LLM_PROXY_TOKEN = process.env.SECONDLOOP_LLM_PROXY_TOKEN ?? '';
 const MODEL_REF = process.env.SECONDLOOP_MODEL_REF ?? '';
 const IMAGE_MODEL_REF = process.env.SECONDLOOP_IMAGE_MODEL_REF ?? '';
 const CONTROL_URL = process.env.SECONDLOOP_CONTROL_URL ?? '';
+/**
+ * Where the container posts its non-browser tool/phase events (Issue #23 WP5).
+ *
+ * Explicit override first; otherwise derived from the control URL so a deployment that
+ * already wired `SECONDLOOP_CONTROL_URL` needs no new variable. Empty disables reporting.
+ */
+const AGENT_EVENT_URL =
+  process.env.SECONDLOOP_AGENT_EVENT_URL ?? deriveAgentEventUrl(CONTROL_URL);
+
+/** Derive the event endpoint from the control URL (`…/internal/control` → `…/internal/agent-event`). */
+export function deriveAgentEventUrl(controlUrl: string): string {
+  if (controlUrl === '') return '';
+  return controlUrl.replace(/\/internal\/control(\?.*)?$/u, '/internal/agent-event');
+}
 const BROWSER_MCP_URL = process.env.SECONDLOOP_BROWSER_MCP_URL ?? '';
 const BROWSER_MCP_TOKEN = process.env.SECONDLOOP_BROWSER_MCP_TOKEN ?? '';
-// The per-node step ceiling the control plane injected. Absent/empty means "no container-side
-// limit" (older deployments); the gateway still enforces its own backstop.
-// Accept only a positive integer: `Number('')` is 0 and a negative would trip the guard on
-// the very first tool call, so anything else falls back to "no container-side ceiling".
-const MAX_STEPS = (() => {
-  const raw = process.env.SECONDLOOP_MAX_STEPS;
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-})();
 /**
  * How long one browser MCP call may take.
  *
  * `request_human_login` holds its response for the whole in-place wait window (five minutes
- * by default) so the operator can finish a login. A 60s client timeout cut that off and threw
- * the step away at the 60-second mark, which broke both the in-place resume (path A) and the
- * suspended-for-later answer (path B) that arrives only when the window closes. The default
- * therefore sits above the gateway's window; the control plane can still tighten or extend it.
+ * by default), and an attended `operator_takeover` can hold a browser tool for the full
+ * 30-minute zero-input window (reset on input). A 6-minute client timeout cut the takeover
+ * off mid-wait and threw the step away, so the default sits above the takeover bound plus
+ * margin; the sandbox injects the deployment's exact value via this env.
  */
-const BROWSER_MCP_TIMEOUT_MS = Number(process.env.SECONDLOOP_BROWSER_MCP_TIMEOUT_MS ?? '') || 360_000;
+/** Default covers the 30-minute takeover idle window plus 10 minutes of margin. */
+export const DEFAULT_BROWSER_MCP_TIMEOUT_MS = 2_400_000;
+const BROWSER_MCP_TIMEOUT_MS =
+  Number(process.env.SECONDLOOP_BROWSER_MCP_TIMEOUT_MS ?? '') || DEFAULT_BROWSER_MCP_TIMEOUT_MS;
 
 async function main(): Promise<void> {
+  // The non-browser tool/phase reporter (Issue #23 WP5). Fire-and-forget; when there is no
+  // endpoint it is absent and the harness reports nothing.
+  const agentEventReporter =
+    AGENT_EVENT_URL === ''
+      ? undefined
+      : createAgentEventReporter({ eventUrl: AGENT_EVENT_URL, token: LLM_PROXY_TOKEN });
+
   // The proxy stream fn is the only network egress; it carries a job-scoped token and
   // never a provider API key.
   const streamFn = createProxyStreamFn({
     proxyUrl: LLM_PROXY_URL,
     token: LLM_PROXY_TOKEN,
     modelRef: MODEL_REF,
+    ...(agentEventReporter === undefined
+      ? {}
+      : { onPhase: (phase: AgentPhase) => agentEventReporter.reportPhase(phase) }),
   });
 
   // The two tools every Skill may reach, each gated by its own `allowedTools` entry. They
@@ -69,6 +89,10 @@ async function main(): Promise<void> {
     workspaceDir: WORKSPACE_DIR,
     outputDir: join(WORKSPACE_DIR, 'output'),
   });
+  // The step-internal control channel. One poller is shared by the harness's tool-boundary
+  // poll and the model-callable `check_control` tool, so a pause/stop is never drained twice.
+  const controlPoller: ControlPoller | undefined =
+    CONTROL_URL === '' ? undefined : createControlPoller({ controlUrl: CONTROL_URL, token: LLM_PROXY_TOKEN });
   if (IMAGE_MODEL_REF !== '') {
     extraTools.push(
       createImageTool({
@@ -79,12 +103,8 @@ async function main(): Promise<void> {
       }),
     );
   }
-  if (CONTROL_URL !== '') {
-    extraTools.push(
-      createCheckControlTool(
-        createControlPoller({ controlUrl: CONTROL_URL, token: LLM_PROXY_TOKEN }),
-      ),
-    );
+  if (controlPoller !== undefined) {
+    extraTools.push(createCheckControlTool(controlPoller));
   }
 
   // Connect the zero-key Browser MCP gateway when the control plane injected its endpoint
@@ -107,7 +127,8 @@ async function main(): Promise<void> {
       streamFn,
       ...(extraTools.length === 0 ? {} : { extraTools }),
       ...(mcpConnections.length === 0 ? {} : { mcpConnections }),
-      ...(MAX_STEPS === undefined ? {} : { maxSteps: MAX_STEPS }),
+      ...(controlPoller === undefined ? {} : { control: controlPoller }),
+      ...(agentEventReporter === undefined ? {} : { agentEvents: agentEventReporter }),
     });
   } catch (error) {
     // Nothing owns the MCP transports yet, so close them here rather than leak the HTTP/SSE
@@ -116,9 +137,17 @@ async function main(): Promise<void> {
     throw error;
   }
 
-  const scratch = await mkdtemp(join(tmpdir(), 'secondloop-skill-'));
+  let scratch: string | undefined;
   try {
-    const run = await harness.run(SKILL_PROMPT);
+    scratch = await mkdtemp(join(tmpdir(), 'secondloop-skill-'));
+    // P1-2: tell the model the real upstream slots/paths up front (and inline a short text/URL
+    // input) so it never guesses `input/config.json`/`input/data.json` and stalls on blind reads.
+    const inputContext = await renderInputContext(harness.input, {
+      inputDir: join(WORKSPACE_DIR, 'input'),
+    }).catch(() => '');
+    const run = await harness.run(
+      inputContext === '' ? SKILL_PROMPT : `${inputContext}\n\n${SKILL_PROMPT}`,
+    );
     const initialDiagnosis = diagnoseRunFailure(run.messages);
     if (initialDiagnosis.streamError !== undefined) {
       throw new Error(`LLM stream failed: ${initialDiagnosis.streamError}`);
@@ -167,16 +196,61 @@ async function main(): Promise<void> {
         metrics: summary.manifest.metrics,
       }),
     );
+  } catch (error) {
+    // Failure self-evidence: the run failed, but what it already spent is still a fact the operator
+    // needs. `collectOutput()` cannot be used (there is no valid manifest), so the harness's
+    // own metric collector and transcript diagnosis are written onto the error line here.
+    process.stdout.write(JSON.stringify(buildFailurePayload(error, harness)));
+    process.exitCode = 1;
   } finally {
+    // Flush any events still queued before the process exits. This is the failure-path
+    // guarantee: a run that failed after doing work still leaves its tool actions on the
+    // stream. `close()` is silent on transport failure, so it cannot change the outcome.
+    await agentEventReporter?.close().catch(() => undefined);
     // Release the MCP transports (HTTP/SSE) before exiting: a leaked connection keeps the
     // container process alive and its children unreaped.
     await harness.close().catch(() => undefined);
-    await rm(scratch, { recursive: true, force: true });
+    if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
   }
 }
 
-main().catch((error: unknown) => {
+/**
+ * The JSON line a failed run prints, carrying the usage it consumed.
+ *
+ * Exported for the error-path test. The control plane's `parseContainerOutput` reads
+ * `{ ok, error, metrics }`; `diagnosis` is additive and explains the failure from the
+ * transcript (`streamError` / `toolError` / `assistantText`).
+ */
+export function buildFailurePayload(
+  error: unknown,
+  harness: SkillHarness,
+): {
+  ok: false;
+  error: string;
+  metrics: ReturnType<SkillHarness['measureMetrics']>;
+  diagnosis?: ReturnType<typeof diagnoseRunFailure>;
+} {
   const message = error instanceof Error ? error.message : String(error);
-  process.stdout.write(JSON.stringify({ ok: false, error: message }));
-  process.exitCode = 1;
-});
+  const diagnosis = diagnoseRunFailure(harness.agent.state.messages);
+  const clean = Object.fromEntries(
+    Object.entries(diagnosis).filter(([, value]) => value !== undefined),
+  );
+  return {
+    ok: false,
+    error: message,
+    metrics: harness.measureMetrics(),
+    ...(Object.keys(clean).length === 0
+      ? {}
+      : { diagnosis: clean as ReturnType<typeof diagnoseRunFailure> }),
+  };
+}
+
+// Only run when executed as the container entrypoint. Guarding this lets the error-path
+// helper above be imported by the test suite without spawning a real job.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stdout.write(JSON.stringify({ ok: false, error: message }));
+    process.exitCode = 1;
+  });
+}

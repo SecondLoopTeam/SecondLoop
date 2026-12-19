@@ -6,6 +6,7 @@ import {
   formatDuration,
   formatRunLabel,
   runtimesFromRunView,
+  toolActionSummary,
   totalRunDurationMs,
 } from './run-state.js';
 
@@ -258,5 +259,37 @@ describe('runtimesFromRunView', () => {
 
     expect(runtimes['varA']?.branchOutcome).toBe('selected');
     expect(runtimes['varB']?.branchOutcome).toBe('rejected');
+  });
+});
+
+describe('toolActionSummary', () => {
+  it('keeps a Chinese browser action summary the gateway already wrote', () => {
+    // The p23-live fixture's detail is a full Chinese action phrase; the card and the Live
+    // Watch top bar both show it verbatim.
+    expect(toolActionSummary('browser_goto', '打开抖音用户主页并定位最近作品列表')).toBe(
+      '打开抖音用户主页并定位最近作品列表',
+    );
+    expect(toolActionSummary('browser_goto', '打开 www.douyin.com/user/example')).toBe(
+      '打开 www.douyin.com/user/example',
+    );
+  });
+
+  it('never leaks a raw workspace path into the capsule — falls back to the Chinese label', () => {
+    // Run #6 showed a raw `input/config.json` in the running capsule. A sandbox tool reports
+    // its relative path as the detail; the capsule must read as an action, not a filename.
+    expect(toolActionSummary('read_file', 'input/config.json')).toBe('读取输入内容');
+    expect(toolActionSummary('read_file', 'input/upstream/target/target.txt')).toBe('读取输入内容');
+    expect(toolActionSummary('write_file', 'output/report.json')).toBe('保存中间结果');
+    expect(toolActionSummary('copy_file', '/workspace/output/cover.png')).toBe('整理输出文件');
+  });
+
+  it('drops an English-only detail rather than exposing an untranslated token', () => {
+    expect(toolActionSummary('browser_wait', 'networkidle')).toBe('等待页面');
+    expect(toolActionSummary('browser_scroll', 'down')).toBe('滚动页面');
+  });
+
+  it('uses the action label alone when no detail was reported', () => {
+    expect(toolActionSummary('browser_snapshot')).toBe('检查页面');
+    expect(toolActionSummary('read_file', undefined)).toBe('读取输入内容');
   });
 });

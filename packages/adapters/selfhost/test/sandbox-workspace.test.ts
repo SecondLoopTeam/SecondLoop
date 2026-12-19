@@ -146,6 +146,8 @@ describe('dispatchSkillJob workspace layout', () => {
     });
 
     const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    // Issue #23 WP1: there is no fixed step ceiling, so no SECONDLOOP_MAX_STEPS is injected.
+    expect(docker.specs[0]?.env).not.toHaveProperty('SECONDLOOP_MAX_STEPS');
     expect(prompt).toContain('Operator corrections (apply all of them):');
     expect(prompt).toContain('- 把标题写得更口语化');
     expect(prompt).toContain('- 删掉重复的第二段');

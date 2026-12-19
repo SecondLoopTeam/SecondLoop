@@ -150,6 +150,18 @@ export interface BrowserScrollResult {
   scrollY: number;
   scrollHeight: number;
   viewportHeight: number;
+  /**
+   * Whether the content actually changed across the scroll (the document grew or different
+   * visible text). This is the real "did scrolling make progress?" signal the harness's
+   * result-state no-progress guard needs: a repeated scroll that appends rows flips this
+   * true, while a scroll pinned at the bottom of a dead page keeps it false.
+   */
+  contentChanged: boolean;
+  /**
+   * A bounded (\u2264300 char) summary of the scroll target's visible text. Its change — or
+   * its stability — is a second, content-level progress signal independent of scrollHeight.
+   */
+  visibleSummary: string;
 }
 
 export interface BrowserWaitOptions {
@@ -267,6 +279,10 @@ interface SessionRecord {
   lastActivityMs: number;
   maxDurationMs: number;
   idleTimeoutMs: number;
+  /** Set while the session is `awaiting_human_login`; pause time is excluded from max-duration. */
+  pausedAtMs?: number;
+  /** Total milliseconds already spent paused for a human across pauses. */
+  pausedMs: number;
   closing: boolean;
   runContext?: CreateBrowserSessionParams['runContext'];
   /** The profile/start URL the session was opened for, when one was given. */
@@ -280,6 +296,149 @@ interface SessionRecord {
   /** Temporary same-origin bootstrap pages used to seed IndexedDB (never guarded/tabbed). */
   bootstrapPages: WeakSet<Page>;
   bootstrapInFlight: number;
+}
+
+/** The subset of a session record needed to measure active (non-paused) lifetime. */
+export interface SessionActivityClock {
+  createdAtMs: number;
+  pausedAtMs?: number;
+  pausedMs: number;
+}
+
+/** Total paused milliseconds, including an ongoing human wait. */
+export function sessionPausedMs(clock: SessionActivityClock, now: number): number {
+  const ongoing = clock.pausedAtMs === undefined ? 0 : Math.max(0, now - clock.pausedAtMs);
+  return Math.max(0, clock.pausedMs) + ongoing;
+}
+
+/**
+ * Active elapsed milliseconds: wall time minus every human pause.
+ *
+ * A 15-minute operator takeover on top of a 1-minute active step must not make the session
+ * look 16 minutes old the instant it resumes (Issue #23 P0-3).
+ */
+export function sessionActiveElapsedMs(clock: SessionActivityClock, now: number): number {
+  return Math.max(0, now - clock.createdAtMs - sessionPausedMs(clock, now));
+}
+
+/**
+ * Bank the paused interval on a status transition.
+ *
+ * Entering `awaiting_human_login` records the pause start; leaving it banks `now - pausedAtMs`
+ * into `pausedMs`. Any other transition is a no-op so repeated `active` calls stay idempotent.
+ */
+export function applySessionPauseTransition(
+  clock: { pausedAtMs?: number; pausedMs: number },
+  wasAwaitingHuman: boolean,
+  nowAwaitingHuman: boolean,
+  now: number,
+): void {
+  if (!wasAwaitingHuman && nowAwaitingHuman) {
+    clock.pausedAtMs = now;
+    return;
+  }
+  if (wasAwaitingHuman && !nowAwaitingHuman && clock.pausedAtMs !== undefined) {
+    clock.pausedMs = Math.max(0, clock.pausedMs) + Math.max(0, now - clock.pausedAtMs);
+    clock.pausedAtMs = undefined;
+  }
+}
+
+/** The limit a session has crossed, or null while it is still live. */
+export interface SessionExpiryState extends SessionActivityClock {
+  status: BrowserSessionStatus;
+  lastActivityMs: number;
+  maxDurationMs: number;
+  idleTimeoutMs: number;
+}
+
+/**
+ * Which lifetime rule a session has exceeded, if any.
+ *
+ * `awaiting_human_login` exempts the session from both caps (a human is attending it); the
+ * absolute max-duration check uses active elapsed time, not wall time, so a long pause is
+ * never charged to the budget once the operator hands back.
+ */
+export function sessionExpiryReason(
+  state: SessionExpiryState,
+  now: number,
+): 'max_duration' | 'idle_timeout' | null {
+  if (state.status === 'awaiting_human_login') return null;
+  if (sessionActiveElapsedMs(state, now) > state.maxDurationMs) return 'max_duration';
+  if (now - state.lastActivityMs > state.idleTimeoutMs) return 'idle_timeout';
+  return null;
+}
+
+/**
+ * The browser-context half of `scroll` (Issue #23 P1-4).
+ *
+ * Top-level and exportable so Playwright can serialize it into the page *and* unit tests can
+ * call it against a DOM directly. It reads the target `selector`'s own scroll geometry when
+ * one is given (not the window), and samples the visible text window around the current
+ * scroll ratio instead of always slicing from the top — so a local scroll container or a
+ * growing/virtual list produces a changing summary on real progress.
+ */
+export interface ScrollStateInPage {
+  scrollY: number;
+  scrollHeight: number;
+  viewportHeight: number;
+  visibleSummary: string;
+}
+
+export function readScrollStateInPage(selector: string | null): ScrollStateInPage {
+  const g = globalThis as unknown as {
+    document: any;
+    innerHeight?: number;
+    scrollY?: number;
+  };
+  const doc = g.document;
+  const target = selector !== null && selector !== '' ? doc.querySelector(selector) : null;
+  const scroller = target ?? doc.scrollingElement ?? doc.documentElement;
+  const usingTarget = target !== null;
+  const scrollHeight = Number(
+    usingTarget ? (target.scrollHeight ?? 0) : (doc.documentElement?.scrollHeight ?? scroller?.scrollHeight ?? 0),
+  );
+  const viewportHeight = Number(
+    usingTarget ? (target.clientHeight ?? 0) : (g.innerHeight ?? scroller?.clientHeight ?? 0),
+  );
+  const scrollY = Number(usingTarget ? (target.scrollTop ?? 0) : (g.scrollY ?? scroller?.scrollTop ?? 0));
+  const textNode = target ?? doc.body ?? doc.documentElement;
+  const text = String(textNode?.innerText ?? textNode?.textContent ?? '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const windowChars = 300;
+  const maxScroll = Math.max(0, scrollHeight - viewportHeight);
+  const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, scrollY / maxScroll)) : 0;
+  const maxStart = Math.max(0, text.length - windowChars);
+  const start = Math.floor(ratio * maxStart);
+  return {
+    scrollY,
+    scrollHeight,
+    viewportHeight,
+    visibleSummary: text.slice(start, start + windowChars),
+  };
+}
+
+export function scrollAtBottomInPage(selector: string | null): {
+  scrollHeight: number;
+  atBottom: boolean;
+} {
+  const g = globalThis as unknown as {
+    document: any;
+    innerHeight?: number;
+    scrollY?: number;
+  };
+  const doc = g.document;
+  const target = selector !== null && selector !== '' ? doc.querySelector(selector) : null;
+  if (target !== null) {
+    const scrollHeight = Number(target.scrollHeight ?? 0);
+    const clientHeight = Number(target.clientHeight ?? 0);
+    const scrollTop = Number(target.scrollTop ?? 0);
+    return { scrollHeight, atBottom: Math.abs(scrollTop + clientHeight - scrollHeight) < 4 };
+  }
+  const scrollHeight = Number(doc.documentElement?.scrollHeight ?? 0);
+  const innerHeight = Number(g.innerHeight ?? 0);
+  const scrollY = Number(g.scrollY ?? 0);
+  return { scrollHeight, atBottom: Math.abs(scrollY + innerHeight - scrollHeight) < 4 };
 }
 
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
@@ -307,6 +466,13 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void>;
   /** Observe sessions that were released, so an open Live View WebSocket can be closed. */
   onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void;
+  /**
+   * Observe the session's active page changing (explicit tab switch, a goto, a new popup), so a
+   * Live View bridge can re-attach its screencast and follow it (Issue #23 WP3).
+   */
+  onActivePageChanged(listener: (sessionId: string, page: Page) => void): () => void;
+  /** Record user input activity so an attended session is not reaped; no-op if unknown. */
+  noteUserActivity(sessionId: string): void;
   /** Stop and remove every tracked session container. Returns with the reaper still running. */
   cleanup(): Promise<void>;
   /** Full teardown: stop the reaper and remove every tracked container. */
@@ -564,6 +730,21 @@ export function createSelfhostBrowserProvider(
   let inFlightCreates = 0;
   /** Listeners notified when a session is torn down, so an open Live View WS can close. */
   const releaseListeners = new Set<(sessionId: string, reason: string) => void>();
+  /**
+   * Listeners notified when a session's active page changes (explicit tab switch, a goto, or a
+   * newly opened popup). The Live View bridge re-attaches its screencast to the new page so the
+   * operator follows whatever the agent is looking at (Issue #23 WP3).
+   */
+  const activePageListeners = new Set<(sessionId: string, page: Page) => void>();
+  function emitActivePage(record: SessionRecord, page: Page): void {
+    for (const listener of activePageListeners) {
+      try {
+        listener(record.handle.sessionId, page);
+      } catch {
+        // A listener must never break the tool call that changed the page.
+      }
+    }
+  }
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 2);
   const defaultMaxDurationSec = options.defaultMaxDurationSec ?? 900;
   const defaultIdleTimeoutSec = options.defaultIdleTimeoutSec ?? 120;
@@ -996,6 +1177,7 @@ export function createSelfhostBrowserProvider(
       }
       touch(record);
       const title = await record.page.title().catch(() => '');
+      emitActivePage(record, record.page);
       return { url: finalUrl, title };
     } finally {
       if (record.navigationAbort === controller) record.navigationAbort = undefined;
@@ -1061,6 +1243,7 @@ export function createSelfhostBrowserProvider(
     if (page === undefined) throw new Error(`标签页不存在：${tabId}`);
     record.activeTabId = tabId;
     record.page = page;
+    emitActivePage(record, page);
   }
 
   async function listTabs(record: SessionRecord): Promise<BrowserTabInfo[]> {
@@ -1236,6 +1419,7 @@ export function createSelfhostBrowserProvider(
       }
       registerPage(record, opened);
       void guardPage(opened);
+      emitActivePage(record, opened);
     });
     for (const page of record.context.pages()) await guardPage(page);
   }
@@ -1320,14 +1504,23 @@ export function createSelfhostBrowserProvider(
     const now = Date.now();
     for (const [sessionId, record] of [...sessions.entries()]) {
       if (record.closing) continue;
-      const overMax = now - record.createdAtMs > record.maxDurationMs;
-      // A session parked in `awaiting_human_login` is waiting on a person, not idle: the
-      // two-minute idle reaper would otherwise kill the container in the middle of a
-      // five-minute login window and the Live View would 404 under the operator's hands.
-      const awaitingHuman = record.handle.status === 'awaiting_human_login';
-      const overIdle = !awaitingHuman && now - record.lastActivityMs > record.idleTimeoutMs;
-      if (overMax || overIdle) {
-        void releaseInternal(sessionId, overMax ? 'max_duration' : 'idle_timeout');
+      // A human pause (login / local access / sensitive action / operator takeover) is exempt
+      // from both caps; when it resumes, max-duration uses active (non-paused) time only.
+      const reason = sessionExpiryReason(
+        {
+          status: record.handle.status,
+          createdAtMs: record.createdAtMs,
+          lastActivityMs: record.lastActivityMs,
+          maxDurationMs: record.maxDurationMs,
+          idleTimeoutMs: record.idleTimeoutMs,
+          pausedMs: record.pausedMs,
+          ...(record.pausedAtMs === undefined ? {} : { pausedAtMs: record.pausedAtMs }),
+        },
+        now,
+      );
+      if (reason !== null) {
+        // Same release reason labels as before (`max_duration` / `idle_timeout`).
+        void releaseInternal(sessionId, reason);
       }
     }
   }, reaperIntervalMs);
@@ -1650,6 +1843,7 @@ export function createSelfhostBrowserProvider(
         lastActivityMs: now,
         maxDurationMs,
         idleTimeoutMs,
+        pausedMs: 0,
         closing: false,
         ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
         ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
@@ -2032,10 +2226,19 @@ export function createSelfhostBrowserProvider(
       if (record === undefined) return null;
       if (record.closing) return { ...record.handle, status: 'closed' };
       const now = Date.now();
-      const awaitingHuman = record.handle.status === 'awaiting_human_login';
       const expired =
-        now - record.createdAtMs > record.maxDurationMs ||
-        (!awaitingHuman && now - record.lastActivityMs > record.idleTimeoutMs);
+        sessionExpiryReason(
+          {
+            status: record.handle.status,
+            createdAtMs: record.createdAtMs,
+            lastActivityMs: record.lastActivityMs,
+            maxDurationMs: record.maxDurationMs,
+            idleTimeoutMs: record.idleTimeoutMs,
+            pausedMs: record.pausedMs,
+            ...(record.pausedAtMs === undefined ? {} : { pausedAtMs: record.pausedAtMs }),
+          },
+          now,
+        ) !== null;
       if (expired) {
         void releaseInternal(sessionId, 'expired');
         return { ...record.handle, status: 'closed' };
@@ -2046,6 +2249,9 @@ export function createSelfhostBrowserProvider(
     async setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void> {
       const record = sessions.get(sessionId);
       if (record === undefined || record.closing) return;
+      const now = Date.now();
+      const wasAwaitingHuman = record.handle.status === 'awaiting_human_login';
+      applySessionPauseTransition(record, wasAwaitingHuman, status === 'awaiting_human_login', now);
       record.handle.status = status;
       // A status transition is an activity: waking from a login wait must restart the idle
       // clock rather than inherit the (long) time the operator spent typing.
@@ -2056,6 +2262,17 @@ export function createSelfhostBrowserProvider(
     onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void {
       releaseListeners.add(listener);
       return () => releaseListeners.delete(listener);
+    },
+
+    onActivePageChanged(listener: (sessionId: string, page: Page) => void): () => void {
+      activePageListeners.add(listener);
+      return () => activePageListeners.delete(listener);
+    },
+
+    noteUserActivity(sessionId: string): void {
+      const record = sessions.get(sessionId);
+      if (record === undefined || record.closing) return;
+      touch(record);
     },
 
     async releaseSession(sessionId: string, reason: string): Promise<void> {
@@ -2244,6 +2461,10 @@ export function createSelfhostBrowserProvider(
         typeof scrollOptions.amount === 'number' && scrollOptions.amount > 0
           ? scrollOptions.amount
           : undefined;
+      const selector = scrollOptions.selector ?? null;
+      // Snapshot the pre-scroll content so `contentChanged` reflects this scroll, not the
+      // page's baseline. A scroll pinned at the bottom of a dead page leaves both unchanged.
+      const before = await page.evaluate(readScrollStateInPage, selector);
       for (let index = 0; index < maxScrolls; index += 1) {
         const step = await page.evaluate(
           (params: {
@@ -2284,38 +2505,29 @@ export function createSelfhostBrowserProvider(
               viewportHeight: Number(g.innerHeight ?? 0),
             };
           },
-          { direction, amount: amount ?? null, selector: scrollOptions.selector ?? null },
+          { direction, amount: amount ?? null, selector },
         );
         if (direction === 'bottom' && index < maxScrolls - 1) {
           await sleep(350);
-          const after = await page.evaluate(() => {
-            const g = globalThis as unknown as {
-              document: any;
-              innerHeight: number;
-              scrollY: number;
-            };
-            return {
-              scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
-              atBottom:
-                Math.abs(Number(g.scrollY ?? 0) + Number(g.innerHeight ?? 0) - Number(g.document.documentElement.scrollHeight ?? 0)) < 4,
-            };
-          });
+          const after = await page.evaluate(scrollAtBottomInPage, selector);
           if (after.atBottom && after.scrollHeight <= step.scrollHeight) break;
         }
       }
       touch(record);
-      const final = await page.evaluate(() => {
-        const g = globalThis as unknown as { document: any; innerHeight: number; scrollY: number };
-        return {
-          scrollY: Number(g.scrollY ?? 0),
-          scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
-          viewportHeight: Number(g.innerHeight ?? 0),
-        };
-      });
+      // `final` reads the target element's own scroll position/height when a selector was
+      // given (not the window's always-zero scrollY), so local scroll containers and virtual
+      // lists fingerprint on real movement (Issue #23 P1-4).
+      const final = await page.evaluate(readScrollStateInPage, selector);
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
-        ...final,
+        scrollY: final.scrollY,
+        scrollHeight: final.scrollHeight,
+        viewportHeight: final.viewportHeight,
+        contentChanged:
+          final.scrollHeight !== before.scrollHeight ||
+          final.visibleSummary !== before.visibleSummary,
+        visibleSummary: final.visibleSummary,
       };
     },
 

@@ -1,0 +1,436 @@
+{
+  "targetType": "web",
+  "name": "p23-stalled-decision",
+  "description": "Issue #23 场景 D 2A stalled 决策窗与超时留痕：打开 p23-stalled 时自动弹窗，显示中文卡住原因、最近动作、三个选择「人工接管 / 给一句提示继续 / 停止运行」及自动安全停止 deadline；点「给一句提示继续」展开可选提示输入并出现「带着提示继续」，关闭后步骤卡/抽屉保留「需要人工介入 / 处理 / 打开决策窗口」。再打开 p23-timeout（checkpoint_resolved decision=stalled_timeout + node_failed 中文超时错误）核验「执行记录」中「疑似卡住，等待人工介入 → 人工处理已完成 → 执行失败」留痕。1280/1440 × 明暗双主题与 overlap 探针。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-stalled / p23-timeout）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-stalled",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open-stalled",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-stalled"
+    },
+    {
+      "name": "stalled-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "dialog-title",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡住，需要人工介入"
+      }
+    },
+    {
+      "name": "dialog-step",
+      "action": "assert",
+      "expect": {
+        "text": "步骤：打开抖音用户主页抓取最近20个视频点赞数"
+      }
+    },
+    {
+      "name": "dialog-reason",
+      "action": "assert",
+      "expect": {
+        "text": "连续 6 次操作后页面没有实质变化，可能被登录弹窗挡住了。"
+      }
+    },
+    {
+      "name": "dialog-recent-title",
+      "action": "assert",
+      "expect": {
+        "text": "最近的动作"
+      }
+    },
+    {
+      "name": "dialog-action-1",
+      "action": "assert",
+      "expect": {
+        "text": "向下滚动页面 3 次"
+      }
+    },
+    {
+      "name": "dialog-action-2",
+      "action": "assert",
+      "expect": {
+        "text": "点击「我知道了」"
+      }
+    },
+    {
+      "name": "dialog-action-3",
+      "action": "assert",
+      "expect": {
+        "text": "等待页面加载"
+      }
+    },
+    {
+      "name": "dialog-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管"
+      }
+    },
+    {
+      "name": "dialog-hint",
+      "action": "assert",
+      "expect": {
+        "text": "给一句提示继续"
+      }
+    },
+    {
+      "name": "dialog-stop",
+      "action": "assert",
+      "expect": {
+        "text": "停止运行"
+      }
+    },
+    {
+      "name": "dialog-deadline",
+      "action": "assert",
+      "expect": {
+        "text": "自动安全停止该步骤"
+      }
+    },
+    {
+      "name": "probe-overlap-dialog",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "open-hint-mode",
+      "action": "click",
+      "target": "给一句提示继续"
+    },
+    {
+      "name": "hint-mode-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "hint-continue-button",
+      "action": "assert",
+      "expect": {
+        "text": "带着提示继续"
+      }
+    },
+    {
+      "name": "fill-stalled-hint",
+      "action": "fill",
+      "target": "[data-stalled-hint-input=\"true\"]",
+      "value": "先关闭登录弹窗再继续滚动"
+    },
+    {
+      "name": "fill-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-dialog",
+      "action": "click",
+      "target": "[data-stalled-dialog=\"true\"] [aria-label=\"关闭\"]"
+    },
+    {
+      "name": "close-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "card-stalled-title",
+      "action": "assert",
+      "expect": {
+        "text": "需要人工介入"
+      }
+    },
+    {
+      "name": "card-stalled-action",
+      "action": "assert",
+      "expect": {
+        "text": "处理"
+      }
+    },
+    {
+      "name": "probe-overlap-canvas",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"p23st-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "drawer-stalled",
+      "action": "assert",
+      "expect": {
+        "text": "打开决策窗口"
+      }
+    },
+    {
+      "name": "drawer-reason",
+      "action": "assert",
+      "expect": {
+        "text": "连续 6 次操作后页面没有实质变化，可能被登录弹窗挡住了。"
+      }
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-stalled-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-stalled"
+    },
+    {
+      "name": "dark-dialog-settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "dark-dialog-title",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡住，需要人工介入"
+      }
+    },
+    {
+      "name": "dark-dialog-takeover",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管"
+      }
+    },
+    {
+      "name": "dark-dialog-reason",
+      "action": "assert",
+      "expect": {
+        "text": "连续 6 次操作后页面没有实质变化，可能被登录弹窗挡住了。"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-dialog-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-dialog-hint",
+      "action": "assert",
+      "expect": {
+        "text": "给一句提示继续"
+      }
+    },
+    {
+      "name": "wide-dialog-stop",
+      "action": "assert",
+      "expect": {
+        "text": "停止运行"
+      }
+    },
+    {
+      "name": "wide-dialog-deadline",
+      "action": "assert",
+      "expect": {
+        "text": "自动安全停止该步骤"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-dialog-wide",
+      "action": "click",
+      "target": "[data-stalled-dialog=\"true\"] [aria-label=\"关闭\"]"
+    },
+    {
+      "name": "wide-close-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "open-timeout-run",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-timeout"
+    },
+    {
+      "name": "timeout-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "timeout-workflow",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 卡住超时留痕"
+      }
+    },
+    {
+      "name": "timeout-card-error",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源"
+      }
+    },
+    {
+      "name": "timeout-card-failed",
+      "action": "assert",
+      "expect": {
+        "text": "公共 · 执行失败"
+      }
+    },
+    {
+      "name": "open-timeout-step",
+      "action": "click",
+      "target": "[data-node-id=\"p23to-step\"] h3"
+    },
+    {
+      "name": "timeout-drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "timeout-drawer-error",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源"
+      }
+    },
+    {
+      "name": "timeout-history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "timeout-history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "timeout-trace-stalled",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡住，等待人工介入"
+      }
+    },
+    {
+      "name": "timeout-trace-reason",
+      "action": "assert",
+      "expect": {
+        "text": "连续 6 次操作后页面没有实质变化，可能被登录弹窗挡住了。"
+      }
+    },
+    {
+      "name": "timeout-trace-resolved",
+      "action": "assert",
+      "expect": {
+        "text": "人工处理已完成"
+      }
+    },
+    {
+      "name": "timeout-trace-failed",
+      "action": "assert",
+      "expect": {
+        "text": "执行失败"
+      }
+    },
+    {
+      "name": "timeout-trace-error",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源"
+      }
+    },
+    {
+      "name": "probe-overlap-timeout",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-timeout-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "timeout-drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "light-timeout-card",
+      "action": "assert",
+      "expect": {
+        "text": "疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

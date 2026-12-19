@@ -1,12 +1,15 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpClient, Tool as McpToolDefinition } from '@earendil-works/pi-mcp';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
+import { buildFailurePayload } from './main.js';
 import type { McpServerConnection } from './mcp-tools.js';
 import { SkillManifestError } from './skill-manifest.js';
+import type { ControlPoller } from './control-poll.js';
+import type { StallReport, StepControlCommand } from '@secondloop/core';
 
 /**
  * Smoke test for the `pi-agent-core` integration.
@@ -326,6 +329,30 @@ describe('SkillHarness metrics', () => {
     expect(manifest.metrics.completionTokens).toBe(300);
     expect(manifest.metrics.estimatedCostUsdMicros).toBe(7_000);
   });
+
+  it('still reports the usage and cost measured before a failed run', async () => {
+    // Error-path self-证 (Issue #23 WP1): a run that fails to write a manifest must still
+    // report what it consumed. `measureMetrics()` is what `main.ts` writes onto the error
+    // JSON, so it must read the assistant messages even without a valid output manifest.
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn('I could not write the manifest'),
+    });
+    await harness.run('write something');
+
+    const metrics = harness.measureMetrics();
+    expect(metrics.promptTokens).toBe(1_200);
+    expect(metrics.completionTokens).toBe(300);
+    expect(metrics.estimatedCostUsdMicros).toBe(7_000);
+    expect(metrics.stepsUsed).toBe(1);
+
+    const payload = buildFailurePayload(new Error('cannot read output manifest'), harness);
+    expect(payload.ok).toBe(false);
+    expect(payload.error).toBe('cannot read output manifest');
+    expect(payload.metrics.promptTokens).toBe(1_200);
+    expect(payload.metrics.completionTokens).toBe(300);
+    expect(payload.diagnosis?.assistantText).toBe('I could not write the manifest');
+  });
 });
 
 describe('diagnoseRunFailure', () => {
@@ -369,42 +396,45 @@ describe('type surface', () => {
 });
 
 /**
- * The step ceiling: a tool that never satisfies the model must not burn the whole budget.
+ * No fixed step ceiling (Issue #23 WP1).
  *
- * `maxSteps` is enforced in the harness's `beforeToolCall` hook, so the overflow call is
- * blocked *before* it runs and the agent is aborted — the run stops promptly instead of
- * looping until the sandbox wall-clock timeout.
+ * A legitimately long browsing task can make far more than 45 tool calls. The old harness
+ * aborted at a fixed count; now it must keep going until the model itself stops, because
+ * cost is bounded by cumulative tokens and the active wall-clock instead.
  */
-describe('maxSteps enforcement', () => {
-  function toolCallStreamFn(): { fn: StreamFn; calls: () => number } {
+describe('no fixed step ceiling', () => {
+  function longToolStreamFn(turns: number): { fn: StreamFn; calls: () => number } {
     let calls = 0;
     const fn = (() => {
       calls += 1;
-      const message = {
-        role: 'assistant' as const,
-        content: [
-          {
-            type: 'toolCall' as const,
-            id: `call-${String(calls)}`,
-            name: 'read_file',
-            arguments: { path: '/workspace/input/index.json' },
+      if (calls <= turns) {
+        const message = {
+          role: 'assistant' as const,
+          content: [
+            {
+              type: 'toolCall' as const,
+              id: `call-${String(calls)}`,
+              name: 'read_file',
+              arguments: { path: `/workspace/input/page-${String(calls)}.json` },
+            },
+          ],
+          api: 'faux',
+          provider: 'faux',
+          model: 'faux-1',
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
           },
-        ],
-        api: 'faux',
-        provider: 'faux',
-        model: 'faux-1',
-        usage: {
-          input: 1,
-          output: 1,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 2,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: 'toolUse' as const,
-        timestamp: Date.now(),
-      };
-      return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+          stopReason: 'toolUse' as const,
+          timestamp: Date.now(),
+        };
+        return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+      }
+      return fakeStream(assistantMessage('done after many calls'));
     }) as unknown as StreamFn;
     return { fn, calls: () => calls };
   }
@@ -414,24 +444,30 @@ describe('maxSteps enforcement', () => {
     label: 'Read',
     description: 'returns ok',
     parameters: { type: 'object', properties: {} },
-    execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }], details: undefined }),
+    // A changing result each call: this test pins the *step-count* ceiling (Issue #23 WP1),
+    // not the no-progress guard, so it must look like genuine forward work — a constant
+    // result would (correctly) trip the Issue #23 WP2 result-state guard instead.
+    execute: async (_id: string, params: unknown) => {
+      const path =
+        params !== null && typeof params === 'object'
+          ? String((params as { path?: unknown }).path ?? '')
+          : '';
+      return { content: [{ type: 'text' as const, text: `read ${path}` }], details: undefined };
+    },
   };
 
-  it('aborts a runaway tool loop at maxSteps with a readable error', async () => {
-    const { fn, calls } = toolCallStreamFn();
+  it('runs past 45 tool calls without a step-limit error', async () => {
+    const { fn, calls } = longToolStreamFn(60);
     const harness = await SkillHarness.create({
       workspaceDir,
       streamFn: fn,
       extraTools: [dummyTool as never],
-      maxSteps: 2,
     });
 
-    await expect(harness.run('loop forever')).rejects.toThrow(
-      /步骤执行超过安全步数上限（2 步），已自动停止以防止死循环/u,
-    );
-    // Two tool calls were allowed; the third was blocked before it ran, so the model was
-    // asked at most three times and the loop did not run away.
-    expect(calls()).toBeLessThanOrEqual(3);
+    const result = await harness.run('a long browsing task');
+
+    expect(result.outputText).toBe('done after many calls');
+    expect(calls()).toBeGreaterThan(45);
   });
 });
 
@@ -602,5 +638,855 @@ describe('SkillHarness — oversized MCP output', () => {
     } finally {
       await harness.close();
     }
+  });
+});
+
+/**
+ * Browser-first safeguards (Issue #23 WP0).
+ *
+ * These lock the behaviour that stops a browser-skill step from silently spinning on local
+ * file tools: a missing browser toolset fails fast, a bare `browser_*` name is still guarded
+ * as a browser tool, and a step that opens with three local calls is nudged once toward the
+ * browser before it can burn the whole step budget.
+ */
+describe('browser-first safeguards', () => {
+  function toolCallMessage(name: string, args: Record<string, unknown>, id: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: args }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  function fakeTool(name: string) {
+    return {
+      name,
+      label: name,
+      description: 'returns ok',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }], details: undefined }),
+    } as never;
+  }
+
+  async function writeBrowserSkill(
+    dirName: string,
+    allowedTools: readonly string[],
+  ): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: browser-skill',
+        'description: uses the controlled browser',
+        'prefetchInputs: false',
+        `allowedTools:`,
+        ...allowedTools.map((tool) => `  - ${tool}`),
+        '---',
+        '',
+        '# Role',
+        'Browse.',
+      ].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  it('fails fast when a browser step has no browser tool at all', async () => {
+    const dir = await writeBrowserSkill('bf-missing', ['read_file', 'browser_goto']);
+    await expect(
+      SkillHarness.create({
+        workspaceDir,
+        skillDir: dir,
+        streamFn: fakeStreamFn(),
+        extraTools: [fakeTool('read_file')],
+      }),
+    ).rejects.toThrow(/浏览器工具未装载，已中止以避免空转/u);
+  });
+
+  it('does not fail a non-browser step that simply has no browser tools', async () => {
+    // The default SKILL.md allows only read_file; it must still construct normally.
+    const harness = await SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() });
+    expect(harness.agent.state.tools.some((tool) => tool.name.startsWith('browser_'))).toBe(false);
+  });
+
+  it('guards a bare browser tool name as a browser tool (anti-idle still applies)', async () => {
+    const dir = await writeBrowserSkill('bf-bare', ['browser_goto']);
+    let calls = 0;
+    const streamFn = (() => {
+      calls += 1;
+      return fakeStream(toolCallMessage('browser_goto', {}, `c-${String(calls)}`) as never);
+    }) as unknown as StreamFn;
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [fakeTool('browser_goto')],
+    });
+    await expect(harness.run('go')).rejects.toThrow(/页面没有进展/u);
+  });
+
+  it('injects one browser-first steer when the first three calls are all non-browser', async () => {
+    const dir = await writeBrowserSkill('bf-steer', ['read_file', 'browser_goto']);
+    let calls = 0;
+    // StreamFn is (model, context, options): read the transcript from the second argument.
+    const streamFn = ((_model: unknown, _context: { messages: AgentMessage[] }) => {
+      calls += 1;
+      if (calls <= 3) {
+        return fakeStream(
+          toolCallMessage('read_file', { path: '/workspace/input/x' }, `c-${String(calls)}`) as never,
+        );
+      }
+      if (calls === 4) {
+        return fakeStream(toolCallMessage('browser_goto', { url: 'https://example.com' }, 'c-4') as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [fakeTool('read_file'), fakeTool('browser_goto')],
+    });
+    const result = await harness.run('go');
+
+    expect(result.outputText).toBe('done');
+    // The steer was injected after the third local call and now sits in the transcript, and it
+    // says what the step must do — so the model is pulled back to the browser.
+    const steered = harness.agent.state.messages.some(
+      (message) =>
+        message.role === 'user' &&
+        typeof message.content === 'string' &&
+        message.content.includes('本步骤必须用浏览器工具打开目标页'),
+    );
+    expect(steered).toBe(true);
+  });
+
+  it('does not steer a step that starts with a browser tool', async () => {
+    const dir = await writeBrowserSkill('bf-ok', ['read_file', 'browser_goto']);
+    let calls = 0;
+    const streamFn = ((_model: unknown, _context: { messages: AgentMessage[] }) => {
+      calls += 1;
+      if (calls === 1) {
+        return fakeStream(toolCallMessage('browser_goto', { url: 'https://example.com' }, 'c-1') as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [fakeTool('read_file'), fakeTool('browser_goto')],
+    });
+    await harness.run('go');
+
+    const steered = harness.agent.state.messages.some(
+      (message) =>
+        message.role === 'user' &&
+        typeof message.content === 'string' &&
+        message.content.includes('本步骤必须用浏览器工具打开目标页'),
+    );
+    expect(steered).toBe(false);
+  });
+});
+
+/**
+ * Full-tool result-state no-progress guard (Issue #23 WP2).
+ *
+ * The old guard only watched the browser and only compared call signatures. These pin the
+ * new behaviour: every tool is judged on its *result*, a legitimate long scroll that keeps
+ * producing new rows is never killed, and a genuine loop (identical results / identical
+ * errors) trips the guard.
+ */
+describe('result-state no-progress guard (all tools)', () => {
+  function toolCallMessage(name: string, args: Record<string, unknown>, id: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: args }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  /** A stream that issues one tool call for `tools` turns, then returns a final message. */
+  function loopThenFinal(
+    name: string,
+    argsFor: (index: number) => Record<string, unknown>,
+    tools: number,
+    final = 'done',
+  ): StreamFn {
+    let calls = 0;
+    return (() => {
+      calls += 1;
+      if (calls <= tools) {
+        return fakeStream(
+          toolCallMessage(name, argsFor(calls - 1), `c-${String(calls)}`) as never,
+        );
+      }
+      return fakeStream(assistantMessage(final));
+    }) as unknown as StreamFn;
+  }
+
+  function fakeTool(
+    name: string,
+    execute: (args: Record<string, unknown>) => Promise<{
+      content: Array<{ type: 'text'; text: string }>;
+      details?: unknown;
+      isError?: boolean;
+    }>,
+  ) {
+    return {
+      name,
+      label: name,
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async (_id: string, params: unknown) => {
+        const args = params !== null && typeof params === 'object' ? (params as Record<string, unknown>) : {};
+        return execute(args);
+      },
+    } as never;
+  }
+
+  async function writeSkill(dirName: string, allowedTools: readonly string[]): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: guard-skill',
+        'description: exercises the guard',
+        'prefetchInputs: false',
+        'allowedTools:',
+        ...allowedTools.map((tool) => `  - ${tool}`),
+        '---',
+        '',
+        '# Role',
+        'work.',
+      ].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  it('trips on a non-browser tool that keeps returning identical content', async () => {
+    const dir = await writeSkill('guard-read', ['read_file']);
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('read_file', () => ({ path: '/workspace/input/x' }), 100),
+      extraTools: [
+        fakeTool('read_file', async () => ({
+          content: [{ type: 'text', text: 'same bytes every time' }],
+        })),
+      ],
+    });
+    await expect(harness.run('loop')).rejects.toThrow(/页面没有进展/u);
+  });
+
+  it('trips on the same error repeated five times', async () => {
+    const dir = await writeSkill('guard-err', ['read_file']);
+    let n = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('read_file', () => ({ path: '/workspace/input/x' }), 100),
+      extraTools: [
+        fakeTool('read_file', async () => {
+          n += 1;
+          return {
+            content: [{ type: 'text', text: `cannot read x at 2025-01-01T00:00:0${String(n)}Z` }],
+            isError: true,
+          };
+        }),
+      ],
+    });
+    await expect(harness.run('loop')).rejects.toThrow(/相同的工具错误/u);
+  });
+
+  it('does not false-kill a legitimate long scroll (20 and 50 growing scrolls)', async () => {
+    for (const total of [20, 50]) {
+      const dir = await writeSkill(`guard-scroll-${String(total)}`, ['browser_scroll']);
+      let call = 0;
+      const growingScroll = fakeTool('browser_scroll', async () => {
+        // The page keeps growing: scroll position, content height and visible item advance
+        // every call, exactly like grabbing 20/50 items off an infinite list.
+        call += 1;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                url: 'https://example.com/list',
+                scrollY: call * 800,
+                scrollHeight: 4000 + call * 800,
+                viewportHeight: 800,
+                contentChanged: true,
+                visibleSummary: `item-${String(call)}`,
+              }),
+            },
+          ],
+        };
+      });
+      const harness = await SkillHarness.create({
+        workspaceDir,
+        skillDir: dir,
+        streamFn: loopThenFinal('browser_scroll', () => ({ direction: 'down' }), total),
+        extraTools: [growingScroll],
+      });
+      const result = await harness.run('scroll a growing list');
+      expect(result.outputText).toBe('done');
+    }
+  });
+
+  it('does not false-kill a virtual/selector list whose visible window changes at fixed geometry (P1-4)', async () => {
+    const dir = await writeSkill('guard-scroll-virtual', ['browser_scroll']);
+    let call = 0;
+    const virtualScroll = fakeTool('browser_scroll', async () => {
+      call += 1;
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              url: 'https://example.com/list',
+              // Geometry repeats (pinned container), but the visible window actually advances.
+              scrollY: 800,
+              scrollHeight: 1200,
+              viewportHeight: 400,
+              contentChanged: true,
+              visibleSummary: `virtual-row-${String(call)}`,
+            }),
+          },
+        ],
+      };
+    });
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('browser_scroll', () => ({ direction: 'down', selector: '#list' }), 20),
+      extraTools: [virtualScroll],
+    });
+    const result = await harness.run('scroll virtual list');
+    expect(result.outputText).toBe('done');
+  });
+});
+
+/**
+ * `stalled` soft-pause (Issue #23 WP2): when the guard trips and a control channel exists,
+ * the harness reports the stall and blocks for a decision instead of killing the step.
+ */
+describe('stalled soft-pause decisions (harness side)', () => {
+  function toolCallMessage(name: string, args: Record<string, unknown>, id: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: args }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  function loopThenFinal(name: string, tools: number, final = 'done'): StreamFn {
+    let calls = 0;
+    return (() => {
+      calls += 1;
+      if (calls <= tools) return fakeStream(toolCallMessage(name, {}, `c-${String(calls)}`) as never);
+      return fakeStream(assistantMessage(final));
+    }) as unknown as StreamFn;
+  }
+
+  const constantRead = () =>
+    ({
+      name: 'read_file',
+      label: 'Read',
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'same every time' }], details: undefined }),
+    }) as never;
+
+  async function writeReadSkill(dirName: string): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      ['---', 'name: read-skill', 'description: d', 'prefetchInputs: false', 'allowedTools:', '  - read_file', '---', '', '# Role', 'work.'].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  /** A controller that stays silent until a stall is reported, then serves one decision. */
+  function stallControl(decision: StepControlCommand[]): ControlPoller & { reports: StallReport[] } {
+    const reports: StallReport[] = [];
+    let reported = false;
+    let served = false;
+    return {
+      reports,
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+      },
+      async pollCommands() {
+        if (!reported || served) return [];
+        served = true;
+        return decision;
+      },
+    };
+  }
+
+  it('reports the stall and resumes in place on a hint, injecting it and clearing the streak', async () => {
+    const dir = await writeReadSkill('stall-hint');
+    const control = stallControl([{ id: 'hint-1', kind: 'hint', instruction: '换一个数据源试试' }]);
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('read_file', 6),
+      extraTools: [constantRead()],
+      control,
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+    });
+
+    const result = await harness.run('loop');
+    expect(result.outputText).toBe('done');
+    // The stall was reported with a Chinese reason and the recent actions.
+    expect(control.reports).toHaveLength(1);
+    expect(control.reports[0]?.stallReason).toContain('没有进展');
+    expect(control.reports[0]?.recentActions.length).toBeGreaterThan(0);
+    // The hint reached the model as a user steer.
+    const steered = harness.agent.state.messages.some(
+      (message) =>
+        message.role === 'user' &&
+        typeof message.content === 'string' &&
+        message.content.includes('换一个数据源试试'),
+    );
+    expect(steered).toBe(true);
+  });
+
+  it('stops the run when the operator chooses stop', async () => {
+    const dir = await writeReadSkill('stall-stop');
+    const control = stallControl([{ id: 'stop-1', kind: 'stop', reason: '用户已停止' }]);
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('read_file', 100),
+      extraTools: [constantRead()],
+      control,
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+    });
+
+    await expect(harness.run('loop')).rejects.toThrow(/用户已停止/u);
+    expect(control.reports).toHaveLength(1);
+  });
+});
+
+/**
+ * The step-internal control boundary (Issue #23 WP2) — the generic pause/resume/stop/hint
+ * seam WP4's takeover reuses. A `pause` parks the loop before the tool executes; `stop`
+ * blocks and terminates; `steer`/`hint` are injected.
+ */
+describe('step-internal control boundary', () => {
+  function toolCallMessage(name: string, id: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: {} }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  async function writeReadSkill(dirName: string): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      ['---', 'name: control-skill', 'description: d', 'prefetchInputs: false', 'allowedTools:', '  - read_file', '---', '', '# Role', 'work.'].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  /** A controller that returns command batches in order, one batch per poll. */
+  function scriptedControl(
+    batches: StepControlCommand[][],
+    events: string[],
+  ): ControlPoller {
+    let index = 0;
+    return {
+      async reportStall() {
+        events.push('report');
+      },
+      async pollCommands() {
+        events.push('poll');
+        const batch = batches[Math.min(index, batches.length - 1)] ?? [];
+        index += 1;
+        return batch;
+      },
+    };
+  }
+
+  function readTool(events: string[]) {
+    return {
+      name: 'read_file',
+      label: 'Read',
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        events.push('exec');
+        return { content: [{ type: 'text' as const, text: 'ok' }], details: undefined };
+      },
+    } as never;
+  }
+
+  function oneCallThenFinal(name: string): StreamFn {
+    let calls = 0;
+    return (() => {
+      calls += 1;
+      if (calls === 1) return fakeStream(toolCallMessage(name, 'c-1') as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+  }
+
+  it('parks a tool call on pause until resume, then executes it', async () => {
+    const dir = await writeReadSkill('ctl-pause');
+    const events: string[] = [];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: oneCallThenFinal('read_file'),
+      extraTools: [readTool(events)],
+      control: scriptedControl([[{ id: 'p', kind: 'pause' }], [{ id: 'r', kind: 'resume' }]], events),
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+    });
+
+    const result = await harness.run('go');
+    expect(result.outputText).toBe('done');
+    // The tool ran, and it ran only after the resume poll — never while paused.
+    expect(events).toContain('exec');
+    expect(events.indexOf('exec')).toBeGreaterThan(events.indexOf('poll'));
+    expect(events.filter((e) => e === 'exec')).toHaveLength(1);
+  });
+
+  it('blocks the tool and stops the run on a boundary stop', async () => {
+    const dir = await writeReadSkill('ctl-stop');
+    const events: string[] = [];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: oneCallThenFinal('read_file'),
+      extraTools: [readTool(events)],
+      control: scriptedControl([[{ id: 's', kind: 'stop', reason: '用户已停止' }]], events),
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+    });
+
+    await expect(harness.run('go')).rejects.toThrow(/用户已停止/u);
+    expect(events).not.toContain('exec');
+  });
+
+  it('treats a hint as a resume so a queued [pause, hint] pair never deadlocks', async () => {
+    const dir = await writeReadSkill('ctl-pause-hint');
+    const events: string[] = [];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: oneCallThenFinal('read_file'),
+      extraTools: [readTool(events)],
+      control: scriptedControl([[{ id: 'p', kind: 'pause' }, { id: 'h', kind: 'hint', instruction: '继续' }], []], events),
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+      decisionTimeoutMs: 5,
+    });
+
+    const result = await harness.run('go');
+    expect(result.outputText).toBe('done');
+    expect(events).toContain('exec');
+  });
+
+  it('reports a harness-first pause and waits without the 10-minute kill during takeover', async () => {
+    const dir = await writeReadSkill('ctl-pause-receipt');
+    const events: string[] = [];
+    let pauseReported = 0;
+    let pollsAfterPause = 0;
+    const control: ControlPoller = {
+      async reportStall() {
+        events.push('reportStall');
+      },
+      async reportPaused() {
+        pauseReported += 1;
+        events.push('reportPaused');
+        return { mode: 'operator_takeover' };
+      },
+      async pollCommands() {
+        events.push('poll');
+        if (pauseReported === 0) return [{ id: 'p', kind: 'pause' }];
+        pollsAfterPause += 1;
+        // Far past the tiny decisionTimeoutMs below: only an unbounded takeover wait reaches it.
+        return pollsAfterPause >= 20
+          ? [{ id: 'h', kind: 'hint', instruction: '交回 AI 继续' }]
+          : [];
+      },
+    };
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: oneCallThenFinal('read_file'),
+      extraTools: [readTool(events)],
+      control,
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+      decisionTimeoutMs: 5,
+    });
+
+    const result = await harness.run('go');
+    expect(result.outputText).toBe('done');
+    expect(pauseReported).toBe(1);
+    expect(events).toContain('reportPaused');
+    expect(events).toContain('exec');
+  });
+
+  it('injects a boundary steer into the next model turn while still running the tool', async () => {
+    const dir = await writeReadSkill('ctl-steer');
+    const events: string[] = [];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: oneCallThenFinal('read_file'),
+      extraTools: [readTool(events)],
+      control: scriptedControl([[{ id: 'st', kind: 'steer', instruction: '顺便抓一下价格' }]], events),
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+    });
+
+    const result = await harness.run('go');
+    expect(result.outputText).toBe('done');
+    expect(events).toContain('exec');
+    const steered = harness.agent.state.messages.some(
+      (message) =>
+        message.role === 'user' &&
+        typeof message.content === 'string' &&
+        message.content.includes('顺便抓一下价格'),
+    );
+    expect(steered).toBe(true);
+  });
+});
+
+/**
+ * Non-browser tool events (Issue #23 WP5).
+ *
+ * The file tools and `check_control` never pass through the browser gateway, so without the
+ * harness reporting them the execution log is silent for any plain step. The reporter is
+ * fire-and-forget and must carry *only* what is safe to show: the bare tool name, the
+ * workspace-relative path, and whether it succeeded — never file contents and never a host
+ * absolute path. Browser tools must not be reported here, or the operator sees every action
+ * twice (the gateway already publishes them).
+ */
+describe('SkillHarness — non-browser agent events', () => {
+  function toolCallMessage(name: string, args: Record<string, unknown>, index: number) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id: `call-${String(index)}`, name, arguments: args }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  const SEQUENCE: Array<{ name: string; args: Record<string, unknown> }> = [
+    { name: 'read_file', args: { path: '/workspace/input/brief.json' } },
+    { name: 'browser_goto', args: { url: 'https://example.com' } },
+    { name: 'write_file', args: { path: 'output/result.md' } },
+    { name: 'copy_file', args: { from: 'output/result.md', to: 'output/final.md' } },
+    { name: 'check_control', args: {} },
+  ];
+
+  function sequenceStream(): StreamFn {
+    let turn = 0;
+    return (() => {
+      const index = turn;
+      turn += 1;
+      if (index < SEQUENCE.length) {
+        const step = SEQUENCE[index]!;
+        return fakeStream(toolCallMessage(step.name, step.args, index) as never);
+      }
+      return fakeStream(assistantMessage('all done'));
+    }) as unknown as StreamFn;
+  }
+
+  function tool(name: string, execute: () => Promise<unknown>) {
+    return {
+      name,
+      label: name,
+      description: name,
+      parameters: { type: 'object', properties: {} },
+      execute,
+    };
+  }
+
+  async function makeHarness(reporter: {
+    report: ReturnType<typeof vi.fn>;
+    reportPhase: ReturnType<typeof vi.fn>;
+    flush: () => Promise<void>;
+    close: () => Promise<void>;
+  }): Promise<SkillHarness> {
+    const dir = join(workspaceDir, 'agent-event-skill');
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: agent-event-skill',
+        'description: uses local tools and the browser',
+        'prefetchInputs: true',
+        'allowedTools:',
+        '  - read_file',
+        '  - write_file',
+        '  - copy_file',
+        '  - check_control',
+        '  - browser_goto',
+        '---',
+        '',
+        '# Role',
+        'Do the work.',
+      ].join('\n'),
+      'utf8',
+    );
+    return SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: sequenceStream(),
+      agentEvents: reporter as never,
+      extraTools: [
+        tool('read_file', async () => ({
+          content: [{ type: 'text' as const, text: 'TOP-SECRET-FILE-CONTENT' }],
+          details: undefined,
+        })),
+        tool('write_file', async () => ({
+          content: [{ type: 'text' as const, text: `cannot write ${workspaceDir}/output/result.md: EACCES` }],
+          details: undefined,
+          isError: true,
+        })),
+        tool('copy_file', async () => ({
+          content: [{ type: 'text' as const, text: 'copied' }],
+          details: undefined,
+        })),
+        tool('check_control', async () => ({
+          content: [{ type: 'text' as const, text: 'No new instructions.' }],
+          details: undefined,
+        })),
+        tool('browser_goto', async () => ({
+          content: [{ type: 'text' as const, text: '{"url":"https://example.com"}' }],
+          details: undefined,
+        })),
+      ] as never,
+    });
+  }
+
+  function reporter() {
+    return {
+      report: vi.fn(),
+      reportPhase: vi.fn(),
+      flush: async () => {},
+      close: async () => {},
+    };
+  }
+
+  it('reports start/end for non-browser tools only, with a relative path and no content', async () => {
+    const rep = reporter();
+    const harness = await makeHarness(rep);
+    await harness.run('do it');
+
+    const events = rep.report.mock.calls.map((call) => call[0] as Record<string, unknown>);
+
+    // read_file: start + end, relative path, and the tool's returned content never leaks.
+    expect(events).toContainEqual({ kind: 'tool_start', toolName: 'read_file', path: 'input/brief.json' });
+    const readEnd = events.find(
+      (event) => event['kind'] === 'tool_end' && event['toolName'] === 'read_file',
+    );
+    expect(readEnd).toMatchObject({ kind: 'tool_end', toolName: 'read_file', path: 'input/brief.json', ok: true });
+    expect((readEnd as Record<string, unknown>)['error']).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain('TOP-SECRET-FILE-CONTENT');
+
+    // copy_file reports its destination relative path.
+    expect(events).toContainEqual({ kind: 'tool_start', toolName: 'copy_file', path: 'output/final.md' });
+
+    // Browser tools are the gateway's job; the harness must not report them again.
+    expect(events.some((event) => String(event['toolName'] ?? '').includes('browser'))).toBe(false);
+  });
+
+  it('reports a failed tool end with a bounded error that carries no host absolute path', async () => {
+    const rep = reporter();
+    const harness = await makeHarness(rep);
+    await harness.run('do it');
+
+    const events = rep.report.mock.calls.map((call) => call[0] as Record<string, unknown>);
+    const writeEnd = events.find(
+      (event) => event['kind'] === 'tool_end' && event['toolName'] === 'write_file',
+    );
+    expect(writeEnd).toMatchObject({ kind: 'tool_end', toolName: 'write_file', path: 'output/result.md', ok: false });
+    const error = String((writeEnd as Record<string, unknown>)['error'] ?? '');
+    expect(error).not.toContain(workspaceDir);
+    expect(error.length).toBeLessThanOrEqual(240);
   });
 });

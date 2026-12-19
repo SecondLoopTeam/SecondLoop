@@ -1,0 +1,416 @@
+{
+  "targetType": "web",
+  "name": "p23-execution-log",
+  "description": "Issue #23 场景 E 全动作中文执行记录（成功 run）：步骤详情「执行记录」同时含浏览器工具（browser_goto / browser_snapshot）、沙箱工具（read_file / write_file / copy_file / check_control，含 path 与成功/失败 error）和 assistant_delta 四阶段（analyzing / generating / tool_call / waiting_human）。逐条断言中文标题（打开网页/读取输入内容/保存中间结果/整理输出文件失败/检查人工指令/检查页面/正在分析下一步/模型正在生成内容…/正在调用工具/等待人工介入/保存产出）与中文错误，不出现未翻译动作名。概览还显示 usage（耗时 4.2 秒 · 480 Token · 费用 $0.0012）。1280/1440 × 明暗双主题与 overlap 探针。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-log）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-log",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-log"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 全动作执行记录"
+      }
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"p23log-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "overview-usage-duration",
+      "action": "assert",
+      "expect": {
+        "text": "耗时 4.2 秒"
+      }
+    },
+    {
+      "name": "overview-usage-tokens",
+      "action": "assert",
+      "expect": {
+        "text": "480 Token"
+      }
+    },
+    {
+      "name": "overview-usage-cost",
+      "action": "assert",
+      "expect": {
+        "text": "费用 $0.0012"
+      }
+    },
+    {
+      "name": "history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "trace-start",
+      "action": "assert",
+      "expect": {
+        "text": "开始执行"
+      }
+    },
+    {
+      "name": "trace-browser-session",
+      "action": "assert",
+      "expect": {
+        "text": "浏览器会话已建立"
+      }
+    },
+    {
+      "name": "trace-analyzing",
+      "action": "assert",
+      "expect": {
+        "text": "正在分析下一步"
+      }
+    },
+    {
+      "name": "trace-browser-goto",
+      "action": "assert",
+      "expect": {
+        "text": "打开网页完成"
+      }
+    },
+    {
+      "name": "trace-generating",
+      "action": "assert",
+      "expect": {
+        "text": "模型正在生成内容…"
+      }
+    },
+    {
+      "name": "trace-read-file",
+      "action": "assert",
+      "expect": {
+        "text": "读取输入内容完成"
+      }
+    },
+    {
+      "name": "trace-read-path",
+      "action": "assert",
+      "expect": {
+        "text": "input/brief.json"
+      }
+    },
+    {
+      "name": "scroll-history-1",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-settle-1",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "trace-write-file",
+      "action": "assert",
+      "expect": {
+        "text": "保存中间结果完成"
+      }
+    },
+    {
+      "name": "trace-write-path",
+      "action": "assert",
+      "expect": {
+        "text": "output/draft.md"
+      }
+    },
+    {
+      "name": "trace-copy-file-start",
+      "action": "assert",
+      "expect": {
+        "text": "整理输出文件"
+      }
+    },
+    {
+      "name": "trace-copy-file-failed",
+      "action": "assert",
+      "expect": {
+        "text": "整理输出文件失败"
+      }
+    },
+    {
+      "name": "trace-copy-path",
+      "action": "assert",
+      "expect": {
+        "text": "output/cover.png"
+      }
+    },
+    {
+      "name": "trace-copy-error-zh",
+      "action": "assert",
+      "expect": {
+        "text": "output/cover.png 不存在，可能尚未生成"
+      }
+    },
+    {
+      "name": "scroll-history-2",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-settle-2",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "trace-tool-call-phase",
+      "action": "assert",
+      "expect": {
+        "text": "正在调用工具"
+      }
+    },
+    {
+      "name": "trace-check-control",
+      "action": "assert",
+      "expect": {
+        "text": "检查人工指令完成"
+      }
+    },
+    {
+      "name": "trace-control-path",
+      "action": "assert",
+      "expect": {
+        "text": "control/inbox"
+      }
+    },
+    {
+      "name": "trace-waiting-human",
+      "action": "assert",
+      "expect": {
+        "text": "等待人工介入"
+      }
+    },
+    {
+      "name": "trace-snapshot",
+      "action": "assert",
+      "expect": {
+        "text": "检查页面完成"
+      }
+    },
+    {
+      "name": "trace-artifact",
+      "action": "assert",
+      "expect": {
+        "text": "保存产出"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-step-dark",
+      "action": "click",
+      "target": "[data-node-id=\"p23log-step\"] h3"
+    },
+    {
+      "name": "dark-drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "dark-history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-trace-start",
+      "action": "assert",
+      "expect": {
+        "text": "开始执行"
+      }
+    },
+    {
+      "name": "dark-trace-read",
+      "action": "assert",
+      "expect": {
+        "text": "读取输入内容完成"
+      }
+    },
+    {
+      "name": "dark-scroll",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 1600
+    },
+    {
+      "name": "dark-scroll-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "dark-trace-wait",
+      "action": "assert",
+      "expect": {
+        "text": "等待人工介入"
+      }
+    },
+    {
+      "name": "dark-trace-artifact",
+      "action": "assert",
+      "expect": {
+        "text": "保存产出"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-dark-artifact",
+      "action": "assert",
+      "expect": {
+        "text": "保存产出"
+      }
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer-wide",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "wide-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-step-light-1440",
+      "action": "click",
+      "target": "[data-node-id=\"p23log-step\"] h3"
+    },
+    {
+      "name": "light-drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "light-history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "light-history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "light-trace-start",
+      "action": "assert",
+      "expect": {
+        "text": "开始执行"
+      }
+    },
+    {
+      "name": "probe-overlap-light-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer-light",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "light-closed",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

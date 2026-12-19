@@ -246,6 +246,13 @@ export async function createLiveViewBridge(params: {
   context: BrowserContext;
   page: Page;
   sink: LiveViewFrameSink;
+  /**
+   * Optional active-page subscription (from the provider's `onActivePageChanged`). When given,
+   * the bridge follows explicit tab switches and newly opened popups by re-attaching its
+   * screencast to the new active page (Issue #23 WP3 follow-switch). Without it the bridge
+   * falls back to watching `context.on('page')`, which only catches new popups.
+   */
+  subscribeActivePage?: (cb: (page: Page) => void) => () => void;
 }): Promise<LiveViewBridge> {
   let currentPage = params.page;
   let session: CDPSession = await params.context.newCDPSession(currentPage);
@@ -254,6 +261,10 @@ export async function createLiveViewBridge(params: {
   let screencastOptions: ScreencastOptions = { maxWidth: 1280, maxHeight: 800, quality: 75 };
 
   async function attach(target: Page): Promise<void> {
+    // Re-attaching to the page already being cast (e.g. a goto that stays on the same page)
+    // would needlessly drop and restart the screencast; ignore it.
+    if (target === currentPage && started && !stopped) return;
+    currentPage = target;
     try {
       await session.send('Page.stopScreencast');
     } catch {
@@ -312,10 +323,14 @@ export async function createLiveViewBridge(params: {
   bindFrameHandler();
   const onNewPage = (newPage: Page): void => {
     if (stopped) return;
-    currentPage = newPage;
     void attach(newPage).catch(() => undefined);
   };
-  params.context.on('page', onNewPage);
+  // Prefer the provider's explicit active-page signal (covers switch_tab + goto + popup). Only
+  // fall back to `context.on('page')` when no subscription was supplied, so a popup is not
+  // attached twice.
+  const unsubscribeActivePage =
+    params.subscribeActivePage === undefined ? undefined : params.subscribeActivePage(onNewPage);
+  if (params.subscribeActivePage === undefined) params.context.on('page', onNewPage);
   // A released session closes its context; the screencast would otherwise keep a detached CDP
   // session and a frame sink pointed at a browser that is gone.
   const onContextClose = (): void => {
@@ -326,7 +341,8 @@ export async function createLiveViewBridge(params: {
   async function stopBridge(): Promise<void> {
     if (stopped) return;
     stopped = true;
-    params.context.off('page', onNewPage);
+    if (params.subscribeActivePage === undefined) params.context.off('page', onNewPage);
+    unsubscribeActivePage?.();
     params.context.off('close', onContextClose);
     try {
       await session.send('Page.stopScreencast');

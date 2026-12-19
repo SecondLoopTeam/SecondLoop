@@ -84,6 +84,14 @@ export function toAgentTools(
   const tools: AgentTool[] = [];
   const contributed: Record<string, string[]> = {};
   const allow = options.allowedTools === undefined ? null : new Set(options.allowedTools);
+  // There is normally exactly one controlled-browser server. When there is, its tools are
+  // registered under their bare names (`browser_goto`) instead of the qualified
+  // `mcp__browser__browser_goto`, because `SKILL.md` documents and the model writes the bare
+  // form. Registering the bare name makes the prompt and the tool schema agree, so a model
+  // that follows the prose no longer gets "Tool not found". A second browser server, or a
+  // name already taken, falls back to the qualified (de-collided) form below.
+  const soleBrowserServer =
+    connections.filter((connection) => connection.server === 'browser').length === 1;
 
   for (const connection of connections) {
     const names: string[] = [];
@@ -91,16 +99,24 @@ export function toAgentTools(
       const qualified = createMcpToolName(connection.server, definition.name, (name) =>
         taken.has(name),
       );
+      const bareName = definition.name.replace(/[^A-Za-z0-9_]/g, '_');
+      const registered =
+        soleBrowserServer &&
+        connection.server === 'browser' &&
+        bareName.length <= 64 &&
+        !taken.has(bareName)
+          ? bareName
+          : qualified;
       // A sanitization collision means two MCP tools map to one name. The hash suffix from
       // `createMcpToolName` already separates them; if it still collides, drop the later one
       // rather than letting the model call whichever won.
-      if (taken.has(qualified)) continue;
-      if (allow !== null && !isAllowed(allow, connection.server, definition.name, qualified)) {
+      if (taken.has(registered)) continue;
+      if (allow !== null && !isAllowed(allow, connection.server, definition.name, registered)) {
         continue;
       }
-      taken.add(qualified);
-      names.push(qualified);
-      tools.push(buildTool(connection, definition, qualified, options));
+      taken.add(registered);
+      names.push(registered);
+      tools.push(buildTool(connection, definition, registered, options));
     }
     if (names.length > 0) contributed[connection.server] = names;
   }
@@ -120,7 +136,15 @@ function isAllowed(
   toolName: string,
   qualified: string,
 ): boolean {
-  return allow.has(qualified) || allow.has(toolName) || allow.has(`mcp__${server}`);
+  // `qualified` is the name the tool was registered under (bare for the single browser
+  // server). A Skill may still declare the canonical `mcp__<server>__<tool>` form, so accept
+  // that too — otherwise bare registration would silently drop a qualified declaration.
+  return (
+    allow.has(qualified) ||
+    allow.has(toolName) ||
+    allow.has(`mcp__${server}`) ||
+    allow.has(`mcp__${server}__${toolName}`)
+  );
 }
 
 function buildTool(

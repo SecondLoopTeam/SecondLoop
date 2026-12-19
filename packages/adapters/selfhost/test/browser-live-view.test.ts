@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createLiveViewBridge,
   createLiveViewTicketAuthority,
   liveViewHeaders,
   renderLiveViewHtml,
@@ -128,5 +129,92 @@ describe('live view embed response', () => {
       expect(html).toContain('new WebSocket');
       expect(html).toContain('<canvas');
     });
+  });
+});
+
+describe('live view bridge — follow the active page (Issue #23 WP3)', () => {
+  async function flush(): Promise<void> {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  function fakeBridge() {
+    const sessions: Array<{ page: unknown; sent: string[] }> = [];
+    const frames: string[] = [];
+    const context = {
+      async newCDPSession(page: unknown) {
+        const session = {
+          page,
+          sent: [] as string[],
+          async send(method: string) {
+            session.sent.push(method);
+          },
+          on() {
+            /* no frames in this fake */
+          },
+          async detach() {
+            /* no-op */
+          },
+        };
+        sessions.push(session);
+        return session;
+      },
+      on() {
+        /* no-op */
+      },
+      off() {
+        /* no-op */
+      },
+      close() {
+        /* no-op */
+      },
+    };
+    let activeCb: ((page: unknown) => void) | undefined;
+    const subscribeActivePage = (cb: (page: unknown) => void) => {
+      activeCb = cb;
+      return () => {
+        activeCb = undefined;
+      };
+    };
+    return { context, sessions, frames, subscribeActivePage, emitActive: (p: unknown) => activeCb?.(p) };
+  }
+
+  it('re-attaches the screencast to the new active page on an explicit switch / new page', async () => {
+    const h = fakeBridge();
+    const page1 = { id: 'p1' };
+    const page2 = { id: 'p2' };
+    const bridge = await createLiveViewBridge({
+      context: h.context as never,
+      page: page1 as never,
+      sink: { onFrame: (frame) => h.frames.push(frame) },
+      subscribeActivePage: h.subscribeActivePage as never,
+    });
+    await bridge.start();
+    expect(h.sessions).toHaveLength(1);
+    expect(h.sessions[0]?.sent).toContain('Page.startScreencast');
+
+    // The provider signals the active page changed (switch_tab / new popup).
+    h.emitActive(page2);
+    await flush();
+
+    expect(h.sessions).toHaveLength(2);
+    expect(h.sessions[1]?.page).toBe(page2);
+    expect(h.sessions[1]?.sent).toContain('Page.startScreencast');
+    expect(h.sessions[0]?.sent).toContain('Page.stopScreencast');
+  });
+
+  it('does not re-attach when the active-page signal names the page already being cast', async () => {
+    const h = fakeBridge();
+    const page1 = { id: 'p1' };
+    const bridge = await createLiveViewBridge({
+      context: h.context as never,
+      page: page1 as never,
+      sink: { onFrame: () => undefined },
+      subscribeActivePage: h.subscribeActivePage as never,
+    });
+    await bridge.start();
+    h.emitActive(page1);
+    await flush();
+    expect(h.sessions).toHaveLength(1);
   });
 });

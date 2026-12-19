@@ -108,6 +108,23 @@ describe('status and formatting', () => {
     expect(usageLine({ durationMs: 500 })).toBe('耗时 500 毫秒');
     expect(usageLine(undefined)).toBe('');
   });
+
+  it('sums prompt+completion when the report carries no pre-summed `tokens` (drawer overview after refresh)', () => {
+    // The run view carries a server `UsageReport` (`promptTokens`/`completionTokens`, no
+    // `tokens`). The drawer overview reads it directly, so the line must still show the count.
+    expect(
+      usageLine({
+        durationMs: 4200,
+        promptTokens: 320,
+        completionTokens: 160,
+        estimatedCostUsdMicros: 1200,
+      }),
+    ).toBe('耗时 4.2 秒 · 480 Token · 费用 $0.0012');
+  });
+
+  it('prefers a real accumulated `tokens` over prompt+completion when both are present', () => {
+    expect(usageLine({ tokens: 500, promptTokens: 320, completionTokens: 160 })).toBe('500 Token');
+  });
 });
 
 describe('light transform options', () => {
@@ -431,5 +448,127 @@ describe('pure Chinese execution log (P1-5)', () => {
     expect(timeline[0]?.title).toBe('人工处理已完成');
     expect(timeline[0]?.tone).toBe('success');
     expect(JSON.stringify(timeline)).not.toContain('local_network_access');
+  });
+});
+
+describe('buildTraceTimeline — budget soft limit (Issue #23 P1-1)', () => {
+  it('renders budget_soft_exceeded as a Chinese timeline entry naming the limit', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'budget_soft_exceeded', {
+        runId: 'run-1',
+        nodeId: 'art-1',
+        attempt: 1,
+        tokens: 1_500_000,
+        softLimit: 1_500_000,
+        hardLimit: 2_250_000,
+      }),
+    ]);
+    expect(timeline[0]?.title).toBe('累计用量已达保护软上限');
+    expect(timeline[0]?.detail).toContain('1,500,000');
+    expect(timeline[0]?.detail).toContain('已暂停');
+    expect(timeline[0]?.tone).toBe('wait');
+    const joined = JSON.stringify(timeline);
+    expect(joined).not.toContain('budget_soft_exceeded');
+    expect(joined).not.toContain('softLimit');
+  });
+});
+
+describe('buildTraceTimeline — Issue #23 full-action Chinese log', () => {
+  it('titles every sandbox-local tool in real Chinese, never the raw identifier', () => {
+    const cases: Array<[string, string]> = [
+      ['read_file', '读取输入内容'],
+      ['write_file', '保存中间结果'],
+      ['copy_file', '整理输出文件'],
+      ['check_control', '检查人工指令'],
+      ['list_files', '查看文件列表'],
+      ['run_shell', '执行命令'],
+    ];
+    for (const [toolName, title] of cases) {
+      const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName })]);
+      expect(timeline[0]?.title).toBe(title);
+      expect(timeline[0]?.title).not.toMatch(/[a-z_]/u);
+    }
+  });
+
+  it('shows the redacted relative path of a sandbox tool under its action', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'read_file', path: 'input/brief.json' }),
+    ]);
+    expect(timeline[0]?.title).toBe('读取输入内容');
+    expect(timeline[0]?.detail).toBe('input/brief.json');
+  });
+
+  it('names the tool on a completed sandbox tool_end, and keeps the failure reason', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', { toolName: 'read_file', ok: true }),
+      event(2, 'tool_end', { toolName: 'read_file', ok: false, error: 'cannot read input/brief.json' }),
+    ]);
+    expect(timeline[0]?.title).toBe('读取输入内容完成');
+    expect(timeline[0]?.tone).toBe('info');
+    expect(timeline[1]?.title).toBe('读取输入内容失败');
+    expect(timeline[1]?.tone).toBe('error');
+    expect(/[\u4e00-\u9fff]/u.test(timeline[1]?.detail ?? '')).toBe(true);
+    expect(timeline[1]?.detail).not.toBe('cannot read input/brief.json');
+  });
+
+  it('renders each coarse model phase in Chinese and collapses repeats', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'assistant_delta', { phase: 'analyzing' }),
+      event(2, 'assistant_delta', { phase: 'analyzing' }),
+      event(3, 'assistant_delta', { phase: 'tool_call' }),
+      event(4, 'assistant_delta', { phase: 'generating' }),
+      event(5, 'assistant_delta', { phase: 'waiting_human' }),
+    ]);
+    expect(timeline.map((entry) => entry.title)).toEqual([
+      '正在分析下一步',
+      '正在调用工具',
+      '模型正在生成内容…',
+      '等待人工介入',
+    ]);
+    // No English phase token may survive.
+    const joined = JSON.stringify(timeline);
+    for (const raw of ['analyzing', 'tool_call', 'generating', 'waiting_human']) {
+      expect(joined).not.toContain(raw);
+    }
+  });
+
+  it('titles a stalled checkpoint with its Chinese reason and recent actions', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'checkpoint_waiting', {
+        checkpointKind: 'stalled',
+        stallReason: '连续 6 次操作后页面没有实质变化',
+        recentActions: ['向下滚动页面', '向下滚动页面'],
+      }),
+      event(2, 'checkpoint_waiting', { checkpointKind: 'operator_takeover', stallReason: '人工接管中' }),
+    ]);
+    expect(timeline[0]?.title).toBe('疑似卡住，等待人工介入');
+    expect(timeline[0]?.detail).toBe('连续 6 次操作后页面没有实质变化');
+    expect(timeline[0]?.tone).toBe('wait');
+    expect(timeline[1]?.title).toBe('人工接管中');
+    expect(JSON.stringify(timeline)).not.toContain('stalled');
+    expect(JSON.stringify(timeline)).not.toContain('operator_takeover');
+  });
+
+  it('keeps a full trail when a step fails, including the recorded action lines', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'node_started'),
+      event(2, 'tool_start', { toolName: 'read_file', path: 'input/brief.json' }),
+      event(3, 'tool_end', { toolName: 'read_file', ok: true }),
+      event(4, 'assistant_delta', { phase: 'tool_call' }),
+      event(5, 'node_failed', { message: 'cannot read output manifest at /tmp/run/out.json' }),
+    ]);
+    const titles = timeline.map((entry) => entry.title);
+    expect(titles).toEqual([
+      '开始执行',
+      '读取输入内容',
+      '读取输入内容完成',
+      '正在调用工具',
+      '执行失败',
+    ]);
+    const failed = timeline.at(-1);
+    expect(failed?.tone).toBe('error');
+    // The failure record survives with a Chinese message, never the raw host path.
+    expect(failed?.detail).not.toContain('/tmp/run');
+    expect(JSON.stringify(timeline)).not.toContain('read_file');
   });
 });

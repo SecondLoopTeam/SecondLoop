@@ -106,9 +106,10 @@ describe('loadConfig', () => {
 describe('node timeout budget', () => {
   // The per-node ceiling is what stops a wedged step from holding the whole run; a silent
   // change to the fallback would only show up as a run that never ends.
-  it('falls back to ten minutes when nothing is configured', () => {
+  it('falls back to the 900s active wall-clock default when nothing is configured', () => {
     delete process.env.SECONDLOOP_NODE_TIMEOUT_SEC;
-    expect(loadConfig().nodeTimeoutSec).toBe(600);
+    delete process.env.SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC;
+    expect(loadConfig().nodeTimeoutSec).toBe(900);
   });
 
   it('honours an explicit override', () => {

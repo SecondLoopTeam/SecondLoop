@@ -6,7 +6,14 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { deriveAllowedDomainsFromConfig, executeFastStep, startSandboxStep } from './executors.js';
+import {
+  DEFAULT_BUDGET,
+  deriveAllowedDomainsFromConfig,
+  executeFastStep,
+  resolveDefaultActiveWallclockSec,
+  resolveDefaultMaxTotalTokens,
+  startSandboxStep,
+} from './executors.js';
 
 /**
  * The sandbox dispatch must be keyed by *input slot*, not by artifact id.
@@ -589,12 +596,10 @@ describe('executeFastStep — empty output', () => {
 });
 
 /**
- * A browser step spends many more steps than a normal skill: navigating, snapshotting and
- * extracting across a site. The default ceiling is raised for browser steps only, and the
- * raised value must reach both the dispatcher (the container's `SECONDLOOP_MAX_STEPS`) and the
- * proxy token's budget.
+ * Issue #23 WP1: there is no fixed step ceiling to raise for a browser step, and the budget
+ * now carries the cumulative token soft limit and the 900s active wall-clock default.
  */
-describe('startSandboxStep — browser step budget', () => {
+describe('startSandboxStep — step budget (Issue #23 WP1)', () => {
   const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
     baseSkillId: 'web-researcher',
     baseSkillVersion: '0.1.0',
@@ -633,54 +638,70 @@ describe('startSandboxStep — browser step budget', () => {
     const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
     const recordActiveJob = vi.fn(async () => {});
     const issueSandboxProxyToken = vi.fn(async (_params: unknown) => 'token');
+    const issueToken = vi.fn((_params: unknown) => ({
+      token: 'browser-token',
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    }));
     const deps = {
       config: {
         actorId: 'operator',
         workspaceId: 'ws-1',
         publicBaseUrl: 'http://127.0.0.1:3099',
         signingSecret: 'secret',
+        browserHumanLoginWaitSec: 300,
       },
       sandbox: { dispatchSkillJob },
       repository: { recordActiveJob },
       llmGateway: { issueSandboxProxyToken },
-      browserGateway: {
-        issueToken: () => ({
-          token: 'browser-token',
-          expiresAt: new Date(Date.now() + 600_000).toISOString(),
-        }),
-      },
+      browserGateway: { issueToken },
       browserProfileStore: {
         getProfile: async () => null,
       },
     } as unknown as Dependencies;
-    return { deps, dispatchSkillJob, issueSandboxProxyToken };
+    return { deps, dispatchSkillJob, issueSandboxProxyToken, issueToken };
   }
 
-  it('raises a browser step to 45 when it carries the default 15', async () => {
+  it('does not raise maxSteps for a browser step any more', async () => {
     const { deps, dispatchSkillJob, issueSandboxProxyToken } = browserHarness();
 
     await startSandboxStep(deps, browserContext());
 
     const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
-      budget: { maxSteps: number };
+      budget: { maxSteps: number; maxTotalTokens?: number };
     };
-    expect(dispatched.budget.maxSteps).toBe(45);
-    // The proxy token must be minted against the same budget, or the container's own step
-    // counter and the gateway's would disagree.
+    // The legacy field is carried through unchanged, but nothing inflates it to 45.
+    expect(dispatched.budget.maxSteps).toBe(15);
+    expect(dispatched.budget.maxTotalTokens).toBe(1_500_000);
     const proxyBudget = (issueSandboxProxyToken.mock.calls[0]?.[0] as unknown as {
-      budget: { maxSteps: number };
+      budget: { maxSteps: number; maxTotalTokens?: number };
     }).budget;
-    expect(proxyBudget.maxSteps).toBe(45);
+    expect(proxyBudget.maxSteps).toBe(15);
+    expect(proxyBudget.maxTotalTokens).toBe(1_500_000);
   });
 
-  it('keeps a non-browser step at the default 15', async () => {
-    const { deps, dispatchSkillJob } = harness();
+  it('mints a browser MCP token that outlives the active clock plus a human wait', async () => {
+    const { deps, issueToken } = browserHarness();
 
-    await startSandboxStep(deps, context());
+    await startSandboxStep(deps, browserContext());
 
-    const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
-      budget: { maxSteps: number };
-    };
-    expect(dispatched.budget.maxSteps).toBe(15);
+    const params = issueToken.mock.calls[0]?.[0] as unknown as { ttlSec: number };
+    // Step budget timeout 600 + human wait 300 + 60s buffer.
+    expect(params.ttlSec).toBeGreaterThanOrEqual(600 + 300);
+  });
+
+  it('DEFAULT_BUDGET carries the 900s wall-clock and 1.5M token defaults', () => {
+    expect(DEFAULT_BUDGET.maxTotalTokens).toBe(1_500_000);
+    expect(DEFAULT_BUDGET.timeoutSec).toBe(900);
+  });
+
+  it('resolves the WP1 defaults from env overrides', () => {
+    expect(resolveDefaultMaxTotalTokens({})).toBe(1_500_000);
+    expect(
+      resolveDefaultMaxTotalTokens({ SECONDLOOP_STEP_MAX_TOTAL_TOKENS: '250000' }),
+    ).toBe(250_000);
+    expect(resolveDefaultActiveWallclockSec({})).toBe(900);
+    expect(
+      resolveDefaultActiveWallclockSec({ SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC: '1200' }),
+    ).toBe(1200);
   });
 });

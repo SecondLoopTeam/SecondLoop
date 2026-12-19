@@ -1,4 +1,5 @@
 import type { GraphMutation, GraphMutationKind as CoreGraphMutationKind } from '@secondloop/core';
+import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC } from '@secondloop/core';
 
 /**
  * The single source of truth for the `GraphMutation` contract shown to a model.
@@ -109,8 +110,8 @@ export const NODE_SCOPED_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
  */
 export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion"},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":600}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":600}}}',
+  `- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion"},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":${String(DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC)}}}}`,
+  `- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{"maxSteps":15,"maxTokens":8192,"timeoutSec":${String(DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC)}}}}`,
   '- {"kind":"connect","edge":{"source","target","slot","kind"?}}',
   '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
@@ -190,7 +191,11 @@ export const GRAPH_MUTATION_EXAMPLE: readonly GraphMutation[] = [
         },
       ],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      budget: {
+        maxSteps: 15,
+        maxTokens: 8192,
+        timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+      },
     },
   },
   {

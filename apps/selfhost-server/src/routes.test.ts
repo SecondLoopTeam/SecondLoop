@@ -1903,3 +1903,200 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     expect(bound).not.toContain('human_relay');
   });
 });
+
+/**
+ * Step-internal control routes (Issue #23 WP2).
+ *
+ * These are the three HTTP seams the container and the operator use to detect a stall and
+ * drive the three decisions without killing the step outright.
+ */
+describe('step-internal control routes', () => {
+  const claims = {
+    runId: 'run-c',
+    nodeId: 'node-c',
+    attempt: 2,
+    actorId: 'a',
+    budget: {},
+    expiresAtSec: 0,
+    version: 1,
+  };
+
+  function baseDeps(extra: Record<string, unknown>): Dependencies {
+    return {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      ...extra,
+    } as unknown as Dependencies;
+  }
+
+  it('returns both legacy instructions and typed commands on /internal/control', async () => {
+    const deps = baseDeps({
+      verifyProxyToken: () => claims,
+      drainSteering: () => ['make it warmer'],
+      stepControl: {
+        drainCommands: (location: { runId: string; nodeId: string; attempt: number }) => {
+          expect(location).toEqual({ runId: 'run-c', nodeId: 'node-c', attempt: 2 });
+          return [{ id: 'cmd-1', kind: 'resume' }];
+        },
+      },
+    });
+    const app = createApiRoutes(deps);
+
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/control', {
+        headers: { authorization: 'Bearer job-token' },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      instructions: ['make it warmer'],
+      commands: [{ id: 'cmd-1', kind: 'resume' }],
+    });
+  });
+
+  it('rejects /internal/control without a valid job token', async () => {
+    const app = createApiRoutes(baseDeps({ verifyProxyToken: () => null }));
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/control', { headers: { authorization: 'Bearer bad' } }),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('opens a stall checkpoint from /internal/stall using the token location, not the body', async () => {
+    const reported: Array<{ location: unknown; report: unknown }> = [];
+    const deps = baseDeps({
+      verifyProxyToken: () => claims,
+      stepControl: {
+        reportStall: async (report: unknown, location: unknown) => {
+          reported.push({ report, location });
+          return { checkpointId: 'cp-1' };
+        },
+      },
+    });
+    const app = createApiRoutes(deps);
+
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/stall', {
+        method: 'POST',
+        headers: { authorization: 'Bearer job-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          stallReason: '连续 8 次滚动没有变化',
+          recentActions: ['browser_scroll', 'browser_scroll'],
+          currentUrl: 'https://x/list',
+          // A body-supplied runId must be ignored.
+          runId: 'attacker',
+        }),
+      }),
+    );
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ checkpointId: 'cp-1' });
+    expect(reported[0]?.location).toEqual({ runId: 'run-c', nodeId: 'node-c', attempt: 2 });
+    expect(reported[0]?.report).toMatchObject({
+      stallReason: '连续 8 次滚动没有变化',
+      currentUrl: 'https://x/list',
+    });
+  });
+
+  it('rejects /internal/stall without a stallReason', async () => {
+    const deps = baseDeps({
+      verifyProxyToken: () => claims,
+      stepControl: { reportStall: async () => ({ checkpointId: 'x' }) },
+    });
+    const app = createApiRoutes(deps);
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/stall', {
+        method: 'POST',
+        headers: { authorization: 'Bearer job-token', 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(response.status).toBe(400);
+  });
+
+  function decisionHarness(runExists = true) {
+    const runRow = {
+      id: 'run-1',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: 'running',
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+      graphSnapshot: { graphId: 'g-1', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 },
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+    const resolvedRows = (rows: unknown[]) => ({
+      from: () => resolvedRows(rows),
+      where: () => Promise.resolve(rows),
+    });
+    const countChain = {
+      from: () => countChain,
+      innerJoin: () => countChain,
+      where: () => Promise.resolve([{ total: 1 }]),
+      then: (resolve: (value: unknown) => unknown) => Promise.resolve([{ total: 1 }]).then(resolve),
+    };
+    const db = {
+      select: (fields?: unknown) => {
+        if (fields !== undefined) return countChain;
+        return {
+          from: (table: unknown) =>
+            table === runs
+              ? { where: () => ({ limit: () => Promise.resolve(runExists ? [runRow] : []) }) }
+              : resolvedRows([]),
+        };
+      },
+    };
+    const decide = vi.fn(async () => true);
+    const deps = baseDeps({
+      db,
+      eventBus: { replayAfterSeq: async () => [] },
+      storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+      stepControl: { decide },
+    });
+    return { app: createApiRoutes(deps), decide };
+  }
+
+  function decisionRequest(runId: string, body: Record<string, unknown>): Request {
+    return new Request(`http://127.0.0.1/runs/${runId}/nodes/node-x/stalled-decision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('drives a continue decision with a hint through the hub', async () => {
+    const { app, decide } = decisionHarness();
+    const response = await app.request(
+      decisionRequest('run-1', { decision: 'continue', attempt: 2, hint: '换个思路' }),
+    );
+    expect(response.status).toBe(200);
+    expect(decide).toHaveBeenCalledWith({ runId: 'run-1', nodeId: 'node-x', attempt: 2 }, 'continue', '换个思路');
+  });
+
+  it('answers 404 for a stalled decision on a missing run', async () => {
+    const { app } = decisionHarness(false);
+    const response = await app.request(decisionRequest('run-missing', { decision: 'stop', attempt: 1 }));
+    expect(response.status).toBe(404);
+  });
+
+  it('answers 400 for an unknown decision or a missing attempt', async () => {
+    const { app } = decisionHarness();
+    const bad = await app.request(decisionRequest('run-1', { decision: 'explode', attempt: 1 }));
+    expect(bad.status).toBe(400);
+    const noAttempt = await app.request(decisionRequest('run-1', { decision: 'stop' }));
+    expect(noAttempt.status).toBe(400);
+  });
+
+  it('answers 409 when there is no live stalled checkpoint for the step', async () => {
+    const { app, decide } = decisionHarness();
+    decide.mockResolvedValueOnce(false);
+    const response = await app.request(decisionRequest('run-1', { decision: 'stop', attempt: 1 }));
+    expect(response.status).toBe(409);
+  });
+});

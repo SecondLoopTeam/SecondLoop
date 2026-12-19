@@ -74,6 +74,13 @@ export interface WorkflowAgentTriggerProps {
    * stack order above the diff, so it stays visible and clickable.
    */
   hasOpenPreview?: boolean;
+  /**
+   * Hide the collapsed capsule while the run-data panel is expanded (Issue #23 P2). The panel
+   * docks at the bottom and shrinks the canvas, so the floating capsule would sit over the
+   * cards' own controls; reviewing run data is not a moment to start a new agent turn, so the
+   * capsule steps aside and reappears the moment the panel collapses.
+   */
+  suppressed?: boolean;
   onOpen(): void;
 }
 
@@ -84,6 +91,7 @@ export interface WorkflowAgentTriggerProps {
  * composer, the proposal cards — lives in the docked panel this opens.
  */
 export function WorkflowAgentTrigger(props: WorkflowAgentTriggerProps) {
+  if (props.suppressed === true) return null;
   const overPreview = props.hasOpenPreview === true;
   const wrapperClass = overPreview
     ? // Top-right safe area, clear of the bottom diff sheet and of the top bar, above z-40.

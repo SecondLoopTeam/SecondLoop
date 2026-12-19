@@ -448,6 +448,8 @@ export interface BrowserLoginSession {
   sessionId: string;
   embedUrl: string;
   expiresAt: string;
+  /** Whether the minted ticket blocks keyboard/mouse input (Issue #23 WP3 read-only watch). */
+  readOnly?: boolean;
 }
 
 export function listBrowserProfiles(): Promise<{ profiles: BrowserProfileSummary[] }> {
@@ -485,11 +487,82 @@ export function startBrowserLoginSession(profileKey: string): Promise<BrowserLog
 }
 
 /** Issue a Live View ticket for an already-open session (path A: online in-place login). */
-export function issueBrowserLiveViewTicket(sessionId: string): Promise<BrowserLoginSession> {
+export function issueBrowserLiveViewTicket(
+  sessionId: string,
+  options: { readOnly?: boolean } = {},
+): Promise<BrowserLoginSession> {
+  // Default interactive (readOnly:false): this is the login path, where the operator must be
+  // able to type. Read-only Live Watch (Issue #23 WP3) passes `readOnly:true` explicitly so the
+  // server-side gate blocks keyboard/mouse while merely watching.
+  const readOnly = options.readOnly ?? false;
   return sendJson<BrowserLoginSession>(
     `/browser/sessions/${encodeURIComponent(sessionId)}/live-view-ticket`,
     'POST',
+    { readOnly },
+  );
+}
+
+/**
+ * The result of asking the gateway to pause a running browser step for a human takeover
+ * (Issue #23 WP4). `pausing` means the current atomic action is still finishing; the
+ * `operator_takeover` checkpoint fires when it parks. `paused` comes back with a ready
+ * interactive ticket when a wait was already parked.
+ */
+export interface BrowserTakeoverResponse {
+  status: 'pausing' | 'paused';
+  sessionId: string;
+  embedUrl?: string;
+  expiresAt?: string;
+}
+
+/** Ask a running browser step to pause and hand control to the operator. */
+export function requestBrowserTakeover(sessionId: string): Promise<BrowserTakeoverResponse> {
+  return sendJson<BrowserTakeoverResponse>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/request-takeover`,
+    'POST',
     {},
+  );
+}
+
+/**
+ * Resolve an `operator_takeover` checkpoint (Issue #23 WP4):
+ * - `takeover` keeps the step parked and hands back an interactive ticket;
+ * - `continue` resumes the AI in place, optionally with a one-line hint;
+ * - `stop` ends the step cleanly with its record preserved.
+ */
+export function submitOperatorTakeoverDecision(
+  sessionId: string,
+  request: { decision: 'takeover' | 'continue' | 'stop'; checkpointId?: string; hint?: string },
+): Promise<BrowserInterruptionDecisionResponse & { embedUrl?: string; expiresAt?: string }> {
+  return sendJson<BrowserInterruptionDecisionResponse & { embedUrl?: string; expiresAt?: string }>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/interruption-decision`,
+    'POST',
+    {
+      checkpointKind: 'operator_takeover',
+      decision: request.decision,
+      ...(request.checkpointId === undefined ? {} : { checkpointId: request.checkpointId }),
+      ...(request.hint === undefined ? {} : { hint: request.hint }),
+    },
+  );
+}
+
+/**
+ * Answer a `stalled` (2A) step checkpoint (Issue #23 WP2): `continue` (optional hint),
+ * `takeover` (keeps it paused for interactive control), or `stop`.
+ */
+export function submitStalledDecision(
+  runId: string,
+  nodeId: string,
+  request: { decision: 'continue' | 'takeover' | 'stop'; attempt: number; hint?: string },
+): Promise<{ ok: boolean }> {
+  return sendJson<{ ok: boolean }>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/stalled-decision`,
+    'POST',
+    {
+      decision: request.decision,
+      attempt: request.attempt,
+      ...(request.hint === undefined ? {} : { hint: request.hint }),
+    },
   );
 }
 

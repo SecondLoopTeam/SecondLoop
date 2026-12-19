@@ -434,6 +434,23 @@ describe('browser MCP gateway tool events', () => {
     expect(JSON.stringify(events)).not.toContain('frag');
   });
 
+  it('carries the landed page URL on the navigation end event, never on start (P1-3)', async () => {
+    const { gateway, events } = captureGateway();
+
+    await callTool(gateway, newToken(gateway), 'browser_goto', {
+      url: 'https://example.com/account',
+    });
+
+    // The start event has no URL (the page has not moved yet); the end carries where it landed
+    // so the run-state can update its live URL for the Live Watch top bar.
+    expect(events[0]).not.toHaveProperty('currentUrl');
+    expect(events[1]).toMatchObject({
+      phase: 'end',
+      ok: true,
+      currentUrl: 'https://example.com/account',
+    });
+  });
+
   it('summarises a click and a fill in Chinese without the filled value', async () => {
     const { gateway, events } = captureGateway();
 
@@ -1442,5 +1459,51 @@ describe('browser target classification (P1-2)', () => {
       }),
     ).toBe('hard_block');
     expect(classifyBrowserTarget({ url: 'http://localhost:3000/', mode: 'cloud' })).toBe('hard_block');
+  });
+});
+
+/**
+ * Issue #23 WP2 (decision 3): `browser_scroll` must return real change signals so the
+ * harness's result-state guard can tell "the list grew" from "the page is dead". A scroll
+ * that only moved the viewport used to be indistinguishable from a stuck one.
+ */
+describe('browser_scroll real change signal', () => {
+  it('surfaces scrollY, scrollHeight, viewportHeight, contentChanged and visibleSummary', async () => {
+    const calls = newCalls();
+    const base = fakeProvider(calls) as unknown as Record<string, unknown>;
+    const provider = {
+      ...base,
+      async scroll() {
+        return {
+          url: 'https://example.com/list',
+          title: 'List',
+          scrollY: 1600,
+          scrollHeight: 8000,
+          viewportHeight: 800,
+          contentChanged: true,
+          visibleSummary: 'item 21 item 22 item 23',
+        };
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_scroll', { direction: 'down' }),
+    );
+    expect(isError).toBe(false);
+    const payload = JSON.parse(text) as Record<string, unknown>;
+    expect(payload.scrollY).toBe(1600);
+    expect(payload.scrollHeight).toBe(8000);
+    expect(payload.viewportHeight).toBe(800);
+    expect(payload.contentChanged).toBe(true);
+    expect(payload.visibleSummary).toBe('item 21 item 22 item 23');
   });
 });

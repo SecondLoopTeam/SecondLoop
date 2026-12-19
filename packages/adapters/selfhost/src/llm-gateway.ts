@@ -1,10 +1,13 @@
-import type {
-  InvokeFastNodeParams,
-  InvokeFastNodeResult,
-  IssueSandboxProxyTokenParams,
-  LlmGatewayPort,
-  NodeBudget,
-  UsageReport,
+import {
+  DEFAULT_STEP_MAX_TOTAL_TOKENS,
+  STEP_MAX_TOTAL_TOKENS_ENV,
+  STEP_TOKEN_HARD_LIMIT_FACTOR,
+  type InvokeFastNodeParams,
+  type InvokeFastNodeResult,
+  type IssueSandboxProxyTokenParams,
+  type LlmGatewayPort,
+  type NodeBudget,
+  type UsageReport,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
 import { deriveSecret, hmacSha256Base64Url } from './signing.js';
@@ -61,6 +64,57 @@ export interface LlmCredentialSnapshot {
   imageApiKey?: string;
 }
 
+/** Resolved cumulative token limits for one step. */
+export interface StepTokenLimits {
+  /** Soft limit: crossing it raises the `budget_soft_exceeded` signal (default 1.5M). */
+  softLimit: number;
+  /** Hard stop: requests are refused once the accumulated total reaches this (1.5x soft). */
+  hardLimit: number;
+}
+
+/** Payload of the soft-limit seam WP2 will turn into the 2A soft pause. */
+export interface BudgetSoftLimitEvent {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  tokens: number;
+  softLimit: number;
+  hardLimit: number;
+}
+
+function positiveInt(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Resolve a step's cumulative token limits.
+ *
+ * The budget's own `maxTotalTokens` is the soft limit; when absent the env override wins and
+ * then the hard-coded default. The hard stop is always {@link STEP_TOKEN_HARD_LIMIT_FACTOR}
+ * times the soft limit, so configuring one number configures both.
+ */
+export function resolveStepTokenLimits(
+  budget: Pick<NodeBudget, 'maxTotalTokens'> | undefined,
+  env: Record<string, string | undefined> = process.env,
+): StepTokenLimits {
+  const configured = budget?.maxTotalTokens;
+  const softLimit =
+    typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? configured
+      : (positiveInt(env[STEP_MAX_TOTAL_TOKENS_ENV]) ?? DEFAULT_STEP_MAX_TOTAL_TOKENS);
+  return {
+    softLimit,
+    hardLimit: Math.ceil(softLimit * STEP_TOKEN_HARD_LIMIT_FACTOR),
+  };
+}
+
+/** The Chinese hard-stop error the operator sees when a step burns through its token cap. */
+export function tokenBudgetHardStopMessage(tokens: number): string {
+  return `为保护费用，本步骤累计消耗已达上限（约 ${tokens.toLocaleString('en-US')} tokens），已自动停止以防止费用失控`;
+}
+
 export interface SelfhostLlmGatewayOptions {
   /**
    * Text config plus the image channel's model.
@@ -92,6 +146,19 @@ export interface SelfhostLlmGatewayOptions {
    * backoff. Tests set this to `0` so the retry path does not slow the suite.
    */
   retryDelayMs?: number;
+  /**
+   * Soft cumulative-token-limit seam (Issue #23 WP1).
+   *
+   * Fired once per (run,node,attempt) when the accumulated prompt+completion usage crosses
+   * `softLimit`. WP2 uses it to open the 2A soft-pause prompt; WP1 only exposes the signal
+   * and never pauses by itself.
+   */
+  onBudgetSoftLimit?: (event: BudgetSoftLimitEvent) => void | Promise<void>;
+  /**
+   * Extra token lifetime (ms) granted for the job's accumulated human-pause time, so a long
+   * login or operator takeover cannot expire a job token under the resumed step (Issue #23 P0-3).
+   */
+  pausedGraceMs?: (claims: SandboxProxyTokenClaims) => number;
 }
 
 export interface SelfhostLlmGateway extends LlmGatewayPort {
@@ -118,16 +185,21 @@ export function createSelfhostLlmGateway(
   const tokenSecret = deriveSecret(options.signingSecret, 'sandbox-proxy-token');
   const retryBaseDelayMs = options.retryDelayMs ?? 250;
   const MAX_UPSTREAM_RETRIES = 2;
-  // Logical model-proxy requests per (run, node, attempt). Each tool-loop iteration issues
-  // one, so this is the gateway-side twin of the container's own `maxSteps` guard. Counted
-  // per logical request, not per network retry: a transient 5xx retried twice still costs one
-  // step, and the caller's allowance is `maxSteps + 1` to leave room for one manifest repair.
+  // Cumulative prompt+completion tokens per (run, node, attempt). A step's cost is bounded
+  // by this total, not by a count of tool calls: a long browsing step may legitimately make
+  // hundreds of model calls, so a fixed step ceiling is the wrong instrument (Issue #23
+  // WP1 removed it). The same map also remembers whether the soft-limit signal already
+  // fired, so one crossing produces exactly one prompt.
   /**
-   * Requests per (run, node, attempt), with the token's expiry so a finished run's counter can
-   * be reclaimed instead of leaking for the life of the process. `MAX_COUNTER_ENTRIES` is a
-   * hard safety ceiling: an attacker who can mint tokens still cannot grow this map unbounded.
+   * Token totals keyed by `(run,node,attempt)`, with the token's expiry so a finished run's
+   * counter can be reclaimed instead of leaking for the life of the process.
+   * `MAX_COUNTER_ENTRIES` is a hard safety ceiling: an attacker who can mint tokens still
+   * cannot grow this map unbounded.
    */
-  const proxyRequestCounts = new Map<string, { count: number; expiresAtSec: number }>();
+  const tokenUsageTotals = new Map<
+    string,
+    { tokens: number; expiresAtSec: number; softNotified: boolean }
+  >();
   const MAX_COUNTER_ENTRIES = 10_000;
 
   /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
@@ -251,7 +323,8 @@ export function createSelfhostLlmGateway(
       return null;
     }
     if (claims.version !== 1) return null;
-    if (claims.expiresAtSec * 1000 < Date.now()) return null;
+    const graceMs = Math.max(0, options.pausedGraceMs?.(claims) ?? 0);
+    if (claims.expiresAtSec * 1000 + graceMs < Date.now()) return null;
     return claims;
   }
 
@@ -354,29 +427,34 @@ export function createSelfhostLlmGateway(
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
       const creds = await effective();
 
-      // Gateway-side step backstop. The container already stops its own tool loop at
-      // `maxSteps`; this catches a harness that ignored it (or an older image that never got
-      // the env). The allowance is `maxSteps + 2`: a full `maxSteps` of tool rounds plus the
-      // final answer (maxSteps + 1) plus one manifest self-repair turn (maxSteps + 2).
+      // Cumulative token budget for this step. A long step is allowed to make as many model
+      // calls as it needs; what it may not do is spend without bound. The soft limit raises
+      // a signal (WP2's 2A soft pause), the hard limit refuses the next request with a clear
+      // Chinese error. Counts are per logical request, accumulated from the upstream's own
+      // `usage`, never from a guessed per-request cap.
       const requestKey = `${claims.runId}#${claims.nodeId}#${String(claims.attempt)}`;
+      const limits = resolveStepTokenLimits(claims.budget);
       const nowSec = Math.floor(Date.now() / 1000);
-      // Reclaim expired counters before counting, and keep the map bounded even under a burst
-      // of fresh tokens.
-      for (const [key, entry] of proxyRequestCounts) {
-        if (entry.expiresAtSec <= nowSec) proxyRequestCounts.delete(key);
+      // Reclaim expired counters before using them, and keep the map bounded even under a
+      // burst of fresh tokens.
+      for (const [key, entry] of tokenUsageTotals) {
+        if (entry.expiresAtSec <= nowSec) tokenUsageTotals.delete(key);
       }
-      const prior = proxyRequestCounts.get(requestKey);
-      const used = (prior === undefined ? 0 : prior.count) + 1;
-      if (prior === undefined && proxyRequestCounts.size >= MAX_COUNTER_ENTRIES) {
-        const oldest = proxyRequestCounts.keys().next().value;
-        if (oldest !== undefined) proxyRequestCounts.delete(oldest);
+      let usageEntry = tokenUsageTotals.get(requestKey);
+      if (usageEntry === undefined) {
+        if (tokenUsageTotals.size >= MAX_COUNTER_ENTRIES) {
+          const oldest = tokenUsageTotals.keys().next().value;
+          if (oldest !== undefined) tokenUsageTotals.delete(oldest);
+        }
+        usageEntry = { tokens: 0, expiresAtSec: claims.expiresAtSec, softNotified: false };
+        tokenUsageTotals.set(requestKey, usageEntry);
+      } else {
+        // A refreshed token extends the counter's lifetime without resetting the spend.
+        usageEntry.expiresAtSec = claims.expiresAtSec;
       }
-      proxyRequestCounts.set(requestKey, { count: used, expiresAtSec: claims.expiresAtSec });
-      if (used > claims.budget.maxSteps + 2) {
-        return sseResponse(async function* overBudget() {
-          yield {
-            error: `步骤执行超过安全步数上限（${String(claims.budget.maxSteps)} 步），已自动停止以防止死循环`,
-          };
+      if (usageEntry.tokens >= limits.hardLimit) {
+        return sseResponse(async function* overTokenBudget() {
+          yield { error: tokenBudgetHardStopMessage(usageEntry.tokens) };
         });
       }
 
@@ -440,7 +518,38 @@ export function createSelfhostLlmGateway(
           }
         }
         if (sawUsage) {
+          const totalThisRequest = promptTokens + completionTokens;
+          const current = tokenUsageTotals.get(requestKey);
+          if (current !== undefined) {
+            current.tokens += totalThisRequest;
+            current.expiresAtSec = claims.expiresAtSec;
+            if (!current.softNotified && current.tokens >= limits.softLimit) {
+              current.softNotified = true;
+              const event: BudgetSoftLimitEvent = {
+                runId: claims.runId,
+                nodeId: claims.nodeId,
+                attempt: claims.attempt,
+                tokens: current.tokens,
+                softLimit: limits.softLimit,
+                hardLimit: limits.hardLimit,
+              };
+              try {
+                await options.onBudgetSoftLimit?.(event);
+              } catch {
+                // The soft signal is advisory; its failure must not break the model call.
+              }
+              // A stream-level mirror of the same seam, so a caller that only reads the SSE
+              // frames can observe it too. `proxy-stream.ts` ignores unknown frames.
+              yield { budgetSoftExceeded: event };
+            }
+          }
           yield { usage: { promptTokens, completionTokens } };
+          if (current !== undefined && current.tokens >= limits.hardLimit) {
+            // The request that crossed the hard cap is the last one: fail the step now with
+            // the friendly Chinese ceiling message instead of waiting for the next turn.
+            yield { error: tokenBudgetHardStopMessage(current.tokens) };
+            return;
+          }
         }
         yield { done: true, ...(sawToolCalls ? { finishReason: 'tool_calls' } : {}) };
       });
