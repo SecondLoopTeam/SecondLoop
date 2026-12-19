@@ -32,6 +32,36 @@ describe('describeRunError', () => {
     expect(described).not.toContain('/a/b/c');
   });
 
+  it('translates a path-prefixed manifest type rejection instead of leaking the English', () => {
+    // The real failure a step card showed: the manifest path prefix is replaced with a
+    // Chinese placeholder, which then fooled the old "already Chinese?" check into returning
+    // the raw English below. It must become a Chinese hint that still names the slot and kind.
+    const raw = `${WORKDIR}/input/index.json: entry "target": type must be one of markdown, image, video, audio, json, bundle, got "text"`;
+
+    const described = describeRunError(raw);
+
+    expect(described).not.toBe(raw);
+    expect(described).toMatch(/[\u4e00-\u9fff]/u);
+    expect(described).not.toContain('type must be one of');
+    // Diagnostic identifiers survive so the operator can act on them.
+    expect(described).toContain('target');
+    expect(described).toContain('text');
+  });
+
+  it('replaces a path-prefixed English error with the generic Chinese hint', () => {
+    // Any other pure-English error behind a path prefix must also fall through to Chinese
+    // rather than reach the card untranslated.
+    expect(describeRunError(`write failed: ${MANIFEST_PATH}`)).toBe('这一步运行没有成功，请重试');
+  });
+
+  it('keeps genuinely Chinese text even when it embeds an absolute path', () => {
+    const described = describeRunError(`读取 ${MANIFEST_PATH} 失败`);
+
+    expect(described).toContain('读取');
+    expect(described).toContain('失败');
+    expect(described).not.toContain('/Volumes/');
+  });
+
   it('leaves Chinese prose alone', () => {
     expect(describeRunError('请检查 src/index.ts 与 24/7 的运行比例')).toBe(
       '请检查 src/index.ts 与 24/7 的运行比例',

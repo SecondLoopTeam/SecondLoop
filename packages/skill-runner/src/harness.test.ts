@@ -108,6 +108,40 @@ function fakeStreamFn(text = '1. Wide shot of a lighthouse at dusk.'): StreamFn 
 }
 
 describe('SkillHarness.create', () => {
+  it('accepts a text entry in /workspace/input/index.json without rejecting it', async () => {
+    // Entry materials can be media `text`; the sandbox input manifest must accept it just
+    // like markdown. This drives the same path the container's harness runs at boot.
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      SKILL_MD.replace('prefetchInputs: true', 'prefetchInputs: false'),
+      'utf8',
+    );
+    await writeFile(
+      join(workspaceDir, 'input', 'index.json'),
+      JSON.stringify({
+        target: {
+          artifactId: 'target',
+          runId: 'run-1',
+          nodeId: 'node-1',
+          attempt: 0,
+          inputHash: 'sha256:deadbeef',
+          type: 'text',
+          summary: 'a douyin user target',
+          storageUri: 's3://bucket/target.txt',
+          sizeBytes: 64 * 1024 * 1024,
+          downloadUrl: 'http://127.0.0.1:1/none',
+        },
+      }),
+      'utf8',
+    );
+
+    const harness = await SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() });
+
+    // Over the 10 MiB default threshold, so it is deferred (no download) but accepted.
+    expect(harness.input.deferred).toHaveLength(1);
+    expect(harness.input.deferred[0]?.inputSlot).toBe('target');
+  });
+
   it('injects the SKILL.md body as the leading system message', async () => {
     const harness = await SkillHarness.create({
       workspaceDir,

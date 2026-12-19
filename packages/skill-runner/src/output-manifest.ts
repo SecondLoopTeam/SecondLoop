@@ -1,6 +1,7 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, posix, resolve, sep } from 'node:path';
 import type { ArtifactType, OutputManifest } from '@secondloop/core';
+import { ARTIFACT_TYPES } from './artifact-types.js';
 
 /**
  * `/workspace/output/manifest.json` validation and safe collection.
@@ -12,15 +13,6 @@ import type { ArtifactType, OutputManifest } from '@secondloop/core';
  */
 
 export const OUTPUT_MANIFEST_FILE_NAME = 'manifest.json';
-
-const ARTIFACT_TYPES: readonly ArtifactType[] = [
-  'markdown',
-  'image',
-  'video',
-  'audio',
-  'json',
-  'bundle',
-];
 
 /**
  * A manifest artifact as written by the Skill. `sizeBytes` is not part of
