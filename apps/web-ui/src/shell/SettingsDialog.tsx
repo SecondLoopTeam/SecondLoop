@@ -41,7 +41,12 @@ export interface SettingsDialogProps {
   onSaveAll(drafts: Record<ProviderRole, SettingsDraft>): void;
   onTest(role: ProviderRole, draft: SettingsDraft): void;
   /** Which role is currently being probed, and the last outcome per role. */
-  testState: Partial<Record<ProviderRole, { busy: boolean; ok?: boolean; message?: string }>>;
+  testState: Partial<
+    Record<
+      ProviderRole,
+      { busy: boolean; ok?: boolean; message?: string; supportsVision?: 'true' | 'false' | 'unknown' }
+    >
+  >;
   onClose(): void;
   /** True on first launch, when there is no agent credential at all. */
   firstRun: boolean;
@@ -136,6 +141,41 @@ function draftFrom(view: ProviderSettingsView): SettingsDraft {
 const FIELD_CLASS =
   'h-7 rounded-lg border border-border bg-surface-raised px-space-sm font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none';
 
+/**
+ * The three-state vision badge (Issue #25 Cap1).
+ *
+ * It never blocks saving or running — it only tells the operator which mode the agent model
+ * will run in. `unknown` is deliberately neutral (not a warning): a probe that could not
+ * classify must not read as "your model is broken".
+ */
+const VISION_BADGE: Record<
+  'true' | 'false' | 'unknown',
+  { label: string; chip: string; dot: string }
+> = {
+  true: {
+    label: '已开启视觉增强',
+    chip: 'bg-success/15 text-success',
+    dot: 'bg-success',
+  },
+  false: {
+    label: '纯文本模式',
+    chip: 'bg-surface-sunken text-text-secondary',
+    dot: 'bg-text-muted',
+  },
+  unknown: {
+    label: '识图能力待确认',
+    chip: 'bg-surface-sunken text-text-secondary',
+    dot: 'bg-text-muted',
+  },
+};
+
+/** The gentle explanation under a "纯文本模式" badge. */
+const VISION_TEXT_ONLY_NOTE =
+  '常规网页操作可正常使用；遇到纯图标或复杂视觉页面时，换用多模态模型准确率更高，或可在实时画面中一键接管。';
+
+/** The gentle explanation under a "待确认" badge. */
+const VISION_UNKNOWN_NOTE = '尚未确认，不影响保存与运行；运行时遇到图片会按需再试。';
+
 export function SettingsDialog(props: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef);
@@ -175,6 +215,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
     image: false,
   });
   const [tab, setTab] = useState<'models' | 'accounts'>(props.initialTab ?? 'models');
+  // The testState entry that was already on screen when the draft was last edited. While
+  // that same entry is still the latest one, its verdict belongs to the old configuration
+  // and must not be shown for the edited draft (capability reverts to pending).
+  const [staleTest, setStaleTest] = useState<Partial<Record<ProviderRole, unknown>>>({});
 
   // The dialog can already be open when a caller asks for a specific tab (the operator clicks
   // 「+ 新建网站会话」 on a step card), so the request has to be honoured after mount too.
@@ -182,8 +226,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (props.initialTab !== undefined) setTab(props.initialTab);
   }, [props.initialTab]);
 
+  const MODEL_FIELDS: ReadonlyArray<keyof SettingsDraft> = [
+    'defaultModel',
+    'baseUrl',
+    'protocol',
+    'apiKey',
+  ];
+
   const patch = (role: ProviderRole, next: Partial<SettingsDraft>) => {
     setDrafts((current) => ({ ...current, [role]: { ...current[role], ...next } }));
+    if (MODEL_FIELDS.some((field) => field in next)) {
+      setStaleTest((current) => ({ ...current, [role]: props.testState[role] }));
+    }
   };
 
   const copyFromAgent = (role: ProviderRole) => {
@@ -282,6 +336,24 @@ export function SettingsDialog(props: SettingsDialogProps) {
             const view = views[role];
             const test = props.testState[role];
             const inherited = role !== 'agent' && draft.inheritAgent;
+            // Only the agent role is probed; the optional roles always show `unknown`. The
+            // freshest signal (a just-run test) wins over the saved verdict, unless the draft
+            // was edited after that signal and no newer test has arrived since. A dirty draft
+            // describes a different model than the saved view, so it starts back at pending.
+            const draftDirty =
+              draft.protocol !== view.protocol ||
+              draft.baseUrl !== view.baseUrl ||
+              draft.defaultModel !== view.defaultModel ||
+              draft.apiKey !== '';
+            const testIsStale = draftDirty && staleTest[role] === test;
+            const vision =
+              role === 'agent'
+                ? draftDirty
+                  ? testIsStale
+                    ? 'unknown'
+                    : (test?.supportsVision ?? 'unknown')
+                  : (test?.supportsVision ?? view.supportsVision ?? 'unknown')
+                : undefined;
 
             return (
               <section
@@ -310,6 +382,26 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     生效来源：{view.source === 'ui' ? '界面填写' : '环境变量'}
                   </span>
                 </div>
+
+                {vision === undefined ? null : (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`inline-flex h-5 items-center gap-1.5 rounded-lg px-2 font-mono-sm text-mono-sm ${VISION_BADGE[vision].chip}`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${VISION_BADGE[vision].dot}`} />
+                      {VISION_BADGE[vision].label}
+                    </span>
+                    {vision === 'false' ? (
+                      <span className="font-body-sm text-body-sm text-text-secondary">
+                        {VISION_TEXT_ONLY_NOTE}
+                      </span>
+                    ) : vision === 'unknown' ? (
+                      <span className="font-body-sm text-body-sm text-text-secondary">
+                        {VISION_UNKNOWN_NOTE}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
 
                 {role !== 'agent' ? (
                   <div className="flex flex-wrap items-center gap-space-sm">

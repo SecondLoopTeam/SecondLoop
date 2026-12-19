@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
@@ -28,6 +28,7 @@ import {
   resolveProgressLimits,
   resolveStallUnattendedTimeoutMs,
   type ProgressLimits,
+  type StepObservation,
 } from './step-progress.js';
 
 /**
@@ -197,6 +198,29 @@ function resultTextOf(result: unknown): string {
 }
 
 /**
+ * Whether a browser tool result is a human-interaction hand-back (Issue #25 P1#2).
+ *
+ * A `browser_login` wall that a person resolved, or an operator takeover that ended, comes
+ * back as `status: 'resumed'` / `'operator_takeover_resumed'` rather than a real page result.
+ * The wall-clock time the human spent waiting is not a stall, so the caller resets the window
+ * around this result.
+ */
+function isHumanResumeResult(result: unknown): boolean {
+  const text = resultTextOf(result).trim();
+  if (text === '') return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === 'object') {
+      const status = (parsed as { status?: unknown }).status;
+      return status === 'resumed' || status === 'operator_takeover_resumed';
+    }
+  } catch {
+    // Not JSON: not a structured resume result.
+  }
+  return false;
+}
+
+/**
  * The progress fingerprint of one browser tool result.
  *
  * Deliberately keyed on what the operator would call "the page changed": the final URL for a
@@ -302,6 +326,126 @@ async function computeResultFingerprint(
     default:
       return text === '' ? undefined : `${name}|${digest(text)}`;
   }
+}
+
+/**
+ * The size of a `browser_extract` result, as a monotonically growing number so a growing
+ * extract counts as progress: a JSON array (`links`/`table_json`) contributes its entry count,
+ * multi-line prose its non-empty line count, and a single-line result its character count.
+ */
+function extractEntryCount(content: unknown): number | undefined {
+  if (typeof content !== 'string') return undefined;
+  const trimmed = content.trim();
+  if (trimmed === '') return 0;
+  // `links`/`table_json` stringify an array; count entries recursively so a table that gains
+  // rows/cells (nested arrays) grows even though it is one JSON string with no newlines.
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const count = countJsonEntries(JSON.parse(trimmed));
+      if (count !== undefined) return count;
+    } catch {
+      // Not valid JSON after all: fall through to the text measures below.
+    }
+  }
+  const lines = trimmed.split('\n').filter((line) => line.trim() !== '').length;
+  // Multi-line prose grows by lines; a single line grows by characters.
+  return lines > 1 ? lines : trimmed.length;
+}
+
+/** Total entry count of a parsed JSON value: every array element plus its nested entries. */
+function countJsonEntries(value: unknown): number | undefined {
+  if (Array.isArray(value)) {
+    let total = 0;
+    for (const item of value) total += 1 + (countJsonEntries(item) ?? 0);
+    return total;
+  }
+  if (value !== null && typeof value === 'object') {
+    let total = 0;
+    for (const nested of Object.values(value as Record<string, unknown>)) {
+      total += countJsonEntries(nested) ?? 0;
+    }
+    return total;
+  }
+  return undefined;
+}
+
+/** How many files currently sit directly in the output directory, or undefined if unreadable. */
+async function countOutputArtifacts(outputDir: string): Promise<number | undefined> {
+  try {
+    const entries = await readdir(outputDir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isFile()).length;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extract the result-state signal the sliding-window stall detector judges (Issue #25 Cap3).
+ *
+ * This reads the *result*, not the call: the page URL it reports (or the last one carried
+ * forward, so a failing click still knows which page it is on), the snapshot element count /
+ * extract entry count, the scroll position and content-changed flag, and the current output
+ * artifact count. A blocked page that keeps returning the same handful of elements, the same
+ * scroll position and no new file produces no advance here, so the window can catch the loop
+ * even while the model switches tools and selectors.
+ */
+async function computeStepObservation(params: {
+  name: string;
+  args: unknown;
+  result: unknown;
+  isError: boolean;
+  stickyUrl?: string;
+  outputDir: string;
+  nowMs: number;
+}): Promise<StepObservation> {
+  const observation: StepObservation = { nowMs: params.nowMs };
+
+  if (isBrowserToolName(params.name)) {
+    const bare = bareToolName(params.name);
+    let parsed: unknown;
+    if (!params.isError) {
+      try {
+        parsed = JSON.parse(resultTextOf(params.result));
+      } catch {
+        parsed = undefined;
+      }
+    }
+    const record =
+      parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
+    let url = typeof record?.url === 'string' ? record.url : undefined;
+    if (url === undefined && params.args !== null && typeof params.args === 'object') {
+      const argUrl = (params.args as { url?: unknown }).url;
+      if (typeof argUrl === 'string') url = argUrl;
+    }
+    url = url ?? params.stickyUrl;
+    if (url !== undefined) observation.url = url;
+
+    if (!params.isError && record !== undefined) {
+      if (bare === 'browser_snapshot' && Array.isArray(record.elements)) {
+        observation.snapshotElementCount = record.elements.length;
+      } else if (bare === 'browser_extract') {
+        observation.extractEntryCount = extractEntryCount(record.content);
+      } else if (bare === 'browser_scroll') {
+        if (typeof record.scrollY === 'number') observation.scrollY = record.scrollY;
+        if (typeof record.scrollHeight === 'number') {
+          observation.scrollHeight = record.scrollHeight;
+        }
+        if (typeof record.contentChanged === 'boolean') {
+          observation.contentChanged = record.contentChanged;
+        }
+        if (typeof record.visibleSummary === 'string') {
+          observation.visibleSummary = record.visibleSummary;
+        }
+      }
+    }
+  }
+
+  // A successful write/copy may have created a new artifact; that is real progress.
+  if (!params.isError && (params.name === 'write_file' || params.name === 'copy_file')) {
+    observation.artifactCount = await countOutputArtifacts(params.outputDir);
+  }
+
+  return observation;
 }
 
 /** A short, operator-facing summary of one tool action, for the stall report. */
@@ -611,11 +755,27 @@ export class SkillHarness {
         const fingerprint = context.isError
           ? undefined
           : await computeResultFingerprint(name, context.result);
+        // A browser tool that came back from a human login/takeover hand-back is not page
+        // progress and, more importantly, the wall clock the human spent must not be charged
+        // to the same-page stall window. Reset so the window restarts from this point.
+        if (isBrowserToolName(name) && isHumanResumeResult(context.result)) {
+          self!.progress.reset();
+        }
+        const observation = await computeStepObservation({
+          name,
+          args: context.args,
+          result: context.result,
+          isError: context.isError,
+          stickyUrl: guard.currentUrl,
+          outputDir: join(workspaceDir, OUTPUT_DIR_NAME),
+          nowMs: Date.now(),
+        });
         const outcome = self!.progress.record({
           toolName: name,
           isError: context.isError,
           ...(context.isError ? { errorText: resultTextOf(context.result) } : {}),
           ...(fingerprint === undefined ? {} : { fingerprint }),
+          observation,
         });
         if (!outcome.tripped) return undefined;
 
@@ -715,6 +875,11 @@ export class SkillHarness {
       }
     }
     const decision = await this.awaitDecision({ takeover });
+    if (!decision.stop) {
+      // A human pause (login/takeover) resumed: restart the stall window so the wall-clock
+      // time the operator spent is not counted against it.
+      this.progress.reset();
+    }
     return decision.stop ? { block: true, reason: decision.reason } : { block: false };
   }
 

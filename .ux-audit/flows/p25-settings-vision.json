@@ -1,0 +1,23 @@
+{
+  "targetType": "web",
+  "name": "p25-settings-vision",
+  "description": "Issue #25 Cap1 设置页模型识图三态徽标（Agent 模型区）。按 {{badge}} 断言当前识图徽标文案（已开启视觉增强 / 纯文本模式 / 识图能力待确认），明暗双主题各截一张。三态由 provider_credentials.supports_vision 驱动（见 /tmp 夹具脚本），仅切 agent 角色 supports_vision，验收后还原。1280×800 明 + 暗。",
+  "url": "{{baseUrl}}/?graph=p25-vision",
+  "steps": [
+    { "name": "vp-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p25-vision", "colorScheme": "light" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "open-settings-light", "action": "click", "target": "[aria-label=\"设置\"]" },
+    { "name": "dlg-settle", "action": "wait", "ms": 900 },
+    { "name": "agent-vision-light", "action": "assert", "expect": { "text": "{{badge}}" } },
+    { "name": "shot-light", "action": "assert", "expect": { "text": "{{badge}}" }, "screenshot": "viewport" },
+    { "name": "close-light", "action": "press", "key": "Escape" },
+    { "name": "close-settle", "action": "wait", "ms": 500 },
+    { "name": "to-dark", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 700 },
+    { "name": "open-settings-dark", "action": "click", "target": "[aria-label=\"设置\"]" },
+    { "name": "dlg-dark-settle", "action": "wait", "ms": 900 },
+    { "name": "agent-vision-dark", "action": "assert", "expect": { "text": "{{badge}}" } },
+    { "name": "shot-dark", "action": "assert", "expect": { "text": "{{badge}}" }, "screenshot": "viewport" }
+  ]
+}

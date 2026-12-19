@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createProxyStreamFn } from './proxy-stream.js';
+import { createProxyStreamFn, isVisionUnsupportedErrorText } from './proxy-stream.js';
 
 /**
  * The proxy stream is the sandbox's only model egress, so its two security-relevant
@@ -500,5 +500,207 @@ describe('createProxyStreamFn — coarse phase reporting', () => {
     await collect(stream);
     const message = await stream.result();
     expect(message.stopReason).toBe('stop');
+  });
+});
+
+/**
+ * Vision downgrade narrowing (Issue #25 Cap1).
+ *
+ * The old code treated *any* 400/422 as "the model cannot see" and silently stripped every
+ * image for the rest of the job. These cases pin the fix: only an error whose body names an
+ * image/vision problem downgrades, the downgrade is reported once as `vision_downgraded`,
+ * and a model already known to be text-only never receives an image at all.
+ */
+describe('createProxyStreamFn — vision downgrade narrowing (Issue #25 Cap1)', () => {
+  const IMAGE_DATA = 'aGVsbG8taW1hZ2U=';
+
+  function imageToolContext() {
+    return {
+      messages: [
+        { role: 'system', content: 'You browse the web.' },
+        {
+          role: 'toolResult',
+          toolCallId: 'call_shot',
+          content: [
+            { type: 'text', text: '{"url":"https://example.com"}' },
+            { type: 'image', data: IMAGE_DATA, mimeType: 'image/jpeg' },
+          ],
+          isError: false,
+          timestamp: Date.now(),
+        },
+      ],
+    } as never;
+  }
+
+  it('does not downgrade on an unrelated 400 (context length)', async () => {
+    const proxy = await startProxy(() => ({
+      status: 400,
+      frames: ['maximum context length is 8192 tokens'],
+    }));
+    const phases: string[] = [];
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-model',
+      onPhase: (phase) => phases.push(phase),
+    });
+    const stream = streamFn(model, imageToolContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+
+    // A real error surfaces; the images are NOT stripped and there is no retry.
+    expect(message.stopReason).toBe('error');
+    expect(proxy.received).toHaveLength(1);
+    expect(phases).not.toContain('vision_downgraded');
+  });
+
+  it('downgrades and reports vision_downgraded when the error names unsupported image input', async () => {
+    const proxy = await startProxy((body) =>
+      body.includes('image_url')
+        ? { status: 400, frames: ['vision is not supported by this model'] }
+        : { status: 200, frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'] },
+    );
+    const phases: string[] = [];
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-model',
+      onPhase: (phase) => phases.push(phase),
+    });
+    const stream = streamFn(model, imageToolContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+
+    expect(message.stopReason).toBe('stop');
+    expect(proxy.received).toHaveLength(2);
+    expect(proxy.received[0]?.body).toContain('image_url');
+    expect(proxy.received[1]?.body).not.toContain('image_url');
+    expect(phases).toContain('vision_downgraded');
+  });
+
+  it('never attaches an image when the model is already known to be text-only', async () => {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-model',
+      supportsVision: 'false',
+    });
+    const stream = streamFn(model, imageToolContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ content: Array<{ text?: string }> }>;
+    };
+    await collect(stream);
+    await stream.result();
+
+    expect(proxy.received).toHaveLength(1);
+    expect(proxy.received[0]?.body).not.toContain('image_url');
+    const messages = JSON.parse(proxy.received[0]?.body ?? '').messages as Array<{
+      role: string;
+      content?: unknown;
+    }>;
+    expect(String(messages.find((entry) => entry.role === 'system')?.content)).toContain(
+      '当前模型不支持看图',
+    );
+  });
+});
+
+/**
+ * The error-body classifier is deliberately narrow, and pinned to the same cases as the
+ * control plane's `classifyVisionProbe` (settings-routes): an oversized/malformed image is
+ * bad input, not "this model has no vision".
+ */
+describe('isVisionUnsupportedErrorText (Issue #25 Cap1)', () => {
+  it.each([
+    ['vision is not supported by this model', true],
+    ['image input is not supported', true],
+    ['Invalid content type image_url', true],
+    ['unknown variant `image_url`, expected `text`', true],
+    ['this model is text-only', true],
+    ['该模型不支持图片输入', true],
+    ['不支持视觉能力', true],
+    ['Invalid image: exceeds 5MB limit', false],
+    ['Invalid image format', false],
+    ['Invalid image data', false],
+    ['failed to download image: 404', false],
+    ['image dimensions must be at most 2048x2048', false],
+    ['maximum context length is 8192 tokens', false],
+  ] as const)('%s -> %s', (detail, expected) => {
+    expect(isVisionUnsupportedErrorText(detail)).toBe(expected);
+  });
+});
+
+describe('createProxyStreamFn — vision downgrade is gated to 400/422 (Issue #25 Cap1)', () => {
+  const IMAGE_DATA = 'aGVsbG8taW1hZ2U=';
+
+  function imageContext() {
+    return {
+      messages: [
+        { role: 'system', content: 'You browse the web.' },
+        {
+          role: 'toolResult',
+          toolCallId: 'call_shot',
+          content: [
+            { type: 'text', text: '{"url":"https://example.com"}' },
+            { type: 'image', data: IMAGE_DATA, mimeType: 'image/jpeg' },
+          ],
+          isError: false,
+          timestamp: Date.now(),
+        },
+      ],
+    } as never;
+  }
+
+  it.each([403, 500])('does not downgrade on HTTP %i even when the body names vision', async (status) => {
+    const proxy = await startProxy(() => ({
+      status,
+      frames: ['vision is not supported by this model'],
+    }));
+    const phases: string[] = [];
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'text-model',
+      onPhase: (phase) => phases.push(phase),
+    });
+    const stream = streamFn(model, imageContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+
+    expect(message.stopReason).toBe('error');
+    expect(proxy.received).toHaveLength(1);
+    expect(proxy.received[0]?.body).toContain('image_url');
+    expect(phases).not.toContain('vision_downgraded');
+  });
+
+  it('does not downgrade on a 400 for an oversized image', async () => {
+    const proxy = await startProxy(() => ({
+      status: 400,
+      frames: ['Invalid image: exceeds 5MB limit'],
+    }));
+    const phases: string[] = [];
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'job-scoped-token',
+      modelRef: 'vision-model',
+      onPhase: (phase) => phases.push(phase),
+    });
+    const stream = streamFn(model, imageContext()) as AsyncIterable<unknown> & {
+      result: () => Promise<{ stopReason: string }>;
+    };
+    await collect(stream);
+    const message = await stream.result();
+
+    expect(message.stopReason).toBe('error');
+    expect(proxy.received).toHaveLength(1);
+    expect(phases).not.toContain('vision_downgraded');
   });
 });

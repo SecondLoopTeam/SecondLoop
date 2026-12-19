@@ -158,8 +158,11 @@ printed in your opening prompt. Resolve them like this:
 4. Stay within `maxPages` and, when configured, within `scope`. Depth first beats breadth:
    prioritize the pages that answer the objective.
 5. On a login wall, 2FA/OAuth prompt, CAPTCHA, slider/拼图 or access-restricted page, call
-   `request_human_login` early and once. Do not call `browser_goto` repeatedly on the same URL
-   to retry a wall you cannot pass. If it resumes, continue in place; if it suspends, finish the
+   `request_human_login` early and once. This includes an in-page login overlay/modal: if it has
+   one obvious close control you may dismiss it once, but if it will not close, or the page keeps
+   bouncing you back to the same wall/same link, stop circling and call `request_human_login`.
+   Do not call `browser_goto` repeatedly on the same URL to retry a wall you cannot pass. If it
+   resumes, re-run `browser_snapshot` for fresh refs and continue; if it suspends, finish the
    report with what you have and say what is missing.
 6. Before any irreversible high-risk write action, call `request_sensitive_action` and wait for
    confirmation. Routine reading, searching, scrolling, filtering, paging and expanding need no
@@ -205,6 +208,7 @@ section grouped by topic, and a "Sources" list of the URLs you actually opened.
 # Rules
 
 - Write only beneath `/workspace/output`. Everything else is read-only.
+- 页内登录遮罩（登录浮层 / 扫码 / 滑动验证 / 验证码）出现时：若容器内有一个明确的「关闭」控件，最多尝试关闭一次；**关闭失败、关不掉，或属于强制登录 / 验证码 / 扫码 / 滑块时，立即调用 `request_human_login`**，不要反复尝试关闭，也不要在同一页面或同一链接之间来回跳转打圈（那会白白消耗步数并触发卡死检测）。人工登录结束、控制权交回后，**先 `browser_snapshot` 重新读取最新元素引用（ref）再继续**。
 - Every URL in `citations` and every `source` in `findings` must be a page you opened in this
   run. Never cite a URL you did not visit.
 - Keep the report grounded: when a page does not answer a question, say so rather than filling

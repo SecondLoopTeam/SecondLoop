@@ -460,6 +460,14 @@ export interface ProviderSettingsView {
   source: 'env' | 'ui';
   /** Only meaningful for `fast_text` and `image`: reuse the agent role's endpoint and key. */
   inheritAgent: boolean;
+  /**
+   * Whether the model behind this configuration can read images (Issue #25 Cap1).
+   *
+   * Three-state so a probe that could not classify (timeout, 5xx, an unrelated 400) is never
+   * mistaken for "no vision". Omitted means `unknown`. Only the agent role is ever probed;
+   * the other roles keep it `unknown`. Never blocks saving or running a text-only model.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
   advancedParams: AdvancedParams;
 }
 
@@ -523,6 +531,12 @@ export interface TestSettingsResponse {
   ok: boolean;
   /** A human-readable outcome, always present — including for the unsupported protocols. */
   message: string;
+  /**
+   * The vision-probe verdict from this same test (Issue #25 Cap1). Three-state like
+   * {@link ProviderSettingsView.supportsVision}; omitted when the protocol or role is not
+   * probed. `unknown` never blocks the operator from saving or running.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
 }
 
 /** One workflow the workbench can switch between. */

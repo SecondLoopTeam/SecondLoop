@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "p25-vision",
+  "description": "Issue #25 Cap1 真实视觉降级留痕（p25-vision，成功 run）。打开步骤详情『执行记录』，断言出现『已切换纯结构化模式』及去工程词中文原因，概览显示耗时/Token/费用。1280×800 明、1440×900 暗。前置 node /tmp/p25-fixtures.mjs seed（graph p25-vision）。",
+  "url": "{{baseUrl}}/?graph=p25-vision",
+  "steps": [
+    { "name": "vp-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p25-vision", "colorScheme": "light" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "open-step", "action": "click", "target": "[data-node-id=\"p25vi-step\"] h3" },
+    { "name": "drawer-settle", "action": "wait", "ms": 800 },
+    { "name": "usage-duration", "action": "assert", "expect": { "text": "耗时 4.6 秒" } },
+    { "name": "usage-tokens", "action": "assert", "expect": { "text": "440 Token" } },
+    { "name": "history-tab", "action": "click", "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]" },
+    { "name": "history-settle", "action": "wait", "ms": 700 },
+    { "name": "trace-start", "action": "assert", "expect": { "text": "开始执行" } },
+    { "name": "vision-downgrade", "action": "assert", "expect": { "text": "已切换纯结构化模式" } },
+    { "name": "vision-reason", "action": "assert", "expect": { "text": "当前模型无法读取网页截图" } },
+    { "name": "shot-light-1280", "action": "assert", "expect": { "text": "已切换纯结构化模式" }, "screenshot": "viewport" },
+    { "name": "to-dark", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 600 },
+    { "name": "dark-vision", "action": "assert", "expect": { "text": "已切换纯结构化模式" } },
+    { "name": "vp-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 600 },
+    { "name": "wide-vision", "action": "assert", "expect": { "text": "已切换纯结构化模式" } },
+    { "name": "shot-dark-1440", "action": "assert", "expect": { "text": "已切换纯结构化模式" }, "screenshot": "viewport" }
+  ]
+}

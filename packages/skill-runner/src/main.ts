@@ -137,6 +137,28 @@ async function main(): Promise<void> {
     throw error;
   }
 
+  // A graceful stop (SIGTERM from `abortJob`, or SIGINT) still reports what the run spent:
+  // `buildFailurePayload` carries the harness's `measureMetrics()`, so a container that is
+  // stopped mid-step leaves its token usage and duration on the result line instead of
+  // vanishing. One-shot: the normal success/failure path sets `emitted` first, so a signal
+  // arriving after a result has been printed cannot append a second line.
+  let emitted = false;
+  const emitOnce = (payload: unknown): void => {
+    if (emitted) return;
+    emitted = true;
+    process.stdout.write(JSON.stringify(payload));
+  };
+  const onStopSignal = (signal: NodeJS.Signals): void => {
+    emitOnce(buildFailurePayload(new Error(`terminated by ${signal}`), harness));
+    process.exitCode = 1;
+    // Best-effort: drain queued agent events, but never let a dead transport keep the
+    // process — and therefore its concurrency slot and memory — alive.
+    void agentEventReporter?.close().catch(() => undefined).finally(() => process.exit());
+    setTimeout(() => process.exit(), 250).unref?.();
+  };
+  process.once('SIGTERM', onStopSignal);
+  process.once('SIGINT', onStopSignal);
+
   let scratch: string | undefined;
   try {
     scratch = await mkdtemp(join(tmpdir(), 'secondloop-skill-'));
@@ -183,24 +205,22 @@ async function main(): Promise<void> {
     });
     const summary = summarizeCollectedOutput(validated);
 
-    process.stdout.write(
-      JSON.stringify({
-        ok: true,
-        outputText: run.outputText,
-        manifest: summary.manifest,
-        artifacts: summary.inventory,
-        // The harness already measured these for the manifest; carrying them on the result
-        // line is what lets the control plane show a real duration and token count on the
-        // card. Without it every sandbox step reported zero, which reads as "the model did
-        // nothing" on a node that just spent a minute inside a container.
-        metrics: summary.manifest.metrics,
-      }),
-    );
+    emitOnce({
+      ok: true,
+      outputText: run.outputText,
+      manifest: summary.manifest,
+      artifacts: summary.inventory,
+      // The harness already measured these for the manifest; carrying them on the result
+      // line is what lets the control plane show a real duration and token count on the
+      // card. Without it every sandbox step reported zero, which reads as "the model did
+      // nothing" on a node that just spent a minute inside a container.
+      metrics: summary.manifest.metrics,
+    });
   } catch (error) {
     // Failure self-evidence: the run failed, but what it already spent is still a fact the operator
     // needs. `collectOutput()` cannot be used (there is no valid manifest), so the harness's
     // own metric collector and transcript diagnosis are written onto the error line here.
-    process.stdout.write(JSON.stringify(buildFailurePayload(error, harness)));
+    emitOnce(buildFailurePayload(error, harness));
     process.exitCode = 1;
   } finally {
     // Flush any events still queued before the process exits. This is the failure-path

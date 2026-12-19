@@ -48,6 +48,7 @@ export function createSelfhostRepository(
     recordActiveJob: (runId, nodeId, attempt, jobId) =>
       cas.recordActiveJob(runId, nodeId, attempt, jobId),
     getActiveJobId: (runId, nodeId) => cas.getActiveJobId(runId, nodeId),
+    clearActiveJob: (runId, nodeId) => cas.clearActiveJob(runId, nodeId),
   };
 
   const seed: RepositorySeed = {

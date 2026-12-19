@@ -238,6 +238,35 @@ describe('RunDataPanel expanded', () => {
     expect(artifactRow?.textContent).not.toContain('12.4');
   });
 
+  it('shows the persisted token total in the header for an aborted run', async () => {
+    // The abort path persists usage onto the aborted step; the run-data panel must surface it
+    // like any other terminal state, not only for a fully succeeded run.
+    const abortedRun: RunView = {
+      ...runView(),
+      status: 'aborted',
+      nodes: [
+        {
+          nodeId: 's-1',
+          nodeType: 'step',
+          state: 'aborted',
+          attempt: 1,
+          durationMs: 6000,
+          usage: {
+            promptTokens: 800,
+            completionTokens: 220,
+            sandboxSeconds: 0,
+            modelCalls: 1,
+            durationMs: 6000,
+          },
+          inputArtifactNodeIds: ['a-entry'],
+        },
+      ],
+    };
+    const container = await mount(<RunDataPanel {...props({ run: abortedRun })} />);
+    expect(container.textContent).toContain('总耗时 6.0 秒');
+    expect(container.textContent).toContain('已用 1,020 Token');
+  });
+
   it('shows the fallback wall-clock span on a failed step row that reported no duration', async () => {
     // The header already falls back to `finishedAt - startedAt` for a failed step; the row
     // used to read `durationMs ?? usage.durationMs` on its own and print "0 毫秒", so the

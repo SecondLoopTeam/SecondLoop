@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, eq, inArray, lte } from 'drizzle-orm';
+import { and, eq, inArray, lte, notInArray } from 'drizzle-orm';
 import {
   activeJobs,
   approvals,
@@ -223,7 +223,7 @@ function sanitizeAgentEventText(value: unknown, max: number): string | undefined
 }
 
 interface ParsedAgentEvent {
-  kind: 'tool_start' | 'tool_end' | 'assistant_delta';
+  kind: 'tool_start' | 'tool_end' | 'assistant_delta' | 'vision_downgraded';
   payload: Record<string, unknown>;
 }
 
@@ -244,6 +244,14 @@ function parseAgentEvent(raw: unknown): ParsedAgentEvent | null {
       if (error !== undefined) payload['error'] = error;
     }
     return { kind, payload };
+  }
+  if (kind === 'vision_downgraded') {
+    // Issue #25 Cap1: the container reports a real image→text downgrade here so the node's
+    // execution record can show a Chinese explanation instead of a silent switch. The
+    // reason is redacted and length-bounded like every other text field on this channel.
+    const reason = sanitizeAgentEventText(record['reason'], 240);
+    if (reason === undefined) return null;
+    return { kind: 'vision_downgraded', payload: { reason } };
   }
   if (kind === 'assistant_delta') {
     const phase = record['phase'];
@@ -1022,41 +1030,42 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json({ ok: true, status } satisfies AbortRunResponse);
     }
 
-    // Kill every live job first: cancelling the event stops the *next* step from starting,
-    // but a step already inside `waitForEvent` would otherwise leave its container running
-    // until its own timeout. Query `activeJobs` rather than `sandboxResults` — a running
-    // job has no result row yet, so reading `sandboxResults` left every live container alive.
+    // Atomic claim: of two racing stop requests exactly one wins the status flip and runs
+    // the finalisation pass; the loser is a no-op. This is the same CAS the node route
+    // uses, moved to the shared abort finalisation so a second click cannot publish a
+    // duplicate `node_aborted` or write a second result row.
+    const claimed = await claimRunAborted(deps, runId);
+    if (!claimed) return c.json({ ok: true } satisfies AbortRunResponse);
+
+    // Kill every live job: cancelling the event stops the *next* step from starting, but a
+    // step already inside `waitForEvent` would otherwise leave its container running until
+    // its own timeout. Query `activeJobs` rather than `sandboxResults` — a running job has
+    // no result row yet, so reading `sandboxResults` left every live container alive.
     const liveJobs = await deps.db
       .select()
       .from(activeJobs)
       .where(eq(activeJobs.runId, runId));
     const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
-    let seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0);
-    const alreadyAborted = new Set<string>();
+    const graph = (runRow.graphSnapshot ?? undefined) as GraphIR | undefined;
+    const now = Date.now();
+    const handled = new Set<string>();
+
     for (const live of liveJobs) {
-      await deps.sandbox.abortJob(live.jobId).catch(() => undefined);
-      await deps.sandbox.killJob(live.jobId).catch(() => undefined);
-      // The browser container outlives the sandbox job; release it now instead of leaving it
-      // to hold a concurrency slot until the idle reaper notices.
-      await deps.browserGateway
-        ?.releaseJobSession(
-          deps.config.workspaceId,
-          runId,
-          live.nodeId,
-          live.attempt,
-          'run_aborted',
-        )
-        .catch(() => undefined);
-      seq += 1;
-      alreadyAborted.add(live.nodeId);
-      await deps.eventBus.publish(runId, {
+      handled.add(live.nodeId);
+      const startedAtMs =
+        live.updatedAt instanceof Date ? live.updatedAt.getTime() : undefined;
+      await finalizeAbortedNode(deps, {
         runId,
         nodeId: live.nodeId,
         attempt: live.attempt,
-        seq,
-        ts: Date.now(),
-        kind: 'node_aborted',
-        payload: { reason: 'run_aborted' },
+        reason: 'run_aborted',
+        error: 'run aborted',
+        releaseReason: 'run_aborted',
+        jobId: live.jobId,
+        priorEvents,
+        producedIds: producedArtifactIds(graph, live.nodeId),
+        ...(startedAtMs === undefined ? {} : { startedAtMs }),
+        now,
       });
     }
 
@@ -1068,56 +1077,29 @@ export function createApiRoutes(deps: Dependencies): Hono {
     //
     // Derived from the log rather than from `node_executions`: the last phase-defining event
     // is what the canvas reads, and that is the same rule used everywhere else.
-    const inFlight = new Set<string>();
-    for (const event of priorEvents) {
-      switch (event.kind) {
-        case 'node_started':
-        case 'node_queued':
-        case 'assistant_delta':
-        case 'tool_start':
-        case 'tool_update':
-        case 'tool_end':
-          inFlight.add(event.nodeId);
-          break;
-        case 'artifact_ready':
-        case 'node_failed':
-        case 'node_aborted':
-        case 'node_skipped':
-          inFlight.delete(event.nodeId);
-          break;
-        default:
-          break;
-      }
-    }
-    const lastSeqFor = new Map<string, { seq: number; attempt: number }>();
-    for (const event of priorEvents) {
-      lastSeqFor.set(event.nodeId, { seq: event.seq, attempt: event.attempt });
-    }
+    const lastSeqFor = new Map<string, { attempt: number }>();
+    for (const event of priorEvents) lastSeqFor.set(event.nodeId, { attempt: event.attempt });
+    const inFlight = inFlightNodesFromEvents(priorEvents, graph);
     for (const nodeId of inFlight) {
-      if (alreadyAborted.has(nodeId)) continue;
-      const seen = lastSeqFor.get(nodeId);
-      if (seen === undefined) continue;
-      seq += 1;
-      await deps.eventBus.publish(runId, {
+      if (handled.has(nodeId)) continue;
+      const producedIds = producedArtifactIds(graph, nodeId);
+      const attempt = lastSeqFor.get(nodeId)?.attempt ?? 1;
+      if (nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) continue;
+      await finalizeAbortedNode(deps, {
         runId,
         nodeId,
-        attempt: seen.attempt,
-        seq,
-        ts: Date.now(),
-        kind: 'node_aborted',
-        payload: { reason: 'run_aborted' },
+        attempt,
+        reason: 'run_aborted',
+        error: 'run aborted',
+        releaseReason: 'run_aborted',
+        priorEvents,
+        producedIds,
+        now,
       });
     }
 
     // Broadcast the cancel event the function's `cancelOn` matches on.
     await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
-
-    // Lock the status. Without this a cancelled run keeps reporting `running` or `queued`
-    // because its node states were never given a terminal value.
-    await deps.db
-      .update(runs)
-      .set({ status: 'aborted', updatedAt: new Date() })
-      .where(eq(runs.id, runId));
 
     const response: AbortRunResponse = { ok: true };
     return c.json(response);
@@ -1132,34 +1114,76 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A missing run is a 404, not a 409: "there is no such run" and "this node is not
     // running" are different answers, and only the second one is worth retrying.
-    if ((await buildRunView(deps, runId)) === null) {
-      return c.json({ error: 'not found' }, 404);
+    const runRows = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const runRow = runRows[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+
+    // Aborting is idempotent while a run is live, but a finished run is a record.
+    if (['succeeded', 'failed', 'aborted'].includes(runRow.status)) {
+      return c.json({ ok: true });
     }
 
-    const jobId = await deps.repository.getActiveJobId(runId, nodeId);
-    if (jobId === null) return c.json({ error: 'node has no running job' }, 409);
-
-    await deps.sandbox.abortJob(jobId);
-    await deps.sandbox.killJob(jobId);
-    // Attempt 0 means "whatever attempt this node is running": the event log's attempt count
-    // can lag the live job, and leaking the container is worse than a permissive match.
-    await deps.browserGateway
-      ?.releaseJobSession(deps.config.workspaceId, runId, nodeId, 0, 'node_aborted')
-      .catch(() => undefined);
     const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
-    const seq = priorEvents.reduce((max, event) => Math.max(max, event.seq), 0) + 1;
-    const nodeAttempts = priorEvents
-      .filter((event) => event.nodeId === nodeId)
-      .reduce((max, event) => Math.max(max, event.attempt), 1);
-    await deps.eventBus.publish(runId, {
+    const graph = (runRow.graphSnapshot ?? undefined) as GraphIR | undefined;
+    const activeRows = await deps.db
+      .select()
+      .from(activeJobs)
+      .where(eq(activeJobs.runId, runId));
+    const active = activeRows.find((row) => row.nodeId === nodeId);
+    const nodeEvents = priorEvents.filter((event) => event.nodeId === nodeId);
+    // The active row knows the live attempt even when the event log lags it.
+    const attempt =
+      active?.attempt ??
+      (nodeEvents.reduce((max, event) => Math.max(max, event.attempt), 0) || 1);
+    const producedIds = producedArtifactIds(graph, nodeId);
+
+    // A step that already reached a terminal state — including `artifact_ready` emitted on
+    // the artifact node named by its `step_to_artifact` edge — must never be overwritten
+    // with `node_aborted` (Issue #25 P0 #2).
+    if (nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) {
+      return c.json({ ok: true });
+    }
+
+    const otherLiveJobs = activeRows.filter((row) => row.nodeId !== nodeId);
+    const inFlight = inFlightNodesFromEvents(priorEvents, graph);
+    const otherInFlight = [...inFlight].filter(
+      (candidate) =>
+        candidate !== nodeId &&
+        !nodeReachedTerminal(priorEvents, candidate, producedArtifactIds(graph, candidate)),
+    );
+    const hasOtherLiveNodes = otherLiveJobs.length > 0 || otherInFlight.length > 0;
+
+    // Single-node abort only stops this node. With sibling nodes still live, flipping
+    // `runs.status` to `aborted` or sending the run-level cancel event would orphan their
+    // containers and lock the run terminal so they could never be stopped afterwards
+    // (Issue #25 P0 #2). Only when this was the last live node does it collapse into a
+    // run-level stop.
+    if (!hasOtherLiveNodes) {
+      const claimed = await claimRunAborted(deps, runId);
+      if (!claimed) return c.json({ ok: true });
+    }
+
+    const startedAtMs =
+      active?.updatedAt instanceof Date ? active.updatedAt.getTime() : undefined;
+    await finalizeAbortedNode(deps, {
       runId,
       nodeId,
-      attempt: nodeAttempts,
-      seq,
-      ts: Date.now(),
-      kind: 'node_aborted',
-      payload: { reason: 'operator_aborted' },
+      attempt,
+      reason: 'operator_aborted',
+      error: 'operator aborted',
+      releaseReason: 'node_aborted',
+      ...(active?.jobId === undefined ? {} : { jobId: active.jobId }),
+      priorEvents,
+      producedIds,
+      ...(startedAtMs === undefined ? {} : { startedAtMs }),
     });
+
+    if (!hasOtherLiveNodes) {
+      // Interrupt the orchestration itself. Without this `cancelOn` never fires and
+      // `awaitSandboxResult` spins to the node's whole budget before reporting `timed_out`.
+      await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+    }
+
     return c.json({ ok: true });
   });
 
@@ -2018,6 +2042,296 @@ function readUsageReport(payload: Record<string, unknown> | undefined): UsageRep
   };
 }
 
+/**
+ * The human-readable actions a node took, for the abort record.
+ *
+ * Reuses the same `canvas_events` tool rows the execution log renders, so an aborted node
+ * keeps "what it had already done" without a second source of truth. Only tool starts are
+ * kept, newest last, capped so a long browsing step cannot bloat the row.
+ */
+function recentActionsOf(events: readonly CanvasStreamEvent[]): string[] {
+  const actions: string[] = [];
+  for (const event of events) {
+    if (event.kind !== 'tool_start') continue;
+    const name = typeof event.payload['toolName'] === 'string' ? event.payload['toolName'] : 'tool';
+    const path = typeof event.payload['path'] === 'string' ? ` ${event.payload['path']}` : '';
+    actions.push(`${name}${path}`);
+  }
+  return actions.slice(-10);
+}
+
+/** Step-to-artifact edges: the artifact nodes a step produces, whose terminal event counts. */
+function producedArtifactIds(graph: GraphIR | undefined, stepId: string): string[] {
+  if (graph === undefined) return [];
+  return (graph.edges ?? [])
+    .filter((edge) => edge.source === stepId && edge.direction === 'step_to_artifact')
+    .map((edge) => edge.target);
+}
+
+const TERMINAL_STEP_EVENT_KINDS: ReadonlySet<string> = new Set([
+  'artifact_ready',
+  'node_failed',
+  'node_aborted',
+  'node_skipped',
+]);
+
+/**
+ * Whether a step already finished, including through the artifact node it produced.
+ *
+ * A step's success is emitted as `artifact_ready` under the *artifact* node id named by its
+ * `step_to_artifact` edge, never under the step's own id (the same rule `browser-routes.ts`
+ * applies before aborting a login checkpoint). Checking only the step's own events let a
+ * node abort relabel a succeeded step as `node_aborted`.
+ */
+function nodeReachedTerminal(
+  events: readonly CanvasStreamEvent[],
+  nodeId: string,
+  producedIds: readonly string[],
+  attempt?: number,
+): boolean {
+  const produced = new Set(producedIds);
+  return events.some((event) => {
+    if (attempt !== undefined && event.attempt !== attempt) return false;
+    if (event.nodeId === nodeId && TERMINAL_STEP_EVENT_KINDS.has(event.kind)) return true;
+    return produced.has(event.nodeId) && event.kind === 'artifact_ready';
+  });
+}
+
+/** The steps whose phase-defining last event says they are still in flight. */
+function inFlightNodesFromEvents(
+  events: readonly CanvasStreamEvent[],
+  graph: GraphIR | undefined,
+): Set<string> {
+  const stepByProduced = new Map<string, string[]>();
+  for (const edge of graph?.edges ?? []) {
+    if (edge.direction !== 'step_to_artifact') continue;
+    const steps = stepByProduced.get(edge.target) ?? [];
+    steps.push(edge.source);
+    stepByProduced.set(edge.target, steps);
+  }
+  const inFlight = new Set<string>();
+  for (const event of events) {
+    switch (event.kind) {
+      case 'node_started':
+      case 'node_queued':
+      case 'assistant_delta':
+      case 'tool_start':
+      case 'tool_update':
+      case 'tool_end':
+        inFlight.add(event.nodeId);
+        break;
+      case 'artifact_ready':
+        inFlight.delete(event.nodeId);
+        for (const step of stepByProduced.get(event.nodeId) ?? []) inFlight.delete(step);
+        break;
+      case 'node_failed':
+      case 'node_aborted':
+      case 'node_skipped':
+        inFlight.delete(event.nodeId);
+        break;
+      default:
+        break;
+    }
+  }
+  return inFlight;
+}
+
+/**
+ * The best server-side usage figure available at abort time.
+ *
+ * The container cannot be asked after it is killed, so this reads what the control plane
+ * already knows: the exact in-process counters the LLM gateway maintained for this step
+ * attempt (Issue #25 P1 #1) first, then a usage report an earlier terminal event carried,
+ * and — failing that — the last cumulative token total published for this step. `durationMs`
+ * (already net of paused-for-human time) is always passed through when known so the card
+ * still shows real elapsed time. Undefined only when there is nothing at all to say.
+ */
+function usageAtAbort(
+  deps: Dependencies,
+  events: readonly CanvasStreamEvent[],
+  runId: string,
+  nodeId: string,
+  attempt: number,
+  producedIds: readonly string[],
+  durationMs: number | undefined,
+): UsageReport | undefined {
+  const reported = usageFromEvents(events, nodeId, producedIds);
+  const gatewayUsage = deps.llmGateway?.getStepUsage?.(runId, nodeId, attempt);
+  const cumulative = latestCumulativeTokens(events, nodeId);
+  if (
+    reported === undefined &&
+    gatewayUsage === undefined &&
+    cumulative === undefined &&
+    durationMs === undefined
+  ) {
+    return undefined;
+  }
+  const gatewayHasCounts =
+    gatewayUsage !== undefined &&
+    (gatewayUsage.promptTokens > 0 ||
+      gatewayUsage.completionTokens > 0 ||
+      gatewayUsage.modelCalls > 0);
+  const promptTokens = gatewayHasCounts
+    ? gatewayUsage.promptTokens
+    : (reported?.promptTokens ?? gatewayUsage?.promptTokens ?? cumulative ?? 0);
+  const completionTokens = gatewayHasCounts
+    ? gatewayUsage.completionTokens
+    : (reported?.completionTokens ?? gatewayUsage?.completionTokens ?? 0);
+  const modelCalls = Math.max(gatewayUsage?.modelCalls ?? 0, reported?.modelCalls ?? 0);
+  const sandboxSeconds = reported?.sandboxSeconds ?? 0;
+  return {
+    promptTokens,
+    completionTokens,
+    sandboxSeconds,
+    modelCalls,
+    ...(durationMs === undefined ? {} : { durationMs }),
+    ...(reported?.estimatedCostUsdMicros === undefined
+      ? {}
+      : { estimatedCostUsdMicros: reported.estimatedCostUsdMicros }),
+  };
+}
+
+/** Parameters for one node's abort close-out. */
+export interface FinalizeAbortParams {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  reason: string;
+  error: string;
+  releaseReason: string;
+  jobId?: string;
+  priorEvents: readonly CanvasStreamEvent[];
+  producedIds: readonly string[];
+  startedAtMs?: number;
+  now?: number;
+}
+
+/**
+ * The single atomic close-out for an aborted node, shared by the global stop and the
+ * node-level abort (Issue #25 P1 #1).
+ *
+ * Reads the exact usage the gateway counted, writes the `sandbox_results` row, kills the
+ * container/releases its browser session, publishes `node_aborted` carrying `usage` and
+ * `recentActions` (unless the step already reached a terminal state), and clears the
+ * active-job marker through the repository port. `durationMs` is net of the time the job
+ * spent paused for a human.
+ */
+export async function finalizeAbortedNode(
+  deps: Dependencies,
+  params: FinalizeAbortParams,
+): Promise<void> {
+  const { runId, nodeId, attempt, priorEvents, producedIds } = params;
+  const now = params.now ?? Date.now();
+  const nodeEvents = priorEvents.filter(
+    (event) => event.nodeId === nodeId && event.attempt === attempt,
+  );
+  const startedTs =
+    nodeEvents.filter((event) => event.kind === 'node_started').at(-1)?.ts ??
+    params.startedAtMs;
+  const pausedMs = Math.max(0, deps.sandbox.pausedMsByRun?.(runId, nodeId, attempt) ?? 0);
+  const durationMs =
+    typeof startedTs === 'number' && now >= startedTs
+      ? Math.max(0, now - startedTs - pausedMs)
+      : undefined;
+  const recentActions = recentActionsOf(nodeEvents);
+  const usage = usageAtAbort(deps, priorEvents, runId, nodeId, attempt, producedIds, durationMs);
+
+  // Write the row before the container dies: `killJob` deliberately posts no callback, so
+  // without it an aborted node would leave no result record at all. The unique
+  // (run,node,attempt) index makes a repeated/racing abort idempotent.
+  try {
+    await deps.durableRunner?.runner?.sendSandboxResult?.({
+      runId,
+      nodeId,
+      attempt,
+      idempotencyKey: `sandbox-result:abort:${runId}:${nodeId}:${attempt}`,
+      status: 'aborted',
+      artifacts: [],
+      ...(usage === undefined ? {} : { usage }),
+      error: params.error,
+    });
+  } catch {
+    // Best effort: the terminal event and active-job cleanup still run.
+  }
+
+  if (params.jobId !== undefined) {
+    await deps.sandbox.abortJob(params.jobId).catch(() => undefined);
+    await deps.sandbox.killJob(params.jobId).catch(() => undefined);
+  }
+  await deps.browserGateway
+    ?.releaseJobSession(
+      deps.config.workspaceId,
+      runId,
+      nodeId,
+      attempt,
+      params.releaseReason,
+    )
+    .catch(() => undefined);
+
+  if (!nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) {
+    try {
+      await deps.eventBus.publish(runId, {
+        runId,
+        nodeId,
+        attempt,
+        seq: 0,
+        ts: now,
+        kind: 'node_aborted',
+        payload: {
+          reason: params.reason,
+          ...(recentActions.length === 0 ? {} : { recentActions }),
+          ...(usage === undefined ? {} : { usage }),
+        },
+      });
+    } catch {
+      // Best effort: the active marker is still cleared below.
+    }
+  }
+
+  try {
+    await deps.repository.clearActiveJob?.(runId, nodeId);
+  } catch {
+    // Best effort: a stale marker must not fail the abort response.
+  }
+}
+
+/**
+ * CAS claim for a run-level abort. Returns true only for the caller that flipped the run
+ * out of a live state; a racing second caller gets false and does nothing.
+ */
+async function claimRunAborted(deps: Dependencies, runId: string): Promise<boolean> {
+  const query = deps.db
+    .update(runs)
+    .set({ status: 'aborted', updatedAt: new Date() })
+    .where(and(eq(runs.id, runId), notInArray(runs.status, ['succeeded', 'failed', 'aborted'])));
+  const returning = (query as unknown as { returning?: unknown }).returning;
+  if (typeof returning === 'function') {
+    const rows = await (
+      query as unknown as {
+        returning: (cols: { id: unknown }) => Promise<Array<Record<string, unknown>>>;
+      }
+    ).returning({ id: runs.id });
+    return rows.length > 0;
+  }
+  // Older test doubles return a bare promise from `.where`; treat the write as claimed.
+  await (query as unknown as PromiseLike<unknown>);
+  return true;
+}
+
+/** The most recent cumulative prompt+completion total the gateway reported for one node. */
+function latestCumulativeTokens(
+  events: readonly CanvasStreamEvent[],
+  nodeId: string,
+): number | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === undefined || event.nodeId !== nodeId) continue;
+    if (event.kind !== 'budget_soft_exceeded') continue;
+    const tokens = event.payload['tokens'];
+    if (typeof tokens === 'number' && Number.isFinite(tokens)) return tokens;
+  }
+  return undefined;
+}
 
 /**
  * Fold this run's entry values into the graph snapshot.

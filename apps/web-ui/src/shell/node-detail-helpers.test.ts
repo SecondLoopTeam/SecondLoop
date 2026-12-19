@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CanvasStreamEvent, GraphIR, RunView } from '@secondloop/core';
 import {
   DEFAULT_TRANSFORM_OP,
+  STEP_STATUS_LABEL,
   TRANSFORM_OP_LABEL,
   TRANSFORM_OPS,
   artifactFailureMessage,
@@ -88,8 +89,12 @@ describe('graph links', () => {
 });
 
 describe('status and formatting', () => {
-  it('maps aborted to failed and a login checkpoint to needs_login', () => {
-    expect(stepStatusKey('aborted')).toBe('failed');
+  it('maps a failed step to failed but keeps an aborted step as its own key', () => {
+    // An operator stop must not read as a crash: it maps to 已中止, not 失败.
+    expect(stepStatusKey('aborted')).toBe('aborted');
+    expect(stepStatusKey('failed')).toBe('failed');
+    expect(STEP_STATUS_LABEL.aborted).toBe('已中止');
+    expect(STEP_STATUS_LABEL.failed).toBe('失败');
     expect(stepStatusKey('waiting_approval', { loginWaiting: true })).toBe('needs_login');
     expect(stepStatusKey('succeeded')).toBe('succeeded');
     expect(stepStatusKey(undefined)).toBe('ready');
@@ -188,6 +193,15 @@ describe('buildTraceTimeline', () => {
     expect(timeline[0]?.title).toBe('执行失败');
     expect(timeline[0]?.detail).toBe('连不上模型服务，请检查设置里的 Base URL 与网络');
     expect(timeline[0]?.detail).not.toBe('fetch failed');
+  });
+
+  it('renders an abort as a neutral 已中止 line, not a red error', () => {
+    // An operator stop is not a failure; a red dot and 执行失败 would misreport it.
+    const timeline = buildTraceTimeline([
+      event(1, 'node_aborted', { error: '操作员手动中止本次运行' }),
+    ]);
+    expect(timeline[0]?.title).toBe('已中止');
+    expect(timeline[0]?.tone).toBe('wait');
   });
 
   it('keeps a Chinese checkpoint reason but replaces an English enum with a Chinese fallback', () => {
@@ -570,5 +584,24 @@ describe('buildTraceTimeline — Issue #23 full-action Chinese log', () => {
     // The failure record survives with a Chinese message, never the raw host path.
     expect(failed?.detail).not.toContain('/tmp/run');
     expect(JSON.stringify(timeline)).not.toContain('read_file');
+  });
+});
+
+describe('buildTraceTimeline — vision downgrade (Issue #25 Cap1)', () => {
+  it('renders a vision_downgraded reason as a clear Chinese line without engineering tokens', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'vision_downgraded', { reason: '模型拒绝图片输入，已自动切换纯结构化模式继续' }),
+    ]);
+    expect(timeline).toHaveLength(1);
+    expect(timeline[0]?.title).toBe('已切换纯结构化模式');
+    expect(timeline[0]?.detail).toBe('模型拒绝图片输入，已自动切换纯结构化模式继续');
+    expect(timeline[0]?.tone).toBe('info');
+    expect(JSON.stringify(timeline)).not.toContain('vision_downgraded');
+  });
+
+  it('still shows a downgrade line when the reason is missing', () => {
+    const timeline = buildTraceTimeline([event(1, 'vision_downgraded')]);
+    expect(timeline[0]?.title).toBe('已切换纯结构化模式');
+    expect(timeline[0]?.detail).toBeUndefined();
   });
 });

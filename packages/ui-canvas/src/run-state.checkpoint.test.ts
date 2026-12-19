@@ -486,3 +486,33 @@ describe('deriveNodeStreams live browser URL (P1-3)', () => {
     expect(streams['step-1']?.browserCurrentUrl).toBe('https://a.example/x');
   });
 });
+
+describe('deriveNodeStreams node_aborted usage (Issue #25 UX R1)', () => {
+  const ev = (
+    kind: CanvasStreamEvent['kind'],
+    seq: number,
+    payload: Record<string, unknown>,
+  ): CanvasStreamEvent => ({ runId: 'run-1', nodeId: 'step-1', attempt: 1, seq, ts: seq, kind, payload });
+
+  it('folds the usage the abort payload carries into the step stream', () => {
+    // The backend's abort path writes the exact usage it counted onto `node_aborted`; the
+    // card reads it from the live stream, so it must not be dropped until a refetch.
+    const streams = deriveNodeStreams([
+      ev('node_started', 1, {}),
+      ev('node_aborted', 2, {
+        error: '操作员手动中止本次运行',
+        usage: { promptTokens: 800, completionTokens: 220, durationMs: 8000, estimatedCostUsdMicros: 2600 },
+      }),
+    ]);
+    expect(streams['step-1']?.usage?.tokens).toBe(1020);
+    expect(streams['step-1']?.usage?.durationMs).toBe(8000);
+    expect(streams['step-1']?.usage?.estimatedCostUsdMicros).toBe(2600);
+    // The abort also clears the waiting checkpoint like any other terminal event.
+    expect(streams['step-1']?.waiting).toBe(false);
+  });
+
+  it('leaves usage undefined when an abort carried none', () => {
+    const streams = deriveNodeStreams([ev('node_aborted', 1, { error: '操作员手动中止本次运行' })]);
+    expect(streams['step-1']?.usage).toBeUndefined();
+  });
+});

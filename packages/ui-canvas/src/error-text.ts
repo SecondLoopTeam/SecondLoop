@@ -83,6 +83,12 @@ export function describeRunError(message: string): string {
  * to the model-configuration path, not to the browser.
  */
 function describeBrowserError(message: string): string | null {
+  // A click/fill action failure needs its own branch *before* the "already Chinese?" guard:
+  // Playwright's call log echoes the element's visible text, which is often Chinese, so a
+  // Chinese label inside the diagnostic must not make us skip the translation and leak the
+  // raw `page.click: Timeout …` to the card.
+  const elementAction = describeElementActionFailure(message);
+  if (elementAction !== null) return elementAction;
   if (/[\u4e00-\u9fff]/u.test(message)) return null;
   // The navigation gate's own rejections, before Playwright's network errors.
   if (
@@ -117,6 +123,55 @@ function describeBrowserError(message: string): string | null {
 }
 
 /**
+ * A `page.click` / `locator.click` / `fill` / `hover` diagnostic, split into the two failures an
+ * operator can actually act on. Both are timeouts, but the fix differs:
+ *
+ * - the target never appeared (`waiting for locator(…)`, `locator(…) not found`) → the model
+ *   should take a fresh snapshot and retry;
+ * - the target exists but cannot be interacted with (`locator resolved to …` followed by
+ *   `element intercepts pointer events` / `not visible` / `not enabled` / `outside the viewport`)
+ *   → a dialog or overlay is in the way.
+ *
+ * A strict-mode violation (the selector matched more than one element) is its own message too.
+ * The output is a fixed Chinese sentence that never echoes a selector, a Playwright token or a
+ * timeout duration, so a CSS selector or element text can never leak through it.
+ */
+function describeElementActionFailure(message: string): string | null {
+  const isElementAction =
+    /(?:page|locator|elementHandle|frame)\.(?:click|dblclick|fill|type|press|select|check|uncheck|tap|hover|setInputFiles|dragTo)\b/i.test(
+      message,
+    );
+  const locatorNotFound =
+    /locator\([^)]*\)\s*not found/i.test(message) ||
+    (/locator/i.test(message) && /\bnot found\b/i.test(message));
+  if (!isElementAction && !locatorNotFound) return null;
+
+  if (/strict mode violation|resolved to \d+ elements?/i.test(message)) {
+    return '页面上匹配到多个元素，请重新获取页面快照后再操作';
+  }
+  const blocked =
+    /intercepts pointer events|not visible|not enabled|outside of the viewport|not attached|obscured|covered|element is not stable/i.test(
+      message,
+    ) || /locator resolved to/i.test(message);
+  if (blocked) {
+    return '目标元素被弹窗或遮罩遮挡，暂时无法点击，请稍后重试或重新获取页面快照';
+  }
+  const seconds = readTimeoutSeconds(message);
+  return seconds === undefined
+    ? '仍未找到页面上的目标元素，请重新获取页面快照后再试'
+    : `等待 ${String(seconds)} 秒仍未找到页面上的目标元素，请重新获取页面快照后再试`;
+}
+
+/** The whole-second timeout Playwright prints as `Timeout <n>ms exceeded`, or `undefined`. */
+function readTimeoutSeconds(message: string): number | undefined {
+  const match = /timeout (\d+)\s*ms/i.exec(message);
+  if (match === null) return undefined;
+  const milliseconds = Number(match[1]);
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return undefined;
+  return Math.round(milliseconds / 1000) || undefined;
+}
+
+/**
  * Browser failures that must never be offered the "去检查模型设置" shortcut.
  *
  * These are the browser-specific shapes (the navigation gate's reasons and Chromium's
@@ -136,6 +191,9 @@ const BROWSER_ERROR_PATTERNS: readonly RegExp[] = [
   // prefix keeps a bare element-action `Timeout` out of the model-settings path even though a
   // naked `Timeout` with no such prefix is treated as a model failure.
   /(?:page|elementHandle|locator|frame)\.[\w]+[.:]/i,
+  // `locator('…') not found` / `locator(…): Timeout …` are element-action failures too,
+  // never a model-configuration problem even when the message also says `timeout`.
+  /\blocator\([^)]*\)/i,
   /ERR_CONNECTION_/i,
 ];
 

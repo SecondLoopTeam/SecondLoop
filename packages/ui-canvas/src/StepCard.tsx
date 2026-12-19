@@ -31,7 +31,7 @@ import type { CardIconName } from './icons.js';
  * material.
  */
 
-type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad';
+type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' | 'aborted';
 
 function statusOf(state: string): Status {
   switch (state) {
@@ -42,8 +42,11 @@ function statusOf(state: string): Status {
     case 'succeeded':
       return 'ok';
     case 'failed':
-    case 'aborted':
       return 'bad';
+    case 'aborted':
+      // An operator stop is not a failure: it gets its own state so the card shows 已中止 in a
+      // neutral/amber tone rather than a red 执行失败 with a red error box (Issue #25 UX R1).
+      return 'aborted';
     default:
       return 'idle';
   }
@@ -165,6 +168,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const expandedCard =
     status === 'busy' ||
     status === 'bad' ||
+    status === 'aborted' ||
     forked ||
     skipped ||
     errorText !== undefined ||
@@ -180,7 +184,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const subtitle =
     status === 'bad'
       ? { text: `${sourceBadge} · 执行失败`, className: 'text-danger-ink font-medium' }
-      : status === 'busy'
+      : status === 'aborted'
+        ? { text: `${sourceBadge} · 已中止`, className: 'text-warning-ink font-medium' }
+        : status === 'busy'
         ? { text: `${sourceBadge} · 运行中`, className: 'text-accent-ink font-medium' }
         : status === 'waiting'
           ? {
@@ -218,9 +224,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     ? 'border-2 border-accent'
     : status === 'bad'
       ? 'border border-step-fail-border'
-      : status === 'waiting'
+      : status === 'aborted'
         ? 'border border-warning/50'
-        : 'border border-border-step';
+        : status === 'waiting'
+          ? 'border border-warning/50'
+          : 'border border-border-step';
   const ringClass = selected
     ? 'ring-4 ring-accent/15'
     : status === 'busy'
@@ -269,7 +277,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : status === 'ok'
         ? 'bg-step-icon-ok'
         : 'bg-step-icon-bg';
-
   return (
     <article
       className={[
@@ -350,11 +357,14 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       {/* Head: the fixed 36px solid action disc, then two compact lines. */}
       <div className={`flex w-full gap-3 ${expandedCard ? 'items-start' : 'items-center'}`}>
         <div
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-white ${iconBg} ${
-            status === 'busy' ? 'animate-step-pulse' : ''
-          }`}
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+            status === 'aborted' ? 'bg-warning-soft text-warning-ink' : `text-white ${iconBg}`
+          } ${status === 'busy' ? 'animate-step-pulse' : ''}`}
         >
-          <CardIcon name={status === 'bad' ? 'error' : actionIconOf(data)} size={19} />
+          <CardIcon
+            name={status === 'bad' ? 'error' : status === 'aborted' ? 'warning' : actionIconOf(data)}
+            size={19}
+          />
         </div>
         <div className="min-w-0 flex flex-col">
           {/*
@@ -493,6 +503,37 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                   去检查模型设置
                 </button>
               ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : status === 'aborted' ? (
+        <div className="flex flex-col gap-2.5" data-step-aborted="true">
+          <div className="rounded-[8px] border border-warning/40 bg-warning-soft/50 px-2.5 py-2">
+            <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+              已中止，可按需重试
+            </p>
+            {usageLine === '' ? null : (
+              <p className="mt-1 font-mono-sm text-mono-sm text-text-secondary">{usageLine}</p>
+            )}
+          </div>
+          {detailed ? (
+            <div className="nodrag nopan flex flex-wrap gap-1">
+              <button
+                type="button"
+                className="flex h-6 flex-1 items-center justify-center gap-1 rounded-[6px] bg-warning-soft px-2 font-label-sm text-label-sm text-warning-ink hover:opacity-90"
+                onClick={() => runtime.onRerun(id, 'single')}
+              >
+                <CardIcon name="refresh" size={12} />
+                仅重试此步
+              </button>
+              <button
+                type="button"
+                className="flex h-6 flex-1 items-center justify-center gap-1 rounded-[6px] border border-warning/50 bg-card-artifact px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
+                onClick={() => runtime.onRerun(id, 'downstream')}
+              >
+                <CardIcon name="fast_forward" size={12} />
+                重跑下游
+              </button>
             </div>
           ) : null}
         </div>

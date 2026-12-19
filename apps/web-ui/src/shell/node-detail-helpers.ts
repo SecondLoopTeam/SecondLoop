@@ -41,6 +41,7 @@ export type StepStatusKey =
   | 'needs_login'
   | 'succeeded'
   | 'failed'
+  | 'aborted'
   | 'skipped';
 
 /** The Chinese pill the step drawer's header and overview print. */
@@ -51,6 +52,7 @@ export const STEP_STATUS_LABEL: Record<StepStatusKey, string> = {
   needs_login: '需要登录',
   succeeded: '已完成',
   failed: '失败',
+  aborted: '已中止',
   skipped: '已跳过',
 };
 
@@ -74,8 +76,12 @@ export function stepStatusKey(
     case 'succeeded':
       return 'succeeded';
     case 'failed':
-    case 'aborted':
       return 'failed';
+    case 'aborted':
+      // An operator-initiated stop is not a failure: the step did what it was told. Folding it
+      // into `failed` painted it red and made the drawer say 失败, so it gets its own key and a
+      // neutral/amber badge (Issue #25 UX R1).
+      return 'aborted';
     case 'skipped':
       return 'skipped';
     default:
@@ -498,6 +504,19 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         entries.push({ seq: event.seq, title: '人工处理已完成', tone: 'success' });
         break;
       }
+      case 'vision_downgraded': {
+        // Issue #25 Cap1: the runtime fell back from images to structured text. The reason
+        // is already a de-identified Chinese sentence, so show it verbatim instead of a
+        // silent switch.
+        const reason = readString(payload, ['reason']);
+        entries.push({
+          seq: event.seq,
+          title: '已切换纯结构化模式',
+          ...(reason === undefined ? {} : { detail: reason }),
+          tone: 'info',
+        });
+        break;
+      }
       case 'artifact_ready': {
         const cached = payload['fromCache'] === true;
         entries.push({
@@ -540,7 +559,8 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         break;
       }
       case 'node_aborted':
-        entries.push({ seq: event.seq, title: '已中止', tone: 'error' });
+        // An abort is an operator action, not an error; a red dot here would read as a crash.
+        entries.push({ seq: event.seq, title: '已中止', tone: 'wait' });
         break;
       case 'node_skipped': {
         const reason = readString(payload, ['reason']);

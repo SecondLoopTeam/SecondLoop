@@ -174,6 +174,12 @@ export interface SelfhostLlmGateway extends LlmGatewayPort {
    * proxy: a Skill reaches images through this process, never with a provider key.
    */
   handleImageRequest(request: Request): Promise<Response>;
+  /**
+   * Exact cumulative usage for one step attempt, read from the in-process counters the
+   * proxy has already been maintaining. Used when an abort has to close the books after
+   * the container is gone; `undefined` means no model call was observed for this key.
+   */
+  getStepUsage(runId: string, nodeId: string, attempt: number): UsageReport | undefined;
 }
 
 const TOKEN_PREFIX = 'slpx';
@@ -198,7 +204,14 @@ export function createSelfhostLlmGateway(
    */
   const tokenUsageTotals = new Map<
     string,
-    { tokens: number; expiresAtSec: number; softNotified: boolean }
+    {
+      tokens: number;
+      promptTokens: number;
+      completionTokens: number;
+      modelCalls: number;
+      expiresAtSec: number;
+      softNotified: boolean;
+    }
   >();
   const MAX_COUNTER_ENTRIES = 10_000;
 
@@ -405,6 +418,18 @@ export function createSelfhostLlmGateway(
       return verifyToken(token);
     },
 
+    getStepUsage(runId: string, nodeId: string, attempt: number): UsageReport | undefined {
+      const key = `${runId}#${nodeId}#${String(attempt)}`;
+      const entry = tokenUsageTotals.get(key);
+      if (entry === undefined) return undefined;
+      return {
+        promptTokens: entry.promptTokens,
+        completionTokens: entry.completionTokens,
+        sandboxSeconds: 0,
+        modelCalls: entry.modelCalls,
+      };
+    },
+
     async handleProxyRequest(request: Request): Promise<Response> {
       if (request.method !== 'POST') {
         return new Response('method not allowed', { status: 405 });
@@ -446,7 +471,14 @@ export function createSelfhostLlmGateway(
           const oldest = tokenUsageTotals.keys().next().value;
           if (oldest !== undefined) tokenUsageTotals.delete(oldest);
         }
-        usageEntry = { tokens: 0, expiresAtSec: claims.expiresAtSec, softNotified: false };
+        usageEntry = {
+          tokens: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          modelCalls: 0,
+          expiresAtSec: claims.expiresAtSec,
+          softNotified: false,
+        };
         tokenUsageTotals.set(requestKey, usageEntry);
       } else {
         // A refreshed token extends the counter's lifetime without resetting the spend.
@@ -522,6 +554,9 @@ export function createSelfhostLlmGateway(
           const current = tokenUsageTotals.get(requestKey);
           if (current !== undefined) {
             current.tokens += totalThisRequest;
+            current.promptTokens += promptTokens;
+            current.completionTokens += completionTokens;
+            current.modelCalls += 1;
             current.expiresAtSec = claims.expiresAtSec;
             if (!current.softNotified && current.tokens >= limits.softLimit) {
               current.softNotified = true;

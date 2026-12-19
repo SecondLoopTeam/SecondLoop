@@ -114,6 +114,7 @@ interface RouteHarness {
   published: CanvasStreamEvent[];
   browserReleased: string[];
   abortedJobs: string[];
+  clearedActiveJobs: Array<{ runId: string; nodeId: string }>;
   resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
   resolvedInterruptions: InterruptionCall[];
   resumedLogins: string[];
@@ -148,6 +149,7 @@ function harness(options: {
   const published: CanvasStreamEvent[] = [];
   const browserReleased: string[] = [];
   const abortedJobs: string[] = [];
+  const clearedActiveJobs: Array<{ runId: string; nodeId: string }> = [];
   const resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
   const resolvedInterruptions: InterruptionCall[] = [];
   const resumedLogins: string[] = [];
@@ -205,6 +207,9 @@ function harness(options: {
     },
     repository: {
       getActiveJobId: async () => 'job-1',
+      clearActiveJob: async (runId: string, nodeId: string) => {
+        clearedActiveJobs.push({ runId, nodeId });
+      },
     },
     sandbox: {
       abortJob: async (jobId: string) => {
@@ -408,6 +413,7 @@ function harness(options: {
     published,
     browserReleased,
     abortedJobs,
+    clearedActiveJobs,
     resumedClocks,
     resolvedInterruptions,
     resumedLogins,
@@ -693,6 +699,8 @@ describe('POST /checkpoints/:runId/:nodeId/abort', () => {
     expect(response.status).toBe(200);
     expect(state.browserReleased).toEqual(['login_aborted_by_operator']);
     expect(state.abortedJobs).toEqual(['job-1']);
+    // The login-abort path clears the active-job marker too (Issue #25 P1 #6).
+    expect(state.clearedActiveJobs).toEqual([{ runId: 'run-1', nodeId: 'step-1' }]);
     // A terminal event is what clears the step card.
     expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(true);
   });

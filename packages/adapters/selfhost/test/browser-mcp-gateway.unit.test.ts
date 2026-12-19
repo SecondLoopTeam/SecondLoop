@@ -460,8 +460,8 @@ describe('browser MCP gateway tool events', () => {
       value: 'hunter2-do-not-leak',
     });
 
-    expect(events[0]?.['detail']).toBe('点击元素 e1');
-    expect(events[2]?.['detail']).toBe('填写 #account-field');
+    expect(events[0]?.['detail']).toBe('点击页面元素');
+    expect(events[2]?.['detail']).toBe('填写页面输入框');
     expect(JSON.stringify(events)).not.toContain('hunter2-do-not-leak');
     expect(JSON.stringify(events)).not.toContain('selector:');
     expect(JSON.stringify(events)).not.toContain('ref:');
@@ -1150,8 +1150,8 @@ describe('browser MCP gateway Issue #20 tools, image blocks and lazy site inject
       '等待页面出现指定文本',
       '后退到上一页',
       '前进到下一页',
-      '悬停元素 e3',
-      '选择下拉选项 e4',
+      '悬停页面元素',
+      '选择下拉选项',
       '查看标签页',
       '切换标签页 t2',
       '查看页面截图',

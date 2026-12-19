@@ -322,3 +322,31 @@ describe('handleProxyRequest error handling', () => {
     expect(calls).toBe(3);
   });
 });
+
+describe('getStepUsage', () => {
+  it('splits prompt/completion tokens and model calls per step attempt', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return okSse('ok', 7, 5);
+    }) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl);
+    const token = await tokenFor(gateway, { maxTotalTokens: 10_000 });
+
+    // No calls yet: nothing observed for the key.
+    expect(gateway.getStepUsage('run-x', 'node-y', 1)).toBeUndefined();
+
+    await (await gateway.handleProxyRequest(proxyRequest(token))).text();
+    await (await gateway.handleProxyRequest(proxyRequest(token))).text();
+
+    expect(calls).toBe(2);
+    expect(gateway.getStepUsage('run-x', 'node-y', 1)).toEqual({
+      promptTokens: 14,
+      completionTokens: 10,
+      sandboxSeconds: 0,
+      modelCalls: 2,
+    });
+    // Attempt is part of the key: another attempt has no usage of its own.
+    expect(gateway.getStepUsage('run-x', 'node-y', 2)).toBeUndefined();
+  });
+});

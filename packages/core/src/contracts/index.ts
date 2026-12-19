@@ -53,6 +53,7 @@ export type {
 } from './mutation.js';
 
 export type {
+  AuthWallKind,
   BrowserCheckpoint,
   BrowserCheckpointBase,
   BrowserCheckpointKind,
@@ -76,6 +77,7 @@ export type {
   BrowserToolContentBlock,
   ClassifyNavigationTargetParams,
   LocalNetworkAccessCheckpoint,
+  LiveLogEntry,
   OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
   SerializedBrowserState,

@@ -8,6 +8,7 @@ import {
   createSelfhostAuth,
   createSelfhostDurableRunner,
   createCredentialResolver,
+  type CredentialResolver,
   createSelfhostEventBus,
   createSelfhostLlmGateway,
   createSelfhostRepository,
@@ -24,6 +25,7 @@ import {
   type SelfhostBrowserProfileStore,
   type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
+  type SelfhostLlmGateway,
   type SelfhostSandbox,
 } from '@secondloop/adapters-selfhost';
 import {
@@ -85,7 +87,16 @@ export interface Dependencies {
    * that never touch it stay valid.
    */
   stepControl?: StepControlHub;
-  llmGateway: LlmGatewayPort;
+  /** The in-process usage reader is optional on the port so hand-built test doubles stay valid. */
+  llmGateway: LlmGatewayPort & Partial<Pick<SelfhostLlmGateway, 'getStepUsage'>>;
+  /**
+   * The one credential resolver (Issue #25 Cap1).
+   *
+   * `startSandboxStep` reads the agent model's probed `supportsVision` from here and threads
+   * it onto the dispatch so the container can skip images for a known text-only model.
+   * Optional so hand-built test deps that never dispatch a sandbox stay valid.
+   */
+  credentialResolver?: CredentialResolver;
   /** Encrypted browser login-state store. Absent only in unit tests that build deps by hand. */
   browserProfileStore?: SelfhostBrowserProfileStore;
   /** Persisted "allow and remember" grants for local/private origins. */
@@ -509,6 +520,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     await stepControlRef?.finishOperatorTakeover(location).catch(() => undefined);
     const jobId = await repository.getActiveJobId(info.runId, info.nodeId).catch(() => null);
     if (jobId !== null) await sandbox.abortJob(jobId).catch(() => undefined);
+    // The takeover is over and the job is being stopped, so its active marker must not
+    // survive to point a later abort at a container that is gone.
+    await repository.clearActiveJob?.(info.runId, info.nodeId).catch(() => undefined);
     // A gateway-owned idle timeout already released the session before calling back; a
     // harness-first (hub-owned) timeout reaches here with the container still alive, so
     // release it explicitly or the browser concurrency slot leaks.
@@ -891,6 +905,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         .getActiveJobId(location.runId, location.nodeId)
         .catch(() => null);
       if (jobId !== null) await sandbox.abortJob(jobId).catch(() => undefined);
+      // Stopping a stalled step ends its run attempt: drop the active marker so nothing
+      // aims at the dead container again.
+      await repository.clearActiveJob?.(location.runId, location.nodeId).catch(() => undefined);
       await browserGateway
         ?.releaseJobSession(
           config.workspaceId,
@@ -1013,6 +1030,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     sandbox,
     stepControl,
     llmGateway,
+    credentialResolver,
     browserProfileStore,
     browserLocalAccessGrantStore,
     browserProvider,

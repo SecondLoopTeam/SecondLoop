@@ -1,11 +1,63 @@
+import type { LiveLogEntry } from '@secondloop/core';
 import { describe, expect, it } from 'vitest';
 import {
   displayUrl,
+  filterNoiseLog,
   liveWatchPhasePill,
   liveWatchSuppressed,
   stalledDeadlineText,
   stalledDecisionTitle,
+  takeoverBar,
+  trailingFailureStreak,
 } from './live-watch-helpers.js';
+
+function logEntry(over: Partial<LiveLogEntry>): LiveLogEntry {
+  return { ts: 0, phase: '执行操作', status: 'ok', summaryZh: '打开网页', ...over };
+}
+
+describe('takeoverBar (Cap2 × Cap4)', () => {
+  it('shows a login-wall bar when the checkpoint is a browser_login', () => {
+    const bar = takeoverBar([], { authWall: true });
+    expect(bar.show).toBe(true);
+    expect(bar.reason).toBe('auth_wall');
+    expect(bar.text).toContain('检测到登录遮罩');
+    expect(bar.text).toContain('登录/接管');
+  });
+
+  it('does not show for an ordinary successful log', () => {
+    const bar = takeoverBar([logEntry({}), logEntry({})]);
+    expect(bar.show).toBe(false);
+    expect(bar.reason).toBeNull();
+  });
+
+  it('shows a takeover bar after several consecutive failures, naming the count', () => {
+    const bar = takeoverBar([
+      logEntry({ status: 'fail' }),
+      logEntry({ status: 'fail' }),
+      logEntry({ status: 'fail' }),
+    ]);
+    expect(bar.show).toBe(true);
+    expect(bar.reason).toBe('repeated_failure');
+    expect(bar.text).toContain('连续 3 次');
+    expect(bar.text).toContain('接管');
+  });
+
+  it('breaks the failure streak on a success', () => {
+    expect(trailingFailureStreak([logEntry({ status: 'fail' }), logEntry({ status: 'ok' })])).toBe(0);
+    expect(trailingFailureStreak([logEntry({ status: 'ok' }), logEntry({ status: 'fail' })])).toBe(1);
+  });
+});
+
+describe('filterNoiseLog', () => {
+  it('collapses back-to-back identical rows but keeps distinct actions', () => {
+    const filtered = filterNoiseLog([
+      logEntry({ summaryZh: '等待页面' }),
+      logEntry({ summaryZh: '等待页面' }),
+      logEntry({ summaryZh: '点击页面元素' }),
+    ]);
+    expect(filtered.map((entry) => entry.summaryZh)).toEqual(['等待页面', '点击页面元素']);
+  });
+});
 
 describe('live-watch helpers', () => {
   it('names each Live Watch phase in plain Chinese, never an English token', () => {

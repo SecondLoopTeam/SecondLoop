@@ -705,3 +705,31 @@ describe('startSandboxStep — step budget (Issue #23 WP1)', () => {
     ).toBe(1200);
   });
 });
+
+/**
+ * Cap1 (Issue #25): the agent credential's probed vision verdict must reach the dispatch so
+ * `SECONDLOOP_SUPPORTS_VISION` is populated in the container. The container reads that env
+ * to skip image blocks for a known text-only model.
+ */
+describe('startSandboxStep — vision backfill (Issue #25 Cap1)', () => {
+  it('threads the resolved agent vision verdict onto the dispatch payload', async () => {
+    const { deps, dispatchSkillJob } = harness();
+    (deps as unknown as { credentialResolver?: unknown }).credentialResolver = {
+      resolve: async () => ({ supportsVision: 'false' }),
+    };
+
+    await startSandboxStep(deps, context());
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as { supportsVision?: string };
+    expect(payload.supportsVision).toBe('false');
+  });
+
+  it('defaults to unknown when no credential resolver is available', async () => {
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, context());
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as { supportsVision?: string };
+    expect(payload.supportsVision).toBe('unknown');
+  });
+});

@@ -199,3 +199,32 @@ describe('agent event reporter — flush-on-exit', () => {
     ]);
   });
 });
+
+describe('agent event reporter — vision downgrade (Issue #25 Cap1)', () => {
+  it('reports a downgrade as a distinct vision_downgraded event with the Chinese reason', async () => {
+    const sent: AgentEventWire[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { events: AgentEventWire[] };
+      sent.push(...parsed.events);
+      return jsonResponse();
+    });
+    const reporter = createAgentEventReporter({
+      eventUrl: 'http://control.test/api/internal/agent-event',
+      token: 'job-token',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      batchSize: 100,
+      flushIntervalMs: 0,
+    });
+
+    // `onPhase` is the container's only pre-wired callback, so the downgrade must survive it
+    // as a real `vision_downgraded` wire event rather than an `assistant_delta` phase.
+    reporter.reportPhase('vision_downgraded');
+    reporter.reportVisionDowngraded();
+    await reporter.flush();
+
+    expect(sent).toEqual([
+      { kind: 'vision_downgraded', reason: '模型拒绝图片输入，已自动切换纯结构化模式继续' },
+      { kind: 'vision_downgraded', reason: '模型拒绝图片输入，已自动切换纯结构化模式继续' },
+    ]);
+  });
+});

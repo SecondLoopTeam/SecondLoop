@@ -683,6 +683,43 @@ describe('step drawer failure state', () => {
   });
 });
 
+describe('step drawer aborted terminal state (Issue #25 UX R1)', () => {
+  it('shows the 已中止 badge, not 失败, and the persisted token usage', () => {
+    const abortedRun = runWithNodes(
+      [
+        {
+          nodeId: 'step-1',
+          state: 'aborted',
+          attempt: 1,
+          error: '操作员手动中止本次运行',
+          usage: {
+            promptTokens: 800,
+            completionTokens: 220,
+            sandboxSeconds: 0,
+            modelCalls: 1,
+            durationMs: 8000,
+            estimatedCostUsdMicros: 2600,
+          },
+        },
+        { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+      ],
+      'aborted',
+    );
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(step())} run={abortedRun} />,
+    );
+    // The badge reads 已中止 on the neutral/amber tone, never the red 失败.
+    expect(html).toContain('已中止');
+    expect(html).not.toContain('>失败<');
+    expect(html).toContain('bg-warning-soft');
+    expect(html).not.toContain('bg-danger-soft');
+    // The persisted token usage is shown even though the step did not succeed.
+    expect(html).toContain('data-usage-line="true"');
+    expect(html).toContain('1,020 Token');
+    expect(html).toContain('8.0 秒');
+  });
+});
+
 describe('human-relay artifact', () => {
   it('shows the relay badge and hides “恢复 AI 原稿” for a human-relay artifact', () => {
     const relayRun = runWithNodes([

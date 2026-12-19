@@ -113,6 +113,15 @@ export interface BrowserLiveViewTicket {
   interactive: boolean;
 }
 
+/**
+ * The kinds of authentication wall a deterministic detector can recognise (Issue #25 Cap2).
+ *
+ * `login_wall`: the whole page/route is a login gate. `login_modal`: an in-site dialog/overlay
+ * asks to log in while content sits behind it. `captcha`: a verification challenge blocks the
+ * page. `qr`: a scan-to-login QR code is shown. `slider`: a drag-to-verify slider is shown.
+ */
+export type AuthWallKind = 'login_wall' | 'login_modal' | 'captcha' | 'qr' | 'slider';
+
 /** Structured page snapshot returned by the `browser_snapshot` tool. */
 export interface BrowserPageSnapshot {
   url: string;
@@ -129,6 +138,37 @@ export interface BrowserPageSnapshot {
   }>;
   /** Optional viewport screenshot, base64-encoded. */
   screenshotBase64?: string;
+  /**
+   * Deterministic auth-wall signal (Issue #25 Cap2), set by the provider's snapshot builder.
+   *
+   * Present only when a login wall / modal / captcha / QR / slider was detected from
+   * URL/DOM signals that do not depend on the model being able to see. `signals` names the
+   * concrete cues that fired; `closable` is true only when a strong in-container close
+   * control exists, so the gateway may try to dismiss it once before pausing for a human.
+   */
+  authWall?: { kind: AuthWallKind; signals: string[]; closable: boolean };
+}
+
+/**
+ * One row in the Live Watch log stream (Issue #25 Cap4).
+ *
+ * The overlay and the execution-record drawer share this shape, both derived from the same
+ * `canvas_events` stream — there is no second channel. `phase` is an operator-facing stage
+ * label, `summaryZh` the one-line action, `detailZh` an optional longer (already de-identified)
+ * explanation. `status` distinguishes a completed action from a failed one.
+ */
+export interface LiveLogEntry {
+  /** Event timestamp (epoch ms). */
+  ts: number;
+  /** Operator-facing stage label (e.g. 执行操作 / 分析中). */
+  phase: string;
+  /** Browser/tool name, when the entry describes a concrete tool action. */
+  tool?: string;
+  status: 'ok' | 'fail';
+  /** One-line Chinese action summary. */
+  summaryZh: string;
+  /** Optional longer Chinese detail, already free of engineering tokens. */
+  detailZh?: string;
 }
 
 /**

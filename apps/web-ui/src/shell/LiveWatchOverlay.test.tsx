@@ -172,3 +172,112 @@ describe('LiveWatchOverlay takeover state machine', () => {
     void noop;
   });
 });
+
+describe('LiveWatchOverlay live log (Cap4)', () => {
+  const okEntry = {
+    ts: 1,
+    phase: '执行操作',
+    tool: 'browser_goto',
+    status: 'ok' as const,
+    summaryZh: '打开网页',
+  };
+  const failEntry = {
+    ts: 2,
+    phase: '执行操作',
+    tool: 'browser_click',
+    status: 'fail' as const,
+    summaryZh: '点击页面元素',
+    detailZh:
+      "page.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for locator('button.close')",
+  };
+
+  it('shows the live log from the small window and renders a precise Chinese failure reason', async () => {
+    const { container } = await mount({ log: [okEntry, failEntry] });
+    // Hidden until the operator toggles it in the small window.
+    expect(container.querySelector('[data-live-watch-log="true"]')).toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-live-watch-log-toggle="true"]')?.click();
+    });
+    await flush();
+    const log = container.querySelector('[data-live-watch-log="true"]');
+    expect(log).not.toBeNull();
+    expect(log?.textContent).toContain('打开网页');
+    expect(log?.textContent).toContain('点击页面元素');
+    expect(log?.textContent).toContain('失败');
+    // The raw `page.click: Timeout …` is translated, never shown verbatim.
+    expect(log?.textContent).toContain('等待 10 秒仍未找到页面上的目标元素');
+    expect(log?.textContent).not.toContain('locator');
+    expect(log?.textContent).not.toContain('这一步运行没有成功');
+  });
+
+  it('shows the live frame on the left and the log on the right in full screen by default', async () => {
+    const { container } = await mount({ log: [okEntry] });
+    await act(async () => {
+      container.querySelector<HTMLElement>('[aria-label="放大全屏"]')?.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-frame="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-live-watch-log="true"]')).not.toBeNull();
+  });
+
+  it('routes a login-wall bar click to onOpenLogin instead of a dead-end takeover', async () => {
+    const onOpenLogin = vi.fn();
+    const { container, client } = await mount({ checkpointKind: 'browser_login', onOpenLogin });
+    const bar = container.querySelector('[data-live-watch-takeover-bar="true"]');
+    expect(bar?.textContent).toContain('检测到登录遮罩');
+    const action = container.querySelector<HTMLElement>(
+      '[data-live-watch-takeover-bar-action="true"]',
+    );
+    await act(async () => {
+      action?.click();
+    });
+    await flush();
+    expect(onOpenLogin).toHaveBeenCalledTimes(1);
+    expect(client.requestTakeover).not.toHaveBeenCalled();
+    // No permanent "正在暂停，等待当前动作完成…" deadlock.
+    expect(container.querySelector('[data-live-watch-state="pausing"]')).toBeNull();
+  });
+
+  it('routes the footer takeover button to onOpenLogin for a browser_login checkpoint', async () => {
+    const onOpenLogin = vi.fn();
+    const { container, client } = await mount({ checkpointKind: 'browser_login', onOpenLogin });
+    const button = container.querySelector<HTMLElement>('[data-live-watch-takeover="true"]');
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button?.click();
+    });
+    await flush();
+    expect(onOpenLogin).toHaveBeenCalledTimes(1);
+    expect(client.requestTakeover).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-live-watch-state="pausing"]')).toBeNull();
+  });
+
+  it('highlights a takeover bar after two consecutive failed actions', async () => {
+    const { container } = await mount({ log: [failEntry, { ...failEntry, ts: 3 }] });
+    expect(container.querySelector('[data-live-watch-takeover-bar="true"]')?.textContent).toContain(
+      '连续 2 次操作失败',
+    );
+  });
+
+  it('paints the takeover CTA with a high-contrast amber solid in both themes', async () => {
+    const { container } = await mount({ log: [failEntry, { ...failEntry, ts: 3 }] });
+    const action = container.querySelector<HTMLElement>(
+      '[data-live-watch-takeover-bar-action="true"]',
+    );
+    expect(action).not.toBeNull();
+    const cls = action?.className ?? '';
+    // Deep amber solid ground with white text, readable on the light bar; the dark: pair keeps
+    // it legible in the dark theme. The old `bg-warning-solid` was an undefined token, so the
+    // button had no ground and white-on-white text — the exact contrast bug the audit caught.
+    expect(cls).toContain('bg-amber-800');
+    expect(cls).toContain('text-white');
+    expect(cls).toContain('dark:bg-amber-400');
+    expect(cls).toContain('dark:text-amber-950');
+    expect(cls).not.toContain('bg-warning-solid');
+  });
+
+  it('does not show the takeover bar for a clean log', async () => {
+    const { container } = await mount({ log: [okEntry] });
+    expect(container.querySelector('[data-live-watch-takeover-bar="true"]')).toBeNull();
+  });
+});

@@ -3,10 +3,16 @@ import {
   DEFAULT_ERR_REPEAT_LIMIT,
   DEFAULT_NO_PROGRESS_LIMIT,
   DEFAULT_SCROLL_NO_PROGRESS_LIMIT,
+  DEFAULT_STALL_WINDOW_MS,
+  DEFAULT_STALL_WINDOW_STEPS,
+  MIN_STALL_WINDOW_MS,
+  MIN_STALL_WINDOW_STEPS,
   ProgressTracker,
   isScrollToolName,
   normalizeErrorFingerprint,
   resolveProgressLimits,
+  type ProgressLimits,
+  type StepObservation,
 } from './step-progress.js';
 
 /** The pointer that a single record result tripped (or not). */
@@ -20,11 +26,18 @@ describe('resolveProgressLimits', () => {
       errRepeat: DEFAULT_ERR_REPEAT_LIMIT,
       noProgress: DEFAULT_NO_PROGRESS_LIMIT,
       scrollNoProgress: DEFAULT_SCROLL_NO_PROGRESS_LIMIT,
+      stallWindowSteps: DEFAULT_STALL_WINDOW_STEPS,
+      stallWindowMs: DEFAULT_STALL_WINDOW_MS,
     });
     // The product-owner thresholds pinned by the issue.
     expect(DEFAULT_ERR_REPEAT_LIMIT).toBe(5);
     expect(DEFAULT_NO_PROGRESS_LIMIT).toBe(6);
     expect(DEFAULT_SCROLL_NO_PROGRESS_LIMIT).toBe(8);
+    // The sliding window sits in the issue's 8–12 steps / 30–60s envelope.
+    expect(DEFAULT_STALL_WINDOW_STEPS).toBeGreaterThanOrEqual(8);
+    expect(DEFAULT_STALL_WINDOW_STEPS).toBeLessThanOrEqual(12);
+    expect(DEFAULT_STALL_WINDOW_MS).toBeGreaterThanOrEqual(30_000);
+    expect(DEFAULT_STALL_WINDOW_MS).toBeLessThanOrEqual(60_000);
   });
 
   it('honours each env override and ignores a non-positive value', () => {
@@ -32,8 +45,16 @@ describe('resolveProgressLimits', () => {
       SECONDLOOP_STEP_ERR_REPEAT_LIMIT: '3',
       SECONDLOOP_STEP_NO_PROGRESS_LIMIT: '4',
       SECONDLOOP_STEP_NO_PROGRESS_LIMIT_SCROLL: '9',
+      SECONDLOOP_STEP_STALL_WINDOW_STEPS: '12',
+      SECONDLOOP_STEP_STALL_WINDOW_MS: '60000',
     });
-    expect(limits).toEqual({ errRepeat: 3, noProgress: 4, scrollNoProgress: 9 });
+    expect(limits).toEqual({
+      errRepeat: 3,
+      noProgress: 4,
+      scrollNoProgress: 9,
+      stallWindowSteps: 12,
+      stallWindowMs: 60000,
+    });
 
     expect(
       resolveProgressLimits({ SECONDLOOP_STEP_ERR_REPEAT_LIMIT: '0' }).errRepeat,
@@ -41,6 +62,31 @@ describe('resolveProgressLimits', () => {
     expect(
       resolveProgressLimits({ SECONDLOOP_STEP_NO_PROGRESS_LIMIT: 'nope' }).noProgress,
     ).toBe(DEFAULT_NO_PROGRESS_LIMIT);
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_STEPS: '-1' }).stallWindowSteps,
+    ).toBe(DEFAULT_STALL_WINDOW_STEPS);
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_MS: '0' }).stallWindowMs,
+    ).toBe(DEFAULT_STALL_WINDOW_MS);
+    // P2#2: a non-integer value (silent parseInt suffix) is rejected outright.
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_STEPS: '10abc' }).stallWindowSteps,
+    ).toBe(DEFAULT_STALL_WINDOW_STEPS);
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_MS: '2x' }).stallWindowMs,
+    ).toBe(DEFAULT_STALL_WINDOW_MS);
+  });
+
+  it('clamps an out-of-range sliding window up to the safe floor (P2#2)', () => {
+    // A 1-step / 1ms window would trip on the very first fruitless step; it must be raised.
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_STEPS: '1' }).stallWindowSteps,
+    ).toBe(MIN_STALL_WINDOW_STEPS);
+    expect(
+      resolveProgressLimits({ SECONDLOOP_STEP_STALL_WINDOW_MS: '1' }).stallWindowMs,
+    ).toBe(MIN_STALL_WINDOW_MS);
+    expect(MIN_STALL_WINDOW_STEPS).toBeGreaterThanOrEqual(2);
+    expect(MIN_STALL_WINDOW_MS).toBeGreaterThanOrEqual(5_000);
   });
 });
 
@@ -61,6 +107,45 @@ describe('normalizeErrorFingerprint', () => {
   it('keeps genuinely different errors distinct', () => {
     expect(normalizeErrorFingerprint('cannot read /workspace/input/a.json')).not.toBe(
       normalizeErrorFingerprint('cannot write /workspace/output/b.json'),
+    );
+  });
+
+  it('collapses a dynamic attribute selector difference to one fingerprint', () => {
+    const a = normalizeErrorFingerprint('browser_click 失败：等待 10 秒未找到元素 [data-sl-ref="e1"]');
+    const b = normalizeErrorFingerprint('browser_click 失败：等待 10 秒未找到元素 [data-sl-ref="e2"]');
+    expect(a).toBe(b);
+  });
+
+  it('collapses class and id selector differences', () => {
+    expect(
+      normalizeErrorFingerprint('click failed: element .semi-icon-close not found'),
+    ).toBe(normalizeErrorFingerprint('click failed: element .semi-icon-close-2 not found'));
+    expect(normalizeErrorFingerprint('click failed: element #login-panel not found')).toBe(
+      normalizeErrorFingerprint('click failed: element #other-panel not found'),
+    );
+  });
+
+  it('normalises the Run #9 compound selector and a single class selector to the same key', () => {
+    // Two different selectors the model guessed at on the same blocked page must accumulate,
+    // not reset the error counter (this was the Run #9 miss).
+    const a = normalizeErrorFingerprint(
+      'page.click: selector [id^="login-full-panel"] [class*="close"] timed out after 10000ms',
+    );
+    const b = normalizeErrorFingerprint(
+      'page.click: selector .semi-icon-close timed out after 10000ms',
+    );
+    expect(a).toBe(b);
+  });
+
+  it('keeps genuinely different error categories distinct after selector stripping', () => {
+    expect(
+      normalizeErrorFingerprint('等待 10 秒未找到元素 [data-sl-ref="e1"]'),
+    ).not.toBe(normalizeErrorFingerprint('导航超时，页面无法加载 [data-sl-ref="e1"]'));
+  });
+
+  it('does not mistake a file extension for a selector', () => {
+    expect(normalizeErrorFingerprint('cannot read /workspace/input/a.json')).not.toBe(
+      normalizeErrorFingerprint('cannot read /workspace/input/b.txt'),
     );
   });
 });
@@ -184,5 +269,378 @@ describe('ProgressTracker result-state streaks', () => {
     for (let i = 0; i < 4; i += 1) {
       expect(tripOf(tracker.record({ toolName: 'read_file', isError: true, errorText: 'boom' }))).toBe('none');
     }
+  });
+});
+
+/**
+ * Sliding-window same-page stall detector (Issue #25 Cap3).
+ *
+ * The streak guards only fire on a run of *identical* results/errors. A model that circles a
+ * single blocked page by alternating tools (wait → screenshot → click(selector A) →
+ * click(selector B) → extract → …) changes every call, so those streaks never grow. The
+ * window judges result-state progress instead: staying on the same URL/domain with no growth
+ * in page content, scroll position or artifacts for W steps (or 30–60s wall clock) means the
+ * same page is stuck, whichever tool names were used.
+ */
+describe('ProgressTracker sliding window (same-page stall)', () => {
+  const WINDOW: ProgressLimits = {
+    errRepeat: 5,
+    noProgress: 6,
+    scrollNoProgress: 8,
+    stallWindowSteps: 10,
+    stallWindowMs: 45_000,
+  };
+
+  it('trips within the window when tools alternate on a blocked page with no real progress', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    const url = 'https://www.douyin.com/user/abc';
+    const tools = ['browser_wait', 'browser_screenshot', 'browser_click', 'browser_extract'];
+    let now = 1_000_000;
+    let trippedAt = -1;
+    for (let i = 0; i < 30; i += 1) {
+      now += 200; // fast steps: only the step-count window can fire, not the wall clock
+      const tool = tools[i % tools.length]!;
+      const isError = tool === 'browser_click';
+      const outcome = tracker.record({
+        toolName: tool,
+        isError,
+        // Distinct fingerprints every step: the streak guards can never accumulate here, so
+        // only the sliding window can catch the loop.
+        ...(isError
+          ? { errorText: `等待 10 秒未找到元素 [data-sl-ref="e${String(i)}"]` }
+          : { fingerprint: `${tool}#${String(i)}` }),
+        observation: {
+          url,
+          // The blocked page always shows the same handful of elements/entries.
+          snapshotElementCount: 3,
+          nowMs: now,
+        },
+      });
+      if (trippedAt < 0 && outcome.tripped) {
+        trippedAt = i + 1;
+        expect(outcome.kind).toBe('same_page_stall');
+      }
+    }
+    expect(trippedAt).toBeGreaterThan(0);
+    // One step opens the window, then W no-progress steps trip it.
+    expect(trippedAt).toBeLessThanOrEqual(WINDOW.stallWindowSteps + 1);
+  });
+
+  // P1#2 (a) 漏检: a page frozen on a login wall where the model alternates a snapshot (the
+  // element count never changes) with a scroll (scrollY never moves). The old code reset the
+  // OTHER dimension's baseline each time either one was seen, so the step counter never grew
+  // and it never tripped. The high-water marks now advance per-dimension, so it must trip.
+  it('trips on a blocked page that alternates snapshot (same element count) and scroll (same scrollY) (P1#2 漏检)', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    const url = 'https://www.douyin.com/user/blocked';
+    let now = 1_000_000;
+    let trippedAt = -1;
+    for (let i = 0; i < 40; i += 1) {
+      now += 200;
+      const isSnapshot = i % 2 === 0;
+      const outcome = tracker.record({
+        toolName: isSnapshot ? 'browser_snapshot' : 'browser_scroll',
+        isError: false,
+        // Distinct fingerprints every step: the streak guards can never accumulate here, so
+        // only the sliding window can catch the loop.
+        fingerprint: `${isSnapshot ? 'snap' : 'scroll'}#${String(i)}`,
+        observation: isSnapshot
+          ? { url, snapshotElementCount: 3, nowMs: now }
+          : { url, scrollY: 0, scrollHeight: 800, contentChanged: false, visibleSummary: 'blocked', nowMs: now },
+      });
+      if (trippedAt < 0 && outcome.tripped) {
+        trippedAt = i + 1;
+        expect(outcome.kind).toBe('same_page_stall');
+      }
+    }
+    expect(trippedAt).toBeGreaterThan(0);
+    // Step 1 opens the window and step 2 seeds the scroll baseline, then W fruitless steps trip.
+    expect(trippedAt).toBeLessThanOrEqual(WINDOW.stallWindowSteps + 2);
+  });
+
+  // P1#2 (b) 计数器拆分: a page with 120 interactive elements must not stop an extract that is
+  // growing (25 → 35 → 45 → …). With a shared counter the extract could never exceed the
+  // element count and would false-trip; with split counters it is clearly progress.
+  it('never trips when extract entries grow while the snapshot element count is a large constant (split counters)', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    const url = 'https://example.com/doc';
+    let now = 1_000_000;
+    let entries = 25;
+    let tripped = false;
+    for (let i = 0; i < 24; i += 1) {
+      now += 1000;
+      const isExtract = i % 2 === 1;
+      if (isExtract) entries += 10;
+      const outcome = tracker.record({
+        toolName: isExtract ? 'browser_extract' : 'browser_snapshot',
+        isError: false,
+        fingerprint: `step#${String(i)}`,
+        observation: isExtract
+          ? { url, extractEntryCount: entries, nowMs: now }
+          : { url, snapshotElementCount: 120, nowMs: now },
+      });
+      if (outcome.tripped) tripped = true;
+    }
+    expect(tripped).toBe(false);
+  });
+
+  // P1#2 (b) 误杀: a slow-reasoning model filling three same-page form fields (each turn ~20 s,
+  // no URL change, fill produces no content/scroll signal) must not be killed the moment the
+  // 45 s wall clock elapses. The time trigger now needs >= 5 no-progress steps.
+  it('does not trip a slow model filling three same-page form fields (P1#2 误杀)', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    const url = 'https://example.com/signup';
+    let now = 1_000_000;
+    tracker.record({
+      toolName: 'browser_snapshot',
+      isError: false,
+      fingerprint: 'open',
+      observation: { url, snapshotElementCount: 10, nowMs: now },
+    });
+    let tripped = false;
+    for (let i = 0; i < 3; i += 1) {
+      now += 20_000; // a slow model, ~20 s of thinking per field
+      const outcome = tracker.record({
+        toolName: 'browser_fill',
+        isError: false,
+        fingerprint: `fill#${String(i)}`,
+        observation: { url, nowMs: now }, // fill reports the URL only, no content/scroll signal
+      });
+      if (outcome.tripped) tripped = true;
+    }
+    expect(tripped).toBe(false);
+  });
+
+  // P1#2 (b) 人工暂停: a 2-minute human login wait must not be charged to the stall window. The
+  // harness calls reset() when the tool returns `resumed`; the control proves the wait would
+  // otherwise trip by wall clock once enough fruitless steps have accumulated.
+  it('a human-resume reset keeps the wait wall clock out of the stall window (P1#2 误杀)', () => {
+    const build = (resetOnResume: boolean) => {
+      const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 999 }); // only time can trip
+      const url = 'https://example.com/blocked';
+      let now = 1_000_000;
+      tracker.record({
+        toolName: 'browser_snapshot',
+        isError: false,
+        fingerprint: 'open',
+        observation: { url, snapshotElementCount: 10, nowMs: now },
+      });
+      // Four fruitless re-snapshots accumulate steps up to the time floor.
+      for (let i = 0; i < 4; i += 1) {
+        now += 1000;
+        tracker.record({
+          toolName: 'browser_snapshot',
+          isError: false,
+          fingerprint: `pre#${String(i)}`,
+          observation: { url, snapshotElementCount: 10, nowMs: now },
+        });
+      }
+      // The human logs in for two minutes; the harness resets when the tool returns `resumed`.
+      now += 120_000;
+      if (resetOnResume) tracker.reset();
+      // One more fruitless step after the resume.
+      now += 1000;
+      return tracker.record({
+        toolName: 'browser_snapshot',
+        isError: false,
+        fingerprint: 'post',
+        observation: { url, snapshotElementCount: 10, nowMs: now },
+      });
+    };
+    expect(build(true).tripped).toBe(false);
+    // Control: without the resume reset, the 2-minute wait plus the accumulated steps trips.
+    expect(build(false).tripped).toBe(true);
+  });
+
+  it('never trips on normal continuous pagination that keeps producing new items (20 and 50)', () => {
+    for (const total of [20, 50]) {
+      const tracker = new ProgressTracker(WINDOW);
+      let tripped = false;
+      let now = 1_000_000;
+      for (let i = 0; i < total; i += 1) {
+        now += 1000;
+        const outcome = tracker.record({
+          toolName: 'browser_scroll',
+          isError: false,
+          fingerprint: `scroll#${String(i)}`,
+          observation: {
+            url: 'https://example.com/list',
+            scrollY: i * 800,
+            scrollHeight: 4000 + i * 800,
+            contentChanged: true,
+            visibleSummary: `item-${String(i)}`,
+            nowMs: now,
+          },
+        });
+        if (outcome.tripped) tripped = true;
+      }
+      expect(tripped).toBe(false);
+    }
+  });
+
+  it('never trips a virtual list whose geometry is pinned but whose visible rows advance', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    let tripped = false;
+    let now = 1_000_000;
+    for (let i = 0; i < 25; i += 1) {
+      now += 500;
+      const outcome = tracker.record({
+        toolName: 'browser_scroll',
+        isError: false,
+        fingerprint: `vscroll#${String(i)}`,
+        observation: {
+          url: 'https://example.com/list',
+          scrollY: 800, // pinned container: geometry never grows
+          scrollHeight: 1200,
+          contentChanged: true,
+          visibleSummary: `virtual-row-${String(i)}`,
+          nowMs: now,
+        },
+      });
+      if (outcome.tripped) tripped = true;
+    }
+    expect(tripped).toBe(false);
+  });
+
+  it('trips on the wall-clock window when a few slow steps make no progress', () => {
+    // Steps are far apart in time (< W steps), so only the wall clock can trip.
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 999 });
+    const url = 'https://example.com/blocked';
+    let now = 1_000_000;
+    tracker.record({
+      toolName: 'browser_wait',
+      isError: false,
+      fingerprint: 'open',
+      observation: { url, nowMs: now },
+    });
+    let tripped = false;
+    for (let i = 0; i < 6; i += 1) {
+      now += WINDOW.stallWindowMs;
+      const outcome = tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `slow#${String(i)}`,
+        observation: { url, nowMs: now },
+      });
+      if (outcome.tripped) {
+        tripped = true;
+        expect(outcome.kind).toBe('same_page_stall');
+        break;
+      }
+    }
+    expect(tripped).toBe(true);
+  });
+
+  it('resets the window when the URL/domain changes (a real navigation is progress)', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    let now = 1_000_000;
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `a${String(i)}`,
+        observation: { url: 'https://a.example.com/x', nowMs: now },
+      });
+    }
+    const nav = tracker.record({
+      toolName: 'browser_goto',
+      isError: false,
+      fingerprint: 'nav',
+      observation: { url: 'https://b.example.com/y', nowMs: now },
+    });
+    expect(nav.tripped).toBe(false);
+    // After the navigation reset, three more no-progress steps still do not reach W.
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      const outcome = tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `b${String(i)}`,
+        observation: { url: 'https://b.example.com/y', nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+  });
+
+  it('treats a newly created artifact as progress and resets the window', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    let now = 1_000_000;
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `a${String(i)}`,
+        observation: { url: 'https://a.example.com/x', nowMs: now },
+      });
+    }
+    const write = tracker.record({
+      toolName: 'write_file',
+      isError: false,
+      fingerprint: 'out',
+      observation: { artifactCount: 1, nowMs: now },
+    });
+    expect(write.tripped).toBe(false);
+    // The window timer restarted with the artifact, so three more steps stay under W.
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      const outcome = tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `b${String(i)}`,
+        observation: { url: 'https://a.example.com/x', nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+  });
+
+  it('reset() clears the sliding window so a resumed step starts fresh', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    let now = 1_000_000;
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `a${String(i)}`,
+        observation: { url: 'https://a.example.com/x', nowMs: now },
+      });
+    }
+    tracker.reset();
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      const outcome = tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: `b${String(i)}`,
+        observation: { url: 'https://a.example.com/x', nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+  });
+
+  it('accumulates two click failures that used different selectors (Run #9 miss)', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, errRepeat: 2 });
+    const first = tracker.record({
+      toolName: 'browser_click',
+      isError: true,
+      errorText: '等待 10 秒未找到元素 [data-sl-ref="e1"]',
+    });
+    expect(first.tripped).toBe(false);
+    const second = tracker.record({
+      toolName: 'browser_click',
+      isError: true,
+      errorText: '等待 10 秒未找到元素 [data-sl-ref="e2"]',
+    });
+    expect(second.tripped).toBe(true);
+    expect(second.kind).toBe('error');
+    expect(second.streak).toBe(2);
+  });
+
+  // Compile-time touch so the exported observation type is exercised by a value.
+  it('exposes StepObservation as the result-state signal shape', () => {
+    const obs: StepObservation = { url: 'https://a.example.com', snapshotElementCount: 1, nowMs: 0 };
+    expect(obs.url).toBe('https://a.example.com');
   });
 });

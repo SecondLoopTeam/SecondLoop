@@ -427,6 +427,7 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
     '- Every step must declare at least one input port AND be connected from an upstream artifact into that input port. A step with `inputs: []` and no incoming edge is an orphan the validator rejects.',
     '- A skill whose palette entry shows `in=[]` declares no input ports of its own. If you place such a skill in the pipeline you MUST add an input port to that step (dataType matching the upstream artifact) and connect an upstream artifact into it — do not leave `inputs: []`.',
     '- Wire each link as: entry artifact → step (artifact→step, slot = the step input port) → output artifact (step→artifact, slot = the step output port).',
+    '- Browser steps: do NOT write a "no login" / "must not log in" prohibition into a step\'s `scope` or `objective` unless the operator explicitly demands it. At runtime a login wall pauses the step for a human to log in and then continues; baking in that prohibition only deadlocks the step at the wall. A `scope` that only lists allowed domains is fine.',
     '',
     'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
     renderGraphMutationExample(),

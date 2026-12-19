@@ -9,6 +9,7 @@ import {
   type Page,
 } from 'playwright-core';
 import type {
+  AuthWallKind,
   BrowserActionResult,
   BrowserExtractParams,
   BrowserLiveViewTicket,
@@ -441,6 +442,515 @@ export function scrollAtBottomInPage(selector: string | null): {
   return { scrollHeight, atBottom: Math.abs(scrollY + innerHeight - scrollHeight) < 4 };
 }
 
+/**
+ * One deterministic auth-wall verdict: which kind of challenge, the concrete cues that fired,
+ * and whether a strong in-container close control exists (so the gateway may dismiss it once).
+ */
+export interface AuthWallDetection {
+  kind: AuthWallKind;
+  signals: string[];
+  closable: boolean;
+}
+
+/**
+ * Deterministic auth-wall detector (Issue #25 Cap2).
+ *
+ * Top-level and exportable so Playwright can serialize it into the page *and* unit tests can
+ * call it against a DOM directly (the same pattern as `readScrollStateInPage`). It reads only
+ * URL/DOM signals — never the model, never a screenshot — so the same page always yields the
+ * same verdict.
+ *
+ * Precedence is captcha → slider → login modal → QR → login wall. A login overlay that carries a
+ * strong close control (including a QR-code login popup) is a closable `login_modal` so the
+ * gateway may try to dismiss it once; only a genuine, non-dismissable scan-to-login challenge is
+ * reported as `qr`. Every challenge cue is fenced to a real overlay or a short blocked page, so a
+ * footer "关注公众号 / 下载 App 二维码" on a readable article never fires. A readable page that
+ * merely carries a `登录` link in its navigation returns `null`.
+ */
+export function detectAuthWall(url: string): AuthWallDetection | null {
+  const g = globalThis as unknown as { document?: any };
+  const doc = g.document;
+  if (doc === null || doc === undefined || doc.body === null || doc.body === undefined) {
+    return null;
+  }
+  const win = doc.defaultView ?? g;
+  const qsa = (root: any, selector: string): any[] => {
+    try {
+      const found = root.querySelectorAll(selector);
+      return found === null || found === undefined ? [] : Array.from(found as ArrayLike<any>);
+    } catch {
+      return [];
+    }
+  };
+  const styleOf = (element: any): any => {
+    try {
+      return win.getComputedStyle(element);
+    } catch {
+      return null;
+    }
+  };
+  const textOf = (node: any): string =>
+    String((node && (node.innerText ?? node.textContent)) ?? '');
+  // happy-dom/jsdom give every node a 0×0 rect (there is no layout engine), so a rect-size test
+  // is only meaningful when the document itself was laid out. In a real browser `body` has a
+  // positive box; in a fixture it is 0 and the style/ancestor checks carry the verdict.
+  const layoutAvailable = (): boolean => {
+    try {
+      const bodyRect = doc.body.getBoundingClientRect?.();
+      if (
+        bodyRect !== undefined &&
+        bodyRect !== null &&
+        (bodyRect.height > 0 || bodyRect.width > 0)
+      ) {
+        return true;
+      }
+      const rootRect = doc.documentElement?.getBoundingClientRect?.();
+      return (
+        rootRect !== undefined &&
+        rootRect !== null &&
+        (rootRect.height > 0 || rootRect.width > 0)
+      );
+    } catch {
+      return false;
+    }
+  };
+  const hasLayout = layoutAvailable();
+  // Visible only if the node and every ancestor is rendered (no `display:none` up the tree), is
+  // not `visibility:hidden` / `opacity:0` / `aria-hidden`, and — when layout is measurable — has
+  // a non-zero box. This drops a hidden wrapper's contents and invisible 0×0 v3 badges.
+  const isVisible = (element: any): boolean => {
+    if (element === null || element === undefined) return false;
+    let node = element;
+    while (node !== null && node !== undefined && node.nodeType === 1) {
+      if (node.hidden === true) return false;
+      try {
+        if (node.getAttribute?.('aria-hidden') === 'true') return false;
+      } catch {
+        // A node that throws on attribute access simply contributes no cue.
+      }
+      const style = styleOf(node);
+      if (style !== null && style !== undefined) {
+        if (style.display === 'none') return false;
+        if (style.visibility === 'hidden') return false;
+        if (style.opacity === '0') return false;
+      }
+      if (node === doc.body || node === doc.documentElement) break;
+      node = node.parentElement;
+    }
+    if (hasLayout) {
+      try {
+        const rect = element.getBoundingClientRect();
+        if (rect === null || rect === undefined || rect.width <= 0 || rect.height <= 0) {
+          return false;
+        }
+      } catch {
+        // Fall back to the style/ancestor verdict.
+      }
+    }
+    return true;
+  };
+  const haystackOf = (element: any): string => {
+    const parts: string[] = [];
+    try {
+      const cls = element.className;
+      if (typeof cls === 'string') parts.push(cls);
+      parts.push(String(element.id ?? ''));
+      parts.push(String(element.getAttribute?.('aria-label') ?? ''));
+      parts.push(String(element.getAttribute?.('title') ?? ''));
+      parts.push(String(element.getAttribute?.('alt') ?? ''));
+      parts.push(String(element.getAttribute?.('src') ?? ''));
+      parts.push(String(element.getAttribute?.('name') ?? ''));
+      parts.push(String(element.getAttribute?.('placeholder') ?? ''));
+      parts.push(String(element.getAttribute?.('data-testid') ?? ''));
+    } catch {
+      // A hostile node that throws on attribute access simply contributes no cue.
+    }
+    return parts.join(' ').toLowerCase();
+  };
+  const strongCloseIn = (container: any): boolean => {
+    const controls = qsa(
+      container,
+      'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',
+    );
+    for (const element of controls) {
+      if (!isVisible(element)) continue;
+      const aria = String(element.getAttribute?.('aria-label') ?? '').toLowerCase();
+      const title = String(element.getAttribute?.('title') ?? '').toLowerCase();
+      const label = textOf(element).trim();
+      const cls = typeof element.className === 'string' ? element.className.toLowerCase() : '';
+      if (/关闭|close|dismiss/.test(aria) || /关闭|close/.test(title)) return true;
+      if (label === '×' || label === '✕' || label === '✖' || label === '关闭') return true;
+      if (label.toLowerCase() === 'close') return true;
+      if (/(^|[-_ ])close([-_ ]|$)|close-?(?:btn|button|icon)/.test(cls)) return true;
+    }
+    return false;
+  };
+  // A QR/close control only counts as a login challenge when it sits inside a login container
+  // (overlay / login dialog / a form with a password field). Starting at `parentElement` keeps a
+  // footer widget's own `qrcode` class from qualifying itself.
+  const LOGIN_CONTAINER_SELECTOR =
+    '[role="dialog"], dialog, [class*="modal"], [class*="dialog"], [class*="login"], [class*="signin"], [class*="passport"], [class*="overlay"], [class*="mask"], [class*="popup"]';
+  const isInsideLoginContainer = (element: any): boolean => {
+    let node = element?.parentElement ?? null;
+    while (node !== null && node !== undefined && node.nodeType === 1) {
+      if (node.tagName === 'FORM' && qsa(node, 'input[type="password"]').length > 0) {
+        return true;
+      }
+      try {
+        if (typeof node.matches === 'function' && node.matches(LOGIN_CONTAINER_SELECTOR)) return true;
+      } catch {
+        // An engine that rejects the selector simply contributes no match.
+      }
+      if (node === doc.body) break;
+      node = node.parentElement;
+    }
+    return false;
+  };
+
+  const signals: string[] = [];
+  const bodyRaw = textOf(doc.body) || '';
+  const bodyText = bodyRaw.toLowerCase();
+  const bodyShort = bodyRaw.trim().length < 400;
+  const loginWord = /登录|登陆|sign\s?in|log\s?in|密码/.test(bodyText);
+  const hasQrCopy = /扫码|二维码|qr\s?code/.test(bodyText);
+  const urlText = String(url ?? '').toLowerCase();
+
+  // 1) CAPTCHA challenge: a *visible, sized* verification frame/widget, or an explicit
+  //    human-check sentence on a short blocked page. A bare `/captcha/i` (a footer disclaimer,
+  //    a technical doc, this very issue page) must never fire.
+  const captchaFrame = qsa(doc, 'iframe').some((frame) => {
+    const src = String(frame.getAttribute?.('src') ?? '').toLowerCase();
+    if (!/geetest|captcha|recaptcha|hcaptcha|turnstile|challenges\.cloudflare/.test(src)) return false;
+    return isVisible(frame);
+  });
+  const captchaWidget = qsa(doc, '[class],[id],[data-testid]').some((element) => {
+    if (!isVisible(element)) return false;
+    return /captcha|geetest|verify-?(?:code|box)|nc_container|nc-container|人机验证|验证码/.test(
+      haystackOf(element),
+    );
+  });
+  const captchaPhrase =
+    /请完成.{0,8}验证|安全验证|人机验证|点击按钮进行验证|verify you are human|are you a robot|please (?:complete|verify)[^\n]{0,30}(?:captcha|verification)|confirm you are (?:a )?human/i;
+  const captchaText = captchaPhrase.test(bodyText) && (bodyShort || captchaFrame || captchaWidget);
+  if (captchaFrame || captchaWidget || captchaText) {
+    if (captchaFrame) signals.push('captcha:iframe');
+    if (captchaWidget) signals.push('captcha:widget');
+    if (captchaText) signals.push('captcha:text');
+    return { kind: 'captcha', signals, closable: false };
+  }
+
+  // 2) Drag-to-verify slider / puzzle.
+  const sliderWidget = qsa(doc, '[class],[id],[data-testid]').some((element) => {
+    if (!isVisible(element)) return false;
+    return /slide-?verify|slider-?verify|verify-?slider|nc_iconfont|nc-container|drag-?verify|拼图|滑块/.test(
+      haystackOf(element),
+    );
+  });
+  const sliderText = /拖动滑块|滑动验证|按住滑块|拖动滑块完成拼图|slide to verify/i.test(bodyText);
+  if (sliderWidget || sliderText) {
+    if (sliderWidget) signals.push('slider:widget');
+    if (sliderText) signals.push('slider:text');
+    return { kind: 'slider', signals, closable: false };
+  }
+
+  // 3) In-site login modal / overlay: a dialog/fixed high-z container with login content. A QR
+  //    login popup with a strong close control lands here as a closable `login_modal`, so the
+  //    gateway's one-close-then-pause path is used instead of an unclosable `qr` verdict.
+  const dialogCandidates = qsa(
+    doc,
+    '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
+  );
+  for (const container of dialogCandidates) {
+    if (!isVisible(container)) continue;
+    const containerText = (textOf(container) || '').toLowerCase();
+    const hasLoginWordInContainer = /登录|登陆|sign\s?in|log\s?in|密码|扫码/.test(containerText);
+    const hasPasswordInput =
+      qsa(container, 'input[type="password"]').length > 0 ||
+      qsa(container, 'input[name*="password"]').length > 0;
+    const hasQrInContainer = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
+      (element) => {
+        if (!isVisible(element)) return false;
+        return /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/.test(haystackOf(element));
+      },
+    );
+    const role = String(container.getAttribute?.('role') ?? '');
+    const tagName = String(container.tagName ?? '').toLowerCase();
+    const style = styleOf(container);
+    const zIndex = Number.parseInt(String(style?.zIndex ?? '0'), 10) || 0;
+    const positioned = style !== null && (style.position === 'fixed' || style.position === 'absolute');
+    const looksDialog = role === 'dialog' || tagName === 'dialog';
+    const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
+    const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
+    // Only a real overlay (or one carrying a password field) counts as a modal; a bare
+    // navigation `登录` link with a `login` class must never be mistaken for one.
+    const isLoginModal = (hasPasswordInput && isOverlay) || (isOverlay && hasLoginWordInContainer);
+    if (!isLoginModal) continue;
+    const closable = strongCloseIn(container);
+    // A pure QR challenge (no password field) with no close control is a forced scan-to-login
+    // wall, not a dismissable modal; let the QR rule classify it.
+    if (!hasPasswordInput && hasQrInContainer && !closable) continue;
+    signals.push('login-modal');
+    if (hasPasswordInput) signals.push('password-input');
+    if (hasQrInContainer) signals.push('qr-in-modal');
+    if (looksDialog) signals.push('dialog');
+    if (positioned && zIndex >= 50) signals.push('high-z-overlay');
+    if (closable) signals.push('close-control');
+    return { kind: 'login_modal', signals, closable };
+  }
+
+  // 4) Scan-to-login QR challenge — only inside a login container, or on a short blocked page
+  //    whose copy is login/QR. A footer app-download QR on a readable article never reaches this.
+  const qrPattern = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
+  const qrWidget = qsa(doc, 'canvas, svg, img, [class], [id], [data-testid]').some((element) => {
+    if (!isVisible(element)) return false;
+    if (!qrPattern.test(haystackOf(element))) return false;
+    return isInsideLoginContainer(element) || (bodyShort && hasQrCopy && loginWord);
+  });
+  const qrPhrase =
+    /扫码登录|扫码.{0,4}登录|扫描二维码.{0,8}登录|请使用.{0,10}扫.{0,6}登录|扫一扫登录|scan\s?(?:the\s?)?qr.{0,12}(?:to\s?(?:log|sign)\s?in|登录)/i;
+  const qrText = qrPhrase.test(bodyText) && bodyShort && loginWord;
+  if (qrWidget || qrText) {
+    if (qrWidget) signals.push('qr:widget');
+    if (qrText) signals.push('qr:text');
+    return { kind: 'qr', signals, closable: false };
+  }
+
+  // 5) Full-page login wall: a visible password form, or a login-looking URL on a short blocked
+  //    page that also shows a visible form/button. URL + a nav login button on a readable docs
+  //    page is deliberately NOT a wall.
+  const passwordInputs = qsa(doc, 'input[type="password"]').filter(isVisible);
+  const loginButton = qsa(doc, 'button, input[type="submit"], [role="button"]').some((element) => {
+    if (!isVisible(element)) return false;
+    const label = `${textOf(element)} ${String(element.value ?? '')} ${haystackOf(element)}`.toLowerCase();
+    return /登录|登陆|sign\s?in|log\s?in/.test(label);
+  });
+  const looksLoginUrl =
+    /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|captcha|challenge)(?:[/?#&=._-]|$)/.test(
+      urlText,
+    );
+  const hasPasswordField = passwordInputs.length > 0;
+  const wallByForm = hasPasswordField && loginWord && bodyShort;
+  const wallByUrlForm = looksLoginUrl && hasPasswordField;
+  const wallByUrlShort = looksLoginUrl && loginButton && bodyShort;
+  if (wallByForm || wallByUrlForm || wallByUrlShort) {
+    if (looksLoginUrl) signals.push('url:login');
+    if (hasPasswordField) signals.push('password-input');
+    if (loginButton) signals.push('login-button');
+    if (loginWord) signals.push('login-text');
+    return { kind: 'login_wall', signals, closable: false };
+  }
+
+  return null;
+}
+
+/**
+ * Cross-origin login-wall fallback (Issue #25 P1 #3).
+ *
+ * `buildSnapshot` already collects iframe `url`/`title`/`text` through Playwright `page.frames()`
+ * (cross-origin included), but `detectAuthWall` only runs in the main frame. When the main frame
+ * yields no verdict, an auth-looking iframe (OAuth/SSO/passport) that itself carries login copy
+ * still counts as a `login_wall`, so the gateway parks for a human instead of letting the model
+ * loop on an unreadable frame. Pure DOM/string logic, so it unit-tests without a browser.
+ */
+export interface AuthWallFrameSignal {
+  url?: string;
+  title?: string;
+  text?: string;
+}
+
+export function detectAuthWallInFrames(
+  frames: readonly AuthWallFrameSignal[] | undefined,
+): AuthWallDetection | null {
+  if (frames === undefined || frames.length === 0) return null;
+  const authUrl =
+    /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|account)(?:[/?#&=._-]|$)/i;
+  const loginCopy =
+    /登录|登陆|sign\s?in|log\s?in|password|密码|continue with|verify your identity|authentication required/i;
+  for (const frame of frames) {
+    const frameUrl = String(frame.url ?? '');
+    const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
+    if (authUrl.test(frameUrl) && loginCopy.test(frameText)) {
+      return { kind: 'login_wall', signals: ['frame:auth', 'frame:login-text'], closable: false };
+    }
+  }
+  return null;
+}
+
+/**
+ * The browser-context half of the single deterministic dismiss attempt (Issue #25 Cap2).
+ *
+ * Top-level and exportable for the same reason as `detectAuthWall`: Playwright serializes it
+ * into the page and unit tests run it against a DOM. It scans only real login overlays (the same
+ * `isOverlay` judgement `detectAuthWall` uses, so it never clicks a nav login/close button), and
+ * for each strong close control climbs to the nearest `button`/`a`/`[role=button]` or dispatches
+ * a synthetic bubbling click — an SVG icon has no `.click()`. A candidate that cannot be clicked
+ * is skipped (`continue`) rather than aborting the whole pass.
+ */
+export function dismissAuthWallInPage(): boolean {
+  const g = globalThis as unknown as { document?: any };
+  const doc = g.document;
+  if (doc === null || doc === undefined) return false;
+  const win = doc.defaultView ?? g;
+  const qsa = (root: any, selector: string): any[] => {
+    try {
+      const found = root.querySelectorAll(selector);
+      return found === null || found === undefined ? [] : Array.from(found as ArrayLike<any>);
+    } catch {
+      return [];
+    }
+  };
+  const styleOf = (element: any): any => {
+    try {
+      return win.getComputedStyle(element);
+    } catch {
+      return null;
+    }
+  };
+  const textOf = (node: any): string =>
+    String((node && (node.innerText ?? node.textContent)) ?? '');
+  const layoutAvailable = (): boolean => {
+    try {
+      const bodyRect = doc.body.getBoundingClientRect?.();
+      if (
+        bodyRect !== undefined &&
+        bodyRect !== null &&
+        (bodyRect.height > 0 || bodyRect.width > 0)
+      ) {
+        return true;
+      }
+      const rootRect = doc.documentElement?.getBoundingClientRect?.();
+      return (
+        rootRect !== undefined &&
+        rootRect !== null &&
+        (rootRect.height > 0 || rootRect.width > 0)
+      );
+    } catch {
+      return false;
+    }
+  };
+  const hasLayout = layoutAvailable();
+  const isVisible = (element: any): boolean => {
+    if (element === null || element === undefined) return false;
+    let node = element;
+    while (node !== null && node !== undefined && node.nodeType === 1) {
+      if (node.hidden === true) return false;
+      try {
+        if (node.getAttribute?.('aria-hidden') === 'true') return false;
+      } catch {
+        // Ignore attribute-access failures.
+      }
+      const style = styleOf(node);
+      if (style !== null && style !== undefined) {
+        if (style.display === 'none') return false;
+        if (style.visibility === 'hidden') return false;
+        if (style.opacity === '0') return false;
+      }
+      if (node === doc.body || node === doc.documentElement) break;
+      node = node.parentElement;
+    }
+    if (hasLayout) {
+      try {
+        const rect = element.getBoundingClientRect();
+        if (rect === null || rect === undefined || rect.width <= 0 || rect.height <= 0) {
+          return false;
+        }
+      } catch {
+        // Fall back to the style/ancestor verdict.
+      }
+    }
+    return true;
+  };
+  const haystackOf = (element: any): string => {
+    const parts: string[] = [];
+    try {
+      const cls = element.className;
+      if (typeof cls === 'string') parts.push(cls);
+      parts.push(String(element.id ?? ''));
+      parts.push(String(element.getAttribute?.('aria-label') ?? ''));
+      parts.push(String(element.getAttribute?.('title') ?? ''));
+    } catch {
+      // Ignore attribute-access failures.
+    }
+    return parts.join(' ').toLowerCase();
+  };
+  const containers = qsa(
+    doc,
+    '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
+  );
+  for (const container of containers) {
+    if (!isVisible(container)) continue;
+    const containerText = (textOf(container) || '').toLowerCase();
+    const hasLogin =
+      /登录|登陆|sign\s?in|log\s?in|密码|扫码/.test(containerText) ||
+      qsa(container, 'input[type="password"]').length > 0;
+    if (!hasLogin) continue;
+    // Reuse the detector's overlay judgement so a header/nav `close` control is never clicked.
+    const role = String(container.getAttribute?.('role') ?? '');
+    const tagName = String(container.tagName ?? '').toLowerCase();
+    const style = styleOf(container);
+    const zIndex = Number.parseInt(String(style?.zIndex ?? '0'), 10) || 0;
+    const positioned = style !== null && (style.position === 'fixed' || style.position === 'absolute');
+    const looksDialog = role === 'dialog' || tagName === 'dialog';
+    const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
+    const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
+    if (!isOverlay) continue;
+    const controls = qsa(
+      container,
+      'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',
+    );
+    for (const element of controls) {
+      if (!isVisible(element)) continue;
+      const aria = String(element.getAttribute?.('aria-label') ?? '').toLowerCase();
+      const title = String(element.getAttribute?.('title') ?? '').toLowerCase();
+      const label = textOf(element).trim();
+      const cls = typeof element.className === 'string' ? element.className.toLowerCase() : '';
+      const strong =
+        /关闭|close|dismiss/.test(aria) ||
+        /关闭|close/.test(title) ||
+        label === '×' ||
+        label === '✕' ||
+        label === '✖' ||
+        label === '关闭' ||
+        label.toLowerCase() === 'close' ||
+        /(^|[-_ ])close([-_ ]|$)|close-?(?:btn|button|icon)/.test(cls);
+      if (!strong) continue;
+      // Climb to a real clickable ancestor: an `<svg class="icon-close">` has no `.click()`.
+      let target = element;
+      let node = element;
+      while (node !== null && node !== undefined && node.nodeType === 1) {
+        const nodeTag = String(node.tagName ?? '').toLowerCase();
+        const nodeRole = String(node.getAttribute?.('role') ?? '').toLowerCase();
+        if (nodeTag === 'button' || nodeTag === 'a' || nodeRole === 'button') {
+          target = node;
+          break;
+        }
+        node = node.parentElement;
+      }
+      try {
+        if (typeof target.click === 'function') {
+          target.click();
+          return true;
+        }
+      } catch {
+        // Fall through to the synthetic event below.
+      }
+      try {
+        const MouseCtor =
+          win.MouseEvent ?? (globalThis as unknown as { MouseEvent?: any }).MouseEvent;
+        if (typeof target.dispatchEvent === 'function' && typeof MouseCtor === 'function') {
+          target.dispatchEvent(new MouseCtor('click', { bubbles: true, cancelable: true }));
+          return true;
+        }
+      } catch {
+        // A hostile/immutable node: try the next candidate instead of aborting the whole pass.
+      }
+      // This candidate could not be clicked; keep scanning rather than giving up.
+      continue;
+    }
+  }
+  return false;
+}
+
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /** Trusted-layer escape hatch: the live Playwright page for a session (Live View / tests). */
   pageFor(sessionId: string): Promise<Page | null>;
@@ -522,6 +1032,14 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     target: { ref?: string; selector?: string },
   ): Promise<BrowserTargetDescription>;
   currentUrl(sessionId: string): Promise<string>;
+  /**
+   * One deterministic attempt to dismiss a detected login modal/overlay (Issue #25 Cap2).
+   *
+   * Returns true only when a strong close control inside a visible login overlay was clicked;
+   * the gateway then re-snapshots to confirm. Returns false when nothing was clicked, so the
+   * gateway pauses for human login instead of looping.
+   */
+  dismissAuthWall(sessionId: string): Promise<boolean>;
   /**
    * Export the session's 4/4 state scoped to one site.
    *
@@ -2181,6 +2699,23 @@ export function createSelfhostBrowserProvider(
       if (shot !== null) screenshotBase64 = shot.base64;
     }
 
+    // Issue #25 Cap2: attach the deterministic auth-wall verdict. Runs in-page (real DOM) via
+    // the exported detector; a page mid-navigation that refuses the evaluate simply yields no
+    // verdict rather than failing the whole snapshot.
+    let authWall: BrowserPageSnapshot['authWall'];
+    try {
+      const detected = (await page.evaluate(detectAuthWall, data.url)) as AuthWallDetection | null;
+      if (detected !== null && detected !== undefined) authWall = detected;
+    } catch {
+      // Deterministic detection is best-effort.
+    }
+    // Cross-origin fallback (Issue #25 P1 #3): when the main frame has no verdict, a login
+    // iframe we already read via `page.frames()` may still carry the wall.
+    if (authWall === undefined) {
+      const frameWall = detectAuthWallInFrames(frames);
+      if (frameWall !== null) authWall = frameWall;
+    }
+
     const tabs = await listTabs(record);
     const bodyText = String(data.bodyText ?? '');
     return {
@@ -2195,6 +2730,7 @@ export function createSelfhostBrowserProvider(
       ...(data.cards === undefined ? {} : { cards: data.cards }),
       ...(axSummary === undefined ? {} : { axSummary }),
       ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
+      ...(authWall === undefined ? {} : { authWall }),
     };
   }
 
@@ -2389,6 +2925,14 @@ export function createSelfhostBrowserProvider(
       snapshotOptions?: { includeScreenshot?: boolean; mode?: 'text' | 'structured' },
     ): Promise<SelfhostBrowserSnapshot> {
       return buildSnapshot(require(sessionId), snapshotOptions);
+    },
+
+    async dismissAuthWall(sessionId: string): Promise<boolean> {
+      const record = require(sessionId);
+      touch(record);
+      const clicked = await record.page.evaluate(dismissAuthWallInPage).catch(() => false);
+      touch(record);
+      return clicked === true;
     },
 
     async click(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult> {

@@ -274,6 +274,12 @@ export type CanvasStreamEventKind =
    * carried on the event envelope.
    */
   | 'browser_session_started'
+  /**
+   * The runtime switched a job from multimodal to text-only because the model rejected an
+   * image (Issue #25 Cap1). Payload convention: `{ reason }` (a plain Chinese explanation).
+   * The node's execution record renders it so a real downgrade is never silent.
+   */
+  | 'vision_downgraded'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'

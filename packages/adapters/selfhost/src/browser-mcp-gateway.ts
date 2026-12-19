@@ -13,6 +13,7 @@ import type {
   OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
   SerializedBrowserState,
+  AuthWallKind,
 } from '@secondloop/core';
 import {
   BROWSER_SCREENSHOT_MIME,
@@ -355,6 +356,8 @@ interface GatewayProviderExtras {
     target: { ref?: string; selector?: string },
   ): Promise<BrowserTargetDescription>;
   currentUrl(sessionId: string): Promise<string>;
+  /** One deterministic dismiss attempt for a detected login modal (Issue #25 Cap2). */
+  dismissAuthWall(sessionId: string): Promise<boolean>;
   /** Record user activity so the provider does not reap an attended session (touch). */
   noteUserActivity?(sessionId: string): void;
   injectState(
@@ -659,11 +662,6 @@ const NAV_URL_TOOLS = new Set([
  */
 function toolEventDetail(name: string, args: Record<string, unknown>): string {
   const clean = (value: string): string => redact(value).replace(/\s+/gu, ' ').trim();
-  const target = (): string | undefined => {
-    const ref = asString(args.ref);
-    if (ref !== undefined) return ref;
-    return asString(args.selector);
-  };
   switch (name) {
     case 'browser_goto': {
       const url = asString(args.url);
@@ -680,14 +678,11 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
     }
     case 'browser_snapshot':
       return '读取页面快照';
-    case 'browser_click': {
-      const where = target();
-      return where === undefined ? '' : clean(`点击元素 ${where}`);
-    }
-    case 'browser_fill': {
-      const where = target();
-      return where === undefined ? '' : clean(`填写 ${where}`);
-    }
+    case 'browser_click':
+      // Never echo the raw CSS selector / internal ref into the operator-facing detail (P1 #5).
+      return '点击页面元素';
+    case 'browser_fill':
+      return '填写页面输入框';
     case 'browser_extract': {
       const mode = asString(args.mode);
       const labels: Record<string, string> = {
@@ -726,14 +721,10 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
       return '后退到上一页';
     case 'browser_forward':
       return '前进到下一页';
-    case 'browser_hover': {
-      const where = target();
-      return where === undefined ? '' : clean(`悬停元素 ${where}`);
-    }
-    case 'browser_select': {
-      const where = target();
-      return where === undefined ? '选择下拉选项' : clean(`选择下拉选项 ${where}`);
-    }
+    case 'browser_hover':
+      return '悬停页面元素';
+    case 'browser_select':
+      return '选择下拉选项';
     case 'browser_tabs':
       return '查看标签页';
     case 'browser_switch_tab': {
@@ -863,6 +854,38 @@ function withOperatorResumeNote(result: Record<string, unknown>): Record<string,
   };
 }
 
+/**
+ * Structured next-step guidance returned to the model whenever a browser tool fails or a
+ * deterministic auth wall pauses the run (Issue #25 Cap2). It tells the model exactly what to
+ * do next instead of letting it guess-close overlays or re-goto the same URL in a circle.
+ */
+const AUTH_WALL_NEXT_STEP =
+  '页面元素可能已因等待人工处理而变化：请重新调用 browser_snapshot 获取最新的元素引用（ref）后再继续；若页面是登录遮罩/验证码/扫码/滑块，网关已请求人工登录，请勿继续尝试自动关闭或更换链接绕圈。';
+
+const AUTH_WALL_KIND_ZH: Record<AuthWallKind, string> = {
+  login_wall: '登录墙',
+  login_modal: '登录浮层',
+  captcha: '验证码/人机验证',
+  qr: '扫码登录',
+  slider: '滑动验证码',
+};
+
+function authWallReasonZh(kind: AuthWallKind): string {
+  return `页面出现${AUTH_WALL_KIND_ZH[kind]}，需要人工登录或完成验证后继续`;
+}
+
+function authWallHintZh(kind: AuthWallKind): string {
+  const action =
+    kind === 'qr'
+      ? '请使用手机扫码并在手机上确认登录'
+      : kind === 'slider'
+        ? '请按住滑块拖到最右完成验证'
+        : kind === 'captcha'
+          ? '请按页面提示完成验证码/人机验证'
+          : '请输入账号密码完成登录';
+  return `检测到${AUTH_WALL_KIND_ZH[kind]}。${action}，完成后在实时画面点击“我已完成登录，继续运行”。`;
+}
+
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
   const provider = options.provider;
   const extras = provider as unknown as Partial<GatewayProviderExtras>;
@@ -883,6 +906,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   const nowFn = options.now ?? (() => Date.now());
   const setTimerFn = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimerFn = options.clearTimer ?? ((timer) => clearTimeout(timer));
+  // A dismissed SPA login modal often runs a 150–300ms exit animation; re-snapshot only after a
+  // short settle so an in-flight unmount is not mistaken for a still-blocked page (Issue #25 P1 #3).
+  const AUTH_WALL_DISMISS_SETTLE_MS = 280;
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
@@ -1019,6 +1045,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       { type: 'text', text: typeof safe === 'string' ? safe : JSON.stringify(safe) },
       ...images,
     ];
+    // Issue #25 Cap2: a failed browser tool leaves the model with stale refs or an unresolved
+    // wall. Append the structured next step (re-snapshot / the wall was escalated) so it does
+    // not blindly retry a dead ref or fight a login overlay on its own.
+    if (isError) content.push({ type: 'text', text: AUTH_WALL_NEXT_STEP });
     return {
       content,
       ...(isError ? { isError: true } : {}),
@@ -1605,6 +1635,97 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     };
   }
 
+  type AuthWallFlow =
+    | { kind: 'none' }
+    | { kind: 'cleared'; snapshot: SelfhostBrowserSnapshot }
+    | { kind: 'paused'; result: Record<string, unknown> };
+
+  /** Take a fresh snapshot only to re-check the auth wall; never fails the navigation. */
+  async function snapshotForAuthWall(
+    session: GatewaySession,
+  ): Promise<SelfhostBrowserSnapshot | null> {
+    try {
+      return extras.snapshot !== undefined
+        ? await extras.snapshot.call(provider, session.sessionId, { includeScreenshot: false })
+        : await provider.snapshot(session.sessionId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The deterministic login-wall flow (Issue #25 Cap2).
+   *
+   * A detected wall that is `closable` gets exactly one strong close attempt and a re-snapshot;
+   * if it is still there (or was never closable — forced login / captcha / slider / QR) the tool
+   * immediately parks on a `browser_login` checkpoint for a human, instead of letting the model
+   * blindly re-close or bounce between links.
+   */
+  async function resolveAuthWallFlow(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    snapshot: SelfhostBrowserSnapshot | null,
+  ): Promise<AuthWallFlow> {
+    if (snapshot === null || snapshot.authWall === undefined) return { kind: 'none' };
+    let current = snapshot;
+    let authWall: SelfhostBrowserSnapshot['authWall'] = snapshot.authWall;
+
+    if (authWall.closable && typeof extras.dismissAuthWall === 'function') {
+      const dismissed = await extras.dismissAuthWall
+        .call(provider, session.sessionId)
+        .catch(() => false);
+      if (dismissed === true) {
+        await new Promise<void>((resolve) => setTimerFn(() => resolve(), AUTH_WALL_DISMISS_SETTLE_MS));
+        const after = await snapshotForAuthWall(session);
+        if (after !== null) {
+          current = after;
+          authWall = after.authWall;
+        }
+        if (authWall === undefined) {
+          return { kind: 'cleared', snapshot: current };
+        }
+      }
+    }
+
+    const kind = authWall.kind;
+    const signals = authWall.signals;
+    const closable = authWall.closable;
+    const currentUrl = current.url;
+    const siteDomain = domainFromUrl(currentUrl);
+    const profileKey = explicitProfileKey(claims);
+    const result = await awaitInterruption({
+      session,
+      timeoutOutcome: 'suspended_for_later',
+      timeoutMessage: '等待人工登录超时，浏览器会话已释放，可稍后继续。',
+      releaseReason: 'login_wall_timeout',
+      suspendOnTimeout: true,
+      build: (checkpointId): BrowserLoginCheckpoint => ({
+        checkpointKind: 'browser_login',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...(profileKey === undefined ? {} : { profileKey }),
+        reason: authWallReasonZh(kind),
+        ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
+        ...(siteDomain === undefined ? {} : { siteDomain }),
+        hint: authWallHintZh(kind),
+      }),
+    });
+    return {
+      kind: 'paused',
+      result: toolResult({
+        status: result.outcome,
+        authWall: { kind, signals, closable },
+        ...(currentUrl === undefined || currentUrl === '' ? {} : { url: currentUrl }),
+        ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
+        message: result.message,
+        nextStep: AUTH_WALL_NEXT_STEP,
+      }),
+    };
+  }
+
   async function runTool(
     name: string,
     args: Record<string, unknown>,
@@ -1662,6 +1783,14 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             ? waitUntil
             : undefined,
         );
+        // Issue #25 Cap2: a goto can land straight on a login wall / modal / captcha / QR /
+        // slider. Detect it deterministically, try one close, else pause for a human login.
+        const gotoWallFlow = await resolveAuthWallFlow(
+          session,
+          claims,
+          await snapshotForAuthWall(session),
+        );
+        if (gotoWallFlow.kind === 'paused') return gotoWallFlow.result;
         return toolResult(result);
       }
       case 'browser_snapshot': {
@@ -1675,7 +1804,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             : await provider.snapshot(session.sessionId, {
                 includeScreenshot: snapshotOptions.includeScreenshot,
               });
-        const { screenshotBase64, ...rest } = snapshot as SelfhostBrowserSnapshot;
+        const wallFlow = await resolveAuthWallFlow(session, claims, snapshot);
+        if (wallFlow.kind === 'paused') return wallFlow.result;
+        const effective =
+          wallFlow.kind === 'cleared'
+            ? (wallFlow.snapshot as SelfhostBrowserSnapshot)
+            : (snapshot as SelfhostBrowserSnapshot);
+        const { screenshotBase64, ...rest } = effective;
         if (typeof screenshotBase64 === 'string' && screenshotBase64 !== '') {
           return toolResult(rest, false, [
             { type: 'image', data: screenshotBase64, mimeType: BROWSER_SCREENSHOT_MIME },

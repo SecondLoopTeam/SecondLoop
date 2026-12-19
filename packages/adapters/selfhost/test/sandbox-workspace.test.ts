@@ -260,4 +260,73 @@ describe('dispatchSkillJob workspace layout', () => {
     const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
     expect(prompt).not.toContain('Operator corrections');
   });
+
+  it('injects SECONDLOOP_SUPPORTS_VISION from the dispatch params (empty by default)', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      supportsVision: 'false',
+    });
+
+    // Issue #25 Cap1: the model's vision verdict reaches the harness so a text-only step can
+    // skip pointless screenshots. Absent params default to the empty string (still present).
+    expect(docker.specs[0]?.env['SECONDLOOP_SUPPORTS_VISION']).toBe('false');
+  });
+
+  it('softens a scope that forbids logging in, without deleting the operator wording', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      effectiveConfig: { objective: '抓取抖音用户主页公开视频', scope: '只抓公开视频，不登录' },
+    });
+
+    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    // The operator's own words survive verbatim...
+    expect(prompt).toContain('- scope: 只抓公开视频，不登录');
+    // ...but a human-login escape hatch is appended so the runtime takeover is not blocked.
+    expect(prompt).toContain('scope 补充说明');
+    expect(prompt).toContain('可请用户人工登录后继续');
+  });
 });

@@ -57,6 +57,13 @@
 			"when": 1796228000000,
 			"tag": "0007_browser_local_access",
 			"breakpoints": true
+		},
+		{
+			"idx": 8,
+			"version": "7",
+			"when": 1796231600000,
+			"tag": "0008_provider_vision",
+			"breakpoints": true
 		}
 	]
 }
