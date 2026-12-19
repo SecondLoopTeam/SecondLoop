@@ -675,7 +675,25 @@ export function collectSnapshotInPage(opts: CollectSnapshotOptions): CollectSnap
           const isTarget = top === entry.el;
           const topContains = contains(top, entry.el);
           const targetContains = contains(entry.el, top);
-          if (!isTarget && !topContains && !targetContains) {
+          // elementFromPoint retargets an open-shadow-root element to its host, so a host hit
+          // is the target, not an obscurer (Issue #26).
+          const shadowRootOf = (node: any): any =>
+            node && node.nodeType === 11 && node.host ? node : null;
+          let shadowRoot = entry.el.getRootNode ? shadowRootOf(entry.el.getRootNode()) : null;
+          let shadowHit = false;
+          let climb = 0;
+          while (shadowRoot !== null && climb < 8) {
+            if (shadowRoot.host === top) {
+              shadowHit = true;
+              break;
+            }
+            shadowRoot =
+              shadowRoot.host && shadowRoot.host.getRootNode
+                ? shadowRootOf(shadowRoot.host.getRootNode())
+                : null;
+            climb += 1;
+          }
+          if (!isTarget && !topContains && !targetContains && !shadowHit) {
             const topStyle = getStyle(top);
             if (topStyle === null || topStyle === undefined || topStyle.pointerEvents !== 'none') {
               const topRole = attr(top, 'role') !== '' ? attr(top, 'role') : String(top.tagName ?? '').toLowerCase();

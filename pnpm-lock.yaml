@@ -206,6 +206,9 @@ importers:
       '@hono/node-server':
         specifier: 2.1.11
         version: 2.1.11(hono@4.13.23)
+      '@napi-rs/canvas':
+        specifier: 1.2.1
+        version: 1.2.1
       '@secondloop/adapters-selfhost':
         specifier: workspace:*
         version: link:../../packages/adapters/selfhost

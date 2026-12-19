@@ -8,6 +8,7 @@ allowedTools:
   - browser_goto
   - browser_snapshot
   - browser_click
+  - browser_click_at
   - browser_fill
   - browser_extract
   - request_human_login
@@ -93,9 +94,17 @@ Read the step configuration from the prompt or blackboard:
   `chrome:`, `javascript:`, `data:`), cloud metadata addresses and SecondLoop infrastructure
   ports are always refused; do not fight that error.
 - `browser_snapshot()` — current URL, title, readable text and interactive elements, each
-  with a `ref` you can act on. Prefer this lightweight structured snapshot for routine pages.
+  with a structured `ref` you can act on (including bare `×`/`<svg>`/`<i>` icon controls,
+  open Shadow DOM and same-origin/accessible iframe elements, plus each element's `rect` and
+  occlusion hint). 定位优先用这个增强结构化快照：无文字图标、Shadow、iframe 都有对应 Ref；
+  元素被顶层弹窗遮挡或 Ref 已过期时，`browser_click` 会在 1–2 秒内快失败并给出中文原因，
+  按提示重新 `browser_snapshot` 或先关闭弹窗再点，不要盲猜 CSS 类名。
 - `browser_click({ ref | selector })` — follow a link or press a button. When the click opens
   a new tab or popup, the result reports the new tab so you can switch to it.
+- `browser_click_at({ x, y })` — 按归一化视口坐标（`0..1`，基准为当前视口截图）点击。**仅**
+  对「无 DOM 语义的纯 Canvas / 海报 / 图像热区」且模型支持识图时使用；纯文本模型
+  （`supports_vision=false`）会自动不可用，请回退为结构化 Ref 点击。仍受域名策略与高危写
+  操作确认门禁约束，绝不绕过。
 - `browser_fill({ ref | selector, value, pressEnter? })` — fill a search box or form field.
 - `browser_extract({ selector?, mode })` — pull `text`, `links`, `markdown` or `table_json`
   from a page or subtree; use it for lists, cards, pricing tables and navigation.
@@ -110,11 +119,15 @@ Read the step configuration from the prompt or blackboard:
 - `browser_select({ ref? | selector, values })` — choose options in a native dropdown.
 - `browser_tabs()` / `browser_switch_tab({ tabId })` — inspect open tabs and switch the
   active tab.
-- `browser_screenshot({ fullPage?, clip?, scale? })` — take a screenshot when visual
-  inspection is genuinely needed (sliders/CAPTCHAs, overlapping dialogs, icon-only controls,
-  complex image cards). Routine pages should use `browser_snapshot` to save time and cost. If
-  the current model cannot see images, you will be told so; continue with the structured
-  snapshot instead of retrying screenshots.
+- `browser_screenshot({ fullPage?, clip?, scale?, annotate? })` — take a screenshot when
+  visual inspection is genuinely needed (sliders/CAPTCHAs, overlapping dialogs, icon-only
+  controls, complex image cards). Routine pages should use `browser_snapshot` to save time and
+  cost. If the current model cannot see images, you will be told so; continue with the
+  structured snapshot instead of retrying screenshots.
+  - `annotate: true` 仅多模态模型按需使用：需要看图核验半透明覆盖层、异常空白，或确认图文/
+    视频列表是否加载完整时，截图会叠加清晰编号框。编号 `[eN]` 与**最近一次 `browser_snapshot`
+    的 Ref 一一对应**，所以**必须先 `browser_snapshot` 再 `annotate`**。纯文本模型会自动
+    跳过标注（零额外开销）。
 - `request_human_login({ reason, currentUrl?, hint? })` — the moment a page blocks you with a
   login wall, QR scan, 2FA, OAuth consent, CAPTCHA, slider/拼图 or an access-restricted page,
   hand it to the operator instead of fighting it. Call it early and once; it opens a live

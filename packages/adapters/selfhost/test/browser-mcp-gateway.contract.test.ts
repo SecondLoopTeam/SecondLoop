@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { Buffer } from 'node:buffer';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { McpClient, StreamableHttpTransport } from '@earendil-works/pi-mcp';
-import type { BrowserCheckpoint, SerializedBrowserState } from '@secondloop/core';
+import type { BrowserCheckpoint, BrowserPointerPayload, SerializedBrowserState } from '@secondloop/core';
 import type { DockerEngine } from '../src/docker.js';
 import { createSelfhostBrowserProvider, type SelfhostBrowserProvider } from '../src/browser-provider.js';
 import {
@@ -30,6 +30,9 @@ const available = docker.available;
 const reason = docker.available ? '' : docker.reason;
 
 let provider: SelfhostBrowserProvider | undefined;
+
+/** Issue #26: clicks emit a control-plane-only pointer highlight; captured for assertions. */
+const pointerEvents: BrowserPointerPayload[] = [];
 
 let server: Server | undefined;
 const testHost = 'host.docker.internal';
@@ -120,6 +123,98 @@ beforeAll(async () => {
       );
       return;
     }
+    // Issue #26: bare `×` close icon with no text/aria — only cursor:pointer + addEventListener.
+    if (url.pathname === '/icon') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Icon Page</title></head><body>
+         <span id="x" style="cursor:pointer;display:inline-block;width:28px;height:28px;line-height:28px;text-align:center">×</span>
+         <i id="info" style="cursor:pointer;display:inline-block;width:28px;height:28px;background:#ddd"></i>
+         <svg id="star" style="cursor:pointer" width="28" height="28"></svg>
+         <div id="icon-result">未点击</div>
+         <script>document.getElementById('x').addEventListener('click',()=>{document.getElementById('icon-result').textContent='图标已点击';});</script>
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #26: open Shadow DOM button.
+    if (url.pathname === '/shadow') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Shadow Page</title></head><body>
+         <div id="host"></div><div id="shadow-result">未点击</div>
+         <script>
+           const host=document.getElementById('host');
+           const root=host.attachShadow({mode:'open'});
+           const btn=document.createElement('button');
+           btn.textContent='Shadow 按钮';btn.style.cssText='padding:8px 12px';
+           btn.addEventListener('click',()=>{document.getElementById('shadow-result').textContent='Shadow 已点击';});
+           root.appendChild(btn);
+         </script>
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #26: same-origin accessible iframe whose inner button posts back to the host.
+    if (url.pathname === '/iframe') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Iframe Host</title></head><body>
+         <iframe src="/inner-btn" width="420" height="160"></iframe>
+         <div id="iframe-result">未点击</div>
+         <script>window.addEventListener('message',(e)=>{if(e.data==='iframe-clicked'){document.getElementById('iframe-result').textContent='iframe 已点击';}});</script>
+         </body></html>`,
+      );
+      return;
+    }
+    if (url.pathname === '/inner-btn') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Inner</title></head><body style="margin:8px">
+         <button id="inner" style="padding:8px 12px">iframe 内的按钮</button>
+         <script>document.getElementById('inner').addEventListener('click',()=>{parent.postMessage('iframe-clicked','*');});</script>
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #26: 320 document-order links plus a top-layer modal close button that must be
+    // collected first by tier sorting even though the cap (300) drops most links.
+    if (url.pathname === '/dialog') {
+      const links = Array.from({ length: 320 }, (_, index) => `<a href="#l${index}">link${index}</a>`).join('');
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Dialog Page</title></head><body>
+         <div id="links">${links}</div>
+         <div role="dialog" aria-modal="true" style="position:fixed;top:0;left:0;z-index:9999;background:#fff;padding:24px;border:2px solid #333">
+           <button id="close-dialog" aria-label="关闭弹窗">×</button>
+         </div>
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #26: a target button covered by a full-viewport overlay.
+    if (url.pathname === '/obscured') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Obscured</title></head><body style="margin:0">
+         <button id="target" style="position:absolute;top:60px;left:60px;width:140px;height:44px">目标按钮</button>
+         <div id="cover" style="position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.45);z-index:9999"></div>
+         <div id="obs-result">未点击</div>
+         <script>document.getElementById('target').addEventListener('click',()=>{document.getElementById('obs-result').textContent='目标已点击';});</script>
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #26: pure canvas hotspot with no DOM semantics — only coordinate click can hit it.
+    if (url.pathname === '/canvas') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Canvas Page</title></head><body style="margin:0">
+         <canvas id="board" width="400" height="300" style="display:block"></canvas>
+         <div id="canvas-result">未点击</div>
+         <script>
+           const cv=document.getElementById('board');const ctx=cv.getContext('2d');
+           ctx.fillStyle='#2563eb';ctx.fillRect(0,0,400,300);
+           ctx.fillStyle='#ffffff';ctx.fillRect(150,120,100,50);
+           cv.addEventListener('click',(e)=>{const r=cv.getBoundingClientRect();const x=Math.round((e.clientX-r.left)*(cv.width/r.width));const y=Math.round((e.clientY-r.top)*(cv.height/r.height));document.getElementById('canvas-result').textContent='画布点击 '+x+','+y;});
+         </script>
+         </body></html>`,
+      );
+      return;
+    }
     res.end(
       `<!doctype html><html><head><meta charset="utf-8"><title>MCP Test Site</title></head><body>
        <input id="username" placeholder="type here" />
@@ -139,6 +234,9 @@ beforeAll(async () => {
     maxConcurrency: 4,
     extraAllowedInternalHosts: [testHost],
     reaperIntervalMs: 1_000,
+    onPointerEvent: (payload) => {
+      pointerEvents.push(payload);
+    },
   });
   await provider.reapOrphans();
 });
@@ -189,6 +287,11 @@ function textOf(result: { content?: Array<{ type: string; text?: string }> }): s
     .filter((block) => block.type === 'text')
     .map((block) => block.text ?? '')
     .join('\n');
+}
+
+/** The first text block only — error results append a second Chinese next-step block. */
+function firstTextOf(result: { content?: Array<{ type: string; text?: string }> }): string {
+  return (result.content ?? []).find((block) => block.type === 'text')?.text ?? '';
 }
 
 function issueToken(gateway: BrowserMcpGateway, overrides: Record<string, unknown> = {}): string {
@@ -979,4 +1082,284 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
       await provider.releaseSession(session.sessionId, 'inject-test');
     }
   }, 90_000);
+
+  describe('Issue #26 structured snapshot · quick-fail · SoM · coordinate click · pointer events', () => {
+    it('collects a bare `×` icon (cursor:pointer + addEventListener, no text label) and clicks it by ref', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-icon' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/icon` });
+        const snap = await client.callTool('browser_snapshot', {});
+        const payload = JSON.parse(textOf(snap)) as {
+          elements: Array<{ ref: string; tag: string; name: string; rect?: { width: number; height: number } }>;
+        };
+        const icon = payload.elements.find((el) => el.tag === 'span' && (el.rect?.width ?? 0) > 0);
+        expect(icon, 'bare × span (only cursor:pointer + click listener) should be collected with a rect').toBeTruthy();
+        expect(icon?.ref).toBeTruthy();
+        const click = await client.callTool('browser_click', { ref: icon!.ref });
+        expect(click.isError ?? false).toBe(false);
+        const extract = await client.callTool('browser_extract', { mode: 'text' });
+        expect(textOf(extract)).toContain('图标已点击');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
+
+    it('collects an open-shadow button and a same-origin iframe button and clicks both by ref', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-shadow-iframe' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/shadow` });
+        const shadowSnap = await client.callTool('browser_snapshot', {});
+        const shadowPayload = JSON.parse(textOf(shadowSnap)) as {
+          elements: Array<{ ref: string; name: string; tag: string }>;
+        };
+        const shadowBtn = shadowPayload.elements.find((el) => el.name === 'Shadow 按钮');
+        expect(shadowBtn, 'open shadow-root button should be pierced and collected').toBeTruthy();
+        const shadowClick = await client.callTool('browser_click', { ref: shadowBtn!.ref });
+        expect(shadowClick.isError ?? false, textOf(shadowClick)).toBe(false);
+        expect(textOf(await client.callTool('browser_extract', { mode: 'text' }))).toContain('Shadow 已点击');
+
+        await client.callTool('browser_goto', { url: `${base}/iframe` });
+        const iframeSnap = await client.callTool('browser_snapshot', {});
+        const iframePayload = JSON.parse(textOf(iframeSnap)) as {
+          elements: Array<{ ref: string; name: string; tag: string; frame?: string; clickable?: boolean }>;
+        };
+        const innerBtn = iframePayload.elements.find((el) => el.name === 'iframe 内的按钮');
+        expect(innerBtn, 'same-origin iframe button should be collected').toBeTruthy();
+        expect(innerBtn?.frame, 'iframe element should carry a frame path').toBeTruthy();
+        expect(innerBtn?.clickable ?? true).toBe(true);
+        const innerClick = await client.callTool('browser_click', { ref: innerBtn!.ref });
+        expect(innerClick.isError ?? false, textOf(innerClick)).toBe(false);
+        const deadline = Date.now() + 2_000;
+        let hostText = '';
+        while (Date.now() < deadline) {
+          hostText = textOf(await client.callTool('browser_extract', { mode: 'text' }));
+          if (hostText.includes('iframe 已点击')) break;
+          await sleep(100);
+        }
+        expect(hostText).toContain('iframe 已点击');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 90_000);
+
+    it('keeps a top-layer dialog close button ahead of 320 document links under the 300 cap (tier)', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-tier' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/dialog` });
+        const snap = await client.callTool('browser_snapshot', {});
+        const payload = JSON.parse(textOf(snap)) as {
+          elements: Array<{ ref: string; name: string; tag: string }>;
+          elementsTruncated?: boolean;
+          truncated?: boolean;
+        };
+        expect(payload.elementsTruncated ?? payload.truncated).toBe(true);
+        expect(payload.elements).toHaveLength(300);
+        // The top-layer dialog (container [role=dialog] + its close button) both sit in tier 0
+        // and sort ahead of the viewport links, so neither is dropped by the 300 cap.
+        expect(payload.elements.slice(0, 2).some((el) => el.name === '关闭弹窗' && el.tag === 'button')).toBe(true);
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
+
+    it('fails a stale ref and an obscured element within ~2s with Chinese structured diagnosis', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-quickfail' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/form` });
+        const snap1 = await client.callTool('browser_snapshot', {});
+        const p1 = JSON.parse(textOf(snap1)) as { elements: Array<{ ref: string; name: string }> };
+        const submit = p1.elements.find((el) => el.name === 'Submit');
+        expect(submit, 'Submit button should be collected').toBeTruthy();
+        // A second snapshot advances the generation, invalidating the first ref.
+        await client.callTool('browser_snapshot', {});
+        const staleStart = Date.now();
+        const stale = await client.callTool('browser_click', { ref: submit!.ref });
+        const staleMs = Date.now() - staleStart;
+        const staleBody = JSON.parse(firstTextOf(stale)) as { status: string; reason: string; message: string };
+        expect(stale.isError ?? false).toBe(true);
+        expect(staleMs, 'stale ref must fail fast (<3s)').toBeLessThan(3_000);
+        expect(staleBody.reason).toBe('stale_ref');
+        expect(staleBody.message).toContain('过期');
+
+        await client.callTool('browser_goto', { url: `${base}/obscured` });
+        const snap2 = await client.callTool('browser_snapshot', {});
+        const p2 = JSON.parse(textOf(snap2)) as { elements: Array<{ ref: string; name: string }> };
+        const target = p2.elements.find((el) => el.name === '目标按钮');
+        expect(target, 'covered target is still collected so its ref can be diagnosed').toBeTruthy();
+        const blockedStart = Date.now();
+        const blocked = await client.callTool('browser_click', { ref: target!.ref });
+        const blockedMs = Date.now() - blockedStart;
+        const blockedBody = JSON.parse(firstTextOf(blocked)) as { status: string; reason: string; message: string };
+        expect(blocked.isError ?? false).toBe(true);
+        expect(blockedMs, 'obscured click must fail fast (<3s)').toBeLessThan(3_000);
+        expect(blockedBody.reason).toBe('obscured');
+        expect(blockedBody.message).toContain('遮挡');
+        // The covered click must never have fired.
+        expect(textOf(await client.callTool('browser_extract', { mode: 'text' }))).toContain('未点击');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 90_000);
+
+    it('annotates a screenshot with SoM labels matching the latest snapshot refs, and skips for vision=false', async () => {
+      const { gateway } = makeGateway();
+      const visionClient = await connectClient(
+        gateway,
+        issueToken(gateway, { runId: 'run-som', supportsVision: 'true' }),
+      );
+      try {
+        await visionClient.callTool('browser_goto', { url: `${base}/form` });
+        const snap = await visionClient.callTool('browser_snapshot', {});
+        const snapPayload = JSON.parse(textOf(snap)) as { elements: Array<{ ref: string }> };
+        const refs = new Set(snapPayload.elements.map((el) => el.ref));
+        const shot = await visionClient.callTool('browser_screenshot', { annotate: true });
+        const content = (shot.content ?? []) as Array<{ type: string; text?: string; data?: string }>;
+        expect(content.map((b) => b.type)).toEqual(['text', 'image']);
+        const meta = JSON.parse(content.find((b) => b.type === 'text')?.text ?? '{}') as {
+          som?: { snapshotId: string; labels: Array<{ label: string; ref: string }> };
+        };
+        expect(meta.som, 'vision model should receive som metadata').toBeTruthy();
+        expect(meta.som!.labels.length).toBeGreaterThan(0);
+        for (const [index, entry] of meta.som!.labels.entries()) {
+          expect(entry.label).toBe(`e${index + 1}`);
+          expect(refs.has(entry.ref), `label ${entry.label} → ${entry.ref} must match a snapshot ref`).toBe(true);
+        }
+
+        // Pure-text model: annotate is skipped and coordinate click is refused.
+        const textClient = await connectClient(
+          gateway,
+          issueToken(gateway, { runId: 'run-text', supportsVision: 'false' }),
+        );
+        try {
+          await textClient.callTool('browser_goto', { url: `${base}/form` });
+          await textClient.callTool('browser_snapshot', {});
+          const plain = await textClient.callTool('browser_screenshot', { annotate: true });
+          const plainMeta = JSON.parse(
+            ((plain.content ?? []).find((b: { type: string }) => b.type === 'text') as { text?: string }).text ?? '{}',
+          ) as { annotationSkipped?: boolean; som?: unknown };
+          expect(plainMeta.annotationSkipped).toBe(true);
+          expect(plainMeta.som).toBeUndefined();
+          const rejected = await textClient.callTool('browser_click_at', { x: 0.5, y: 0.5 });
+          expect(rejected.isError ?? false).toBe(true);
+          expect(textOf(rejected)).toContain('browser_click');
+        } finally {
+          await textClient.close().catch(() => undefined);
+        }
+      } finally {
+        await visionClient.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 90_000);
+
+    it('clicks a canvas hotspot via normalized coordinates and gates a sensitive coordinate target', async () => {
+      const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+      const client = await connectClient(
+        gateway,
+        issueToken(gateway, { runId: 'run-clickat', supportsVision: 'true' }),
+      );
+      try {
+        await client.callTool('browser_goto', { url: `${base}/canvas` });
+        const shot = await client.callTool('browser_screenshot', {});
+        const viewport = JSON.parse(
+          ((shot.content ?? []).find((b: { type: string }) => b.type === 'text') as { text?: string }).text ?? '{}',
+        ).viewport as { width: number; height: number };
+        // The white hotspot sits at (150..250, 120..170) in the 400×300 canvas at the page origin.
+        const canvasClick = await client.callTool('browser_click_at', {
+          x: 200 / viewport.width,
+          y: 145 / viewport.height,
+        });
+        expect(canvasClick.isError ?? false).toBe(false);
+        expect(textOf(await client.callTool('browser_extract', { mode: 'text' }))).toContain('画布点击');
+
+        await client.callTool('browser_goto', { url: `${base}/danger` });
+        const snap = await client.callTool('browser_snapshot', {});
+        const publish = (JSON.parse(textOf(snap)) as {
+          elements: Array<{ ref: string; name: string; rect?: { x: number; y: number; width: number; height: number } }>;
+        }).elements.find((el) => el.name === '发布');
+        expect(publish?.rect, 'publish button rect should be present').toBeTruthy();
+        const rect = publish!.rect!;
+        const before = checkpoints.length;
+        const pending = client.callTool('browser_click_at', {
+          x: (rect.x + rect.width / 2) / viewport.width,
+          y: (rect.y + rect.height / 2) / viewport.height,
+        });
+        const deadline = Date.now() + 10_000;
+        while (checkpoints.length === before && Date.now() < deadline) await sleep(50);
+        const checkpoint = checkpoints[before];
+        expect(checkpoint?.checkpointKind, 'coordinate click on 发布 must pause for sensitive confirmation').toBe('sensitive_action');
+        const checkpointAction = (checkpoint as unknown as { action?: string } | undefined)?.action ?? '';
+        expect(checkpointAction).toContain('发布');
+        if (checkpoint === undefined) throw new Error('sensitive checkpoint missing');
+        expect(
+          gateway.resolveInterruption(checkpoint.browserSessionId, checkpoint.checkpointId, 'approve'),
+        ).toBe(true);
+        const result = await pending;
+        expect(result.isError ?? false).toBe(false);
+        expect(textOf(await client.callTool('browser_extract', { mode: 'text' }))).toContain('已发布');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 90_000);
+
+    it('emits a browser_pointer event for browser_click and browser_click_at without leaking it into the tool result', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(
+        gateway,
+        issueToken(gateway, { runId: 'run-pointer', supportsVision: 'true' }),
+      );
+      try {
+        await client.callTool('browser_goto', { url: `${base}/form` });
+        const snap = await client.callTool('browser_snapshot', {});
+        const submit = (JSON.parse(textOf(snap)) as { elements: Array<{ ref: string; name: string }> }).elements.find(
+          (el) => el.name === 'Submit',
+        );
+        expect(submit).toBeTruthy();
+        const marker = pointerEvents.length;
+        const clickRes = await client.callTool('browser_click', { ref: submit!.ref });
+        expect(clickRes.isError ?? false).toBe(false);
+
+        await client.callTool('browser_goto', { url: `${base}/canvas` });
+        const shot = await client.callTool('browser_screenshot', {});
+        const viewport = JSON.parse(
+          ((shot.content ?? []).find((b: { type: string }) => b.type === 'text') as { text?: string }).text ?? '{}',
+        ).viewport as { width: number; height: number };
+        const atRes = await client.callTool('browser_click_at', { x: 200 / viewport.width, y: 145 / viewport.height });
+        expect(atRes.isError ?? false).toBe(false);
+
+        const emitted = pointerEvents.slice(marker);
+        const clickEvent = emitted.find((event) => event.tool === 'browser_click');
+        const atEvent = emitted.find((event) => event.tool === 'browser_click_at');
+        expect(clickEvent, 'browser_click should emit a browser_pointer event').toBeTruthy();
+        expect(atEvent, 'browser_click_at should emit a browser_pointer event').toBeTruthy();
+        for (const event of [clickEvent!, atEvent!]) {
+          expect(typeof event.browserSessionId).toBe('string');
+          expect(event.browserSessionId.length).toBeGreaterThan(0);
+          expect(event.nx).toBeGreaterThanOrEqual(0);
+          expect(event.nx).toBeLessThanOrEqual(1);
+          expect(event.ny).toBeGreaterThanOrEqual(0);
+          expect(event.ny).toBeLessThanOrEqual(1);
+          expect(event.vw).toBe(viewport.width);
+          expect(event.vh).toBe(viewport.height);
+        }
+        // The normalized coordinate round-trips to the requested canvas hotspot.
+        expect(atEvent!.nx).toBeCloseTo(200 / viewport.width, 3);
+        expect(atEvent!.ny).toBeCloseTo(145 / viewport.height, 3);
+        // The pointer highlight is control-plane only: it never enters the model-visible result.
+        expect(textOf(clickRes)).not.toContain('browserSessionId');
+        expect(textOf(atRes)).not.toContain('browserSessionId');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
+  });
 });

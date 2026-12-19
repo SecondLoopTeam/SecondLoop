@@ -2787,6 +2787,20 @@ export function createSelfhostBrowserProvider(
           ) {
             return { kind: 'ok' };
           }
+          // elementFromPoint retargets an element inside an open shadow root to its host, so a
+          // hit on the host of the target's shadow tree is the target, not an obscurer (#26).
+          const shadowRootOf = (node: any): any =>
+            node && node.nodeType === 11 && node.host ? node : null;
+          let shadowRoot = element.getRootNode ? shadowRootOf(element.getRootNode()) : null;
+          let climb = 0;
+          while (shadowRoot !== null && climb < 8) {
+            if (shadowRoot.host === top) return { kind: 'ok' };
+            shadowRoot =
+              shadowRoot.host && shadowRoot.host.getRootNode
+                ? shadowRootOf(shadowRoot.host.getRootNode())
+                : null;
+            climb += 1;
+          }
           const style = view !== null ? view.getComputedStyle(top) : null;
           if (style !== null && style !== undefined && style.pointerEvents === 'none') {
             return { kind: 'ok' };
