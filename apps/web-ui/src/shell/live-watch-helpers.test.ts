@@ -1,10 +1,12 @@
-import type { LiveLogEntry } from '@secondloop/core';
+import type { CanvasStreamEvent, LiveLogEntry } from '@secondloop/core';
 import { describe, expect, it } from 'vitest';
 import {
   displayUrl,
   filterNoiseLog,
+  latestPointerHighlight,
   liveWatchPhasePill,
   liveWatchSuppressed,
+  pointerToFrame,
   stalledDeadlineText,
   stalledDecisionTitle,
   takeoverBar,
@@ -121,5 +123,81 @@ describe('stalledDecisionTitle (budget vs real stall)', () => {
       '疑似卡住，需要人工介入',
     );
     expect(stalledDecisionTitle(undefined)).toBe('疑似卡住，需要人工介入');
+  });
+});
+
+function streamEvent(over: Partial<CanvasStreamEvent>): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId: 'node-1',
+    attempt: 1,
+    seq: 0,
+    ts: 1000,
+    kind: 'browser_pointer',
+    payload: {},
+    ...over,
+  };
+}
+
+function pointerEvent(
+  browserSessionId: string,
+  nx: number,
+  ny: number,
+  ts: number,
+  seq: number,
+): CanvasStreamEvent {
+  return streamEvent({ ts, seq, payload: { browserSessionId, nx, ny, vw: 1280, vh: 800 } });
+}
+
+describe('latestPointerHighlight (Issue #26 click landing)', () => {
+  it('returns the newest fresh pointer for the matching session, ignoring other sessions', () => {
+    const events = [
+      pointerEvent('s1', 0.1, 0.2, 1000, 1),
+      pointerEvent('s2', 0.5, 0.5, 1300, 2), // wrong session
+      pointerEvent('s1', 0.8, 0.9, 1400, 3), // newest for s1
+    ];
+    expect(latestPointerHighlight(events, 's1', 1500)).toEqual({ nx: 0.8, ny: 0.9, ts: 1400 });
+  });
+
+  it('drops a stale pointer past the freshness window so an SSE replay never re-lights', () => {
+    const events = [pointerEvent('s1', 0.5, 0.5, 1000, 1)];
+    // now - ts = 1600 >= 1500
+    expect(latestPointerHighlight(events, 's1', 2600)).toBeUndefined();
+    // exactly at the boundary is stale (>=)
+    expect(latestPointerHighlight(events, 's1', 2500)).toBeUndefined();
+    // just inside is fresh
+    expect(latestPointerHighlight(events, 's1', 2499)).toEqual({ nx: 0.5, ny: 0.5, ts: 1000 });
+  });
+
+  it('returns undefined when the only events are stale, even if an older one exists', () => {
+    const events = [
+      pointerEvent('s1', 0.3, 0.3, 1000, 1),
+      pointerEvent('s1', 0.6, 0.6, 1100, 2),
+    ];
+    expect(latestPointerHighlight(events, 's1', 9000)).toBeUndefined();
+  });
+
+  it('ignores malformed payloads and clamps out-of-range coordinates', () => {
+    const events = [
+      streamEvent({ seq: 1, payload: { browserSessionId: 's1', nx: 'x', ny: 0.5 } }),
+      pointerEvent('s1', 1.4, -0.2, 1200, 2),
+    ];
+    expect(latestPointerHighlight(events, 's1', 1300)).toEqual({ nx: 1, ny: 0, ts: 1200 });
+  });
+
+  it('returns undefined for an empty log', () => {
+    expect(latestPointerHighlight([], 's1', 0)).toBeUndefined();
+  });
+});
+
+describe('pointerToFrame (normalized → decoded frame pixels)', () => {
+  it('maps normalized coordinates onto the frame at either resolution', () => {
+    expect(pointerToFrame(0.5, 0.5, 1280, 800)).toEqual({ x: 640, y: 400 });
+    expect(pointerToFrame(0.5, 0.5, 960, 600)).toEqual({ x: 480, y: 300 });
+  });
+
+  it('clamps to the frame so a stray value never plots off-canvas', () => {
+    expect(pointerToFrame(-1, 2, 100, 100)).toEqual({ x: 0, y: 100 });
+    expect(pointerToFrame(Number.NaN, 0.5, 100, 100)).toEqual({ x: 0, y: 50 });
   });
 });

@@ -7,7 +7,7 @@
  * - a stall decision deadline reads as a plain Chinese countdown, and past zero it says the
  *   system will auto-stop rather than showing a negative number.
  */
-import type { LiveLogEntry } from '@secondloop/core';
+import type { CanvasStreamEvent, LiveLogEntry } from '@secondloop/core';
 
 /** The four states the Live Watch top bar can be in. */
 export type LiveWatchPhase = 'connecting' | 'readonly' | 'pausing' | 'interactive';
@@ -46,6 +46,81 @@ const PHASE_PILL: Record<LiveWatchPhase, PhasePill> = {
 /** The top-bar state pill for a Live Watch phase. */
 export function liveWatchPhasePill(phase: LiveWatchPhase): PhasePill {
   return PHASE_PILL[phase];
+}
+
+/**
+ * A transient click-location highlight for the Live Watch frame (Issue #26).
+ *
+ * `nx`/`ny` are normalized to the viewport (`0..1`) so the embed page can map them onto the
+ * decoded frame's natural size regardless of the read-only hub (960×600) versus the
+ * interactive bridge (1280×800). `ts` is the source event's epoch-ms timestamp, used only to
+ * dedupe repeat posts, never to drive the fade.
+ */
+export interface PointerHighlight {
+  nx: number;
+  ny: number;
+  ts: number;
+}
+
+/**
+ * How long a `browser_pointer` stays eligible to light the Live Watch frame.
+ *
+ * The canvas ring fades over ~800ms; a 1.5s window is wide enough to survive SSE delivery
+ * jitter while still rejecting an old event replayed on reconnect (so history never re-lights).
+ */
+export const POINTER_HIGHLIGHT_FRESHNESS_MS = 1500;
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(Math.max(value, 0), 1);
+}
+
+/**
+ * The newest fresh `browser_pointer` highlight for one browser session, or `undefined`.
+ *
+ * Strictly filtered by `payload.browserSessionId` (never light another session's frame) and
+ * by an age window measured against `now` (so an SSE replay of historical events, whose `ts`
+ * is long past, yields nothing). The freshest fresh event wins; if only stale events exist the
+ * result is `undefined` rather than an older — equally stale — one.
+ */
+export function latestPointerHighlight(
+  events: readonly CanvasStreamEvent[],
+  sessionId: string,
+  now: number,
+  freshnessMs: number = POINTER_HIGHLIGHT_FRESHNESS_MS,
+): PointerHighlight | undefined {
+  let best: PointerHighlight | undefined;
+  for (const event of events) {
+    if (event.kind !== 'browser_pointer') continue;
+    if (event.payload['browserSessionId'] !== sessionId) continue;
+    const nx = event.payload['nx'];
+    const ny = event.payload['ny'];
+    if (typeof nx !== 'number' || typeof ny !== 'number') continue;
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+    if (now - event.ts >= freshnessMs) continue;
+    if (best === undefined || event.ts >= best.ts) {
+      best = { nx: clamp01(nx), ny: clamp01(ny), ts: event.ts };
+    }
+  }
+  return best;
+}
+
+/** A point on the decoded frame, in the frame's natural pixel coordinates. */
+export interface FramePoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Map a normalized viewport coordinate onto the decoded frame's natural pixel size.
+ *
+ * The decoded frame (`imgW × imgH`) keeps the viewport's aspect ratio whether it is the
+ * 960×600 hub or the 1280×800 bridge, so `nx * imgW` / `ny * imgH` lands on the same spot on
+ * screen at either resolution. Out-of-range input is clamped so a stray value can never plot
+ * outside the canvas.
+ */
+export function pointerToFrame(nx: number, ny: number, imgW: number, imgH: number): FramePoint {
+  return { x: clamp01(nx) * imgW, y: clamp01(ny) * imgH };
 }
 
 /**

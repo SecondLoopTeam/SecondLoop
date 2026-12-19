@@ -281,3 +281,59 @@ describe('LiveWatchOverlay live log (Cap4)', () => {
     expect(container.querySelector('[data-live-watch-takeover-bar="true"]')).toBeNull();
   });
 });
+
+describe('LiveWatchOverlay pointer highlight (Issue #26)', () => {
+  type Highlight = { nx: number; ny: number; ts: number };
+
+  function renderInto(root: ReturnType<typeof createRoot>, highlight?: Highlight) {
+    return root.render(
+      <LiveWatchOverlay
+        sessionId="sess-1"
+        stepLabel="抓取抖音竞品"
+        client={fakeClient()}
+        onClose={vi.fn()}
+        {...(highlight === undefined ? {} : { pointerHighlight: highlight })}
+      />,
+    );
+  }
+
+  it('forwards a same-origin highlight into the live-view iframe, once per pointer', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      renderInto(root, { nx: 0.2, ny: 0.4, ts: 10 });
+    });
+    await flush();
+
+    const iframe = container.querySelector('iframe');
+    expect(iframe).not.toBeNull();
+    const postMessage = vi.fn();
+    // happy-dom does not wire a real browsing context; a fake contentWindow lets us observe the
+    // exact postMessage the effect emits without loading the remote embed page.
+    Object.defineProperty(iframe as HTMLIFrameElement, 'contentWindow', {
+      configurable: true,
+      get: () => ({ postMessage }),
+    });
+
+    // A new pointer (different ts) must be forwarded to our own origin.
+    await act(async () => {
+      renderInto(root, { nx: 0.6, ny: 0.8, ts: 20 });
+    });
+    await flush();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith(
+      { type: 'secondloop-live-view-highlight', nx: 0.6, ny: 0.8, ts: 20 },
+      window.location.origin,
+    );
+
+    // Re-rendering with the same ts must not restart the fade.
+    await act(async () => {
+      renderInto(root, { nx: 0.6, ny: 0.8, ts: 20 });
+    });
+    await flush();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+  });
+});
