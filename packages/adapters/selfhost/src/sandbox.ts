@@ -449,7 +449,12 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
             SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
             SECONDLOOP_MODEL_REF: options.modelRef ?? '',
-            SECONDLOOP_SUPPORTS_VISION: params.supportsVision ?? '',
+            SECONDLOOP_SUPPORTS_VISION:
+              params.supportsVision === 'true' ||
+              params.supportsVision === 'false' ||
+              params.supportsVision === 'unknown'
+                ? params.supportsVision
+                : '',
             // The two optional tools. Empty values mean "do not offer the tool", which is
             // how a deployment without an image model avoids advertising one.
             SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',

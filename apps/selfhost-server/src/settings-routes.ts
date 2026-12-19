@@ -428,7 +428,12 @@ export function registerSettingsRoutes(api: Hono, deps: Dependencies): void {
       }
     }
 
-    return c.json({ settings: await readSettings(resolver) });
+    const settings = await readSettings(resolver);
+    // Issue #26: keep the gateway-level vision fallback in step with a saved agent verdict.
+    // Per-step browser tokens carry the freshly resolved value anyway; this covers tokens
+    // minted without a per-step verdict and keeps the two opinions consistent.
+    deps.browserGateway?.setSupportsVision?.(settings.agent.supportsVision ?? 'unknown');
+    return c.json({ settings });
   });
 
   api.post('/settings/test', async (c) => {

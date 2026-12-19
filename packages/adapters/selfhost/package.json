@@ -15,6 +15,7 @@
     "build": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "@secondloop/core": "workspace:*",
     "@secondloop/db": "workspace:*",
     "drizzle-orm": "0.45.4",

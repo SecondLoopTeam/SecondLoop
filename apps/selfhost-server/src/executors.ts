@@ -383,10 +383,19 @@ export async function startSandboxStep(
   const step = context.planned.node;
   const attempt = context.attempt;
 
+  // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
+  // known text-only model's container skips image blocks from the very first turn. It is
+  // resolved here (not at boot) for the same reason the model name is: a save is live.
+  const agentCredential =
+    deps.credentialResolver === undefined
+      ? null
+      : await deps.credentialResolver.resolve('agent').catch(() => null);
+  const supportsVision = agentCredential?.supportsVision ?? 'unknown';
+
   // Resolve the browser capability first; the LLM proxy budget and the browser token both
   // derive from the same effective budget. There is no browser-specific step ceiling any
   // more (Issue #23 WP1).
-  const browserMcp = await maybeIssueBrowserMcp(deps, context);
+  const browserMcp = await maybeIssueBrowserMcp(deps, context, supportsVision);
   const budget = budgetFor(context);
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
@@ -400,14 +409,6 @@ export async function startSandboxStep(
   // A private variant has no directory on disk, so its body is materialised into the job's
   // skill folder by the adapter from this markdown rather than from `skills/<id>`.
   const variant = step.skillRef?.variant;
-
-  // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
-  // known text-only model's container skips image blocks from the very first turn. It is
-  // resolved here (not at boot) for the same reason the model name is: a save is live.
-  const agentCredential =
-    deps.credentialResolver === undefined
-      ? null
-      : await deps.credentialResolver.resolve('agent').catch(() => null);
 
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
@@ -431,7 +432,7 @@ export async function startSandboxStep(
     llmProxyToken,
     // The model's vision capability (Cap1), so `SECONDLOOP_SUPPORTS_VISION` is populated in
     // the container and a text-only model never wastes tokens on a screenshot it cannot read.
-    supportsVision: agentCredential?.supportsVision ?? 'unknown',
+    supportsVision,
     // `controlBaseUrl`, not `publicBaseUrl`: the watcher POSTs this from *this* process, and
     // `host.docker.internal` is a container-only name. Using the sandbox-facing origin here
     // made every callback fail with ENOTFOUND, which is why a finished job left its node at
@@ -592,6 +593,7 @@ function browserMcpTokenTtlSec(deps: Dependencies, budget: NodeBudget): number {
 async function maybeIssueBrowserMcp(
   deps: Dependencies,
   context: NodeExecutionContext,
+  supportsVision: 'true' | 'false' | 'unknown',
 ): Promise<{ browserMcpUrl: string; browserMcpToken: string } | undefined> {
   const gateway = deps.browserGateway;
   if (gateway === undefined) return undefined;
@@ -631,6 +633,8 @@ async function maybeIssueBrowserMcp(
     attempt: context.attempt,
     ...(profileKey === undefined ? {} : { profileKey }),
     allowedDomains,
+    // Issue #26: the gateway gates SoM annotation / coordinate click on this per-step value.
+    supportsVision,
     // Cover the active wall-clock AND a human-wait window, or a pause that is exempt from
     // the step clock would still let the token expire and every tool after resume would 401.
     ttlSec: browserMcpTokenTtlSec(deps, budgetFor(context)),

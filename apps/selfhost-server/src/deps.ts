@@ -588,13 +588,45 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         .catch(() => []);
       return grants.some((grant) => grant.origin === origin);
     },
+    // Issue #26: publish clicks from the provider (AI `browser_click` / `browser_click_at`)
+    // as a control-plane-only `browser_pointer` event for Live Watch target highlight. The
+    // payload never enters a model-visible tool result, and human takeover input bypasses
+    // the provider click methods so it never lights up.
+    onPointerEvent: async (payload, context) => {
+      if (context === undefined) return;
+      try {
+        await eventBus.publish(context.runId, {
+          runId: context.runId,
+          nodeId: context.nodeId,
+          attempt: context.attempt,
+          seq: 0,
+          ts: Date.now(),
+          kind: 'browser_pointer',
+          payload: { ...payload },
+        });
+      } catch (error) {
+        // Observability must never break the click it observes.
+        console.error(
+          '[browser] failed to publish browser_pointer',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    },
   });
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
   await browserProvider.reapOrphans().catch(() => 0);
+  // Issue #26: seed the gateway's vision fallback from the stored agent verdict. Per-step
+  // tokens carry the freshly resolved value from `startSandboxStep`, and a settings save
+  // refreshes this fallback through `setSupportsVision`.
+  const bootSupportsVision = await credentialResolver
+    .resolve('agent')
+    .then((agent) => agent?.supportsVision ?? 'unknown')
+    .catch(() => 'unknown' as const);
   const browserGateway = createBrowserMcpGateway({
     provider: browserProvider,
     signingSecret: config.signingSecret,
+    supportsVision: bootSupportsVision,
     profileStore: browserProfileStore,
     // Keep the gateway's wait window in step with the value the canvas is told about, so the
     // drawer's countdown reaches zero exactly when the container is released.

@@ -18,6 +18,7 @@ import type {
   BrowserLocalNetworkMode,
   BrowserNewTabInfo,
   BrowserPageSnapshot,
+  BrowserPointerPayload,
   BrowserProviderPort,
   BrowserScreenshotMetadata,
   BrowserSessionHandle,
@@ -52,14 +53,23 @@ import {
   accumulateFrameOffsets,
   collectSnapshotInPage,
   createSnapshotGeneration,
+  cssPointToNormalized,
   isInViewport,
   isRefStale,
+  normalizedToCssPoint,
   offsetRect,
   type CollectSnapshotOptions,
   type CollectSnapshotResult,
   type Offset,
   type RawSnapshotElement,
 } from './browser-snapshot.js';
+import {
+  annotateScreenshotWithSom,
+  collectLiveSomElementsInPage,
+  isValidNormalizedPoint,
+  type LiveSomElement,
+  type ScreenshotTransform,
+} from './browser-som.js';
 
 /**
  * `BrowserProviderPort` for the self-hosted Playwright/Chromium runtime.
@@ -206,11 +216,27 @@ export interface BrowserScreenshotOptions {
   fullPage?: boolean;
   scale?: number;
   clip?: { x: number; y: number; width: number; height: number };
+  /** Overlay Set-of-Marks `[eN]` labels for the latest snapshot generation (Issue #26). */
+  annotate?: boolean;
+}
+
+export interface BrowserScreenshotSom {
+  /** Generation id of the snapshot whose refs the labels correspond to. */
+  snapshotId: string;
+  /** One entry per drawn label; the model maps `[e1]` → `ref` through this list. */
+  labels: Array<{ label: string; ref: string }>;
 }
 
 export interface BrowserScreenshotResult {
-  metadata: BrowserScreenshotMetadata;
+  metadata: BrowserScreenshotMetadata & { som?: BrowserScreenshotSom };
   base64: string;
+}
+
+/** Identity carried alongside a pointer highlight so the server can publish it on the run. */
+export interface BrowserPointerEventContext {
+  runId: string;
+  nodeId: string;
+  attempt: number;
 }
 
 export interface BrowserSelectResult extends BrowserActionResult {
@@ -287,6 +313,15 @@ export interface SelfhostBrowserProviderOptions {
     ownerActorId: string;
     origin: string;
   }) => Promise<boolean> | boolean;
+  /**
+   * Called right before a click lands, with normalized viewport coordinates (Issue #26).
+   * Never surfaces in a model-visible tool result; the control plane publishes it as a
+   * `browser_pointer` canvas event for Live Watch highlighter.
+   */
+  onPointerEvent?: (
+    payload: BrowserPointerPayload,
+    context?: BrowserPointerEventContext,
+  ) => void | Promise<void>;
 }
 
 interface SessionRecord {
@@ -327,6 +362,8 @@ interface SessionRecord {
   snapshotGeneration?: string;
   /** Maps a ref minted inside an iframe to the live Frame used to re-locate it on click (Issue #26). */
   snapshotFrameByRef?: Map<string, Frame>;
+  /** Ordered refs of the most recent snapshot, used to keep SoM label numbering stable. */
+  snapshotRefOrder?: string[];
 }
 
 /** The subset of a session record needed to measure active (non-paused) lifetime. */
@@ -1057,6 +1094,16 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     sessionId: string,
     options?: BrowserScreenshotOptions,
   ): Promise<BrowserScreenshotResult>;
+  /**
+   * Controlled normalized-coordinate click (Issue #26). `x`/`y` are 0..1 relative to the
+   * current viewport (0,0 top-left); returns no coordinates to the caller.
+   */
+  clickAt(sessionId: string, x: number, y: number): Promise<BrowserActionResult>;
+  /**
+   * Resolve the clickable element under a normalized viewport coordinate via
+   * `elementFromPoint`, collecting its text/aria/tag for the sensitive-action guard.
+   */
+  describePoint(sessionId: string, x: number, y: number): Promise<BrowserTargetDescription>;
   describeTarget(
     sessionId: string,
     target: { ref?: string; selector?: string },
@@ -2432,12 +2479,106 @@ export function createSelfhostBrowserProvider(
   // Screenshot capture (JPEG q55–60, max edge ≤ 1280)
   // ---------------------------------------------------------------------------
 
+  /** Publish a pointer highlight just before a click lands (Issue #26). */
+  async function emitPointerEvent(
+    record: SessionRecord,
+    tool: BrowserPointerPayload['tool'],
+    nx: number,
+    ny: number,
+    viewport: { width: number; height: number },
+  ): Promise<void> {
+    const listener = options.onPointerEvent;
+    if (listener === undefined) return;
+    const payload: BrowserPointerPayload = {
+      browserSessionId: record.handle.sessionId,
+      tool,
+      nx: Math.min(1, Math.max(0, Number.isFinite(nx) ? nx : 0)),
+      ny: Math.min(1, Math.max(0, Number.isFinite(ny) ? ny : 0)),
+      vw: viewport.width,
+      vh: viewport.height,
+    };
+    try {
+      await listener(payload, record.runContext);
+    } catch {
+      // A highlight is observability only; it must never break the click.
+    }
+  }
+
+  /**
+   * Read the refs currently left in the DOM for the most recent snapshot generation.
+   *
+   * Never mints a generation: refs are read from `data-sl-ref` attributes carrying the
+   * generation prefix, including accessible iframe documents with their frame offset added
+   * back into top-page coordinates.
+   */
+  async function collectLiveSnapshotRefs(
+    record: SessionRecord,
+    generation: string,
+  ): Promise<LiveSomElement[]> {
+    const collected = new Map<string, LiveSomElement>();
+    const append = (list: LiveSomElement[]): void => {
+      for (const element of list) {
+        if (!collected.has(element.ref)) collected.set(element.ref, element);
+      }
+    };
+    try {
+      const main = await record.page.evaluate(collectLiveSomElementsInPage, { generation });
+      append(Array.isArray(main) ? main : []);
+    } catch {
+      // A page mid-navigation simply yields no refs.
+    }
+    const frames = new Set<Frame>();
+    if (record.snapshotFrameByRef !== undefined) {
+      for (const frame of record.snapshotFrameByRef.values()) frames.add(frame);
+    }
+    for (const frame of frames) {
+      if (frame.isDetached()) continue;
+      let list: LiveSomElement[] = [];
+      try {
+        const result = await frame.evaluate(collectLiveSomElementsInPage, { generation });
+        if (Array.isArray(result)) list = result;
+      } catch {
+        list = [];
+      }
+      if (list.length === 0) continue;
+      const offset = await frameOffset(frame);
+      if (offset === null) continue;
+      for (const element of list) {
+        element.rect = offsetRect(element.rect, offset);
+        element.inViewport = isInViewport(element.rect, record.handle.viewport);
+      }
+      append(list);
+    }
+    return [...collected.values()];
+  }
+
+  /** Keep SoM labels in the same order as the snapshot's ref list. */
+  function orderLiveRefs(record: SessionRecord, refs: LiveSomElement[]): LiveSomElement[] {
+    const order = record.snapshotRefOrder ?? [];
+    if (order.length === 0) return refs;
+    const indexOf = new Map(order.map((ref, index) => [ref, index]));
+    return refs
+      .map((element, index) => ({ element, index }))
+      .sort((a, b) => {
+        const ai = indexOf.get(a.element.ref);
+        const bi = indexOf.get(b.element.ref);
+        if (ai !== undefined && bi !== undefined) return ai - bi;
+        if (ai !== undefined) return -1;
+        if (bi !== undefined) return 1;
+        return a.index - b.index;
+      })
+      .map((entry) => entry.element);
+  }
+
   async function captureScreenshot(
     record: SessionRecord,
     screenshotOptions: BrowserScreenshotOptions = {},
   ): Promise<BrowserScreenshotResult> {
     const page = record.page;
     const viewport = record.handle.viewport;
+    if (screenshotOptions.annotate === true && record.snapshotGeneration === undefined) {
+      throw new Error('尚未获取页面快照，请先调用 browser_snapshot 获取元素引用后再使用 annotate 截图。');
+    }
     const url = page.url();
     const title = await page.title().catch(() => '');
     const scroll = await page
@@ -2451,6 +2592,12 @@ export function createSelfhostBrowserProvider(
     const fullPage = screenshotOptions.fullPage === true;
     let base64 = '';
     let captured = false;
+    let transform: ScreenshotTransform = {
+      scale: 1,
+      scroll,
+      fullPage,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
     try {
       const client = await record.context.newCDPSession(page);
       try {
@@ -2492,6 +2639,13 @@ export function createSelfhostBrowserProvider(
           if (typeof shot.data === 'string' && shot.data !== '') {
             base64 = shot.data;
             captured = true;
+            transform = {
+              scale,
+              scroll,
+              fullPage,
+              clip: { x, y, width, height },
+              viewport: { width: viewport.width, height: viewport.height },
+            };
           }
         }
       } finally {
@@ -2511,13 +2665,31 @@ export function createSelfhostBrowserProvider(
       if (buffer === null) throw new Error('无法截取页面截图');
       base64 = Buffer.from(buffer).toString('base64');
     }
-    const metadata: BrowserScreenshotMetadata = {
+    let som: BrowserScreenshotSom | undefined;
+    if (screenshotOptions.annotate === true) {
+      const generation = record.snapshotGeneration;
+      if (generation === undefined) {
+        throw new Error('尚未获取页面快照，请先调用 browser_snapshot 获取元素引用后再使用 annotate 截图。');
+      }
+      const live = orderLiveRefs(record, await collectLiveSnapshotRefs(record, generation));
+      const annotated = await annotateScreenshotWithSom(base64, live, { transform });
+      base64 = annotated.base64;
+      som = {
+        snapshotId: generation,
+        labels: annotated.labels.map((placement) => ({
+          label: placement.label,
+          ref: placement.ref,
+        })),
+      };
+    }
+    const metadata: BrowserScreenshotMetadata & { som?: BrowserScreenshotSom } = {
       url,
       title,
       viewport: { ...viewport },
       scroll,
       fullPage,
       mimeType: BROWSER_SCREENSHOT_MIME,
+      ...(som === undefined ? {} : { som }),
     };
     return { metadata, base64 };
   }
@@ -2769,6 +2941,7 @@ export function createSelfhostBrowserProvider(
     }
     record.snapshotGeneration = generation;
     record.snapshotFrameByRef = snapshotFrameByRef;
+    record.snapshotRefOrder = elements.map((element) => element.ref);
 
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
     // DOM extraction above stays the fallback if the CDP call fails.
@@ -3058,6 +3231,17 @@ export function createSelfhostBrowserProvider(
       // Navigation/loading timeouts stay on `goto`; this only bounds the actionability wait.
       const { locator } = locateTarget(record, target);
       await preflightAction(locator);
+      // Issue #26: report the click point for Live Watch just before the click lands. The
+      // event never enters the model-visible result; it only drives the transient highlight.
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const box = await locator.boundingBox({ timeout: 1_000 }).catch(() => null);
+      if (box !== null) {
+        const normalized = cssPointToNormalized(
+          { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+          viewport,
+        );
+        await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
+      }
       try {
         await locator.click({ timeout: 2_000 });
       } catch (error) {
@@ -3085,6 +3269,181 @@ export function createSelfhostBrowserProvider(
       touch(record);
       const title = await record.page.title().catch(() => '');
       return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
+    },
+
+    async clickAt(sessionId: string, x: number, y: number): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      if (!isValidNormalizedPoint(x, y)) {
+        throw new Error('坐标点击需要归一化坐标 x、y（0 到 1 之间，基准为当前视口）');
+      }
+      // Domain-policy pre-check: a coordinate click must never land on a page that is no
+      // longer allowed (e.g. a forbidden redirect slipped in) before any input is emitted.
+      const currentUrl = record.page.url();
+      if (currentUrl.startsWith('http://') || currentUrl.startsWith('https://')) {
+        const decision = await decideNavigation(record, currentUrl, { prompt: false });
+        if (!decision.allowed) {
+          throw new Error(
+            `navigation rejected (${decision.reason}): 坐标点击前域名策略预检未通过：${decision.message}`,
+          );
+        }
+      } else if (currentUrl !== '' && currentUrl !== 'about:blank') {
+        throw new Error('当前页面地址不在允许点击的网页范围内');
+      }
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
+      await emitPointerEvent(record, 'browser_click_at', x, y, viewport);
+      const knownTabs = new Set(record.pages.keys());
+      try {
+        await record.page.mouse.click(point.x, point.y);
+      } catch (error) {
+        throw actionError(error, '点击');
+      }
+      let newTab: BrowserNewTabInfo | undefined;
+      const deadline = Date.now() + 700;
+      while (Date.now() < deadline) {
+        const opened = [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId));
+        if (opened !== undefined) {
+          const [tabId, openedPage] = opened;
+          await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
+          newTab = {
+            tabId,
+            url: openedPage.url(),
+            title: await openedPage.title().catch(() => ''),
+          };
+          break;
+        }
+        await sleep(50);
+      }
+      await assertStillAllowed(record, 'click_at');
+      touch(record);
+      const title = await record.page.title().catch(() => '');
+      return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
+    },
+
+    async describePoint(sessionId: string, x: number, y: number): Promise<BrowserTargetDescription> {
+      const record = require(sessionId);
+      touch(record);
+      if (!isValidNormalizedPoint(x, y)) {
+        throw new Error('坐标需要归一化 x、y（0 到 1 之间，基准为当前视口）');
+      }
+      const viewport = record.page.viewportSize() ?? record.handle.viewport;
+      const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
+      let frame: Frame = record.page.mainFrame();
+      let localPoint = { x: point.x, y: point.y };
+      for (let depth = 0; depth < 3; depth += 1) {
+        const result = (await frame.evaluate(
+          ({ px, py }: { px: number; py: number }) => {
+            const g = globalThis as unknown as { document?: any };
+            const doc = g.document;
+            const hit = doc?.elementFromPoint ? doc.elementFromPoint(px, py) : null;
+            if (hit === null || hit === undefined) {
+              return { kind: 'element', summary: '', text: '', tag: '' };
+            }
+            if (String(hit.tagName ?? '').toLowerCase() === 'iframe') {
+              const box = hit.getBoundingClientRect();
+              return {
+                kind: 'iframe',
+                rect: {
+                  x: Number(box.left ?? 0),
+                  y: Number(box.top ?? 0),
+                  width: Number(box.width ?? 0),
+                  height: Number(box.height ?? 0),
+                },
+                label: String(hit.getAttribute?.('title') ?? hit.getAttribute?.('aria-label') ?? ''),
+              };
+            }
+            let container: any = hit;
+            try {
+              const clickable = hit.closest?.(
+                'button, a, [role="button"], [role="link"], label, summary, input, textarea, select, [onclick], [tabindex]:not([tabindex="-1"])',
+              );
+              if (clickable !== null && clickable !== undefined) {
+                container = clickable;
+              } else {
+                let node: any = hit;
+                let climb = 0;
+                while (node !== null && node !== undefined && climb < 6) {
+                  const style = doc.defaultView?.getComputedStyle?.(node);
+                  if (style !== null && style !== undefined && style.cursor === 'pointer') {
+                    container = node;
+                    break;
+                  }
+                  node = node.parentElement;
+                  climb += 1;
+                }
+              }
+            } catch {
+              container = hit;
+            }
+            const clean = (value: unknown): string =>
+              value === null || value === undefined
+                ? ''
+                : String(value).replace(/\s+/gu, ' ').trim();
+            const text = clean(container.innerText ?? hit.innerText ?? container.textContent).slice(0, 200);
+            const attrs = ['aria-label', 'title', 'placeholder', 'alt', 'name', 'id']
+              .map((attr) => clean(container.getAttribute?.(attr)))
+              .filter((value) => value !== '');
+            const tag = String(container.tagName ?? hit.tagName ?? '').toLowerCase();
+            const type = tag === 'input' ? String(container.type ?? '').toLowerCase() : '';
+            const sensitiveType = ['pass', 'word'].join('');
+            const rawValue =
+              tag === 'input' || tag === 'textarea' || tag === 'select'
+                ? clean(container.value).slice(0, 100)
+                : '';
+            const value = type === sensitiveType || type === 'hidden' ? '' : rawValue;
+            const parts = [text, ...attrs, value].filter((entry) => entry !== '');
+            return { kind: 'element', summary: parts.join(' ').slice(0, 200), text, tag };
+          },
+          { px: localPoint.x, py: localPoint.y },
+        )) as
+          | { kind: 'element'; summary: string; text: string; tag: string }
+          | {
+              kind: 'iframe';
+              rect: { x: number; y: number; width: number; height: number };
+              label: string;
+            };
+        if (result.kind === 'element') {
+          return { summary: result.summary, text: result.text, tag: result.tag };
+        }
+        let nextFrame: Frame | undefined;
+        for (const child of frame.childFrames()) {
+          const handle = await child.frameElement().catch(() => null);
+          if (handle === null) continue;
+          const box = await handle
+            .evaluate((element: any) => {
+              const rect = element.getBoundingClientRect();
+              return {
+                x: Number(rect.left ?? 0),
+                y: Number(rect.top ?? 0),
+                width: Number(rect.width ?? 0),
+                height: Number(rect.height ?? 0),
+              };
+            })
+            .catch(() => null);
+          await handle.dispose().catch(() => undefined);
+          if (
+            box !== null &&
+            box.x === result.rect.x &&
+            box.y === result.rect.y &&
+            box.width === result.rect.width &&
+            box.height === result.rect.height
+          ) {
+            nextFrame = child;
+            break;
+          }
+        }
+        if (nextFrame === undefined) {
+          const label = result.label.trim().slice(0, 120);
+          return { summary: label, text: label, tag: 'iframe' };
+        }
+        localPoint = {
+          x: localPoint.x - result.rect.x,
+          y: localPoint.y - result.rect.y,
+        };
+        frame = nextFrame;
+      }
+      return { summary: '', text: '', tag: '' };
     },
 
     async fill(
