@@ -81,6 +81,12 @@ export interface BrowserMcpTokenClaims {
   profileBinding?: 'explicit' | 'implicit';
   /** Domain allowlist this job may navigate; an empty array means public-open. */
   allowedDomains: string[];
+  /**
+   * Whether the agent model can read images (Issue #26). Absent means `unknown`. The
+   * gateway reads this as the hard gate for vision-only tools/annotations; type-only here
+   * until WP2 wires it.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
   /** Unix seconds. */
   expiresAtSec: number;
 }
@@ -164,6 +170,11 @@ export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
   signingSecret: string;
+  /**
+   * Whether the agent model can read images (Issue #26). Absent means `unknown`. Used as
+   * the gateway-level fallback/hard gate for vision-only tools and SoM annotation.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
   /** Optional profile store; when a token names a profileKey its state is injected. */
   profileStore?: BrowserProfileStorePort;
   /**

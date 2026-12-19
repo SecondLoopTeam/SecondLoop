@@ -353,6 +353,11 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'vision_downgraded':
       return { ...stream, lastSeq: event.seq };
 
+    // Issue #26: click-location highlight for Live Watch. The card stream is unaffected and
+    // only advances its seq; the canvas overlay consumes the payload separately.
+    case 'browser_pointer':
+      return { ...stream, lastSeq: event.seq };
+
     case 'artifact_ready':
       return {
         ...stream,

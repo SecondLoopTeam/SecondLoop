@@ -258,6 +258,14 @@ export type CanvasStreamEventKind =
    */
   | 'budget_soft_exceeded'
   /**
+   * A browser click is about to land at a normalized viewport coordinate (Issue #26).
+   *
+   * Emitted by the gateway for `browser_click` / `browser_click_at` so Live Watch can draw
+   * a transient target highlight. Payload is {@link BrowserPointerPayload}. Never surfaces
+   * in model-visible tool results; consumers filter strictly by `browserSessionId`.
+   */
+  | 'browser_pointer'
+  /**
    * A previously published browser checkpoint was answered or abandoned.
    *
    * Payload convention: `{ checkpointId, checkpointKind, decision, nodeId?, attempt? }`
@@ -407,6 +415,30 @@ export interface CanvasStreamEvent {
   ts: number;
   kind: CanvasStreamEventKind;
   payload: Record<string, unknown>;
+}
+
+/**
+ * Payload of a `browser_pointer` canvas event (Issue #26).
+ *
+ * Coordinates are normalized to the viewport (`0..1`), so the front-end can map them onto
+ * the decoded frame's natural size regardless of the read-only hub (960×600) versus the
+ * interactive bridge (1280×800). `vw`/`vh` record the viewport pixel size at click time for
+ * cross-checking.
+ */
+export interface BrowserPointerPayload {
+  browserSessionId: string;
+  /** Which tool produced the pointer: ref click or vision coordinate click. */
+  tool: 'browser_click' | 'browser_click_at';
+  /** Normalized x in the viewport, 0..1 from the left edge. */
+  nx: number;
+  /** Normalized y in the viewport, 0..1 from the top edge. */
+  ny: number;
+  /** Viewport width in CSS pixels at click time. */
+  vw: number;
+  /** Viewport height in CSS pixels at click time. */
+  vh: number;
+  /** MCP tool-call id, when the caller wants to correlate the highlight with a log row. */
+  toolCallId?: string;
 }
 
 export interface UsageReport {

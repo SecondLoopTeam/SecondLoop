@@ -135,7 +135,28 @@ export interface BrowserPageSnapshot {
     name: string;
     tag: string;
     inputType?: string;
+    /**
+     * Bounding box in CSS viewport pixels (Issue #26). Relative to the top-left of the
+     * current viewport; when the snapshot is taken as a full-page capture the provider adds
+     * the scroll offset so the rect lines up with the full-page image instead.
+     */
+    rect?: { x: number; y: number; width: number; height: number };
+    /** Whether the element currently intersects the visible viewport. */
+    inViewport?: boolean;
+    /** Whether the element is actually visible (not `display:none`, `visibility:hidden`, zero-size). */
+    visible?: boolean;
+    /** Description of the upper element that hit-tests over this one, when it is covered. */
+    obscuredBy?: string;
+    /** False when the element cannot be reached by `ref` (e.g. inside a cross-origin frame). */
+    clickable?: boolean;
+    /** Serialized frame path identifying a same-origin/accessible iframe; absent for the main frame. */
+    frame?: string;
   }>;
+  /**
+   * Snapshot generation identifier (Issue #26). Refs belong to one generation; a click
+   * carrying a ref from an older snapshot fails fast with a "请先重新获取页面快照" diagnosis.
+   */
+  snapshotId?: string;
   /** Optional viewport screenshot, base64-encoded. */
   screenshotBase64?: string;
   /**
@@ -734,6 +755,8 @@ export const BROWSER_TOOL_NAMES: readonly string[] = [
   'browser_switch_tab',
   'browser_screenshot',
   'request_sensitive_action',
+  // Issue #26: controlled normalized-coordinate click for vision-capable models only.
+  'browser_click_at',
 ];
 
 /** True when a Skill's declared tools include any controlled browser tool. */
