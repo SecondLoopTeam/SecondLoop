@@ -425,6 +425,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                 <li
                   key={profile.id}
                   ref={focused ? focusedRef : undefined}
+                  data-browser-profile={profile.profileKey}
                   {...(focused ? { 'data-focused-profile': 'true' } : {})}
                   className={`flex flex-col gap-1.5 rounded-lg border bg-surface-sunken/50 p-space-sm ${
                     focused ? 'border-accent ring-2 ring-accent' : 'border-border/60'
@@ -458,6 +459,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                       </button>
                       <button
                         type="button"
+                        data-browser-action="revoke"
                         onClick={() => openRevoke(profile)}
                         className="h-6 rounded-lg border border-warning/40 bg-warning-soft/40 px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
                       >
@@ -474,6 +476,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
                       </button>
                       <button
                         type="button"
+                        data-browser-action="delete"
                         onClick={() => openDelete(profile)}
                         className="h-6 rounded-lg border border-danger/40 bg-danger-soft/40 px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
                       >

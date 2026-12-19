@@ -15,12 +15,16 @@ import type {
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import {
+  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+  DEFAULT_STEP_MAX_TOTAL_TOKENS,
   isBlockedHostLikelyInternal,
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   normalizeHostname,
   runBuiltinTransform,
   skillDeclaresBrowserTools,
+  STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV,
+  STEP_MAX_TOTAL_TOKENS_ENV,
 } from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
@@ -37,18 +41,36 @@ import type { Dependencies } from './deps.js';
 
 // Image generation is the slowest step the golden flow runs: one call takes 30-90s in the
 // common case and has been observed near 6 minutes when the provider queues it, on top of
-// the turns that write the manifest. The wall clock is not the only guard — steps and
-// tokens are capped too — so a generous timeout does not buy a runaway run.
-export const DEFAULT_BUDGET: NodeBudget = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
+// the turns that write the manifest. There is no fixed step count any more (Issue #23 WP1):
+// a step is bounded by cumulative tokens and by the active wall-clock, which excludes time
+// the operator spends on a login/approval pause.
+export const DEFAULT_BUDGET: NodeBudget = {
+  // Kept only for old graphs' validation; the execution layer ignores it.
+  maxSteps: 15,
+  maxTokens: 8192,
+  maxTotalTokens: DEFAULT_STEP_MAX_TOTAL_TOKENS,
+  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+};
 
-/**
- * Default step ceiling for a browser (agentic) step.
- *
- * Browsing spends many steps on navigation, snapshots and extraction that a normal skill
- * never needs; the generic 15 ran a real research step out of budget before it finished. Only
- * the default is raised — a higher explicit budget still wins.
- */
-export const BROWSER_DEFAULT_MAX_STEPS = 45;
+function positiveInt(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/** Default cumulative token soft limit, overridable by env. */
+export function resolveDefaultMaxTotalTokens(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return positiveInt(env[STEP_MAX_TOTAL_TOKENS_ENV]) ?? DEFAULT_STEP_MAX_TOTAL_TOKENS;
+}
+
+/** Default active execution wall-clock seconds, overridable by env. */
+export function resolveDefaultActiveWallclockSec(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return positiveInt(env[STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV]) ?? DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC;
+}
 
 export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
 
@@ -65,15 +87,20 @@ export function stepPath(step: StepNode): StepPath {
   return step.executionTier === 'fast' ? 'fast' : 'agentic';
 }
 
-function budgetFor(
-  context: NodeExecutionContext,
-  options: { browser?: boolean } = {},
-): NodeBudget {
+/**
+ * The budget a step actually runs with.
+ *
+ * It fills the two WP1 defaults when an old graph omits them, and it deliberately does NOT
+ * raise `maxSteps` for a browser step any more: there is no step ceiling to raise.
+ */
+function budgetFor(context: NodeExecutionContext): NodeBudget {
   const base = context.planned.node.budget ?? DEFAULT_BUDGET;
-  if (options.browser !== true) return base;
-  return base.maxSteps >= BROWSER_DEFAULT_MAX_STEPS
-    ? base
-    : { ...base, maxSteps: BROWSER_DEFAULT_MAX_STEPS };
+  return {
+    maxSteps: base.maxSteps,
+    maxTokens: base.maxTokens,
+    maxTotalTokens: base.maxTotalTokens ?? resolveDefaultMaxTotalTokens(),
+    timeoutSec: base.timeoutSec ?? resolveDefaultActiveWallclockSec(),
+  };
 }
 
 /**
@@ -356,10 +383,11 @@ export async function startSandboxStep(
   const step = context.planned.node;
   const attempt = context.attempt;
 
-  // Resolve the browser capability first: a browser step gets a larger default step ceiling,
-  // and the LLM proxy budget must agree with what the container is told.
+  // Resolve the browser capability first; the LLM proxy budget and the browser token both
+  // derive from the same effective budget. There is no browser-specific step ceiling any
+  // more (Issue #23 WP1).
   const browserMcp = await maybeIssueBrowserMcp(deps, context);
-  const budget = budgetFor(context, { browser: browserMcp !== undefined });
+  const budget = budgetFor(context);
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
     actorId: deps.config.actorId,
@@ -530,6 +558,20 @@ async function resolveExplicitBrowserProfileKey(
 }
 
 /**
+ * How long a browser MCP token must stay valid for one step.
+ *
+ * The token is checked on every MCP request, and a human pause now stops the step's active
+ * clock without stopping wall-clock time. A token minted for only `timeoutSec` would expire
+ * while the operator is still typing a login, and the first tool call after resume would
+ * be a 401. Add the human-wait window plus a small buffer so resume always has a live token.
+ */
+function browserMcpTokenTtlSec(deps: Dependencies, budget: NodeBudget): number {
+  const configured = (deps.config as { browserHumanLoginWaitSec?: number }).browserHumanLoginWaitSec;
+  const waitSec = typeof configured === 'number' && configured > 0 ? configured : 300;
+  return budget.timeoutSec + waitSec + 60;
+}
+
+/**
  * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
  * tools. Returns undefined for every non-browser step, so their container env stays identical.
  *
@@ -578,9 +620,9 @@ async function maybeIssueBrowserMcp(
     attempt: context.attempt,
     ...(profileKey === undefined ? {} : { profileKey }),
     allowedDomains,
-    // Align the token's life with the node's budget: a token that expires mid-step turns a
-    // long browser step into a 401 storm, and one that outlives the step is a needless window.
-    ttlSec: budgetFor(context).timeoutSec,
+    // Cover the active wall-clock AND a human-wait window, or a pause that is exempt from
+    // the step clock would still let the token expire and every tool after resume would 401.
+    ttlSec: browserMcpTokenTtlSec(deps, budgetFor(context)),
   });
   return {
     browserMcpUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/browser/mcp`,

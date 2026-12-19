@@ -10,6 +10,7 @@ import type {
   BrowserProviderPort,
   BrowserToolContentBlock,
   LocalNetworkAccessCheckpoint,
+  OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
   SerializedBrowserState,
 } from '@secondloop/core';
@@ -111,6 +112,13 @@ export interface BrowserToolEvent {
   toolCallId?: string;
   /** Whether the completed call succeeded (only set on `phase: 'end'`). */
   ok?: boolean;
+  /**
+   * The page URL after a navigation tool completes (only set on `phase: 'end'`).
+   *
+   * Lets the control plane update the run-state's live URL so the Live Watch top bar tracks
+   * the real page during a run instead of staying on the session's initial `about:blank`.
+   */
+  currentUrl?: string;
 }
 
 /** Parameters passed to the lazy per-domain site-session resolver. */
@@ -142,6 +150,7 @@ export type BrowserSiteSessionResolver = (
 /** Outcome accepted by `resolveInterruption`, matching every browser checkpoint kind. */
 export type BrowserInterruptionOutcome =
   | 'resumed'
+  | 'stopped'
   | 'suspended_for_later'
   | 'aborted'
   | 'allow_once'
@@ -186,8 +195,55 @@ export interface BrowserMcpGatewayOptions {
    * tool name and a redacted summary — never cookies, storage, a CDP endpoint or a screenshot.
    */
   onToolEvent?: (event: BrowserToolEvent) => void | Promise<void>;
+  /**
+   * Called once when a brand-new browser session is created for a step (Issue #23 WP3
+   * "即建即见"). The control plane publishes it as a `browser_session_started` event so the
+   * canvas can open a read-only Live Watch without waiting for a checkpoint.
+   */
+  onSessionCreated?: (info: {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    browserSessionId: string;
+    currentUrl?: string;
+  }) => void | Promise<void>;
+  /**
+   * Called when an operator takeover parks a browser tool, so the control plane can publish a
+   * `checkpoint_waiting` of kind `operator_takeover` (Issue #23 WP4). Distinct from
+   * `onCheckpointWaiting` because `operator_takeover` is a step checkpoint, not a browser one.
+   */
+  onOperatorTakeoverWaiting?: (
+    checkpoint: OperatorTakeoverCheckpoint,
+  ) => void | Promise<void>;
+  /**
+   * Called when an attended operator takeover idle-times-out (no user input for
+   * `operatorTakeoverIdleMs`). The server aborts the sandbox job and records the Chinese
+   * reason; the gateway has already released the browser container.
+   */
+  onOperatorIdleStop?: (info: {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    browserSessionId: string;
+    message: string;
+  }) => void | Promise<void>;
+  /**
+   * Attended operator takeover is exempt from the short unattended timeout, but a takeover
+   * left unattended for this long (no keyboard/mouse input) auto-stops and releases. Default 30
+   * minutes (Issue #23 裁定 4).
+   */
+  operatorTakeoverIdleMs?: number;
+  /** Test-injectable clock/timers, used only by the operator-takeover idle window. */
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
   /** Default token lifetime; matches a node budget. */
   tokenTtlSec?: number;
+  /**
+   * Extra token lifetime (ms) granted for the job's accumulated human-pause time, so a long
+   * login or operator takeover cannot expire the token under the resumed step (Issue #23 P0-3).
+   */
+  pausedGraceMs?: (claims: BrowserMcpTokenClaims) => number;
   /** Default browser session lifetime. */
   maxSessionTtlSec?: number;
   /** Default session idle timeout. */
@@ -204,6 +260,15 @@ export interface BrowserMcpGateway {
   /** Wake a `request_human_login` waiting for this session; true when one was resumed. */
   resumePendingLogin(sessionId: string, currentUrl?: string): boolean;
   /**
+   * Flag a live session for an operator takeover (Issue #23 WP4). The next browser tool
+   * boundary parks the tool on an `operator_takeover` wait. Returns `paused` when a wait is
+   * already parked, `pausing` when the request is accepted but a tool is still running (or no
+   * tool has reached a boundary yet), and `not_found` for an unknown session.
+   */
+  requestOperatorTakeover(sessionId: string): 'paused' | 'pausing' | 'not_found';
+  /** Refresh the attended-takeover idle clock on a user input event (keyboard/mouse). */
+  recordUserInput(sessionId: string): void;
+  /**
    * Resolve a pending interruption (any kind) by `checkpointId`, or by kind when the caller
    * only knows the session and kind. Returns true when a waiting call was resolved.
    */
@@ -211,7 +276,7 @@ export interface BrowserMcpGateway {
     sessionId: string,
     checkpointIdOrKind: string | undefined,
     outcome: BrowserInterruptionOutcome,
-    extra?: { currentUrl?: string },
+    extra?: { currentUrl?: string; hint?: string },
   ): boolean;
   /**
    * Release the browser container a job step owns, right now.
@@ -238,10 +303,18 @@ interface GatewaySession {
   sessionId: string;
   claims: BrowserMcpTokenClaims;
   createdAtMs: number;
+  /** Set by `requestOperatorTakeover`; the next browser tool boundary parks on it. */
+  pauseRequested: boolean;
+  /** True while an `operator_takeover` wait is parked (a tool call is blocked). */
+  operatorWaitActive: boolean;
+  /** Wall-clock of the last user input during a takeover, for the idle window. */
+  lastInputAtMs: number;
+  /** Re-arm the attended-takeover idle timer after an input event (set while parked). */
+  resetOperatorIdle?: () => void;
 }
 
 interface PendingInterruption {
-  kind: BrowserCheckpointKind;
+  kind: BrowserCheckpointKind | 'operator_takeover';
   checkpointId: string;
   sessionId: string;
   resolve: (result: InterruptionResult) => void;
@@ -282,6 +355,8 @@ interface GatewayProviderExtras {
     target: { ref?: string; selector?: string },
   ): Promise<BrowserTargetDescription>;
   currentUrl(sessionId: string): Promise<string>;
+  /** Record user activity so the provider does not reap an attended session (touch). */
+  noteUserActivity?(sessionId: string): void;
   injectState(
     sessionId: string,
     state: SerializedBrowserState,
@@ -561,6 +636,20 @@ const BROWSER_TOOL_NAMES = new Set([
 ]);
 
 /**
+ * The navigation tools whose completion moves the browser to a (possibly) new URL.
+ *
+ * When one of these finishes, its result carries the landed `url`; emitting it on the `end`
+ * event lets the Live Watch top bar track the real page instead of freezing on `about:blank`.
+ */
+const NAV_URL_TOOLS = new Set([
+  'browser_goto',
+  'browser_back',
+  'browser_forward',
+  'browser_switch_tab',
+  'browser_click',
+]);
+
+/**
  * A redacted, Chinese, single-line summary of a browser tool call.
  *
  * Deliberately coarse: a goto exposes only host+path (the query/hash can carry a token), a
@@ -688,6 +777,28 @@ function resultText(result: Record<string, unknown>): string {
 }
 
 /**
+ * The landed page URL carried by a navigation tool's result, or undefined.
+ *
+ * The semantic browser tools wrap a `BrowserActionResult` (`{ url, title, … }`) as the JSON
+ * text of the MCP result's first block. Reading `.url` back out lets the `end` tool event
+ * report where the browser actually landed — without a second CDP round-trip per call.
+ */
+function currentUrlFromToolResult(result: Record<string, unknown>): string | undefined {
+  const text = resultText(result);
+  if (text === '') return undefined;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed !== null && typeof parsed === 'object') {
+      const url = (parsed as { url?: unknown }).url;
+      if (typeof url === 'string' && url !== '') return url;
+    }
+  } catch {
+    // Not a JSON result (an error string): no URL to report.
+  }
+  return undefined;
+}
+
+/**
  * The explicitly bound profile key, or undefined.
  *
  * `auto.<domain>` keys are implicit site-session hints produced by site matching: they must
@@ -714,6 +825,8 @@ function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
   switch (outcome) {
     case 'resumed':
       return '人工处理完成，浏览器会话已原位恢复。';
+    case 'stopped':
+      return '人工接管已结束，该步骤已停止。';
     case 'suspended_for_later':
       return '等待人工处理超时，浏览器会话已释放，可稍后继续。';
     case 'aborted':
@@ -729,6 +842,25 @@ function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
     case 'cancel':
       return '用户取消了该操作。';
   }
+}
+
+/**
+ * The resume notice a parked browser tool returns after an operator hand-back (Issue #23 WP4).
+ *
+ * The operator drove the page while the tool was parked, so any element refs the model had are
+ * stale. Rather than silently run the next call against a dead ref, the first resumed call is
+ * answered with this instruction to re-snapshot first.
+ */
+const OPERATOR_RESUME_NOTICE =
+  '人工接管已结束，操作权已交回。因人工接管期间页面可能已变化，请先调用 browser_snapshot 重新读取页面元素引用（ref）后再继续操作，避免使用已失效的旧引用。';
+
+/** Append the operator-resume notice to a computed tool result without dropping its content. */
+function withOperatorResumeNote(result: Record<string, unknown>): Record<string, unknown> {
+  const content = Array.isArray(result['content']) ? result['content'] : [];
+  return {
+    ...result,
+    content: [...content, { type: 'text', text: OPERATOR_RESUME_NOTICE }],
+  };
 }
 
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
@@ -747,6 +879,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   const maxSessionTtlSec = options.maxSessionTtlSec ?? 900;
   const idleTimeoutSec = options.idleTimeoutSec ?? 120;
   const humanLoginWaitMs = options.humanLoginWaitMs ?? 300_000;
+  const operatorTakeoverIdleMs = options.operatorTakeoverIdleMs ?? 30 * 60 * 1000;
+  const nowFn = options.now ?? (() => Date.now());
+  const setTimerFn = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimerFn = options.clearTimer ?? ((timer) => clearTimeout(timer));
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
@@ -779,7 +915,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       return null;
     }
     if (claims.version !== 1) return null;
-    if (claims.expiresAtSec * 1000 < Date.now()) return null;
+    const graceMs = Math.max(0, options.pausedGraceMs?.(claims) ?? 0);
+    if (claims.expiresAtSec * 1000 + graceMs < Date.now()) return null;
     if (!Array.isArray(claims.allowedDomains)) return null;
     return claims;
   }
@@ -833,8 +970,31 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           sessionId: handle.sessionId,
           claims,
           createdAtMs: Date.now(),
+          pauseRequested: false,
+          operatorWaitActive: false,
+          lastInputAtMs: Date.now(),
         };
         sessions.set(identity, session);
+        // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
+        // read-only Live Watch before any checkpoint appears. Best-effort: an observability
+        // failure must never fail the step that just got its browser.
+        let createdUrl: string | undefined;
+        try {
+          createdUrl = await extras.currentUrl?.(handle.sessionId);
+        } catch {
+          createdUrl = undefined;
+        }
+        try {
+          await options.onSessionCreated?.({
+            runId: claims.runId,
+            nodeId: claims.nodeId,
+            attempt: claims.attempt,
+            browserSessionId: handle.sessionId,
+            ...(createdUrl === undefined || createdUrl === '' ? {} : { currentUrl: createdUrl }),
+          });
+        } catch {
+          // Observability must never break session creation.
+        }
         return session;
       } finally {
         creatingClaims.delete(identity);
@@ -865,9 +1025,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     };
   }
 
-  function findSessionBySessionId(
-    sessionId: string,
-  ): { sessionId: string; claims: BrowserMcpTokenClaims } | undefined {
+  function findSessionBySessionId(sessionId: string): GatewaySession | undefined {
     for (const session of sessions.values()) {
       if (session.sessionId === sessionId) return session;
     }
@@ -1003,7 +1161,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     sessionId: string,
     checkpointIdOrKind: string | undefined,
     outcome: BrowserInterruptionOutcome,
-    extra?: { currentUrl?: string },
+    extra?: { currentUrl?: string; hint?: string },
   ): boolean {
     let found: PendingInterruption | undefined;
     if (checkpointIdOrKind === undefined || checkpointIdOrKind === '') {
@@ -1017,16 +1175,152 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         );
       }
     }
-    if (found === undefined) return false;
+    if (found === undefined) {
+      // A takeover can be flagged before any browser tool reaches a boundary, so no wait is
+      // parked yet. A hand-back/stop decision must still clear the flag, or the next browser
+      // tool would park on a takeover the operator already ended.
+      if (outcome === 'resumed' || outcome === 'stopped') {
+        const session = findSessionBySessionId(sessionId);
+        if (session !== undefined) {
+          session.pauseRequested = false;
+          session.operatorWaitActive = false;
+        }
+      }
+      return false;
+    }
     clearTimeout(found.timer);
     pendingInterruptions.delete(`${found.sessionId}:${found.checkpointId}`);
     const resolvedUrl = extra?.currentUrl ?? found.currentUrl;
+    const hint = extra?.hint;
+    const baseMessage = outcomeMessage(outcome);
     found.resolve({
       outcome,
       ...(resolvedUrl === undefined ? {} : { currentUrl: resolvedUrl }),
-      message: outcomeMessage(outcome),
+      message:
+        hint === undefined || hint.trim() === ''
+          ? baseMessage
+          : `${baseMessage}操作员补充说明：${hint.trim()}`,
     });
     return true;
+  }
+
+  /**
+   * The gateway-side gate of the operator takeover double lock (Issue #23 WP4, 裁定 1).
+   *
+   * The control plane also queues a `pause` on the step-internal channel (the harness-side
+   * gate); whichever the step reaches first freezes it. Here the browser tool boundary parks
+   * the tool call on an `operator_takeover` wait until the operator hands back or stops. The
+   * wait is exempt from the short unattended timeout but auto-stops after `operatorTakeoverIdleMs`
+   * of zero user input (裁定 4).
+   */
+  async function awaitOperatorTakeover(session: GatewaySession): Promise<'resumed' | 'stopped'> {
+    const claims = session.claims;
+    const checkpointId = randomUUID();
+    session.operatorWaitActive = true;
+    let currentUrl: string | undefined;
+    try {
+      currentUrl = await extras.currentUrl?.(session.sessionId);
+    } catch {
+      currentUrl = undefined;
+    }
+    const siteDomain = domainFromUrl(currentUrl);
+    const profileKey = explicitProfileKey(claims);
+    const checkpoint: OperatorTakeoverCheckpoint = {
+      checkpointKind: 'operator_takeover',
+      checkpointId,
+      browserSessionId: session.sessionId,
+      runId: claims.runId,
+      nodeId: claims.nodeId,
+      attempt: claims.attempt,
+      reason: '用户请求暂停并接管浏览器，等待人工操作完成',
+      ...(profileKey === undefined ? {} : { profileKey }),
+      ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
+      ...(siteDomain === undefined ? {} : { siteDomain }),
+      deadlineAtMs: nowFn() + operatorTakeoverIdleMs,
+    };
+    try {
+      await options.onOperatorTakeoverWaiting?.(checkpoint);
+    } catch {
+      // Observability must never break the pause.
+    }
+    await provider.setSessionStatus(session.sessionId, 'awaiting_human_login').catch(() => undefined);
+    const key = `${session.sessionId}:${checkpointId}`;
+    return await new Promise<'resumed' | 'stopped'>((resolve) => {
+      let settled = false;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (outcome: 'resumed' | 'stopped'): void => {
+        if (settled) return;
+        settled = true;
+        if (idleTimer !== undefined) clearTimerFn(idleTimer);
+        pendingInterruptions.delete(key);
+        session.operatorWaitActive = false;
+        session.resetOperatorIdle = undefined;
+        session.pauseRequested = false;
+        void provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
+        resolve(outcome);
+      };
+      const pending: PendingInterruption = {
+        kind: 'operator_takeover',
+        checkpointId,
+        sessionId: session.sessionId,
+        resolve: (result) => finish(result.outcome === 'resumed' ? 'resumed' : 'stopped'),
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+        ...(currentUrl === undefined ? {} : { currentUrl }),
+      };
+      const armIdle = (): void => {
+        if (idleTimer !== undefined) clearTimerFn(idleTimer);
+        session.lastInputAtMs = nowFn();
+        idleTimer = setTimerFn(() => {
+          void (async () => {
+            await provider
+              .releaseSession(session.sessionId, 'operator_takeover_idle_timeout')
+              .catch(() => undefined);
+            const message = '人工接管 30 分钟无操作，已自动停止并释放资源';
+            try {
+              await options.onOperatorIdleStop?.({
+                runId: claims.runId,
+                nodeId: claims.nodeId,
+                attempt: claims.attempt,
+                browserSessionId: session.sessionId,
+                message,
+              });
+            } catch {
+              // Recording the timeout must not re-open the wait.
+            }
+            finish('stopped');
+          })();
+        }, operatorTakeoverIdleMs);
+        idleTimer.unref?.();
+        pending.timer = idleTimer;
+      };
+      session.resetOperatorIdle = armIdle;
+      armIdle();
+      pendingInterruptions.set(key, pending);
+    });
+  }
+
+  async function parkForOperatorTakeover(
+    claims: BrowserMcpTokenClaims,
+  ): Promise<'resumed' | 'stopped' | null> {
+    const session = sessions.get(claimIdentity(claims));
+    if (session === undefined || session.pauseRequested !== true) return null;
+    if (session.operatorWaitActive) return null;
+    return await awaitOperatorTakeover(session);
+  }
+
+  function requestOperatorTakeoverImpl(sessionId: string): 'paused' | 'pausing' | 'not_found' {
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return 'not_found';
+    session.pauseRequested = true;
+    return session.operatorWaitActive ? 'paused' : 'pausing';
+  }
+
+  function recordUserInputImpl(sessionId: string): void {
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return;
+    session.lastInputAtMs = nowFn();
+    extras.noteUserActivity?.(session.sessionId);
+    if (session.operatorWaitActive) session.resetOperatorIdle?.();
   }
 
   async function handleLocalAccessRequest(request: LocalAccessRequest): Promise<LocalAccessDecision> {
@@ -1216,6 +1510,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     claims: BrowserMcpTokenClaims,
     toolCallId: string | undefined,
     ok?: boolean,
+    currentUrl?: string,
   ): Promise<void> {
     if (options.onToolEvent === undefined) return;
     try {
@@ -1228,6 +1523,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         attempt: claims.attempt,
         ...(toolCallId === undefined ? {} : { toolCallId }),
         ...(phase === 'end' ? { ok: ok !== false } : {}),
+        ...(phase === 'end' && currentUrl !== undefined && currentUrl !== ''
+          ? { currentUrl }
+          : {}),
       });
     } catch {
       // Observability must never break the tool call it observes.
@@ -1250,21 +1548,51 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (tracked) await emitToolEvent('start', name, actionDetail, claims, toolCallId);
     let ok = true;
     let endDetail = actionDetail;
+    let landedUrl: string | undefined;
     try {
+      // 双闸 (Issue #23 WP4): a pause requested while the step was idle parks here *before* the
+      // tool runs. After an operator takeover the element refs the model held are stale, so the
+      // resumed call asks it to re-snapshot instead of running with a dead ref.
+      const preGate = await parkForOperatorTakeover(claims);
+      if (preGate === 'resumed') {
+        // A normal hand-back is not a failed tool call (P2-6): keep `ok=true` so the
+        // execution log does not paint a successful resume red as a failure.
+        endDetail = '人工接管已结束，等待重新快照';
+        return toolResult({ status: 'operator_takeover_resumed', message: OPERATOR_RESUME_NOTICE });
+      }
+      if (preGate === 'stopped') {
+        ok = false;
+        endDetail = '人工接管已停止';
+        return toolResult({ status: 'operator_takeover_stopped', message: '人工接管已结束并停止了该步骤。' });
+      }
       const result = await runTool(name, args, claims);
+      // Capture the landed page URL from a navigation result so the `end` event can carry
+      // `currentUrl` and the Live Watch top bar tracks the real page (P1-3).
+      if (tracked && NAV_URL_TOOLS.has(name) && result['isError'] !== true) {
+        landedUrl = currentUrlFromToolResult(result);
+      }
+      // A pause requested *while this (possibly long) tool ran parks now, before control returns
+      // to the model. The computed result is preserved and annotated so no work is lost.
+      const postGate = await parkForOperatorTakeover(claims);
+      if (postGate === 'stopped') {
+        ok = false;
+        endDetail = '人工接管已停止';
+        return toolResult({ status: 'operator_takeover_stopped', message: '人工接管已结束并停止了该步骤。' });
+      }
       // A tool can report failure without throwing (`isError` in the MCP result), e.g. a
       // rejected navigation or a missing required argument.
       if (tracked && result['isError'] === true) {
         ok = false;
         endDetail = summariseToolError(resultText(result));
       }
+      if (postGate === 'resumed') return withOperatorResumeNote(result);
       return result;
     } catch (error) {
       ok = false;
       endDetail = summariseToolError(error);
       throw error;
     } finally {
-      if (tracked) await emitToolEvent('end', name, endDetail, claims, toolCallId, ok);
+      if (tracked) await emitToolEvent('end', name, endDetail, claims, toolCallId, ok, landedUrl);
     }
   }
 
@@ -1698,6 +2026,14 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
     resolveInterruption(sessionId, checkpointIdOrKind, outcome, extra) {
       return resolveInterruptionImpl(sessionId, checkpointIdOrKind, outcome, extra);
+    },
+
+    requestOperatorTakeover(sessionId: string) {
+      return requestOperatorTakeoverImpl(sessionId);
+    },
+
+    recordUserInput(sessionId: string) {
+      recordUserInputImpl(sessionId);
     },
 
     async releaseJobSession(workspaceId, runId, nodeId, attempt, reason) {

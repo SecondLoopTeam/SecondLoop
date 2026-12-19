@@ -1,9 +1,11 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpOutputSaver } from '@earendil-works/pi-mcp';
-import type { ArtifactType, OutputManifest } from '@secondloop/core';
+import type { ArtifactType, OutputManifest, StallReport } from '@secondloop/core';
+import type { AgentEventReporter } from './agent-event-reporter.js';
 import {
   collectOutput,
   type CollectableArtifact,
@@ -20,6 +22,13 @@ import {
   prepareWorkspaceInput,
   type WorkspaceInputReport,
 } from './workspace-input.js';
+import type { ControlPoller } from './control-poll.js';
+import {
+  ProgressTracker,
+  resolveProgressLimits,
+  resolveStallUnattendedTimeoutMs,
+  type ProgressLimits,
+} from './step-progress.js';
 
 /**
  * The trusted outer harness that wraps one untrusted Skill process.
@@ -28,6 +37,11 @@ import {
  * contract, the MCP tools the Skill is allowed to use, and `/workspace/output/manifest.json`
  * validation. It holds no sandbox control and no callback signing — those arrive with the
  * control-plane adapters.
+ *
+ * Issue #23 WP2 adds a *result-state* no-progress guard over every tool (not just the
+ * browser) plus the `stalled` soft-pause: when the guard trips, the harness reports the stall
+ * on the step-internal control channel and blocks for a human decision instead of killing the
+ * step outright.
  */
 
 export const SKILL_DIR_NAME = 'skill';
@@ -59,19 +73,31 @@ export interface CreateHarnessOptions {
    */
   extraTools?: readonly AgentTool[];
   /**
-   * Hard ceiling on tool/model loop iterations for one run.
-   *
-   * A Skill that loops (a tool that never satisfies the model, a retry it cannot break) would
-   * otherwise burn the whole wall-clock budget before the sandbox times it out. When the
-   * count exceeds this the agent is aborted immediately and `run()` throws a clear error.
-   */
-  maxSteps?: number;
-  /**
    * Where oversized MCP text results are written. Defaults to `<workspaceDir>/mcp-output/`
    * so the model can read the full output back with `read_file` instead of losing the
    * middle of a long snapshot to the 20KiB inline limit.
    */
   saveOutput?: McpOutputSaver;
+  /**
+   * The step-internal control channel (Issue #23 WP2). When present, the harness polls it at
+   * every tool boundary (pause/resume/stop/steer/hint) and, when the no-progress guard
+   * trips, reports the stall and blocks for a decision. When absent (unit tests, a bare
+   * harness), a trip falls back to a hard local stop.
+   */
+  control?: ControlPoller;
+  /** Override the progress thresholds (defaults come from env; product-owner values). */
+  progressLimits?: ProgressLimits;
+  /** How long to wait between control polls while blocked on a decision. */
+  controlPollIntervalMs?: number;
+  /** Unattended decision timeout (ms) after which the harness stops itself locally. */
+  decisionTimeoutMs?: number;
+  /** Injectable sleep, for tests that must not wait real time. */
+  sleep?: (ms: number) => Promise<void>;
+  /**
+   * The non-browser tool/phase event reporter (Issue #23 WP5). Optional: a bare harness or a
+   * unit test passes none, and the tool hooks then report nothing.
+   */
+  agentEvents?: AgentEventReporter;
 }
 
 export interface HarnessRunResult {
@@ -80,53 +106,301 @@ export interface HarnessRunResult {
   messages: AgentMessage[];
 }
 
-/** Live loop guard shared between the harness and its `beforeToolCall` hook. */
+/** Live loop guard shared between the harness and its tool hooks. */
 interface LoopGuard {
-  /** Every tool call attempted, including ones the guard blocks. */
+  /** Every tool call attempted, for telemetry only; it never blocks by count. */
   toolCalls: number;
-  /** The `maxSteps` ceiling tripped. */
-  exceededMaxSteps: boolean;
-  /** The ceiling, when the caller set one. */
-  maxSteps?: number;
-  /** The anti-idle guard tripped. */
+  /** The anti-idle guard tripped and the run should end with `stallReason`. */
   stalled: boolean;
   /** The message the anti-idle guard stopped with. */
   stallReason?: string;
-  /** Signature of the last browser tool call (`name` + canonical args). */
-  lastBrowserSignature?: string;
-  /** How many times that exact browser call has repeated consecutively. */
-  browserRepeatStreak: number;
+  /** This step's Skill declares the controlled browser tools (same test the executor uses). */
+  browserStep: boolean;
+  /** Consecutive non-browser calls so far, reset the moment a browser tool is called. */
+  leadingNonBrowserBeforeBrowser: number;
+  /** A browser tool has completed successfully — the browser is working, no nudge needed. */
+  browserNavSucceeded: boolean;
+  /** The one-shot browser-first correction was already sent. */
+  browserFirstCorrectionSent: boolean;
+  /** Injects a steering message; wired to `agent.steer` once the agent exists. */
+  requestBrowserFirstSteer?: (instruction: string) => void;
+  /** Bounded tail of the most recent tool actions, for a stall report. */
+  recentActions: string[];
+  /** The last URL a browser tool reported, for a stall report. */
+  currentUrl?: string;
 }
 
 /**
- * How many identical consecutive browser calls mean "no progress".
+ * How many leading non-browser tool calls mean "the model is not using the browser".
  *
- * A model stuck on a login wall or a broken selector re-issues the same `browser_goto` or
- * `browser_snapshot` with the same arguments; a real action (a click, a fill, a new URL)
- * always changes the signature and resets the streak, so a legitimate sequence never trips it.
+ * This is the K in the browser-first correction: after this many calls with no browser tool
+ * in between, a single strong Chinese steer is injected so the step stops spinning on local
+ * file tools and opens the target page.
  */
-const STALL_REPEAT_LIMIT = 5;
+const BROWSER_FIRST_CORRECTION_K = 3;
 
-/** Canonical JSON so argument key order cannot make the same call look different. */
-function canonicalArgs(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? String(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalArgs).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalArgs(record[key])}`)
-    .join(',')}}`;
+/** How many recent actions a stall report carries to the operator. */
+const STALL_RECENT_ACTIONS = 8;
+
+/** A stable, short digest for a fingerprint string. */
+function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 20);
 }
 
 /**
  * Whether a tool call is one of the controlled browser tools.
  *
- * MCP tools reach the agent as `mcp__<server>__<tool>` (server `browser`), while a direct
- * extra tool keeps the bare name; both spellings must count so a real container's browser
- * calls are guarded and the bare form in a test is too.
+ * Since Issue #23 WP0 the single `browser` MCP server registers its tools under their bare
+ * names (`browser_goto`, `request_human_login`), while a direct extra tool keeps the bare
+ * name too; older/other deployments may still use the qualified `mcp__browser__<tool>` form.
+ * Both spellings — and the two `request_*` tools that carry no `browser_` prefix — must count,
+ * so the anti-idle and browser-first guards work on the path production actually takes.
  */
 function isBrowserToolName(name: string): boolean {
-  return name.startsWith('browser_') || name.startsWith('mcp__browser__');
+  return (
+    name.startsWith('browser_') ||
+    name.startsWith('mcp__browser__') ||
+    name === 'request_human_login' ||
+    name === 'request_sensitive_action'
+  );
+}
+
+/** The bare tool name without the `mcp__<server>__` qualification. */
+function bareToolName(name: string): string {
+  return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+}
+
+/**
+ * True when a Skill's declared tools include any controlled browser tool.
+ *
+ * This mirrors `@secondloop/core`'s `skillDeclaresBrowserTools` and is re-implemented here on
+ * purpose: the harness bundle (`esbuild --packages=external`) treats `@secondloop/core` as an
+ * external package that is not installed in the sandbox image, so only its *types* may be
+ * imported (they are erased at build time). A runtime value import would crash the container
+ * with `ERR_MODULE_NOT_FOUND`.
+ */
+function declaresBrowserTools(allowedTools: readonly string[]): boolean {
+  return allowedTools.some((tool) => isBrowserToolName(tool) || tool.startsWith('mcp__browser'));
+}
+
+/** The concatenated text blocks of a tool result. */
+function resultTextOf(result: unknown): string {
+  const content = (result as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'text') {
+      parts.push(String((block as { text?: unknown }).text ?? ''));
+    }
+  }
+  return parts.join('\n');
+}
+
+/**
+ * The progress fingerprint of one browser tool result.
+ *
+ * Deliberately keyed on what the operator would call "the page changed": the final URL for a
+ * goto, the visible text + interactive refs for a snapshot, the extracted content for an
+ * extract, and the real scroll position/size (plus the provider's `contentChanged` and visible
+ * summary) for a scroll. A scroll that keeps moving — or an infinite list that keeps growing —
+ * changes these, so a legitimate 20/50-item scroll never looks like a stall.
+ */
+function browserResultFingerprint(bareName: string, text: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined;
+  const r = parsed as Record<string, unknown>;
+  switch (bareName) {
+    case 'browser_goto':
+      return digest(JSON.stringify({ url: r.url, title: r.title }));
+    case 'browser_snapshot': {
+      const elements = Array.isArray(r.elements) ? r.elements : [];
+      const elementSig = elements
+        .map((entry) => {
+          const el = entry as Record<string, unknown>;
+          return `${String(el.ref ?? '')}:${String(el.role ?? '')}:${String(el.name ?? '')}`;
+        })
+        .join('|');
+      const visible =
+        typeof r.visibleText === 'string'
+          ? r.visibleText
+          : typeof r.text === 'string'
+            ? r.text
+            : '';
+      return digest(
+        JSON.stringify({
+          url: r.url,
+          title: r.title,
+          elementSig,
+          visible: visible.slice(0, 4000),
+          axSummary: typeof r.axSummary === 'string' ? r.axSummary : '',
+        }),
+      );
+    }
+    case 'browser_extract':
+      return digest(JSON.stringify({ url: r.url, content: String(r.content ?? '').slice(0, 4000) }));
+    case 'browser_scroll':
+      return digest(
+        JSON.stringify({
+          scrollY: r.scrollY,
+          scrollHeight: r.scrollHeight,
+          viewportHeight: r.viewportHeight,
+          contentChanged: r.contentChanged,
+          visibleSummary: typeof r.visibleSummary === 'string' ? r.visibleSummary.slice(0, 300) : undefined,
+        }),
+      );
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Compute the progress fingerprint for one completed tool call.
+ *
+ * Returns undefined when the result cannot be fingerprinted (the tracker then treats it as
+ * progress, so the guard never hard-stops on an unknown tool). The tool name is folded in so
+ * two different tools that happen to return the same text are not conflated into a fake loop.
+ */
+async function computeResultFingerprint(
+  name: string,
+  result: unknown,
+): Promise<string | undefined> {
+  const text = resultTextOf(result);
+  if (isBrowserToolName(name)) {
+    const bare = bareToolName(name);
+    const specific = browserResultFingerprint(bare, text);
+    const value = specific ?? (text === '' ? undefined : digest(text));
+    return value === undefined ? undefined : `${bare}|${value}`;
+  }
+  switch (name) {
+    case 'read_file':
+      return `read_file|${digest(text)}`;
+    case 'write_file':
+    case 'copy_file': {
+      // The bytes written are the real progress signal, not the "Wrote <path>" message. The
+      // path is on `details`, so read it back and hash it; fall back to the message when the
+      // read fails (a vanished temp file must not trip the guard).
+      const details = (result as { details?: unknown } | undefined)?.details;
+      const path =
+        details !== null && typeof details === 'object'
+          ? (details as { path?: unknown }).path
+          : undefined;
+      if (typeof path === 'string') {
+        try {
+          const bytes = await readFile(path);
+          return `${name}|${digest(bytes.toString('base64'))}`;
+        } catch {
+          return `${name}|${digest(text)}`;
+        }
+      }
+      return `${name}|${digest(text)}`;
+    }
+    default:
+      return text === '' ? undefined : `${name}|${digest(text)}`;
+  }
+}
+
+/** A short, operator-facing summary of one tool action, for the stall report. */
+function summarizeAction(name: string, args: unknown, result: unknown): {
+  summary: string;
+  currentUrl?: string;
+} {
+  if (isBrowserToolName(name)) {
+    const bare = bareToolName(name);
+    let url: string | undefined;
+    try {
+      const parsed = JSON.parse(resultTextOf(result));
+      if (parsed !== null && typeof parsed === 'object' && typeof (parsed as { url?: unknown }).url === 'string') {
+        url = (parsed as { url: string }).url;
+      }
+    } catch {
+      // not JSON — fall through to the argument URL, if any
+    }
+    if (url === undefined && args !== null && typeof args === 'object') {
+      const argUrl = (args as { url?: unknown }).url;
+      if (typeof argUrl === 'string') url = argUrl;
+    }
+    return { summary: url === undefined ? bare : `${bare} ${url}`, ...(url === undefined ? {} : { currentUrl: url }) };
+  }
+  const path = args !== null && typeof args === 'object' ? (args as { path?: unknown }).path : undefined;
+  return { summary: typeof path === 'string' ? `${name} ${path}` : name };
+}
+
+/**
+ * The workspace-relative path a non-browser tool touched, for the agent-event stream.
+ *
+ * The model may hand a tool `/workspace/...` (the documented alias), a real absolute path, or
+ * a relative one. The operator must see neither the host mount point nor a `..` escape, so an
+ * absolute path outside the workspace is reduced to its basename and the rest reported
+ * relative to the workspace root.
+ */
+function reportableToolPath(workspaceDir: string, toolName: string, args: unknown): string | undefined {
+  if (args === null || typeof args !== 'object') return undefined;
+  const record = args as Record<string, unknown>;
+  const raw = toolName === 'copy_file' ? record['to'] : record['path'];
+  if (typeof raw !== 'string' || raw === '') return undefined;
+  const aliased =
+    raw === '/workspace'
+      ? workspaceDir
+      : raw.startsWith('/workspace/')
+        ? resolve(workspaceDir, raw.slice('/workspace/'.length))
+        : raw;
+  const absolute = isAbsolute(aliased) ? resolve(aliased) : resolve(workspaceDir, aliased);
+  const rel = relative(workspaceDir, absolute);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return basename(raw);
+  return rel.split('\\').join('/');
+}
+
+/** A one-line, workspace-redacted tool-error summary; never the raw result (which may hold content). */
+function redactedErrorSummary(workspaceDir: string, result: unknown): string | undefined {
+  const text = resultTextOf(result)
+    .split(workspaceDir)
+    .join('<workspace>')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text === '' ? undefined : text.slice(0, 240);
+}
+
+/**
+ * Debug seam for the Issue #23 WP0 root-cause investigation.
+ *
+ * Gated by `SECONDLOOP_DEBUG_TOOLTRACE=1`, so a normal run prints nothing and the output
+ * an operator sees is unchanged. When on, every tool call the loop emits is written to
+ * stderr (which the sandbox forwards into `container.log`).
+ */
+function attachToolTrace(agent: Agent): void {
+  agent.subscribe((event) => {
+    if (event.type === 'tool_execution_start') {
+      console.error(
+        `[tooltrace] start name=${event.toolName} isBrowser=${String(isBrowserToolName(event.toolName))}`,
+      );
+      return;
+    }
+    if (event.type === 'tool_execution_end') {
+      let summary = '';
+      if (event.isError) {
+        const content = (event.result as { content?: unknown } | undefined)?.content;
+        if (Array.isArray(content)) {
+          summary = content
+            .map((block) =>
+              typeof block === 'object' && block !== null && 'text' in block
+                ? String((block as { text?: unknown }).text ?? '')
+                : '',
+            )
+            .join(' ')
+            .replace(/\s+/gu, ' ')
+            .slice(0, 240);
+        }
+      }
+      console.error(
+        `[tooltrace] end name=${event.toolName} isBrowser=${String(isBrowserToolName(event.toolName))} isError=${String(event.isError)}${summary === '' ? '' : ` error=${JSON.stringify(summary)}`}`,
+      );
+    }
+  });
 }
 
 export class SkillHarness {
@@ -140,8 +414,17 @@ export class SkillHarness {
   private readonly closeMcp: () => Promise<void>;
   /** When this harness was created; the base for `durationMs` and `sandboxSeconds`. */
   private readonly startedAtMs: number = Date.now();
-  /** Live counters for the step ceiling and the anti-idle guard, shared with `beforeToolCall`. */
+  /** Live counters for telemetry and the guard, shared with the tool hooks. */
   private readonly guard: LoopGuard;
+  /** The result-state no-progress tracker (Issue #23 WP2). */
+  private readonly progress: ProgressTracker;
+  /** The step-internal control channel, when one is wired. */
+  private readonly control?: ControlPoller;
+  /** The non-browser tool/phase event reporter (Issue #23 WP5), when one is wired. */
+  private readonly agentEvents?: AgentEventReporter;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly pollIntervalMs: number;
+  private readonly decisionTimeoutMs: number;
 
   private constructor(params: {
     workspaceDir: string;
@@ -152,6 +435,12 @@ export class SkillHarness {
     mcpContributed: Record<string, string[]>;
     closeMcp: () => Promise<void>;
     guard: LoopGuard;
+    progress: ProgressTracker;
+    control?: ControlPoller;
+    sleep: (ms: number) => Promise<void>;
+    pollIntervalMs: number;
+    decisionTimeoutMs: number;
+    agentEvents?: AgentEventReporter;
   }) {
     this.workspaceDir = params.workspaceDir;
     this.skillManifest = params.skillManifest;
@@ -161,6 +450,12 @@ export class SkillHarness {
     this.mcpContributed = params.mcpContributed;
     this.closeMcp = params.closeMcp;
     this.guard = params.guard;
+    this.progress = params.progress;
+    if (params.control !== undefined) this.control = params.control;
+    if (params.agentEvents !== undefined) this.agentEvents = params.agentEvents;
+    this.sleep = params.sleep;
+    this.pollIntervalMs = params.pollIntervalMs;
+    this.decisionTimeoutMs = params.decisionTimeoutMs;
   }
 
   /**
@@ -193,13 +488,35 @@ export class SkillHarness {
       (tool) => allowed.size === 0 || allowed.has(tool.name),
     );
 
+    // Browser-first fail-fast (Issue #23 WP0). A Skill that declares the controlled browser
+    // tools must actually receive them. If the assembled tool set has no browser tool at all
+    // (the gateway did not issue a token, or returned an empty tool list), running anyway
+    // would leave the model only local file tools and let it spin without ever browsing with
+    // zero browser sessions — exactly the graph=8d6f8b04 failure. Fail here, loudly, instead.
+    const browserStep = declaresBrowserTools(skillManifest.frontmatter.allowedTools);
+    const browserToolsAvailable = [...mcp.tools, ...extras].some((tool) =>
+      isBrowserToolName(tool.name),
+    );
+    if (browserStep && !browserToolsAvailable) {
+      throw new Error(
+        '浏览器工具未装载，已中止以避免空转（本步骤声明了浏览器工具，但运行环境中没有可用的浏览器工具；请检查浏览器 MCP 网关是否已签发令牌并正常返回工具）',
+      );
+    }
+
     const guard: LoopGuard = {
       toolCalls: 0,
-      exceededMaxSteps: false,
-      ...(options.maxSteps === undefined ? {} : { maxSteps: options.maxSteps }),
       stalled: false,
-      browserRepeatStreak: 0,
+      browserStep,
+      leadingNonBrowserBeforeBrowser: 0,
+      browserNavSucceeded: false,
+      browserFirstCorrectionSent: false,
+      recentActions: [],
     };
+    const progress = new ProgressTracker(options.progressLimits ?? resolveProgressLimits());
+
+    // `beforeToolCall`/`afterToolCall` run during `run()`, after the instance exists, so a
+    // captured reference is enough to reach the instance helpers from the closures.
+    let self: SkillHarness | undefined;
 
     const agent = new Agent({
       streamFn,
@@ -207,46 +524,125 @@ export class SkillHarness {
         systemPrompt: systemMessage,
         tools: [...mcp.tools, ...extras],
       },
-      // `beforeToolCall` runs before a tool executes, so `{ block, terminate }` stops the
-      // loop *before* doing the blocked work. Two guards share it:
-      //  1. `maxSteps` — a hard ceiling on tool calls; at most `maxSteps` actually run.
-      //  2. anti-idle — a browser skill stuck re-issuing the same action without the page
-      //     changing. A real navigation/click/fill changes the call signature and resets the
-      //     streak, so only a genuine no-progress loop trips it.
+      // `beforeToolCall` runs before a tool executes. It drives the browser-first nudge and
+      // is the *step-internal control boundary* (Issue #23 WP2): a `stop` blocks the call and
+      // terminates, a `pause` parks here until `resume`/`stop`. There is deliberately no fixed
+      // step ceiling (Issue #23 WP1).
       beforeToolCall: async (context) => {
         guard.toolCalls += 1;
-        if (guard.maxSteps !== undefined && guard.toolCalls > guard.maxSteps) {
-          guard.exceededMaxSteps = true;
-          // `terminate: true` stops the loop after this batch immediately. We must NOT call
-          // `agent.abort()` here: an aborted signal makes the loop replace this blocked
-          // result with a plain "Operation aborted" one that lacks `terminate`, which would
-          // let the very loop we are stopping keep going.
-          return {
-            block: true,
-            terminate: true,
-            reason: `步骤执行超过安全步数上限（${guard.maxSteps} 步），已自动停止以防止死循环`,
-          };
-        }
         const name = context.toolCall.name;
-        if (isBrowserToolName(name)) {
-          const signature = `${name}:${canonicalArgs(context.args)}`;
-          if (signature === guard.lastBrowserSignature) {
-            guard.browserRepeatStreak += 1;
-          } else {
-            guard.lastBrowserSignature = signature;
-            guard.browserRepeatStreak = 1;
+        const isBrowser = isBrowserToolName(name);
+        // Tool action telemetry (Issue #23 WP5): non-browser tools (file tools, the control
+        // check) never reach the browser gateway, so report their start here. Fire-and-forget:
+        // `report` only enqueues, so a slow control plane never delays the tool. Browser tools
+        // are already published by the gateway and are skipped to avoid a duplicate.
+        if (!isBrowser) {
+          const path = reportableToolPath(workspaceDir, name, context.args);
+          self!.agentEvents?.report({
+            kind: 'tool_start',
+            toolName: name,
+            ...(path === undefined ? {} : { path }),
+          });
+        }
+        // Browser-first correction (Issue #23 WP0): a browser step whose first calls are all
+        // local (non-browser) tools is nudged once, hard, toward the browser. A real browser
+        // call resets the lead counter, and a successful browser tool suppresses the nudge —
+        // so a step that is already browsing is never interrupted.
+        if (guard.browserStep) {
+          if (isBrowser) {
+            guard.leadingNonBrowserBeforeBrowser = 0;
+          } else if (!guard.browserNavSucceeded) {
+            guard.leadingNonBrowserBeforeBrowser += 1;
+            if (
+              guard.leadingNonBrowserBeforeBrowser >= BROWSER_FIRST_CORRECTION_K &&
+              !guard.browserFirstCorrectionSent
+            ) {
+              guard.browserFirstCorrectionSent = true;
+              guard.requestBrowserFirstSteer?.(
+                '本步骤必须用浏览器工具打开目标页，不要用本地文件工具代替浏览。请立即调用 browser_goto 打开目标页面，再用 browser_snapshot / browser_extract 读取内容。',
+              );
+            }
           }
-          if (guard.browserRepeatStreak > STALL_REPEAT_LIMIT) {
+        }
+        // The step-internal control boundary. Light poll every call; a pause parks here.
+        if (self!.control !== undefined) {
+          const boundary = await self!.applyBoundaryCommands();
+          if (boundary.block) {
             guard.stalled = true;
-            guard.stallReason = `检测到连续 ${String(guard.browserRepeatStreak)} 次相同的浏览器操作且页面没有进展，已自动停止以防止空转`;
+            guard.stallReason = boundary.reason ?? '用户已停止';
             return { block: true, terminate: true, reason: guard.stallReason };
           }
         }
+        if (guard.stalled) {
+          return { block: true, terminate: true, reason: guard.stallReason };
+        }
+        return undefined;
+      },
+      // `afterToolCall` runs after a tool executes with its result in hand — the place a
+      // result-state guard must live. It records the result fingerprint (or error) and, when
+      // the streak trips, either soft-pauses for a decision or falls back to a hard stop.
+      afterToolCall: async (context) => {
+        const name = context.toolCall.name;
+        // Tool action telemetry (Issue #23 WP5): report the outcome for non-browser tools. The
+        // payload carries only the tool name, the relative path, success and a bounded
+        // redacted error — never the tool result (which can be file content) and never a host
+        // absolute path. Browser tools are the gateway's to report.
+        if (!isBrowserToolName(name)) {
+          const path = reportableToolPath(workspaceDir, name, context.args);
+          const ok = !context.isError;
+          const error = ok ? undefined : redactedErrorSummary(workspaceDir, context.result);
+          self!.agentEvents?.report({
+            kind: 'tool_end',
+            toolName: name,
+            ...(path === undefined ? {} : { path }),
+            ok,
+            ...(error === undefined ? {} : { error }),
+          });
+        }
+        if (guard.browserStep && isBrowserToolName(name) && !context.isError) {
+          guard.browserNavSucceeded = true;
+          guard.leadingNonBrowserBeforeBrowser = 0;
+        }
+        const action = summarizeAction(name, context.args, context.result);
+        guard.recentActions.push(action.summary);
+        if (guard.recentActions.length > STALL_RECENT_ACTIONS) guard.recentActions.shift();
+        if (action.currentUrl !== undefined) guard.currentUrl = action.currentUrl;
+
+        const fingerprint = context.isError
+          ? undefined
+          : await computeResultFingerprint(name, context.result);
+        const outcome = self!.progress.record({
+          toolName: name,
+          isError: context.isError,
+          ...(context.isError ? { errorText: resultTextOf(context.result) } : {}),
+          ...(fingerprint === undefined ? {} : { fingerprint }),
+        });
+        if (!outcome.tripped) return undefined;
+
+        // A suspected stall: soft-pause for a human decision when a control channel exists,
+        // otherwise stop locally (the old behaviour, used by unit tests and a bare harness).
+        const decision = await self!.onStall(outcome.reason ?? '疑似卡死');
+        if (decision.stop) {
+          guard.stalled = true;
+          guard.stallReason = decision.reason ?? outcome.reason ?? '疑似卡死，已自动停止';
+          return { terminate: true };
+        }
+        // A hint resumed the step: clear the streak and keep going in place.
+        self!.progress.reset();
         return undefined;
       },
     });
 
-    return new SkillHarness({
+    // Wire the browser-first steer to the agent now that it exists. `beforeToolCall` is a
+    // closure over `guard`, so it can ask for a steer before this line runs.
+    guard.requestBrowserFirstSteer = (instruction: string): void => {
+      agent.steer({ role: 'user', content: instruction, timestamp: Date.now() });
+    };
+
+    // Debug seam: default off, so a normal run's stderr is unchanged (see attachToolTrace).
+    if (process.env.SECONDLOOP_DEBUG_TOOLTRACE === '1') attachToolTrace(agent);
+
+    const harness = new SkillHarness({
       workspaceDir,
       skillManifest,
       systemMessage,
@@ -255,27 +651,148 @@ export class SkillHarness {
       mcpContributed: mcp.contributed,
       closeMcp: mcp.close,
       guard,
+      progress,
+      ...(options.control === undefined ? {} : { control: options.control }),
+      sleep: options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+      pollIntervalMs: options.controlPollIntervalMs ?? 1000,
+      decisionTimeoutMs: options.decisionTimeoutMs ?? resolveStallUnattendedTimeoutMs(),
+      ...(options.agentEvents === undefined ? {} : { agentEvents: options.agentEvents }),
     });
+    self = harness;
+    return harness;
+  }
+
+  /**
+   * Poll the control channel once at a tool boundary and apply its commands.
+   *
+   * `steer`/`hint` are injected into the next model turn; `pause` parks here until a
+   * `resume`/`stop` arrives (the generic boundary WP4's takeover reuses); `stop` blocks the
+   * call and ends the run. A `hint` is a resume-with-instruction, so it must clear a pause
+   * queued earlier (a gateway-first takeover leaves an unconsumed `[pause, hint]` pair).
+   */
+  private async applyBoundaryCommands(): Promise<{ block: boolean; reason?: string }> {
+    if (this.control === undefined) return { block: false };
+    const commands = await this.control.pollCommands().catch(() => []);
+    let pause = false;
+    for (const command of commands) {
+      switch (command.kind) {
+        case 'stop':
+          return { block: true, reason: command.reason ?? '用户已停止' };
+        case 'steer':
+          this.steer(command.instruction);
+          break;
+        case 'hint':
+          this.steer(command.instruction);
+          // A hint is the "resume AI with an instruction" answer to a pause/takeover. It
+          // must release a pause in the same batch; otherwise `[pause, hint]` parked forever
+          // even though the server had already published `checkpoint_resolved`.
+          pause = false;
+          break;
+        case 'pause':
+          pause = true;
+          break;
+        case 'resume':
+          pause = false;
+          break;
+      }
+    }
+    if (!pause) return { block: false };
+    // Freeze receipt (Issue #23 P0-1): if the harness-side gate won the race (the gateway has
+    // not reached a tool boundary yet), the control plane must still learn the step is parked
+    // so it can publish `operator_takeover`, pause the clock, mark the browser session
+    // `awaiting_human_login` and arm the 30-minute zero-input timer. The reply tells the
+    // harness whether it is an attended takeover (no 10-minute local kill) or a stalled park.
+    let takeover = false;
+    if (this.control.reportPaused !== undefined) {
+      try {
+        const result = await this.control.reportPaused(
+          this.guard.currentUrl === undefined ? undefined : { currentUrl: this.guard.currentUrl },
+        );
+        takeover = result?.mode === 'operator_takeover';
+      } catch {
+        // A failed receipt falls back to the bounded wait below; it must not block the tool.
+        takeover = false;
+      }
+    }
+    const decision = await this.awaitDecision({ takeover });
+    return decision.stop ? { block: true, reason: decision.reason } : { block: false };
+  }
+
+  /**
+   * Report a suspected stall and block for the operator's decision.
+   *
+   * Returns `{ stop: true }` for a `stop` (or an unattended timeout) and `{ stop: false }` for
+   * a `resume`/`hint`, with the hint already injected into the agent. A failed report falls
+   * back to a local stop: the operator cannot answer a checkpoint that never opened.
+   */
+  private async onStall(reason: string): Promise<{ stop: boolean; reason?: string }> {
+    if (this.control === undefined) return { stop: true, reason };
+    const report: StallReport = {
+      stallReason: reason,
+      recentActions: [...this.guard.recentActions],
+      ...(this.guard.currentUrl === undefined ? {} : { currentUrl: this.guard.currentUrl }),
+    };
+    try {
+      await this.control.reportStall(report);
+    } catch {
+      return { stop: true, reason: `${reason}（上报控制面失败，已本地停止）` };
+    }
+    return this.awaitDecision();
+  }
+
+  /**
+   * The blocking half of the control channel: poll until `resume`/`hint`/`stop`, or the
+   * unattended timeout. `pause` and `steer` are non-terminal and keep the loop parked.
+   *
+   * An attended `operator_takeover` has no 10-minute local kill: the control plane owns its
+   * 30-minute zero-input idle timer (`recordUserInput` refreshes it). Seeing a `pause`
+   * while already parked means a stall checkpoint was just transitioned to takeover, which
+   * switches this wait to the unbounded mode as well.
+   */
+  private async awaitDecision(
+    options: { takeover?: boolean } = {},
+  ): Promise<{ stop: boolean; reason?: string }> {
+    if (this.control === undefined) return { stop: true, reason: '没有可用的控制通道' };
+    const maxPolls = Math.max(1, Math.ceil(this.decisionTimeoutMs / this.pollIntervalMs));
+    let takeover = options.takeover === true;
+    for (let poll = 0; takeover || poll < maxPolls; poll += 1) {
+      const commands = await this.control.pollCommands().catch(() => []);
+      for (const command of commands) {
+        switch (command.kind) {
+          case 'stop':
+            return { stop: true, reason: command.reason ?? '用户已停止' };
+          case 'resume':
+            return { stop: false };
+          case 'hint':
+            this.steer(command.instruction);
+            return { stop: false };
+          case 'steer':
+            this.steer(command.instruction);
+            break;
+          case 'pause':
+            // A re-pause during an open stall decision is the `takeover` decision: the
+            // operator is now attending, so stop counting the unattended window locally.
+            takeover = true;
+            break;
+        }
+      }
+      await this.sleep(this.pollIntervalMs);
+    }
+    return {
+      stop: true,
+      reason: '疑似卡死且等待人工确认超时（10 分钟），已自动停止',
+    };
   }
 
   /** Run one prompt to completion and return the final assistant text. */
   async run(prompt: string): Promise<HarnessRunResult> {
+    // Each `run` is a fresh turn (the initial run, or a manifest-correction retry). A
+    // surviving streak from the previous turn would mis-count a repeat against this one.
+    if (!this.guard.stalled) this.progress.reset();
     await this.agent.prompt(prompt);
-    // The step ceiling tripped: the loop was aborted before it could burn the whole budget.
-    // Throwing here (not deep in the hook) is what turns it into a readable callback error
-    // the operator sees on the card instead of a silent empty artifact or a timeout.
-    if (this.guard.exceededMaxSteps) {
-      throw new Error(
-        `步骤执行超过安全步数上限（${String(this.guard.maxSteps ?? 0)} 步），已自动停止以防止死循环`,
-      );
-    }
-    // The anti-idle guard tripped: the same browser action repeated without progress was
-    // stopped instead of burning every remaining step.
+    // The guard tripped: a stop (operator or unattended timeout) ended the run.
     if (this.guard.stalled) {
-      throw new Error(
-        this.guard.stallReason ??
-          '检测到连续重复的浏览器操作且页面没有进展，已自动停止以防止空转',
-      );
+      throw new Error(this.guard.stallReason ?? '检测到连续重复且没有进展的工具调用，已自动停止以防止空转');
     }
     return {
       outputText: lastAssistantText(this.agent.state.messages),
@@ -318,14 +835,20 @@ export class SkillHarness {
     });
   }
 
-  private measureMetrics(): OutputManifest['metrics'] {
+  /**
+   * The usage/cost/duration this run actually spent, from the assistant messages.
+   *
+   * Public since Issue #23 WP1: the error path in `main.ts` reports these too, so a run that
+   * failed still tells the operator how much it consumed. `collectOutput()` needs a valid
+   * manifest and therefore cannot be used once the run has failed.
+   */
+  measureMetrics(): OutputManifest['metrics'] {
     const messages = this.agent.state.messages;
     let promptTokens = 0;
     let completionTokens = 0;
     let modelCalls = 0;
     // The provider client already prices each turn; summing its `cost.total` is the only
-    // way the card can print the "$0.018" the design shows. Left unsummed, every card was
-    // silent on cost even though the numbers were sitting in the message.
+    // way the card can print the "$0.018" the design shows.
     let costUsd = 0;
     for (const message of messages) {
       if (message.role !== 'assistant') continue;

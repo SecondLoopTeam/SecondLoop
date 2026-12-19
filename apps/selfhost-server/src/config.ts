@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(APP_DIR, '../..');
 import type { SelfhostConfig } from '@secondloop/adapters-selfhost';
+import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC, STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV } from '@secondloop/core';
 
 /**
  * Environment resolution, done once at startup.
@@ -26,6 +27,15 @@ function required(name: string): string {
     throw new Error(`missing required environment variable ${name}`);
   }
   return value;
+}
+
+function defaultActiveWallclockSec(): number {
+  const raw = process.env[STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV];
+  if (raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC;
 }
 
 function optionalNumber(name: string, fallback: number): number {
@@ -137,7 +147,8 @@ export function loadConfig(): ServerConfig {
     browserHumanLoginWaitSec: optionalNumber('SECONDLOOP_BROWSER_HUMAN_LOGIN_WAIT_SEC', 300),
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
     // How long one node may run before it is treated as timed out. A step can override it
-    // with its own budget; this is the fallback for steps that declare none.
-    nodeTimeoutSec: optionalNumber('SECONDLOOP_NODE_TIMEOUT_SEC', 600),
+    // with its own budget; this is the fallback for steps that declare none (default 900s
+    // active wall-clock, aligned with `DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC`).
+    nodeTimeoutSec: optionalNumber('SECONDLOOP_NODE_TIMEOUT_SEC', defaultActiveWallclockSec()),
   };
 }

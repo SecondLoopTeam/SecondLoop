@@ -1,5 +1,10 @@
 import type { GraphIR, SkillSummary, WorkflowTemplate } from '@secondloop/core';
-import { isStepNode, requiredRolesForGraph, skillDeclaresBrowserTools } from '@secondloop/core';
+import {
+  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+  isStepNode,
+  requiredRolesForGraph,
+  skillDeclaresBrowserTools,
+} from '@secondloop/core';
 
 /**
  * The starter templates an empty workspace can be created from.
@@ -39,7 +44,11 @@ const SPECS: readonly TemplateSpec[] = [
   },
 ];
 
-const STEP_BUDGET = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
+const STEP_BUDGET = {
+  maxSteps: 15,
+  maxTokens: 8192,
+  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+};
 
 function entryArtifact(id: string): GraphIR['nodes'][number] {
   return {

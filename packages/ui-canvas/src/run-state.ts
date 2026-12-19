@@ -68,6 +68,12 @@ export interface NodeCheckpoint {
   waitTimeoutSec?: number;
   deadlineAt?: string;
   suspended?: boolean;
+  /** Set for a `stalled` step checkpoint: the Chinese no-progress summary. */
+  stallReason?: string;
+  /** The bounded tail of recent tool actions, for the stall card. */
+  recentActions?: string[];
+  /** Absolute deadline (epoch ms) after which an unattended stall auto-stops. */
+  deadlineAtMs?: number;
 }
 
 export interface NodeStream {
@@ -89,6 +95,14 @@ export interface NodeStream {
    * event that resolves the checkpoint.
    */
   checkpoint?: NodeCheckpoint;
+  /**
+   * The running step's live browser session id, from `browser_session_started` (Issue #23 WP3).
+   * The canvas uses it to open a read-only Live Watch while the step is still working; a later
+   * `browser_session_started` for a retry overwrites it.
+   */
+  browserSessionId?: string;
+  /** The page the browser first landed on when its session was created (for Live Watch). */
+  browserCurrentUrl?: string;
 }
 
 export interface NodeRuntime {
@@ -261,9 +275,10 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'tool_start': {
       const name = readString(event.payload, ['toolName', 'name', 'tool']) ?? 'tool';
       const id = readString(event.payload, ['toolCallId', 'id']) ?? `${name}-${String(event.seq)}`;
-      // Keep the redacted Chinese action summary the gateway emits on start; the card shows
-      // it instead of the raw English tool name.
-      const detail = readString(event.payload, ['detail', 'message', 'progress']);
+      // Keep the redacted Chinese action summary the gateway emits on start; a sandbox tool
+      // (Issue #23 WP5) carries a redacted relative `path` instead of a summary, which the
+      // card shows so a running `read_file` is not an anonymous "调用工具".
+      const detail = readString(event.payload, ['detail', 'message', 'progress', 'path']);
       return {
         ...stream,
         lastSeq: event.seq,
@@ -292,10 +307,17 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
       const failed =
         readString(event.payload, ['status']) === 'failed' || event.payload['ok'] === false;
       const status: ToolActivityStatus = failed ? 'failed' : 'succeeded';
-      if (id === undefined) return { ...stream, lastSeq: event.seq };
-      return {
+      // A navigation tool's `end` carries the page it landed on (P1-3), so the Live Watch top
+      // bar tracks the real URL live instead of staying on the session's initial `about:blank`.
+      const currentUrl = readString(event.payload, ['currentUrl']);
+      const base = {
         ...stream,
         lastSeq: event.seq,
+        ...(currentUrl === undefined ? {} : { browserCurrentUrl: currentUrl }),
+      };
+      if (id === undefined) return base;
+      return {
+        ...base,
         tools: stream.tools.map((tool) => (tool.id === id ? { ...tool, status } : tool)),
       };
     }
@@ -303,9 +325,27 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'checkpoint_waiting':
       return { ...stream, lastSeq: event.seq, waiting: true, checkpoint: readCheckpoint(event.payload) };
 
+    // A running step's browser session was created (Issue #23 WP3). Record the session id so
+    // the card can open a read-only Live Watch without waiting for a checkpoint.
+    case 'browser_session_started': {
+      const sessionId = readString(event.payload, ['browserSessionId']);
+      const currentUrl = readString(event.payload, ['currentUrl']);
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        ...(sessionId === undefined ? {} : { browserSessionId: sessionId }),
+        ...(currentUrl === undefined ? {} : { browserCurrentUrl: currentUrl }),
+      };
+    }
+
     // Clearing is handled in `deriveNodeStreams` so the payload's optional target nodeId /
     // attempt can route a resolve published under another node. Here we only advance seq.
     case 'checkpoint_resolved':
+      return { ...stream, lastSeq: event.seq };
+
+    // WP1 only emits the soft-limit seam; the 2A pause UI (WP2) will decide how to present
+    // it. Treat it as a no-op stream advance so it never disturbs the card.
+    case 'budget_soft_exceeded':
       return { ...stream, lastSeq: event.seq };
 
     case 'artifact_ready':
@@ -356,6 +396,15 @@ function readCheckpoint(payload: Record<string, unknown>): NodeCheckpoint | unde
   if (typeof payload['waitTimeoutSec'] === 'number') checkpoint.waitTimeoutSec = payload['waitTimeoutSec'];
   if (typeof payload['deadlineAt'] === 'string') checkpoint.deadlineAt = payload['deadlineAt'];
   if (payload['suspended'] === true) checkpoint.suspended = true;
+  if (typeof payload['stallReason'] === 'string') checkpoint.stallReason = payload['stallReason'];
+  if (Array.isArray(payload['recentActions'])) {
+    checkpoint.recentActions = payload['recentActions'].filter(
+      (entry): entry is string => typeof entry === 'string',
+    );
+  }
+  if (typeof payload['deadlineAtMs'] === 'number' && Number.isFinite(payload['deadlineAtMs'])) {
+    checkpoint.deadlineAtMs = payload['deadlineAtMs'];
+  }
   return Object.keys(checkpoint).length === 0 ? undefined : checkpoint;
 }
 
@@ -423,6 +472,14 @@ function readString(
  */
 export function toolActionLabel(name: string): string {
   const lower = name.toLowerCase();
+  // Sandbox-local tools (Issue #23 WP5) never reach the browser gateway; without these the
+  // running capsule fell back to "调用工具" and could not tell a read from a write.
+  if (/read_file|read_input|read_attachment|load_input|read_text/.test(lower)) return '读取输入内容';
+  if (/write_file|save_file|save_intermediate|write_output|write_text/.test(lower)) return '保存中间结果';
+  if (/copy_file|move_file|rename_file|copy_asset/.test(lower)) return '整理输出文件';
+  if (/check_control|check_instructions|poll_control|wait_control/.test(lower)) return '检查人工指令';
+  if (/list_files|list_dir|list_directory|(?:^|_)glob(?:$|_)/.test(lower)) return '查看文件列表';
+  if (/run_shell|exec_command|run_command|(?:^|_)bash(?:$|_)/.test(lower)) return '执行命令';
   if (/request_sensitive_action|sensitive_action/.test(lower)) return '请求确认高危操作';
   if (/request_local_network_access|local_network_access/.test(lower)) return '请求本地地址授权';
   if (/request_human_login|human_login|human-login/.test(lower)) return '请求人工登录';
@@ -444,6 +501,41 @@ export function toolActionLabel(name: string): string {
   if (/search/.test(lower)) return '搜索资料';
   if (/save|write|store|upload|persist/.test(lower)) return '保存产出';
   return '调用工具';
+}
+
+/**
+ * True when a tool detail is a raw workspace-relative path (a filename, not an action).
+ *
+ * A sandbox tool reports the relative path it touched as its detail (WP5). That path belongs
+ * in the execution log, but never in a one-line "what is it doing" capsule: the operator must
+ * read an action (`读取输入内容`), not `input/config.json`.
+ */
+function isRawPathDetail(detail: string): boolean {
+  if (detail.startsWith('/workspace/') || detail.startsWith('workspace/')) return true;
+  if (/^(?:\.\.?\/)?(?:input|output|upstream|mcp-output|control)\//u.test(detail)) return true;
+  // A bare `something.json` / `draft.md` filename is a path too, not an action phrase.
+  return /^[\w.-]+\.(?:json|md|txt|png|jpe?g|webp|gif|wav|mp3|mp4|zip|pdf)$/u.test(detail);
+}
+
+/**
+ * A concise Chinese capsule for "what the step is doing right now".
+ *
+ * The running step card and the Live Watch top bar both read this. It never leaks a raw
+ * workspace path or an untranslated English token: a Chinese browser-action summary the
+ * gateway already wrote (`打开 www.douyin.com/...`, `向下滚动页面`) is kept verbatim, a sandbox
+ * tool's path detail is replaced with its Chinese action label (`读取输入内容`), and any other
+ * English-only detail falls back to that label so the capsule always reads as an action.
+ */
+export function toolActionSummary(name: string, detail?: string): string {
+  const label = toolActionLabel(name);
+  if (detail === undefined) return label;
+  const text = detail.trim();
+  if (text === '') return label;
+  if (isRawPathDetail(text)) return label;
+  // A Chinese summary the gateway already localized is operator-facing as-is.
+  if (/[\u4e00-\u9fff]/u.test(text)) return text;
+  // Everything left is an English enum token or a raw reason; never expose it.
+  return label;
 }
 
 /** `12.4 s` or `840 ms`, whichever reads better at card size. */

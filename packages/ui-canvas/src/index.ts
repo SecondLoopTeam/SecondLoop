@@ -147,6 +147,7 @@ export {
   stepDurationMs,
   totalRunDurationMs,
   cacheHitCount,
+  toolActionSummary,
 } from './run-state.js';
 export type { NodeRuntime, NodeStream, NodeUsage, ToolActivity, ToolActivityStatus } from './run-state.js';
 

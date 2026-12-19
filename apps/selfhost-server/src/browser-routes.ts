@@ -23,6 +23,7 @@ import {
   siteProfileKey,
 } from '@secondloop/core';
 import { createLiveViewBridge, renderLiveViewResponse } from '@secondloop/adapters-selfhost';
+import type { LiveViewBridge } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import { collectHostInterfaceIps, deploymentBlockedLocalPorts } from './deps.js';
 
@@ -303,6 +304,95 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       return typeof url === 'string' && url !== '' ? url : undefined;
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * Resume the sandbox step's active clock after a human pause on this browser session ends.
+   *
+   * The pause itself is applied centrally in `deps.ts` (`onCheckpointWaiting`), because only
+   * that callback sees all three checkpoint kinds when they start. HTTP decisions resolve the
+   * gateway directly and therefore bypass `onCheckpointResolved`, so they must resume here or
+   * the job would stay paused forever after the operator answers.
+   */
+  function resumeStepClockForSession(sessionId: string): void {
+    try {
+      const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
+      const session = list.find((entry) => entry.sessionId === sessionId);
+      if (session === undefined) return;
+      deps.sandbox.resumeJobClockByRun?.(session.runId, session.nodeId, session.attempt);
+    } catch {
+      // Clock bookkeeping must never fail a decision that already resolved the wait.
+    }
+  }
+
+  /** The run location a live browser session belongs to, for queuing step-control commands. */
+  function findSessionLocation(
+    sessionId: string,
+  ): { runId: string; nodeId: string; attempt: number } | undefined {
+    try {
+      const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
+      const session = list.find((entry) => entry.sessionId === sessionId);
+      if (session === undefined) return undefined;
+      return { runId: session.runId, nodeId: session.nodeId, attempt: session.attempt };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Best-effort persistence of a takeover's main-domain login (Issue #23 裁定 2).
+   *
+   * Called when an operator hand-back / takeover stop ends. A failure or a slow profile store
+   * must never block or fail the resume/stop, so every error is swallowed here; and a local /
+   * unknown page simply persists nothing (the same rule `persistLoginState` applies).
+   */
+  async function persistLoginStateBestEffort(
+    identity: Identity,
+    sessionId: string,
+    handle: BrowserSessionHandle,
+    requestedProfileKey: string | undefined,
+  ): Promise<void> {
+    if (store === undefined || provider === undefined) return;
+    try {
+      await persistLoginState(identity, sessionId, handle, requestedProfileKey);
+    } catch (error) {
+      console.error(
+        '[browser] operator takeover login persistence failed (ignored)',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /** Publish `checkpoint_resolved` for an `operator_takeover` checkpoint (a step checkpoint). */
+  async function publishOperatorTakeoverResolved(
+    sessionId: string,
+    checkpointId: string | undefined,
+    decision: string,
+  ): Promise<void> {
+    const location = findSessionLocation(sessionId);
+    if (location === undefined) return;
+    try {
+      await deps.eventBus.publish(location.runId, {
+        runId: location.runId,
+        nodeId: location.nodeId,
+        attempt: location.attempt,
+        seq: 0,
+        ts: Date.now(),
+        kind: 'checkpoint_resolved',
+        payload: {
+          checkpointKind: 'operator_takeover',
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          decision,
+          nodeId: location.nodeId,
+          attempt: location.attempt,
+        },
+      } as unknown as CanvasStreamEvent);
+    } catch (error) {
+      console.error(
+        '[browser] failed to publish operator_takeover checkpoint_resolved',
+        error instanceof Error ? error.message : String(error),
+      );
     }
   }
 
@@ -793,18 +883,69 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
       return c.json({ error: 'forbidden' }, 403);
     }
+    // Watching (Issue #23 WP3) is read-only by default: the ticket is minted `interactive:false`
+    // so the server-side WebSocket gate hard-blocks every keyboard/mouse event. Only the caller
+    // that needs to drive the page (a login pause / operator takeover) passes `readOnly:false`
+    // to upgrade it to `interactive:true`.
+    const body = (await c.req.json().catch(() => ({}))) as { readOnly?: unknown } | null;
+    const readOnly = body === null || body.readOnly !== false;
     try {
       const ticket = await provider.issueLiveViewTicket({
         sessionId,
         actorId: identity.actorId,
         workspaceId: identity.workspaceId,
-        interactive: true,
+        interactive: !readOnly,
         ttlSec: 60,
       });
-      return c.json({ sessionId, embedUrl: ticket.embedUrl, expiresAt: ticket.expiresAt });
+      return c.json({ sessionId, embedUrl: ticket.embedUrl, expiresAt: ticket.expiresAt, readOnly });
     } catch (error) {
       return fail(c, error);
     }
+  });
+
+  // --- Request an operator takeover of a running browser step (Issue #23 WP4) ---
+  //
+  // The double lock (裁定 1): flag the gateway so its next browser tool boundary parks on an
+  // `operator_takeover` wait (gateway-side gate), *and* queue a `pause` on the step-internal
+  // channel so the harness freezes at its own tool/turn boundary (harness-side gate). Whichever
+  // the step reaches first freezes it. No container is killed.
+  api.post('/sessions/:id/request-takeover', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessionId = c.req.param('id');
+    const handle = await provider.getSession(sessionId);
+    if (handle === null) return c.json({ error: 'session not found' }, 404);
+    if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const status = deps.browserGateway?.requestOperatorTakeover(sessionId) ?? 'not_found';
+    if (status === 'not_found') return c.json({ error: 'session not found' }, 404);
+    // Harness-side half of the double lock: pause the step at its next internal boundary too.
+    const location = findSessionLocation(sessionId);
+    if (location !== undefined) {
+      deps.stepControl?.queueCommand(location, { id: randomUUID(), kind: 'pause' });
+    }
+    // While the gateway is still waiting for the running tool to return, hand the UI a
+    // "pausing" state; once the boundary is reached a `checkpoint_waiting` of kind
+    // `operator_takeover` fires and the UI fetches an interactive ticket. When a wait is already
+    // parked we can mint that interactive ticket right away.
+    if (status === 'paused') {
+      try {
+        const ticket = await provider.issueLiveViewTicket({
+          sessionId,
+          actorId: identity.actorId,
+          workspaceId: identity.workspaceId,
+          interactive: true,
+          ttlSec: 60,
+        });
+        return c.json({ status: 'paused', sessionId, embedUrl: ticket.embedUrl, expiresAt: ticket.expiresAt });
+      } catch (error) {
+        return fail(c, error);
+      }
+    }
+    return c.json({ status: 'pausing', sessionId });
   });
 
   // --- Resume a suspended browser-login checkpoint (path B): record the human resolution
@@ -1009,6 +1150,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (jobId !== null) {
       await deps.sandbox.abortJob(jobId).catch(() => undefined);
     }
+    // The wait is over (the operator gave up), so stop charging the step's paused clock.
+    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
 
     // Clear the step card with a terminal `node_aborted`. Re-read the event log first: the
     // snapshot taken before releasing the session may already be stale (the tool can publish a
@@ -1056,6 +1199,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       // session. Path 1 (settings pre-login): there is no waiter, so release the container.
       const resumed = gateway?.resumePendingLogin(sessionId) ?? false;
       if (resumed) {
+        resumeStepClockForSession(sessionId);
         await publishCheckpointResolved(sessionId, {
           checkpointKind: 'browser_login',
           decision: 'login_completed',
@@ -1102,14 +1246,21 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       decision?: unknown;
       remember?: unknown;
       profileKey?: unknown;
+      hint?: unknown;
     } | null;
-    if (body === null || !isBrowserCheckpointKind(body.checkpointKind)) {
-      return c.json({ error: 'checkpointKind must be a browser checkpoint kind' }, 400);
+    if (
+      body === null ||
+      (body.checkpointKind !== 'operator_takeover' && !isBrowserCheckpointKind(body.checkpointKind))
+    ) {
+      return c.json(
+        { error: 'checkpointKind must be a browser checkpoint kind or operator_takeover' },
+        400,
+      );
     }
     if (typeof body.decision !== 'string') {
       return c.json({ error: 'decision is required' }, 400);
     }
-    const kind = body.checkpointKind;
+    const kind = body.checkpointKind as BrowserCheckpointKind | 'operator_takeover';
     const checkpointId =
       typeof body.checkpointId === 'string' && body.checkpointId !== '' ? body.checkpointId : undefined;
     // When no checkpointId is supplied the gateway falls back to matching the pending wait
@@ -1117,6 +1268,90 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const selector = checkpointId ?? kind;
 
     try {
+      if (kind === 'operator_takeover') {
+        const location = findSessionLocation(sessionId);
+        const requestedProfileKey =
+          typeof body.profileKey === 'string' && body.profileKey !== '' ? body.profileKey : undefined;
+        // 人工接管 → 交互: keep the wait parked and hand the operator an interactive ticket.
+        if (body.decision === 'takeover' || body.decision === 'interactive') {
+          try {
+            const ticket = await provider.issueLiveViewTicket({
+              sessionId,
+              actorId: identity.actorId,
+              workspaceId: identity.workspaceId,
+              interactive: true,
+              ttlSec: 60,
+            });
+            return c.json({
+              status: 'interactive',
+              interactive: true,
+              embedUrl: ticket.embedUrl,
+              expiresAt: ticket.expiresAt,
+            });
+          } catch (error) {
+            return fail(c, error);
+          }
+        }
+        if (
+          body.decision !== 'continue' &&
+          body.decision !== 'resumed' &&
+          body.decision !== 'stop' &&
+          body.decision !== 'stopped'
+        ) {
+          return c.json({ error: 'decision must be takeover, continue or stop' }, 400);
+        }
+        // 裁定 2: silently persist the main-domain login, never blocking the resume/stop.
+        await persistLoginStateBestEffort(identity, sessionId, handle, requestedProfileKey);
+        const hint = typeof body.hint === 'string' && body.hint.trim() !== '' ? body.hint : undefined;
+        if (body.decision === 'stop' || body.decision === 'stopped') {
+          gateway?.resolveInterruption(sessionId, selector, 'stopped');
+          if (location !== undefined) {
+            // Clear the hub's stalled/takeover record and its 30-minute timer too, or a later
+            // stall report would hit the idempotent branch and stay permanently silent (P0-2).
+            await deps.stepControl?.finishOperatorTakeover?.(location);
+            deps.stepControl?.queueCommand(location, {
+              id: randomUUID(),
+              kind: 'stop',
+              reason: '用户已停止人工接管',
+            });
+            const jobId = await deps.repository
+              .getActiveJobId(location.runId, location.nodeId)
+              .catch(() => null);
+            if (jobId !== null) await deps.sandbox.abortJob(jobId).catch(() => undefined);
+            await deps.browserGateway
+              ?.releaseJobSession(
+                identity.workspaceId,
+                location.runId,
+                location.nodeId,
+                location.attempt,
+                'operator_takeover_stopped',
+              )
+              .catch(() => undefined);
+            deps.sandbox.resumeJobClockByRun?.(location.runId, location.nodeId, location.attempt);
+          }
+          await publishOperatorTakeoverResolved(sessionId, checkpointId, 'stopped');
+          return c.json({ ok: true, resolved: true, decision: 'stopped' });
+        }
+        // 交回 (continue): clear the streak, resume in place; a hint rides the harness command.
+        gateway?.resolveInterruption(sessionId, selector, 'resumed', {
+          ...(hint === undefined ? {} : { hint }),
+        });
+        if (location !== undefined) {
+          await deps.stepControl?.finishOperatorTakeover?.(location);
+          deps.stepControl?.queueCommand(
+            location,
+            hint === undefined
+              ? { id: randomUUID(), kind: 'resume' }
+              : { id: randomUUID(), kind: 'hint', instruction: hint },
+          );
+        }
+        if (location !== undefined) {
+          deps.sandbox.resumeJobClockByRun?.(location.runId, location.nodeId, location.attempt);
+        }
+        await publishOperatorTakeoverResolved(sessionId, checkpointId, 'resumed');
+        return c.json({ ok: true, resolved: true, decision: 'resumed' });
+      }
+
       if (kind === 'browser_login') {
         if (body.decision !== 'login_completed' && body.decision !== 'resumed') {
           return c.json({ error: 'decision must be login_completed' }, 400);
@@ -1149,6 +1384,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           await provider.releaseSession(sessionId, 'login_completed');
         }
         if (resolved) {
+          resumeStepClockForSession(sessionId);
           await publishCheckpointResolved(sessionId, {
             ...(checkpointId === undefined ? {} : { checkpointId }),
             checkpointKind: 'browser_login',
@@ -1193,6 +1429,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           checkpointKind: 'local_network_access',
           decision: outcome,
         });
+        resumeStepClockForSession(sessionId);
         return c.json({ ok: true, resolved: true, decision: outcome });
       }
 
@@ -1215,6 +1452,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         checkpointKind: 'sensitive_action',
         decision: body.decision,
       });
+      resumeStepClockForSession(sessionId);
       return c.json({ ok: true, resolved: true, decision: body.decision });
     } catch (error) {
       return fail(c, error);
@@ -1258,20 +1496,46 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     api,
     attachWebSocket(server: Server): void {
       if (provider === undefined) return;
+      type LiveViewPage = NonNullable<Awaited<ReturnType<NonNullable<typeof provider>['pageFor']>>>;
+      type LiveViewContext = NonNullable<
+        Awaited<ReturnType<NonNullable<typeof provider>['contextFor']>>
+      >;
       const wss = new WebSocketServer({ noServer: true });
-      /** Live sockets per session, so a release closes the viewer instead of leaking it. */
+      /** Live interactive sockets per session, so a release closes the viewer instead of leaking it. */
       const liveSockets = new Map<string, Set<WebSocket>>();
+      /**
+       * One shared read-only bridge per session (Issue #23 WP3): many silent watchers fan out
+       * from a single low-resolution CDP screencast instead of each opening its own.
+       */
+      interface ReadonlyHub {
+        bridge: LiveViewBridge;
+        sockets: Set<WebSocket>;
+      }
+      const readonlyHubs = new Map<string, ReadonlyHub>();
 
       function closeSocketsFor(sessionId: string): void {
         const set = liveSockets.get(sessionId);
-        if (set === undefined) return;
-        liveSockets.delete(sessionId);
-        for (const socket of set) {
-          try {
-            socket.close(1000, 'session released');
-          } catch {
-            // already gone
+        if (set !== undefined) {
+          liveSockets.delete(sessionId);
+          for (const socket of set) {
+            try {
+              socket.close(1000, 'session released');
+            } catch {
+              // already gone
+            }
           }
+        }
+        const hub = readonlyHubs.get(sessionId);
+        if (hub !== undefined) {
+          readonlyHubs.delete(sessionId);
+          for (const socket of hub.sockets) {
+            try {
+              socket.close(1000, 'session released');
+            } catch {
+              // already gone
+            }
+          }
+          void hub.bridge.stop().catch(() => undefined);
         }
       }
 
@@ -1347,37 +1611,75 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
 
       async function runBridge(
         ws: WebSocket,
-        page: NonNullable<Awaited<ReturnType<NonNullable<typeof provider>['pageFor']>>>,
-        context: NonNullable<Awaited<ReturnType<NonNullable<typeof provider>['contextFor']>>>,
+        page: LiveViewPage,
+        context: LiveViewContext,
         sessionId: string,
         interactive: boolean,
       ): Promise<void> {
-        const bridge = await createLiveViewBridge({
-          context,
-          page,
-          sink: {
-            onFrame: (jpegBase64) => {
-              if (ws.readyState === ws.OPEN) {
-                ws.send(JSON.stringify({ type: 'frame', data: jpegBase64 }));
-              }
-            },
-          },
-        });
-        await bridge.start();
-
-        const set = liveSockets.get(sessionId) ?? new Set<WebSocket>();
-        set.add(ws);
-        liveSockets.set(sessionId, set);
-
-        const cleanup = (): void => {
-          set.delete(ws);
-          if (set.size === 0) liveSockets.delete(sessionId);
-          void bridge.stop().catch(() => undefined);
+        // Follow the session's active page (explicit tab switch / goto / new popup) so the
+        // operator keeps seeing whatever the agent is looking at (Issue #23 WP3).
+        const subscribeActivePage = (cb: (changed: LiveViewPage) => void): (() => void) => {
+          if (provider === undefined || typeof provider.onActivePageChanged !== 'function') {
+            return () => undefined;
+          }
+          const owner = provider;
+          return owner.onActivePageChanged((sid, changed) => {
+            if (sid === sessionId) cb(changed as LiveViewPage);
+          });
         };
 
-        // Remote input is a privilege of the ticket, not of the transport: a ticket minted with
-        // `interactive: false` may watch, and must not be able to type or click.
+        const bindClose = (cleanup: () => void): void => {
+          const onContextClose = (): void => {
+            try {
+              ws.close(1001, 'browser context closed');
+            } catch {
+              // already gone
+            }
+            cleanup();
+          };
+          context.on('close', onContextClose);
+          ws.on('close', () => {
+            context.off('close', onContextClose);
+            cleanup();
+          });
+          ws.on('error', () => {
+            context.off('close', onContextClose);
+            try {
+              ws.close();
+            } catch {
+              // already gone
+            }
+            cleanup();
+          });
+        };
+
         if (interactive) {
+          const bridge = await createLiveViewBridge({
+            context,
+            page,
+            subscribeActivePage,
+            sink: {
+              onFrame: (jpegBase64) => {
+                if (ws.readyState === ws.OPEN) {
+                  ws.send(JSON.stringify({ type: 'frame', data: jpegBase64 }));
+                }
+              },
+            },
+          });
+          await bridge.start();
+
+          const set = liveSockets.get(sessionId) ?? new Set<WebSocket>();
+          set.add(ws);
+          liveSockets.set(sessionId, set);
+          const cleanup = (): void => {
+            set.delete(ws);
+            if (set.size === 0) liveSockets.delete(sessionId);
+            void bridge.stop().catch(() => undefined);
+          };
+
+          // Remote input is a privilege of the ticket, not of the transport: a ticket minted
+          // with `interactive: false` may watch, and must not be able to type or click. Input
+          // events also refresh the attended-takeover idle clock (Issue #23 裁定 4).
           ws.on('message', (raw: WebSocket.RawData) => {
             let message: unknown;
             try {
@@ -1385,33 +1687,52 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             } catch {
               return;
             }
+            deps.browserGateway?.recordUserInput?.(sessionId);
+            // A harness-first takeover has no gateway-parked wait; the hub owns its 30-minute
+            // zero-input idle timer, so refresh that one from the same input event too.
+            deps.stepControl?.recordOperatorInput?.(sessionId);
             void bridge.dispatchInput(message).catch(() => undefined);
           });
+          bindClose(cleanup);
+          return;
         }
 
-        const onContextClose = (): void => {
-          try {
-            ws.close(1001, 'browser context closed');
-          } catch {
-            // already gone
+        // Read-only: share one low-resolution bridge per session, fanning frames out to every
+        // watcher. No message handler is attached, so keyboard/mouse input is hard-blocked.
+        let hub = readonlyHubs.get(sessionId);
+        if (hub === undefined) {
+          const created: ReadonlyHub = {
+            bridge: undefined as unknown as LiveViewBridge,
+            sockets: new Set<WebSocket>(),
+          };
+          const bridge = await createLiveViewBridge({
+            context,
+            page,
+            subscribeActivePage,
+            sink: {
+              onFrame: (jpegBase64) => {
+                const payload = JSON.stringify({ type: 'frame', data: jpegBase64 });
+                for (const socket of created.sockets) {
+                  if (socket.readyState === socket.OPEN) socket.send(payload);
+                }
+              },
+            },
+          });
+          await bridge.start({ maxWidth: 960, maxHeight: 600, quality: 60 });
+          created.bridge = bridge;
+          readonlyHubs.set(sessionId, created);
+          hub = created;
+        }
+        const activeHub = hub;
+        activeHub.sockets.add(ws);
+        const cleanup = (): void => {
+          activeHub.sockets.delete(ws);
+          if (activeHub.sockets.size === 0 && readonlyHubs.get(sessionId) === activeHub) {
+            readonlyHubs.delete(sessionId);
+            void activeHub.bridge.stop().catch(() => undefined);
           }
-          cleanup();
         };
-        context.on('close', onContextClose);
-
-        ws.on('close', () => {
-          context.off('close', onContextClose);
-          cleanup();
-        });
-        ws.on('error', () => {
-          context.off('close', onContextClose);
-          try {
-            ws.close();
-          } catch {
-            // already gone
-          }
-          cleanup();
-        });
+        bindClose(cleanup);
       }
     },
   };

@@ -29,6 +29,8 @@ function runtime(
     onOpenAgent: noop,
     onOpenReview: noop,
     onOpenLogin: noop,
+    onOpenLiveWatch: noop,
+    onOpenStalled: noop,
     onSelectNode: noop,
     onEditArtifactType: noop,
     onEditSourceInput: noop,
@@ -170,5 +172,40 @@ describe('StepCard running tool label', () => {
     );
     expect(html).toContain('向下滚动页面');
     expect(html).not.toContain('browser_scroll');
+  });
+});
+
+describe('StepCard live watch + 2A stall (Issue #23)', () => {
+  it('offers "观看实时画面" on a running step once browser_session_started gives it a session', () => {
+    const html = renderRuntime(
+      runtime(undefined, {
+        state: 'running',
+        stream: { browserSessionId: 'sess-1', browserCurrentUrl: 'https://www.douyin.com/user/x' },
+      }),
+    );
+    expect(html).toContain('观看实时画面');
+    expect(html).toContain('data-open-live-watch="true"');
+  });
+
+  it('does not offer the watch entry on a running step with no browser session', () => {
+    const html = renderRuntime(runtime(undefined, { state: 'running', stream: {} }));
+    expect(html).not.toContain('观看实时画面');
+  });
+
+  it('shows a 需要人工介入 highlight with the Chinese stall reason for a stalled checkpoint', () => {
+    const html = render({
+      checkpointKind: 'stalled',
+      stallReason: '连续 6 次操作后页面没有实质变化',
+      recentActions: ['向下滚动页面'],
+    });
+    expect(html).toContain('需要人工介入');
+    expect(html).toContain('连续 6 次操作后页面没有实质变化');
+    expect(html).toContain('处理');
+  });
+
+  it('shows 人工接管中 for an operator_takeover checkpoint', () => {
+    const html = render({ checkpointKind: 'operator_takeover' });
+    expect(html).toContain('人工接管中');
+    expect(html).toContain('打开接管画面');
   });
 });

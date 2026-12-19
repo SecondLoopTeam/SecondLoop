@@ -28,6 +28,7 @@ import {
   formatBytes,
   parseConfigValue,
   stepSource,
+  toolActionSummary,
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
@@ -108,6 +109,10 @@ export interface NodeDetailDrawerProps {
   onConverse(instruction: string, mode: 'design' | 'runtime'): void;
   onOpenReview(nodeId: string): void;
   onOpenLogin(nodeId: string): void;
+  /** Opens the read-only Live Watch for a running browser step (Issue #23 WP3). */
+  onOpenLiveWatch?(nodeId: string, sessionId: string): void;
+  /** Opens the 2A decision window for a `stalled` / `operator_takeover` checkpoint. */
+  onOpenStalled?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
   /** Direct shortcut to the model / provider settings dialog, when the shell offers one. */
   onOpenSettings?(): void;
   onCreateProfile(): void;
@@ -451,6 +456,62 @@ function StepOverview(
       <p className="font-body-md text-body-md leading-relaxed text-text-secondary">
         {stepPurpose(node, skill)}
       </p>
+
+      {status === 'running' &&
+      stream?.browserSessionId !== undefined &&
+      props.onOpenLiveWatch !== undefined ? (
+        <div className="rounded-xl border border-accent/30 bg-accent-soft/40 p-space-md" data-drawer-live-watch="true">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="font-label-md text-label-md text-accent-ink">正在运行浏览器步骤</p>
+              <p
+                className="mt-0.5 truncate font-body-sm text-body-sm text-text-secondary"
+                title={
+                  stream?.tools.at(-1) === undefined
+                    ? (stream?.browserCurrentUrl ?? '')
+                    : toolActionSummary(stream.tools.at(-1)!.name, stream.tools.at(-1)!.detail)
+                }
+              >
+                {stream?.tools.at(-1) === undefined
+                  ? '正在执行…'
+                  : toolActionSummary(stream.tools.at(-1)!.name, stream.tools.at(-1)!.detail)}
+              </p>
+            </div>
+            <button
+              type="button"
+              className={`${PRIMARY_BTN} shrink-0`}
+              onClick={() => props.onOpenLiveWatch?.(node.id, stream.browserSessionId as string)}
+            >
+              观看实时画面
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {stream?.checkpoint?.checkpointKind === 'stalled' ||
+      stream?.checkpoint?.checkpointKind === 'operator_takeover' ? (
+        <div className="rounded-xl border border-danger/40 bg-danger-soft/60 p-space-md" data-drawer-stalled="true">
+          <div className="flex items-center gap-1.5 font-label-md text-label-md text-danger-ink">
+            <Icon name="warning" size={15} />
+            {stream?.checkpoint?.checkpointKind === 'operator_takeover' ? '人工接管中' : '需要人工介入'}
+          </div>
+          <p className="mt-1 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
+            {stream?.checkpoint?.stallReason ??
+              (stream?.checkpoint?.checkpointKind === 'operator_takeover'
+                ? '你正在手动操作该网页，完成后交回 AI 继续。'
+                : '这一步可能卡住了，需要你来决定怎么继续。')}
+          </p>
+          {props.onOpenStalled !== undefined && stream?.checkpoint !== undefined ? (
+            <button
+              type="button"
+              className={`${PRIMARY_BTN} mt-2 w-full`}
+              onClick={() => props.onOpenStalled?.(node.id, stream.checkpoint as NonNullable<NodeStream['checkpoint']>)}
+            >
+              {stream.checkpoint.checkpointKind === 'operator_takeover' ? '打开接管画面' : '打开决策窗口'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="space-y-space-sm">
         <div className="flex items-start gap-2">

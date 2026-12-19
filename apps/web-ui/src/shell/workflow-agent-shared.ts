@@ -56,6 +56,8 @@ export interface WorkflowAgentPanelProps {
   busyCanvas: boolean;
   /** Whether a diff preview is already open, so auto-preview does not overwrite it. */
   hasOpenPreview: boolean;
+  /** Hide the collapsed agent capsule while the run-data panel is expanded (Issue #23 P2). */
+  suppressed?: boolean;
   /** Open the diff preview for a validated proposal. */
   onPreviewProposal(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   /** Apply a validated proposal directly; resolves with whether the draft was written. */

@@ -114,6 +114,7 @@ interface RouteHarness {
   published: CanvasStreamEvent[];
   browserReleased: string[];
   abortedJobs: string[];
+  resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
   resolvedInterruptions: InterruptionCall[];
   resumedLogins: string[];
   upsertedProfiles: Array<Record<string, unknown>>;
@@ -147,6 +148,7 @@ function harness(options: {
   const published: CanvasStreamEvent[] = [];
   const browserReleased: string[] = [];
   const abortedJobs: string[] = [];
+  const resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
   const resolvedInterruptions: InterruptionCall[] = [];
   const resumedLogins: string[] = [];
   const upsertedProfiles: Array<Record<string, unknown>> = [];
@@ -207,6 +209,10 @@ function harness(options: {
     sandbox: {
       abortJob: async (jobId: string) => {
         abortedJobs.push(jobId);
+      },
+      resumeJobClockByRun: (runId: string, nodeId: string, attempt: number) => {
+        resumedClocks.push({ runId, nodeId, attempt });
+        return true;
       },
     },
     browserGateway: {
@@ -402,6 +408,7 @@ function harness(options: {
     published,
     browserReleased,
     abortedJobs,
+    resumedClocks,
     resolvedInterruptions,
     resumedLogins,
     upsertedProfiles,
@@ -934,6 +941,8 @@ describe('POST /sessions/:id/interruption-decision', () => {
       { sessionId: 'sess-1', selector: 'cp-1', outcome: 'resumed' },
     ]);
     expect(state.released).toHaveLength(0);
+    // Answering the pause resumes the step's active wall-clock.
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
   });
 
   it('local_network_access allow_once resolves the parked navigation with allow_once', async () => {

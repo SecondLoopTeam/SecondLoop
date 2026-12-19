@@ -236,6 +236,32 @@ export type BrowserLoginCheckpoint = Extract<
 >;
 
 /**
+ * An operator has requested to pause a running step and take over the live browser (Issue #23
+ * WP4). It is a *step* checkpoint (see `StepCheckpointKind`), not one of the three browser
+ * intervention kinds, so it is published through its own callback rather than
+ * {@link BrowserCheckpoint}. The browser tool that was about to run is parked until the
+ * operator hands control back (`resumed`) or stops the step.
+ */
+export interface OperatorTakeoverCheckpoint {
+  checkpointKind: 'operator_takeover';
+  /** Unique id for this pause, so a decision routes back to the parked tool call. */
+  checkpointId?: string;
+  browserSessionId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  /** Human-friendly name of the step the takeover belongs to. */
+  stepLabel?: string;
+  reason: string;
+  currentUrl?: string;
+  /** Registrable site domain (e.g. `douyin.com`) the takeover concerns, when known. */
+  siteDomain?: string;
+  /** Absolute deadline (epoch ms) after which an idle takeover auto-stops. */
+  deadlineAtMs?: number;
+  profileKey?: string;
+}
+
+/**
  * Info about a tab opened as a side effect of an action (a link with `target=_blank` or an
  * OAuth popup). `browser_click` returns it so the agent can switch to the new tab at once.
  */

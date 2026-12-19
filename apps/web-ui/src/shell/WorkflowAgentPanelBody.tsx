@@ -198,7 +198,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   }, [activeGraphId, chat]);
 
   if (!props.open) {
-    return <WorkflowAgentTrigger running={running} hasOpenPreview={props.hasOpenPreview} onOpen={props.onOpen} />;
+    return <WorkflowAgentTrigger running={running} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} />;
   }
 
   const errorText = readableError(chat.error);

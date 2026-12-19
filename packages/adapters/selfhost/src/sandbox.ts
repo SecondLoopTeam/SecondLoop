@@ -95,6 +95,11 @@ export interface SelfhostSandboxOptions {
   skillsRoot?: string;
   /** How often the watcher asks Docker whether the container exited. */
   pollIntervalMs?: number;
+  /**
+   * How long one browser MCP call may hang before the container client gives up (ms).
+   * Injected so a 30-minute operator takeover does not hit the old 6-minute default.
+   */
+  browserMcpTimeoutMs?: number;
 }
 
 export interface SelfhostSandbox extends SandboxPort {
@@ -102,6 +107,33 @@ export interface SelfhostSandbox extends SandboxPort {
   cleanup(): Promise<void>;
   /** Verify a callback POST body against the signature the sandbox sent. */
   verifyCallback(secret: string, rawBody: string, signatureHeader: string | null): boolean;
+  /**
+   * Pause this job's active wall-clock. Idempotent; returns false when the job is unknown.
+   *
+   * While paused, no time is charged against `budget.timeoutSec`. The control plane calls
+   * this when a human intervention starts (browser login / local-access grant / sensitive
+   * confirmation) and resumes when it ends, so a person thinking or typing never consumes
+   * the step's execution budget.
+   */
+  pauseJobClock(jobId: string): boolean;
+  /** Resume a paused job clock, banking the paused interval. Idempotent. */
+  resumeJobClock(jobId: string): boolean;
+  /** Convenience for callbacks that know `(run, node, attempt)` instead of the job id. */
+  pauseJobClockByRun(runId: string, nodeId: string, attempt?: number): boolean;
+  resumeJobClockByRun(runId: string, nodeId: string, attempt?: number): boolean;
+  /**
+   * Whether the live job for `(run,node,attempt)` is currently paused for a human.
+   *
+   * The outer durable wait (Issue #23 WP2) uses this to stop charging the node's active
+   * budget while a human is answering a checkpoint, so a long pause or takeover is not killed
+   * by the control plane before the operator can reply. Unknown job -> `false`.
+   */
+  isJobClockPausedByRun(runId: string, nodeId: string, attempt?: number): boolean;
+  /**
+   * Total milliseconds this job has spent paused for a human (banked + any ongoing pause).
+   * Used to grace job-token expiry so a long pause does not cause a 401 storm on resume.
+   */
+  pausedMsByRun(runId: string, nodeId: string, attempt?: number): number;
 }
 
 interface JobRecord {
@@ -114,6 +146,12 @@ interface JobRecord {
   /** Set when the job was force-killed; such a job posts no callback. */
   killed: boolean;
   sandboxSessionId?: string;
+  /** Wall-clock instant the job started; the base for active elapsed time. */
+  clockStartedAtMs: number;
+  /** Set while the active clock is paused; resume banks `now - this` into pausedMs. */
+  clockPausedAtMs?: number;
+  /** Total paused milliseconds already banked across pauses. */
+  clockPausedMs: number;
 }
 
 const CONTAINER_NAME_PREFIX = 'secondloop-job';
@@ -125,6 +163,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   const jobs = new Map<string, JobRecord>();
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const containerUser = options.containerUser ?? '10001:10001';
+  const browserMcpTimeoutMs = options.browserMcpTimeoutMs ?? 2_400_000;
   const workdirRoot = resolve(options.workdirRoot);
 
   function composePrompt(params: DispatchSkillJobParams): string {
@@ -274,15 +313,49 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     });
   }
 
+  /** Active milliseconds this job has run, excluding human-wait pauses. */
+  function activeElapsedMs(record: JobRecord, now: number): number {
+    const pausedNow = record.clockPausedAtMs === undefined ? 0 : now - record.clockPausedAtMs;
+    return now - record.clockStartedAtMs - record.clockPausedMs - pausedNow;
+  }
+
+  function findJobByRun(runId: string, nodeId: string, attempt?: number): JobRecord | undefined {
+    for (const job of jobs.values()) {
+      if (job.params.runId !== runId || job.params.nodeId !== nodeId) continue;
+      // `attempt === undefined` (or 0) means "whatever attempt this node is running": event
+      // logs can lag the live job, and leaking a running clock is worse than a permissive match.
+      if (attempt !== undefined && attempt > 0 && job.params.attempt !== attempt) continue;
+      return job;
+    }
+    return undefined;
+  }
+
+  /** Pause a live job's active clock. No-op on an unknown/killed job. */
+  function pauseClock(record: JobRecord): boolean {
+    if (record.killed || record.clockPausedAtMs !== undefined) return !record.killed;
+    record.clockPausedAtMs = Date.now();
+    return true;
+  }
+
+  /** Resume a live job's active clock, banking the paused interval. */
+  function resumeClock(record: JobRecord): boolean {
+    if (record.killed) return false;
+    if (record.clockPausedAtMs === undefined) return true;
+    record.clockPausedMs += Date.now() - record.clockPausedAtMs;
+    record.clockPausedAtMs = undefined;
+    return true;
+  }
+
   /**
    * Poll until the container exits, then collect and report.
    *
    * Docker's HTTP API has no "wait" call that does not hijack the connection, and a
    * hijacked socket is a far bigger surface than a poll loop for a job that runs for
-   * minutes. The poll also gives a natural place to enforce the node's wall-clock budget.
+   * minutes. The poll also gives a natural place to enforce the node's *active* wall-clock
+   * budget: time spent paused for a human intervention is not charged.
    */
   function watch(record: JobRecord): void {
-    const deadlineMs = Date.now() + record.params.budget.timeoutSec * 1000;
+    const timeoutMs = record.params.budget.timeoutSec * 1000;
     const timer = setInterval(() => {
       void (async () => {
         if (record.killed) {
@@ -301,10 +374,14 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           return;
         }
         if (state.running) {
-          if (Date.now() > deadlineMs) {
+          if (activeElapsedMs(record, Date.now()) > timeoutMs) {
             clearInterval(timer);
             await options.docker.killContainer(record.containerId).catch(() => {});
-            await finish(record, 'timed_out', `exceeded ${record.params.budget.timeoutSec}s budget`);
+            await finish(
+              record,
+              'timed_out',
+              `exceeded ${String(record.params.budget.timeoutSec)}s active wall-clock budget`,
+            );
           }
           return;
         }
@@ -364,16 +441,20 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             // The two optional tools. Empty values mean "do not offer the tool", which is
             // how a deployment without an image model avoids advertising one.
             SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
-            // The per-node step ceiling, so the in-container harness can cut a runaway tool
-            // loop off itself instead of burning the whole wall-clock budget. The gateway
-            // enforces the same number a second time as a backstop.
-            SECONDLOOP_MAX_STEPS: String(params.budget.maxSteps),
             SECONDLOOP_CONTROL_URL: `${base}/api/internal/control`,
             // Browser tools, when the step declared them. These carry no Cookie, storage or
             // CDP endpoint — only the authenticated semantic tool surface. A plain node gets
             // empty strings and is therefore byte-for-byte the same container env as before.
             SECONDLOOP_BROWSER_MCP_URL: params.browserMcpUrl ?? '',
             SECONDLOOP_BROWSER_MCP_TOKEN: params.browserMcpToken ?? '',
+            // Long enough to cover an attended takeover plus margin; the skill-runner reads
+            // this instead of its old 6-minute default.
+            SECONDLOOP_BROWSER_MCP_TIMEOUT_MS: String(browserMcpTimeoutMs),
+            // Debug-only tool trace (Issue #23 WP0). Default off — the key is absent unless the
+            // control plane process was started with it, so normal container env is unchanged.
+            ...(process.env.SECONDLOOP_DEBUG_TOOLTRACE === undefined
+              ? {}
+              : { SECONDLOOP_DEBUG_TOOLTRACE: process.env.SECONDLOOP_DEBUG_TOOLTRACE }),
           },
           user: containerUser,
           memoryMb: options.limits.memoryMb,
@@ -401,6 +482,8 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
         params,
         abortRequested: false,
         killed: false,
+        clockStartedAtMs: Date.now(),
+        clockPausedMs: 0,
         ...(params.sandboxSessionId === undefined
           ? {}
           : { sandboxSessionId: params.sandboxSessionId }),
@@ -466,6 +549,39 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     verifyCallback(secret, rawBody, signatureHeader): boolean {
       if (signatureHeader === null) return false;
       return signatureHeader === signatureFor(secret, rawBody);
+    },
+
+    pauseJobClock(jobId): boolean {
+      const job = jobs.get(jobId);
+      return job === undefined ? false : pauseClock(job);
+    },
+
+    resumeJobClock(jobId): boolean {
+      const job = jobs.get(jobId);
+      return job === undefined ? false : resumeClock(job);
+    },
+
+    pauseJobClockByRun(runId, nodeId, attempt): boolean {
+      const job = findJobByRun(runId, nodeId, attempt);
+      return job === undefined ? false : pauseClock(job);
+    },
+
+    resumeJobClockByRun(runId, nodeId, attempt): boolean {
+      const job = findJobByRun(runId, nodeId, attempt);
+      return job === undefined ? false : resumeClock(job);
+    },
+
+    isJobClockPausedByRun(runId, nodeId, attempt): boolean {
+      const job = findJobByRun(runId, nodeId, attempt);
+      return job !== undefined && !job.killed && job.clockPausedAtMs !== undefined;
+    },
+
+    pausedMsByRun(runId, nodeId, attempt): number {
+      const job = findJobByRun(runId, nodeId, attempt);
+      if (job === undefined) return 0;
+      const ongoing =
+        job.clockPausedAtMs === undefined ? 0 : Math.max(0, Date.now() - job.clockPausedAtMs);
+      return job.clockPausedMs + ongoing;
     },
   };
 }

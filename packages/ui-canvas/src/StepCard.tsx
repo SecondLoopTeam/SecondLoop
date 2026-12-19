@@ -3,7 +3,7 @@ import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { BranchOutput, StepFlowNode } from './graph-to-flow.js';
-import { describeSkipReason, formatCost, formatDuration, toolActionLabel } from './run-state.js';
+import { describeSkipReason, formatCost, formatDuration, toolActionSummary } from './run-state.js';
 import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
@@ -95,7 +95,14 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const browserLogin = checkpointKind === 'browser_login';
   const localNetworkAccess = checkpointKind === 'local_network_access';
   const sensitiveAction = checkpointKind === 'sensitive_action';
+  const stalled = checkpointKind === 'stalled';
+  const operatorTakeover = checkpointKind === 'operator_takeover';
   const hasBrowserCheckpoint = browserLogin || localNetworkAccess || sensitiveAction;
+  // A running browser step announces its live session via `browser_session_started`; that is
+  // the "即建即见" cue to offer a read-only Live Watch without waiting for a checkpoint.
+  const browserSessionId = stream?.browserSessionId;
+  const canWatchLive =
+    status === 'busy' && browserSessionId !== undefined && runtime.onOpenLiveWatch !== undefined;
   // `origin` is the normalized grant key; rebuild it from host/port when an older payload
   // predates that field so the card still names the exact address being requested.
   const localOrigin =
@@ -143,9 +150,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const toolLine =
     lastTool === undefined
       ? '正在执行…'
-      : lastTool.detail !== undefined && lastTool.detail.length > 0
-        ? lastTool.detail
-        : toolActionLabel(lastTool.name);
+      : toolActionSummary(lastTool.name, lastTool.detail);
 
   const skipped = node?.skipReason !== undefined;
   const errorText = node?.error === undefined ? undefined : describeRunError(node.error);
@@ -163,7 +168,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     forked ||
     skipped ||
     errorText !== undefined ||
-    hasBrowserCheckpoint;
+    hasBrowserCheckpoint ||
+    stalled ||
+    operatorTakeover;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
@@ -183,7 +190,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                   ? `${sourceBadge} · 等待本地地址授权`
                   : sensitiveAction
                     ? `${sourceBadge} · 等待高危操作确认`
-                    : `${sourceBadge} · 待确认`,
+                    : stalled
+                      ? `${sourceBadge} · 需要人工介入`
+                      : operatorTakeover
+                        ? `${sourceBadge} · 人工接管中`
+                        : `${sourceBadge} · 待确认`,
               className: 'text-warning-ink font-medium',
             }
           : status === 'ok'
@@ -384,6 +395,17 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <span className="truncate">{toolLine}</span>
             </div>
           ) : null}
+          {canWatchLive ? (
+            <button
+              type="button"
+              data-open-live-watch="true"
+              className="nodrag nopan flex h-7 w-full items-center justify-center gap-1 rounded-[6px] border border-accent/40 bg-accent-soft/60 font-label-md text-label-md text-accent-ink hover:bg-accent-soft"
+              onClick={() => runtime.onOpenLiveWatch?.(id, browserSessionId)}
+            >
+              <CardIcon name="travel_explore" size={14} />
+              观看实时画面
+            </button>
+          ) : null}
           <StreamProgress
             stream={stream}
             compact={lod === 'standard'}
@@ -546,6 +568,26 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             <CardIcon name="warning" size={14} />
             确认操作
+          </button>
+        </div>
+      ) : null}
+
+      {stalled || operatorTakeover ? (
+        <div className="nodrag nopan rounded-[8px] border border-danger/40 bg-danger-soft/60 px-2.5 py-2">
+          <div className="font-label-md text-label-md font-medium text-danger-ink">
+            {operatorTakeover ? '人工接管中' : '需要人工介入'}
+          </div>
+          <p className="mt-0.5 line-clamp-3 break-words font-body-sm text-body-sm leading-snug text-text-primary">
+            {checkpoint?.stallReason ??
+              (operatorTakeover ? '你正在手动操作该网页，完成后交回 AI 继续。' : '这一步可能卡住了，需要你来决定怎么继续。')}
+          </p>
+          <button
+            type="button"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            onClick={() => runtime.onOpenStalled?.(id, checkpoint!)}
+          >
+            <CardIcon name="warning" size={14} />
+            {operatorTakeover ? '打开接管画面' : '处理'}
           </button>
         </div>
       ) : null}

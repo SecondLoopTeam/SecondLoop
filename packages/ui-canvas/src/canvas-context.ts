@@ -55,6 +55,19 @@ export interface CanvasActions {
   /** Opens the Live View login drawer for a step parked on a `browser_login` checkpoint. */
   onOpenLogin(nodeId: string): void;
   /**
+   * Opens the read-only Live Watch for a running browser step (Issue #23 WP3).
+   *
+   * Called from the step card / drawer once `browser_session_started` has given the step a
+   * live browser session. Optional so a shell that has not wired the overlay yet still renders
+   * (the watch entry simply does not appear).
+   */
+  onOpenLiveWatch?(nodeId: string, sessionId: string): void;
+  /**
+   * Opens the 2A decision window for a step parked on a `stalled` / `operator_takeover`
+   * checkpoint (Issue #23 WP2/WP4). Optional for the same reason as `onOpenLiveWatch`.
+   */
+  onOpenStalled?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
+  /**
    * Opens the dialog for a non-login browser interruption: the local-network access grant
    * dialog (`local_network_access`) or the high-risk action confirmation dialog
    * (`sensitive_action`).

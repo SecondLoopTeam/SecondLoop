@@ -112,6 +112,40 @@ node .ux-audit/p15-fixtures.mjs clean   # 删除夹具并恢复 provider_credent
 2b. **「恢复后无差异空态」在弹窗内看不到**：`TextReviewModal.handleRestore` 在手动改稿时执行 `onRestore()` 后随即 `onClose()` 关闭审校弹窗，所以点「恢复 AI 原稿」后回到画布、看不到 `ArtifactDiffView` 的空态（「当前内容与 AI 原稿一致，暂无改动差异」）。`p15-diff-compare` 因此断言卡片正文已回到 AI 原稿（「也不用找店」）来验证恢复生效；空态渲染由 `ArtifactDiffView.test.tsx` 单测覆盖，若要浏览器内看到空态，可用 CDP 打开一个手动行内容与 AI 原稿相同的产物（无差异时展示中文空态）。
 3. **接力提交的步骤→产物映射（已修正）**：单产出失败步时 `FailureRelayPanel` 不传 `artifactNodeId`，`handleRelayStep` 把失败**步骤** id 直接当作 URL 的 `nodeId` 交给 `submitRelay`；`POST /runs/:runId/nodes/:nodeId/relay` 现已按 `RelayStepRequest` 注释里的约定把步骤 id 解析到其 `step_to_artifact` 产出（多产出步骤需显式 `artifactNodeId`），不再返回 400。`p15-relay-skip` 可正常转绿；夹具无需改。
 
+## Issue #23 验收夹具与剧本（WP6 · 实时观看 / 2A 卡住决策 / 全动作执行记录）
+
+```
+node .ux-audit/p23-fixtures.mjs seed    # 写入 8 张 p23-* 固定图、8 条 Run 与事件/产物/存储文件
+node .ux-audit/p23-fixtures.mjs clean   # 删除全部 p23 夹具行与 .secondloop/storage/p23-fixtures
+```
+
+数据库与存储路径约定同 P0/P1/P1.5（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p23-fixtures`）。`seed` 只写 `p23-*` 固定 graphId/runId（`p23-live`、`p23-takeover`、`p23-stalled`、`p23-timeout`、`p23-log`、`p23-fail`、`p23-budget`、`p23-resumed`），**不触碰**生产会话 `douyin-test`、工作流 `8d6f8b04-221a-4535-b642-27b63c3b8cd5`、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录（凭据未改动即保持原样）。
+
+前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。全部剧本只读断言，不点运行/重试/重放/交回/停止，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `p23-live` | `flows/p23-live-entry.json`、`flows/p23-live-watch.json` | 场景 A 实时观看入口：运行中浏览器步骤 + `browser_session_started`（`{browserSessionId,currentUrl}`）→ 步骤卡与抽屉显示「观看实时画面」、运行指示与中文动作摘要；场景 B 只读 Live Watch：浮窗/全屏顶栏步骤名、「只读观看中」胶囊、超长 URL 单行省略（`title` 保留全文、悬停可见）且不挤出「暂停并接管」等右侧按钮，中文动作摘要；1280×800 / 1440×900 × 明暗双主题 + overlap |
+| `p23-takeover` | `flows/p23-takeover.json` | 场景 C 暂停并接管状态：卡片「人工接管中 / 打开接管画面」→ 交互式视窗「人工接管中」提示文案、可选提示输入框、「交回 AI 继续」「停止运行」；1280/1440 × 明暗双主题 + overlap |
+| `p23-stalled` | `flows/p23-stalled-decision.json` | 场景 D 2A 决策窗：`checkpoint_waiting(kind=stalled)` 含中文 `stallReason` / `recentActions` / `browserSessionId` / `currentUrl` / `deadlineAtMs` → 自动弹出决策窗，中文原因 + 最近动作 + 「人工接管 / 给一句提示继续 / 停止运行」+ `自动安全停止该步骤` deadline；点「给一句提示继续」出现提示输入与「带着提示继续」；关闭后卡片/抽屉保留「需要人工介入 / 处理 / 打开决策窗口」 |
+| `p23-timeout` | `flows/p23-stalled-decision.json` | 场景 D 关闭/超时留痕：`checkpoint_resolved`（`decision=stalled_timeout`）+ `node_failed` 中文超时错误 → 卡片失败原因与「执行记录」中「疑似卡住，等待人工介入 → 人工处理已完成 → 执行失败」完整留痕；1280/1440 × 明暗双主题 + overlap |
+| `p23-log` | `flows/p23-execution-log.json` | 场景 E 全动作中文执行记录：同一 run 含浏览器 `browser_goto` / `browser_snapshot`、沙箱 `read_file` / `write_file` / `copy_file`（失败）/ `check_control`（带 `path`/`ok`/`error`）与四阶段 `assistant_delta`（analyzing / generating / tool_call / waiting_human）；断言「打开网页 / 读取输入内容 / 保存中间结果 / 整理输出文件失败 / 检查人工指令 / 检查页面 / 正在分析下一步 / 模型正在生成内容… / 正在调用工具 / 等待人工介入 / 保存产出」等中文留痕与 usage（耗时 4.2 秒 · 480 Token · 费用 $0.0012）；1280/1440 × 明暗双主题 + overlap |
+| `p23-fail` | `flows/p23-failure-log.json` | 场景 E 失败自证：失败 run（`node_failed` 带完整 `usage`/metrics 与上游 500 原始错误）→ 卡片/抽屉中文错误「模型服务返回 500，请稍后重试或检查设置里的模型地址」、「仅重试此步 / 重跑下游 / 去检查模型设置」、执行记录留痕到「执行失败」、运行数据面板「总耗时 12.0 秒」；1280/1440 × 明暗双主题 + overlap |
+| `p23-budget` | `flows/p23-budget-limit.json` | 返工补充 P1-1 累计 Token 软上限 2A：`budget_soft_exceeded`（`tokens=1,500,000` / `softLimit=1,500,000` / `hardLimit=2,250,000`）+ 关联 `checkpoint_waiting(kind=stalled)`（中文原因「本步骤累计用量已达保护软上限…请确认是否继续、人工接管或停止」+ 最近动作用量行）→ 自动弹出 2A 决策窗（原因 / 最近动作 / 人工接管 / 给一句提示继续 / 停止运行 / deadline）；关闭后「执行记录」出现「累计用量已达保护软上限」「累计用量约 1,500,000 tokens（保护软上限 1,500,000），已暂停并询问是否继续」与「疑似卡住，等待人工介入」；1280/1440 × 明暗双主题 + overlap |
+| `p23-resumed` | `flows/p23-resumed.json` | 返工补充 P2-6 正常交回：`operator_takeover` `checkpoint_waiting` → `checkpoint_resolved(decision=resumed)` → `tool_end(ok=true)` → `artifact_ready`；断言的「执行记录」为「人工接管中」→「人工处理已完成」→「打开网页完成 / 模型正在生成内容… / 检查页面完成 / 保存产出」，无失败条目（`checkpoint_resolved` 为 success tone，正常 hand-back 的 `tool_end` 保持 `ok=true`），概览显示 usage「耗时 5.2 秒 · 580 Token · 费用 $0.0015」 |
+
+场景映射：A=`p23-live-entry`，B=`p23-live-watch`，C=`p23-takeover`，D=`p23-stalled`+`p23-timeout`（同一个 `p23-stalled-decision` 剧本），E=`p23-log`+`p23-fail`；返工补充：P1-1=`p23-budget-limit`，P2-6=`p23-resumed`。
+
+终态复验（Issue #23 返工 R1）：`pixi run dev-local` 可正常启动（3099/5174 均可用），已用固定夹具页面在无头浏览器核对只读胶囊「只读观看中」/「暂停并接管」、接管胶囊「人工接管中」/「交回 AI 继续」/「停止运行」、2A 决策窗与 P1-1 预算软上限原因/最近动作/执行记录中文条目、执行记录全中文无原始工具标识、P2-6 正常交回（`人工处理已完成` 为绿点，执行记录无失败行）。真实 Live View iframe 取票仍依赖活浏览器会话，留交 UX 动态验收（见下方已知限制 1/2）。
+
+已知限制（供 UX 动态验收对照）：
+
+1. **实时画面 iframe**：`seed` 按“不跑真实浏览器”约束不放真实会话。点开 Live Watch 会向 `/api/browser/sessions/:id/live-view-ticket` 取票；没有网关内存中的活会话时画面区域显示取票错误（当前接口返回 `session not found`），但顶栏步骤名、「只读观看中 / 人工接管中」胶囊、长 URL 省略与 `title` 全文、中文动作摘要、引导文案、提示输入与底部按钮均由固定事件完整渲染并可断言。要看真实画面需另有活浏览器会话。
+2. **只读→暂停并接管的状态转换**：从只读顶栏点「暂停并接管」会调用 `request-takeover`，同样依赖活网关会话；夹具因此用 `operator_takeover` 断点直接呈现交互式接管态（场景 C），只读顶栏常驻「暂停并接管」入口由场景 B 覆盖；两者拼起来即完整状态机。
+3. **失败步的 Token/费用行**：当前 UI 仅对 `succeeded` 步骤在概览渲染 `usageLine`，失败步骤只显示错误与重试/接力；夹具已把完整 `usage`（含 prompt/completion tokens、estimatedCostUsdMicros、durationMs、sandboxSeconds）写入 `node_failed`，`运行数据`面板用其展示「总耗时 12.0 秒」，Token/费用不被丢失，可通过 API/事件日志复核。
+4. **“不出现英文工程词”**：DSL 只能断言出现文本、不能断言不存在；各流程逐条断言中文译文，原始 `read_file`/`tool_start`/`assistant_delta` 等标识到中文标题的折叠由 `apps/web-ui/src/shell/node-detail-helpers.ts` 的 `buildTraceTimeline` 负责（对应单测 `Issue #23 full-action Chinese log`），产品经理可在页面上目视复核无英文工程词。
+5. **P2-6 非标红无法用 DSL 断言颜色**：`p23-resumed` 剧本断言正常条目（「人工接管中」→「人工处理已完成」→「打开网页完成 / 检查页面完成 / 保存产出」）；「非失败/非标红」由实现静态核对：`buildTraceTimeline` 的 `checkpoint_resolved` 固定 `tone: 'success'`，正常交回的 `tool_end` 保持 `ok: true`（无 `error`），流程中无 `node_failed`。产品经理运行 `p23-resumed` 时可目视确认绿色成功点、无红色失败行。
+
 ## 不花真实额度地跑 Run
 
 `mock-provider.mjs` 是一个 OpenAI 兼容桩，聊天与生图都即时返回固定内容：

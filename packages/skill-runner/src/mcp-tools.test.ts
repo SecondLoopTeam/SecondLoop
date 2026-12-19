@@ -52,6 +52,32 @@ describe('toAgentTools', () => {
     expect(parameters.properties).toEqual({});
   });
 
+  it('registers bare tool names for a single browser server so SKILL.md prose matches', () => {
+    // The controlled browser is one server (`browser`); its SKILL.md documents and the model
+    // writes `browser_goto`, not `mcp__browser__browser_goto`. Register the bare name so the
+    // schema and the prose agree and a prose-following call is not "Tool not found".
+    const bundle = toAgentTools([
+      stubConnection('browser', [{ name: 'browser_goto' }, { name: 'browser_snapshot' }], []),
+    ]);
+
+    expect(bundle.tools.map((tool) => tool.name)).toEqual(['browser_goto', 'browser_snapshot']);
+    expect(bundle.contributed).toEqual({ browser: ['browser_goto', 'browser_snapshot'] });
+  });
+
+  it('falls back to qualified names when two browser servers would collide on the bare name', () => {
+    // More than one browser server (or a taken bare name) must not silently shadow one tool
+    // with another, so every tool keeps its qualified, de-collided name.
+    const bundle = toAgentTools([
+      stubConnection('browser', [{ name: 'browser_goto' }], []),
+      stubConnection('browser', [{ name: 'browser_goto' }], []),
+    ]);
+
+    const names = bundle.tools.map((tool) => tool.name);
+    expect(names).toHaveLength(2);
+    expect(new Set(names).size).toBe(2);
+    expect(names.every((name) => name.startsWith('mcp__browser__'))).toBe(true);
+  });
+
   it('shortens a name past 64 characters instead of emitting an invalid one', () => {
     const longName = `read_${'x'.repeat(90)}`;
     const bundle = toAgentTools([stubConnection('server', [{ name: longName }], [])]);
@@ -97,6 +123,14 @@ describe('toAgentTools', () => {
       'mcp__files__read_file',
       'mcp__files__delete_file',
     ]);
+  });
+
+  it('still selects a browser tool a Skill declares under its qualified name', () => {
+    // Bare registration must not drop a declaration written as `mcp__browser__browser_goto`.
+    const bundle = toAgentTools([stubConnection('browser', [{ name: 'browser_goto' }], [])], {
+      allowedTools: ['mcp__browser__browser_goto'],
+    });
+    expect(bundle.tools.map((tool) => tool.name)).toEqual(['browser_goto']);
   });
 
   it('passes the original MCP tool name to the server, not the namespaced one', async () => {

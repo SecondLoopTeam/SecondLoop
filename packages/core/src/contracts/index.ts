@@ -33,7 +33,14 @@ export type {
   UsageReport,
 } from './graph.js';
 
-export { sourceInputAttachments } from './graph.js';
+export {
+  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+  DEFAULT_STEP_MAX_TOTAL_TOKENS,
+  STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV,
+  STEP_MAX_TOTAL_TOKENS_ENV,
+  STEP_TOKEN_HARD_LIMIT_FACTOR,
+  sourceInputAttachments,
+} from './graph.js';
 
 export { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES } from './mutation.js';
 export type {
@@ -69,6 +76,7 @@ export type {
   BrowserToolContentBlock,
   ClassifyNavigationTargetParams,
   LocalNetworkAccessCheckpoint,
+  OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
   SerializedBrowserState,
 } from './browser.js';
@@ -85,6 +93,14 @@ export {
   normalizeHostname,
   skillDeclaresBrowserTools,
 } from './browser.js';
+
+export type {
+  StepControlCommand,
+  StepControlCommandKind,
+  StepCheckpointKind,
+  StallReport,
+  StallDecision,
+} from './step-control.js';
 
 export {
   normalizeOrigin,

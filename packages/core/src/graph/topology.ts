@@ -7,6 +7,7 @@ import type {
   PortSpec,
   StepNode,
 } from '../contracts/graph.js';
+import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC } from '../contracts/graph.js';
 import type { TypeDiagnostic, TypeMatchState } from '../contracts/mutation.js';
 import { compareDataTypes, worstState } from './data-type.js';
 
@@ -52,7 +53,11 @@ export const MAX_LOOP_ITERATIONS = 20;
 /** Default applied when a `loop` edge omits `maxIterations`. */
 export const DEFAULT_LOOP_ITERATIONS = 20;
 
-export const DEFAULT_STEP_BUDGET = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
+export const DEFAULT_STEP_BUDGET = {
+  maxSteps: 15,
+  maxTokens: 8192,
+  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
+};
 
 export function isArtifactNode(node: GraphNode): node is ArtifactNode {
   return node.nodeType === 'artifact';

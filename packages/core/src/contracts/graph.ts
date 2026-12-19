@@ -242,7 +242,21 @@ export type CanvasStreamEventKind =
   | 'tool_update'
   | 'tool_end'
   | 'steering_applied'
+  /**
+   * A human pause is pending. `payload.checkpointKind` names which kind: the three browser
+   * kinds (`browser_login` / `local_network_access` / `sensitive_action`) or the step kinds
+   * {@link StepCheckpointKind} (`stalled` since Issue #23 WP2, `operator_takeover` reserved
+   * for WP4). A `stalled` payload carries `stallReason`, `recentActions`, `currentUrl?`,
+   * `browserSessionId?` and `deadlineAtMs` (now + the unattended timeout).
+   */
   | 'checkpoint_waiting'
+  /**
+   * A cumulative token soft limit was crossed for one step (Issue #23 WP1).
+   *
+   * Payload convention: `{ runId, nodeId, attempt, tokens, softLimit, hardLimit }`. WP2
+   * turns this into the 2A soft-pause prompt; WP1 only publishes the signal.
+   */
+  | 'budget_soft_exceeded'
   /**
    * A previously published browser checkpoint was answered or abandoned.
    *
@@ -251,6 +265,15 @@ export type CanvasStreamEventKind =
    * to clear the waiting badge/card without waiting for the step's artifact).
    */
   | 'checkpoint_resolved'
+  /**
+   * A browser session for a running step was created (Issue #23 WP3, "即建即见").
+   *
+   * Published the moment `ensureSession` returns a brand-new container, so the canvas can
+   * open a read-only Live Watch for the running step without waiting for a checkpoint. Payload
+   * convention: `{ browserSessionId, currentUrl? }`; the `nodeId`/`attempt` are the step's,
+   * carried on the event envelope.
+   */
+  | 'browser_session_started'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'
@@ -278,12 +301,42 @@ export type LifecycleMode = 'ephemeral' | 'session_reuse';
 export type ReservationReleaseReason = 'failed' | 'aborted' | 'timed_out' | 'cache_hit';
 
 export interface NodeBudget {
-  /** Hard circuit breaker. Default 15. */
+  /**
+   * @deprecated The execution layer ignores this field since Issue #23 WP1.
+   *
+   * Retained only so old graphs (and the graph-mutation contract) keep validating. A step
+   * has no fixed step ceiling; runaway cost is bounded by cumulative token limits and the
+   * active wall-clock, not by a count of tool calls.
+   */
   maxSteps: number;
+  /** Single-request output cap passed to the provider's `max_tokens`. */
   maxTokens: number;
-  /** Default 600; shared with the approval wait so the two cannot drift. */
+  /**
+   * Cumulative prompt+completion token soft limit for the whole step (all requests).
+   *
+   * Crossing it raises the `budget_soft_exceeded` signal; the hard stop is
+   * {@link STEP_TOKEN_HARD_LIMIT_FACTOR} times this value. Absent falls back to
+   * `SECONDLOOP_STEP_MAX_TOTAL_TOKENS` and then {@link DEFAULT_STEP_MAX_TOTAL_TOKENS}.
+   */
+  maxTotalTokens?: number;
+  /** Active execution wall-clock, excluding time paused for human intervention. */
   timeoutSec: number;
 }
+
+/** Default cumulative token soft limit for one step (1.5M tokens). */
+export const DEFAULT_STEP_MAX_TOTAL_TOKENS = 1_500_000;
+
+/** The hard stop is this multiple of the soft limit (2.25M tokens by default). */
+export const STEP_TOKEN_HARD_LIMIT_FACTOR = 1.5;
+
+/** Default active execution wall-clock for one step, excluding human-wait pauses. */
+export const DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC = 900;
+
+/** Env override for {@link DEFAULT_STEP_MAX_TOTAL_TOKENS}. */
+export const STEP_MAX_TOTAL_TOKENS_ENV = 'SECONDLOOP_STEP_MAX_TOTAL_TOKENS';
+
+/** Env override for {@link DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC}. */
+export const STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV = 'SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC';
 
 export interface BlackboardSnapshot {
   version: number;

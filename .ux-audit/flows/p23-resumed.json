@@ -1,0 +1,168 @@
+{
+  "targetType": "web",
+  "name": "p23-resumed",
+  "description": "Issue #23 返工补充 P2-6 正常交回：固定 run p23-resumed-run（succeeded）含 operator_takeover checkpoint_waiting → checkpoint_resolved(decision=resumed) → tool_end(ok=true, status=succeeded) → tool_end(browser_snapshot ok=true) → artifact_ready。步骤抽屉「执行记录」应显示「人工接管中」与中文接管原因、「人工处理已完成」（success tone，非失败/非标红）、随后正常「打开网页完成 / 模型正在生成内容… / 检查页面完成 / 保存产出」，概览显示 usage「耗时 5.2 秒 · 580 Token · 费用 $0.0015」。前置：node .ux-audit/p23-fixtures.mjs seed（graph p23-resumed）；结束 node .ux-audit/p23-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p23-resumed",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p23-resumed"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "P23 验收 · 正常交回继续"
+      }
+    },
+    {
+      "name": "step-name",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管后继续抓取点赞清单"
+      }
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"p23rs-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "overview-usage-duration",
+      "action": "assert",
+      "expect": {
+        "text": "耗时 5.2 秒"
+      }
+    },
+    {
+      "name": "overview-usage-tokens",
+      "action": "assert",
+      "expect": {
+        "text": "580 Token"
+      }
+    },
+    {
+      "name": "overview-usage-cost",
+      "action": "assert",
+      "expect": {
+        "text": "费用 $0.0015"
+      }
+    },
+    {
+      "name": "history-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "trace-start",
+      "action": "assert",
+      "expect": {
+        "text": "开始执行"
+      }
+    },
+    {
+      "name": "trace-browser-session",
+      "action": "assert",
+      "expect": {
+        "text": "浏览器会话已建立"
+      }
+    },
+    {
+      "name": "trace-takeover-waiting",
+      "action": "assert",
+      "expect": {
+        "text": "人工接管中"
+      }
+    },
+    {
+      "name": "trace-takeover-reason",
+      "action": "assert",
+      "expect": {
+        "text": "你已暂停自动操作并接管浏览器，正在手动检查作品列表。"
+      }
+    },
+    {
+      "name": "trace-resumed-done",
+      "action": "assert",
+      "expect": {
+        "text": "人工处理已完成"
+      }
+    },
+    {
+      "name": "trace-goto-complete",
+      "action": "assert",
+      "expect": {
+        "text": "打开网页完成"
+      }
+    },
+    {
+      "name": "trace-generating",
+      "action": "assert",
+      "expect": {
+        "text": "模型正在生成内容…"
+      }
+    },
+    {
+      "name": "trace-snapshot-complete",
+      "action": "assert",
+      "expect": {
+        "text": "检查页面完成"
+      }
+    },
+    {
+      "name": "trace-artifact",
+      "action": "assert",
+      "expect": {
+        "text": "保存产出"
+      }
+    },
+    {
+      "name": "probe-overlap-drawer",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-overlap-canvas",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

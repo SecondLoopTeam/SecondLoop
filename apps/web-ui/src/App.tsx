@@ -62,6 +62,7 @@ import {
   buildRenameMutations,
   useRunStream,
   useWorkbench,
+  toolActionSummary,
 } from '@secondloop/ui-canvas';
 import type {
   AgentMode,
@@ -132,6 +133,9 @@ import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
+import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
+import { liveWatchSuppressed } from './shell/live-watch-helpers.js';
+import { StalledDecisionDialog } from './shell/StalledDecisionDialog.js';
 import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
 import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
 import { ReviewModal } from './shell/ReviewModal.js';
@@ -452,6 +456,15 @@ export function App() {
   const [localAccessDialog, setLocalAccessDialog] = useState<PendingApproval | null>(null);
   /** The high-risk action confirmation dialog's target, for a `sensitive_action` checkpoint. */
   const [sensitiveActionDialog, setSensitiveActionDialog] = useState<PendingApproval | null>(null);
+  /** The read-only Live Watch panel's target, once `browser_session_started` gives a step a session. */
+  const [liveWatch, setLiveWatch] = useState<{ nodeId: string; sessionId: string } | null>(null);
+  /** The 2A decision window's target, for a `stalled` step checkpoint. */
+  const [stalledDialog, setStalledDialog] = useState<{
+    nodeId: string;
+    checkpoint: NonNullable<NodeStream['checkpoint']>;
+  } | null>(null);
+  /** Stalled checkpoints the operator already closed, so auto-open never re-pops them. */
+  const dismissedStalledRef = useRef<Set<string>>(new Set());
   /**
    * Checkpoint keys the operator manually closed (or answered), so the auto-open effect never
    * pops the same interruption back in their face. The pending badge and step cards can still
@@ -2574,6 +2587,32 @@ export function App() {
     [pendingApprovals, openLoginForNode, selectedRunId, streams],
   );
 
+  /** Open the read-only Live Watch for a running browser step (Issue #23 WP3). */
+  const openLiveWatchForNode = useCallback(
+    (nodeId: string, sessionId?: string) => {
+      const sid = sessionId ?? streams[nodeId]?.browserSessionId;
+      if (sid === undefined) return;
+      setLiveWatch({ nodeId, sessionId: sid });
+    },
+    [streams],
+  );
+
+  /**
+   * Open the window for a stalled / operator_takeover checkpoint (Issue #23 WP2/WP4).
+   * An operator takeover is an interactive Live Watch; a stalled step gets the 2A decision window.
+   */
+  const openStalledForNode = useCallback(
+    (nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>) => {
+      if (checkpoint.checkpointKind === 'operator_takeover') {
+        const sid = checkpoint.browserSessionId ?? streams[nodeId]?.browserSessionId;
+        if (sid !== undefined) setLiveWatch({ nodeId, sessionId: sid });
+        return;
+      }
+      setStalledDialog({ nodeId, checkpoint });
+    },
+    [streams],
+  );
+
   /** Re-read the pending-approval badge after a checkpoint is resolved elsewhere (abort/login). */
   const refreshPendingApprovals = useCallback(async () => {
     try {
@@ -2748,6 +2787,33 @@ export function App() {
     localAccessDialog,
     sensitiveActionDialog,
   ]);
+
+  /**
+   * Auto-open the 2A decision window when a `stalled` checkpoint arrives while the operator is
+   * on the workbench. Driven by the live stream (step checkpoints are not pending approvals).
+   * A window the operator already closed stays closed; the card/drawer remain the way back in.
+   */
+  useEffect(() => {
+    if (stalledDialog !== null) return;
+    if (liveWatch !== null) return;
+    for (const [nodeId, stream] of Object.entries(streams)) {
+      const checkpoint = stream.checkpoint;
+      if (checkpoint?.checkpointKind !== 'stalled') continue;
+      const key = checkpoint.checkpointId ?? `${nodeId}:${String(stream.attempt)}`;
+      if (dismissedStalledRef.current.has(key)) continue;
+      setStalledDialog({ nodeId, checkpoint });
+      return;
+    }
+  }, [streams, stalledDialog, liveWatch]);
+
+  // Close the 2A window when its checkpoint leaves the stream (resolved, taken over, or the
+  // backend's unattended timeout auto-stopped the step) so it never lingers over a dead step.
+  useEffect(() => {
+    if (stalledDialog === null) return;
+    const checkpoint = streams[stalledDialog.nodeId]?.checkpoint;
+    if (checkpoint?.checkpointKind === 'stalled') return;
+    setStalledDialog(null);
+  }, [streams, stalledDialog]);
 
   // Local-access / sensitive-action dialogs can be opened from a live SSE checkpoint before
   // the pending poll lands, so — like the login drawer — only close on absence after we have
@@ -3638,6 +3704,8 @@ export function App() {
                 }}
                 onOpenReview={openReview}
                 onOpenLogin={openLoginForNode}
+                onOpenLiveWatch={openLiveWatchForNode}
+                onOpenStalled={openStalledForNode}
                 onOpenInterruption={openInterruptionForNode}
                 onEditArtifactType={handleEditArtifactType}
                 onEditSourceInput={handleEditSourceInput}
@@ -3761,6 +3829,7 @@ export function App() {
           onOpenSettings={() => openSettings()}
           busyCanvas={preview.status !== 'idle'}
           hasOpenPreview={preview.preview !== null}
+          suppressed={dataPanelExpanded}
           onPreviewProposal={(mutations, summary, conflicts) =>
             void propose(mutations, '调整工作流', {
               mutations,
@@ -3813,6 +3882,8 @@ export function App() {
             }}
             onOpenReview={openReview}
             onOpenLogin={openLoginForNode}
+            onOpenLiveWatch={openLiveWatchForNode}
+            onOpenStalled={openStalledForNode}
             onCreateProfile={() => {
               // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
               openSettings('accounts');
@@ -3918,6 +3989,93 @@ export function App() {
           }}
         />
       )}
+
+      {liveWatch === null
+        ? null
+        : (() => {
+            const target = liveWatch;
+            // Dual-stream dedup (P1-3): when a full-screen login viewer or the 2A decision
+            // window is showing the *same* browser session, hide the floating read-only
+            // overlay so the page is screencast once. The `liveWatch` state is kept, so it
+            // resumes cleanly when the big window closes and the step is still running.
+            const stalledSessionId =
+              stalledDialog === null
+                ? undefined
+                : (stalledDialog.checkpoint.browserSessionId ??
+                  streams[stalledDialog.nodeId]?.browserSessionId);
+            if (
+              liveWatchSuppressed(target, {
+                loginSessionId: loginDrawer?.browserSessionId,
+                stalledSessionId,
+              })
+            ) {
+              return null;
+            }
+            const node = graph?.nodes.find((candidate) => candidate.id === target.nodeId);
+            const stream = streams[target.nodeId];
+            const lastTool = stream?.tools.at(-1);
+            const currentUrl = stream?.checkpoint?.currentUrl ?? stream?.browserCurrentUrl;
+            const actionSummary =
+              lastTool === undefined
+                ? undefined
+                : toolActionSummary(lastTool.name, lastTool.detail);
+            return (
+              <LiveWatchOverlay
+                key={target.sessionId}
+                sessionId={target.sessionId}
+                stepLabel={node?.label ?? '浏览器步骤'}
+                {...(currentUrl === undefined ? {} : { currentUrl })}
+                {...(actionSummary === undefined ? {} : { actionSummary })}
+                {...(stream?.checkpoint?.checkpointKind === undefined
+                  ? {}
+                  : { checkpointKind: stream.checkpoint.checkpointKind })}
+                {...(stream?.checkpoint?.checkpointId === undefined
+                  ? {}
+                  : { checkpointId: stream.checkpoint.checkpointId })}
+                onClose={() => setLiveWatch(null)}
+              />
+            );
+          })()}
+
+      {stalledDialog === null
+        ? null
+        : (() => {
+            const target = stalledDialog;
+            const stream = streams[target.nodeId];
+            const node = graph?.nodes.find((candidate) => candidate.id === target.nodeId);
+            const checkpoint = target.checkpoint;
+            const browserSessionId = checkpoint.browserSessionId ?? stream?.browserSessionId;
+            const currentUrl = checkpoint.currentUrl ?? stream?.browserCurrentUrl;
+            const key = checkpoint.checkpointId ?? `${target.nodeId}:${String(stream?.attempt ?? 1)}`;
+            return (
+              <StalledDecisionDialog
+                runId={selectedRunId ?? ''}
+                nodeId={target.nodeId}
+                attempt={stream?.attempt ?? 1}
+                stepLabel={node?.label ?? '当前步骤'}
+                stallReason={checkpoint.stallReason ?? '这一步可能卡住了，需要你来决定怎么继续。'}
+                recentActions={checkpoint.recentActions ?? []}
+                {...(currentUrl === undefined ? {} : { currentUrl })}
+                {...(browserSessionId === undefined ? {} : { browserSessionId })}
+                {...(checkpoint.deadlineAtMs === undefined
+                  ? {}
+                  : { deadlineAtMs: checkpoint.deadlineAtMs })}
+                onTakeover={() => {
+                  setStalledDialog(null);
+                  openLiveWatchForNode(target.nodeId, browserSessionId);
+                }}
+                onResolved={() => {
+                  dismissedStalledRef.current.add(key);
+                  setStalledDialog(null);
+                  void refreshRun();
+                }}
+                onDismiss={() => {
+                  dismissedStalledRef.current.add(key);
+                  setStalledDialog(null);
+                }}
+              />
+            );
+          })()}
 
       {localAccessDialog === null ? null : (
         <LocalAccessDialog

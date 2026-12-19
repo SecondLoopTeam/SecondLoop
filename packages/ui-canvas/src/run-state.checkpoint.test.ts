@@ -380,4 +380,109 @@ describe('deriveNodeStreams tool_start detail and labels', () => {
     expect(toolActionLabel('mcp__browser__browser_screenshot')).toBe('查看页面截图');
     expect(toolActionLabel('unknown_tool')).toBe('调用工具');
   });
+
+  it('maps sandbox-local tool names to plain Chinese action labels (Issue #23 WP5)', () => {
+    expect(toolActionLabel('read_file')).toBe('读取输入内容');
+    expect(toolActionLabel('write_file')).toBe('保存中间结果');
+    expect(toolActionLabel('copy_file')).toBe('整理输出文件');
+    expect(toolActionLabel('check_control')).toBe('检查人工指令');
+  });
+});
+
+/**
+ * Issue #23 WP2: a `stalled` step checkpoint must reach the card intact (kind, reason, the
+ * recent actions and the auto-stop deadline) so the later 2A decision UI can render it.
+ */
+describe('deriveNodeStreams stalled checkpoint', () => {
+  it('keeps the step waiting and surfaces the stall fields', () => {
+    const streams = deriveNodeStreams(
+      [
+        checkpointEvent('stalled', {
+          checkpointId: 'cp-stall',
+          stallReason: '连续 8 次滚动没有变化',
+          recentActions: ['browser_scroll https://x/list', 'browser_scroll https://x/list'],
+          currentUrl: 'https://x/list',
+          deadlineAtMs: 1_700_000_600_000,
+        }),
+      ],
+      graph(),
+    );
+    const checkpoint = streams['step-1']?.checkpoint;
+    expect(streams['step-1']?.waiting).toBe(true);
+    expect(checkpoint?.checkpointKind).toBe('stalled');
+    expect(checkpoint?.stallReason).toContain('没有变化');
+    expect(checkpoint?.recentActions).toEqual(['browser_scroll https://x/list', 'browser_scroll https://x/list']);
+    expect(checkpoint?.deadlineAtMs).toBe(1_700_000_600_000);
+  });
+
+  it('clears the stalled checkpoint when it is resolved', () => {
+    const streams = deriveNodeStreams(
+      [
+        checkpointEvent('stalled', { checkpointId: 'cp-stall', stallReason: 'x' }, 1),
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'checkpoint_resolved',
+          payload: { checkpointId: 'cp-stall', checkpointKind: 'stalled', decision: 'resumed' },
+        } as CanvasStreamEvent,
+      ],
+      graph(),
+    );
+    expect(streams['step-1']?.checkpoint).toBeUndefined();
+    expect(streams['step-1']?.waiting).toBe(false);
+  });
+});
+
+describe('browser_session_started (Issue #23 WP3 即建即见)', () => {
+  it('records the live browser session id and first URL on the step stream', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_session_started',
+          payload: { browserSessionId: 'sess-1', currentUrl: 'https://www.douyin.com/user/1' },
+        } as CanvasStreamEvent,
+      ],
+      graph(),
+    );
+    expect(streams['step-1']?.browserSessionId).toBe('sess-1');
+    expect(streams['step-1']?.browserCurrentUrl).toBe('https://www.douyin.com/user/1');
+  });
+});
+
+describe('deriveNodeStreams live browser URL (P1-3)', () => {
+  const ev = (
+    kind: CanvasStreamEvent['kind'],
+    seq: number,
+    payload: Record<string, unknown>,
+  ): CanvasStreamEvent => ({ runId: 'run-1', nodeId: 'step-1', attempt: 1, seq, ts: seq, kind, payload });
+
+  it('moves browserCurrentUrl to the page a navigation tool landed on', () => {
+    const streams = deriveNodeStreams([
+      ev('browser_session_started', 1, { browserSessionId: 's1', currentUrl: 'about:blank' }),
+      ev('tool_start', 2, { toolName: 'browser_goto', toolCallId: 't1' }),
+      ev('tool_end', 3, {
+        toolName: 'browser_goto',
+        toolCallId: 't1',
+        ok: true,
+        currentUrl: 'https://www.douyin.com/user/MS4wLjAB',
+      }),
+    ]);
+    expect(streams['step-1']?.browserCurrentUrl).toBe('https://www.douyin.com/user/MS4wLjAB');
+  });
+
+  it('keeps the last known URL when a tool_end carries no currentUrl', () => {
+    const streams = deriveNodeStreams([
+      ev('browser_session_started', 1, { browserSessionId: 's1', currentUrl: 'https://a.example/x' }),
+      ev('tool_end', 2, { toolName: 'browser_snapshot', toolCallId: 't1', ok: true }),
+    ]);
+    expect(streams['step-1']?.browserCurrentUrl).toBe('https://a.example/x');
+  });
 });

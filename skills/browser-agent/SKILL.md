@@ -82,7 +82,7 @@ Read the step configuration from the prompt or blackboard:
   make up a URL — open a public search engine (for example `https://www.bing.com` or
   `https://www.baidu.com`), search for the target site or topic, and enter the official site.
 - `objective`: what the operator wants done. Follow it closely, including any input data from
-  upstream artifacts under `/workspace/input/`.
+  upstream artifacts — read `/workspace/input/index.json` first (see "Upstream inputs" below).
 - `maxPages`: upper bound on pages visited.
 - `scope` (optional): when present, stay within those domains. When absent, public web
   browsing is allowed by default.
@@ -124,12 +124,29 @@ Read the step configuration from the prompt or blackboard:
   write (posting/commenting/messaging, ordering/paying, deleting content, changing account
   password or security settings), ask the operator to confirm. Wait for approval before
   clicking; if cancelled, stop that action and adjust or wrap up.
-- `read_file` / `write_file` — read `/workspace/input/*` and write your deliverables.
+- `read_file` / `write_file` — read `/workspace/input/index.json` to learn each slot's exact
+  path, then read that real path; write your deliverables under `/workspace/output/`.
+
+# Upstream inputs (read this before reading any file)
+
+The task's upstream inputs live under `/workspace/input/`. Their exact slots and paths are also
+printed in your opening prompt. Resolve them like this:
+
+1. Read `/workspace/input/index.json`. It is a JSON object keyed by **input slot** (for example
+   `target`); each value names the artifact's `type` and its short-lived `downloadUrl`.
+2. The content of a small input is already copied to `input/upstream/<slot>/<slot>.<ext>` (for
+   example `input/upstream/target/target.txt`) and is often inlined in your prompt. Read that
+   exact path.
+3. **Never guess a filename.** There is no `input/config.json` or `input/data.json` unless the
+   prompt or `index.json` literally lists it; guessing wastes your first calls on failed reads.
+   If a short text/URL input is already inlined in the prompt, use it directly.
 
 # Procedure
 
-1. Read the configuration (`targetUrl`, `objective`, `maxPages`, `scope`) and any upstream
-   artifacts under `/workspace/input/`.
+1. Resolve the inputs: read `/workspace/input/index.json` for the real slot→path map (or use the
+   paths already listed in your opening prompt), then read the exact upstream files. Never guess
+   filenames such as `input/config.json`/`input/data.json`. Read the configuration
+   (`targetUrl`, `objective`, `maxPages`, `scope`) from the prompt or blackboard.
 2. If `targetUrl` is present, `browser_goto(targetUrl)`; otherwise open a public search engine,
    search for the target site, and enter the official page. If a local/LAN address needs
    authorization, the browser pauses for the operator automatically — wait for the decision

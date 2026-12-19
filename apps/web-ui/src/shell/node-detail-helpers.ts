@@ -14,7 +14,11 @@ import { describeRunError, errorLooksLikeModelConfig } from '@secondloop/ui-canv
 /** The subset of a usage report the drawer prints; both the run view and a stream carry it. */
 export interface UsageLike {
   durationMs?: number;
+  /** Pre-summed token total (the card's `NodeUsage` shape). */
   tokens?: number;
+  /** Raw server `UsageReport` parts, present when the drawer reads the run view directly. */
+  promptTokens?: number;
+  completionTokens?: number;
   estimatedCostUsdMicros?: number;
 }
 
@@ -210,7 +214,16 @@ export function usageLine(usage: UsageLike | undefined): string {
   if (usage === undefined) return '';
   const parts: string[] = [];
   if (usage.durationMs !== undefined) parts.push(`耗时 ${formatDurationZh(usage.durationMs)}`);
-  if (usage.tokens !== undefined) parts.push(`${usage.tokens.toLocaleString('zh-CN')} Token`);
+  // Prefer the real accumulated total when a card-shaped `tokens` is present; otherwise fall
+  // back to the server report's two halves. The drawer's overview reads the *run view*, which
+  // carries `promptTokens`/`completionTokens` (no `tokens`), so reading only `tokens` dropped
+  // the count entirely after a refresh — the exact bug `p23-execution-log` caught.
+  const tokens =
+    usage.tokens ??
+    (usage.promptTokens === undefined && usage.completionTokens === undefined
+      ? undefined
+      : (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0));
+  if (tokens !== undefined) parts.push(`${tokens.toLocaleString('zh-CN')} Token`);
   if (usage.estimatedCostUsdMicros !== undefined) {
     parts.push(`费用 ${formatCostZh(usage.estimatedCostUsdMicros)}`);
   }
@@ -235,6 +248,17 @@ function toolTitle(name: string): string {
   const lower = name.toLowerCase();
   // Specific actions first: a broad `/browser/` test used to swallow every browser tool and
   // report it as "打开网页", so snapshot/click/fill/extract all looked like navigation.
+  //
+  // Sandbox-local tools (Issue #23 WP5) never pass through the browser gateway; without
+  // these the execution log fell back to the vague "调用工具" and the operator could not
+  // tell a read from a write from a control poll. They are matched before the broad
+  // `save|write` tail so `write_file` reads as "保存中间结果", not "保存产出".
+  if (/read_file|read_input|read_attachment|load_input|read_text/.test(lower)) return '读取输入内容';
+  if (/write_file|save_file|save_intermediate|write_output|write_text/.test(lower)) return '保存中间结果';
+  if (/copy_file|move_file|rename_file|copy_asset/.test(lower)) return '整理输出文件';
+  if (/check_control|check_instructions|poll_control|wait_control/.test(lower)) return '检查人工指令';
+  if (/list_files|list_dir|list_directory|(?:^|_)glob(?:$|_)/.test(lower)) return '查看文件列表';
+  if (/run_shell|exec_command|run_command|(?:^|_)bash(?:$|_)/.test(lower)) return '执行命令';
   if (/request_sensitive_action|sensitive_action/.test(lower)) return '请求确认高危操作';
   if (/request_local_network_access|local_network_access/.test(lower)) return '请求本地地址授权';
   if (/request_human_login|human_login|human-login/.test(lower)) return '请求人工登录';
@@ -361,17 +385,32 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         entries.push({ seq: event.seq, title: '开始执行', tone: 'info' });
         break;
       case 'assistant_delta': {
+        // A coarse phase (`analyzing` / `generating` / `tool_call` / `waiting_human`) is the
+        // WP5 replacement for a raw token stream: the container reports one row per phase, not
+        // one per token. A legacy payload with only `delta` still collapses to the generic
+        // "模型正在生成内容…" line. Consecutive identical titles coalesce so a burst never
+        // fills the log.
+        const phase = readString(payload, ['phase']);
+        const title =
+          phase === 'analyzing'
+            ? '正在分析下一步'
+            : phase === 'tool_call'
+              ? '正在调用工具'
+              : phase === 'waiting_human'
+                ? '等待人工介入'
+                : '模型正在生成内容…';
         const last = entries.at(-1);
-        if (last?.title !== '模型正在生成内容…') {
-          entries.push({ seq: event.seq, title: '模型正在生成内容…', tone: 'info' });
+        if (last?.title !== title) {
+          entries.push({ seq: event.seq, title, tone: 'info' });
         }
         break;
       }
       case 'tool_start': {
         const name = readString(payload, ['toolName', 'name', 'tool']) ?? '';
         // A browser tool's redacted summary (host+path / ref / selector / mode) belongs under
-        // the action line so the operator can tell consecutive calls apart.
-        const detail = translateToolDetail(readString(payload, ['detail']));
+        // the action line so the operator can tell consecutive calls apart. A sandbox tool
+        // (Issue #23 WP5) carries a redacted relative `path` instead, which is just as useful.
+        const detail = translateToolDetail(readString(payload, ['detail', 'path']));
         entries.push({
           seq: event.seq,
           title: toolTitle(name),
@@ -390,12 +429,21 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       case 'tool_end': {
         const failed =
           readString(payload, ['status']) === 'failed' || payload['ok'] === false;
-        // A failed end carries a redacted short error (in `detail`) so the timeline says why,
-        // not just that the call failed. Success ends have no reason to show.
+        // A failed end carries a redacted short error (in `detail` or `error`) so the timeline
+        // says why, not just that the call failed. Success ends have no reason to show.
         const reason = failed ? readString(payload, ['error', 'detail', 'message']) : undefined;
+        // Name the tool when the payload carries it (both browser and sandbox tools do), so a
+        // completed `read_file` reads "读取输入内容完成" instead of the anonymous generic line.
+        const name = readString(payload, ['toolName', 'name', 'tool']);
+        const title =
+          name === undefined
+            ? failed
+              ? '工具调用失败'
+              : '工具调用完成'
+            : `${toolTitle(name)}${failed ? '失败' : '完成'}`;
         entries.push({
           seq: event.seq,
-          title: failed ? '工具调用失败' : '工具调用完成',
+          title,
           ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
           tone: failed ? 'error' : 'info',
         });
@@ -404,6 +452,16 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
       case 'steering_applied':
         entries.push({ seq: event.seq, title: '已应用纠偏指令', tone: 'info' });
         break;
+      case 'browser_session_started': {
+        const url = readString(payload, ['currentUrl']);
+        entries.push({
+          seq: event.seq,
+          title: '浏览器会话已建立',
+          ...(url === undefined ? {} : { detail: url }),
+          tone: 'info',
+        });
+        break;
+      }
       case 'checkpoint_waiting': {
         const kind = payload['checkpointKind'];
         const title =
@@ -413,8 +471,13 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
               ? '等待本地地址授权'
               : kind === 'sensitive_action'
                 ? '等待高危操作确认'
-                : '等待人工确认';
-        const reason = readString(payload, ['reason']);
+                : kind === 'stalled'
+                  ? '疑似卡住，等待人工介入'
+                  : kind === 'operator_takeover'
+                    ? '人工接管中'
+                    : '等待人工确认';
+        // `stalled` / `operator_takeover` carry `stallReason`, not `reason`.
+        const reason = readString(payload, ['reason', 'stallReason']);
         // A raw enum reason would leak an English token into the timeline; only a reason
         // that already reads as Chinese is shown verbatim.
         const detail =
@@ -454,6 +517,25 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
           title: '执行失败',
           ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
           tone: 'error',
+        });
+        break;
+      }
+      case 'budget_soft_exceeded': {
+        const tokens = payload['tokens'];
+        const softLimit = payload['softLimit'];
+        const detail =
+          typeof tokens === 'number' && Number.isFinite(tokens)
+            ? `累计用量约 ${tokens.toLocaleString('en-US')} tokens${
+                typeof softLimit === 'number' && Number.isFinite(softLimit)
+                  ? `（保护软上限 ${softLimit.toLocaleString('en-US')}）`
+                  : ''
+              }，已暂停并询问是否继续`
+            : '累计用量已达保护软上限，已暂停并询问是否继续';
+        entries.push({
+          seq: event.seq,
+          title: '累计用量已达保护软上限',
+          detail,
+          tone: 'wait',
         });
         break;
       }

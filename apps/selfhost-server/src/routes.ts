@@ -37,6 +37,8 @@ import type {
   RunView,
   StartRunRequest,
   StartRunResponse,
+  StallReport,
+  StallDecision,
   SubmitApprovalRequest,
   UndoWorkbenchRequest,
   UndoWorkbenchResponse,
@@ -88,6 +90,175 @@ import type { ZipEntry } from './zip.js';
 export { stateFromEvents };
 
 /**
+ * Caps for the container agent-event ingest endpoint (Issue #23 WP5).
+ *
+ * The reporter is fire-and-forget, so a bug in the container must be unable to translate
+ * into an unbounded write into `canvas_events`. A per-run total bounds one runaway step; a
+ * per-window rate bounds a burst; a per-request cap keeps one POST from being a mass insert.
+ */
+export interface AgentEventRateLimits {
+  /** Total events one run may ever publish. */
+  maxPerRun: number;
+  /** Events allowed per run inside one window. */
+  maxPerWindow: number;
+  /** Window length in milliseconds. */
+  windowMs: number;
+  /** Largest single request body. */
+  maxBatch: number;
+}
+
+export const DEFAULT_AGENT_EVENT_LIMITS: AgentEventRateLimits = {
+  maxPerRun: 5000,
+  maxPerWindow: 300,
+  windowMs: 1000,
+  maxBatch: 200,
+};
+
+/** Coalesce identical `assistant_delta` phases arriving within this window into one row. */
+const AGENT_DELTA_COALESCE_MS = 800;
+
+/** The coarse phases the container may report; anything else is rejected. */
+const AGENT_EVENT_PHASES = new Set(['analyzing', 'generating', 'tool_call', 'waiting_human']);
+
+export interface AgentEventQuotaResult {
+  ok: boolean;
+  reason?: 'run_cap' | 'rate';
+}
+
+export interface AgentEventLimiter {
+  /** Account for `count` events for `runId`; false when the run is over its caps. */
+  tryConsume(runId: string, count: number, now?: number): AgentEventQuotaResult;
+}
+
+/** A per-run fixed-window rate limiter plus a per-run lifetime cap. */
+/** Hard ceiling on limiter / delta-coalescing entries so a burst of ids cannot leak memory. */
+const MAX_AGENT_EVENT_KEYS = 10_000;
+
+/** Insert with a bounded map size, evicting the oldest key when full (P2-2). */
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (!map.has(key) && map.size >= MAX_AGENT_EVENT_KEYS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function createAgentEventLimiter(
+  limits: AgentEventRateLimits = DEFAULT_AGENT_EVENT_LIMITS,
+): AgentEventLimiter {
+  const state = new Map<string, { total: number; windowStart: number; windowCount: number }>();
+  return {
+    tryConsume(runId, count, now = Date.now()) {
+      if (count <= 0) return { ok: true };
+      const entry = state.get(runId) ?? { total: 0, windowStart: now, windowCount: 0 };
+      if (now - entry.windowStart >= limits.windowMs) {
+        entry.windowStart = now;
+        entry.windowCount = 0;
+      }
+      if (entry.total + count > limits.maxPerRun) {
+        setBounded(state, runId, entry);
+        return { ok: false, reason: 'run_cap' };
+      }
+      if (entry.windowCount + count > limits.maxPerWindow) {
+        setBounded(state, runId, entry);
+        return { ok: false, reason: 'rate' };
+      }
+      entry.total += count;
+      entry.windowCount += count;
+      setBounded(state, runId, entry);
+      return { ok: true };
+    },
+  };
+}
+
+/**
+ * A path safe to show the operator: relative, no `..`, no host absolute path.
+ *
+ * The container already sends relative paths, but it is untrusted, so a path that escapes or
+ * is absolute is dropped rather than partially redacted — a half-path can still leak a host
+ * directory name.
+ */
+function sanitizeAgentEventPath(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined;
+  const normalized = value.replace(/\\/gu, '/').trim();
+  if (normalized === '' || normalized.startsWith('/')) return undefined;
+  if (/^[A-Za-z]:\//u.test(normalized)) return undefined;
+  if (normalized.split('/').includes('..')) return undefined;
+  return normalized.slice(0, 512);
+}
+
+/**
+ * Redact host absolute paths and credential shapes before a container-supplied error or
+ * detail can be persisted (Issue #23 P1-2). Runs before slicing so a secret or path placed
+ * at the very start cannot survive while one past the truncation boundary happens to vanish.
+ */
+function redactAgentEventText(text: string): string {
+  return text
+    // Host absolute paths (macOS/Linux/Windows); a partial path still leaks a user name.
+    .replace(/\/(?:Users|Volumes|home|root|private|etc|var|opt)\/[^\s"'`<>),;]*/gu, '[path]')
+    .replace(/[A-Za-z]:[\\/][^\s"'`<>),;]*/gu, '[path]')
+    // Authorization / bearer tokens.
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/giu, '$1 [redacted]')
+    // Common provider / API key prefixes.
+    .replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}\b/gu, '[redacted]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|github_pat|xox[abpr])[_-][A-Za-z0-9_-]{6,}\b/gu, '[redacted]')
+    // Cookie headers (including `a=b; c=d` lists).
+    .replace(/\b((?:set-)?cookie)\s*[:=]\s*[^\s;]+(?:\s*;\s*[^\s=;]+=[^\s;]+)*/giu, '$1=[redacted]')
+    // Placeholder-style secret keys (`{{PASSWORD_x}}=value`).
+    .replace(/\{\{[A-Za-z0-9_]+\}\}\s*[:=：]\s*[^\s,;]+/gu, '[redacted]')
+    // key=value / key: value credential pairs: any key containing a credential word, plus
+    // the Chinese key names (covers `password=`, `api_key=`, `access_token=`, `cookie=` ...).
+    .replace(
+      /\b([A-Za-z0-9_.-]*(?:pass|pwd|secret|token|key|auth|cookie|credential)[A-Za-z0-9_.-]*)\b(\s*[:=：]\s*)([^\s,;]+)/giu,
+      '$1$2[redacted]',
+    )
+    .replace(/\b(密码|口令|令牌)(\s*[:=：]\s*)([^\s,;]+)/gu, '$1$2[redacted]');
+}
+
+/** A single-line, length-bounded text field (tool name, error summary, phase detail). */
+function sanitizeAgentEventText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = redactAgentEventText(value.replace(/\s+/gu, ' ').trim()).trim();
+  return cleaned === '' ? undefined : cleaned.slice(0, max);
+}
+
+interface ParsedAgentEvent {
+  kind: 'tool_start' | 'tool_end' | 'assistant_delta';
+  payload: Record<string, unknown>;
+}
+
+/** Validate + redact one wire event; `null` when it is not a recognised, well-formed event. */
+function parseAgentEvent(raw: unknown): ParsedAgentEvent | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const kind = record['kind'];
+  if (kind === 'tool_start' || kind === 'tool_end') {
+    const toolName = sanitizeAgentEventText(record['toolName'], 80);
+    if (toolName === undefined) return null;
+    const path = sanitizeAgentEventPath(record['path']);
+    const payload: Record<string, unknown> = { toolName, ...(path === undefined ? {} : { path }) };
+    if (kind === 'tool_end') {
+      const ok = record['ok'] !== false;
+      payload['ok'] = ok;
+      const error = ok ? undefined : sanitizeAgentEventText(record['error'], 240);
+      if (error !== undefined) payload['error'] = error;
+    }
+    return { kind, payload };
+  }
+  if (kind === 'assistant_delta') {
+    const phase = record['phase'];
+    if (typeof phase !== 'string' || !AGENT_EVENT_PHASES.has(phase)) return null;
+    const detail = sanitizeAgentEventText(record['detail'], 120);
+    return {
+      kind: 'assistant_delta',
+      payload: { phase, ...(detail === undefined ? {} : { detail }) },
+    };
+  }
+  return null;
+}
+
+
+/**
  * The control-plane HTTP surface.
  *
  * Every route is written against the frozen contract in `packages/core/src/api`, which
@@ -97,6 +268,15 @@ export { stateFromEvents };
 
 export function createApiRoutes(deps: Dependencies): Hono {
   const api = new Hono();
+
+  // The agent-event ingest limiter (Issue #23 WP5) lives for the life of the app, so a run's
+  // total volume is tracked across requests, not per call. The delta map coalesces repeated
+  // phases across requests for the same run.
+  const agentEventLimits = deps.agentEventLimits ?? DEFAULT_AGENT_EVENT_LIMITS;
+  const agentEventLimiter = createAgentEventLimiter(agentEventLimits);
+  // Keyed per step (run + node + attempt), not just per run: two nodes in one parallel wave
+  // emitting the same phase must not swallow each other's row (P2-2). Bounded like the limiter.
+  const lastDeltaPhase = new Map<string, { phase: string; ts: number }>();
 
   /** Resolve the caller, or answer 401. Self-hosted has one operator, but the shape is
    * the same as the cloud build so the routes do not need rewriting later. */
@@ -459,6 +639,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
     };
 
     await deps.durableRunner.runner.sendHumanSignal(runId, nodeId, attempt, decision);
+    // A human decision ends any pause this node was charging against its active wall-clock.
+    // No-op when the node has no live job (the ordinary artifact checkpoint's usual case).
+    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
     return c.json({ ok: true });
   });
 
@@ -1094,9 +1277,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
   });
 
   /**
-   * Soft-steer intake for a running container. The sandbox polls this with its job token;
-   * instructions are handed out once and then dropped, so a poller that reconnects does
-   * not re-apply the same correction.
+   * The container's step-internal control channel (Issue #23 WP2).
+   *
+   * Returns both the legacy `instructions` array (soft steering, drained once) and the typed
+   * `commands` queue (`steer | pause | resume | stop | hint`). The container polls this at
+   * every tool boundary; a `pause` parks it, a `stop` ends it, a `hint` resumes a stall.
    */
   api.get('/internal/control', async (c) => {
     const authorization = c.req.header('authorization') ?? '';
@@ -1105,7 +1290,178 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
 
     const instructions = deps.drainSteering(claims.runId, claims.nodeId);
-    return c.json({ instructions });
+    const commands = deps.stepControl?.drainCommands({
+      runId: claims.runId,
+      nodeId: claims.nodeId,
+      attempt: claims.attempt,
+    }) ?? [];
+    return c.json({ instructions, commands });
+  });
+
+  /**
+   * A running step reports a suspected stall (Issue #23 WP2).
+   *
+   * The run location is taken from the job token, never the body: the container is not
+   * trusted to name its own run. The hub pauses the step clock, publishes a `checkpoint_waiting`
+   * (kind `stalled`) with a `deadlineAtMs`, and starts the 10-minute unattended timer.
+   */
+  api.post('/internal/stall', async (c) => {
+    const authorization = c.req.header('authorization') ?? '';
+    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const claims = deps.verifyProxyToken(token);
+    if (claims === null) return c.json({ error: 'unauthorized' }, 401);
+    if (deps.stepControl === undefined) return c.json({ error: 'stall detection unavailable' }, 503);
+
+    const body = (await c.req.json().catch(() => ({}))) as Partial<StallReport>;
+    if (typeof body.stallReason !== 'string' || body.stallReason.trim() === '') {
+      return c.json({ error: 'stallReason required' }, 400);
+    }
+    const recentActions = Array.isArray(body.recentActions)
+      ? body.recentActions.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    const { checkpointId } = await deps.stepControl.reportStall(
+      {
+        stallReason: body.stallReason,
+        recentActions,
+        ...(typeof body.currentUrl === 'string' ? { currentUrl: body.currentUrl } : {}),
+        ...(typeof body.browserSessionId === 'string'
+          ? { browserSessionId: body.browserSessionId }
+          : {}),
+      },
+      { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+    );
+    return c.json({ checkpointId }, 202);
+  });
+
+  /**
+   * Harness-first freeze receipt (Issue #23 P0-1).
+   *
+   * When the container drains a `pause` command at its own tool boundary before the browser
+   * gateway reaches a browser tool boundary, it POSTs here so the control plane can still
+   * open the `operator_takeover` checkpoint, pause the sandbox clock, mark the browser session
+   * `awaiting_human_login` and arm the 30-minute zero-input timer. The reply tells the harness
+   * which wait mode it is in (`operator_takeover` has no 10-minute local kill).
+   */
+  api.post('/internal/control/paused', async (c) => {
+    const authorization = c.req.header('authorization') ?? '';
+    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const claims = deps.verifyProxyToken(token);
+    if (claims === null) return c.json({ error: 'unauthorized' }, 401);
+    if (deps.stepControl === undefined) {
+      return c.json({ error: 'stall detection unavailable' }, 503);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { currentUrl?: unknown } | null;
+    const currentUrl =
+      body !== null && typeof body.currentUrl === 'string' && body.currentUrl !== ''
+        ? body.currentUrl
+        : undefined;
+    const result = await deps.stepControl.reportHarnessPaused(
+      { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+      currentUrl === undefined ? undefined : { currentUrl },
+    );
+    return c.json({
+      ok: true,
+      mode: result.mode,
+      ...(result.checkpointId === undefined ? {} : { checkpointId: result.checkpointId }),
+    });
+  });
+
+  /**
+   * Container → control-plane tool/phase event ingest (Issue #23 WP5).
+   *
+   * The non-browser tools and the model's coarse phase never pass through the browser MCP
+   * gateway, so nothing else reports them. The body only carries events; the run identity
+   * comes from the job token, so a container cannot write another run's stream by naming it
+   * in the body. Events are validated/redacted, rate/volume limited per run, and the repeated
+   * `assistant_delta` phases are coalesced — a generation is a phase, never a row per token.
+   */
+  api.post('/internal/agent-event', async (c) => {
+    const authorization = c.req.header('authorization') ?? '';
+    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const claims = deps.verifyProxyToken(token);
+    if (claims === null) return c.json({ error: 'unauthorized' }, 401);
+
+    const body = (await c.req.json().catch(() => null)) as { events?: unknown } | null;
+    if (body === null || typeof body !== 'object' || !Array.isArray(body.events)) {
+      return c.json({ error: 'events required' }, 400);
+    }
+    const rawEvents: unknown[] = body.events;
+    if (rawEvents.length > agentEventLimits.maxBatch) {
+      return c.json({ error: 'too many events' }, 400);
+    }
+    if (rawEvents.length === 0) return c.json({ ok: true }, 202);
+
+    const quota = agentEventLimiter.tryConsume(claims.runId, rawEvents.length);
+    if (!quota.ok) return c.json({ error: 'rate_limited', reason: quota.reason }, 429);
+
+    const now = Date.now();
+    const toPublish: CanvasStreamEvent[] = [];
+    for (const raw of rawEvents) {
+      const parsed = parseAgentEvent(raw);
+      if (parsed === null) continue;
+      if (parsed.kind === 'assistant_delta') {
+        const phase = String(parsed.payload['phase']);
+        const deltaKey = `${claims.runId}\u0000${claims.nodeId}\u0000${String(claims.attempt)}`;
+        const previous = lastDeltaPhase.get(deltaKey);
+        if (
+          previous !== undefined &&
+          previous.phase === phase &&
+          now - previous.ts < AGENT_DELTA_COALESCE_MS
+        ) {
+          continue;
+        }
+        setBounded(lastDeltaPhase, deltaKey, { phase, ts: now });
+      }
+      toPublish.push({
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        seq: 0,
+        ts: now,
+        kind: parsed.kind,
+        payload: parsed.payload,
+      });
+    }
+
+    for (const event of toPublish) {
+      await deps.eventBus.publish(claims.runId, event);
+    }
+    return c.json({ ok: true }, 202);
+  });
+
+  /**
+   * An operator answers a `stalled` checkpoint (Issue #23 WP2).
+   *
+   * `continue` takes an optional `hint` (injected into the next turn); `takeover` keeps the
+   * step paused for interactive control; `stop` ends the run with its record preserved.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/stalled-decision', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    if ((await buildRunView(deps, runId)) === null) return c.json({ error: 'not found' }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      decision?: unknown;
+      attempt?: unknown;
+      hint?: unknown;
+    };
+    const decision = body.decision;
+    if (decision !== 'continue' && decision !== 'takeover' && decision !== 'stop') {
+      return c.json({ error: 'decision must be continue|takeover|stop' }, 400);
+    }
+    if (typeof body.attempt !== 'number') return c.json({ error: 'attempt required' }, 400);
+    if (deps.stepControl === undefined) return c.json({ error: 'stall detection unavailable' }, 503);
+
+    const applied = await deps.stepControl.decide(
+      { runId, nodeId, attempt: body.attempt },
+      decision as StallDecision,
+      typeof body.hint === 'string' ? body.hint : undefined,
+    );
+    if (!applied) return c.json({ error: 'no stalled checkpoint for this step' }, 409);
+    return c.json({ ok: true });
   });
 
   /**

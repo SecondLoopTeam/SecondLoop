@@ -10,8 +10,10 @@ import type { SkillFrontmatter } from './skill-manifest.js';
 import {
   DEFAULT_PREFETCH_THRESHOLD_BYTES,
   prepareWorkspaceInput,
+  renderInputContext,
   WorkspaceInputError,
 } from './workspace-input.js';
+import type { WorkspaceInputReport } from './workspace-input.js';
 
 /**
  * `prepareWorkspaceInput` needs a real filesystem and real `fetch`, so these tests use a
@@ -336,5 +338,78 @@ describe('prepareWorkspaceInput', () => {
     await expect(
       prepareWorkspaceInput({ inputDir, manifest: frontmatter() }),
     ).rejects.toThrowError(new WorkspaceInputError(`${join(inputDir, 'blackboard.json')}: blackboard must be a JSON object`));
+  });
+});
+
+describe('renderInputContext (P1-2 input injection)', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'render-input-'));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function reportWith(
+    entryType: ArtifactType,
+    sizeBytes: number,
+    prefetched: boolean,
+  ): WorkspaceInputReport {
+    const index = {
+      target: {
+        artifactId: 'a1',
+        runId: 'r1',
+        nodeId: 'n1',
+        attempt: 1,
+        inputHash: 'h',
+        type: entryType,
+        summary: '目标',
+        storageUri: 'sl://x',
+        sizeBytes,
+        downloadUrl: 'http://download.test/target',
+      },
+    };
+    return {
+      blackboard: { version: 1, contentHash: 'c', entries: {}, assetUris: {} },
+      index,
+      prefetched: prefetched
+        ? [{ inputSlot: 'target', artifactId: 'a1', relativePath: 'upstream/target/target.txt', sizeBytes }]
+        : [],
+      deferred: prefetched
+        ? []
+        : [{ inputSlot: 'target', artifactId: 'a1', sizeBytes, downloadUrl: 'http://download.test/target' }],
+    } as WorkspaceInputReport;
+  }
+
+  it('names the real upstream slot/path and inlines a short text input', async () => {
+    await mkdir(join(dir, 'upstream', 'target'), { recursive: true });
+    await writeFile(
+      join(dir, 'upstream', 'target', 'target.txt'),
+      'https://www.douyin.com/user/MS4wLjAB\n',
+      'utf8',
+    );
+    const block = await renderInputContext(reportWith('text', 40, true), { inputDir: dir });
+    expect(block).toContain('槽位 `target`');
+    expect(block).toContain('input/upstream/target/target.txt');
+    expect(block).toContain('https://www.douyin.com/user/MS4wLjAB');
+    // It steers the model at the real index and never invents input/config.json.
+    expect(block).toContain('/workspace/input/index.json');
+    expect(block).not.toContain('input/config.json：');
+  });
+
+  it('does not inline a large input but points at index.json for its downloadUrl', async () => {
+    const block = await renderInputContext(reportWith('markdown', 5000, false), { inputDir: dir });
+    expect(block).toContain('未预取');
+    expect(block).toContain('downloadUrl');
+  });
+
+  it('returns an empty string when there are no inputs', async () => {
+    const empty: WorkspaceInputReport = {
+      blackboard: { version: 1, contentHash: 'c', entries: {}, assetUris: {} },
+      index: {},
+      prefetched: [],
+      deferred: [],
+    };
+    expect(await renderInputContext(empty, { inputDir: dir })).toBe('');
   });
 });

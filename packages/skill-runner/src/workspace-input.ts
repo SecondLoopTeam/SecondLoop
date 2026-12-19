@@ -19,6 +19,9 @@ export const INPUT_INDEX_FILE_NAME = 'index.json';
 export const UPSTREAM_DIR_NAME = 'upstream';
 export const DEFAULT_PREFETCH_THRESHOLD_BYTES = 10 * 1024 * 1024;
 
+/** Short text/markdown inputs up to this size are inlined into the model's opening prompt. */
+export const INPUT_INLINE_MAX_BYTES = 2 * 1024;
+
 /**
  * One `index.json` entry: the upstream `ArtifactEnvelope` plus the short-lived read-only
  * download URL the control plane minted for this job.
@@ -355,4 +358,66 @@ async function readJson(filePath: string, label: string): Promise<unknown> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface RenderInputContextOptions {
+  /** The absolute `/workspace/input` directory, used to read a short input's content inline. */
+  inputDir: string;
+  /** Inline a text/markdown input's content up to this size. Defaults to {@link INPUT_INLINE_MAX_BYTES}. */
+  maxInlineBytes?: number;
+}
+
+/**
+ * Render the prepared `/workspace/input` structure into a prompt block for the model.
+ *
+ * The browser agent used to *guess* filenames — `input/config.json`, `input/data.json` — because
+ * nothing told it the real slots/paths, so it burned its first seven calls on failing reads and
+ * then opened a bare homepage. This block names every upstream slot, its media type and the
+ * exact readable path (`input/upstream/target/target.txt`), and inlines the content of a short
+ * text/markdown input so a target URL or note is right there in the opening prompt. A
+ * too-large input points the model at `index.json` for its download URL instead of a bogus path.
+ *
+ * Returns an empty string when there are no inputs, so a skill without upstreams keeps its
+ * prompt byte-for-byte unchanged.
+ */
+export async function renderInputContext(
+  input: WorkspaceInputReport,
+  options: RenderInputContextOptions,
+): Promise<string> {
+  const entries = Object.entries(input.index);
+  if (entries.length === 0) return '';
+  const maxInline = options.maxInlineBytes ?? INPUT_INLINE_MAX_BYTES;
+  const prefetchedBySlot = new Map(input.prefetched.map((entry) => [entry.inputSlot, entry]));
+  const lines: string[] = [
+    '## 本次运行的上游输入（真实结构与路径，禁止猜测文件名）',
+    '请只读取下面列出的真实路径；不要猜 `input/config.json`、`input/data.json` 等不存在的文件。',
+    '需要机器可读的完整清单时，读取 `/workspace/input/index.json`。',
+    '',
+  ];
+  for (const [slot, entry] of entries) {
+    const prefetched = prefetchedBySlot.get(slot);
+    lines.push(`- 槽位 \`${slot}\`（类型 ${entry.type}）`);
+    if (prefetched !== undefined) {
+      const readablePath = `input/${prefetched.relativePath}`;
+      lines.push(`  - 文件：\`${readablePath}\``);
+      const isShortText =
+        (entry.type === 'text' || entry.type === 'markdown') && entry.sizeBytes <= maxInline;
+      if (isShortText) {
+        const content = await readFile(join(options.inputDir, prefetched.relativePath), 'utf8').catch(
+          () => undefined,
+        );
+        if (content !== undefined && content.trim() !== '') {
+          lines.push('  - 内容：');
+          lines.push('    ```');
+          for (const contentLine of content.trim().split('\n')) lines.push(`    ${contentLine}`);
+          lines.push('    ```');
+        }
+      }
+    } else {
+      lines.push(
+        `  - 文件较大未预取（${entry.sizeBytes} 字节）；其可下载地址见 \`/workspace/input/index.json\` 中槽位 \`${slot}\` 的 downloadUrl。`,
+      );
+    }
+  }
+  return lines.join('\n');
 }

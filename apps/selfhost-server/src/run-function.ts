@@ -26,6 +26,7 @@ import type { Dependencies } from './deps.js';
 import {
   executeBuiltinTransform,
   executeFastStep,
+  resolveDefaultActiveWallclockSec,
   startSandboxStep,
   stepPath,
 } from './executors.js';
@@ -33,6 +34,83 @@ import { loadApprovalDecision } from './approvals.js';
 import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 import type { RecordedSandboxResult } from './sandbox-results.js';
+
+/**
+ * Unattended stall wait (ms), mirrored from `@secondloop/skill-runner`'s step-progress
+ * constant so the outer durable wait extends by at most one full stall window while paused.
+ * Kept local to avoid pulling the harness bundle into the server runtime.
+ */
+const DEFAULT_STALL_UNATTENDED_TIMEOUT_MS = 600_000;
+/**
+ * Floor for the paused extension of the outer durable wait: covers an attended 30-minute
+ * operator takeover plus login/stall waits and slicing margin (Issue #23 P0-3).
+ */
+const DEFAULT_MAX_PAUSED_SEC = 3600;
+
+function stallUnattendedTimeoutMs(): number {
+  const raw = Number.parseInt(process.env.SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS ?? '', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_STALL_UNATTENDED_TIMEOUT_MS;
+}
+
+/** Default paused-wait cap (seconds) for `awaitSandboxResult`. */
+export function resolveDefaultMaxPausedSec(sliceSec: number): number {
+  const raw = Number.parseInt(process.env.SECONDLOOP_STEP_MAX_PAUSED_SEC ?? '', 10);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return Math.max(
+    DEFAULT_MAX_PAUSED_SEC,
+    Math.ceil(stallUnattendedTimeoutMs() / 1000) + sliceSec * 2,
+  );
+}
+
+/**
+ * Wait for a sandbox step's result without charging paused time against its budget
+ * (Issue #23 WP2).
+ *
+ * The container reports over a signed callback that lands as a durable event *and* a row. The
+ * wait polls in bounded slices (a bounded `waitForEvent` plus a row read) because a single
+ * long wait drops events sent before it registers and holds a losing race in parallel waves.
+ *
+ * The difference from the pre-WP2 loop: when the node's active clock is paused for a human
+ * (a browser login, a stall checkpoint, an operator takeover), a slice is *not* charged to
+ * `budgetSec`. That is what stops a long pause from being killed by the outer wait before the
+ * operator can answer. The total paused extension is capped by one stall window so a dead
+ * control plane cannot park the loop forever; the stall timeout's own auto-stop ends the step
+ * well before that cap.
+ *
+ * Steps are keyed on `iteration`, not on elapsed seconds, because paused slices do not advance
+ * elapsed active seconds and would otherwise reuse — and memoize — the same step id.
+ */
+export async function awaitSandboxResult(params: {
+  budgetSec: number;
+  stepIdPrefix: string;
+  sliceSec?: number;
+  maxPausedSec?: number;
+  loadRecorded: (iteration: number) => Promise<RecordedSandboxResult | null>;
+  waitForSlice: (stepId: string, seconds: number) => Promise<RecordedSandboxResult | null>;
+  isPaused: () => boolean;
+}): Promise<RecordedSandboxResult | null> {
+  const sliceSec = params.sliceSec ?? 15;
+  // Long enough to cover a full 30-minute attended takeover plus waits/margin; the stall or
+  // takeover auto-stop's own abort lands before this cap, so the loop returns the aborted row
+  // rather than racing the final probe.
+  const maxPausedSec = params.maxPausedSec ?? resolveDefaultMaxPausedSec(sliceSec);
+  let activeWaited = 0;
+  let pausedWaited = 0;
+  let iteration = 0;
+  while (activeWaited < params.budgetSec && pausedWaited < maxPausedSec) {
+    const fromRow = await params.loadRecorded(iteration);
+    if (fromRow !== null) return fromRow;
+    const paused = params.isPaused();
+    const slice = Math.min(sliceSec, Math.max(1, params.budgetSec - activeWaited));
+    const delivered = await params.waitForSlice(`${params.stepIdPrefix}:${iteration}`, slice);
+    if (delivered !== null) return delivered;
+    if (paused) pausedWaited += slice;
+    else activeWaited += slice;
+    iteration += 1;
+  }
+  // One last look: the container may have reported during the final slice.
+  return params.loadRecorded(iteration);
+}
 
 /**
  * One Inngest function per run.
@@ -192,28 +270,27 @@ export function createRunFunction(deps: Dependencies) {
         //
         // So: poll in bounded slices, reading the row before each wait. The row is the
         // source of truth, so a missed event costs one short slice, not the whole budget.
-        const budgetSec = context.planned.node.budget?.timeoutSec ?? deps.config.nodeTimeoutSec;
-        const SLICE_SEC = 15;
-        const reported = await (async (): Promise<RecordedSandboxResult | null> => {
-          for (let waited = 0; waited < budgetSec; waited += SLICE_SEC) {
-            const fromRow = await step.run(`sandbox-replay:${context.planned.node.id}:${context.attempt}:${waited}`, () =>
+        const budgetSec =
+          context.planned.node.budget?.timeoutSec ?? resolveDefaultActiveWallclockSec();
+        const reported = await awaitSandboxResult({
+          budgetSec,
+          stepIdPrefix: `${context.planned.node.id}:${context.attempt}`,
+          loadRecorded: (iteration) =>
+            step.run(`sandbox-replay:${context.planned.node.id}:${context.attempt}:${iteration}`, () =>
               loadRecordedSandboxResult(deps, context.runId, context.planned.node.id, context.attempt),
-            );
-            if (fromRow !== null) return fromRow;
-            const slice = Math.min(SLICE_SEC, budgetSec - waited);
-            const delivered = await step.waitForEvent(
-              `await:${context.planned.node.id}:${context.attempt}:${waited}`,
-              {
-                event: SANDBOX_RESULT_EVENT,
-                timeout: `${slice}s`,
-                if: `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}`,
-              },
-            );
-            if (delivered !== null) return delivered.data as RecordedSandboxResult;
-          }
-          // One last look: the container may have reported during the final slice.
-          return loadRecordedSandboxResult(deps, context.runId, context.planned.node.id, context.attempt);
-        })();
+            ),
+          waitForSlice: async (stepId, seconds) => {
+            const delivered = await step.waitForEvent(stepId, {
+              event: SANDBOX_RESULT_EVENT,
+              timeout: `${seconds}s`,
+              if: `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}`,
+            });
+            return delivered === null ? null : (delivered.data as RecordedSandboxResult);
+          },
+          // A human pause (login, stall checkpoint, takeover) is not charged to the node's
+          // active budget, so a long answer window cannot be killed by the outer wait.
+          isPaused: () => deps.sandbox.isJobClockPausedByRun(context.runId, context.planned.node.id, context.attempt),
+        });
 
         if (reported === null) {
           // Nobody reported back in time. Kill the container so it cannot keep burning CPU

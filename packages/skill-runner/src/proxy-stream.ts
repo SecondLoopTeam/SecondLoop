@@ -1,6 +1,7 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { AssistantMessage, Message, Tool, ToolCall } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
+import type { AgentPhase } from './agent-event-reporter.js';
 
 /**
  * The sandbox's only model egress: a job-scoped proxy token, never a provider API key.
@@ -13,6 +14,13 @@ export interface ProxyStreamOptions {
   proxyUrl: string;
   token: string;
   modelRef: string;
+  /**
+   * Coarse phase notifications for the canvas (Issue #23 WP5). Fired at transitions only —
+   * `analyzing` when a request starts, `generating` on the first text delta, `tool_call` when
+   * a tool call appears — never per token. A throwing callback is swallowed: observing a run
+   * must never break it.
+   */
+  onPhase?: (phase: AgentPhase) => void;
 }
 
 interface ProxyToolCallDelta {
@@ -74,6 +82,15 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
             };
       })();
 
+      /** Fire a coarse phase transition; a throwing observer is swallowed. */
+      const emitPhase = (phase: AgentPhase): void => {
+        try {
+          options.onPhase?.(phase);
+        } catch {
+          // Observing a run must never change it.
+        }
+      };
+
       /**
        * Send one request. Returns `{ kind: 'vision_error' }` when the upstream rejected
        * the images before producing any content, so the caller can retry stripped.
@@ -86,6 +103,7 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           ? withVisionFallbackNotice(converted.messages)
           : converted.messages;
 
+        emitPhase('analyzing');
         const response = await fetch(options.proxyUrl, {
           method: 'POST',
           headers: {
@@ -123,6 +141,8 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
         // parallel calls interleave, and one call's arguments can span several frames.
         const toolSlots = new Map<number, { id: string; name: string; argumentsText: string }>();
         let sawToolCalls = false;
+        let generationPhaseSent = false;
+        let toolCallPhaseSent = false;
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -155,6 +175,10 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
             }
             pushStart();
             if (chunk.delta !== undefined) {
+              if (!generationPhaseSent) {
+                generationPhaseSent = true;
+                emitPhase('generating');
+              }
               message.content = [{ type: 'text', text: `${textOf(message)}${chunk.delta}` }];
               stream.push({
                 type: 'text_delta',
@@ -164,6 +188,10 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
               });
             }
             if (chunk.toolCalls !== undefined) {
+              if (!toolCallPhaseSent) {
+                toolCallPhaseSent = true;
+                emitPhase('tool_call');
+              }
               for (const fragment of chunk.toolCalls) {
                 sawToolCalls = true;
                 const slot = toolSlots.get(fragment.index) ?? {

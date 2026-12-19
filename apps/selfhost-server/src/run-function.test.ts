@@ -12,7 +12,12 @@ import {
   type SandboxPort,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { loadExistingArtifacts, replayOnceOnlyKeys } from './run-function.js';
+import {
+  loadExistingArtifacts,
+  replayOnceOnlyKeys,
+  awaitSandboxResult,
+  resolveDefaultMaxPausedSec,
+} from './run-function.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 
 /**
@@ -394,5 +399,110 @@ describe('replayOnceOnlyKeys', () => {
 
     expect(bus.events.filter((event) => event.kind === 'node_queued')).toHaveLength(0);
     expect(bus.events.filter((event) => event.kind === 'node_started')).toHaveLength(0);
+  });
+});
+
+/**
+ * Pause-aware outer durable wait (Issue #23 WP2).
+ *
+ * A node's active budget must not be spent while a human is answering a checkpoint. The old
+ * loop charged every slice; a long pause or takeover then tripped the node timeout and killed
+ * a step that was merely waiting. These pin the new accounting: paused slices are free, and
+ * the total paused extension is still capped so a dead control plane cannot park forever.
+ */
+describe('awaitSandboxResult pause accounting', () => {
+  it('waits through a long pause without timing out and returns the later result', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 10,
+      sliceSec: 2,
+      maxPausedSec: 6000,
+      stepIdPrefix: 'node:1',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        // Delivered far past budget/slice (=5 slices); only possible if paused time is free.
+        return waits >= 30 ? { status: 'succeeded' } : null;
+      },
+      isPaused: () => true,
+    });
+    expect(result).toEqual({ status: 'succeeded' });
+    expect(waits).toBe(30);
+  });
+
+  it('times out after the budget when nothing reports and the clock is not paused', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 10,
+      sliceSec: 2,
+      stepIdPrefix: 'node:2',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        return null;
+      },
+      isPaused: () => false,
+    });
+    expect(result).toBeNull();
+    // 5 slices of 2s = the 10s budget, then one final row probe.
+    expect(waits).toBe(5);
+  });
+
+  it('caps the paused extension so a dead control plane cannot park forever', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 10,
+      sliceSec: 2,
+      maxPausedSec: 6,
+      stepIdPrefix: 'node:3',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        return null;
+      },
+      isPaused: () => true,
+    });
+    expect(result).toBeNull();
+    expect(waits).toBe(3);
+  });
+
+  it('returns a result the row probe finds before waiting again', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 10,
+      sliceSec: 2,
+      stepIdPrefix: 'node:4',
+      loadRecorded: async (iteration) => (iteration === 2 ? { status: 'succeeded' } : null),
+      waitForSlice: async () => {
+        waits += 1;
+        return null;
+      },
+      isPaused: () => false,
+    });
+    expect(result).toEqual({ status: 'succeeded' });
+    // Probed at iterations 0,1 (null) then 2 (found) — no wait after finding it.
+    expect(waits).toBe(2);
+  });
+
+  it('covers a 30-minute attended takeover by default (P0-3)', async () => {
+    delete process.env.SECONDLOOP_STEP_MAX_PAUSED_SEC;
+    expect(resolveDefaultMaxPausedSec(60)).toBeGreaterThanOrEqual(3600);
+
+    let waits = 0;
+    // 20 paused 60s slices = 20 minutes: far past the old ~12-minute default, still inside
+    // the new 30-minute takeover coverage.
+    const result = await awaitSandboxResult({
+      budgetSec: 300,
+      sliceSec: 60,
+      stepIdPrefix: 'node:5',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        return waits >= 20 ? { status: 'succeeded' } : null;
+      },
+      isPaused: () => true,
+    });
+    expect(result).toEqual({ status: 'succeeded' });
+    expect(waits).toBe(20);
   });
 });
