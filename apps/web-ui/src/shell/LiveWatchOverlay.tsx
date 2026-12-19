@@ -64,6 +64,13 @@ export interface LiveWatchOverlayProps {
   checkpointKind?: string;
   checkpointId?: string;
   /**
+   * A transient click-location highlight (Issue #26). When this changes, the overlay forwards
+   * it into the same-origin live-view iframe, which paints a short-lived ring on the frame.
+   * `ts` only identifies the source event (repeat posts with the same `ts` are coalesced by
+   * the effect); the fade timing lives in the embed page.
+   */
+  pointerHighlight?: { nx: number; ny: number; ts: number };
+  /**
    * Open the interactive login flow for the session's `browser_login` checkpoint (Issue #25
    * P0#5). The gateway is parked inside the login interruption, so requesting a takeover would
    * queue a pause that can never be reached; the login drawer resolves the checkpoint instead.
@@ -106,6 +113,29 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     const takeover = props.checkpointKind === 'operator_takeover';
     void openTicket(!takeover, takeover ? 'interactive' : 'readonly');
   }, [openTicket, props.checkpointKind]);
+
+  // Issue #26: forward a transient click-location highlight into the same-origin embed page.
+  // The embed page validates `event.origin === location.origin` on its side too; here we only
+  // post to the exact iframe we own (`contentWindow`), targeted at our own origin.
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const highlightRef = useRef<LiveWatchOverlayProps['pointerHighlight']>(undefined);
+  const postHighlight = useCallback((pointer: { nx: number; ny: number; ts: number }): void => {
+    const target = iframeRef.current?.contentWindow;
+    if (target == null) return;
+    target.postMessage(
+      { type: 'secondloop-live-view-highlight', nx: pointer.nx, ny: pointer.ny, ts: pointer.ts },
+      window.location.origin,
+    );
+  }, []);
+  // Depend only on `ts`: a re-render that carries the same pointer must not restart the fade.
+  const highlightTs = props.pointerHighlight?.ts;
+  useEffect(() => {
+    const pointer = props.pointerHighlight;
+    highlightRef.current = pointer;
+    if (pointer === undefined) return;
+    postHighlight(pointer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightTs, postHighlight]);
 
   // A takeover requested while the AI was mid-action parks only when the gateway reaches the
   // tool boundary; the resulting `operator_takeover` checkpoint is what upgrades this panel.
@@ -306,6 +336,11 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               ) : (
                 <iframe
                   key={embedUrl}
+                  ref={iframeRef}
+                  onLoad={() => {
+                    const pointer = highlightRef.current;
+                    if (pointer !== undefined) postHighlight(pointer);
+                  }}
                   title={`实时观看：${props.stepLabel}`}
                   src={embedUrl}
                   className="h-full w-full border-0"
