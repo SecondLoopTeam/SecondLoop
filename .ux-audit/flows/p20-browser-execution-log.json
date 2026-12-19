@@ -1,0 +1,343 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-execution-log",
+  "description": "Issue #20 执行记录全中文可观测：步骤详情「执行记录」将 17 个浏览器动作与三类中断显示为清晰中文（滚动页面/按下按键/切换标签页/查看页面截图/等待页面/提取网页信息/悬停/下拉选择/后退/前进/等待人工登录验证/等待本地地址授权/等待高危操作确认/人工处理已完成），英文枚举（down/Enter/networkidle/table_json）全部翻译为中文，零英文工程词、零含糊禁用表达。明暗双主题与 1280/1440。前置：node .ux-audit/p20-fixtures.mjs seed（graph p20-trace 固定夹具），验收结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-trace",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-trace"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "open-step",
+      "action": "click",
+      "target": "[data-node-id=\"p20tr-browser\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "tab-history",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "history-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "t-scroll",
+      "action": "assert",
+      "expect": {
+        "text": "滚动页面"
+      }
+    },
+    {
+      "name": "t-scroll-detail",
+      "action": "assert",
+      "expect": {
+        "text": "（向下）"
+      }
+    },
+    {
+      "name": "t-key",
+      "action": "assert",
+      "expect": {
+        "text": "按下按键 回车键"
+      }
+    },
+    {
+      "name": "t-wait",
+      "action": "assert",
+      "expect": {
+        "text": "等待页面"
+      }
+    },
+    {
+      "name": "t-wait-detail",
+      "action": "assert",
+      "expect": {
+        "text": "（网络空闲）"
+      }
+    },
+    {
+      "name": "t-extract",
+      "action": "assert",
+      "expect": {
+        "text": "提取网页信息"
+      }
+    },
+    {
+      "name": "t-extract-detail",
+      "action": "assert",
+      "expect": {
+        "text": "（表格数据）"
+      }
+    },
+    {
+      "name": "t-tab",
+      "action": "assert",
+      "expect": {
+        "text": "切换标签页"
+      }
+    },
+    {
+      "name": "t-shot",
+      "action": "assert",
+      "expect": {
+        "text": "查看页面截图"
+      }
+    },
+    {
+      "name": "t-hover",
+      "action": "assert",
+      "expect": {
+        "text": "悬停"
+      }
+    },
+    {
+      "name": "t-select",
+      "action": "assert",
+      "expect": {
+        "text": "下拉选择"
+      }
+    },
+    {
+      "name": "t-back",
+      "action": "assert",
+      "expect": {
+        "text": "后退"
+      }
+    },
+    {
+      "name": "t-forward",
+      "action": "assert",
+      "expect": {
+        "text": "前进"
+      }
+    },
+    {
+      "name": "t-login",
+      "action": "assert",
+      "expect": {
+        "text": "等待人工登录/验证"
+      }
+    },
+    {
+      "name": "t-local",
+      "action": "assert",
+      "expect": {
+        "text": "等待本地地址授权"
+      }
+    },
+    {
+      "name": "t-sens",
+      "action": "assert",
+      "expect": {
+        "text": "等待高危操作确认"
+      }
+    },
+    {
+      "name": "t-resolved",
+      "action": "assert",
+      "expect": {
+        "text": "人工处理已完成"
+      }
+    },
+    {
+      "name": "scroll-history",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-history-2",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "t-local-2",
+      "action": "assert",
+      "expect": {
+        "text": "等待本地地址授权"
+      }
+    },
+    {
+      "name": "t-resolved-2",
+      "action": "assert",
+      "expect": {
+        "text": "人工处理已完成"
+      }
+    },
+    {
+      "name": "probe-trunc",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "shot-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "关闭抽屉"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-trace"
+    },
+    {
+      "name": "dark-open-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "dark-open-step",
+      "action": "click",
+      "target": "[data-node-id=\"p20tr-browser\"] h3"
+    },
+    {
+      "name": "dark-drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-tab-history",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"history\"]"
+    },
+    {
+      "name": "dark-history-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-scroll",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "dark-scroll-2",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"history\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "dark-scroll-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "dark-t-sens",
+      "action": "assert",
+      "expect": {
+        "text": "等待高危操作确认"
+      }
+    },
+    {
+      "name": "shot-dark-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-resolved",
+      "action": "assert",
+      "expect": {
+        "text": "人工处理已完成"
+      }
+    },
+    {
+      "name": "shot-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-wide",
+      "action": "click",
+      "target": "关闭抽屉"
+    },
+    {
+      "name": "wide-closed",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 400
+    }
+  ]
+}

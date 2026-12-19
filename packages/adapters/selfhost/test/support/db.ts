@@ -29,6 +29,7 @@ const MIGRATIONS = [
   '0004_multi_workflow.sql',
   '0005_rerun_base_run.sql',
   '0006_browser_profiles.sql',
+  '0007_browser_local_access.sql',
 ];
 
 export interface TestDatabase {
@@ -100,6 +101,8 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0006 creates `browser_profiles` and `browser_sessions` together; guarding on the first
   // table means a second run skips the whole file once either has been created.
   '0006_browser_profiles.sql': 'browser_profiles',
+  // 0007 creates the local-network access grant table.
+  '0007_browser_local_access.sql': 'browser_local_access_grants',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

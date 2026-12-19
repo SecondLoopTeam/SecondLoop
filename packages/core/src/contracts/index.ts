@@ -46,20 +46,37 @@ export type {
 } from './mutation.js';
 
 export type {
+  BrowserCheckpoint,
+  BrowserCheckpointBase,
+  BrowserCheckpointKind,
+  BrowserImageBlock,
   BrowserLiveViewTicket,
+  BrowserLocalNetworkMode,
   BrowserLoginCheckpoint,
+  BrowserLoginCheckpointVariant,
   BrowserNavigationDecision,
+  BrowserNavigationTargetClass,
+  BrowserNewTabInfo,
   BrowserPageSnapshot,
   BrowserProfileStatus,
   BrowserProfileSummary,
   BrowserProviderKind,
+  BrowserScreenshotMetadata,
   BrowserSessionHandle,
   BrowserSessionMode,
   BrowserSessionStatus,
+  BrowserTextBlock,
+  BrowserToolContentBlock,
+  ClassifyNavigationTargetParams,
+  LocalNetworkAccessCheckpoint,
+  SensitiveActionCheckpoint,
   SerializedBrowserState,
 } from './browser.js';
 export {
+  BROWSER_SCREENSHOT_MIME,
   BROWSER_TOOL_NAMES,
+  SENSITIVE_ACTION_KEYWORDS,
+  classifyNavigationTarget,
   evaluateBrowserNavigation,
   isBlockedHostLikelyInternal,
   isBlockedIpv4Literal,
@@ -68,6 +85,13 @@ export {
   normalizeHostname,
   skillDeclaresBrowserTools,
 } from './browser.js';
+
+export {
+  normalizeOrigin,
+  normalizeSiteHost,
+  registrableDomain,
+  siteProfileKey,
+} from './site-domain.js';
 
 export type {
   PreflightAction,

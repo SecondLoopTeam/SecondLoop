@@ -573,22 +573,24 @@ describe('evaluatePreflight browser accounts', () => {
       ...(key === undefined ? {} : { config: { browserProfileKey: key } }),
     });
 
-  it('blocks when the bound account does not exist', () => {
+  it('only suggests when the bound account does not exist, never blocks', () => {
     const report = evaluatePreflight(
       input({ graph: stepGraph(browserStep('acc-missing')) }),
     );
-    expect(report.blocks).toHaveLength(1);
-    expect(report.blocks[0]).toMatchObject({
-      id: 'block:browser:step-browser:missing-account',
+    expect(report.blocks).toEqual([]);
+    expect(report.suggestions).toHaveLength(1);
+    expect(report.suggestions[0]).toMatchObject({
+      id: 'suggest:browser:step-browser:missing-account',
+      severity: 'suggest',
       category: 'browser',
-      title: '网站账号未登录',
-      message: '步骤「抓取网页素材」绑定的网站账号不存在，请重新选择账号',
+      title: '绑定的网站会话不存在',
+      message: '步骤「抓取网页素材」绑定的网站会话不存在，仍可直接运行，运行时将忽略该绑定并按网站自动匹配',
       action: { kind: 'open-accounts', profileKey: 'acc-missing' },
     });
   });
 
   it.each(['pending_login', 'expired', 'revoked'] as const)(
-    'blocks when the bound account is %s',
+    'only suggests when the bound account is %s, never blocks',
     (status) => {
       const report = evaluatePreflight(
         input({
@@ -602,12 +604,14 @@ describe('evaluatePreflight browser accounts', () => {
           ],
         }),
       );
-      expect(report.blocks).toHaveLength(1);
-      expect(report.blocks[0]).toMatchObject({
-        id: 'block:browser:step-browser:inactive-account',
+      expect(report.blocks).toEqual([]);
+      expect(report.suggestions).toHaveLength(1);
+      expect(report.suggestions[0]).toMatchObject({
+        id: 'suggest:browser:step-browser:inactive-account',
+        severity: 'suggest',
         category: 'browser',
-        title: '网站账号未登录',
-        message: '步骤「抓取网页素材」绑定的账号「小红书主账号」尚未登录，请先完成登录',
+        title: '网站会话需重新登录',
+        message: '步骤「抓取网页素材」绑定的网站会话「小红书主账号」尚未登录或已失效，仍可直接运行，遇到登录页时会提示你人工登录',
         action: { kind: 'open-accounts', profileKey: 'acc-1' },
       });
     },
@@ -631,19 +635,11 @@ describe('evaluatePreflight browser accounts', () => {
   });
 
   it.each([undefined, ''])(
-    'suggests binding an account when browserProfileKey is %s',
+    'passes quietly without requiring login when browserProfileKey is %s',
     (key) => {
       const report = evaluatePreflight(input({ graph: stepGraph(browserStep(key)) }));
       expect(report.blocks).toEqual([]);
-      expect(report.suggestions).toHaveLength(1);
-      expect(report.suggestions[0]).toMatchObject({
-        id: 'suggest:browser:step-browser',
-        severity: 'suggest',
-        category: 'browser',
-        title: '未绑定网站账号',
-        message: '步骤「抓取网页素材」未绑定网站账号，将以匿名方式浏览，可能需要登录',
-        action: { kind: 'focus', nodeId: 'step-browser', edgeIds: [] },
-      });
+      expect(report.suggestions).toEqual([]);
     },
   );
 
@@ -725,7 +721,6 @@ describe('evaluatePreflight ordering and stable ids', () => {
       'block:model:agent',
       'block:model:fast_text',
       'block:model:image',
-      'block:browser:step-browser:missing-account',
     ]);
     expect(report.blocks.map((block) => block.category)).toEqual([
       'structure',
@@ -734,8 +729,11 @@ describe('evaluatePreflight ordering and stable ids', () => {
       'model',
       'model',
       'model',
-      'browser',
     ]);
+    // A missing or inactive account binding is a gentle suggestion, never a blocking item.
+    expect(report.suggestions.map((item) => item.id)).toContain(
+      'suggest:browser:step-browser:missing-account',
+    );
 
     const texts = report.blocks.flatMap((block) => [block.title, block.message]).join('\n');
     expect(texts).not.toMatch(/markdown|json|single|list|design|runtime|agent edit|dryRun|GraphDiff|DataType/i);
@@ -771,6 +769,7 @@ describe('evaluatePreflight ordering and stable ids', () => {
       executionTier: 'fast',
       skillRef: { skillId: 'browser-skill', skillVersion: '1.0.0' },
       inputs: [port('in', 'json', { requiredFields: { coverPrompt: 'string' } })],
+      config: { browserProfileKey: 'acc-missing' },
     });
     const report = evaluatePreflight(
       input({ graph: stepGraph(stepNode, { entryData: JSON_TYPE }) }),
@@ -778,7 +777,7 @@ describe('evaluatePreflight ordering and stable ids', () => {
     expect(report.blocks).toEqual([]);
     expect(report.suggestions.map((item) => item.id)).toEqual([
       'suggest:type:step-browser-e-in:fields',
-      'suggest:browser:step-browser',
+      'suggest:browser:step-browser:missing-account',
     ]);
     expect(report.suggestions.map((item) => item.category)).toEqual(['fields', 'browser']);
   });

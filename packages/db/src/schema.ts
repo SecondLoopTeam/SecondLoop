@@ -391,3 +391,29 @@ export const browserSessions = pgTable(
     index('browser_sessions_expires_idx').on(table.status, table.expiresAt),
   ],
 );
+
+/**
+ * Self-hosted "allow and remember" grants for local/private browser origins.
+ *
+ * One row per (workspace, ownerActor, origin), where `origin` is normalized to
+ * `scheme://host[:port]` (default http/https ports omitted). Kept separate from
+ * `browser_profiles` because a local-access grant is an authorization decision, not a login
+ * session, and must be listable/revocable without touching encrypted login state.
+ */
+export const browserLocalAccessGrants = pgTable(
+  'browser_local_access_grants',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    ownerActorId: text('owner_actor_id').notNull(),
+    /** Normalized `scheme://host[:port]`. */
+    origin: text('origin').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('browser_local_access_grants_owner_origin_idx').on(
+      table.workspaceId,
+      table.ownerActorId,
+      table.origin,
+    ),
+  ],
+);

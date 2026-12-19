@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
+import { ApiRequestError } from '@secondloop/ui-canvas';
+import { registrableDomain, siteProfileKey } from '@secondloop/core';
 import {
   abortBrowserCheckpoint,
-  completeBrowserLogin,
+  createBrowserProfile,
   issueBrowserLiveViewTicket,
   releaseBrowserSession,
   resumeBrowserCheckpoint,
   startBrowserLoginSession,
+  submitInterruptionDecision,
   type BrowserLoginSession,
 } from '../api.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
@@ -43,9 +46,15 @@ export interface BrowserLoginDrawerProps {
   attempt: number;
   browserSessionId?: string;
   profileKey?: string;
+  /** Unique id of this checkpoint, used to route the decision back to the waiting tool. */
+  checkpointId?: string;
   reason?: string;
   loginUrl?: string;
   currentUrl?: string;
+  /** Registrable site domain the pause concerns, when the server already resolved it. */
+  siteDomain?: string;
+  /** Operator-facing hint passed through from `request_human_login`, in plain Chinese. */
+  hint?: string;
   /** The step's human label, for the top context strip. */
   stepLabel?: string;
   /** The profile's display name, so the operator knows which account to log into. */
@@ -69,17 +78,21 @@ function chineseReason(reason: string | undefined): string {
   if (reason === undefined || reason.trim() === '') {
     return '该站点出现登录墙 / 二次验证 / 人机验证，请在此完成登录后继续运行。';
   }
-  const lowered = reason.toLowerCase();
+  const trimmed = reason.trim();
+  const lowered = trimmed.toLowerCase();
   if (lowered.includes('login required') || lowered.includes('login_required')) {
     return '该站点要求登录后继续，请在此完成登录。';
   }
-  return reason;
+  // Only a reason that already reads as Chinese is shown verbatim; any other server enum
+  // falls back to a plain Chinese sentence instead of leaking English to the operator.
+  if (/[\u4e00-\u9fff]/u.test(trimmed)) return trimmed;
+  return '该站点要求登录后继续，请在此完成登录。';
 }
 
-function domainOf(url: string | undefined): string | undefined {
+function domainOfUrl(url: string | undefined): string | undefined {
   if (url === undefined) return undefined;
   try {
-    return new URL(url).host;
+    return new URL(url).hostname;
   } catch {
     return undefined;
   }
@@ -129,6 +142,39 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     props.deadlineAt !== undefined ? props.deadlineAt : renewedDeadline(),
   );
 
+  /**
+   * Open a fresh interactive login session (path B / reconnect fallback).
+   *
+   * With an explicit `profileKey` this is the profile's own login window. Without one — the
+   * anonymous-run case where the step never bound an account — derive the implicit site
+   * session key from the checkpoint's site domain (or current URL) so the server can still
+   * remember the login by main domain once the operator finishes. A site without a public
+   * registrable domain (localhost / IP) cannot own an automatic site session, so it reports a
+   * plain Chinese reason instead of trying to invent one.
+   */
+  const openFreshSession = useCallback(async (): Promise<BrowserLoginSession> => {
+    if (props.profileKey !== undefined) return startBrowserLoginSession(props.profileKey);
+    const rawDomain = props.siteDomain ?? domainOfUrl(props.currentUrl ?? props.loginUrl);
+    const domain = rawDomain === undefined ? null : registrableDomain(rawDomain);
+    const profileKey = rawDomain === undefined ? null : siteProfileKey(rawDomain);
+    const startUrl = props.currentUrl ?? props.loginUrl ?? (domain === null ? undefined : `https://${domain}/`);
+    if (domain === null || profileKey === null || startUrl === undefined) {
+      throw new Error('原登录窗口已失效，且无法确定目标网站，请关闭后重新运行该步骤。');
+    }
+    try {
+      return await startBrowserLoginSession(profileKey);
+    } catch (cause) {
+      if (!(cause instanceof ApiRequestError) || cause.status !== 404) throw cause;
+    }
+    await createBrowserProfile({
+      profileKey,
+      displayName: domain,
+      startUrl,
+      allowedDomains: [domain, `*.${domain}`],
+    });
+    return startBrowserLoginSession(profileKey);
+  }, [props.profileKey, props.siteDomain, props.currentUrl, props.loginUrl]);
+
   const resolveSession = useCallback(async () => {
     setError(null);
     setBusy(true);
@@ -142,13 +188,10 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
           return;
         } catch {
           // The session was released between the checkpoint and now; fall through to a
-          // fresh login session for the same profile.
+          // fresh login session for the same site (or profile).
         }
       }
-      if (props.profileKey === undefined) {
-        throw new Error('该登录断点缺少 profile 信息，无法拉起登录窗口');
-      }
-      const opened = await startBrowserLoginSession(props.profileKey);
+      const opened = await openFreshSession();
       ownsSession.current = true;
       if (unmountedRef.current) {
         void releaseBrowserSession(opened.sessionId).catch(() => undefined);
@@ -162,7 +205,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     } finally {
       setBusy(false);
     }
-  }, [props.browserSessionId, props.profileKey, props.suspended, renewedDeadline]);
+  }, [props.browserSessionId, props.suspended, openFreshSession, renewedDeadline]);
 
   useEffect(() => {
     if (started.current) return;
@@ -188,12 +231,8 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       setDeadlineAt(renewedDeadline());
       setSession(refreshed);
     } catch {
-      if (props.profileKey === undefined) {
-        setError('原登录会话已失效，且缺少账号信息，无法重新连接；请关闭后重新发起登录。');
-        return;
-      }
       try {
-        const opened = await startBrowserLoginSession(props.profileKey);
+        const opened = await openFreshSession();
         ownsSession.current = true;
         // The drawer may have been closed while the new session was being started: release it
         // instead of leaking a container nobody can see or cancel.
@@ -210,21 +249,31 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     } finally {
       setBusy(false);
     }
-  }, [session, props.profileKey, resolveSession, renewedDeadline]);
+  }, [session, openFreshSession, resolveSession, renewedDeadline]);
 
   const save = useCallback(async () => {
-    if (session === null || props.profileKey === undefined) {
-      setError('缺少 profile 信息，无法保存登录态');
+    if (session === null) {
+      setError('登录窗口尚未就绪，请稍后重试。');
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      const result = await completeBrowserLogin(session.sessionId, props.profileKey);
+      // Path A names the checkpoint so the server resolves the exact waiting login call in
+      // place. Path B runs in a freshly opened settings-style session with no waiter: omit
+      // the checkpointId so the server persists by main domain, releases the container, and
+      // reports `resolved: false`, after which we re-run the step with the saved state.
+      const pathA = !ownsSession.current && props.checkpointId !== undefined;
+      const result = await submitInterruptionDecision(session.sessionId, {
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+        ...(props.profileKey === undefined ? {} : { profileKey: props.profileKey }),
+        ...(pathA ? { checkpointId: props.checkpointId as string } : {}),
+      });
       sessionIdRef.current = null;
       ownsSession.current = false;
       // Path A: the pending tool resumed in place; the session stays alive for the run.
-      if (result.resumed) {
+      if (result.resolved === true || result.resumed === true) {
         props.onInPlaceResumed?.();
         props.onClose();
         return;
@@ -310,6 +359,12 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     };
   }, [showingPreparing]);
 
+  const displayDomain = props.siteDomain ?? domainOfUrl(props.currentUrl ?? props.loginUrl);
+  const guidanceParts = [chineseReason(props.reason)];
+  if (props.hint !== undefined && props.hint.trim() !== '') guidanceParts.push(props.hint.trim());
+  if (props.currentUrl !== undefined) guidanceParts.push(`当前页面：${props.currentUrl}`);
+  const guidance = guidanceParts.join(' ');
+
   if (session === null) {
     return (
       <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
@@ -361,17 +416,11 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         title="请登录目标网站以继续运行"
         {...(props.stepLabel === undefined ? {} : { stepLabel: props.stepLabel })}
         accountLabel={props.profileDisplayName ?? props.profileKey ?? '临时会话'}
-        {...(domainOf(props.currentUrl ?? props.loginUrl) === undefined
-          ? {}
-          : { domain: domainOf(props.currentUrl ?? props.loginUrl) })}
+        {...(displayDomain === undefined ? {} : { domain: displayDomain })}
         {...(props.currentUrl === undefined && props.loginUrl === undefined
           ? {}
           : { addressUrl: props.currentUrl ?? props.loginUrl })}
-        guidance={
-          props.currentUrl !== undefined
-            ? `${chineseReason(props.reason)}（当前页面：${props.currentUrl}）`
-            : chineseReason(props.reason)
-        }
+        guidance={guidance}
         embedUrl={session.embedUrl}
         deadlineAt={deadlineAt}
         busy={busy}

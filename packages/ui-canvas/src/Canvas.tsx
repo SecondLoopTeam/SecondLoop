@@ -37,7 +37,8 @@ import { ArtifactCard } from './ArtifactCard.js';
 import { StepCard } from './StepCard.js';
 import { checkConnection, describeConnectionCheck } from './edge-check.js';
 import { deriveDragPortHints } from './drag-hints.js';
-import { lodForZoom } from './lod.js';
+import { MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, lodForZoom } from './lod.js';
+import { isUsableViewportSize, unionViewportBoxes, viewportBoxForNode } from './viewport-fit.js';
 import { deriveNodeStreams, runtimesFromRunView } from './run-state.js';
 import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
@@ -165,6 +166,13 @@ const CONNECTION_RADIUS = 48;
  */
 const DRAG_THRESHOLD = 6;
 
+/**
+ * How many animation frames a focus/fit will wait for the target node and the canvas
+ * container to be measured. Half a second is far longer than a layout pass, but short
+ * enough that a genuinely missing node gives up instead of retrying forever.
+ */
+const FIT_RETRY_FRAMES = 30;
+
 function CanvasSurface(props: CanvasProps) {
   const {
     graph,
@@ -190,6 +198,7 @@ function CanvasSurface(props: CanvasProps) {
     onOpenAgent,
     onOpenReview,
     onOpenLogin,
+    onOpenInterruption,
     onOpenSettings,
     onSelectNode,
     onEditArtifactType,
@@ -391,6 +400,13 @@ function CanvasSurface(props: CanvasProps) {
   // docked agent panel finishes collapsing/expanding the canvas width.
   const flowWrapRef = useRef<HTMLDivElement>(null);
   const fitPendingRef = useRef(false);
+  const currentViewportSize = useCallback((): { width: number; height: number } | null => {
+    const element = flowWrapRef.current;
+    if (element === null) return null;
+    const width = element.clientWidth;
+    const height = element.clientHeight;
+    return isUsableViewportSize(width, height) ? { width, height } : null;
+  }, []);
   // Re-frame the whole graph when the shell asks for it. Deferred by two animation frames
   // so both the new node positions *and* the container width (which changes when the
   // right-hand panel opens/closes) are settled before React Flow measures them — fitting a
@@ -401,10 +417,22 @@ function CanvasSurface(props: CanvasProps) {
     fitPendingRef.current = true;
     let first = 0;
     let second = 0;
+    let retry = 0;
+    let attempts = 0;
+    const run = (): void => {
+      if (!fitPendingRef.current) return;
+      // A hidden/zero-width canvas makes React Flow divide by zero while fitting; wait for a
+      // drawable viewport instead of writing a NaN zoom into the store.
+      if (currentViewportSize() === null) {
+        attempts += 1;
+        if (attempts < FIT_RETRY_FRAMES) retry = requestAnimationFrame(run);
+        else fitPendingRef.current = false;
+        return;
+      }
+      void fitView({ padding: 0.2, duration: 200 });
+    };
     first = requestAnimationFrame(() => {
-      second = requestAnimationFrame(() => {
-        if (fitPendingRef.current) void fitView({ padding: 0.2, duration: 200 });
-      });
+      second = requestAnimationFrame(run);
     });
     // Stop honouring late resize events shortly after; otherwise a later window resize
     // would keep snapping the view back to the whole graph.
@@ -414,9 +442,10 @@ function CanvasSurface(props: CanvasProps) {
     return () => {
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
+      cancelAnimationFrame(retry);
       window.clearTimeout(settle);
     };
-  }, [props.fitViewKey, fitView]);
+  }, [props.fitViewKey, fitView, currentViewportSize]);
 
   /**
    * One-shot viewport focus for a node or a set of edges.
@@ -432,64 +461,76 @@ function CanvasSurface(props: CanvasProps) {
     if (request === undefined) return;
     const nonce = request.nonce;
     if (handledFocusNonce.current === nonce) return;
-    let first = 0;
-    let second = 0;
-    first = requestAnimationFrame(() => {
-      second = requestAnimationFrame(() => {
-        if (handledFocusNonce.current === nonce) return;
-        handledFocusNonce.current = nonce;
-        const currentNodes = nodesRef.current;
-        const edgeNodeIds = new Set<string>();
-        for (const edgeId of request.edgeIds ?? []) {
-          const edge = graph.edges.find((candidate) => candidate.id === edgeId);
-          if (edge === undefined) continue;
-          edgeNodeIds.add(edge.source);
-          edgeNodeIds.add(edge.target);
-        }
-        if (edgeNodeIds.size === 0) {
-          const nodeId = request.nodeId;
-          if (nodeId === undefined) return;
-          if (!graph.nodes.some((node) => node.id === nodeId)) return;
-          void fitView({
-            nodes: [{ id: nodeId }],
-            padding: 0.35,
-            duration: 250,
-            maxZoom: 1.2,
-          });
+    let frame = 0;
+    let cancelled = false;
+    let attempts = 0;
+
+    const finish = (): void => {
+      handledFocusNonce.current = nonce;
+    };
+
+    /**
+     * Resolve the requested nodes into finite boxes, then fit only once both the canvas and
+     * the card have a real size. A just-opened drawer can collapse the canvas for a frame,
+     * and a freshly loaded run can render its cards a frame later; fitting during that gap
+     * was what produced the `zoom = NaN` white screen.
+     */
+    const run = (): void => {
+      if (cancelled || handledFocusNonce.current === nonce) return;
+      if (currentViewportSize() === null) {
+        attempts += 1;
+        if (attempts < FIT_RETRY_FRAMES) frame = requestAnimationFrame(run);
+        else finish();
+        return;
+      }
+
+      const currentNodes = nodesRef.current;
+      const edgeNodeIds = new Set<string>();
+      for (const edgeId of request.edgeIds ?? []) {
+        const edge = graph.edges.find((candidate) => candidate.id === edgeId);
+        if (edge === undefined) continue;
+        edgeNodeIds.add(edge.source);
+        edgeNodeIds.add(edge.target);
+      }
+
+      let box: ReturnType<typeof unionViewportBoxes> = null;
+      if (edgeNodeIds.size === 0) {
+        const nodeId = request.nodeId;
+        if (nodeId === undefined || !graph.nodes.some((node) => node.id === nodeId)) {
+          finish();
           return;
         }
+        const flowNode = currentNodes.find((candidate) => candidate.id === nodeId);
+        const fallback = flowNode?.type === ARTIFACT_NODE_TYPE ? ARTIFACT_NODE_SIZE : STEP_NODE_SIZE;
+        box = viewportBoxForNode(flowNode, fallback);
+      } else {
         if (request.nodeId !== undefined) edgeNodeIds.add(request.nodeId);
-        const boxes: { x: number; y: number; width: number; height: number }[] = [];
-        for (const nodeId of edgeNodeIds) {
-          const node = currentNodes.find((candidate) => candidate.id === nodeId);
-          if (node === undefined) continue;
-          const fallback = node.type === ARTIFACT_NODE_TYPE ? ARTIFACT_NODE_SIZE : STEP_NODE_SIZE;
-          const width =
-            node.measured?.width !== undefined && node.measured.width > 0
-              ? node.measured.width
-              : fallback.width;
-          const height =
-            node.measured?.height !== undefined && node.measured.height > 0
-              ? node.measured.height
-              : fallback.height;
-          boxes.push({ x: node.position.x, y: node.position.y, width, height });
-        }
-        if (boxes.length === 0) return;
-        const minX = Math.min(...boxes.map((box) => box.x));
-        const minY = Math.min(...boxes.map((box) => box.y));
-        const maxX = Math.max(...boxes.map((box) => box.x + box.width));
-        const maxY = Math.max(...boxes.map((box) => box.y + box.height));
-        void fitBounds(
-          { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
-          { padding: 0.35, duration: 250 },
-        );
-      });
-    });
-    return () => {
-      cancelAnimationFrame(first);
-      cancelAnimationFrame(second);
+        const boxes = [...edgeNodeIds].map((nodeId) => {
+          const flowNode = currentNodes.find((candidate) => candidate.id === nodeId);
+          if (flowNode === undefined) return null;
+          const fallback =
+            flowNode.type === ARTIFACT_NODE_TYPE ? ARTIFACT_NODE_SIZE : STEP_NODE_SIZE;
+          return viewportBoxForNode(flowNode, fallback);
+        });
+        box = unionViewportBoxes(boxes);
+      }
+
+      if (box === null) {
+        attempts += 1;
+        if (attempts < FIT_RETRY_FRAMES) frame = requestAnimationFrame(run);
+        else finish();
+        return;
+      }
+      finish();
+      void fitBounds(box, { padding: 0.35, duration: 250 });
     };
-  }, [props.focusRequest, graph, fitView, fitBounds]);
+
+    frame = requestAnimationFrame(run);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [props.focusRequest, graph, fitView, fitBounds, currentViewportSize]);
 
   // While a fit is pending, refit whenever the canvas width changes (panel open/close), so
   // the frame is computed against the width the nodes are actually drawn into.
@@ -499,12 +540,14 @@ function CanvasSurface(props: CanvasProps) {
     const observer = new ResizeObserver(() => {
       if (!fitPendingRef.current) return;
       requestAnimationFrame(() => {
-        if (fitPendingRef.current) void fitView({ padding: 0.2, duration: 0 });
+        if (fitPendingRef.current && currentViewportSize() !== null) {
+          void fitView({ padding: 0.2, duration: 0 });
+        }
       });
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [fitView]);
+  }, [fitView, currentViewportSize]);
   const dragOrigin = useRef<{
     nodeId: string;
     direction: NodeCreationDirection;
@@ -705,6 +748,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenAgent,
       onOpenReview,
       onOpenLogin,
+      onOpenInterruption,
       onOpenSettings,
       onSelectNode,
       onEditArtifactType,
@@ -738,6 +782,7 @@ function CanvasSurface(props: CanvasProps) {
       onOpenAgent,
       onOpenReview,
       onOpenLogin,
+      onOpenInterruption,
       onOpenSettings,
       onSelectNode,
       onEditArtifactType,
@@ -791,8 +836,8 @@ function CanvasSurface(props: CanvasProps) {
         snapToGrid
         snapGrid={SNAP_GRID}
         connectionRadius={CONNECTION_RADIUS}
-        minZoom={0.1}
-        maxZoom={2.5}
+        minZoom={MIN_CANVAS_ZOOM}
+        maxZoom={MAX_CANVAS_ZOOM}
         fitView
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >

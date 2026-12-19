@@ -34,14 +34,58 @@ interface ProxyChunk {
   error?: string;
 }
 
+/** Chinese guidance shown to the agent after the upstream model rejects images. */
+export const VISION_UNSUPPORTED_NOTICE =
+  '当前模型不支持看图，请改用增强结构化快照（browser_snapshot）继续任务。';
+
 export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
+  // One-way latch: once the upstream rejects a request carrying images, every later turn
+  // strips them up front instead of colliding with the same 400/422 again and again.
+  let visionUnsupported = false;
+
   return (model, context) => {
     const stream = createAssistantMessageEventStream();
 
     void (async () => {
       const message = emptyAssistantMessage(model.provider, model.id);
 
-      try {
+      const toolsPayload = (() => {
+        // Tool declarations travel on the transcript's system messages, not on the
+        // context. Without forwarding them the model has no schema to call into and
+        // prints its call syntax as text, so the run ends with no manifest written.
+        const declared: Tool[] = [];
+        for (const transcriptMessage of context.messages) {
+          if (transcriptMessage.role !== 'system' || transcriptMessage.toolsAdded === undefined) {
+            continue;
+          }
+          declared.push(...transcriptMessage.toolsAdded);
+        }
+        return declared.length === 0
+          ? {}
+          : {
+              tools: declared.map((tool) => ({
+                type: 'function',
+                function: {
+                  name: tool.name,
+                  description: tool.description ?? '',
+                  parameters: tool.parameters ?? { type: 'object', properties: {} },
+                },
+              })),
+            };
+      })();
+
+      /**
+       * Send one request. Returns `{ kind: 'vision_error' }` when the upstream rejected
+       * the images before producing any content, so the caller can retry stripped.
+       */
+      const runAttempt = async (includeImages: boolean): Promise<
+        { kind: 'done' } | { kind: 'vision_error'; detail: string }
+      > => {
+        const converted = toOpenAiMessages(context.messages, { includeImages });
+        const requestMessages = visionUnsupported
+          ? withVisionFallbackNotice(converted.messages)
+          : converted.messages;
+
         const response = await fetch(options.proxyUrl, {
           method: 'POST',
           headers: {
@@ -50,37 +94,30 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           },
           body: JSON.stringify({
             modelRef: options.modelRef,
-            messages: toOpenAiMessages(context.messages),
-            // Tool declarations travel on the transcript's system messages, not on the
-            // context. Without forwarding them the model has no schema to call into and
-            // prints its call syntax as text, so the run ends with no manifest written.
-            ...(() => {
-              const declared: Tool[] = [];
-              for (const message of context.messages) {
-                if (message.role !== 'system' || message.toolsAdded === undefined) continue;
-                declared.push(...message.toolsAdded);
-              }
-              return declared.length === 0
-                ? {}
-                : {
-                    tools: declared.map((tool) => ({
-                      type: 'function',
-                      function: {
-                        name: tool.name,
-                        description: tool.description ?? '',
-                        parameters: tool.parameters ?? { type: 'object', properties: {} },
-                      },
-                    })),
-                  };
-            })(),
+            messages: requestMessages,
+            ...toolsPayload,
           }),
         });
 
         if (!response.ok || response.body === null) {
-          throw new Error(`LLM proxy responded ${response.status}`);
+          const detail = await response.text().catch(() => '');
+          if (includeImages && converted.hasImages && isVisionUnsupportedResponse(response.status, detail)) {
+            return { kind: 'vision_error', detail: detail || `HTTP ${String(response.status)}` };
+          }
+          throw new Error(
+            `LLM proxy responded ${response.status}${detail === '' ? '' : `: ${detail.slice(0, 512)}`}`,
+          );
         }
 
-        stream.push({ type: 'start', partial: message });
+        // `start` is delayed until the first non-error frame: a vision rejection arrives as
+        // an SSE error frame on an HTTP 200 response, and emitting `start` first would leave
+        // a half-open assistant turn that a clean retry cannot replace.
+        let started = false;
+        const pushStart = (): void => {
+          if (started) return;
+          started = true;
+          stream.push({ type: 'start', partial: message });
+        };
 
         // Fragments are keyed by the provider's tool-call index, not by arrival order:
         // parallel calls interleave, and one call's arguments can span several frames.
@@ -104,7 +141,19 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
             separator = buffer.indexOf('\n\n');
             const chunk = parseFrame(frame);
             if (chunk === null) continue;
-            if (chunk.error !== undefined) throw new Error(chunk.error);
+            if (chunk.error !== undefined) {
+              if (
+                includeImages &&
+                converted.hasImages &&
+                !started &&
+                isVisionUnsupportedErrorText(chunk.error)
+              ) {
+                await reader.cancel().catch(() => undefined);
+                return { kind: 'vision_error', detail: chunk.error };
+              }
+              throw new Error(chunk.error);
+            }
+            pushStart();
             if (chunk.delta !== undefined) {
               message.content = [{ type: 'text', text: `${textOf(message)}${chunk.delta}` }];
               stream.push({
@@ -137,6 +186,8 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           }
         }
 
+        pushStart();
+
         // Tool calls are assembled from fragments and appended only once complete: the
         // agent loop reads them off the final message, and a half-parsed argument object
         // would fail validation for a call the model actually got right.
@@ -168,6 +219,20 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
           message,
         });
         stream.end(message);
+        return { kind: 'done' };
+      };
+
+      try {
+        let outcome = await runAttempt(!visionUnsupported);
+        if (outcome.kind === 'vision_error') {
+          // One retry with every image stripped. The latch makes this a one-time event for
+          // the whole job: later turns never send an image_url again.
+          visionUnsupported = true;
+          outcome = await runAttempt(false);
+          if (outcome.kind === 'vision_error') {
+            throw new Error(`LLM proxy rejected images even after stripping: ${outcome.detail}`);
+          }
+        }
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
         const failed: AssistantMessage = {
@@ -193,16 +258,46 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
  * provider reject the follow-up turn with "Parse message failed", which aborts the run
  * right after the model's first successful tool call.
  */
-function toOpenAiMessages(messages: Message[]): unknown[] {
+interface OpenAiTextPart {
+  type: 'text';
+  text: string;
+}
+
+interface OpenAiImageUrlPart {
+  type: 'image_url';
+  image_url: { url: string };
+}
+
+type OpenAiContentPart = OpenAiTextPart | OpenAiImageUrlPart;
+
+interface ConvertMessagesOptions {
+  /** When false, every image block is dropped and its text keeps a Chinese notice. */
+  includeImages: boolean;
+}
+
+function toOpenAiMessages(
+  messages: Message[],
+  options: ConvertMessagesOptions,
+): { messages: unknown[]; hasImages: boolean } {
   const out: unknown[] = [];
-  for (const message of messages) {
+  let hasImages = false;
+  let index = 0;
+
+  while (index < messages.length) {
+    const message = messages[index];
+    if (message === undefined) break;
+
     if (message.role === 'system') {
       const text = typeof message.content === 'string' ? message.content : textOfMessage(message.content);
       out.push({ role: 'system', content: text });
+      index += 1;
       continue;
     }
     if (message.role === 'user') {
-      out.push({ role: 'user', content: textOfMessage(message.content) });
+      const converted = convertUserContent(message.content, options.includeImages);
+      if (converted.hasImage) hasImages = true;
+      out.push({ role: 'user', content: converted.content });
+      index += 1;
       continue;
     }
     if (message.role === 'assistant') {
@@ -210,6 +305,7 @@ function toOpenAiMessages(messages: Message[]): unknown[] {
       const calls = message.content.filter((part) => part.type === 'toolCall');
       if (calls.length === 0) {
         out.push({ role: 'assistant', content: text });
+        index += 1;
         continue;
       }
       out.push({
@@ -221,16 +317,148 @@ function toOpenAiMessages(messages: Message[]): unknown[] {
           function: { name: part.name, arguments: JSON.stringify(part.arguments ?? {}) },
         })),
       });
+      index += 1;
       continue;
     }
-    // Tool results are replayed one message per call; the API pairs them by tool_call_id.
-    out.push({
-      role: 'tool',
-      tool_call_id: message.toolCallId,
-      content: textOfMessage(message.content),
-    });
+
+    // Consecutive tool results belong to one assistant tool-call batch: all `role: "tool"`
+    // messages must come first, and the attached images follow as one `role: "user"` message
+    // (the shape pi-ai's openai-completions adapter emits). Inserting a user message between
+    // tool results would break providers that require the batch to be contiguous.
+    const imageParts: OpenAiImageUrlPart[] = [];
+    let cursor = index;
+    for (
+      ;
+      cursor < messages.length && messages[cursor]?.role === 'toolResult';
+      cursor += 1
+    ) {
+      const toolResult = messages[cursor];
+      if (toolResult === undefined || toolResult.role !== 'toolResult') continue;
+      const text = textOfMessage(toolResult.content);
+      const toolImages = imagePartsOf(toolResult.content);
+      if (toolImages.length > 0) hasImages = true;
+      let content = text;
+      if (toolImages.length > 0) {
+        if (options.includeImages) {
+          if (content.trim() === '') content = '(see attached image)';
+          imageParts.push(...toolImages);
+        } else {
+          content = appendNotice(content, VISION_UNSUPPORTED_NOTICE);
+        }
+      }
+      // Tool results are replayed one message per call; the API pairs them by tool_call_id.
+      out.push({
+        role: 'tool',
+        tool_call_id: toolResult.toolCallId,
+        content,
+      });
+    }
+    // An unrecognised role makes the inner loop consume nothing; advance anyway so a
+    // malformed transcript can never spin forever.
+    if (cursor === index) {
+      index += 1;
+      continue;
+    }
+    index = cursor;
+    if (imageParts.length > 0) {
+      out.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Attached image(s) from tool result:' },
+          ...imageParts,
+        ],
+      });
+    }
   }
-  return out;
+  return { messages: out, hasImages };
+}
+
+function convertUserContent(
+  content: unknown,
+  includeImages: boolean,
+): { content: string | OpenAiContentPart[]; hasImage: boolean } {
+  if (typeof content === 'string') return { content, hasImage: false };
+  if (!Array.isArray(content)) return { content: '', hasImage: false };
+
+  const text = textOfMessage(content);
+  const imageParts: OpenAiImageUrlPart[] = [];
+  for (const part of content) {
+    if (typeof part !== 'object' || part === null) continue;
+    if ((part as { type?: unknown }).type === 'image') {
+      const image = part as { data?: unknown; mimeType?: unknown };
+      if (typeof image.data === 'string' && typeof image.mimeType === 'string') {
+        imageParts.push(imageUrlPart(image.mimeType, image.data));
+      }
+    }
+  }
+  if (imageParts.length === 0) return { content: text, hasImage: false };
+  if (!includeImages) {
+    return { content: appendNotice(text, VISION_UNSUPPORTED_NOTICE), hasImage: true };
+  }
+  const parts: OpenAiContentPart[] = [];
+  if (text !== '') parts.push({ type: 'text', text });
+  parts.push(...imageParts);
+  return { content: parts, hasImage: true };
+}
+
+function imagePartsOf(content: unknown): OpenAiImageUrlPart[] {
+  if (!Array.isArray(content)) return [];
+  const parts: OpenAiImageUrlPart[] = [];
+  for (const part of content) {
+    if (typeof part !== 'object' || part === null) continue;
+    if ((part as { type?: unknown }).type !== 'image') continue;
+    const image = part as { data?: unknown; mimeType?: unknown };
+    if (typeof image.data !== 'string' || typeof image.mimeType !== 'string') continue;
+    parts.push(imageUrlPart(image.mimeType, image.data));
+  }
+  return parts;
+}
+
+function imageUrlPart(mimeType: string, data: string): OpenAiImageUrlPart {
+  return {
+    type: 'image_url',
+    image_url: { url: `data:${mimeType};base64,${data}` },
+  };
+}
+
+function appendNotice(text: string, notice: string): string {
+  const trimmed = text.trimEnd();
+  return trimmed === '' ? `[系统提示] ${notice}` : `${trimmed}\n\n[系统提示] ${notice}`;
+}
+
+/**
+ * Add the fallback guidance to the system prompt of a degraded request. It is derived on
+ * each request from the original transcript, so it never accumulates across turns.
+ */
+function withVisionFallbackNotice(messages: unknown[]): unknown[] {
+  const notice = `当前模型不支持看图：图像输入已自动降级，${VISION_UNSUPPORTED_NOTICE}`;
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue;
+    const record = message as { role?: unknown; content?: unknown };
+    if (record.role === 'system' && typeof record.content === 'string') {
+      record.content = `${record.content}\n\n[系统提示] ${notice}`;
+      return messages;
+    }
+  }
+  return [{ role: 'system', content: `[系统提示] ${notice}` }, ...messages];
+}
+
+/** Whether an upstream error says the model cannot accept image input. */
+function isVisionUnsupportedResponse(status: number, detail: string): boolean {
+  if (status === 400 || status === 422) return true;
+  return isVisionUnsupportedErrorText(detail);
+}
+
+function isVisionUnsupportedErrorText(text: string): boolean {
+  const lower = text.toLowerCase();
+  // The control-plane proxy relays an upstream 4xx as an SSE error frame with this prefix.
+  if (/\bupstream\s+(?:400|422)\b/u.test(lower)) return true;
+  const mentionsImage = /(?:image|vision|multimodal|图片|图像|视觉|看图)/u.test(lower);
+  const unsupported =
+    /(?:unsupported|not\s+support|does\s+not\s+support|doesn't\s+support|invalid[^\n]{0,40}(?:image|content)|unknown[^\n]{0,40}(?:image|variant)|only[^\n]{0,20}text|text-only|不支持|无法识别|不支持图片|不支持图像)/u.test(
+      lower,
+    );
+  return mentionsImage && unsupported;
 }
 
 function textOfMessage(content: unknown): string {

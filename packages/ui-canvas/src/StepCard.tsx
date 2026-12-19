@@ -3,7 +3,7 @@ import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { BranchOutput, StepFlowNode } from './graph-to-flow.js';
-import { describeSkipReason, formatCost, formatDuration } from './run-state.js';
+import { describeSkipReason, formatCost, formatDuration, toolActionLabel } from './run-state.js';
 import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
@@ -91,7 +91,20 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   // A `request_human_login` checkpoint parks the step until the operator completes a live
   // login. Its payload travels on the stream, so the card can offer the drawer directly.
   const checkpoint = stream?.checkpoint;
-  const browserLogin = checkpoint?.checkpointKind === 'browser_login';
+  const checkpointKind = checkpoint?.checkpointKind;
+  const browserLogin = checkpointKind === 'browser_login';
+  const localNetworkAccess = checkpointKind === 'local_network_access';
+  const sensitiveAction = checkpointKind === 'sensitive_action';
+  const hasBrowserCheckpoint = browserLogin || localNetworkAccess || sensitiveAction;
+  // `origin` is the normalized grant key; rebuild it from host/port when an older payload
+  // predates that field so the card still names the exact address being requested.
+  const localOrigin =
+    checkpoint?.origin ??
+    (checkpoint?.host === undefined
+      ? undefined
+      : `${checkpoint.protocol ?? 'http:'}//${checkpoint.host}${
+          checkpoint.port === undefined ? '' : `:${String(checkpoint.port)}`
+        }`);
   // Live first, run view second. The stream only ever carries a step's own events, and the
   // cost lands on the *artifact's* `artifact_ready` — so right after a refresh, when there is
   // no live frame, the number has to come from the run view or the card reads as free.
@@ -117,13 +130,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     setSteering(false);
   }, [id, instruction, runtime]);
 
+  const openInterruption = useCallback(() => {
+    if (checkpoint === undefined) return;
+    if (runtime.onOpenInterruption !== undefined) {
+      runtime.onOpenInterruption(id, checkpoint);
+      return;
+    }
+    runtime.onOpenLogin(id);
+  }, [checkpoint, id, runtime]);
+
   const lastTool = stream?.tools.at(-1);
   const toolLine =
     lastTool === undefined
       ? '正在执行…'
-      : lastTool.detail === undefined
-        ? lastTool.name
-        : `${lastTool.name} · ${lastTool.detail}`;
+      : lastTool.detail !== undefined && lastTool.detail.length > 0
+        ? lastTool.detail
+        : toolActionLabel(lastTool.name);
 
   const skipped = node?.skipReason !== undefined;
   const errorText = node?.error === undefined ? undefined : describeRunError(node.error);
@@ -141,7 +163,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     forked ||
     skipped ||
     errorText !== undefined ||
-    browserLogin;
+    hasBrowserCheckpoint;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
@@ -155,7 +177,13 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         ? { text: `${sourceBadge} · 运行中`, className: 'text-accent-ink font-medium' }
         : status === 'waiting'
           ? {
-              text: browserLogin ? `${sourceBadge} · 需要登录` : `${sourceBadge} · 待确认`,
+              text: browserLogin
+                ? `${sourceBadge} · 需要登录`
+                : localNetworkAccess
+                  ? `${sourceBadge} · 等待本地地址授权`
+                  : sensitiveAction
+                    ? `${sourceBadge} · 等待高危操作确认`
+                    : `${sourceBadge} · 待确认`,
               className: 'text-warning-ink font-medium',
             }
           : status === 'ok'
@@ -217,7 +245,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     status,
     skipped,
     steering,
-    browserLogin,
+    checkpointKind,
     usageLine,
     errorText,
     data.label,
@@ -455,6 +483,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       {browserLogin ? (
         <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
           <div className="font-label-md text-label-md font-medium text-warning-ink">需要登录</div>
+          {checkpoint?.siteDomain === undefined ? null : (
+            <p className="mt-0.5 break-words font-label-sm text-label-sm text-text-secondary">
+              站点：{checkpoint.siteDomain}
+            </p>
+          )}
           <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
             {checkpoint?.reason ?? '该站点需要登录后才能继续'}
           </p>
@@ -465,6 +498,54 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             <CardIcon name="login" size={14} />
             打开登录窗口
+          </button>
+        </div>
+      ) : null}
+
+      {localNetworkAccess ? (
+        <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
+          <div className="font-label-md text-label-md font-medium text-warning-ink">
+            等待本地地址授权
+          </div>
+          {localOrigin === undefined ? null : (
+            <p className="mt-0.5 break-words font-mono-sm text-mono-sm leading-snug text-text-primary">
+              地址：{localOrigin}
+            </p>
+          )}
+          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
+            {checkpoint?.reason ?? '该步骤需要访问本地地址，授权后才能继续'}
+          </p>
+          <button
+            type="button"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            onClick={openInterruption}
+          >
+            <CardIcon name="warning" size={14} />
+            处理授权
+          </button>
+        </div>
+      ) : null}
+
+      {sensitiveAction ? (
+        <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
+          <div className="font-label-md text-label-md font-medium text-warning-ink">
+            等待高危操作确认
+          </div>
+          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-primary">
+            {checkpoint?.action ?? checkpoint?.reason ?? '该步骤即将执行不可撤销的操作'}
+          </p>
+          {checkpoint?.intent === undefined ? null : (
+            <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
+              {checkpoint.intent}
+            </p>
+          )}
+          <button
+            type="button"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            onClick={openInterruption}
+          >
+            <CardIcon name="warning" size={14} />
+            确认操作
           </button>
         </div>
       ) : null}

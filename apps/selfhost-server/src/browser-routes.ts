@@ -5,10 +5,26 @@ import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { approvals, runs } from '@secondloop/db/schema';
-import type { BlackboardSnapshot, GraphIR, SerializedBrowserState } from '@secondloop/core';
-import { normalizeHostname } from '@secondloop/core';
+import type {
+  BlackboardSnapshot,
+  BrowserCheckpointKind,
+  BrowserProfileSummary,
+  BrowserSessionHandle,
+  CanvasStreamEvent,
+  GraphIR,
+  SerializedBrowserState,
+} from '@secondloop/core';
+import {
+  classifyNavigationTarget,
+  matchesAllowedDomain,
+  normalizeHostname,
+  normalizeOrigin,
+  registrableDomain,
+  siteProfileKey,
+} from '@secondloop/core';
 import { createLiveViewBridge, renderLiveViewResponse } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
+import { collectHostInterfaceIps, deploymentBlockedLocalPorts } from './deps.js';
 
 /**
  * Authenticated browser routes plus the Live View WebSocket bridge.
@@ -40,7 +56,99 @@ interface Identity {
 type BrowserErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
 
 /** The profile key shape the store's AAD (`:`-joined) can safely carry. */
-const PROFILE_KEY_PATTERN = /^[a-zA-Z0-9_-]+$/u;
+const PROFILE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,200}$/u;
+
+/** The three unified browser-checkpoint kinds. */
+const BROWSER_CHECKPOINT_KINDS: readonly BrowserCheckpointKind[] = [
+  'browser_login',
+  'local_network_access',
+  'sensitive_action',
+];
+
+function isBrowserCheckpointKind(value: unknown): value is BrowserCheckpointKind {
+  return typeof value === 'string' && (BROWSER_CHECKPOINT_KINDS as readonly string[]).includes(value);
+}
+
+/** `auto.<registrableDomain>` is the implicit site-session key convention. */
+function isImplicitSiteProfileKey(key: string | undefined): key is string {
+  return key !== undefined && /^auto\./u.test(key);
+}
+
+/** Match a cookie domain / origin host against a profile's allowed domains. */
+function hostMatchesAllowedDomains(host: string, allowedDomains: readonly string[]): boolean {
+  const trimmed = host.trim();
+  const withoutDot = trimmed.startsWith('.') ? trimmed.slice(1) : trimmed;
+  const normalized = normalizeHostname(withoutDot);
+  if (normalized === '') return false;
+  return matchesAllowedDomain(normalized, allowedDomains);
+}
+
+/**
+ * True when a profile's declared scope covers the page the human just logged in on: either
+ * the exact host matches an allowed entry (including wildcards), or the page's registrable
+ * domain is the same site as one of the allowed entries.
+ */
+function profileCoversDomain(
+  profile: BrowserProfileSummary,
+  hostname: string | null,
+  domain: string | null,
+): boolean {
+  if (profile.allowedDomains.length === 0) {
+    // No explicit scope: treated as public-open, so any public page fits.
+    return domain !== null;
+  }
+  if (hostname !== null && hostMatchesAllowedDomains(hostname, profile.allowedDomains)) {
+    return true;
+  }
+  if (domain === null) return false;
+  for (const entry of profile.allowedDomains) {
+    const normalized = normalizeHostname(entry);
+    const clean = normalized.startsWith('*.') ? normalized.slice(2) : normalized;
+    if (clean === '') continue;
+    if (clean === domain) return true;
+    if (registrableDomain(clean) === domain) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip every cookie / origin / sessionStorage entry that does not belong to the target
+ * profile's allowed domains. Server-side half of the cross-site isolation guarantee: a login
+ * completed on site B must never carry site A's cookies or storage into `auto.<B>` (or into
+ * an explicit profile bound to a different site).
+ */
+function filterBrowserStateForDomains(
+  state: SerializedBrowserState,
+  allowedDomains: readonly string[],
+): SerializedBrowserState {
+  const cookies = state.storageState.cookies.filter((cookie) => {
+    const domain = cookie['domain'];
+    return typeof domain === 'string' && hostMatchesAllowedDomains(domain, allowedDomains);
+  });
+  const origins = state.storageState.origins.filter((origin) => {
+    try {
+      return hostMatchesAllowedDomains(new URL(origin.origin).hostname, allowedDomains);
+    } catch {
+      return false;
+    }
+  });
+  const sessionStorageByOrigin: Record<string, Record<string, string>> = {};
+  for (const [origin, entries] of Object.entries(state.sessionStorageByOrigin)) {
+    try {
+      if (hostMatchesAllowedDomains(new URL(origin).hostname, allowedDomains)) {
+        sessionStorageByOrigin[origin] = entries;
+      }
+    } catch {
+      // An unparseable origin cannot belong to a site domain; drop it.
+    }
+  }
+  return {
+    schemaVersion: state.schemaVersion,
+    storageState: { cookies, origins },
+    sessionStorageByOrigin,
+    capturedAt: state.capturedAt,
+  };
+}
 
 /**
  * Map a domain error onto an HTTP status instead of letting everything bubble as a 500.
@@ -83,7 +191,8 @@ function fail(c: JsonContext, error: unknown): Response {
  *
  * `profileKey` is part of the encryption AAD (`workspace:actor:key`), so a key containing a
  * colon could in principle collide with a different tenant triple. Rejecting anything outside
- * `[a-zA-Z0-9_-]` removes the question rather than reasoning about it.
+ * `[a-zA-Z0-9._-]{1,200}` (which includes the implicit `auto.<domain>` form) removes the
+ * question rather than reasoning about it.
  */
 function validateProfileInput(input: {
   profileKey?: string;
@@ -92,7 +201,7 @@ function validateProfileInput(input: {
   allowedDomains?: string[];
 }): string | null {
   if (input.profileKey !== undefined && !PROFILE_KEY_PATTERN.test(input.profileKey)) {
-    return 'profileKey 只能包含字母、数字、下划线与连字符';
+    return 'profileKey 只能包含字母、数字、点、下划线与连字符（最长 200 个字符）';
   }
   if (input.displayName !== undefined && input.displayName.trim() === '') {
     return 'displayName 不能为空';
@@ -136,6 +245,246 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
 
   const notConfigured = (c: JsonContext): Response =>
     c.json({ error: 'browser capability is not configured' }, 503);
+
+  // Host NIC addresses + infrastructure ports for the grant route's target validation (same
+  // rules the browser runtime enforces on navigation).
+  const hostInterfaceIps = collectHostInterfaceIps();
+  const blockedLocalPorts = deploymentBlockedLocalPorts(deps.config);
+
+  /**
+   * Publish `checkpoint_resolved` after an in-place decision so pending aggregation (and any
+   * client) clears the checkpoint immediately instead of waiting for the step's artifact.
+   * The event bus owns seq allocation, so `seq: 0` is a placeholder it overwrites.
+   */
+  async function publishCheckpointResolved(
+    sessionId: string,
+    params: { checkpointId?: string; checkpointKind: BrowserCheckpointKind; decision: string },
+  ): Promise<void> {
+    let session: { sessionId: string; runId: string; nodeId: string; attempt: number } | undefined;
+    try {
+      const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
+      session = list.find((entry) => entry.sessionId === sessionId);
+    } catch {
+      session = undefined;
+    }
+    if (session === undefined) return;
+    const event = {
+      runId: session.runId,
+      nodeId: session.nodeId,
+      attempt: session.attempt,
+      seq: 0,
+      ts: Date.now(),
+      kind: 'checkpoint_resolved',
+      payload: {
+        ...(params.checkpointId === undefined ? {} : { checkpointId: params.checkpointId }),
+        checkpointKind: params.checkpointKind,
+        decision: params.decision,
+        nodeId: session.nodeId,
+        attempt: session.attempt,
+      },
+    } as unknown as CanvasStreamEvent;
+    try {
+      await deps.eventBus.publish(session.runId, event);
+    } catch (error) {
+      console.error(
+        '[browser] failed to publish checkpoint_resolved',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /** Current page URL of a live session, or undefined when the runtime cannot report one. */
+  async function currentUrlFor(sessionId: string): Promise<string | undefined> {
+    const fn = (provider as unknown as { currentUrl?: (id: string) => Promise<string> } | undefined)
+      ?.currentUrl;
+    if (typeof fn !== 'function' || provider === undefined) return undefined;
+    try {
+      const url = await fn.call(provider, sessionId);
+      return typeof url === 'string' && url !== '' ? url : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  type LoginPersistenceResult =
+    | { ok: true; profileKey?: string; lastVerifiedAt?: string }
+    | { ok: false; status: BrowserErrorStatus; body: Record<string, unknown> };
+
+  interface PersistTarget {
+    profile: BrowserProfileSummary;
+    profileKey: string;
+    scopeDomains: string[];
+  }
+
+  /**
+   * Export the live session's 4/4 state and persist it under the authoritative site target.
+   *
+   * The current page's registrable domain decides where the login belongs:
+   * - an explicit profile binding is honoured only while its `allowedDomains` still cover the
+   *   page; otherwise the login belongs to the page's own `auto.<domain>` site session;
+   * - an implicit `auto.<A>` key handed in while the page is on site B is redirected to
+   *   `auto.<B>`, so B's login never overwrites A's session;
+   * - an anonymous session writes `auto.<domain>` for the current page;
+   * - local/private pages (localhost, IP literals) never create a site session.
+   * The exported state is filtered down to the target profile's domains before encryption.
+   */
+  async function persistLoginState(
+    identity: Identity,
+    sessionId: string,
+    handle: BrowserSessionHandle,
+    requestedProfileKey: string | undefined,
+  ): Promise<LoginPersistenceResult> {
+    if (store === undefined || provider === undefined) {
+      return { ok: false, status: 503, body: { error: 'browser capability is not configured' } };
+    }
+
+    const currentUrl = await currentUrlFor(sessionId);
+    let currentHostname: string | null = null;
+    let currentDomain: string | null = null;
+    if (currentUrl !== undefined) {
+      try {
+        const parsed = new URL(currentUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          currentHostname = normalizeHostname(parsed.hostname);
+          currentDomain = registrableDomain(parsed.hostname);
+        }
+      } catch {
+        // An unparseable URL leaves the domain unknown.
+      }
+    }
+
+    let candidateKey = requestedProfileKey;
+    if (candidateKey === undefined && handle.profileId !== undefined) {
+      const list = await store.listProfiles(identity.workspaceId, identity.actorId);
+      candidateKey = list.find((row) => row.id === handle.profileId)?.profileKey;
+    }
+
+    /** Domains a saved login may carry: the profile's scope, else its own site domain. */
+    const scopeForProfile = (profile: BrowserProfileSummary): string[] => {
+      if (profile.allowedDomains.length > 0) return [...profile.allowedDomains];
+      if (isImplicitSiteProfileKey(profile.profileKey)) {
+        const domain = profile.profileKey.slice('auto.'.length);
+        if (domain !== '') return [domain, `*.${domain}`];
+      }
+      try {
+        const startDomain = registrableDomain(new URL(profile.startUrl).hostname);
+        if (startDomain !== null) return [startDomain, `*.${startDomain}`];
+      } catch {
+        // An unparseable startUrl contributes no fallback scope.
+      }
+      return currentDomain === null ? [] : [currentDomain, `*.${currentDomain}`];
+    };
+
+    const implicitTarget = async (): Promise<PersistTarget | null> => {
+      // Local/private page (or unknown URL): never auto-persist a site session.
+      if (currentDomain === null || currentUrl === undefined) return null;
+      const implicitKey = siteProfileKey(currentUrl) ?? `auto.${currentDomain}`;
+      const upserted = await store.upsertProfile({
+        workspaceId: identity.workspaceId,
+        ownerActorId: identity.actorId,
+        profileKey: implicitKey,
+        displayName: currentDomain,
+        startUrl: currentUrl,
+        allowedDomains: [currentDomain, `*.${currentDomain}`],
+      });
+      return {
+        profile: upserted,
+        profileKey: implicitKey,
+        scopeDomains: [currentDomain, `*.${currentDomain}`],
+      };
+    };
+
+    let target: PersistTarget | null = null;
+    if (candidateKey !== undefined) {
+      const existing = await store.getProfile(identity.workspaceId, identity.actorId, candidateKey);
+      if (existing === null) {
+        if (!isImplicitSiteProfileKey(candidateKey)) {
+          return { ok: false, status: 404, body: { error: 'profile not found' } };
+        }
+        // An implicit key with no row yet: derive the authoritative target from the page.
+        target = await implicitTarget();
+      } else {
+        // A session opened for profile A must not write its cookies over profile B: the body's
+        // `profileKey` is caller-supplied, so the session's own binding has the final say.
+        if (handle.profileId !== undefined && existing.id !== handle.profileId) {
+          return {
+            ok: false,
+            status: 400,
+            body: {
+              error: 'this session was opened for a different browser profile',
+              code: 'profile_mismatch',
+            },
+          };
+        }
+        const isHumanLogin = (handle as { mode?: unknown }).mode === 'human_login';
+        if (isImplicitSiteProfileKey(existing.profileKey)) {
+          if (isHumanLogin) {
+            // A settings-style fresh login window opened for this implicit site session: the
+            // operator chose this site and may finish on a third-party OAuth/SSO page, so
+            // the site the window was opened for wins (state still filtered to its scope).
+            target = {
+              profile: existing,
+              profileKey: existing.profileKey,
+              scopeDomains: scopeForProfile(existing),
+            };
+          } else {
+            // Automation session: the current page's domain is authoritative. A stale
+            // `auto.<A>` handed in while the page is on B is redirected to `auto.<B>`.
+            target = await implicitTarget();
+          }
+        } else if (
+          currentHostname === null ||
+          // A settings pre-login session is an explicit human choice of this profile; the
+          // operator may finish on a third-party OAuth/SSO page, so the binding wins. The
+          // state is still filtered to the profile's allowedDomains below.
+          isHumanLogin ||
+          profileCoversDomain(existing, currentHostname, currentDomain)
+        ) {
+          target = {
+            profile: existing,
+            profileKey: existing.profileKey,
+            scopeDomains: scopeForProfile(existing),
+          };
+        } else {
+          // The session moved cross-site while bound to an explicit profile: do not pollute
+          // that profile with another site's login. Store under the page's own site session.
+          target = await implicitTarget();
+        }
+      }
+    } else {
+      target = await implicitTarget();
+    }
+
+    if (target === null) {
+      // Nothing identifiable to persist (local site / unknown URL); the login still resumes.
+      return { ok: true };
+    }
+
+    // Pass the target scope to the provider as well: a human_login session is created with an
+    // empty allowlist (public-open for OAuth/SSO), so the provider cannot infer a multi-domain
+    // profile's scope from the session. Without it an explicit multi-domain profile would only
+    // export its start domain. The server-side filter below re-applies the same scope.
+    const rawState = await provider.exportState(sessionId, {
+      ...(target.scopeDomains.length === 0 ? {} : { allowedDomains: target.scopeDomains }),
+      ...(currentUrl === undefined ? {} : { targetUrl: currentUrl }),
+    });
+    const state =
+      target.scopeDomains.length > 0
+        ? filterBrowserStateForDomains(rawState, target.scopeDomains)
+        : rawState;
+    const saved = await store.saveEncryptedState({
+      workspaceId: identity.workspaceId,
+      ownerActorId: identity.actorId,
+      profileKey: target.profileKey,
+      expectedVersion: target.profile.stateVersion,
+      state,
+    });
+    return {
+      ok: true,
+      profileKey: target.profileKey,
+      ...(saved.lastVerifiedAt === undefined ? {} : { lastVerifiedAt: saved.lastVerifiedAt }),
+    };
+  }
 
   // --- MCP gateway (self-authenticating; no operator identity) ---
   // GET answers 405 ("no server-to-client stream") and DELETE tears the transport down; the
@@ -224,6 +573,105 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     return c.json({ ok: true });
   });
 
+  // Clear a remembered site session without deleting its row: the settings list keeps showing
+  // the site as "需要重新登录", and the stored ciphertext is erased by `markStatus('revoked')`.
+  api.post('/profiles/:key/revoke', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (store === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const key = c.req.param('key');
+    const existing = await store.getProfile(identity.workspaceId, identity.actorId, key);
+    if (existing === null) return c.json({ error: 'profile not found' }, 404);
+    try {
+      await store.markStatus(identity.workspaceId, identity.actorId, key, 'revoked');
+      const profile = await store.getProfile(identity.workspaceId, identity.actorId, key);
+      return c.json({ ok: true, profile });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  // --- Persisted local-network access grants ("已放行的本地地址") ---
+  api.get('/local-access-grants', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const grants = deps.browserLocalAccessGrantStore;
+    if (grants === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    try {
+      return c.json({ grants: await grants.listGrants(identity.workspaceId, identity.actorId) });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  api.post('/local-access-grants', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const grants = deps.browserLocalAccessGrantStore;
+    if (grants === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const body = (await c.req.json().catch(() => null)) as { origin?: unknown } | null;
+    if (body === null || typeof body.origin !== 'string' || body.origin.trim() === '') {
+      return c.json({ error: 'origin is required' }, 400);
+    }
+    const origin = normalizeOrigin(body.origin);
+    if (origin === null) {
+      return c.json({ error: 'origin 必须是合法的 http/https 来源地址' }, 400);
+    }
+    // Only local/private targets are grantable. Public origins need no grant and hard-blocked
+    // targets (cloud metadata, infrastructure ports, host NIC infrastructure ports) can never
+    // be granted, so neither may enter the persisted allow-list.
+    const targetClass = classifyNavigationTarget({
+      url: origin,
+      mode: 'selfhost',
+      portBlacklist: blockedLocalPorts,
+      ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
+    });
+    if (targetClass !== 'local_private') {
+      return c.json(
+        {
+          error: '仅支持放行本机或局域网地址（公网地址无需授权，硬阻断地址不可放行）',
+          code: 'not_local_private',
+        },
+        400,
+      );
+    }
+    try {
+      const grant = await grants.addGrant(identity.workspaceId, identity.actorId, origin);
+      return c.json({ grant });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  api.delete('/local-access-grants', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const grants = deps.browserLocalAccessGrantStore;
+    if (grants === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    let rawOrigin = c.req.query('origin');
+    if (rawOrigin === undefined || rawOrigin === '') {
+      const body = (await c.req.json().catch(() => null)) as { origin?: unknown } | null;
+      if (body !== null && typeof body.origin === 'string') rawOrigin = body.origin;
+    }
+    if (rawOrigin === undefined || rawOrigin.trim() === '') {
+      return c.json({ error: 'origin is required' }, 400);
+    }
+    const origin = normalizeOrigin(rawOrigin);
+    if (origin === null) {
+      return c.json({ error: 'origin 必须是合法的 http/https 来源地址' }, 400);
+    }
+    try {
+      await grants.removeGrant(identity.workspaceId, identity.actorId, origin);
+      return c.json({ ok: true });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
   // Edit a profile's descriptive fields (allowed domains, name, start URL). Re-upserting
   // keeps the row id, status and saved state, so editing the allowlist never revokes a login.
   api.put('/profiles/:key', async (c) => {
@@ -294,7 +742,11 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         mode: 'human_login',
         profileId: profile.id,
         ...(initialState === undefined ? {} : { initialState }),
-        allowedDomains: profile.allowedDomains,
+        // A human login session must be able to follow third-party OAuth/SSO redirects to
+        // other public origins, so its navigation scope is public-open. Hard blocks
+        // (protocol, cloud metadata, infrastructure ports, SSRF/DNS) and the local-network
+        // grant flow remain enforced by the provider regardless of this list.
+        allowedDomains: [],
         initialUrl: profile.startUrl,
         viewport: { width: 1280, height: 800 },
         maxDurationSec: SESSION_MAX_DURATION_SEC,
@@ -391,11 +843,25 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         event.kind === 'checkpoint_waiting' &&
         event.nodeId === nodeId &&
         (requestedAttempt === undefined || event.attempt === requestedAttempt) &&
-        event.payload['checkpointKind'] === 'browser_login',
+        isBrowserCheckpointKind(event.payload['checkpointKind']),
     );
     const checkpoint = waitingCheckpoints.sort((a, b) => b.seq - a.seq)[0];
     if (checkpoint === undefined) {
-      return c.json({ error: 'no pending browser-login checkpoint for this node' }, 409);
+      return c.json({ error: 'no pending browser checkpoint for this node' }, 409);
+    }
+    const checkpointKind = checkpoint.payload['checkpointKind'] as BrowserCheckpointKind;
+    // Re-running the step in a fresh container is only meaningful for a suspended login
+    // (path B): the just-saved site session is injected into the new container. A local
+    // access or sensitive-action checkpoint is resolved against its live wait; re-running
+    // would redo work the operator never approved.
+    if (checkpointKind !== 'browser_login') {
+      return c.json(
+        {
+          error: 'only a browser login checkpoint can be resumed by re-running the step',
+          code: 'not_resumable',
+        },
+        409,
+      );
     }
     const attempt = checkpoint.attempt;
 
@@ -412,7 +878,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         attempt,
         decision: 'approve',
         actorId: identity.actorId,
-        idempotencyKey: `browser-resume-${runId}-${nodeId}-${String(attempt)}`,
+        idempotencyKey: `browser-resume-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`,
       })
       .onConflictDoNothing()
       .returning({ idempotencyKey: approvals.idempotencyKey });
@@ -477,12 +943,13 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           event.kind === 'checkpoint_waiting' &&
           event.nodeId === nodeId &&
           (requestedAttempt === undefined || event.attempt === requestedAttempt) &&
-          event.payload['checkpointKind'] === 'browser_login',
+          isBrowserCheckpointKind(event.payload['checkpointKind']),
       )
       .sort((a, b) => b.seq - a.seq)[0];
     if (checkpoint === undefined) {
-      return c.json({ error: 'no pending browser-login checkpoint for this node' }, 409);
+      return c.json({ error: 'no pending browser checkpoint for this node' }, 409);
     }
+    const checkpointKind = checkpoint.payload['checkpointKind'] as BrowserCheckpointKind;
     const attempt = checkpoint.attempt;
     const suspended = checkpoint.payload['suspended'] === true;
 
@@ -519,7 +986,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         attempt,
         decision: 'reject',
         actorId: identity.actorId,
-        idempotencyKey: `browser-abort-${runId}-${nodeId}-${String(attempt)}`,
+        idempotencyKey: `browser-abort-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`,
       })
       .onConflictDoNothing()
       .returning({ idempotencyKey: approvals.idempotencyKey });
@@ -531,6 +998,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     // deferred `suspended_for_later`, which would re-publish a waiting checkpoint). Path B: no
     // live session, but calling this is harmless and also covers a session that outlived its
     // suspension.
+    // Uniform release for every browser checkpoint kind: the gateway resolves whatever
+    // interruption the session was parked on as `aborted` and tears the container down.
     await deps.browserGateway
       ?.releaseJobSession(identity.workspaceId, runId, nodeId, attempt, 'login_aborted_by_operator')
       .catch(() => undefined);
@@ -574,39 +1043,179 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     }
 
     const body = (await c.req.json().catch(() => ({}))) as { profileKey?: unknown };
-    let profileKey = typeof body.profileKey === 'string' ? body.profileKey : undefined;
-    if (profileKey === undefined && handle.profileId !== undefined) {
-      const list = await store.listProfiles(identity.workspaceId, identity.actorId);
-      profileKey = list.find((row) => row.id === handle.profileId)?.profileKey;
-    }
-    if (profileKey === undefined) return c.json({ error: 'profileKey could not be resolved' }, 400);
-
-    const profile = await store.getProfile(identity.workspaceId, identity.actorId, profileKey);
-    if (profile === null) return c.json({ error: 'profile not found' }, 404);
-    // A session opened for profile A must not write its cookies over profile B: the body's
-    // `profileKey` is caller-supplied, so the session's own binding has the final say.
-    if (handle.profileId !== undefined && profile.id !== handle.profileId) {
-      return c.json(
-        { error: 'this session was opened for a different browser profile', code: 'profile_mismatch' },
-        400,
-      );
-    }
-
     try {
-      const state = await provider.exportState(sessionId);
-      const saved = await store.saveEncryptedState({
-        workspaceId: identity.workspaceId,
-        ownerActorId: identity.actorId,
-        profileKey,
-        expectedVersion: profile.stateVersion,
-        state,
-      });
+      const persisted = await persistLoginState(
+        identity,
+        sessionId,
+        handle,
+        typeof body.profileKey === 'string' && body.profileKey !== '' ? body.profileKey : undefined,
+      );
+      if (!persisted.ok) return c.json(persisted.body, persisted.status);
 
       // Path A (workflow run waiting on request_human_login): resume in place, keep the
       // session. Path 1 (settings pre-login): there is no waiter, so release the container.
       const resumed = gateway?.resumePendingLogin(sessionId) ?? false;
-      if (!resumed) await provider.releaseSession(sessionId, 'login_completed');
-      return c.json({ status: 'active', lastVerifiedAt: saved.lastVerifiedAt, resumed });
+      if (resumed) {
+        await publishCheckpointResolved(sessionId, {
+          checkpointKind: 'browser_login',
+          decision: 'login_completed',
+        });
+      } else {
+        await provider.releaseSession(sessionId, 'login_completed');
+      }
+      return c.json({
+        status: 'active',
+        ...(persisted.lastVerifiedAt === undefined
+          ? {}
+          : { lastVerifiedAt: persisted.lastVerifiedAt }),
+        resumed,
+        ...(persisted.profileKey === undefined ? {} : { profileKey: persisted.profileKey }),
+      });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  // --- Unified interruption decision (all three checkpoint kinds) ---
+  //
+  // The front-end routes every human pause here by `checkpointKind`:
+  // - `browser_login` + `login_completed`: same implicit site-session save as complete-login,
+  //   then resume the waiting `request_human_login` call in place (no step re-run);
+  // - `local_network_access`: allow_once / allow_remember / deny resolves the provider's
+  //   parked navigation request (the grant is persisted by the provider's rememberGrant
+  //   callback when the outcome is allow_remember);
+  // - `sensitive_action`: approve / cancel resolves the parked tool call.
+  api.post('/sessions/:id/interruption-decision', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessionId = c.req.param('id');
+    const handle = await provider.getSession(sessionId);
+    if (handle === null) return c.json({ error: 'session not found' }, 404);
+    if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const body = (await c.req.json().catch(() => null)) as {
+      checkpointId?: unknown;
+      checkpointKind?: unknown;
+      decision?: unknown;
+      remember?: unknown;
+      profileKey?: unknown;
+    } | null;
+    if (body === null || !isBrowserCheckpointKind(body.checkpointKind)) {
+      return c.json({ error: 'checkpointKind must be a browser checkpoint kind' }, 400);
+    }
+    if (typeof body.decision !== 'string') {
+      return c.json({ error: 'decision is required' }, 400);
+    }
+    const kind = body.checkpointKind;
+    const checkpointId =
+      typeof body.checkpointId === 'string' && body.checkpointId !== '' ? body.checkpointId : undefined;
+    // When no checkpointId is supplied the gateway falls back to matching the pending wait
+    // by kind, so passing the kind string is what keeps the three kinds from colliding.
+    const selector = checkpointId ?? kind;
+
+    try {
+      if (kind === 'browser_login') {
+        if (body.decision !== 'login_completed' && body.decision !== 'resumed') {
+          return c.json({ error: 'decision must be login_completed' }, 400);
+        }
+        if (store === undefined) return notConfigured(c);
+        const persisted = await persistLoginState(
+          identity,
+          sessionId,
+          handle,
+          typeof body.profileKey === 'string' && body.profileKey !== ''
+            ? body.profileKey
+            : undefined,
+        );
+        if (!persisted.ok) return c.json(persisted.body, persisted.status);
+        const resolved = gateway?.resolveInterruption(sessionId, selector, 'resumed') ?? false;
+        if (!resolved) {
+          // A caller that named a specific checkpointId is answered with 409 rather than
+          // having a live container torn down while some other wait may still be parked on
+          // it. Without a checkpointId this is the complete-login fallback (a settings-style
+          // login with no waiter), so the container is released.
+          if (checkpointId !== undefined) {
+            return c.json(
+              {
+                error: 'no pending browser-login checkpoint for this session',
+                code: 'no_pending_interruption',
+              },
+              409,
+            );
+          }
+          await provider.releaseSession(sessionId, 'login_completed');
+        }
+        if (resolved) {
+          await publishCheckpointResolved(sessionId, {
+            ...(checkpointId === undefined ? {} : { checkpointId }),
+            checkpointKind: 'browser_login',
+            decision: 'login_completed',
+          });
+        }
+        return c.json({
+          status: 'active',
+          ...(persisted.lastVerifiedAt === undefined
+            ? {}
+            : { lastVerifiedAt: persisted.lastVerifiedAt }),
+          resumed: resolved,
+          resolved,
+          ...(persisted.profileKey === undefined ? {} : { profileKey: persisted.profileKey }),
+        });
+      }
+
+      if (kind === 'local_network_access') {
+        if (
+          body.decision !== 'allow_once' &&
+          body.decision !== 'allow_remember' &&
+          body.decision !== 'deny'
+        ) {
+          return c.json({ error: 'decision must be allow_once, allow_remember or deny' }, 400);
+        }
+        const outcome =
+          body.decision === 'allow_once' && body.remember === true
+            ? 'allow_remember'
+            : body.decision;
+        const resolved = gateway?.resolveInterruption(sessionId, selector, outcome) ?? false;
+        if (!resolved) {
+          return c.json(
+            {
+              error: 'no pending local-network-access checkpoint for this session',
+              code: 'no_pending_interruption',
+            },
+            409,
+          );
+        }
+        await publishCheckpointResolved(sessionId, {
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          checkpointKind: 'local_network_access',
+          decision: outcome,
+        });
+        return c.json({ ok: true, resolved: true, decision: outcome });
+      }
+
+      // sensitive_action
+      if (body.decision !== 'approve' && body.decision !== 'cancel') {
+        return c.json({ error: 'decision must be approve or cancel' }, 400);
+      }
+      const resolved = gateway?.resolveInterruption(sessionId, selector, body.decision) ?? false;
+      if (!resolved) {
+        return c.json(
+          {
+            error: 'no pending sensitive-action checkpoint for this session',
+            code: 'no_pending_interruption',
+          },
+          409,
+        );
+      }
+      await publishCheckpointResolved(sessionId, {
+        ...(checkpointId === undefined ? {} : { checkpointId }),
+        checkpointKind: 'sensitive_action',
+        decision: body.decision,
+      });
+      return c.json({ ok: true, resolved: true, decision: body.decision });
     } catch (error) {
       return fail(c, error);
     }

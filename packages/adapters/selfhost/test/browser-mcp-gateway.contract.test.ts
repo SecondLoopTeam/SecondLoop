@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { Buffer } from 'node:buffer';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { McpClient, StreamableHttpTransport } from '@earendil-works/pi-mcp';
-import type { BrowserLoginCheckpoint } from '@secondloop/core';
+import type { BrowserCheckpoint, SerializedBrowserState } from '@secondloop/core';
 import type { DockerEngine } from '../src/docker.js';
 import { createSelfhostBrowserProvider, type SelfhostBrowserProvider } from '../src/browser-provider.js';
 import {
@@ -34,6 +34,7 @@ let provider: SelfhostBrowserProvider | undefined;
 let server: Server | undefined;
 const testHost = 'host.docker.internal';
 let base = '';
+let port = 0;
 
 beforeAll(async () => {
   if (!available || engine === undefined) return;
@@ -44,7 +45,81 @@ beforeAll(async () => {
       res.end();
       return;
     }
+    if (url.pathname === '/to-local') {
+      res.writeHead(302, { Location: `http://localhost:${String(port)}/login` });
+      res.end();
+      return;
+    }
+    if (url.pathname === '/slow-asset') {
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'image/gif' });
+        res.end(Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'));
+      }, 400);
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (url.pathname === '/long') {
+      const items = Array.from({ length: 40 }, (_, index) => `<div class="item" style="height:60px">条目 ${index + 1}</div>`).join('');
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Long List</title></head><body>
+         <div id="list">${items}</div>
+         <button id="more">加载更多</button>
+         <script>document.getElementById('more').onclick=()=>{const list=document.getElementById('list');for(let i=0;i<10;i++){const div=document.createElement('div');div.className='item';div.style.height='60px';div.textContent='新条目 '+i;list.appendChild(div);}};</script>
+         </body></html>`,
+      );
+      return;
+    }
+    if (url.pathname === '/form') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Form Page</title></head><body>
+         <input id="username" placeholder="type here" />
+         <select id="color"><option value="red">红</option><option value="blue">蓝</option></select>
+         <button id="submit">Submit</button><div id="result">(none)</div>
+         <div id="hover-target" style="padding:4px">悬停菜单</div><div id="hover-menu" style="display:none">菜单内容</div>
+         <a id="open-new" href="/popup" target="_blank">打开新标签</a>
+         <iframe src="/frame" width="300" height="100"></iframe>
+         <script>
+           document.getElementById('submit').onclick=()=>{document.getElementById('result').textContent='SUBMITTED '+document.getElementById('username').value;};
+           document.getElementById('hover-target').addEventListener('mouseenter',()=>{document.getElementById('hover-menu').style.display='block';});
+         </script>
+         </body></html>`,
+      );
+      return;
+    }
+    if (url.pathname === '/popup') {
+      res.end('<!doctype html><html><head><meta charset="utf-8"><title>Popup Page</title></head><body><div>POPUP-CONTENT</div></body></html>');
+      return;
+    }
+    if (url.pathname === '/frame') {
+      res.end('<!doctype html><html><head><meta charset="utf-8"><title>Frame Page</title></head><body><div>IFRAME-CONTENT-MARKER</div></body></html>');
+      return;
+    }
+    if (url.pathname === '/slow') {
+      res.end('<!doctype html><html><head><meta charset="utf-8"><title>Slow Page</title></head><body><img src="/slow-asset" width="1" height="1" /><div>SLOW</div></body></html>');
+      return;
+    }
+    if (url.pathname === '/danger') {
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Danger Page</title></head><body>
+         <button id="pay">立即支付</button>
+         <button id="del">删除</button>
+         <button id="publish" role="button" aria-label="发布">发布</button>
+         <div id="danger-result">未执行</div>
+         <script>
+           document.getElementById('pay').onclick=()=>{document.getElementById('danger-result').textContent='已支付';};
+           document.getElementById('del').onclick=()=>{document.getElementById('danger-result').textContent='已删除';};
+           document.getElementById('publish').onclick=()=>{document.getElementById('danger-result').textContent='已发布';};
+         </script>
+         </body></html>`,
+      );
+      return;
+    }
+    if (url.pathname === '/wide') {
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Wide Page</title></head><body style="margin:0"><div style="width:2600px;height:1200px;background:#123456">WIDE</div></body></html>',
+      );
+      return;
+    }
     res.end(
       `<!doctype html><html><head><meta charset="utf-8"><title>MCP Test Site</title></head><body>
        <input id="username" placeholder="type here" />
@@ -55,7 +130,7 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => server?.listen(0, '0.0.0.0', resolve));
   const address = server.address();
-  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  port = typeof address === 'object' && address !== null ? address.port : 0;
   base = `http://${testHost}:${port}`;
   provider = createSelfhostBrowserProvider({
     docker: engine,
@@ -75,12 +150,14 @@ afterAll(async () => {
 
 interface GatewayHarness {
   gateway: BrowserMcpGateway;
-  checkpoints: BrowserLoginCheckpoint[];
+  checkpoints: BrowserCheckpoint[];
+  resolved: Array<{ checkpointId: string; kind: string; decision: string }>;
 }
 
 function makeGateway(opts: { humanLoginWaitMs?: number } = {}): GatewayHarness {
   if (provider === undefined) throw new Error('provider missing');
-  const checkpoints: BrowserLoginCheckpoint[] = [];
+  const checkpoints: BrowserCheckpoint[] = [];
+  const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
   const gateway = createBrowserMcpGateway({
     provider,
     signingSecret: ROOT_SECRET,
@@ -88,8 +165,11 @@ function makeGateway(opts: { humanLoginWaitMs?: number } = {}): GatewayHarness {
     onCheckpointWaiting: async (checkpoint) => {
       checkpoints.push(checkpoint);
     },
+    onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
+      resolved.push({ checkpointId, kind: checkpointKind, decision });
+    },
   });
-  return { gateway, checkpoints };
+  return { gateway, checkpoints, resolved };
 }
 
 async function connectClient(gateway: BrowserMcpGateway, token: string): Promise<McpClient> {
@@ -125,10 +205,32 @@ function issueToken(gateway: BrowserMcpGateway, overrides: Record<string, unknow
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Parse JPEG SOF dimensions from a base64/binary payload. */
+function jpegDimensions(buffer: Buffer): { width: number; height: number } {
+  let offset = 2;
+  while (offset + 9 < buffer.length) {
+    if (buffer[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = buffer[offset + 1];
+    if (marker === undefined) break;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return {
+        height: buffer.readUInt16BE(offset + 5),
+        width: buffer.readUInt16BE(offset + 7),
+      };
+    }
+    const length = buffer.readUInt16BE(offset + 2);
+    offset += 2 + length;
+  }
+  throw new Error('JPEG has no SOF marker');
+}
+
 describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + browser image' : reason})`, () => {
   if (reason !== '') console.warn(`browser MCP gateway skipped: ${reason}`);
 
-  it('exposes exactly the six controlled tools and runs goto/snapshot/fill/click/extract end-to-end', async () => {
+  it('exposes the full controlled tool set and runs goto/snapshot/fill/click/extract end-to-end', async () => {
     const { gateway } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway));
     try {
@@ -140,7 +242,18 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
           'browser_click',
           'browser_fill',
           'browser_extract',
+          'browser_scroll',
+          'browser_press_key',
+          'browser_wait',
+          'browser_back',
+          'browser_forward',
+          'browser_hover',
+          'browser_select',
+          'browser_tabs',
+          'browser_switch_tab',
+          'browser_screenshot',
           'request_human_login',
+          'request_sensitive_action',
         ].sort(),
       );
 
@@ -149,7 +262,13 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
       expect(JSON.parse(textOf(goto)).url).toContain('/login');
 
       const snapshot = await client.callTool('browser_snapshot', {});
-      expect(JSON.parse(textOf(snapshot)).elements.length).toBeGreaterThan(0);
+      const snapshotPayload = JSON.parse(textOf(snapshot)) as {
+        elements: unknown[];
+        axSummary?: string;
+      };
+      expect(snapshotPayload.elements.length).toBeGreaterThan(0);
+      expect(typeof snapshotPayload.axSummary).toBe('string');
+      expect(snapshotPayload.axSummary).toContain('Submit');
 
       const fill = await client.callTool('browser_fill', { selector: '#username', value: 'hello mcp' });
       expect(fill.isError ?? false).toBe(false);
@@ -208,15 +327,24 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     }
   });
 
-  it('request_human_login resumes in place when woken (path A)', async () => {
+  it('request_human_login resumes in place when woken (path A) and passes hint through', async () => {
     const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 60_000 });
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-login-a' }));
     try {
-      const pending = client.callTool('request_human_login', { reason: 'login wall' });
+      const pending = client.callTool('request_human_login', {
+        reason: 'login wall',
+        hint: '请扫码完成验证',
+      });
       // Wait for the checkpoint to be published, then resume it.
       const deadline = Date.now() + 20_000;
       while (checkpoints.length === 0 && Date.now() < deadline) await sleep(100);
       expect(checkpoints.length).toBeGreaterThan(0);
+      expect(checkpoints[0]).toMatchObject({
+        checkpointKind: 'browser_login',
+        reason: 'login wall',
+        hint: '请扫码完成验证',
+      });
+      expect(typeof checkpoints[0]!.checkpointId).toBe('string');
       const sessionId = checkpoints[0]!.browserSessionId;
       await sleep(150);
       expect(gateway.resumePendingLogin(sessionId, `${base}/after-login`)).toBe(true);
@@ -230,16 +358,624 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     }
   });
 
+  it('passes waitUntil through so networkidle waits for a slow subresource', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-waituntil' }));
+    try {
+      const startedDcl = Date.now();
+      const dcl = await client.callTool('browser_goto', {
+        url: `${base}/slow`,
+        waitUntil: 'domcontentloaded',
+      });
+      expect(dcl.isError ?? false).toBe(false);
+      const dclMs = Date.now() - startedDcl;
+
+      const startedIdle = Date.now();
+      const idle = await client.callTool('browser_goto', {
+        url: `${base}/slow?again=1`,
+        waitUntil: 'networkidle',
+      });
+      expect(idle.isError ?? false).toBe(false);
+      const idleMs = Date.now() - startedIdle;
+      // The slow image takes 400ms and networkidle adds a 500ms quiet window, so a dropped
+      // waitUntil would land far below this threshold.
+      expect(idleMs).toBeGreaterThanOrEqual(350);
+      expect(idleMs).toBeGreaterThan(dclMs);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('runs scroll, wait, hover, select, press_key, back/forward and reads iframe content', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-tools' }));
+    try {
+      const goto = await client.callTool('browser_goto', { url: `${base}/long` });
+      expect(goto.isError ?? false).toBe(false);
+
+      const scrolled = await client.callTool('browser_scroll', {
+        direction: 'bottom',
+        maxScrolls: 3,
+      });
+      expect(scrolled.isError ?? false).toBe(false);
+      const scrollPayload = JSON.parse(textOf(scrolled));
+      expect(scrollPayload.scrollY).toBeGreaterThan(0);
+      expect(scrollPayload.scrollHeight).toBeGreaterThan(scrollPayload.viewportHeight);
+
+      const waited = await client.callTool('browser_wait', {
+        mode: 'text',
+        value: '条目 1',
+        timeoutMs: 5_000,
+      });
+      expect(waited.isError ?? false).toBe(false);
+
+      const form = await client.callTool('browser_goto', { url: `${base}/form` });
+      expect(form.isError ?? false).toBe(false);
+
+      const hovered = await client.callTool('browser_hover', { selector: '#hover-target' });
+      expect(hovered.isError ?? false).toBe(false);
+
+      const selected = await client.callTool('browser_select', {
+        selector: '#color',
+        values: ['blue'],
+      });
+      expect(selected.isError ?? false).toBe(false);
+      expect(JSON.parse(textOf(selected)).selected).toEqual(['blue']);
+
+      const snapshot = await client.callTool('browser_snapshot', { mode: 'structured' });
+      expect(snapshot.isError ?? false).toBe(false);
+      const snapshotPayload = JSON.parse(textOf(snapshot));
+      expect(JSON.stringify(snapshotPayload)).toContain('IFRAME-CONTENT-MARKER');
+      expect(Array.isArray(snapshotPayload.tabs)).toBe(true);
+      expect(snapshotPayload.tabs.length).toBeGreaterThanOrEqual(1);
+
+      const fill = await client.callTool('browser_fill', {
+        selector: '#username',
+        value: 'hello keys',
+      });
+      expect(fill.isError ?? false).toBe(false);
+      const pressed = await client.callTool('browser_press_key', { key: 'Tab' });
+      expect(pressed.isError ?? false).toBe(false);
+
+      const back = await client.callTool('browser_back', {});
+      expect(back.isError ?? false).toBe(false);
+      expect(JSON.parse(textOf(back)).url).toContain('/long');
+      const forward = await client.callTool('browser_forward', {});
+      expect(forward.isError ?? false).toBe(false);
+      expect(JSON.parse(textOf(forward)).url).toContain('/form');
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 90_000);
+
+  it('reports a new tab from browser_click and switches to it', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-tabs' }));
+    try {
+      await client.callTool('browser_goto', { url: `${base}/form` });
+      const clicked = await client.callTool('browser_click', { selector: '#open-new' });
+      expect(clicked.isError ?? false).toBe(false);
+      const clickPayload = JSON.parse(textOf(clicked));
+      expect(clickPayload.newTab?.tabId).toBeTruthy();
+      expect(clickPayload.newTab?.url).toContain('/popup');
+      expect(clickPayload.notice).toContain('新标签页');
+
+      const tabs = await client.callTool('browser_tabs', {});
+      const tabPayload = JSON.parse(textOf(tabs)) as Array<{
+        tabId: string;
+        url: string;
+        active: boolean;
+      }>;
+      expect(tabPayload.length).toBeGreaterThanOrEqual(2);
+      const popup = tabPayload.find((tab) => tab.url.includes('/popup'));
+      expect(popup).toBeTruthy();
+      if (popup === undefined) throw new Error('popup tab missing');
+
+      const switched = await client.callTool('browser_switch_tab', { tabId: popup.tabId });
+      expect(switched.isError ?? false).toBe(false);
+      expect(JSON.parse(textOf(switched)).url).toContain('/popup');
+      const extracted = await client.callTool('browser_extract', { mode: 'text' });
+      expect(textOf(extracted)).toContain('POPUP-CONTENT');
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('returns a real JPEG image block for browser_screenshot', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-shot' }));
+    try {
+      await client.callTool('browser_goto', { url: `${base}/form` });
+      const shot = await client.callTool('browser_screenshot', {});
+      expect(shot.isError ?? false).toBe(false);
+      const content = (shot.content ?? []) as Array<{
+        type: string;
+        text?: string;
+        data?: string;
+        mimeType?: string;
+      }>;
+      expect(content.map((block) => block.type)).toEqual(['text', 'image']);
+      const meta = JSON.parse(content[0]?.text ?? '{}');
+      expect(meta.mimeType).toBe('image/jpeg');
+      expect(meta.url).toContain('/form');
+      expect(content[0]?.text ?? '').not.toContain(content[1]?.data ?? '###');
+      const image = content[1];
+      if (image === undefined) throw new Error('image block missing');
+      expect(image.mimeType).toBe('image/jpeg');
+      const bytes = Buffer.from(image.data ?? '', 'base64');
+      // JPEG magic bytes: FF D8 … FF D9
+      expect(bytes[0]).toBe(0xff);
+      expect(bytes[1]).toBe(0xd8);
+      expect(bytes.length).toBeGreaterThan(500);
+
+      // A full-page capture goes through the CDP clip+scale path and stays within 1280px.
+      const full = await client.callTool('browser_screenshot', { fullPage: true });
+      const fullContent = (full.content ?? []) as Array<{ type: string; text?: string; data?: string }>;
+      expect(fullContent.map((block) => block.type)).toEqual(['text', 'image']);
+      expect(JSON.parse(fullContent[0]?.text ?? '{}').fullPage).toBe(true);
+      expect(Buffer.from(fullContent[1]?.data ?? '', 'base64')[0]).toBe(0xff);
+
+      // `browser_snapshot includeScreenshot` returns the same [text, image] shape.
+      const snap = await client.callTool('browser_snapshot', { includeScreenshot: true });
+      const snapContent = (snap.content ?? []) as Array<{ type: string; text?: string; data?: string }>;
+      expect(snapContent.map((block) => block.type)).toEqual(['text', 'image']);
+      expect(snapContent[0]?.text ?? '').not.toContain('screenshotBase64');
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('pauses a keyword click for sensitive_action confirmation and approves in place', async () => {
+    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-sensitive' }));
+    try {
+      await client.callTool('browser_goto', { url: `${base}/danger` });
+      const pending = client.callTool('browser_click', { selector: '#publish' });
+      const deadline = Date.now() + 10_000;
+      while (checkpoints.length === 0 && Date.now() < deadline) await sleep(50);
+      expect(checkpoints[0]?.checkpointKind).toBe('sensitive_action');
+      const checkpoint = checkpoints[0];
+      if (checkpoint === undefined) throw new Error('sensitive checkpoint missing');
+      expect(checkpoint).toMatchObject({ elementSummary: expect.stringContaining('发布') });
+      expect(
+        gateway.resolveInterruption(checkpoint.browserSessionId, checkpoint.checkpointId, 'approve'),
+      ).toBe(true);
+      const result = await pending;
+      expect(result.isError ?? false).toBe(false);
+      const extracted = await client.callTool('browser_extract', { mode: 'text' });
+      expect(textOf(extracted)).toContain('已发布');
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('pauses a localhost navigation for local_network_access and continues in place after allow_once', async () => {
+    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const client = await connectClient(
+      gateway,
+      issueToken(gateway, { runId: 'run-local', allowedDomains: [] }),
+    );
+    try {
+      const pending = client.callTool('browser_goto', {
+        url: `http://localhost:${String(port)}/login`,
+      });
+      const deadline = Date.now() + 10_000;
+      while (checkpoints.length === 0 && Date.now() < deadline) await sleep(50);
+      const checkpoint = checkpoints[0];
+      expect(checkpoint?.checkpointKind).toBe('local_network_access');
+      if (checkpoint === undefined) throw new Error('local access checkpoint missing');
+      expect(checkpoint).toMatchObject({
+        origin: `http://localhost:${String(port)}`,
+        host: 'localhost',
+        port,
+        protocol: 'http:',
+      });
+      expect(
+        gateway.resolveInterruption(checkpoint.browserSessionId, checkpoint.checkpointId, 'allow_once'),
+      ).toBe(true);
+      const result = await pending;
+      expect(result.isError ?? false).toBe(false);
+      const payload = JSON.parse(textOf(result));
+      expect(payload.url).toBe(`http://localhost:${String(port)}/login`);
+
+      // A hard-blocked infrastructure port fails without ever producing a checkpoint.
+      const before = checkpoints.length;
+      const blocked = await client.callTool('browser_goto', {
+        url: 'http://localhost:9222/json/version',
+      });
+      expect(blocked.isError).toBe(true);
+      expect(checkpoints.length).toBe(before);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
   it('request_human_login suspends and releases when nobody logs in (path B)', async () => {
-    const { gateway } = makeGateway({ humanLoginWaitMs: 400 });
+    const { gateway, resolved } = makeGateway({ humanLoginWaitMs: 400 });
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-login-b' }));
     try {
       const result = await client.callTool('request_human_login', { reason: '2FA required' });
       const payload = JSON.parse(textOf(result));
       expect(payload.status).toBe('suspended_for_later');
+      expect(resolved).toEqual([]);
     } finally {
       await client.close().catch(() => undefined);
       await gateway.cleanup();
     }
   });
+
+  it('blocks Playwright-selector sensitive targets and never clicks them on cancel', async () => {
+    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const client = await connectClient(
+      gateway,
+      issueToken(gateway, { runId: 'run-sensitive-selectors' }),
+    );
+    try {
+      for (const selector of ['text=立即支付', 'button:has-text("删除")', 'role=button[name="发布"]']) {
+        await client.callTool('browser_goto', { url: `${base}/danger` });
+        const before = checkpoints.length;
+        const pending = client.callTool('browser_click', { selector });
+        const deadline = Date.now() + 10_000;
+        while (checkpoints.length === before && Date.now() < deadline) await sleep(50);
+        const checkpoint = checkpoints[before];
+        expect(checkpoint?.checkpointKind, selector).toBe('sensitive_action');
+        if (checkpoint === undefined) throw new Error(`checkpoint missing for ${selector}`);
+        expect(
+          gateway.resolveInterruption(
+            checkpoint.browserSessionId,
+            checkpoint.checkpointId,
+            'cancel',
+          ),
+        ).toBe(true);
+        const result = await pending;
+        expect(textOf(result), selector).toContain('denied');
+        const extracted = await client.callTool('browser_extract', { mode: 'text' });
+        expect(textOf(extracted), selector).toContain('未执行');
+      }
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 90_000);
+
+  it('keeps the session alive when a local_network_access wait times out', async () => {
+    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 300 });
+    const client = await connectClient(
+      gateway,
+      issueToken(gateway, { runId: 'run-local-timeout', allowedDomains: [] }),
+    );
+    try {
+      const result = await client.callTool('browser_goto', {
+        url: `http://localhost:${String(port)}/login`,
+      });
+      expect(result.isError).toBe(true);
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0]?.checkpointKind).toBe('local_network_access');
+      const sessionId = checkpoints[0]?.browserSessionId ?? '';
+      const session = await provider?.getSession(sessionId);
+      expect(session).not.toBeNull();
+      expect(session?.status).toBe('active');
+      expect(resolved).toEqual([
+        {
+          checkpointId: checkpoints[0]?.checkpointId,
+          kind: 'local_network_access',
+          decision: 'deny',
+        },
+      ]);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('keeps the session alive when a sensitive_action wait times out', async () => {
+    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 300 });
+    const client = await connectClient(
+      gateway,
+      issueToken(gateway, { runId: 'run-sensitive-timeout' }),
+    );
+    try {
+      await client.callTool('browser_goto', { url: `${base}/login` });
+      const result = await client.callTool('request_sensitive_action', {
+        reason: '准备删除',
+        action: '点击「删除」',
+      });
+      expect(textOf(result)).toContain('denied');
+      expect(checkpoints).toHaveLength(1);
+      const sessionId = checkpoints[0]?.browserSessionId ?? '';
+      const session = await provider?.getSession(sessionId);
+      expect(session).not.toBeNull();
+      expect(session?.status).toBe('active');
+      expect(resolved).toEqual([
+        { checkpointId: checkpoints[0]?.checkpointId, kind: 'sensitive_action', decision: 'cancel' },
+      ]);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('cleans up a pending local-access wait when the navigation times out', async () => {
+    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 60_000 });
+    const client = await connectClient(
+      gateway,
+      issueToken(gateway, { runId: 'run-redirect-abort', allowedDomains: [] }),
+    );
+    try {
+      const result = await client.callTool('browser_goto', {
+        url: `${base}/to-local`,
+        timeoutMs: 1_000,
+      });
+      expect(result.isError).toBe(true);
+      expect(checkpoints).toHaveLength(1);
+      const checkpoint = checkpoints[0];
+      expect(checkpoint?.checkpointKind).toBe('local_network_access');
+      if (checkpoint === undefined) throw new Error('local checkpoint missing');
+      expect(
+        gateway.resolveInterruption(
+          checkpoint.browserSessionId,
+          checkpoint.checkpointId,
+          'allow_once',
+        ),
+      ).toBe(false);
+      const session = await provider?.getSession(checkpoint.browserSessionId);
+      expect(session).not.toBeNull();
+      expect(resolved).toEqual([
+        { checkpointId: checkpoint.checkpointId, kind: 'local_network_access', decision: 'deny' },
+      ]);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('scales a wide fullPage screenshot down to the 1280px edge limit', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-wide' }));
+    try {
+      await client.callTool('browser_goto', { url: `${base}/wide` });
+      const result = await client.callTool('browser_screenshot', { fullPage: true });
+      expect(result.isError ?? false).toBe(false);
+      const image = (result.content ?? []).find((block) => block.type === 'image') as
+        | { data?: string; mimeType?: string }
+        | undefined;
+      expect(image?.mimeType).toBe('image/jpeg');
+      const dims = jpegDimensions(Buffer.from(image?.data ?? '', 'base64'));
+      expect(dims.width).toBeLessThanOrEqual(1280);
+      expect(dims.height).toBeLessThanOrEqual(1280);
+      expect(dims.width).toBeGreaterThan(1000);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 60_000);
+
+  it('filters exportState to the bound profile scope and to an explicit target site', async () => {
+    if (provider === undefined) throw new Error('provider missing');
+    const explicit = await provider.createSession({
+      workspaceId: 'ws-export',
+      ownerActorId: 'actor-export',
+      mode: 'automation',
+      allowedDomains: [testHost],
+      initialUrl: `${base}/login`,
+      maxDurationSec: 120,
+      idleTimeoutSec: 120,
+    });
+    try {
+      const context = await provider.contextFor(explicit.sessionId);
+      if (context === null) throw new Error('context missing');
+      await context.addCookies([
+        {
+          name: 'site_sid',
+          value: 'SITE',
+          domain: testHost,
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+        {
+          name: 'foreign_sid',
+          value: 'FOREIGN',
+          domain: 'other.example.com',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+      ]);
+      await provider.goto(explicit.sessionId, `${base}/login`);
+      const page = await provider.pageFor(explicit.sessionId);
+      if (page === null) throw new Error('page missing');
+      await page.evaluate(() => sessionStorage.setItem('site_ss', '1'));
+      const scoped = await provider.exportState(explicit.sessionId);
+      expect(scoped.storageState.cookies.map((cookie) => cookie['name'])).toEqual(['site_sid']);
+      expect(Object.keys(scoped.sessionStorageByOrigin)).toEqual([
+        `http://${testHost}:${String(port)}`,
+      ]);
+    } finally {
+      await provider.releaseSession(explicit.sessionId, 'export-test');
+    }
+
+    const anon = await provider.createSession({
+      workspaceId: 'ws-export',
+      ownerActorId: 'actor-export',
+      mode: 'automation',
+      allowedDomains: [],
+      initialUrl: `${base}/login`,
+      maxDurationSec: 120,
+      idleTimeoutSec: 120,
+    });
+    try {
+      const context = await provider.contextFor(anon.sessionId);
+      if (context === null) throw new Error('context missing');
+      await context.addCookies([
+        {
+          name: 'a_sid',
+          value: 'A',
+          domain: 'a.example.com',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+        {
+          name: 'b_sid',
+          value: 'B',
+          domain: 'b.other.org',
+          path: '/',
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: 'Lax',
+        },
+      ]);
+      const scoped = await provider.exportState(anon.sessionId, {
+        targetUrl: 'https://www.b.other.org/login',
+      });
+      expect(scoped.storageState.cookies.map((cookie) => cookie['name'])).toEqual(['b_sid']);
+    } finally {
+      await provider.releaseSession(anon.sessionId, 'export-test');
+    }
+  }, 60_000);
+
+  it('injects cookies, localStorage, sessionStorage and IndexedDB into a non-pristine session', async () => {
+    if (provider === undefined) throw new Error('provider missing');
+    const session = await provider.createSession({
+      workspaceId: 'ws-inject',
+      ownerActorId: 'actor-inject',
+      mode: 'automation',
+      allowedDomains: [testHost],
+      initialUrl: `${base}/long`,
+      maxDurationSec: 120,
+      idleTimeoutSec: 120,
+    });
+    try {
+      await provider.goto(session.sessionId, `${base}/long`);
+      const origin = new URL(base).origin;
+      const state: SerializedBrowserState = {
+        schemaVersion: 1,
+        storageState: {
+          cookies: [
+            {
+              name: 'injected_sid',
+              value: 'INJ-SID',
+              domain: testHost,
+              path: '/',
+              expires: -1,
+              httpOnly: false,
+              secure: false,
+              sameSite: 'Lax',
+            },
+            {
+              name: 'foreign_sid',
+              value: 'FOREIGN',
+              domain: 'evil.example.com',
+              path: '/',
+              expires: -1,
+              httpOnly: false,
+              secure: false,
+              sameSite: 'Lax',
+            },
+          ],
+          origins: [
+            {
+              origin,
+              localStorage: [{ name: 'inj_ls', value: 'LS-VAL' }],
+              indexedDB: [
+                {
+                  name: 'inj-db',
+                  version: 1,
+                  stores: [
+                    {
+                      name: 'tokens',
+                      autoIncrement: false,
+                      keyPath: 'k',
+                      indexes: [],
+                      records: [{ value: { k: 'token', v: 'IDB-VAL' } }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              origin: 'https://evil.example.com',
+              localStorage: [{ name: 'evil_ls', value: 'EVIL' }],
+              indexedDB: [],
+            },
+          ],
+        },
+        sessionStorageByOrigin: {
+          [origin]: { inj_ss: 'SS-VAL' },
+          'https://evil.example.com': { evil_ss: 'EVIL' },
+        },
+        capturedAt: new Date().toISOString(),
+      };
+      await provider.injectState(session.sessionId, state, { targetUrl: `${base}/form` });
+      await provider.goto(session.sessionId, `${base}/form`);
+      const context = await provider.contextFor(session.sessionId);
+      if (context === null) throw new Error('context missing');
+      const cookies = await context.cookies();
+      expect(cookies.map((cookie) => cookie.name)).toContain('injected_sid');
+      expect(cookies.map((cookie) => cookie.name)).not.toContain('foreign_sid');
+      const page = await provider.pageFor(session.sessionId);
+      if (page === null) throw new Error('page missing');
+      const observed = await page.evaluate(async () => {
+        interface IdbRequest {
+          onerror: (() => void) | null;
+          onsuccess: (() => void) | null;
+          error: unknown;
+          result: unknown;
+        }
+        interface IdbFactoryLike {
+          open(name: string): IdbRequest;
+        }
+        const idb = (globalThis as unknown as { indexedDB: IdbFactoryLike }).indexedDB;
+        const idbValue = await new Promise<string>((resolve, reject) => {
+          const request = idb.open('inj-db');
+          request.onerror = () => reject(request.error);
+          request.onsuccess = () => {
+            const db = request.result as {
+              close(): void;
+              transaction(name: string, mode: string): {
+                objectStore(name: string): { get(key: string): IdbRequest };
+              };
+            };
+            const tx = db.transaction('tokens', 'readonly');
+            const get = tx.objectStore('tokens').get('token');
+            get.onerror = () => reject(get.error);
+            get.onsuccess = () => {
+              db.close();
+              resolve(((get.result as { v?: string } | undefined)?.v ?? ''));
+            };
+          };
+        });
+        return {
+          ls: localStorage.getItem('inj_ls'),
+          ss: sessionStorage.getItem('inj_ss'),
+          evilLs: localStorage.getItem('evil_ls'),
+          evilSs: sessionStorage.getItem('evil_ss'),
+          idb: idbValue,
+        };
+      });
+      expect(observed).toEqual({
+        ls: 'LS-VAL',
+        ss: 'SS-VAL',
+        evilLs: null,
+        evilSs: null,
+        idb: 'IDB-VAL',
+      });
+    } finally {
+      await provider.releaseSession(session.sessionId, 'inject-test');
+    }
+  }, 90_000);
 });

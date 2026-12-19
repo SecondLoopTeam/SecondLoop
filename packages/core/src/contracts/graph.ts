@@ -243,6 +243,14 @@ export type CanvasStreamEventKind =
   | 'tool_end'
   | 'steering_applied'
   | 'checkpoint_waiting'
+  /**
+   * A previously published browser checkpoint was answered or abandoned.
+   *
+   * Payload convention: `{ checkpointId, checkpointKind, decision, nodeId?, attempt? }`
+   * (payload stays `Record<string, unknown>`; the server and canvas match on `checkpointId`
+   * to clear the waiting badge/card without waiting for the step's artifact).
+   */
+  | 'checkpoint_resolved'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'

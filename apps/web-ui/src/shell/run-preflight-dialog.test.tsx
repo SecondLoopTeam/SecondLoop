@@ -53,16 +53,16 @@ const mixedReport: PreflightReport = {
       '『生成封面图』需要生图模型，当前尚未配置',
       { kind: 'open-models', role: 'image' },
     ),
-    item(
-      'block:browser:1',
-      'block',
-      'browser',
-      '网站账号未登录',
-      '『小红书发布草稿』绑定的账号尚未登录',
-      { kind: 'open-accounts', profileKey: 'xhs' },
-    ),
   ],
   suggestions: [
+    item(
+      'suggest:browser:1',
+      'suggest',
+      'browser',
+      '网站会话需重新登录',
+      '『小红书发布草稿』绑定的网站会话尚未登录，仍可直接运行，遇到登录页时会提示你人工登录',
+      { kind: 'open-accounts', profileKey: 'xhs' },
+    ),
     item(
       'suggest:skill:1',
       'suggest',
@@ -83,7 +83,7 @@ describe('RunPreflightDialog', () => {
     expect(markup).toContain('aria-modal="true"');
     expect(markup).toContain('aria-labelledby="run-preflight-title"');
     expect(markup).toContain('运行前检查');
-    expect(markup).toContain('发现 3 项阻断问题、1 项提醒，修复后即可顺畅运行');
+    expect(markup).toContain('发现 2 项阻断问题、2 项提醒，修复后即可顺畅运行');
     expect(markup).toContain('必须解决（阻断运行）');
     expect(markup).toContain('建议检查（不阻断）');
 
@@ -92,8 +92,8 @@ describe('RunPreflightDialog', () => {
       '『封面图』与『文案润色』内容格式不匹配',
       '生图渠道未配置',
       '『生成封面图』需要生图模型，当前尚未配置',
-      '网站账号未登录',
-      '『小红书发布草稿』绑定的账号尚未登录',
+      '网站会话需重新登录',
+      '『小红书发布草稿』绑定的网站会话尚未登录，仍可直接运行，遇到登录页时会提示你人工登录',
       '技能需要重新检查',
       '可用技能刚刚刷新，建议再检查一次',
       '画布定位',
@@ -155,5 +155,29 @@ describe('RunPreflightDialog', () => {
     for (const internal of ['block:', 'open-models', 'open-accounts', 'retry-skills', 'focus']) {
       expect(visible).not.toContain(internal);
     }
+  });
+});
+
+describe('browser account reminder is never a hard block', () => {
+  it('lets the operator ignore the unlogged site reminder and still run', () => {
+    const report: PreflightReport = {
+      blocks: [],
+      suggestions: [
+        item(
+          'suggest:browser:1',
+          'suggest',
+          'browser',
+          '网站会话需重新登录',
+          '步骤「网页调研」绑定的网站会话尚未登录，仍可直接运行',
+          { kind: 'open-accounts', profileKey: 'xhs' },
+        ),
+      ],
+      blockedEdgeIds: [],
+    };
+    const markup = render(report);
+    expect(markup).not.toContain('必须解决（阻断运行）');
+    expect(markup).toContain('建议检查（不阻断）');
+    expect(markup).toContain('忽略提醒，仍然运行');
+    expect(markup).not.toContain('我知道了，先去处理');
   });
 });

@@ -9,7 +9,7 @@ import type {
 } from '@secondloop/core';
 import { entryArtifactIds } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { deriveStatusFromEvents } from './run-status.js';
+import { checkpointResolvedByEvents, deriveStatusFromEvents } from './run-status.js';
 
 /**
  * Run history: one workflow's runs, newest first, as a page.
@@ -120,13 +120,34 @@ export async function listRunHistory(
       const decided = await deps.db.select().from(approvals).where(eq(approvals.runId, row.id));
 
       // A checkpoint is pending when it was announced and never answered, keyed by attempt
-      // so a rejection's re-open is counted separately from the one it replaced.
-      const waiting = new Set(
-        events
-          .filter((event) => event.kind === 'checkpoint_waiting')
-          .map((event) => `${event.nodeId}#${event.attempt}`),
-      );
+      // so a rejection's re-open is counted separately from the one it replaced. Keep the
+      // latest wait's seq/identity so a `checkpoint_resolved` event can clear the wait it
+      // actually answered (and a later new wait stays pending).
+      const waiting = new Map<
+        string,
+        { nodeId: string; attempt: number; seq: number; checkpointId?: string; checkpointKind?: string }
+      >();
+      for (const event of events) {
+        if (event.kind !== 'checkpoint_waiting') continue;
+        const payload = event.payload ?? {};
+        const checkpointId =
+          typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined;
+        const checkpointKind =
+          typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined;
+        waiting.set(`${event.nodeId}#${event.attempt}`, {
+          nodeId: event.nodeId,
+          attempt: event.attempt,
+          seq: event.seq,
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          ...(checkpointKind === undefined ? {} : { checkpointKind }),
+        });
+      }
       for (const entry of decided) waiting.delete(`${entry.nodeId}#${entry.attempt}`);
+      // An in-place answer is a `checkpoint_resolved` event, not an approval row: drop those
+      // waits too, or a finished run keeps a stale history badge.
+      for (const [key, mark] of [...waiting]) {
+        if (checkpointResolvedByEvents(events, mark)) waiting.delete(key);
+      }
 
       // The ordinal is the run's real position in the whole workflow, computed against the
       // stored microseconds in SQL. It deliberately ignores the status filter: the filter

@@ -590,6 +590,13 @@ describe('POST /workflows', () => {
     // The connection reached the model's prompt…
     expect(prompts[0]).toContain('douyin-test');
     expect(prompts[0]).toContain('抖音测试号');
+    // The prompt no longer forces binding: it defaults to no account and recommends browser-agent.
+    expect(prompts[0]).toContain('默认不绑账号');
+    expect(prompts[0]).toContain('pending_login');
+    expect(prompts[0]).toContain('Target URL 可选');
+    expect(prompts[0]).toContain('browser-agent');
+    expect(prompts[0]).toContain('web-researcher');
+    expect(prompts[0]).not.toContain('命中上述某个站点');
     // …and the bound profileKey survived into the saved draft.
     const step = savedDrafts[0]?.graph.nodes.find((node) => node.id === 'douyin-step');
     expect((step as { config?: { browserProfileKey?: string } } | undefined)?.config?.browserProfileKey).toBe(

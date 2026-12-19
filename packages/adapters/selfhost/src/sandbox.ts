@@ -136,7 +136,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             `attempt ${params.attempt}.`,
             'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
           ].join(' ');
-    return `${base}${correctionsBlock(params)}`;
+    return `${base}${configBlock(params)}${correctionsBlock(params)}`;
   }
 
   /**
@@ -150,6 +150,21 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
    * touching the container's own protocol. Same header and bullet shape as `executors.ts`'s
    * fast path so the two tiers read identically.
    */
+  /**
+   * Surface the step's effectiveConfig (targetUrl / objective / maxPages / scope / ...) in
+   * the job prompt so an agentic skill can act on it even when no targetUrl was supplied and
+   * the skill has no other way to learn the operator's objective. Absent config adds nothing,
+   * keeping older jobs byte-for-byte unchanged.
+   */
+  function configBlock(params: DispatchSkillJobParams): string {
+    const config = effectiveConfigOf(params);
+    const entries = Object.entries(config).filter(([, value]) => value !== undefined);
+    if (entries.length === 0) return '';
+    return `\n\nOperator config (effectiveConfig):\n${entries
+      .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+      .join('\n')}`;
+  }
+
   function correctionsBlock(params: DispatchSkillJobParams): string {
     const revisions = params.revisionInstructions;
     if (revisions === undefined || revisions.length === 0) return '';
@@ -503,20 +518,28 @@ async function prepareWorkspace(
   const skillDir = join(workspaceDir, 'skill');
   const inputDir = join(workspaceDir, 'input');
   const outputDir = join(workspaceDir, 'output');
+  const mcpOutputDir = join(workspaceDir, MCP_OUTPUT_DIR_NAME);
   await mkdir(skillDir, { recursive: true });
   await mkdir(inputDir, { recursive: true });
   await mkdir(outputDir, { recursive: true });
+  await mkdir(mcpOutputDir, { recursive: true });
   // The container runs as uid 10001 while the host user owns the directory. output/ is where
-  // the Skill writes and input/upstream/ is where the harness prefetches, so both are opened
-  // up rather than chown'd (which needs root).
+  // the Skill writes, input/upstream/ is where the harness prefetches and mcp-output/ is
+  // where oversized MCP text results are saved, so all are opened up rather than chown'd
+  // (which needs root).
   await chmod(outputDir, 0o777).catch(() => {});
   await chmod(inputDir, 0o777).catch(() => {});
+  await chmod(mcpOutputDir, 0o777).catch(() => {});
+
+  const effectiveConfig = effectiveConfigOf(params);
+  const blackboard = blackboardWithConfig(params.blackboardSnapshot, effectiveConfig);
 
   // A draft-private variant has no directory: its body is the skill. Writing it over the
   // copy is what makes copy-on-write reach the container while `skills/` stays untouched.
   if (params.skillMarkdown !== undefined) {
     await writeFile(join(skillDir, 'SKILL.md'), params.skillMarkdown, 'utf8');
-    await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
+    await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
+    await writeFile(join(inputDir, 'config.json'), JSON.stringify(effectiveConfig), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
     return;
@@ -544,9 +567,44 @@ async function prepareWorkspace(
   // the workspace is empty. The variant branch below has always written it; this path was
   // missing it, which made every skill materialised from `skills/<id>` fail on startup with
   // ENOENT — a public skill could never run, only a draft variant could.
-  await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(params.blackboardSnapshot), 'utf8');
+  await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
+  await writeFile(join(inputDir, 'config.json'), JSON.stringify(effectiveConfig), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
+}
+
+/** Name of the directory holding oversized MCP output inside the job workspace. */
+const MCP_OUTPUT_DIR_NAME = 'mcp-output';
+
+/**
+ * The step config carried on the dispatch payload. It is optional on the port contract so
+ * older callers (and the in-memory adapter) keep compiling; absent means `{}`.
+ */
+function effectiveConfigOf(params: DispatchSkillJobParams): Record<string, unknown> {
+  const raw = params.effectiveConfig;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const config: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value !== undefined) config[key] = value;
+  }
+  return config;
+}
+
+/**
+ * Fold effectiveConfig into the blackboard entries the skill reads, without mutating the
+ * frozen snapshot: a skill that only knows `/workspace/input/blackboard.json` still sees
+ * `targetUrl` / `objective` / `maxPages` / `scope`.
+ */
+function blackboardWithConfig(
+  snapshot: DispatchSkillJobParams['blackboardSnapshot'],
+  effectiveConfig: Record<string, unknown>,
+): DispatchSkillJobParams['blackboardSnapshot'] {
+  const keys = Object.keys(effectiveConfig);
+  if (keys.length === 0) return snapshot;
+  return {
+    ...snapshot,
+    entries: { ...snapshot.entries, ...effectiveConfig },
+  };
 }
 
 /**

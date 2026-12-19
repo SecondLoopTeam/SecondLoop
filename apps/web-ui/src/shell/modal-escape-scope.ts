@@ -46,3 +46,7 @@ export const LOGIN_CONFIRM_ESCAPE_SCOPE = 'browser-login-confirm';
  * mounted at a time (they are keyed off `reviewNodeId`), and the draft guard is per-modal.
  */
 export const REVIEW_MODAL_ESCAPE_SCOPE = 'review-modal';
+/** The local-network access grant dialog opened for a `local_network_access` checkpoint. */
+export const LOCAL_ACCESS_ESCAPE_SCOPE = 'local-access-dialog';
+/** The high-risk action confirmation dialog opened for a `sensitive_action` checkpoint. */
+export const SENSITIVE_ACTION_ESCAPE_SCOPE = 'sensitive-action-dialog';

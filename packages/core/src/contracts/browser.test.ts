@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   BROWSER_TOOL_NAMES,
+  classifyNavigationTarget,
   evaluateBrowserNavigation,
   isBlockedHostLikelyInternal,
   isBlockedIpv4Literal,
@@ -147,6 +148,151 @@ describe('hostname normalisation and allowlist matching', () => {
   });
 });
 
+describe('classifyNavigationTarget', () => {
+  it('classifies public http(s) hosts as public', () => {
+    expect(classifyNavigationTarget({ url: 'https://example.com/a' })).toBe('public');
+    expect(classifyNavigationTarget({ url: 'https://shop.example.com:8443/a' })).toBe('public');
+    expect(classifyNavigationTarget({ url: 'http://8.8.8.8/' })).toBe('public');
+  });
+
+  it('hard-blocks non-http(s) protocols and invalid URLs', () => {
+    for (const url of [
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'data:text/html,<h1>hi</h1>',
+      'chrome://settings',
+      'blob:https://example.com/x',
+      'about:blank',
+      'not a url',
+    ]) {
+      expect(classifyNavigationTarget({ url }), url).toBe('hard_block');
+    }
+  });
+
+  it('hard-blocks cloud metadata endpoints', () => {
+    for (const url of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://169.254.1.1/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://[::ffff:169.254.169.254]/',
+    ]) {
+      expect(classifyNavigationTarget({ url }), url).toBe('hard_block');
+    }
+  });
+
+  it('hard-blocks internal infrastructure hostnames', () => {
+    for (const host of ['host.docker.internal', 'gateway.docker.internal', 'app', 'postgres', 'inngest']) {
+      expect(classifyNavigationTarget({ url: `http://${host}:8080/` }), host).toBe('hard_block');
+    }
+  });
+
+  it('hard-blocks infrastructure ports only for targets that reach this host', () => {
+    const portBlacklist = [3000, 3099, 3080, 5174, 5432, 8288, 9222, 9223];
+    expect(
+      classifyNavigationTarget({ url: 'http://localhost:3099/api', portBlacklist }),
+    ).toBe('hard_block');
+    expect(
+      classifyNavigationTarget({ url: 'http://192.168.1.10:9222/json', portBlacklist }),
+    ).toBe('hard_block');
+    expect(
+      classifyNavigationTarget({ url: 'http://127.0.0.1:5432/', portBlacklist }),
+    ).toBe('hard_block');
+    // A local port outside the blacklist still classifies as local_private.
+    expect(classifyNavigationTarget({ url: 'http://localhost:3001/', portBlacklist })).toBe(
+      'local_private',
+    );
+  });
+
+  it('does not apply the port blacklist to public hosts on non-standard ports', () => {
+    const portBlacklist = [3000, 3099, 3080, 5174, 5432, 8288, 9222, 9223];
+    expect(
+      classifyNavigationTarget({ url: 'https://example.com:3000/app', portBlacklist }),
+    ).toBe('public');
+    expect(
+      classifyNavigationTarget({ url: 'http://8.8.8.8:9222/', portBlacklist }),
+    ).toBe('public');
+    expect(
+      classifyNavigationTarget({ url: 'https://example.com:5432/', portBlacklist, mode: 'cloud' }),
+    ).toBe('public');
+  });
+
+  it('treats the host non-loopback interface IPs as infrastructure for blacklisted ports and cloud mode', () => {
+    const hostInterfaceIps = ['203.0.113.10', '192.168.1.50'];
+    const portBlacklist = [3000, 3099, 5432, 9222];
+    // Public NIC IP + blacklisted port -> hard_block (not public).
+    expect(
+      classifyNavigationTarget({
+        url: 'http://203.0.113.10:3099/api',
+        portBlacklist,
+        hostInterfaceIps,
+      }),
+    ).toBe('hard_block');
+    // Private NIC IP + blacklisted port -> hard_block.
+    expect(
+      classifyNavigationTarget({
+        url: 'http://192.168.1.50:9222/json',
+        portBlacklist,
+        hostInterfaceIps,
+      }),
+    ).toBe('hard_block');
+    // Same interface IPs on a non-infrastructure port keep their normal classification.
+    expect(
+      classifyNavigationTarget({
+        url: 'http://203.0.113.10:8080/',
+        portBlacklist,
+        hostInterfaceIps,
+      }),
+    ).toBe('public');
+    expect(
+      classifyNavigationTarget({
+        url: 'http://192.168.1.50:8080/',
+        portBlacklist,
+        hostInterfaceIps,
+      }),
+    ).toBe('local_private');
+    // Cloud mode hard-blocks the host interface IPs regardless of port.
+    expect(
+      classifyNavigationTarget({
+        url: 'http://203.0.113.10:8080/',
+        hostInterfaceIps,
+        mode: 'cloud',
+      }),
+    ).toBe('hard_block');
+  });
+
+  it('classifies loopback, private, local and single-label hosts as local_private', () => {
+    for (const url of [
+      'http://localhost:3000/',
+      'http://127.0.0.1:8080/',
+      'http://[::1]:3000/',
+      'http://192.168.1.10:8080/',
+      'http://10.0.0.5/',
+      'http://172.16.0.1/',
+      'http://printer.local/',
+      'http://app.localhost/',
+      'http://redis:6379/',
+    ]) {
+      expect(classifyNavigationTarget({ url }), url).toBe('local_private');
+    }
+  });
+
+  it('promotes every local_private target to hard_block in cloud mode', () => {
+    for (const url of [
+      'http://localhost:3000/',
+      'http://127.0.0.1:8080/',
+      'http://192.168.1.10:8080/',
+      'http://printer.local/',
+      'http://redis:6379/',
+    ]) {
+      expect(classifyNavigationTarget({ url, mode: 'cloud' }), url).toBe('hard_block');
+    }
+    expect(classifyNavigationTarget({ url: 'https://example.com/', mode: 'cloud' })).toBe('public');
+    expect(
+      classifyNavigationTarget({ url: 'http://169.254.169.254/', mode: 'cloud' }),
+    ).toBe('hard_block');
+  });
+});
+
 describe('browser tool capability predicate', () => {
   it('is the single list both the control plane and the canvas use', () => {
     expect([...BROWSER_TOOL_NAMES]).toEqual([
@@ -156,8 +302,21 @@ describe('browser tool capability predicate', () => {
       'browser_fill',
       'browser_extract',
       'request_human_login',
+      'browser_scroll',
+      'browser_press_key',
+      'browser_wait',
+      'browser_back',
+      'browser_forward',
+      'browser_hover',
+      'browser_select',
+      'browser_tabs',
+      'browser_switch_tab',
+      'browser_screenshot',
+      'request_sensitive_action',
     ]);
+    expect(BROWSER_TOOL_NAMES).toHaveLength(17);
     expect(skillDeclaresBrowserTools(['browser_goto'])).toBe(true);
+    expect(skillDeclaresBrowserTools(['browser_screenshot'])).toBe(true);
     expect(skillDeclaresBrowserTools(['mcp__browser__goto'])).toBe(true);
     expect(skillDeclaresBrowserTools(['read_file', 'write_file'])).toBe(false);
   });

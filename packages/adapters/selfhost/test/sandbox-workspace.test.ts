@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -154,6 +154,78 @@ describe('dispatchSkillJob workspace layout', () => {
     const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
     const promptFile = await readFile(join(workspaceDir, 'prompt.txt'), 'utf8');
     expect(promptFile).toContain('- 把标题写得更口语化');
+  });
+
+  it('carries effectiveConfig into prompt.txt, blackboard.json, input/config.json and mcp-output', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    const params: Parameters<SelfhostSandbox['dispatchSkillJob']>[0] = {
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://web-researcher',
+      skillMarkdown: '---\nname: web-researcher\ndescription: demo\n---\n',
+      upstream: [],
+      blackboardSnapshot: {
+        version: 1,
+        contentHash: 'hash',
+        entries: { tone: 'warm' },
+        assetUris: {},
+      },
+      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      effectiveConfig: {
+        objective: '对比三款咖啡机的价格',
+        maxPages: 4,
+        scope: ['example.com'],
+      },
+    };
+
+    await sandbox.dispatchSkillJob(params);
+
+    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).toContain('Operator config (effectiveConfig):');
+    expect(prompt).toContain('- objective: 对比三款咖啡机的价格');
+    expect(prompt).toContain('- maxPages: 4');
+    expect(prompt).toContain('- scope: ["example.com"]');
+
+    const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+    expect(await readFile(join(workspaceDir, 'prompt.txt'), 'utf8')).toBe(prompt);
+
+    // The skill can read the same config from the blackboard entries and the input file.
+    const blackboard = JSON.parse(
+      await readFile(join(workspaceDir, 'input', 'blackboard.json'), 'utf8'),
+    ) as { entries: Record<string, unknown> };
+    expect(blackboard.entries).toEqual({
+      tone: 'warm',
+      objective: '对比三款咖啡机的价格',
+      maxPages: 4,
+      scope: ['example.com'],
+    });
+    const config = JSON.parse(
+      await readFile(join(workspaceDir, 'input', 'config.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(config).toEqual({
+      objective: '对比三款咖啡机的价格',
+      maxPages: 4,
+      scope: ['example.com'],
+    });
+
+    // Oversized MCP output is saved here by the harness; it must exist and be writable.
+    const mcpOutput = await stat(join(workspaceDir, 'mcp-output'));
+    expect(mcpOutput.isDirectory()).toBe(true);
   });
 
   it('leaves the job prompt free of a corrections section when there are no notes', async () => {

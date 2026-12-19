@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { networkInterfaces } from 'node:os';
 import {
   chromium,
   type Browser,
@@ -11,8 +12,11 @@ import type {
   BrowserActionResult,
   BrowserExtractParams,
   BrowserLiveViewTicket,
+  BrowserLocalNetworkMode,
+  BrowserNewTabInfo,
   BrowserPageSnapshot,
   BrowserProviderPort,
+  BrowserScreenshotMetadata,
   BrowserSessionHandle,
   BrowserSessionStatus,
   CreateBrowserSessionParams,
@@ -20,15 +24,22 @@ import type {
   SerializedBrowserState,
 } from '@secondloop/core';
 import {
+  BROWSER_SCREENSHOT_MIME,
   isBlockedHostLikelyInternal,
   matchesAllowedDomain,
   normalizeHostname,
-  type BrowserNavigationDecision,
+  registrableDomain,
 } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
 import { browserSessions } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 import type { DockerEngine } from './docker.js';
+import {
+  classifyBrowserTarget,
+  createLocalAccessController,
+  type LocalAccessDecision,
+  type LocalAccessRequest,
+} from './browser-local-access.js';
 import {
   createLiveViewTicketAuthority,
   type LiveViewTicketAuthority,
@@ -52,9 +63,128 @@ import {
  * `storageState({ indexedDB: true })` (cookies incl. HttpOnly + localStorage + IndexedDB
  * with any custom keyPath) plus a per-origin `sessionStorage` map reinjected through an init
  * script — the exact combination the PoC measured at 4/4.
+ *
+ * Issue #20 generalises the runtime beyond the original six actions: multiple tabs per
+ * session, a wider action set (scroll / key press / wait / history / hover / select /
+ * screenshot), an enriched snapshot, on-demand local-network access (with an in-container
+ * loopback TCP relay so `localhost` keeps its Origin/Host/TLS) and a fail-closed hard block
+ * for cloud metadata, internal service names and SecondLoop's own infrastructure ports.
  */
 
 const BROWSER_ROLE_LABEL = 'secondloop.role=browser-session';
+
+/** Host-side infrastructure ports that must never be reachable through the browser. */
+const DEFAULT_BLOCKED_LOCAL_PORTS: readonly number[] = [
+  3000, // control plane API default
+  3080, // compose app
+  3099, // dev API
+  5174, // Vite dev web
+  5432, // Postgres default
+  55432, // dev Postgres
+  8288, // Inngest default
+  9222, // Chromium CDP inside the container
+  9223, // CDP forwarder inside the container
+];
+
+export type BrowserWaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+
+export interface BrowserTabInfo {
+  tabId: string;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
+export interface BrowserSnapshotElement {
+  ref: string;
+  role: string;
+  name: string;
+  tag: string;
+  inputType?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+}
+
+export interface BrowserSnapshotFrame {
+  path: string;
+  url: string;
+  title: string;
+  text: string;
+}
+
+export interface BrowserSnapshotCard {
+  title: string;
+  text: string;
+  href?: string;
+}
+
+export interface SelfhostBrowserSnapshot extends BrowserPageSnapshot {
+  elements: BrowserSnapshotElement[];
+  /** Visible text budget the snapshot was capped to. */
+  visibleText?: string;
+  /** Summary of every tab in the session, so the agent can see popups/tabs it opened. */
+  tabs?: BrowserTabInfo[];
+  /** Visible iframe content (same- and cross-origin via Playwright frames), depth ≤ 2. */
+  frames?: BrowserSnapshotFrame[];
+  /** Optional structured card list (mode: 'structured'). */
+  cards?: BrowserSnapshotCard[];
+  /** Bounded summary of the CDP accessibility tree (DOM extraction stays the fallback). */
+  axSummary?: string;
+  truncated?: boolean;
+}
+
+export interface BrowserScrollOptions {
+  direction: 'down' | 'up' | 'top' | 'bottom';
+  /** Pixels for down/up; defaults to one viewport height. */
+  amount?: number;
+  /** Optional CSS selector of a scrollable container. */
+  selector?: string;
+  /** For `bottom`: how many successive scrolls to try for infinite lists. */
+  maxScrolls?: number;
+}
+
+export interface BrowserScrollResult {
+  url: string;
+  title: string;
+  scrollY: number;
+  scrollHeight: number;
+  viewportHeight: number;
+}
+
+export interface BrowserWaitOptions {
+  mode: 'selector' | 'text' | 'networkidle' | 'timeout';
+  value?: string;
+  timeoutMs?: number;
+}
+
+export interface BrowserWaitResult {
+  url: string;
+  title: string;
+  ok: boolean;
+  waitedMs: number;
+}
+
+export interface BrowserScreenshotOptions {
+  fullPage?: boolean;
+  scale?: number;
+  clip?: { x: number; y: number; width: number; height: number };
+}
+
+export interface BrowserScreenshotResult {
+  metadata: BrowserScreenshotMetadata;
+  base64: string;
+}
+
+export interface BrowserSelectResult extends BrowserActionResult {
+  selected: string[];
+}
+
+export interface BrowserTargetDescription {
+  summary: string;
+  text: string;
+  tag: string;
+}
 
 export interface SelfhostBrowserProviderOptions {
   docker: DockerEngine;
@@ -88,20 +218,68 @@ export interface SelfhostBrowserProviderOptions {
   resolveHost?: (host: string) => Promise<Array<{ address: string; family: number }>>;
   /** Optional persistence of session rows to `browser_sessions`. */
   db?: RepositoryDb;
+  /**
+   * Local/private network policy mode. `selfhost` (default) allows operator-granted local
+   * origins; `cloud` hard-blocks every loopback/private/LAN target without a prompt.
+   */
+  localNetworkMode?: BrowserLocalNetworkMode;
+  /** Extra host-side infrastructure ports hard-blocked for local/private targets. */
+  blockedLocalPorts?: readonly number[];
+  /**
+   * Non-loopback host interface addresses (from `os.networkInterfaces()`). The server passes
+   * them so infrastructure ports bound on a public NIC IP are still hard-blocked; defaults to
+   * this process's own non-internal interface addresses.
+   */
+  hostInterfaceIps?: readonly string[];
+  /**
+   * Ask the operator whether a local/private origin may be reached. The MCP gateway injects
+   * its unified interruption channel here. Absent means deny (fail closed).
+   */
+  requestLocalAccess?: (request: LocalAccessRequest) => Promise<LocalAccessDecision>;
+  /** Persist an "allow and remember" grant (server wires LocalAccessGrantStorePort here). */
+  rememberLocalAccess?: (params: {
+    workspaceId: string;
+    ownerActorId: string;
+    origin: string;
+  }) => Promise<void> | void;
+  /** Look up a persisted local-access grant. */
+  hasLocalAccessGrant?: (params: {
+    workspaceId: string;
+    ownerActorId: string;
+    origin: string;
+  }) => Promise<boolean> | boolean;
 }
 
 interface SessionRecord {
   handle: BrowserSessionHandle;
   containerId: string;
   hostPort: number;
+  /** Per-session CDP token, also required by the in-container local-relay endpoint. */
+  cdpToken: string;
   browser: Browser;
   context: BrowserContext;
+  /** The active page (kept in sync with `activeTabId`). */
   page: Page;
+  pages: Map<string, Page>;
+  activeTabId: string;
+  tabCounter: number;
   createdAtMs: number;
   lastActivityMs: number;
   maxDurationMs: number;
   idleTimeoutMs: number;
   closing: boolean;
+  runContext?: CreateBrowserSessionParams['runContext'];
+  /** The profile/start URL the session was opened for, when one was given. */
+  initialUrl?: string;
+  /** Loopback ports for which an in-container TCP relay is currently listening. */
+  relayPorts: Set<number>;
+  /** In-flight relay setups per loopback port, so concurrent requests share one POST. */
+  relayPromises: Map<number, Promise<void>>;
+  /** Abort controller for the navigation currently running (cancels dangling local prompts). */
+  navigationAbort?: AbortController;
+  /** Temporary same-origin bootstrap pages used to seed IndexedDB (never guarded/tabbed). */
+  bootstrapPages: WeakSet<Page>;
+  bootstrapInFlight: number;
 }
 
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
@@ -136,11 +314,238 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /** Remove containers with the browser-session label left behind by a prior crash. */
   reapOrphans(): Promise<number>;
   readonly maxConcurrency: number;
+
+  /** Inject the gateway's unified local-access handler (replaces any configured callback). */
+  setLocalAccessHandler(
+    handler: ((request: LocalAccessRequest) => Promise<LocalAccessDecision>) | undefined,
+  ): void;
+
+  /** Navigate with a real `waitUntil` passthrough (kept off the base port signature). */
+  goto(
+    sessionId: string,
+    url: string,
+    timeoutMs?: number,
+    waitUntil?: BrowserWaitUntil,
+  ): Promise<BrowserActionResult>;
+  snapshot(
+    sessionId: string,
+    options?: { includeScreenshot?: boolean; mode?: 'text' | 'structured' },
+  ): Promise<SelfhostBrowserSnapshot>;
+  scroll(sessionId: string, options: BrowserScrollOptions): Promise<BrowserScrollResult>;
+  pressKey(sessionId: string, key: string, modifiers?: string[]): Promise<BrowserActionResult>;
+  waitFor(sessionId: string, options: BrowserWaitOptions): Promise<BrowserWaitResult>;
+  back(sessionId: string): Promise<BrowserActionResult>;
+  forward(sessionId: string): Promise<BrowserActionResult>;
+  hover(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+  ): Promise<BrowserActionResult>;
+  select(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    values: string[],
+  ): Promise<BrowserSelectResult>;
+  tabs(sessionId: string): Promise<BrowserTabInfo[]>;
+  switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
+  screenshot(
+    sessionId: string,
+    options?: BrowserScreenshotOptions,
+  ): Promise<BrowserScreenshotResult>;
+  describeTarget(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+  ): Promise<BrowserTargetDescription>;
+  currentUrl(sessionId: string): Promise<string>;
+  /**
+   * Export the session's 4/4 state scoped to one site.
+   *
+   * Never returns the whole context unconditionally: cookies, localStorage/IndexedDB origins
+   * and sessionStorage are filtered to the explicit profile scope (`allowedDomains`) or, for
+   * an anonymous/public-open session, the target/current page's registrable domain. A-site
+   * credentials can therefore never be persisted into `auto.<B>`.
+   */
+  exportState(sessionId: string, options?: ExportStateOptions): Promise<SerializedBrowserState>;
+  /**
+   * Import a resolved site session into a live session before its first navigation.
+   * Recreates the context with the filtered 4/4 state when the page is still pristine; on a
+   * non-pristine session (e.g. after a search engine) injects scoped cookies plus
+   * localStorage/sessionStorage init scripts and seeds IndexedDB via a temporary same-origin
+   * page, so all four channels are restored before the target page loads.
+   */
+  injectState(
+    sessionId: string,
+    state: SerializedBrowserState,
+    options?: { targetUrl?: string },
+  ): Promise<void>;
+}
+
+export interface ExportStateOptions {
+  /** Target site URL the state is being saved for (defaults to the active page URL). */
+  targetUrl?: string;
+  /** Explicit profile scope; when present only these domains are exported. */
+  allowedDomains?: readonly string[];
+}
+
+export interface BrowserStateScope {
+  allowedDomains?: readonly string[];
+  targetUrl?: string;
+  targetDomain?: string;
+}
+
+/**
+ * Filter a serialized browser state down to one site scope.
+ *
+ * Cookies match by their domain's registrable domain (or an explicit allowedDomains rule),
+ * `storageState.origins` (localStorage + IndexedDB) and `sessionStorageByOrigin` by the
+ * origin's hostname. Nothing outside the scope survives, so exporting or injecting state can
+ * never carry another site's credentials across.
+ */
+export function filterBrowserStateForScope(
+  state: SerializedBrowserState,
+  scope: BrowserStateScope,
+): SerializedBrowserState {
+  const allowedDomains = scope.allowedDomains ?? [];
+  const targetDomains = new Set<string>();
+  if (scope.targetDomain !== undefined && scope.targetDomain !== '') {
+    const rd = registrableDomain(scope.targetDomain);
+    if (rd !== null) targetDomains.add(rd);
+  }
+  if (scope.targetUrl !== undefined && scope.targetUrl !== '') {
+    try {
+      const rd = registrableDomain(new URL(scope.targetUrl).hostname);
+      if (rd !== null) targetDomains.add(rd);
+    } catch {
+      // unparsable target URL: contributes no domain
+    }
+  }
+  for (const entry of allowedDomains) {
+    const cleaned = entry.startsWith('*.') ? entry.slice(2) : entry;
+    const rd = registrableDomain(cleaned);
+    if (rd !== null) targetDomains.add(rd);
+  }
+  const inScope = (rawHost: string): boolean => {
+    const host = normalizeHostname(rawHost);
+    if (host === '') return false;
+    // An explicit profile/step scope is authoritative: a targetUrl never widens it.
+    if (allowedDomains.length > 0) return matchesAllowedDomain(host, allowedDomains);
+    const rd = registrableDomain(host);
+    return rd !== null && targetDomains.has(rd);
+  };
+
+  const cookies = (state.storageState.cookies ?? []).filter((cookie) => {
+    const domainRaw = typeof cookie['domain'] === 'string' ? cookie['domain'].replace(/^\.+/u, '') : '';
+    let host = normalizeHostname(domainRaw);
+    if (host === '' && typeof cookie['url'] === 'string') {
+      try {
+        host = normalizeHostname(new URL(cookie['url']).hostname);
+      } catch {
+        host = '';
+      }
+    }
+    return inScope(host);
+  });
+  const origins = (state.storageState.origins ?? []).filter((origin) => {
+    try {
+      return inScope(new URL(origin.origin).hostname);
+    } catch {
+      return false;
+    }
+  });
+  const sessionStorageByOrigin: Record<string, Record<string, string>> = {};
+  for (const [origin, items] of Object.entries(state.sessionStorageByOrigin ?? {})) {
+    try {
+      if (inScope(new URL(origin).hostname)) sessionStorageByOrigin[origin] = items;
+    } catch {
+      // drop unparsable origins
+    }
+  }
+  return {
+    schemaVersion: 1,
+    storageState: { cookies, origins },
+    sessionStorageByOrigin,
+    capturedAt: state.capturedAt,
+  };
+}
+
+/**
+ * Dotted IPv4 form of an IPv4-mapped IPv6 literal (`::ffff:169.254.169.254` or its hex pair
+ * `::ffff:a9fe:a9fe`), or `null` when the address is not an IPv4-mapped literal.
+ *
+ * `normalizeHostname` keeps the literal form, so this is the only place that has to understand
+ * the mapping. Both the dotted and the compressed-hex spellings must resolve to the same IPv4
+ * address, otherwise a mapped cloud-metadata address slips past the link-local check.
+ */
+function ipv4MappedDotted(host: string): string | null {
+  const match = /^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/u.exec(host);
+  if (match === null) return null;
+  const tail = match[1] ?? '';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(tail)) return tail;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(tail);
+  if (hex === null) return null;
+  const high = Number.parseInt(hex[1] ?? '0', 16);
+  const low = Number.parseInt(hex[2] ?? '0', 16);
+  return `${String(high >> 8)}.${String(high & 0xff)}.${String(low >> 8)}.${String(low & 0xff)}`;
+}
+
+/** Private, loopback, link-local, CGNAT or unspecified IPv4 space. */
+function isPrivateOrMetadataIpv4(address: string): boolean {
+  const parts = address.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return false;
+  }
+  const a = parts[0] ?? -1;
+  const b = parts[1] ?? -1;
+  if (a === 0) return true; // 0.0.0.0/8 "this network"
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local + cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  return false;
+}
+
+/**
+ * True when an address is cloud metadata / link-local (and, for IPv4-mapped IPv6 literals,
+ * any mapped private space). Used to refuse a `.local`/`.internal` host or IP literal before
+ * the operator is prompted, so a domain resolving to `169.254.169.254` — in dotted, compressed
+ * hex, or `::ffff:` mapped form — is hard-blocked instead of being grantable.
+ */
+export function isMetadataLinkLocal(address: string): boolean {
+  const host = normalizeHostname(address);
+  if (host === '') return false;
+  if (host === 'fd00:ec2::254') return true;
+  const mapped = ipv4MappedDotted(host);
+  if (mapped !== null) return isPrivateOrMetadataIpv4(mapped);
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/u.test(part))) {
+    // Plain IPv4 literals keep the narrow metadata-only rule so LAN/loopback literals remain
+    // grantable through the local-access flow rather than being mislabelled metadata.
+    return Number(parts[0]) === 169 && Number(parts[1]) === 254;
+  }
+  if (host.includes(':')) {
+    // Legacy IPv4-compatible forms (`::a9fe:a9fe`) that the strict mapped parser above rejects.
+    const match = /([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(host);
+    if (match !== null && (host.includes('::ffff:') || host.startsWith('::'))) {
+      const high = Number.parseInt(match[1] ?? '0', 16);
+      return ((high >> 8) & 0xff) === 169 && (high & 0xff) === 254;
+    }
+  }
+  return false;
+}
+
+function isIpLiteralHost(host: string): boolean {
+  const normalized = normalizeHostname(host);
+  if (normalized.includes(':')) return true;
+  const parts = normalized.split('.');
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/u.test(part));
 }
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function createSelfhostBrowserProvider(
   options: SelfhostBrowserProviderOptions,
@@ -170,6 +575,68 @@ export function createSelfhostBrowserProvider(
   const exemptions = new Set(
     (options.extraAllowedInternalHosts ?? []).map((host) => normalizeHostname(host)),
   );
+
+  const envBlockedPorts = (process.env.SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS ?? '')
+    .split(',')
+    .map((entry) => Number(entry.trim()))
+    .filter((entry) => Number.isInteger(entry) && entry > 0 && entry <= 65535);
+  const staticBlockedPorts = new Set<number>([
+    ...DEFAULT_BLOCKED_LOCAL_PORTS,
+    ...(options.blockedLocalPorts ?? []),
+    ...envBlockedPorts,
+  ]);
+  /** Infrastructure ports plus every live session's dynamic host CDP port. */
+  function blockedPorts(): number[] {
+    const ports = new Set<number>(staticBlockedPorts);
+    for (const record of sessions.values()) {
+      if (record.hostPort > 0) ports.add(record.hostPort);
+    }
+    return [...ports];
+  }
+
+  const defaultHostInterfaceIps: string[] = (() => {
+    const addresses: string[] = [];
+    try {
+      for (const entries of Object.values(networkInterfaces())) {
+        for (const entry of entries ?? []) {
+          if (entry.internal) continue;
+          const address = normalizeHostname(entry.address);
+          if (address !== '' && !addresses.includes(address)) addresses.push(address);
+        }
+      }
+    } catch {
+      // No interface table available: keep the list empty.
+    }
+    return addresses;
+  })();
+  const configuredHostInterfaceIps =
+    options.hostInterfaceIps === undefined
+      ? defaultHostInterfaceIps
+      : options.hostInterfaceIps.map((entry) => normalizeHostname(entry)).filter((entry) => entry !== '');
+  function hostInterfaceIps(): readonly string[] {
+    return configuredHostInterfaceIps;
+  }
+
+  const localAccess = createLocalAccessController({
+    mode: options.localNetworkMode ?? 'selfhost',
+    blockedPorts,
+    hostInterfaceIps,
+    ...(options.requestLocalAccess === undefined
+      ? {}
+      : { requestAccess: options.requestLocalAccess }),
+    ...(options.rememberLocalAccess === undefined
+      ? {}
+      : {
+          rememberGrant: (workspaceId: string, ownerActorId: string, origin: string) =>
+            options.rememberLocalAccess?.({ workspaceId, ownerActorId, origin }),
+        }),
+    ...(options.hasLocalAccessGrant === undefined
+      ? {}
+      : {
+          hasGrant: (workspaceId: string, ownerActorId: string, origin: string) =>
+            options.hasLocalAccessGrant?.({ workspaceId, ownerActorId, origin }) ?? false,
+        }),
+  });
 
   // A dedicated user-defined network isolates the browser container from the Skill sandbox:
   // containers on different Docker networks cannot reach each other, so a Skill container can
@@ -221,40 +688,262 @@ export function createSelfhostBrowserProvider(
   }
 
   /**
+   * Domain-form local/private hosts (`.local`, `.internal`, `.home.arpa`, single-label names)
+   * are grantable, but must never be allowed to resolve to a cloud metadata address.
+   * `*.localhost` is browser-defined loopback and skips DNS; IP literals are checked directly.
+   */
+  async function localHostResolvesToMetadata(host: string): Promise<boolean> {
+    if (isExempt(host)) return false;
+    if (host === 'localhost' || host.endsWith('.localhost')) return false;
+    if (isIpLiteralHost(host)) return isMetadataLinkLocal(host);
+    let addresses: Array<{ address: string; family: number }>;
+    try {
+      addresses = await (options.resolveHost?.(host) ??
+        lookup(host, { all: true, verbatim: true }));
+    } catch {
+      return false;
+    }
+    return addresses.some((entry) => isMetadataLinkLocal(entry.address));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Local TCP relay (container loopback -> host.docker.internal)
+  // ---------------------------------------------------------------------------
+
+  async function relayRequest(
+    record: SessionRecord,
+    method: 'POST' | 'DELETE',
+    path: string,
+    body?: unknown,
+  ): Promise<{ status: number; payload: unknown }> {
+    const response = await fetch(`http://127.0.0.1:${record.hostPort}${path}`, {
+      method,
+      headers: {
+        'x-secondloop-cdp-token': record.cdpToken,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    const payload = (await response.json().catch(() => null)) as unknown;
+    return { status: response.status, payload };
+  }
+
+  async function ensureRelay(record: SessionRecord, port: number): Promise<void> {
+    if (record.relayPorts.has(port)) return;
+    const inFlight = record.relayPromises.get(port);
+    if (inFlight !== undefined) return inFlight;
+    const task = (async () => {
+      const { status, payload } = await relayRequest(record, 'POST', '/local-relay', {
+        listenPort: port,
+        targetHost: 'host.docker.internal',
+        targetPort: port,
+        blockedPorts: blockedPorts(),
+      });
+      if (status !== 200 && status !== 201) {
+        const detail =
+          payload !== null && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string'
+            ? (payload as { error: string }).error
+            : `HTTP ${status}`;
+        if (port < 1024) {
+          throw new Error(
+            `无法访问本机特权端口 ${port}：容器内以非特权用户运行，无法监听 1024 以下的端口；请改用 1024 以上端口或直接通过宿主机服务访问（${detail}）`,
+          );
+        }
+        throw new Error(`本机端口转发失败（${port}）：${detail}`);
+      }
+      record.relayPorts.add(port);
+    })().finally(() => {
+      record.relayPromises.delete(port);
+    });
+    record.relayPromises.set(port, task);
+    return task;
+  }
+
+  async function revokeRelays(record: SessionRecord): Promise<void> {
+    await Promise.allSettled([...record.relayPromises.values()]);
+    record.relayPromises.clear();
+    for (const port of [...record.relayPorts]) {
+      await relayRequest(record, 'DELETE', `/local-relay/${port}`).catch(() => undefined);
+    }
+    record.relayPorts.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Navigation gate
+  // ---------------------------------------------------------------------------
+
+  type ProviderNavigationDecision =
+    | {
+        allowed: true;
+        url: string;
+        host: string;
+        origin: string;
+        targetClass: 'public' | 'local_private';
+        needsRelay: boolean;
+        port: number;
+      }
+    | {
+        allowed: false;
+        reason:
+          | 'invalid_url'
+          | 'forbidden_protocol'
+          | 'blocked_host'
+          | 'domain_not_allowed'
+          | 'local_access_denied';
+        url: string;
+        message: string;
+      };
+
+  /**
    * The navigation gate, run before every goto and again on the landed URL.
    *
-   * Protocol first, then the lexical SSRF block (with test/deploy exemptions), then the
-   * resolved-IP block, then the operator allowlist. In `human_login` mode the allowlist is
-   * deliberately skipped: a real OAuth/SSO flow leaves the site's own domains (Google,
-   * GitHub, Okta), and the operator is the one driving. Protocol and SSRF still apply, so
-   * an SSO hop can never reach the metadata service or a container neighbour.
+   * Order: protocol -> local/private/hard-block policy (with operator grant) -> DNS-resolved
+   * internal-address check for public hosts -> explicit operator scope. Public HTTP(S) hosts
+   * are allowed freely unless the step configured an explicit domain scope
+   * (`allowedDomains.length > 0`); `human_login` no longer gets a special relaxation — the
+   * same public-open policy already lets an SSO hop leave the site's own domain.
    */
   async function decideNavigation(
+    record: SessionRecord,
     rawUrl: string,
-    allowedDomains: readonly string[],
-    mode: BrowserSessionHandle['mode'] = 'automation',
-  ): Promise<BrowserNavigationDecision> {
+    decisionOptions: { prompt?: boolean; signal?: AbortSignal } = {},
+  ): Promise<ProviderNavigationDecision> {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
     } catch {
-      return { allowed: false, reason: 'invalid_url', url: rawUrl };
+      return {
+        allowed: false,
+        reason: 'invalid_url',
+        url: rawUrl,
+        message: `无法解析网址：${rawUrl}`,
+      };
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { allowed: false, reason: 'forbidden_protocol', url: rawUrl };
+      return {
+        allowed: false,
+        reason: 'forbidden_protocol',
+        url: rawUrl,
+        message: `禁止访问该协议（仅允许 http/https）：${rawUrl}`,
+      };
     }
     const host = normalizeHostname(parsed.hostname);
-    if (isBlockedHostLikelyInternal(host) && !isExempt(host)) {
-      return { allowed: false, reason: 'blocked_host', url: rawUrl };
+    const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port);
+    const exempt = isExempt(host);
+
+    // Hard blocks (metadata, internal service names, infrastructure ports on internal or
+    // host-interface addresses) are decided before anything else and never reach the operator.
+    let preClass: 'hard_block' | 'local_private' | 'public' = 'public';
+    if (!exempt) {
+      preClass = classifyBrowserTarget({
+        url: rawUrl,
+        mode: localAccess.mode,
+        portBlacklist: blockedPorts(),
+        hostInterfaceIps: hostInterfaceIps(),
+      });
+      if (preClass === 'hard_block') {
+        return {
+          allowed: false,
+          reason: 'blocked_host',
+          url: rawUrl,
+          message: `禁止访问该地址：${rawUrl}（属于禁止访问的协议、云元数据、内部服务名或本机基础设施端口，不可放行）`,
+        };
+      }
+      if (preClass === 'public') {
+        // DNS rebinding check runs before the scope check, so a public name that resolves
+        // into a private range is always reported as blocked_host.
+        const resolved = await resolveAndCheckHost(host);
+        if (!resolved.ok) {
+          return {
+            allowed: false,
+            reason: 'blocked_host',
+            url: rawUrl,
+            message: `禁止访问该地址：${host}（解析到内网地址，${resolved.detail}）`,
+          };
+        }
+      } else if (await localHostResolvesToMetadata(host)) {
+        // A domain-form local/private host must never be grantable if it resolves to the
+        // cloud metadata range.
+        return {
+          allowed: false,
+          reason: 'blocked_host',
+          url: rawUrl,
+          message: `禁止访问该地址：${host}（解析到云元数据地址，安全策略硬阻断）`,
+        };
+      }
     }
-    const resolved = await resolveAndCheckHost(host);
-    if (!resolved.ok) {
-      return { allowed: false, reason: 'blocked_host', url: rawUrl };
+
+    // An explicit operator scope is enforced before any local-access prompt: asking the
+    // operator to grant an origin the step is not allowed to visit is pointless.
+    if (
+      record.handle.allowedDomains.length > 0 &&
+      !matchesAllowedDomain(host, record.handle.allowedDomains)
+    ) {
+      return {
+        allowed: false,
+        reason: 'domain_not_allowed',
+        url: rawUrl,
+        message: `该地址不在当前步骤允许访问的网站范围内：${host}`,
+      };
     }
-    if (mode !== 'human_login' && !matchesAllowedDomain(host, allowedDomains)) {
-      return { allowed: false, reason: 'domain_not_allowed', url: rawUrl };
+
+    if (!exempt && preClass === 'local_private') {
+      const access = await localAccess.ensureAccess({
+        sessionId: record.handle.sessionId,
+        workspaceId: record.handle.workspaceId,
+        ownerActorId: record.handle.ownerActorId,
+        url: rawUrl,
+        allowPrompt: decisionOptions.prompt !== false,
+        ...(record.runContext === undefined ? {} : { runContext: record.runContext }),
+        ...(decisionOptions.signal === undefined ? {} : { signal: decisionOptions.signal }),
+      });
+      if (!access.allowed) {
+        return {
+          allowed: false,
+          reason: access.reason === 'local_access_denied' ? 'local_access_denied' : 'blocked_host',
+          url: rawUrl,
+          message: access.message ?? `禁止访问该地址：${rawUrl}`,
+        };
+      }
+      if (access.needsRelay === true && access.port !== undefined) {
+        try {
+          await ensureRelay(record, access.port);
+        } catch (error) {
+          return {
+            allowed: false,
+            reason: 'local_access_denied',
+            url: rawUrl,
+            message: error instanceof Error ? error.message : `本机端口转发失败（${access.port}）`,
+          };
+        }
+      }
     }
-    return { allowed: true, url: rawUrl, host };
+    return {
+      allowed: true,
+      url: rawUrl,
+      host,
+      origin: parsed.origin,
+      targetClass: exempt || preClass === 'public' ? 'public' : 'local_private',
+      needsRelay: false,
+      port,
+    };
+  }
+
+  function navigationError(decision: Extract<ProviderNavigationDecision, { allowed: false }>): Error {
+    return new Error(`navigation rejected (${decision.reason}): ${decision.message}`);
+  }
+
+  function normalizeWaitUntil(value: unknown): BrowserWaitUntil | undefined {
+    if (
+      value === 'load' ||
+      value === 'domcontentloaded' ||
+      value === 'networkidle' ||
+      value === 'commit'
+    ) {
+      return value;
+    }
+    return undefined;
   }
 
   /**
@@ -268,52 +957,62 @@ export function createSelfhostBrowserProvider(
     record: SessionRecord,
     url: string,
     timeoutMs?: number,
+    waitUntil?: BrowserWaitUntil,
   ): Promise<BrowserActionResult> {
     touch(record);
-    const decision = await decideNavigation(url, record.handle.allowedDomains, record.handle.mode);
-    if (!decision.allowed) {
-      throw new Error(`navigation rejected (${decision.reason}): ${url}`);
-    }
-    const timeout = Math.max(1_000, Math.min(timeoutMs ?? 30_000, 60_000));
+    // A navigation that times out or fails while a redirect paused for a local-access grant
+    // must abort that prompt, so no dangling checkpoint survives the failed goto.
+    const controller = new AbortController();
+    record.navigationAbort = controller;
     try {
-      await record.page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-    } catch (error) {
-      // A refused navigation leaves Chromium on its own error document, which then races the
-      // next `goto`. Park the page on `about:blank` so the next tool call starts clean.
-      const landed = record.page.url();
-      if (!landed.startsWith('http://') && !landed.startsWith('https://')) {
-        await record.page.goto('about:blank').catch(() => undefined);
+      const decision = await decideNavigation(record, url, { signal: controller.signal });
+      if (!decision.allowed) throw navigationError(decision);
+      const timeout = Math.max(1_000, Math.min(timeoutMs ?? 30_000, 60_000));
+      try {
+        await record.page.goto(url, { waitUntil: waitUntil ?? 'domcontentloaded', timeout });
+      } catch (error) {
+        controller.abort();
+        // A refused navigation leaves Chromium on its own error document, which then races
+        // the next `goto`. Park the page on `about:blank` so the next tool call starts clean.
+        const landed = record.page.url();
+        if (!landed.startsWith('http://') && !landed.startsWith('https://')) {
+          await record.page.goto('about:blank').catch(() => undefined);
+        }
+        const raw = error instanceof Error ? error.message : String(error);
+        if (
+          /ERR_BLOCKED_BY_CLIENT|ERR_FAILED|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_CONNECTION_TIMED_OUT/u.test(
+            raw,
+          )
+        ) {
+          throw new Error(`无法访问该地址：${url}（连接被拒绝或目标不可达）`);
+        }
+        throw error;
       }
-      throw error;
+      const finalUrl = record.page.url();
+      const finalDecision = await decideNavigation(record, finalUrl, { prompt: false });
+      if (!finalDecision.allowed) {
+        await record.page.goto('about:blank').catch(() => undefined);
+        throw new Error(`navigation rejected (${finalDecision.reason}): ${finalDecision.message}`);
+      }
+      touch(record);
+      const title = await record.page.title().catch(() => '');
+      return { url: finalUrl, title };
+    } finally {
+      if (record.navigationAbort === controller) record.navigationAbort = undefined;
     }
-    const finalUrl = record.page.url();
-    const finalDecision = await decideNavigation(
-      finalUrl,
-      record.handle.allowedDomains,
-      record.handle.mode,
-    );
-    if (!finalDecision.allowed) {
-      await record.page.goto('about:blank').catch(() => undefined);
-      throw new Error(`navigation redirected off the allowlist to ${finalUrl} (${finalDecision.reason})`);
-    }
-    touch(record);
-    const title = await record.page.title().catch(() => '');
-    return { url: finalUrl, title };
   }
 
   /** After a click/fill/Enter, refuse to keep a page that landed somewhere forbidden. */
   async function assertStillAllowed(record: SessionRecord, action: string): Promise<void> {
     const currentUrl = record.page.url();
-    const decision = await decideNavigation(
-      currentUrl,
-      record.handle.allowedDomains,
-      record.handle.mode,
-    );
+    if (currentUrl === '' || currentUrl === 'about:blank') return;
+    if (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://')) return;
+    const decision = await decideNavigation(record, currentUrl, { prompt: false });
     if (decision.allowed) return;
     // Leaving the forbidden document rendered would keep its DOM readable to the Skill even
     // though the navigation was "rejected"; blank it before reporting the failure.
     await record.page.goto('about:blank').catch(() => undefined);
-    throw new Error(`${action} navigated off the allowlist to ${currentUrl} (${decision.reason})`);
+    throw new Error(`navigation rejected (${decision.reason}): ${action} 后页面落入禁止访问的地址：${decision.message}`);
   }
 
   function activeCount(): number {
@@ -330,6 +1029,53 @@ export function createSelfhostBrowserProvider(
 
   function touch(record: SessionRecord): void {
     record.lastActivityMs = Date.now();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tabs
+  // ---------------------------------------------------------------------------
+
+  function registerPage(record: SessionRecord, page: Page): string {
+    for (const [tabId, existing] of record.pages) {
+      if (existing === page) return tabId;
+    }
+    record.tabCounter += 1;
+    const tabId = `t${record.tabCounter}`;
+    record.pages.set(tabId, page);
+    page.once('close', () => {
+      if (record.pages.get(tabId) !== page) return;
+      record.pages.delete(tabId);
+      if (record.activeTabId === tabId) {
+        const next = [...record.pages.entries()].at(-1);
+        if (next !== undefined) {
+          record.activeTabId = next[0];
+          record.page = next[1];
+        }
+      }
+    });
+    return tabId;
+  }
+
+  function setActiveTab(record: SessionRecord, tabId: string): void {
+    const page = record.pages.get(tabId);
+    if (page === undefined) throw new Error(`标签页不存在：${tabId}`);
+    record.activeTabId = tabId;
+    record.page = page;
+  }
+
+  async function listTabs(record: SessionRecord): Promise<BrowserTabInfo[]> {
+    const tabs: BrowserTabInfo[] = [];
+    for (const [tabId, page] of record.pages) {
+      if (page.isClosed()) continue;
+      const title = await page.title().catch(() => '');
+      tabs.push({
+        tabId,
+        url: page.url(),
+        title,
+        active: tabId === record.activeTabId,
+      });
+    }
+    return tabs;
   }
 
   async function waitForCdp(hostPort: number, token: string, deadlineMs: number): Promise<string> {
@@ -360,7 +1106,7 @@ export function createSelfhostBrowserProvider(
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
       }
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await sleep(150);
     }
     throw new Error(`browser CDP did not become ready on 127.0.0.1:${hostPort}: ${lastError}`);
   }
@@ -373,14 +1119,8 @@ export function createSelfhostBrowserProvider(
    * before any post-hoc `page.url()` check could refuse it. `Fetch.enable` at the *Request*
    * stage pauses every request in the chain — including each redirect hop, which arrives with
    * `redirectedRequestId` set — before a byte leaves the container.
-   *
-   * `route.fetch({ maxRedirects: 0 })` is not an alternative: it issues the request from the
-   * Playwright driver process, which cannot resolve a name that only exists inside the
-   * container's network.
    */
   async function installRouteGuard(record: SessionRecord): Promise<void> {
-    const allowed = record.handle.allowedDomains;
-    const mode = record.handle.mode;
     const guarded = new Map<Page, CDPSession>();
 
     /** True when this request may be sent. */
@@ -399,18 +1139,60 @@ export function createSelfhostBrowserProvider(
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
       const host = normalizeHostname(parsed.hostname);
-      // Every request, not just navigations, is barred from internal/metadata hosts.
-      if (isBlockedHostLikelyInternal(host) && !isExempt(host)) return false;
-      // Resolved-IP check on every request: the lexical test above cannot see a public name
-      // that resolves into a private range.
-      const resolved = await resolveAndCheckHost(host);
-      if (!resolved.ok) return false;
-      // Only document navigations are additionally constrained to the allowlist, so a page's
-      // own CDN assets still load while a redirect off the allowlist is blocked. In
-      // `human_login` mode the operator drives a real SSO flow, so the allowlist is relaxed
-      // for documents while protocol + SSRF above stay enforced.
-      if (isDocument && mode !== 'human_login' && !matchesAllowedDomain(host, allowed)) {
+
+      if (isExempt(host)) {
+        if (
+          isDocument &&
+          record.handle.allowedDomains.length > 0 &&
+          !matchesAllowedDomain(host, record.handle.allowedDomains)
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      // Hard blocks and an explicit operator scope are decided before any local-access pause.
+      const preClass = classifyBrowserTarget({
+        url,
+        mode: localAccess.mode,
+        portBlacklist: blockedPorts(),
+        hostInterfaceIps: hostInterfaceIps(),
+      });
+      if (preClass === 'hard_block') return false;
+      if (preClass === 'public') {
+        // Resolved-IP check on every public request: the lexical test above cannot see a
+        // public name that resolves into a private range.
+        const resolved = await resolveAndCheckHost(host);
+        if (!resolved.ok) return false;
+      }
+      if (
+        isDocument &&
+        record.handle.allowedDomains.length > 0 &&
+        !matchesAllowedDomain(host, record.handle.allowedDomains)
+      ) {
         return false;
+      }
+      if (preClass === 'local_private') {
+        if (await localHostResolvesToMetadata(host)) return false;
+        const access = await localAccess.ensureAccess({
+          sessionId: record.handle.sessionId,
+          workspaceId: record.handle.workspaceId,
+          ownerActorId: record.handle.ownerActorId,
+          url,
+          // Only a top-level document navigation may pause for the operator; a cross-origin
+          // subresource to an ungranted local origin is simply refused.
+          allowPrompt: isDocument,
+          ...(record.runContext === undefined ? {} : { runContext: record.runContext }),
+          ...(record.navigationAbort === undefined ? {} : { signal: record.navigationAbort.signal }),
+        }).catch(() => ({ allowed: false as const }));
+        if (!access.allowed) return false;
+        if (access.needsRelay === true && access.port !== undefined) {
+          try {
+            await ensureRelay(record, access.port);
+          } catch {
+            return false;
+          }
+        }
       }
       return true;
     }
@@ -443,8 +1225,16 @@ export function createSelfhostBrowserProvider(
     }
 
     // Pop-ups (an OAuth tab, a `target="_blank"` link) get the same gate: a page nobody guarded
-    // is a page with no SSRF protection at all.
+    // is a page with no SSRF protection at all. They are also registered as tabs so
+    // `browser_tabs` / `browser_switch_tab` can reach them.
     record.context.on('page', (opened) => {
+      // Temporary same-origin bootstrap pages (IndexedDB seeding) are not tabs and must not
+      // get a raw CDP Fetch guard that would conflict with their Playwright route interception.
+      if (record.bootstrapInFlight > 0 || record.bootstrapPages.has(opened)) {
+        record.bootstrapPages.add(opened);
+        return;
+      }
+      registerPage(record, opened);
       void guardPage(opened);
     });
     for (const page of record.context.pages()) await guardPage(page);
@@ -500,6 +1290,7 @@ export function createSelfhostBrowserProvider(
     }
     record.closing = true;
     sessions.delete(sessionId);
+    localAccess.forgetSession(sessionId);
     // Notify before the (slower) container teardown so an open Live View WebSocket stops
     // streaming a page that is about to disappear.
     for (const listener of releaseListeners) {
@@ -510,6 +1301,9 @@ export function createSelfhostBrowserProvider(
       }
     }
     const task = (async () => {
+      // Withdraw every loopback relay before the browser goes away, so a released session
+      // cannot leave a host port reachable from a container nobody is watching.
+      await revokeRelays(record).catch(() => undefined);
       // Close the Playwright connection first so the CDP websocket drops before the container
       // is stopped; then stop the container (graceful) and remove it.
       await record.browser.close().catch(() => undefined);
@@ -538,6 +1332,228 @@ export function createSelfhostBrowserProvider(
     }
   }, reaperIntervalMs);
   reaper.unref?.();
+
+  async function buildContext(
+    browser: Browser,
+    viewport: { width: number; height: number },
+    initialState: SerializedBrowserState | undefined,
+    allowedDomains: readonly string[],
+  ): Promise<BrowserContext> {
+    const contextOptions: Parameters<Browser['newContext']>[0] = { viewport };
+    if (initialState !== undefined) {
+      // `SerializedBrowserState.storageState` is the same payload Playwright emits; the
+      // core type widens cookie fields to `Record<string, unknown>` on purpose (zero Node
+      // dependency), so re-narrow it here where the concrete Playwright shape is required.
+      contextOptions.storageState = initialState.storageState as unknown as typeof contextOptions.storageState;
+    }
+    const context = await browser.newContext(contextOptions);
+    // Only origins in scope are restored, and only into an empty slot. Writing the whole
+    // captured map on every same-origin document load used to overwrite whatever the app
+    // itself had already written into `sessionStorage` during the session.
+    const restorable: Record<string, Record<string, string>> = {};
+    for (const [origin, items] of Object.entries(initialState?.sessionStorageByOrigin ?? {})) {
+      let originUrl: URL;
+      try {
+        originUrl = new URL(origin);
+      } catch {
+        continue;
+      }
+      const host = normalizeHostname(originUrl.hostname);
+      // An empty allowlist means "public open" (no explicit scope), so nothing is filtered.
+      if (allowedDomains.length > 0 && !matchesAllowedDomain(host, allowedDomains)) continue;
+      restorable[origin] = items;
+    }
+    if (Object.keys(restorable).length > 0) {
+      await context.addInitScript((byOrigin: Record<string, Record<string, string>>) => {
+        try {
+          // `globalThis` keeps this callback free of DOM lib types (the control plane's
+          // tsconfig has no `DOM`), while it still runs in the page where these exist.
+          const g = globalThis as unknown as {
+            location: { origin: string };
+            sessionStorage: {
+              setItem(key: string, value: string): void;
+              getItem(key: string): string | null;
+            };
+          };
+          const items = byOrigin[g.location.origin];
+          if (items === undefined) return;
+          for (const [key, value] of Object.entries(items)) {
+            // `getItem === null` only: a key the page already set this session is newer
+            // than the snapshot and must win.
+            if (g.sessionStorage.getItem(key) === null) g.sessionStorage.setItem(key, value);
+          }
+        } catch {
+          // sessionStorage can be blocked on some pages; ignore rather than break the doc.
+        }
+      }, restorable);
+    }
+    return context;
+  }
+
+  /**
+   * Seed IndexedDB databases for one origin using a temporary same-origin page.
+   *
+   * The bootstrap page is created without the CDP Fetch guard or tab registration, and its
+   * navigation is answered locally by Playwright's route fulfilment, so the target site is
+   * never actually requested. Records are added with `add` (never `put`), keeping any slot the
+   * page already populated.
+   */
+  async function seedIndexedDb(
+    record: SessionRecord,
+    originUrl: string,
+    databases: unknown[],
+  ): Promise<void> {
+    record.bootstrapInFlight += 1;
+    let page: Page;
+    try {
+      page = await record.context.newPage();
+      record.bootstrapPages.add(page);
+    } finally {
+      record.bootstrapInFlight -= 1;
+    }
+    try {
+      await page.route('**/*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<!doctype html><html><body></body></html>',
+        }),
+      );
+      await page.goto(`${originUrl}/__secondloop_idb_bootstrap__`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 10_000,
+      });
+      await page.evaluate(async (dbs: unknown[]) => {
+        const idb = (globalThis as unknown as { indexedDB: any }).indexedDB;
+        if (idb === undefined) return;
+        const decode = (encoded: any): any => {
+          if (encoded === null || typeof encoded !== 'object') return undefined;
+          if ('v' in encoded) {
+            const v = encoded.v;
+            if (v === 'undefined') return undefined;
+            if (v === 'NaN') return Number.NaN;
+            if (v === 'Infinity') return Number.POSITIVE_INFINITY;
+            if (v === '-Infinity') return Number.NEGATIVE_INFINITY;
+            if (v === '-0') return -0;
+            if (v === 'null') return null;
+            return undefined;
+          }
+          if (typeof encoded.d === 'string') return new Date(encoded.d);
+          if (typeof encoded.n === 'string') {
+            try {
+              return BigInt(encoded.n);
+            } catch {
+              return undefined;
+            }
+          }
+          if (encoded.r !== null && typeof encoded.r === 'object') {
+            try {
+              return new RegExp(String(encoded.r.pattern ?? ''), String(encoded.r.flags ?? ''));
+            } catch {
+              return undefined;
+            }
+          }
+          if (typeof encoded.b === 'string') {
+            try {
+              const bin = atob(encoded.b);
+              const bytes = new Uint8Array(bin.length);
+              for (let index = 0; index < bin.length; index += 1) bytes[index] = bin.charCodeAt(index);
+              return bytes.buffer;
+            } catch {
+              return undefined;
+            }
+          }
+          return undefined;
+        };
+        for (const rawDb of dbs as any[]) {
+          if (
+            rawDb === null ||
+            typeof rawDb !== 'object' ||
+            typeof rawDb.name !== 'string' ||
+            rawDb.name === ''
+          ) {
+            continue;
+          }
+          const version = typeof rawDb.version === 'number' && rawDb.version > 0 ? rawDb.version : 1;
+          const stores: any[] = Array.isArray(rawDb.stores) ? rawDb.stores : [];
+          const openRequest = idb.open(rawDb.name, version);
+          openRequest.onupgradeneeded = () => {
+            const db = openRequest.result;
+            for (const store of stores) {
+              if (typeof store?.name !== 'string' || db.objectStoreNames.contains(store.name)) continue;
+              const options: Record<string, unknown> = { autoIncrement: store.autoIncrement === true };
+              if (store.keyPathArray !== undefined) options['keyPath'] = store.keyPathArray;
+              else if (store.keyPath !== undefined) options['keyPath'] = store.keyPath;
+              const objectStore = db.createObjectStore(store.name, options);
+              for (const index of Array.isArray(store.indexes) ? store.indexes : []) {
+                if (typeof index?.name !== 'string' || objectStore.indexNames.contains(index.name)) continue;
+                try {
+                  objectStore.createIndex(index.name, index.keyPathArray ?? index.keyPath, {
+                    unique: index.unique === true,
+                    multiEntry: index.multiEntry === true,
+                  });
+                } catch {
+                  // skip an index that cannot be recreated
+                }
+              }
+            }
+          };
+          const db = await new Promise<any>((resolve) => {
+            openRequest.onsuccess = () => resolve(openRequest.result);
+            openRequest.onerror = () => resolve(null);
+          });
+          if (db === null) continue;
+          try {
+            const storeNames = [...db.objectStoreNames];
+            if (storeNames.length === 0) continue;
+            const tx = db.transaction(storeNames, 'readwrite');
+            for (const store of stores) {
+              if (typeof store?.name !== 'string' || !db.objectStoreNames.contains(store.name)) continue;
+              const objectStore = tx.objectStore(store.name);
+              const inlineKey = objectStore.keyPath !== null;
+              for (const record of Array.isArray(store.records) ? store.records : []) {
+                let value = record?.value;
+                if (value === undefined && record?.valueEncoded !== undefined) {
+                  value = decode(record.valueEncoded);
+                }
+                if (value === undefined && record?.valueEncoded !== undefined) continue;
+                let key = record?.key;
+                if (key === undefined && record?.keyEncoded !== undefined) {
+                  key = decode(record.keyEncoded);
+                }
+                await new Promise<void>((resolve) => {
+                  try {
+                    const request =
+                      !inlineKey && key !== undefined
+                        ? objectStore.add(value, key)
+                        : objectStore.add(value);
+                    request.onsuccess = () => resolve();
+                    request.onerror = () => resolve();
+                  } catch {
+                    resolve();
+                  }
+                });
+              }
+            }
+            await new Promise<void>((resolve) => {
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => resolve();
+              tx.onabort = () => resolve();
+            });
+          } finally {
+            try {
+              db.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, databases);
+    } finally {
+      record.bootstrapPages.delete(page);
+      await page.close().catch(() => undefined);
+    }
+  }
 
   async function createSessionInternal(
     params: CreateBrowserSessionParams,
@@ -593,54 +1609,17 @@ export function createSelfhostBrowserProvider(
       }
 
       const viewport = params.viewport ?? { width: 1280, height: 800 };
-      const contextOptions: Parameters<Browser['newContext']>[0] = { viewport };
-      if (params.initialState !== undefined) {
-        // `SerializedBrowserState.storageState` is the same payload Playwright emits; the
-        // core type widens cookie fields to `Record<string, unknown>` on purpose (zero Node
-        // dependency), so re-narrow it here where the concrete Playwright shape is required.
-        contextOptions.storageState = params.initialState
-          .storageState as unknown as typeof contextOptions.storageState;
-      }
-      const context = await browser.newContext(contextOptions);
-      // Only origins the operator allowlisted are restored, and only into an empty slot.
-      // Writing the whole captured map on every same-origin document load used to overwrite
-      // whatever the app itself had already written into `sessionStorage` during the session.
-      const restorable: Record<string, Record<string, string>> = {};
-      for (const [origin, items] of Object.entries(params.initialState?.sessionStorageByOrigin ?? {})) {
-        let originUrl: URL;
-        try {
-          originUrl = new URL(origin);
-        } catch {
-          continue;
-        }
-        if (!matchesAllowedDomain(normalizeHostname(originUrl.hostname), params.allowedDomains)) continue;
-        restorable[origin] = items;
-      }
-      if (Object.keys(restorable).length > 0) {
-        await context.addInitScript((byOrigin: Record<string, Record<string, string>>) => {
-          try {
-            // `globalThis` keeps this callback free of DOM lib types (the control plane's
-            // tsconfig has no `DOM`), while it still runs in the page where these exist.
-            const g = globalThis as unknown as {
-              location: { origin: string };
-              sessionStorage: {
-                setItem(key: string, value: string): void;
-                getItem(key: string): string | null;
-              };
-            };
-            const items = byOrigin[g.location.origin];
-            if (items === undefined) return;
-            for (const [key, value] of Object.entries(items)) {
-              // `getItem === null` only: a key the page already set this session is newer
-              // than the snapshot and must win.
-              if (g.sessionStorage.getItem(key) === null) g.sessionStorage.setItem(key, value);
-            }
-          } catch {
-            // sessionStorage can be blocked on some pages; ignore rather than break the doc.
-          }
-        }, restorable);
-      }
-
+      // An explicit profile's state is filtered to its allowedDomains scope before it ever
+      // reaches a context; a public-open profile keeps its own state untouched.
+      const scopedInitialState =
+        params.initialState === undefined
+          ? undefined
+          : params.allowedDomains.length > 0
+            ? filterBrowserStateForScope(params.initialState, {
+                allowedDomains: params.allowedDomains,
+              })
+            : params.initialState;
+      const context = await buildContext(browser, viewport, scopedInitialState, params.allowedDomains);
       const page = await context.newPage();
       const handle: BrowserSessionHandle = {
         sessionId,
@@ -660,14 +1639,24 @@ export function createSelfhostBrowserProvider(
         handle,
         containerId,
         hostPort,
+        cdpToken,
         browser,
         context,
         page,
+        pages: new Map([['t1', page]]),
+        activeTabId: 't1',
+        tabCounter: 1,
         createdAtMs: now,
         lastActivityMs: now,
         maxDurationMs,
         idleTimeoutMs,
         closing: false,
+        ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
+        ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
+        relayPorts: new Set<number>(),
+        relayPromises: new Map<number, Promise<void>>(),
+        bootstrapPages: new WeakSet<Page>(),
+        bootstrapInFlight: 0,
       };
       await installRouteGuard(record);
       sessions.set(sessionId, record);
@@ -690,14 +1679,337 @@ export function createSelfhostBrowserProvider(
         const info = await options.docker.inspectRuntime(id).catch(() => null);
         const binding = info?.ports['9223/tcp']?.[0];
         if (binding !== undefined && binding.hostPort > 0) return binding.hostPort;
-        await new Promise((resolve) => setTimeout(resolve, 150));
+        await sleep(150);
       }
       throw new Error('browser container did not publish a CDP host port');
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Screenshot capture (JPEG q55–60, max edge ≤ 1280)
+  // ---------------------------------------------------------------------------
+
+  async function captureScreenshot(
+    record: SessionRecord,
+    screenshotOptions: BrowserScreenshotOptions = {},
+  ): Promise<BrowserScreenshotResult> {
+    const page = record.page;
+    const viewport = record.handle.viewport;
+    const url = page.url();
+    const title = await page.title().catch(() => '');
+    const scroll = await page
+      .evaluate(() => {
+        const g = globalThis as unknown as { scrollX?: number; scrollY?: number };
+        return { x: Number(g.scrollX ?? 0), y: Number(g.scrollY ?? 0) };
+      })
+      .catch(() => ({ x: 0, y: 0 }));
+
+    const maxEdge = 1280;
+    const fullPage = screenshotOptions.fullPage === true;
+    let base64 = '';
+    let captured = false;
+    try {
+      const client = await record.context.newCDPSession(page);
+      try {
+        const metrics = (await client.send('Page.getLayoutMetrics')) as unknown as {
+          cssContentSize?: { width?: number; height?: number };
+          contentSize?: { width?: number; height?: number };
+        };
+        const content = metrics.cssContentSize ?? metrics.contentSize ?? {
+          width: viewport.width,
+          height: viewport.height,
+        };
+        let width = fullPage ? Math.ceil(Number(content.width) || viewport.width) : viewport.width;
+        let height = fullPage
+          ? Math.ceil(Number(content.height) || viewport.height)
+          : viewport.height;
+        let x = 0;
+        let y = 0;
+        if (screenshotOptions.clip !== undefined) {
+          x = screenshotOptions.clip.x;
+          y = screenshotOptions.clip.y;
+          width = screenshotOptions.clip.width;
+          height = screenshotOptions.clip.height;
+        }
+        let scale = Math.min(1, maxEdge / Math.max(width, height, 1));
+        if (
+          typeof screenshotOptions.scale === 'number' &&
+          screenshotOptions.scale > 0 &&
+          screenshotOptions.scale < 1
+        ) {
+          scale = Math.min(scale, screenshotOptions.scale);
+        }
+        if (fullPage || screenshotOptions.clip !== undefined || screenshotOptions.scale !== undefined) {
+          const shot = (await client.send('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality: 58,
+            clip: { x, y, width, height, scale },
+            captureBeyondViewport: fullPage,
+          })) as { data?: string };
+          if (typeof shot.data === 'string' && shot.data !== '') {
+            base64 = shot.data;
+            captured = true;
+          }
+        }
+      } finally {
+        await client.detach().catch(() => undefined);
+      }
+    } catch {
+      // Fall back to Playwright's own screenshot below.
+    }
+    if (!captured) {
+      const buffer = await page
+        .screenshot({
+          type: 'jpeg',
+          quality: 58,
+          ...(fullPage ? { fullPage: true } : {}),
+        })
+        .catch(() => null);
+      if (buffer === null) throw new Error('无法截取页面截图');
+      base64 = Buffer.from(buffer).toString('base64');
+    }
+    const metadata: BrowserScreenshotMetadata = {
+      url,
+      title,
+      viewport: { ...viewport },
+      scroll,
+      fullPage,
+      mimeType: BROWSER_SCREENSHOT_MIME,
+    };
+    return { metadata, base64 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Snapshot
+  // ---------------------------------------------------------------------------
+
+  async function buildSnapshot(
+    record: SessionRecord,
+    snapshotOptions?: { includeScreenshot?: boolean; mode?: 'text' | 'structured' },
+  ): Promise<SelfhostBrowserSnapshot> {
+    touch(record);
+    const page = record.page;
+    const data = await page.evaluate(
+      (opts: { mode: string }) => {
+        const g = globalThis as unknown as {
+          document: any;
+          location: { href: string };
+          getComputedStyle(element: any): { visibility: string; display: string; opacity: string };
+        };
+        const doc = g.document;
+        // Clear refs from the previous snapshot so a stale ref never resolves to a new node.
+        for (const old of Array.from(doc.querySelectorAll('[data-sl-ref]') as any[])) {
+          old.removeAttribute('data-sl-ref');
+        }
+        const selector = [
+          'input',
+          'button',
+          'a',
+          'select',
+          'textarea',
+          'summary',
+          'label',
+          '[role]',
+          '[contenteditable="true"]',
+          '[onclick]',
+          '[tabindex]:not([tabindex="-1"])',
+          '[data-testid]',
+        ].join(',');
+        const raw = Array.from(doc.querySelectorAll(selector) as any[]);
+        const visible = raw
+          .filter((element: any) => {
+            if (element.tagName === 'INPUT' && element.type === 'hidden') return false;
+            const rect = element.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            const style = g.getComputedStyle(element);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+          })
+          .slice(0, 300);
+        visible.forEach((element: any, index: number) => {
+          element.setAttribute('data-sl-ref', `e${index + 1}`);
+        });
+        const elements = visible.map((element: any, index: number) => {
+          const tag = element.tagName.toLowerCase();
+          const role =
+            element.getAttribute('role') ??
+            (tag === 'a'
+              ? 'link'
+              : tag === 'button'
+                ? 'button'
+                : tag === 'input'
+                  ? element.type === 'checkbox'
+                    ? 'checkbox'
+                    : element.type === 'radio'
+                      ? 'radio'
+                      : 'textbox'
+                  : tag === 'select'
+                    ? 'combobox'
+                    : tag === 'textarea'
+                      ? 'textbox'
+                      : tag === 'summary'
+                        ? 'button'
+                        : tag === 'label'
+                          ? 'label'
+                          : tag);
+          // First *non-empty* candidate wins. `??` alone stopped at `innerText`, which is ''
+          // for every form control, so no input ever got a usable name and a Skill could not
+          // tell a username field from a search box.
+          const nameCandidates: unknown[] = [
+            element.getAttribute('aria-label'),
+            element.innerText,
+            element.getAttribute('placeholder'),
+            element.getAttribute('title'),
+            element.getAttribute('name'),
+            element.getAttribute('data-testid'),
+            // A password field's `value` is live credential material the operator may
+            // have typed into the Live View; the snapshot must never echo it to the Skill.
+            tag === 'input' && element.type === 'password' ? undefined : element.value,
+          ];
+          const name =
+            nameCandidates
+              .map((candidate) => (candidate === null || candidate === undefined ? '' : String(candidate).trim()))
+              .find((candidate) => candidate !== '')
+              ?.slice(0, 120) ?? '';
+          const out: Record<string, unknown> = { ref: `e${index + 1}`, role, name, tag };
+          if (tag === 'input') out['inputType'] = element.type;
+          if (
+            (tag === 'input' || tag === 'textarea' || tag === 'select') &&
+            element.type !== 'password'
+          ) {
+            out['value'] = String(element.value ?? '').slice(0, 120);
+          }
+          if (element.type === 'checkbox' || element.type === 'radio') out['checked'] = Boolean(element.checked);
+          if (element.disabled === true) out['disabled'] = true;
+          return out;
+        });
+        const bodyText = String(doc.body?.innerText ?? '').slice(0, 12_000);
+        let cards: Array<{ title: string; text: string; href?: string }> | undefined;
+        if (opts.mode === 'structured') {
+          const seen = new Set<string>();
+          const candidates = Array.from(
+            doc.querySelectorAll('article, li, [role="listitem"], [class*="card"], [class*="item"]') as any[],
+          );
+          const list: Array<{ title: string; text: string; href?: string }> = [];
+          for (const node of candidates) {
+            if (list.length >= 30) break;
+            const text = String(node.innerText ?? '').trim();
+            if (text.length < 8 || text.length > 1200) continue;
+            if (seen.has(text)) continue;
+            seen.add(text);
+            const link = node.querySelector('a[href]');
+            const heading = node.querySelector('h1, h2, h3, h4, [class*="title"], [class*="name"]');
+            const title = String(heading?.innerText ?? text.split('\n')[0] ?? '').trim().slice(0, 120);
+            const card: { title: string; text: string; href?: string } = {
+              title,
+              text: text.slice(0, 300),
+            };
+            if (link !== null && typeof link.href === 'string' && link.href !== '') {
+              card.href = link.href.slice(0, 300);
+            }
+            list.push(card);
+          }
+          if (list.length > 0) cards = list;
+        }
+        return {
+          url: g.location.href,
+          title: doc.title,
+          bodyText,
+          elements,
+          ...(cards === undefined ? {} : { cards }),
+        };
+      },
+      { mode: snapshotOptions?.mode ?? 'text' },
+    );
+
+    // Visible iframe content, depth ≤ 2, cross-origin included via Playwright frames.
+    const frames: BrowserSnapshotFrame[] = [];
+    for (const frame of page.frames()) {
+      if (frames.length >= 4) break;
+      if (frame === page.mainFrame()) continue;
+      let depth = 0;
+      let parent = frame.parentFrame();
+      while (parent !== null) {
+        depth += 1;
+        parent = parent.parentFrame();
+      }
+      if (depth > 2) continue;
+      try {
+        const text = await frame.evaluate(() =>
+          String((globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? '').slice(0, 2000),
+        );
+        if (text.trim() === '') continue;
+        const title = await frame.title().catch(() => '');
+        frames.push({ path: frame.url(), url: frame.url(), title, text });
+      } catch {
+        // A detached or sandboxed frame that refuses evaluation is skipped.
+      }
+    }
+
+    // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
+    // DOM extraction above stays the fallback if the CDP call fails.
+    let axSummary: string | undefined;
+    try {
+      const axClient = await record.context.newCDPSession(page);
+      try {
+        const tree = (await axClient.send('Accessibility.getFullAXTree')) as unknown as {
+          nodes?: Array<{
+            ignored?: boolean;
+            role?: { value?: unknown };
+            name?: { value?: unknown };
+          }>;
+        };
+        const lines: string[] = [];
+        let total = 0;
+        for (const node of tree.nodes ?? []) {
+          if (node.ignored === true) continue;
+          const role = typeof node.role?.value === 'string' ? node.role.value : '';
+          const name =
+            typeof node.name?.value === 'string'
+              ? node.name.value.replace(/\s+/gu, ' ').trim()
+              : '';
+          if (role === '' || role === 'none' || role === 'generic' || name === '') continue;
+          const line = `${role}: ${name.slice(0, 120)}`;
+          if (total + line.length > 3_000) break;
+          lines.push(line);
+          total += line.length + 1;
+        }
+        if (lines.length > 0) axSummary = lines.join('\n');
+      } finally {
+        await axClient.detach().catch(() => undefined);
+      }
+    } catch {
+      // DOM extraction remains the fallback.
+    }
+
+    let screenshotBase64: string | undefined;
+    if (snapshotOptions?.includeScreenshot === true) {
+      const shot = await captureScreenshot(record, {}).catch(() => null);
+      if (shot !== null) screenshotBase64 = shot.base64;
+    }
+
+    const tabs = await listTabs(record);
+    const bodyText = String(data.bodyText ?? '');
+    return {
+      url: data.url,
+      title: data.title,
+      accessibilityTree: bodyText,
+      elements: data.elements as unknown as BrowserSnapshotElement[],
+      visibleText: bodyText,
+      truncated: bodyText.length >= 12_000,
+      tabs,
+      ...(frames.length > 0 ? { frames } : {}),
+      ...(data.cards === undefined ? {} : { cards: data.cards }),
+      ...(axSummary === undefined ? {} : { axSummary }),
+      ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
+    };
+  }
+
   return {
     maxConcurrency,
+
+    setLocalAccessHandler(handler) {
+      localAccess.setRequestHandler(handler);
+    },
 
     async createSession(params: CreateBrowserSessionParams): Promise<BrowserSessionHandle> {
       if (activeCount() + inFlightCreates >= maxConcurrency) {
@@ -750,7 +2062,10 @@ export function createSelfhostBrowserProvider(
       await releaseInternal(sessionId, reason);
     },
 
-    async exportState(sessionId: string): Promise<SerializedBrowserState> {
+    async exportState(
+      sessionId: string,
+      exportOptions?: ExportStateOptions,
+    ): Promise<SerializedBrowserState> {
       const record = require(sessionId);
       touch(record);
       const storageState = (await record.context.storageState({ indexedDB: true })) as SerializedBrowserState['storageState'];
@@ -763,7 +2078,6 @@ export function createSelfhostBrowserProvider(
           continue;
         }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
-        if (!matchesAllowedDomain(normalizeHostname(parsed.hostname), record.handle.allowedDomains)) continue;
         try {
           const entries = await page.evaluate(() => {
             const g = globalThis as unknown as {
@@ -781,12 +2095,26 @@ export function createSelfhostBrowserProvider(
           // A page mid-navigation can reject evaluate; skip it rather than fail the export.
         }
       }
-      return {
+      const raw: SerializedBrowserState = {
         schemaVersion: 1,
         storageState,
         sessionStorageByOrigin,
         capturedAt: new Date().toISOString(),
       };
+      // P0-1: never export the whole context. An explicit profile / step scope exports only
+      // its allowedDomains; an anonymous public-open session exports only the target site's
+      // registrable domain (defaults to the active page URL the operator just logged in on).
+      const allowedDomains = exportOptions?.allowedDomains ?? record.handle.allowedDomains;
+      if (allowedDomains.length > 0) {
+        return filterBrowserStateForScope(raw, { allowedDomains });
+      }
+      // A profile-bound human_login session (settings pre-login / re-login) may finish on a
+      // third-party OAuth page; its own start URL decides the site scope so the site's
+      // cookies are not lost and the OAuth page's credentials are not exported.
+      const profileBoundStartUrl =
+        record.handle.profileId !== undefined ? record.initialUrl : undefined;
+      const targetUrl = exportOptions?.targetUrl ?? profileBoundStartUrl ?? record.page.url();
+      return filterBrowserStateForScope(raw, { targetUrl });
     },
 
     async issueLiveViewTicket(params: IssueLiveViewTicketParams): Promise<BrowserLiveViewTicket> {
@@ -830,77 +2158,51 @@ export function createSelfhostBrowserProvider(
       tickets.verify(ticket, { sessionId });
     },
 
-    async goto(sessionId: string, url: string, timeoutMs?: number): Promise<BrowserActionResult> {
-      return navigate(require(sessionId), url, timeoutMs);
+    async goto(
+      sessionId: string,
+      url: string,
+      timeoutMs?: number,
+      waitUntil?: BrowserWaitUntil,
+    ): Promise<BrowserActionResult> {
+      return navigate(require(sessionId), url, timeoutMs, normalizeWaitUntil(waitUntil));
     },
 
-    async snapshot(sessionId: string, snapshotOptions?: { includeScreenshot?: boolean }): Promise<BrowserPageSnapshot> {
-      const record = require(sessionId);
-      touch(record);
-      const data = await record.page.evaluate(() => {
-        const g = globalThis as unknown as {
-          document: any;
-          location: { href: string };
-        };
-        const candidates: any[] = Array.from(
-          g.document.querySelectorAll(
-            'input,button,a,select,textarea,[role="button"],[role="link"],[contenteditable="true"]',
-          ),
-        ).slice(0, 200);
-        candidates.forEach((element: any, index: number) => {
-          element.setAttribute('data-sl-ref', `e${index + 1}`);
-        });
-        const elements = candidates.map((element: any, index: number) => {
-          const tag = element.tagName.toLowerCase();
-          const role =
-            element.getAttribute('role') ??
-            (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? 'textbox' : tag);
-          // First *non-empty* candidate wins. `??` alone stopped at `innerText`, which is ''
-          // for every form control, so no input ever got a usable name and a Skill could not
-          // tell a username field from a search box.
-          const nameCandidates: unknown[] = [
-            element.getAttribute('aria-label'),
-            element.innerText,
-            element.getAttribute('placeholder'),
-            element.getAttribute('name'),
-            // A password field's `value` is live credential material the operator may
-            // have typed into the Live View; the snapshot must never echo it to the Skill.
-            tag === 'input' && element.type === 'password' ? undefined : element.value,
-          ];
-          const name = nameCandidates
-            .map((candidate) => (candidate === null || candidate === undefined ? '' : String(candidate).trim()))
-            .find((candidate) => candidate !== '')
-            ?.slice(0, 120) ?? '';
-          const inputType = tag === 'input' ? element.type : undefined;
-          return { ref: `e${index + 1}`, role, name, tag, ...(inputType ? { inputType } : {}) };
-        });
-        const bodyText = (g.document.body?.innerText ?? '').slice(0, 8_000);
-        return { url: g.location.href, title: g.document.title, bodyText, elements };
-      });
-
-      let screenshotBase64: string | undefined;
-      if (snapshotOptions?.includeScreenshot === true) {
-        const buffer = await record.page.screenshot({ type: 'jpeg', quality: 60 }).catch(() => null);
-        if (buffer !== null) screenshotBase64 = Buffer.from(buffer).toString('base64');
-      }
-      return {
-        url: data.url,
-        title: data.title,
-        accessibilityTree: data.bodyText,
-        elements: data.elements,
-        ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
-      };
+    async snapshot(
+      sessionId: string,
+      snapshotOptions?: { includeScreenshot?: boolean; mode?: 'text' | 'structured' },
+    ): Promise<SelfhostBrowserSnapshot> {
+      return buildSnapshot(require(sessionId), snapshotOptions);
     },
 
     async click(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
+      const page = record.page;
       const selector = resolveSelector(target);
-      await record.page.click(selector, { timeout: 10_000 });
+      const knownTabs = new Set(record.pages.keys());
+      await page.click(selector, { timeout: 10_000 });
+      // A click can open a new tab / popup (`target="_blank"`, OAuth window). Give it a moment
+      // to register so the result can tell the agent about it immediately.
+      let newTab: BrowserNewTabInfo | undefined;
+      const deadline = Date.now() + 700;
+      while (Date.now() < deadline) {
+        const opened = [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId));
+        if (opened !== undefined) {
+          const [tabId, openedPage] = opened;
+          await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
+          newTab = {
+            tabId,
+            url: openedPage.url(),
+            title: await openedPage.title().catch(() => ''),
+          };
+          break;
+        }
+        await sleep(50);
+      }
       await assertStillAllowed(record, 'click');
       touch(record);
       const title = await record.page.title().catch(() => '');
-      return { url: record.page.url(), title };
+      return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
     },
 
     async fill(
@@ -911,21 +2213,422 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
+      const page = record.page;
       const selector = resolveSelector(target);
       if (fillOptions?.clear === false) {
-        await record.page.click(selector, { timeout: 10_000 });
-        await record.page.type(selector, value);
+        await page.click(selector, { timeout: 10_000 });
+        await page.type(selector, value);
       } else {
-        await record.page.fill(selector, value);
+        await page.fill(selector, value);
       }
       if (fillOptions?.pressEnter === true) {
-        await record.page.press(selector, 'Enter');
+        await page.press(selector, 'Enter');
         // Enter is a navigation trigger: a search box that posts to an internal host must be
         // caught here, because `press` bypasses `goto` entirely.
         await assertStillAllowed(record, 'fill+Enter');
       }
       touch(record);
       return { url: record.page.url(), title: await record.page.title().catch(() => '') };
+    },
+
+    async scroll(sessionId: string, scrollOptions: BrowserScrollOptions): Promise<BrowserScrollResult> {
+      const record = require(sessionId);
+      touch(record);
+      const page = record.page;
+      const direction = scrollOptions.direction;
+      const maxScrolls = Math.max(
+        1,
+        Math.min(scrollOptions.maxScrolls ?? (direction === 'bottom' ? 12 : 1), 30),
+      );
+      const amount =
+        typeof scrollOptions.amount === 'number' && scrollOptions.amount > 0
+          ? scrollOptions.amount
+          : undefined;
+      for (let index = 0; index < maxScrolls; index += 1) {
+        const step = await page.evaluate(
+          (params: {
+            direction: string;
+            amount: number | null;
+            selector: string | null;
+          }) => {
+            const g = globalThis as unknown as {
+              document: any;
+              innerHeight: number;
+              scrollY: number;
+              scrollTo(x: number, y: number): void;
+              scrollBy(x: number, y: number): void;
+            };
+            const stepPx = params.amount ?? Math.floor(g.innerHeight * 0.9);
+            if (params.selector !== null) {
+              const element = g.document.querySelector(params.selector);
+              if (element !== null) {
+                if (params.direction === 'top') element.scrollTop = 0;
+                else if (params.direction === 'bottom') element.scrollTop = element.scrollHeight;
+                else if (params.direction === 'up') element.scrollTop -= stepPx;
+                else element.scrollTop += stepPx;
+                return {
+                  scrollY: Number(element.scrollTop ?? 0),
+                  scrollHeight: Number(element.scrollHeight ?? 0),
+                  viewportHeight: Number(element.clientHeight ?? 0),
+                };
+              }
+            }
+            if (params.direction === 'top') g.scrollTo(0, 0);
+            else if (params.direction === 'bottom') {
+              g.scrollTo(0, Number(g.document.documentElement.scrollHeight ?? 0));
+            } else if (params.direction === 'up') g.scrollBy(0, -stepPx);
+            else g.scrollBy(0, stepPx);
+            return {
+              scrollY: Number(g.scrollY ?? 0),
+              scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
+              viewportHeight: Number(g.innerHeight ?? 0),
+            };
+          },
+          { direction, amount: amount ?? null, selector: scrollOptions.selector ?? null },
+        );
+        if (direction === 'bottom' && index < maxScrolls - 1) {
+          await sleep(350);
+          const after = await page.evaluate(() => {
+            const g = globalThis as unknown as {
+              document: any;
+              innerHeight: number;
+              scrollY: number;
+            };
+            return {
+              scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
+              atBottom:
+                Math.abs(Number(g.scrollY ?? 0) + Number(g.innerHeight ?? 0) - Number(g.document.documentElement.scrollHeight ?? 0)) < 4,
+            };
+          });
+          if (after.atBottom && after.scrollHeight <= step.scrollHeight) break;
+        }
+      }
+      touch(record);
+      const final = await page.evaluate(() => {
+        const g = globalThis as unknown as { document: any; innerHeight: number; scrollY: number };
+        return {
+          scrollY: Number(g.scrollY ?? 0),
+          scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
+          viewportHeight: Number(g.innerHeight ?? 0),
+        };
+      });
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        ...final,
+      };
+    },
+
+    async pressKey(sessionId: string, key: string, modifiers?: string[]): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      const allowedModifiers = ['Control', 'Shift', 'Alt', 'Meta'];
+      const cleanModifiers = (modifiers ?? []).filter((entry) => allowedModifiers.includes(entry));
+      const combo = [...cleanModifiers, key].join('+');
+      await record.page.keyboard.press(combo);
+      await sleep(150);
+      await assertStillAllowed(record, 'press_key');
+      touch(record);
+      return { url: record.page.url(), title: await record.page.title().catch(() => '') };
+    },
+
+    async waitFor(sessionId: string, waitOptions: BrowserWaitOptions): Promise<BrowserWaitResult> {
+      const record = require(sessionId);
+      touch(record);
+      const page = record.page;
+      const timeout = Math.max(100, Math.min(waitOptions.timeoutMs ?? 10_000, 60_000));
+      const started = Date.now();
+      try {
+        if (waitOptions.mode === 'timeout') {
+          await sleep(Math.min(timeout, 30_000));
+        } else if (waitOptions.mode === 'selector') {
+          if (waitOptions.value === undefined || waitOptions.value === '') {
+            throw new Error('等待元素需要提供选择器');
+          }
+          await page.waitForSelector(waitOptions.value, { timeout, state: 'visible' });
+        } else if (waitOptions.mode === 'text') {
+          if (waitOptions.value === undefined || waitOptions.value === '') {
+            throw new Error('等待文本需要提供文本内容');
+          }
+          const text = waitOptions.value;
+          await page.waitForFunction(
+            (needle: string) => {
+              const g = globalThis as unknown as { document?: { body?: { innerText?: string } } };
+              return String(g.document?.body?.innerText ?? '').includes(needle);
+            },
+            text,
+            { timeout },
+          );
+        } else {
+          await page.waitForLoadState('networkidle', { timeout });
+        }
+      } catch (error) {
+        if (error instanceof Error && /等待(元素|文本)/u.test(error.message)) throw error;
+        throw new Error(`等待页面条件超时（${waitOptions.mode}${waitOptions.value === undefined ? '' : `：${waitOptions.value}`}）`);
+      }
+      touch(record);
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        ok: true,
+        waitedMs: Date.now() - started,
+      };
+    },
+
+    async back(sessionId: string): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      const page = record.page;
+      let response;
+      try {
+        // `commit` rather than `domcontentloaded`: a history entry restored from bfcache
+        // never fires DOMContentLoaded again, so waiting for it times out on a real back.
+        response = await page.goBack({ waitUntil: 'commit', timeout: 15_000 });
+      } catch (error) {
+        throw new Error(`后退失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
+      await assertStillAllowed(record, 'back');
+      touch(record);
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        ...(response === null ? { notice: '没有可后退的历史记录' } : {}),
+      };
+    },
+
+    async forward(sessionId: string): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      const page = record.page;
+      let response;
+      try {
+        response = await page.goForward({ waitUntil: 'commit', timeout: 15_000 });
+      } catch (error) {
+        throw new Error(`前进失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
+      await assertStillAllowed(record, 'forward');
+      touch(record);
+      return {
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        ...(response === null ? { notice: '没有可前进的历史记录' } : {}),
+      };
+    },
+
+    async hover(
+      sessionId: string,
+      target: { ref?: string; selector?: string },
+    ): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      await record.page.hover(resolveSelector(target), { timeout: 10_000 });
+      touch(record);
+      return { url: record.page.url(), title: await record.page.title().catch(() => '') };
+    },
+
+    async select(
+      sessionId: string,
+      target: { ref?: string; selector?: string },
+      values: string[],
+    ): Promise<BrowserSelectResult> {
+      const record = require(sessionId);
+      touch(record);
+      const selected = await record.page.selectOption(resolveSelector(target), values, {
+        timeout: 10_000,
+      });
+      touch(record);
+      return {
+        url: record.page.url(),
+        title: await record.page.title().catch(() => ''),
+        selected,
+      };
+    },
+
+    async tabs(sessionId: string): Promise<BrowserTabInfo[]> {
+      const record = require(sessionId);
+      touch(record);
+      return listTabs(record);
+    },
+
+    async switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      setActiveTab(record, tabId);
+      await record.page.bringToFront().catch(() => undefined);
+      touch(record);
+      return { url: record.page.url(), title: await record.page.title().catch(() => '') };
+    },
+
+    async screenshot(
+      sessionId: string,
+      screenshotOptions?: BrowserScreenshotOptions,
+    ): Promise<BrowserScreenshotResult> {
+      const record = require(sessionId);
+      touch(record);
+      return captureScreenshot(record, screenshotOptions);
+    },
+
+    async describeTarget(
+      sessionId: string,
+      target: { ref?: string; selector?: string },
+    ): Promise<BrowserTargetDescription> {
+      const record = require(sessionId);
+      touch(record);
+      const selector = resolveSelector(target);
+      // P0-3: resolve with the same Playwright locator engine `click`/`fill` use, so
+      // Playwright-only selectors (`text=立即支付`, `button:has-text("删除")`,
+      // `role=button[name="发布"]`) describe the exact element that would be clicked.
+      const locator = record.page.locator(selector).first();
+      const count = await locator.count();
+      if (count === 0) throw new Error('未找到目标元素');
+      return locator.evaluate(
+        (element) => {
+          const container =
+            (element as any).closest?.('button, a, [role="button"], label, summary') ?? element;
+          const text = String(
+            (container as any).innerText ?? (element as any).innerText ?? '',
+          )
+            .trim()
+            .slice(0, 200);
+          const attrs = ['aria-label', 'title', 'placeholder', 'name', 'id']
+            .map((attr) => (element.getAttribute(attr) ?? '').trim())
+            .filter((value) => value !== '');
+          const tag = String(element.tagName ?? '').toLowerCase();
+          const type = tag === 'input' ? String((element as any).type ?? '') : '';
+          const rawValue =
+            tag === 'input' || tag === 'textarea' || tag === 'select'
+              ? String((element as any).value ?? '').trim().slice(0, 100)
+              : '';
+          const value = type === 'password' ? '' : rawValue;
+          const parts = [text, ...attrs, value].filter((entry) => entry !== '');
+          return {
+            summary: parts.join(' ').slice(0, 200),
+            text,
+            tag,
+          };
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
+    },
+
+    async currentUrl(sessionId: string): Promise<string> {
+      const record = require(sessionId);
+      return record.page.url();
+    },
+
+    async injectState(
+      sessionId: string,
+      state: SerializedBrowserState,
+      injectOptions?: { targetUrl?: string },
+    ): Promise<void> {
+      const record = require(sessionId);
+      touch(record);
+      // Defense in depth: never inject another site's credentials. Filter the state to the
+      // explicit profile scope or the target page's registrable domain before it is applied.
+      const allowedDomains = record.handle.allowedDomains;
+      const scoped = filterBrowserStateForScope(state, {
+        ...(allowedDomains.length > 0 ? { allowedDomains } : {}),
+        ...(injectOptions?.targetUrl === undefined ? {} : { targetUrl: injectOptions.targetUrl }),
+      });
+      const currentUrl = record.page.url();
+      const pristine = currentUrl === '' || currentUrl === 'about:blank' || !currentUrl.startsWith('http');
+      if (pristine) {
+        // Recreate the context with the scoped storage state so cookies, localStorage,
+        // IndexedDB and sessionStorage are all present before the first navigation.
+        const oldContext = record.context;
+        const newContext = await buildContext(
+          record.browser,
+          record.handle.viewport,
+          scoped,
+          record.handle.allowedDomains,
+        );
+        record.context = newContext;
+        record.pages.clear();
+        const page = await newContext.newPage();
+        record.tabCounter += 1;
+        const tabId = `t${record.tabCounter}`;
+        record.pages.set(tabId, page);
+        record.activeTabId = tabId;
+        record.page = page;
+        await oldContext.close().catch(() => undefined);
+        await installRouteGuard(record);
+        return;
+      }
+
+      // Non-pristine (e.g. the agent first opened a search engine): the page is still on
+      // another origin, so all four channels must be staged for the target origin before the
+      // next navigation.
+      const cookies = (scoped.storageState.cookies ?? []) as unknown as Parameters<BrowserContext['addCookies']>[0];
+      if (cookies.length > 0) await record.context.addCookies(cookies).catch(() => undefined);
+
+      const storageByOrigin: Record<
+        string,
+        {
+          localStorage: Array<{ name: string; value: string }>;
+          sessionStorage: Record<string, string>;
+        }
+      > = {};
+      for (const origin of scoped.storageState.origins ?? []) {
+        const bucket = (storageByOrigin[origin.origin] ??= {
+          localStorage: [],
+          sessionStorage: {},
+        });
+        for (const entry of origin.localStorage ?? []) {
+          bucket.localStorage.push({ name: entry.name, value: entry.value });
+        }
+      }
+      for (const [origin, items] of Object.entries(scoped.sessionStorageByOrigin ?? {})) {
+        const bucket = (storageByOrigin[origin] ??= {
+          localStorage: [],
+          sessionStorage: {},
+        });
+        for (const [key, value] of Object.entries(items)) bucket.sessionStorage[key] = value;
+      }
+      if (Object.keys(storageByOrigin).length > 0) {
+        await record.context.addInitScript(
+          (byOrigin: Record<
+            string,
+            {
+              localStorage: Array<{ name: string; value: string }>;
+              sessionStorage: Record<string, string>;
+            }
+          >) => {
+            try {
+              const g = globalThis as unknown as {
+                location: { origin: string };
+                localStorage: { getItem(key: string): string | null; setItem(key: string, value: string): void };
+                sessionStorage: { getItem(key: string): string | null; setItem(key: string, value: string): void };
+              };
+              const bucket = byOrigin[g.location.origin];
+              if (bucket === undefined) return;
+              for (const entry of bucket.localStorage) {
+                // Only empty slots: a value the page already wrote is newer than the snapshot.
+                if (g.localStorage.getItem(entry.name) === null) {
+                  g.localStorage.setItem(entry.name, entry.value);
+                }
+              }
+              for (const [key, value] of Object.entries(bucket.sessionStorage)) {
+                if (g.sessionStorage.getItem(key) === null) g.sessionStorage.setItem(key, value);
+              }
+            } catch {
+              // storage can be blocked on some origins; never break the page
+            }
+          },
+          storageByOrigin,
+        );
+      }
+
+      // IndexedDB: Playwright has no public API to seed an existing context, so a temporary
+      // same-origin page (synthetic HTML fulfilled locally; never a real network request)
+      // writes the records before the target page loads.
+      for (const origin of scoped.storageState.origins ?? []) {
+        const databases = origin.indexedDB as unknown;
+        if (!Array.isArray(databases) || databases.length === 0) continue;
+        await seedIndexedDb(record, origin.origin, databases).catch(() => undefined);
+      }
     },
 
     async extract(params: BrowserExtractParams): Promise<{ content: string; truncated: boolean; url: string }> {

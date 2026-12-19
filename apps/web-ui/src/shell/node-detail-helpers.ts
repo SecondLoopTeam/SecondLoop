@@ -235,17 +235,95 @@ function toolTitle(name: string): string {
   const lower = name.toLowerCase();
   // Specific actions first: a broad `/browser/` test used to swallow every browser tool and
   // report it as "打开网页", so snapshot/click/fill/extract all looked like navigation.
+  if (/request_sensitive_action|sensitive_action/.test(lower)) return '请求确认高危操作';
+  if (/request_local_network_access|local_network_access/.test(lower)) return '请求本地地址授权';
   if (/request_human_login|human_login|human-login/.test(lower)) return '请求人工登录';
+  if (/screenshot|capture/.test(lower)) return '查看页面截图';
   if (/snapshot|inspect/.test(lower)) return '检查页面';
   if (/extract|scrape|crawl|read_page/.test(lower)) return '提取网页信息';
+  if (/(?:^|_)(?:switch_tab|tabs?)(?:$|_)/.test(lower)) return '切换标签页';
+  if (/scroll/.test(lower)) return '滚动页面';
+  if (/press_key|keypress/.test(lower)) return '按下按键';
+  if (/hover/.test(lower)) return '悬停';
+  if (/select/.test(lower)) return '下拉选择';
+  if (/(?:^|_)back(?:$|_)/.test(lower)) return '后退';
+  if (/(?:^|_)forward(?:$|_)/.test(lower)) return '前进';
+  if (/(?:^|_)wait(?:$|_)/.test(lower)) return '等待页面';
   if (/click|tap/.test(lower)) return '点击页面元素';
   if (/fill|type|input/.test(lower)) return '填写页面表单';
   if (/goto|navigat|open_page|visit/.test(lower)) return '打开网页';
-  if (/screenshot|capture/.test(lower)) return '截取页面';
   if (/image|draw|diffus|generate_pic/.test(lower)) return '生成图片';
   if (/search/.test(lower)) return '搜索资料';
   if (/save|write|store|upload|persist/.test(lower)) return '保存产出';
   return '调用工具';
+}
+
+/**
+ * Chinese labels for the English enum tokens the browser gateway may still put in a tool
+ * detail (legacy payloads or a newer gateway that has not localised a mode yet). Keeping the
+ * mapping here means the execution log never leaks `down` / `networkidle` / `table_json`.
+ */
+const TOOL_ENUM_ZH: Record<string, string> = {
+  down: '向下',
+  up: '向上',
+  top: '回到顶部',
+  bottom: '到底部',
+  selector: '元素出现',
+  text: '文本出现',
+  networkidle: '网络空闲',
+  timeout: '固定时长',
+  table_json: '表格数据',
+  markdown: '正文文本',
+  links: '页面链接',
+  structured: '结构化数据',
+  load: '页面加载完成',
+  domcontentloaded: '文档解析完成',
+  commit: '导航提交',
+  Enter: '回车键',
+  Escape: '退出键',
+  Tab: '制表键',
+  Backspace: '退格键',
+  Delete: '删除键',
+  ArrowUp: '上方向键',
+  ArrowDown: '下方向键',
+  ArrowLeft: '左方向键',
+  ArrowRight: '右方向键',
+};
+
+function lookupEnumZh(token: string): string | undefined {
+  return TOOL_ENUM_ZH[token] ?? TOOL_ENUM_ZH[token.toLowerCase()];
+}
+
+/**
+ * Localise a tool detail line at the rendering boundary.
+ *
+ * A raw tool name (`browser_scroll`) or an English enum token is replaced with Chinese; a
+ * detail that already reads as Chinese (host/path/ref/selector included) passes through.
+ */
+export function translateToolDetail(detail: string | undefined): string | undefined {
+  if (detail === undefined) return undefined;
+  let text = detail.trim();
+  if (text === '') return undefined;
+  if (/^(?:mcp__)?(?:browser_|request_)[a-z_]+$/u.test(text)) return undefined;
+  const exact = lookupEnumZh(text);
+  if (exact !== undefined) return exact;
+  text = text.replace(/[（(]([^（）()]+)[）)]/gu, (match, inner: string) => {
+    const zh = lookupEnumZh(inner.trim());
+    return zh === undefined ? match : `（${zh}）`;
+  });
+  text = text.replace(/^按下按键\s+(\S+)$/u, (match, key: string) => {
+    const zh = lookupEnumZh(key);
+    return zh === undefined ? match : `按下按键 ${zh}`;
+  });
+  // Strip any raw tool identifier that slipped into a detail string.
+  text = text
+    .replace(
+      /\b(?:browser_[a-z_]+|request_(?:human_login|sensitive_action|local_network_access))\b/gu,
+      '',
+    )
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text === '' ? undefined : text;
 }
 
 function readString(payload: Record<string, unknown>, keys: readonly string[]): string | undefined {
@@ -293,7 +371,7 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         const name = readString(payload, ['toolName', 'name', 'tool']) ?? '';
         // A browser tool's redacted summary (host+path / ref / selector / mode) belongs under
         // the action line so the operator can tell consecutive calls apart.
-        const detail = readString(payload, ['detail']);
+        const detail = translateToolDetail(readString(payload, ['detail']));
         entries.push({
           seq: event.seq,
           title: toolTitle(name),
@@ -303,7 +381,7 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         break;
       }
       case 'tool_update': {
-        const detail = readString(payload, ['detail', 'message', 'progress']);
+        const detail = translateToolDetail(readString(payload, ['detail', 'message', 'progress']));
         if (detail !== undefined) {
           entries.push({ seq: event.seq, title: '工具处理中', detail, tone: 'info' });
         }
@@ -327,7 +405,15 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         entries.push({ seq: event.seq, title: '已应用纠偏指令', tone: 'info' });
         break;
       case 'checkpoint_waiting': {
-        const login = payload['checkpointKind'] === 'browser_login';
+        const kind = payload['checkpointKind'];
+        const title =
+          kind === 'browser_login'
+            ? '等待人工登录/验证'
+            : kind === 'local_network_access'
+              ? '等待本地地址授权'
+              : kind === 'sensitive_action'
+                ? '等待高危操作确认'
+                : '等待人工确认';
         const reason = readString(payload, ['reason']);
         // A raw enum reason would leak an English token into the timeline; only a reason
         // that already reads as Chinese is shown verbatim.
@@ -339,10 +425,14 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
               : '需要人工处理，请按提示完成确认';
         entries.push({
           seq: event.seq,
-          title: login ? '等待人工登录' : '等待人工确认',
+          title,
           ...(detail === undefined ? {} : { detail }),
           tone: 'wait',
         });
+        break;
+      }
+      case 'checkpoint_resolved': {
+        entries.push({ seq: event.seq, title: '人工处理已完成', tone: 'success' });
         break;
       }
       case 'artifact_ready': {

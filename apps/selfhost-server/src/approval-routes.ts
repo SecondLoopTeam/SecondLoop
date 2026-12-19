@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import { and, eq } from 'drizzle-orm';
 import { approvals, runs } from '@secondloop/db/schema';
 import type {
+  BrowserCheckpointKind,
   CanvasStreamEvent,
   GraphIR,
   ListPendingApprovalsResponse,
@@ -18,14 +19,16 @@ import type { Dependencies } from './deps.js';
  * node is pending exactly when it has the former and not the latter. Reading a stored
  * status would go stale the moment a decision arrived out of band.
  *
- * Two kinds of checkpoint share this aggregation:
+ * Two families of checkpoint share this aggregation:
  *
  * - The ordinary artifact checkpoint — the interpreter emits it against an artifact node and
  *   the operator answers with an approval row.
- * - The browser `request_human_login` checkpoint — the MCP gateway publishes it against the
- *   *step* node (`checkpointKind: 'browser_login'`) and the operator answers by completing a
- *   Live View login. It must NOT be dropped by the "artifact nodes only" filter below (the
- *   plan's §8.2 exact-alignment note), or the top-bar badge silently under-reports it.
+ * - The browser intervention checkpoints (`browser_login`, `local_network_access`,
+ *   `sensitive_action`) — the MCP gateway publishes them against the *step* node and the
+ *   operator answers through the Live View / decision dialogs. They must NOT be dropped by
+ *   the "artifact nodes only" filter below (the plan's §8.2 exact-alignment note), or the
+ *   top-bar badge silently under-reports them. An in-place answer publishes a
+ *   `checkpoint_resolved` event, which clears the pending entry immediately.
  */
 
 /** Kinds that end a node's current phase; a checkpoint before one of these is resolved. */
@@ -35,6 +38,51 @@ const TERMINAL_EVENT_KINDS = new Set<CanvasStreamEvent['kind']>([
   'node_aborted',
   'node_skipped',
 ]);
+
+/** Every kind of browser intervention checkpoint (all parked on the *step* node). */
+const BROWSER_CHECKPOINT_KINDS: ReadonlySet<string> = new Set([
+  'browser_login',
+  'local_network_access',
+  'sensitive_action',
+]);
+
+/** Fields shared by every browser checkpoint, plus the per-kind whitelist. */
+const BROWSER_COMMON_FIELDS = [
+  'checkpointId',
+  'browserSessionId',
+  'profileKey',
+  'reason',
+  'currentUrl',
+  'stepLabel',
+  'siteDomain',
+  'waitTimeoutSec',
+  'deadlineAt',
+] as const;
+
+const BROWSER_KIND_FIELDS: Record<BrowserCheckpointKind, readonly string[]> = {
+  browser_login: ['loginUrl', 'profileDisplayName', 'hint'],
+  local_network_access: ['origin', 'host', 'port', 'protocol'],
+  sensitive_action: ['action', 'targetSite', 'intent', 'elementSummary'],
+};
+
+/**
+ * Project a persisted checkpoint payload onto the `PendingApproval` fields its kind allows.
+ *
+ * Whitelisting per kind keeps a `browser_login` from carrying origin/action fields (and vice
+ * versa) even if a payload was hand-edited or left over from an older shape.
+ */
+function browserPendingFields(
+  kind: BrowserCheckpointKind,
+  payload: Record<string, unknown>,
+): Partial<PendingApproval> {
+  const fields: Record<string, unknown> = { checkpointKind: kind };
+  for (const key of [...BROWSER_COMMON_FIELDS, ...BROWSER_KIND_FIELDS[kind]]) {
+    const value = payload[key];
+    if (typeof value === 'string' || typeof value === 'number') fields[key] = value;
+  }
+  if (payload['suspended'] === true) fields['suspended'] = true;
+  return fields as Partial<PendingApproval>;
+}
 
 interface CheckpointMark {
   attempt: number;
@@ -104,8 +152,33 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
       // The latest terminal seq seen for any node, so a browser-login checkpoint on a step
       // can tell whether the artifact that step produces has already arrived.
       const terminalSeqByNode = new Map<string, number>();
+      // In-place decisions publish `checkpoint_resolved`; remember the latest resolution per
+      // explicit checkpointId and per (node, attempt, kind) so a waiting mark older than the
+      // resolution is dropped immediately, even before the step produces any artifact.
+      const resolvedByCheckpointId = new Map<string, number>();
+      const resolvedByNodeAttemptKind = new Map<string, number>();
       for (const event of events) {
-        if (event.kind === 'checkpoint_waiting') {
+        // `checkpoint_resolved` is a new event kind; compare as string so this module also
+        // reads logs written before the union gained it.
+        const eventKind = event.kind as string;
+        if (eventKind === 'checkpoint_resolved') {
+          const payload = event.payload ?? {};
+          const resolvedId = payload['checkpointId'];
+          if (typeof resolvedId === 'string' && resolvedId !== '') {
+            const previous = resolvedByCheckpointId.get(resolvedId) ?? 0;
+            if (event.seq > previous) resolvedByCheckpointId.set(resolvedId, event.seq);
+          }
+          const resolvedKind = payload['checkpointKind'];
+          if (typeof resolvedKind === 'string' && BROWSER_CHECKPOINT_KINDS.has(resolvedKind)) {
+            const resolvedNodeId =
+              typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId;
+            const resolvedAttempt =
+              typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt;
+            const resolvedKey = `${resolvedNodeId}#${resolvedAttempt}#${resolvedKind}`;
+            const previous = resolvedByNodeAttemptKind.get(resolvedKey) ?? 0;
+            if (event.seq > previous) resolvedByNodeAttemptKind.set(resolvedKey, event.seq);
+          }
+        } else if (event.kind === 'checkpoint_waiting') {
           const key = `${event.nodeId}#${event.attempt}`;
           waiting.set(key, { attempt: event.attempt, seq: event.seq, payload: event.payload });
         } else if (TERMINAL_EVENT_KINDS.has(event.kind)) {
@@ -123,59 +196,53 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
         const answered = decidedKeys.has(key);
 
         const checkpointKind = mark.payload['checkpointKind'];
-        // An ended run may only surface a *suspended* browser login; every other checkpoint
-        // on it is dead weight an operator could "approve" into a failed run.
-        if (runEnded && !(checkpointKind === 'browser_login' && mark.payload['suspended'] === true)) {
+        const browserKind =
+          typeof checkpointKind === 'string' && BROWSER_CHECKPOINT_KINDS.has(checkpointKind)
+            ? (checkpointKind as BrowserCheckpointKind)
+            : undefined;
+        const suspended = mark.payload['suspended'] === true;
+        // Only a suspended browser_login may outlive its run (path B: the container is gone
+        // and the operator logs in later). A local-network or sensitive-action wait resolves
+        // deny/cancel in place on timeout, so a suspended variant of those kinds is a dead
+        // checkpoint and is never surfaced.
+        if (suspended && browserKind !== undefined && browserKind !== 'browser_login') {
           continue;
         }
-        if (checkpointKind === 'browser_login') {
-          // A browser login may be parked on a *step* node (a login wall before the output
-          // exists), so it is not filtered to artifact nodes.
-          const suspended = mark.payload['suspended'] === true;
-          // Path A: the operator completed the login in place and the step went on to fill
-          // the artifact its `step_to_artifact` edge points at. That later terminal event is
-          // the resolution; there is no approval row on the in-place path.
+        // An ended run may only surface a *suspended* browser_login; every other checkpoint
+        // on it is dead weight an operator could "approve" into a failed run.
+        if (runEnded && !(browserKind === 'browser_login' && suspended)) {
+          continue;
+        }
+        if (browserKind !== undefined) {
+          // A browser checkpoint is parked on a *step* node (before the output exists), so it
+          // is not filtered to artifact nodes. All three kinds share this derivation.
+          // An explicit in-place decision publishes `checkpoint_resolved`; that clears the
+          // pending entry immediately, without waiting for the step to fill its artifact.
+          const checkpointId =
+            typeof mark.payload['checkpointId'] === 'string' && mark.payload['checkpointId'] !== ''
+              ? mark.payload['checkpointId']
+              : undefined;
+          const resolvedByEvent =
+            (checkpointId !== undefined &&
+              (resolvedByCheckpointId.get(checkpointId) ?? 0) > mark.seq) ||
+            (resolvedByNodeAttemptKind.get(`${nodeId}#${mark.attempt}#${browserKind}`) ?? 0) >
+              mark.seq;
+          if (resolvedByEvent) continue;
+          // Path A fallback: the operator answered in place and the step went on to fill the
+          // artifact its `step_to_artifact` edge points at. That later terminal event is also
+          // a resolution; there is no approval row on the in-place path.
           const producedIds = graph.edges
             .filter((edge) => edge.source === nodeId && edge.direction === 'step_to_artifact')
             .map((edge) => edge.target);
           const resolvedInPlace =
-            !suspended &&
-            producedIds.some((id) => (terminalSeqByNode.get(id) ?? 0) > mark.seq);
+            !suspended && producedIds.some((id) => (terminalSeqByNode.get(id) ?? 0) > mark.seq);
           if (answered || resolvedInPlace) continue;
           pending.push({
             runId: run.id,
             nodeId,
             attempt: mark.attempt,
             artifactNodeId: nodeId,
-            checkpointKind: 'browser_login',
-            ...(typeof mark.payload['browserSessionId'] === 'string'
-              ? { browserSessionId: mark.payload['browserSessionId'] }
-              : {}),
-            ...(typeof mark.payload['profileKey'] === 'string'
-              ? { profileKey: mark.payload['profileKey'] }
-              : {}),
-            ...(typeof mark.payload['reason'] === 'string'
-              ? { reason: mark.payload['reason'] }
-              : {}),
-            ...(typeof mark.payload['loginUrl'] === 'string'
-              ? { loginUrl: mark.payload['loginUrl'] }
-              : {}),
-            ...(typeof mark.payload['currentUrl'] === 'string'
-              ? { currentUrl: mark.payload['currentUrl'] }
-              : {}),
-            ...(typeof mark.payload['stepLabel'] === 'string'
-              ? { stepLabel: mark.payload['stepLabel'] }
-              : {}),
-            ...(typeof mark.payload['profileDisplayName'] === 'string'
-              ? { profileDisplayName: mark.payload['profileDisplayName'] }
-              : {}),
-            ...(typeof mark.payload['waitTimeoutSec'] === 'number'
-              ? { waitTimeoutSec: mark.payload['waitTimeoutSec'] }
-              : {}),
-            ...(typeof mark.payload['deadlineAt'] === 'string'
-              ? { deadlineAt: mark.payload['deadlineAt'] }
-              : {}),
-            ...(suspended ? { suspended: true } : {}),
+            ...browserPendingFields(browserKind, mark.payload),
           });
           continue;
         }

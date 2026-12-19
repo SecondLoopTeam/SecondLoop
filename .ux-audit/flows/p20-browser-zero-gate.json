@@ -1,0 +1,298 @@
+{
+  "targetType": "web",
+  "name": "p20-browser-zero-gate",
+  "description": "Issue #20 零前置门槛：打开绑定了未登录网站会话的历史抖音工作流，点运行只出现「建议检查（不阻断）」的「网站会话需重新登录」，不再硬阻断，可「忽略提醒，仍然运行」；步骤详情「指定登录会话」降级为可选高级项，默认「自动按网站匹配」，会话状态为「需重新登录」。稳定数据：graph p20-zero-gate + 未登录会话 p20-douyin-test。 前置：node .ux-audit/p20-fixtures.mjs seed；结束 node .ux-audit/p20-fixtures.mjs clean。",
+  "url": "{{baseUrl}}/?graph=p20-zero-gate",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-zero-gate"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 3000
+    },
+    {
+      "name": "workflow",
+      "action": "assert",
+      "expect": {
+        "text": "给定一个抖音用户id"
+      }
+    },
+    {
+      "name": "run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "gate-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "gate-title",
+      "action": "assert",
+      "expect": {
+        "text": "运行前检查"
+      }
+    },
+    {
+      "name": "gate-suggest-group",
+      "action": "assert",
+      "expect": {
+        "text": "建议检查（不阻断）"
+      }
+    },
+    {
+      "name": "gate-session",
+      "action": "assert",
+      "expect": {
+        "text": "网站会话需重新登录"
+      }
+    },
+    {
+      "name": "gate-soft",
+      "action": "assert",
+      "expect": {
+        "text": "仍可直接运行"
+      }
+    },
+    {
+      "name": "gate-run-anyway",
+      "action": "assert",
+      "expect": {
+        "text": "忽略提醒，仍然运行"
+      }
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "shot-preflight-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-gate",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "gate-closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "canvas-back",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    },
+    {
+      "name": "open-step",
+      "action": "click",
+      "target": "[data-node-id=\"fetch-douyin-likes\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "tab-settings",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "scroll-session",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "scroll-session-2",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 800
+    },
+    {
+      "name": "session-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "session-label",
+      "action": "assert",
+      "expect": {
+        "text": "指定登录会话（可选）"
+      }
+    },
+    {
+      "name": "session-hint",
+      "action": "assert",
+      "expect": {
+        "text": "默认按网站自动匹配并复用已记住的登录态"
+      }
+    },
+    {
+      "name": "session-new",
+      "action": "assert",
+      "expect": {
+        "text": "+ 新建网站会话"
+      }
+    },
+    {
+      "name": "session-auto",
+      "action": "assert",
+      "expect": {
+        "text": "自动按网站匹配"
+      }
+    },
+    {
+      "name": "session-status",
+      "action": "assert",
+      "expect": {
+        "text": "测试抖音会话 · 需重新登录"
+      }
+    },
+    {
+      "name": "shot-session-light-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "关闭抽屉"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "reopen-dark",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p20-zero-gate"
+    },
+    {
+      "name": "dark-open-settle",
+      "action": "wait",
+      "ms": 3000
+    },
+    {
+      "name": "dark-run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "dark-gate-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "dark-gate",
+      "action": "assert",
+      "expect": {
+        "text": "建议检查（不阻断）"
+      }
+    },
+    {
+      "name": "shot-preflight-dark-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-dark-gate",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "dark-gate-closed",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-dark-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "wide-dark-run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "wide-dark-gate-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "wide-dark-gate",
+      "action": "assert",
+      "expect": {
+        "text": "网站会话需重新登录"
+      }
+    },
+    {
+      "name": "shot-preflight-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "close-wide-dark",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

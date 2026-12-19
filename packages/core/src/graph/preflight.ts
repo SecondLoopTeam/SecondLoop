@@ -20,7 +20,9 @@ import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topo
  * Pure pre-run check over the current draft and the environment it depends on.
  *
  * Ordering is part of the contract so the dialog reads the same way every time:
- * structure → type → skill → model → browser, with suggestions ordered type warnings first.
+ * structure → type → skill → model, with suggestions ordered type warnings first and browser
+ * account hints last. Browser account issues never block: login state is matched at run time
+ * and a login wall pauses for the operator in place.
  */
 
 function stepNeedsFastText(step: StepNode): boolean {
@@ -152,7 +154,6 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
   const typeBlocks: PreflightItem[] = [];
   const skillBlocks: PreflightItem[] = [];
   const modelBlocks: PreflightItem[] = [];
-  const browserBlocks: PreflightItem[] = [];
   const typeSuggestions: PreflightItem[] = [];
   const browserSuggestions: PreflightItem[] = [];
 
@@ -278,46 +279,33 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
 
     const rawKey = node.config.browserProfileKey;
     const profileKey = typeof rawKey === 'string' ? rawKey.trim() : '';
-    if (profileKey !== '') {
-      const profile = browserProfiles.find((entry) => entry.profileKey === profileKey);
-      if (profile === undefined) {
-        browserBlocks.push({
-          id: `block:browser:${node.id}:missing-account`,
-          severity: 'block',
-          category: 'browser',
-          title: '网站账号未登录',
-          message: `步骤「${node.label}」绑定的网站账号不存在，请重新选择账号`,
-          action: { kind: 'open-accounts', profileKey },
-        });
-      } else if (profile.status !== 'active') {
-        browserBlocks.push({
-          id: `block:browser:${node.id}:inactive-account`,
-          severity: 'block',
-          category: 'browser',
-          title: '网站账号未登录',
-          message: `步骤「${node.label}」绑定的账号「${profile.displayName}」尚未登录，请先完成登录`,
-          action: { kind: 'open-accounts', profileKey },
-        });
-      }
-    } else {
+    // Browser steps run without any pre-bound account: login state is matched and reused by
+    // site domain at run time, and a login wall pauses for the operator in place. An explicit
+    // binding that is missing or inactive is therefore only a gentle suggestion, never a block.
+    if (profileKey === '') continue;
+    const profile = browserProfiles.find((entry) => entry.profileKey === profileKey);
+    if (profile === undefined) {
       browserSuggestions.push({
-        id: `suggest:browser:${node.id}`,
+        id: `suggest:browser:${node.id}:missing-account`,
         severity: 'suggest',
         category: 'browser',
-        title: '未绑定网站账号',
-        message: `步骤「${node.label}」未绑定网站账号，将以匿名方式浏览，可能需要登录`,
-        action: { kind: 'focus', nodeId: node.id, edgeIds: [] },
+        title: '绑定的网站会话不存在',
+        message: `步骤「${node.label}」绑定的网站会话不存在，仍可直接运行，运行时将忽略该绑定并按网站自动匹配`,
+        action: { kind: 'open-accounts', profileKey },
+      });
+    } else if (profile.status !== 'active') {
+      browserSuggestions.push({
+        id: `suggest:browser:${node.id}:inactive-account`,
+        severity: 'suggest',
+        category: 'browser',
+        title: '网站会话需重新登录',
+        message: `步骤「${node.label}」绑定的网站会话「${profile.displayName}」尚未登录或已失效，仍可直接运行，遇到登录页时会提示你人工登录`,
+        action: { kind: 'open-accounts', profileKey },
       });
     }
   }
 
-  const blocks = [
-    ...structureBlocks,
-    ...typeBlocks,
-    ...skillBlocks,
-    ...modelBlocks,
-    ...browserBlocks,
-  ];
+  const blocks = [...structureBlocks, ...typeBlocks, ...skillBlocks, ...modelBlocks];
   const suggestions = [...typeSuggestions, ...browserSuggestions];
 
   const blockedEdgeIds: string[] = [];

@@ -47,20 +47,20 @@ export interface SettingsDialogProps {
   firstRun: boolean;
   busy: boolean;
   error: string | null;
-  /** Browser login profiles shown by the 「账号连接」 tab. */
+  /** Browser site sessions shown by the 「网站会话」 tab. */
   browserProfiles: BrowserProfileSummary[];
   onReloadBrowserProfiles(): void | Promise<void>;
   /**
    * Which tab to show when the dialog opens.
    *
-   * The node drawer's 「+ 新建连接」 sends the operator here to add a browser account, so
+   * The node drawer's 「+ 新建网站会话」 sends the operator here to add a site session, so
    * landing on 「模型与生图凭据」 made them hunt for the right tab.
    */
   initialTab?: 'models' | 'accounts';
   /**
-   * A browser account to locate when the 「账号连接」 tab opens.
+   * A site session to locate when the 「网站会话」 tab opens.
    *
-   * The pre-run check's 「去登录」 points at one specific account, so the matching card is
+   * The pre-run check's 「去登录」 points at one specific session, so the matching card is
    * highlighted and scrolled into view instead of leaving the operator to hunt for it.
    */
   focusProfileKey?: string;
@@ -140,7 +140,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef);
   // Escape closes the settings dialog only while it owns the key. A Live View modal opened
-  // from the 账号连接 tab pushes its own scope on top, so one Escape closes just that modal and
+  // from the 网站会话 tab pushes its own scope on top, so one Escape closes just that modal and
   // runs its release instead of tearing down the whole dialog underneath it.
   //
   // The effect must run exactly once, on mount. Its dependency list is deliberately empty and
@@ -177,7 +177,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const [tab, setTab] = useState<'models' | 'accounts'>(props.initialTab ?? 'models');
 
   // The dialog can already be open when a caller asks for a specific tab (the operator clicks
-  // 「+ 新建连接」 on a step card), so the request has to be honoured after mount too.
+  // 「+ 新建网站会话」 on a step card), so the request has to be honoured after mount too.
   useEffect(() => {
     if (props.initialTab !== undefined) setTab(props.initialTab);
   }, [props.initialTab]);
@@ -208,8 +208,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const headerCopy =
     tab === 'accounts'
       ? {
-          title: '账号连接',
-          subtitle: '预登录常用站点，工作流即可复用登录态浏览与采集；登录态仅加密保存在服务端。',
+          title: '网站会话',
+          subtitle: '自动记住已登录的网站，工作流按网站自动复用登录态；登录态仅加密保存在服务端。',
         }
       : {
           title: '模型与生图凭据设置',
@@ -248,7 +248,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
             {(
               [
                 ['models', '模型与生图凭据'],
-                ['accounts', '账号连接'],
+                ['accounts', '网站会话'],
               ] as const
             ).map(([value, label]) => (
               <button
@@ -537,7 +537,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         <footer className="flex items-center justify-between border-t border-border bg-surface-sunken/40 px-space-xl py-space-md">
           <span className="font-body-sm text-body-sm text-text-secondary">
             {tab === 'accounts'
-              ? '账号连接登录态加密保存在服务端，前端不接触 Cookie'
+              ? '网站会话登录态加密保存在服务端，前端不接触登录凭据'
               : props.firstRun
                 ? '还没有可用的 Agent 模型凭据'
                 : '保存后立即生效，无需重启'}

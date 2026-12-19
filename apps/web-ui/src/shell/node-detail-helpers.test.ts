@@ -11,6 +11,7 @@ import {
   formatDurationZh,
   producerStepOf,
   stepStatusKey,
+  translateToolDetail,
   upstreamArtifactsOf,
   usageLine,
 } from './node-detail-helpers.js';
@@ -177,11 +178,46 @@ describe('buildTraceTimeline', () => {
       event(1, 'checkpoint_waiting', { checkpointKind: 'browser_login', reason: 'browser_login_required' }),
       event(2, 'checkpoint_waiting', { reason: '请在弹出的窗口完成登录' }),
     ]);
-    expect(timeline[0]?.title).toBe('等待人工登录');
+    expect(timeline[0]?.title).toBe('等待人工登录/验证');
     expect(timeline[0]?.detail).toBe('需要人工处理，请按提示完成确认');
     expect(timeline[0]?.detail).not.toContain('browser_login_required');
     expect(timeline[1]?.title).toBe('等待人工确认');
     expect(timeline[1]?.detail).toBe('请在弹出的窗口完成登录');
+  });
+
+  it('titles each unified browser checkpoint kind in Chinese', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'checkpoint_waiting', { checkpointKind: 'browser_login', reason: '请完成登录' }),
+      event(2, 'checkpoint_waiting', { checkpointKind: 'local_network_access', reason: '需要访问本地地址' }),
+      event(3, 'checkpoint_waiting', { checkpointKind: 'sensitive_action', reason: '即将提交订单' }),
+    ]);
+    expect(timeline.map((entry) => entry.title)).toEqual([
+      '等待人工登录/验证',
+      '等待本地地址授权',
+      '等待高危操作确认',
+    ]);
+  });
+
+  it('summarises every new browser tool in plain Chinese', () => {
+    const cases: Array<[string, string]> = [
+      ['browser_scroll', '滚动页面'],
+      ['browser_press_key', '按下按键'],
+      ['browser_switch_tab', '切换标签页'],
+      ['browser_tabs', '切换标签页'],
+      ['browser_screenshot', '查看页面截图'],
+      ['browser_wait', '等待页面'],
+      ['browser_back', '后退'],
+      ['browser_forward', '前进'],
+      ['browser_hover', '悬停'],
+      ['browser_select', '下拉选择'],
+      ['request_sensitive_action', '请求确认高危操作'],
+      ['browser_snapshot', '检查页面'],
+      ['browser_goto', '打开网页'],
+    ];
+    for (const [toolName, title] of cases) {
+      const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName })]);
+      expect(timeline[0]?.title).toBe(title);
+    }
   });
 });
 
@@ -328,5 +364,72 @@ describe('buildTraceTimeline — browser tool titles and detail', () => {
     const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName: 'browser_snapshot' })]);
     expect(timeline[0]?.title).toBe('检查页面');
     expect(timeline[0]?.detail).toBeUndefined();
+  });
+});
+
+describe('pure Chinese execution log (P1-5)', () => {
+  it('covers every one of the 17 browser tools with a Chinese title', () => {
+    const cases: Array<[string, string]> = [
+      ['browser_goto', '打开网页'],
+      ['browser_snapshot', '检查页面'],
+      ['browser_click', '点击页面元素'],
+      ['browser_fill', '填写页面表单'],
+      ['browser_extract', '提取网页信息'],
+      ['request_human_login', '请求人工登录'],
+      ['browser_scroll', '滚动页面'],
+      ['browser_press_key', '按下按键'],
+      ['browser_wait', '等待页面'],
+      ['browser_back', '后退'],
+      ['browser_forward', '前进'],
+      ['browser_hover', '悬停'],
+      ['browser_select', '下拉选择'],
+      ['browser_tabs', '切换标签页'],
+      ['browser_switch_tab', '切换标签页'],
+      ['browser_screenshot', '查看页面截图'],
+      ['request_sensitive_action', '请求确认高危操作'],
+    ];
+    for (const [toolName, title] of cases) {
+      const timeline = buildTraceTimeline([event(1, 'tool_start', { toolName })]);
+      expect(timeline[0]?.title).toBe(title);
+      expect(timeline[0]?.title).not.toMatch(/[A-Za-z_]/u);
+    }
+  });
+
+  it('maps English enum parameters in tool details to Chinese', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_start', { toolName: 'browser_scroll', detail: '滚动页面（down）' }),
+      event(2, 'tool_start', { toolName: 'browser_wait', detail: '等待页面（networkidle）' }),
+      event(3, 'tool_start', { toolName: 'browser_extract', detail: '提取（table_json）' }),
+      event(4, 'tool_start', { toolName: 'browser_press_key', detail: '按下按键 Enter' }),
+      event(5, 'tool_start', { toolName: 'browser_scroll', detail: 'browser_scroll' }),
+    ]);
+    expect(timeline[0]?.detail).toBe('滚动页面（向下）');
+    expect(timeline[1]?.detail).toBe('等待页面（网络空闲）');
+    expect(timeline[2]?.detail).toBe('提取（表格数据）');
+    expect(timeline[3]?.detail).toBe('按下按键 回车键');
+    // A bare raw tool name detail is dropped instead of leaking `browser_scroll`.
+    expect(timeline[4]?.detail).toBeUndefined();
+    for (const entry of timeline) {
+      expect(entry.detail ?? '').not.toMatch(/down|networkidle|table_json|browser_scroll/u);
+    }
+  });
+
+  it('keeps an already-Chinese detail verbatim and translates standalone enums', () => {
+    expect(translateToolDetail('打开 example.com 首页')).toBe('打开 example.com 首页');
+    expect(translateToolDetail('networkidle')).toBe('网络空闲');
+    expect(translateToolDetail('browser_wait')).toBeUndefined();
+  });
+
+  it('renders a resolved checkpoint as a success line without raw English', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'checkpoint_resolved', {
+        checkpointId: 'cp-1',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+      }),
+    ]);
+    expect(timeline[0]?.title).toBe('人工处理已完成');
+    expect(timeline[0]?.tone).toBe('success');
+    expect(JSON.stringify(timeline)).not.toContain('local_network_access');
   });
 });

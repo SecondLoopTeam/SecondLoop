@@ -1,9 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import net from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { classifyNavigationTarget } from '@secondloop/core';
+import type { CanvasStreamEvent, GraphIR, SerializedBrowserState } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import {
+  collectHostInterfaceIps,
+  createCheckpointResolutionPublisher,
+  deploymentBlockedLocalPorts,
+  explicitProfileKeyForCheckpoint,
+  resolveSiteSessionState,
+} from './deps.js';
 import { createBrowserRoutes } from './browser-routes.js';
 
 /**
@@ -92,6 +100,12 @@ function checkpoint(runId: string, nodeId: string, suspended = true): CanvasStre
   } as CanvasStreamEvent;
 }
 
+interface InterruptionCall {
+  sessionId: string;
+  selector: string | undefined;
+  outcome: string;
+}
+
 interface RouteHarness {
   deps: Dependencies;
   triggered: string[];
@@ -100,6 +114,14 @@ interface RouteHarness {
   published: CanvasStreamEvent[];
   browserReleased: string[];
   abortedJobs: string[];
+  resolvedInterruptions: InterruptionCall[];
+  resumedLogins: string[];
+  upsertedProfiles: Array<Record<string, unknown>>;
+  savedStates: Array<Record<string, unknown>>;
+  markedStatuses: Array<{ profileKey: string; status: string }>;
+  grantStore: Map<string, Array<{ workspaceId: string; ownerActorId: string; origin: string; createdAt: string }>>;
+  createdSessions: Array<Record<string, unknown>>;
+  exportStateCalls: Array<{ sessionId: string; options?: Record<string, unknown> }>;
 }
 
 function harness(options: {
@@ -111,14 +133,34 @@ function harness(options: {
   insertWins?: number;
   ticketThrows?: boolean;
   sessionHandle?: Record<string, unknown> | null;
+  /** Page URL reported by the fake provider (`null` makes it unavailable). */
+  currentUrl?: string | null;
+  /** Whether the gateway reports a pending interruption was resolved. */
+  interruptionResolved?: boolean;
+  /** State returned by the fake provider's `exportState`. */
+  exportedState?: SerializedBrowserState;
+  /** Per-profile rows for `getProfile`, keyed by profileKey. */
+  profiles?: Record<string, Record<string, unknown>>;
 }): RouteHarness {
   const triggered: string[] = [];
   const released: string[] = [];
   const published: CanvasStreamEvent[] = [];
   const browserReleased: string[] = [];
   const abortedJobs: string[] = [];
+  const resolvedInterruptions: InterruptionCall[] = [];
+  const resumedLogins: string[] = [];
+  const upsertedProfiles: Array<Record<string, unknown>> = [];
+  const savedStates: Array<Record<string, unknown>> = [];
+  const markedStatuses: Array<{ profileKey: string; status: string }> = [];
+  const createdSessions: Array<Record<string, unknown>> = [];
+  const exportStateCalls: Array<{ sessionId: string; options?: Record<string, unknown> }> = [];
+  const grantStore = new Map<
+    string,
+    Array<{ workspaceId: string; ownerActorId: string; origin: string; createdAt: string }>
+  >();
   let insertCalls = 0;
   const insertWins = options.insertWins ?? 1;
+  const interruptionResolved = options.interruptionResolved ?? true;
 
   const db = {
     select: () => {
@@ -178,6 +220,27 @@ function harness(options: {
         browserReleased.push(reason);
         return true;
       },
+      resumePendingLogin: (sessionId: string) => {
+        resumedLogins.push(sessionId);
+        return interruptionResolved;
+      },
+      resolveInterruption: (
+        sessionId: string,
+        selector: string | undefined,
+        outcome: string,
+      ) => {
+        resolvedInterruptions.push({ sessionId, selector, outcome });
+        return interruptionResolved;
+      },
+      listSessions: () => [
+        {
+          sessionId: 'sess-1',
+          workspaceId: WORKSPACE,
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+        },
+      ],
     },
     durableRunner: {
       runner: {
@@ -187,13 +250,16 @@ function harness(options: {
       },
     },
     browserProvider: {
-      createSession: async () => ({
-        sessionId: 'sess-new',
-        workspaceId: WORKSPACE,
-        ownerActorId: 'actor-1',
-        profileId: 'profile-1',
-        status: 'active',
-      }),
+      createSession: async (params: Record<string, unknown>) => {
+        createdSessions.push(params);
+        return {
+          sessionId: 'sess-new',
+          workspaceId: WORKSPACE,
+          ownerActorId: 'actor-1',
+          profileId: 'profile-1',
+          status: 'active',
+        };
+      },
       getSession: async () =>
         options.sessionHandle === undefined
           ? {
@@ -221,36 +287,130 @@ function harness(options: {
       },
       consumeLiveViewTicket: async () => ({ interactive: true }),
       verifyLiveViewTicket: () => undefined,
-      exportState: async () => ({
-        schemaVersion: 1,
-        storageState: { cookies: [], origins: [] },
-        sessionStorageByOrigin: {},
-        capturedAt: new Date().toISOString(),
-      }),
+      exportState: async (sessionId: string, exportOptions?: Record<string, unknown>) => {
+        exportStateCalls.push({
+          sessionId,
+          ...(exportOptions === undefined ? {} : { options: exportOptions }),
+        });
+        return (
+          options.exportedState ?? {
+            schemaVersion: 1,
+            storageState: { cookies: [], origins: [] },
+            sessionStorageByOrigin: {},
+            capturedAt: new Date().toISOString(),
+          }
+        );
+      },
       pageFor: async () => null,
       contextFor: async () => null,
+      currentUrl: async () => {
+        if (options.currentUrl === null) throw new Error('no current url');
+        return options.currentUrl ?? 'https://www.douyin.com/user/1';
+      },
     },
     browserProfileStore: {
       listProfiles: async () => [],
-      getProfile: async () => ({
-        id: 'profile-1',
-        profileKey: 'github',
-        status: 'active',
-        allowedDomains: ['example.com'],
-        startUrl: 'https://example.com/login',
-        stateVersion: 3,
-      }),
-      loadDecryptedState: async () => null,
-      upsertProfile: async () => {
-        throw new Error('not used');
+      getProfile: async (
+        _workspaceId: string,
+        _ownerActorId: string,
+        profileKey: string,
+      ) => {
+        const marked = markedStatuses.find((entry) => entry.profileKey === profileKey);
+        const preset = options.profiles?.[profileKey];
+        if (preset !== undefined) {
+          return { ...preset, ...(marked === undefined ? {} : { status: marked.status }) };
+        }
+        return {
+          id: 'profile-1',
+          profileKey: profileKey === '' ? 'github' : profileKey,
+          status: marked?.status ?? 'active',
+          allowedDomains: ['example.com'],
+          startUrl: 'https://example.com/login',
+          stateVersion: 3,
+        };
       },
-      saveEncryptedState: async () => ({ lastVerifiedAt: new Date().toISOString() }),
-      markStatus: async () => undefined,
+      loadDecryptedState: async () => null,
+      upsertProfile: async (params: Record<string, unknown>) => {
+        upsertedProfiles.push(params);
+        return {
+          id: 'profile-auto',
+          workspaceId: params['workspaceId'],
+          ownerActorId: params['ownerActorId'],
+          profileKey: params['profileKey'],
+          displayName: params['displayName'],
+          startUrl: params['startUrl'],
+          allowedDomains: params['allowedDomains'],
+          status: 'pending_login',
+          stateVersion: 0,
+          updatedAt: new Date().toISOString(),
+        };
+      },
+      saveEncryptedState: async (params: Record<string, unknown>) => {
+        savedStates.push(params);
+        return {
+          profileKey: params['profileKey'],
+          stateVersion: 1,
+          lastVerifiedAt: new Date().toISOString(),
+        };
+      },
+      markStatus: async (
+        _workspaceId: string,
+        _ownerActorId: string,
+        profileKey: string,
+        status: string,
+      ) => {
+        markedStatuses.push({ profileKey, status });
+      },
       deleteProfile: async () => undefined,
+    },
+    browserLocalAccessGrantStore: {
+      listGrants: async (workspaceId: string, ownerActorId: string) =>
+        [...(grantStore.get(`${workspaceId}\u0000${ownerActorId}`) ?? [])].sort((a, b) =>
+          a.origin.localeCompare(b.origin),
+        ),
+      addGrant: async (workspaceId: string, ownerActorId: string, origin: string) => {
+        const key = `${workspaceId}\u0000${ownerActorId}`;
+        const list = grantStore.get(key) ?? [];
+        const existing = list.find((grant) => grant.origin === origin);
+        if (existing !== undefined) return existing;
+        const created = {
+          workspaceId,
+          ownerActorId,
+          origin,
+          createdAt: new Date().toISOString(),
+        };
+        list.push(created);
+        grantStore.set(key, list);
+        return created;
+      },
+      removeGrant: async (workspaceId: string, ownerActorId: string, origin: string) => {
+        const key = `${workspaceId}\u0000${ownerActorId}`;
+        const list = grantStore.get(key) ?? [];
+        grantStore.set(
+          key,
+          list.filter((grant) => grant.origin !== origin),
+        );
+      },
     },
   } as unknown as Dependencies;
 
-  return { deps, triggered, released, inserted: () => insertCalls, published, browserReleased, abortedJobs };
+  return {
+    deps,
+    triggered,
+    released,
+    inserted: () => insertCalls,
+    published,
+    browserReleased,
+    abortedJobs,
+    resolvedInterruptions,
+    resumedLogins,
+    upsertedProfiles,
+    savedStates,
+    markedStatuses,
+    grantStore,
+    createdSessions,
+    exportStateCalls,
+  };
 }
 
 async function resume(
@@ -641,5 +801,1111 @@ describe('POST /profiles/:key/login-session countdown semantics (P1-3 / m-2)', (
     // ~600s, matching `idleTimeoutSec`; comfortably above the 60s ticket and below 900s.
     expect(remainingMs).toBeGreaterThan(9.5 * 60 * 1000);
     expect(remainingMs).toBeLessThanOrEqual(10.5 * 60 * 1000);
+  });
+});
+
+/** A checkpoint event of any browser kind, for the unified-decision and kind-aware routes. */
+function checkpointOfKind(
+  kind: 'browser_login' | 'local_network_access' | 'sensitive_action',
+  suspended = false,
+  payload: Record<string, unknown> = {},
+): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId: 'step-1',
+    attempt: 1,
+    seq: 1,
+    ts: 1,
+    kind: 'checkpoint_waiting',
+    payload: { checkpointKind: kind, browserSessionId: 'sess-1', suspended, ...payload },
+  } as CanvasStreamEvent;
+}
+
+function anonymousSession(): Record<string, unknown> {
+  return {
+    sessionId: 'sess-1',
+    workspaceId: WORKSPACE,
+    ownerActorId: 'actor-1',
+    status: 'active',
+  };
+}
+
+function jsonRequest(path: string, method: string, body: unknown): Request {
+  return new Request(`http://127.0.0.1${path}`, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+describe('POST /sessions/:id/complete-login — implicit site session', () => {
+  it('upserts auto.<domain>, saves the encrypted state and resumes in place when no profileKey is given', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/abc',
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: 'active',
+      resumed: true,
+      profileKey: 'auto.douyin.com',
+    });
+    expect(state.upsertedProfiles).toHaveLength(1);
+    expect(state.upsertedProfiles[0]).toMatchObject({
+      profileKey: 'auto.douyin.com',
+      displayName: 'douyin.com',
+      startUrl: 'https://www.douyin.com/user/abc',
+      allowedDomains: ['douyin.com', '*.douyin.com'],
+    });
+    expect(state.savedStates).toHaveLength(1);
+    expect(state.savedStates[0]).toMatchObject({
+      profileKey: 'auto.douyin.com',
+      expectedVersion: 0,
+    });
+    expect(state.resumedLogins).toEqual(['sess-1']);
+    // The waiting tool call was resumed, so the container must not be released.
+    expect(state.released).toHaveLength(0);
+  });
+
+  it('does not persist a site session for a localhost page but still resumes the login', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'http://localhost:3000/dashboard',
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'active', resumed: true });
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.resumedLogins).toEqual(['sess-1']);
+  });
+
+  it('releases the session when there is no waiting login (settings pre-login)', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/abc',
+      interruptionResolved: false,
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ resumed: false });
+    expect(state.released).toEqual(['sess-1']);
+  });
+});
+
+describe('POST /sessions/:id/interruption-decision', () => {
+  it('browser_login + login_completed saves the implicit site session and resolves the waiting login', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.github.com/settings',
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-1',
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: 'active',
+      resumed: true,
+      resolved: true,
+      profileKey: 'auto.github.com',
+    });
+    expect(state.upsertedProfiles[0]).toMatchObject({
+      profileKey: 'auto.github.com',
+      displayName: 'github.com',
+      allowedDomains: ['github.com', '*.github.com'],
+    });
+    expect(state.savedStates).toHaveLength(1);
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-1', outcome: 'resumed' },
+    ]);
+    expect(state.released).toHaveLength(0);
+  });
+
+  it('local_network_access allow_once resolves the parked navigation with allow_once', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, decision: 'allow_once' });
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-local', outcome: 'allow_once' },
+    ]);
+  });
+
+  it('local_network_access allow_once with remember=true resolves as allow_remember', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+        remember: true,
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ decision: 'allow_remember' });
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-local', outcome: 'allow_remember' },
+    ]);
+  });
+
+  it('local_network_access allow_remember resolves as allow_remember and deny as deny', async () => {
+    const allowState = harness({});
+    const allowRoutes = createBrowserRoutes(allowState.deps);
+    const allowResponse = await allowRoutes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_remember',
+      }),
+    );
+    expect(allowResponse.status).toBe(200);
+    expect(allowState.resolvedInterruptions[0]?.outcome).toBe('allow_remember');
+
+    const denyState = harness({});
+    const denyRoutes = createBrowserRoutes(denyState.deps);
+    const denyResponse = await denyRoutes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'deny',
+      }),
+    );
+    expect(denyResponse.status).toBe(200);
+    expect(denyState.resolvedInterruptions[0]?.outcome).toBe('deny');
+  });
+
+  it('local_network_access rejects an unknown decision with 400', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointKind: 'local_network_access',
+        decision: 'approve',
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(state.resolvedInterruptions).toHaveLength(0);
+  });
+
+  it('sensitive_action approves and cancels the parked tool call', async () => {
+    const approveState = harness({});
+    const approveRoutes = createBrowserRoutes(approveState.deps);
+    const approveResponse = await approveRoutes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-sensitive',
+        checkpointKind: 'sensitive_action',
+        decision: 'approve',
+      }),
+    );
+    expect(approveResponse.status).toBe(200);
+    expect(approveState.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-sensitive', outcome: 'approve' },
+    ]);
+
+    const cancelState = harness({});
+    const cancelRoutes = createBrowserRoutes(cancelState.deps);
+    const cancelResponse = await cancelRoutes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-sensitive',
+        checkpointKind: 'sensitive_action',
+        decision: 'cancel',
+      }),
+    );
+    expect(cancelResponse.status).toBe(200);
+    expect(cancelState.resolvedInterruptions[0]?.outcome).toBe('cancel');
+  });
+
+  it('returns 409 when no interruption is pending for the session', async () => {
+    const state = harness({ interruptionResolved: false });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointKind: 'sensitive_action',
+        decision: 'approve',
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'no_pending_interruption' });
+  });
+
+  it('returns 409 for an unmatched browser_login checkpointId without releasing the container', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/1',
+      interruptionResolved: false,
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'stale-id',
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(state.released).toHaveLength(0);
+  });
+
+  it('refuses a session that belongs to another owner', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'someone-else',
+        status: 'active',
+      },
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointKind: 'sensitive_action',
+        decision: 'approve',
+      }),
+    );
+    expect(response.status).toBe(403);
+    expect(state.resolvedInterruptions).toHaveLength(0);
+  });
+
+  it('rejects an unknown checkpointKind', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointKind: 'artifact_approval',
+        decision: 'approve',
+      }),
+    );
+    expect(response.status).toBe(400);
+  });
+});
+
+describe('kind-aware resume and abort routes', () => {
+  it('refuses to re-run a suspended local_network_access checkpoint', async () => {
+    const state = harness({ events: [checkpointOfKind('local_network_access', true)] });
+    const response = await resume(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'not_resumable' });
+    expect(state.triggered).toHaveLength(0);
+  });
+
+  it('refuses to re-run a suspended sensitive_action checkpoint', async () => {
+    const state = harness({ events: [checkpointOfKind('sensitive_action', true)] });
+    const response = await resume(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'not_resumable' });
+    expect(state.triggered).toHaveLength(0);
+  });
+
+  it('aborts and releases the session for a local_network_access checkpoint', async () => {
+    const state = harness({
+      events: [checkpointOfKind('local_network_access', false, { origin: 'http://localhost:3000' })],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.browserReleased).toEqual(['login_aborted_by_operator']);
+    expect(state.abortedJobs).toEqual(['job-1']);
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(true);
+  });
+});
+
+describe('POST /profiles/:key/revoke', () => {
+  it('marks the profile revoked and returns the updated row', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github/revoke', { method: 'POST', body: '{}' }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.markedStatuses).toEqual([{ profileKey: 'github', status: 'revoked' }]);
+    expect(await response.json()).toMatchObject({ ok: true, profile: { status: 'revoked' } });
+  });
+
+  it('returns 404 for a profile that does not exist', async () => {
+    const state = harness({});
+    (state.deps.browserProfileStore as unknown as { getProfile: () => Promise<null> }).getProfile =
+      async () => null;
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/missing/revoke', { method: 'POST', body: '{}' }),
+    );
+    expect(response.status).toBe(404);
+    expect(state.markedStatuses).toHaveLength(0);
+  });
+});
+
+describe('profileKey pattern accepts implicit site keys', () => {
+  it('accepts an auto.<domain> profileKey', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/profiles', 'POST', {
+        profileKey: 'auto.douyin.com',
+        displayName: 'douyin.com',
+        startUrl: 'https://www.douyin.com/',
+        allowedDomains: ['douyin.com', '*.douyin.com'],
+      }),
+    );
+    expect(response.status).toBe(200);
+  });
+});
+
+describe('local-access-grants API', () => {
+  it('POST normalizes the origin, GET lists it and DELETE removes it', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const created = await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'http://LOCALHOST:80/' }),
+    );
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ grant: { origin: 'http://localhost' } });
+
+    const listed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    const listBody = (await listed.json()) as { grants: Array<{ origin: string }> };
+    expect(listBody.grants.map((grant) => grant.origin)).toEqual(['http://localhost']);
+
+    const deleted = await routes.api.request(
+      new Request(
+        `http://127.0.0.1/local-access-grants?origin=${encodeURIComponent('http://localhost:80')}`,
+        { method: 'DELETE' },
+      ),
+    );
+    expect(deleted.status).toBe(200);
+    const after = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await after.json()) as { grants: unknown[] }).grants).toEqual([]);
+  });
+
+  it('accepts DELETE with a JSON body origin', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'http://192.168.1.10:8080' }),
+    );
+    const deleted = await routes.api.request(
+      jsonRequest('/local-access-grants', 'DELETE', { origin: 'http://192.168.1.10:8080' }),
+    );
+    expect(deleted.status).toBe(200);
+    const listed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await listed.json()) as { grants: unknown[] }).grants).toEqual([]);
+  });
+
+  it('rejects a non-http(s) origin with 400', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'file:///etc/passwd' }),
+    );
+    expect(response.status).toBe(400);
+    const listed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await listed.json()) as { grants: unknown[] }).grants).toEqual([]);
+  });
+
+  it('rejects hard-blocked and public origins (only local_private is grantable)', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const rejected = [
+      'http://169.254.169.254',
+      'https://example.com',
+      'http://localhost:3099',
+      'http://localhost:3000',
+      'http://metadata.google.internal',
+    ];
+    for (const origin of rejected) {
+      const response = await routes.api.request(
+        jsonRequest('/local-access-grants', 'POST', { origin }),
+      );
+      expect(response.status, origin).toBe(400);
+      expect(await response.json()).toMatchObject({ code: 'not_local_private' });
+    }
+    const listed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await listed.json()) as { grants: unknown[] }).grants).toEqual([]);
+  });
+
+  it('isolates grants between workspace/owner identities', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'http://localhost:8080' }),
+    );
+
+    const auth = state.deps.auth as unknown as {
+      verifyRequest: () => Promise<{ actorId: string; workspaceId: string }>;
+    };
+    const original = auth.verifyRequest;
+    auth.verifyRequest = async () => ({ actorId: 'actor-2', workspaceId: 'ws-2' });
+
+    const otherListed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await otherListed.json()) as { grants: unknown[] }).grants).toEqual([]);
+
+    // Same origin, different owner: a separate grant row, not a cross-tenant read.
+    await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'http://localhost:8080' }),
+    );
+    const otherAfter = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await otherAfter.json()) as { grants: unknown[] }).grants).toHaveLength(1);
+
+    auth.verifyRequest = original;
+    const mine = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(((await mine.json()) as { grants: unknown[] }).grants).toHaveLength(1);
+  });
+
+  it('requires authentication', async () => {
+    const state = harness({});
+    const auth = state.deps.auth as unknown as {
+      verifyRequest: () => Promise<null>;
+    };
+    auth.verifyRequest = async () => null;
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
+    expect(response.status).toBe(401);
+  });
+});
+
+/** A state snapshot polluted with credentials from two different sites. */
+function mixedSiteState(): SerializedBrowserState {
+  return {
+    schemaVersion: 1,
+    storageState: {
+      cookies: [
+        { name: 'douyin_sid', value: 'a-cookie', domain: '.douyin.com', path: '/' },
+        { name: 'github_sid', value: 'b-cookie', domain: '.github.com', path: '/' },
+        { name: 'github_host', value: 'b-host', domain: 'github.com', path: '/' },
+      ],
+      origins: [
+        {
+          origin: 'https://www.douyin.com',
+          localStorage: [{ name: 'douyin_token', value: 'a-local' }],
+        },
+        {
+          origin: 'https://github.com',
+          localStorage: [{ name: 'github_token', value: 'b-local' }],
+        },
+      ],
+    },
+    sessionStorageByOrigin: {
+      'https://www.douyin.com': { douyinDraft: 'a-session' },
+      'https://github.com': { githubDraft: 'b-session' },
+    },
+    capturedAt: '2026-12-19T00:00:00.000Z',
+  };
+}
+
+describe('cross-site login persistence isolation (P0-1)', () => {
+  it('redirects a stale auto.<A> profileKey to auto.<B> and filters A-site credentials out', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://github.com/login',
+      exportedState: mixedSiteState(),
+      profiles: {
+        'auto.douyin.com': {
+          id: 'profile-a',
+          profileKey: 'auto.douyin.com',
+          status: 'active',
+          allowedDomains: ['douyin.com', '*.douyin.com'],
+          startUrl: 'https://www.douyin.com/',
+          stateVersion: 4,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', { profileKey: 'auto.douyin.com' }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'auto.github.com' });
+    // Only auto.github.com was upserted/saved; auto.douyin.com was never overwritten.
+    expect(state.upsertedProfiles.map((profile) => profile['profileKey'])).toEqual(['auto.github.com']);
+    expect(state.savedStates).toHaveLength(1);
+    expect(state.savedStates[0]).toMatchObject({
+      profileKey: 'auto.github.com',
+      expectedVersion: 0,
+    });
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(saved.storageState.cookies.map((cookie) => cookie['name'])).toEqual([
+      'github_sid',
+      'github_host',
+    ]);
+    expect(saved.storageState.origins.map((origin) => origin.origin)).toEqual(['https://github.com']);
+    expect(Object.keys(saved.sessionStorageByOrigin)).toEqual(['https://github.com']);
+    expect(JSON.stringify(saved)).not.toContain('douyin');
+  });
+
+  it('anonymous session on B saves only B-site entries into auto.<B>', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.github.com/login',
+      exportedState: mixedSiteState(),
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'auto.github.com' });
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(JSON.stringify(saved)).not.toContain('douyin');
+    expect(saved.storageState.cookies).toHaveLength(2);
+  });
+
+  it('an explicit profile bound to site A does not absorb a login completed on site B', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        status: 'active',
+      },
+      currentUrl: 'https://www.douyin.com/user/1',
+      exportedState: mixedSiteState(),
+      profiles: {
+        'github-main': {
+          id: 'profile-1',
+          profileKey: 'github-main',
+          status: 'active',
+          allowedDomains: ['github.com'],
+          startUrl: 'https://github.com/login',
+          stateVersion: 2,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    (
+      state.deps.browserProfileStore as unknown as {
+        listProfiles: () => Promise<unknown[]>;
+      }
+    ).listProfiles = async () => [{ id: 'profile-1', profileKey: 'github-main' }];
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'auto.douyin.com' });
+    expect(state.upsertedProfiles.map((profile) => profile['profileKey'])).toEqual(['auto.douyin.com']);
+    expect(state.savedStates.map((entry) => entry['profileKey'])).toEqual(['auto.douyin.com']);
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(saved.storageState.cookies.map((cookie) => cookie['name'])).toEqual(['douyin_sid']);
+    expect(JSON.stringify(saved)).not.toContain('github');
+  });
+
+  it('exports the full allowedDomains scope for a multi-domain human_login profile and still filters it', async () => {
+    const multiDomainState: SerializedBrowserState = {
+      schemaVersion: 1,
+      storageState: {
+        cookies: [
+          { name: 'alpha_sid', value: 'a', domain: '.alpha.com', path: '/' },
+          { name: 'beta_sid', value: 'b', domain: '.beta.com', path: '/' },
+          { name: 'evil_sid', value: 'c', domain: '.evil.example', path: '/' },
+        ],
+        origins: [
+          { origin: 'https://app.alpha.com', localStorage: [{ name: 'alpha_token', value: 'a' }] },
+          { origin: 'https://app.beta.com', localStorage: [{ name: 'beta_token', value: 'b' }] },
+          { origin: 'https://evil.example', localStorage: [{ name: 'evil', value: 'c' }] },
+        ],
+      },
+      sessionStorageByOrigin: {
+        'https://app.alpha.com': { alpha: 'a' },
+        'https://app.beta.com': { beta: 'b' },
+        'https://evil.example': { evil: 'c' },
+      },
+      capturedAt: '2026-12-19T00:00:00.000Z',
+    };
+    const allowedDomains = ['alpha.com', '*.alpha.com', 'beta.com', '*.beta.com'];
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-multi',
+        mode: 'human_login',
+        status: 'active',
+      },
+      currentUrl: 'https://accounts.google.com/o/oauth2/auth',
+      exportedState: multiDomainState,
+      profiles: {
+        'multi-site': {
+          id: 'profile-multi',
+          profileKey: 'multi-site',
+          status: 'active',
+          allowedDomains,
+          startUrl: 'https://app.alpha.com/login',
+          stateVersion: 1,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', { profileKey: 'multi-site' }),
+    );
+    expect(response.status).toBe(200);
+    // The provider is asked for the profile's full scope, not just its start domain.
+    expect(state.exportStateCalls).toHaveLength(1);
+    expect(state.exportStateCalls[0]?.options?.['allowedDomains']).toEqual(allowedDomains);
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(saved.storageState.cookies.map((cookie) => cookie['name']).sort()).toEqual([
+      'alpha_sid',
+      'beta_sid',
+    ]);
+    expect(saved.storageState.origins.map((origin) => origin.origin).sort()).toEqual([
+      'https://app.alpha.com',
+      'https://app.beta.com',
+    ]);
+    expect(Object.keys(saved.sessionStorageByOrigin).sort()).toEqual([
+      'https://app.alpha.com',
+      'https://app.beta.com',
+    ]);
+    expect(JSON.stringify(saved)).not.toContain('evil');
+  });
+
+  it('saves into an explicit profile only when its allowedDomains cover the page', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        status: 'active',
+      },
+      currentUrl: 'https://www.github.com/settings',
+      exportedState: mixedSiteState(),
+      profiles: {
+        'github-main': {
+          id: 'profile-1',
+          profileKey: 'github-main',
+          status: 'active',
+          allowedDomains: ['github.com'],
+          startUrl: 'https://github.com/login',
+          stateVersion: 2,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    (
+      state.deps.browserProfileStore as unknown as {
+        listProfiles: () => Promise<unknown[]>;
+      }
+    ).listProfiles = async () => [{ id: 'profile-1', profileKey: 'github-main' }];
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'github-main' });
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates[0]).toMatchObject({ profileKey: 'github-main', expectedVersion: 2 });
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(JSON.stringify(saved)).not.toContain('douyin');
+  });
+
+  it('keeps an explicit human_login session bound to its profile when it finishes on an OAuth page', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'human_login',
+        status: 'active',
+      },
+      // The operator finished signing in on a third-party OAuth page.
+      currentUrl: 'https://accounts.google.com/o/oauth2/auth',
+      exportedState: mixedSiteState(),
+      profiles: {
+        'github-main': {
+          id: 'profile-1',
+          profileKey: 'github-main',
+          status: 'active',
+          allowedDomains: ['github.com'],
+          startUrl: 'https://github.com/login',
+          stateVersion: 2,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', { profileKey: 'github-main' }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'github-main' });
+    expect(state.savedStates[0]).toMatchObject({ profileKey: 'github-main', expectedVersion: 2 });
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    // Filtered to the profile's allowedDomains: no OAuth-provider or other-site cookies leak in.
+    expect(JSON.stringify(saved)).not.toContain('douyin');
+    expect(JSON.stringify(saved)).not.toContain('accounts.google.com');
+    expect(saved.storageState.cookies.map((cookie) => cookie['name'])).toEqual([
+      'github_sid',
+      'github_host',
+    ]);
+  });
+
+  it('keeps an implicit human_login window on its own site when it finishes on an OAuth page', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-auto-github',
+        mode: 'human_login',
+        status: 'active',
+      },
+      currentUrl: 'https://accounts.google.com/o/oauth2/auth',
+      exportedState: mixedSiteState(),
+      profiles: {
+        'auto.github.com': {
+          id: 'profile-auto-github',
+          profileKey: 'auto.github.com',
+          status: 'pending_login',
+          allowedDomains: ['github.com', '*.github.com'],
+          startUrl: 'https://github.com/login',
+          stateVersion: 0,
+          updatedAt: '2026-12-18T00:00:00.000Z',
+        },
+      },
+    });
+    (
+      state.deps.browserProfileStore as unknown as {
+        listProfiles: () => Promise<unknown[]>;
+      }
+    ).listProfiles = async () => [{ id: 'profile-auto-github', profileKey: 'auto.github.com' }];
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ profileKey: 'auto.github.com' });
+    expect(state.savedStates[0]).toMatchObject({
+      profileKey: 'auto.github.com',
+      expectedVersion: 0,
+    });
+    const saved = state.savedStates[0]?.['state'] as SerializedBrowserState;
+    expect(JSON.stringify(saved)).not.toContain('douyin');
+    expect(JSON.stringify(saved)).not.toContain('accounts.google.com');
+  });
+});
+
+describe('POST /profiles/:key/login-session — human_login scope (P0-4)', () => {
+  it('creates a public-open human_login session (allowedDomains: []) even when the profile is scoped', async () => {
+    const state = harness({
+      profiles: {
+        github: {
+          id: 'profile-1',
+          profileKey: 'github',
+          status: 'active',
+          allowedDomains: ['github.com', '*.github.com'],
+          startUrl: 'https://github.com/login',
+          stateVersion: 1,
+        },
+      },
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github/login-session', { method: 'POST', body: '{}' }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.createdSessions).toHaveLength(1);
+    expect(state.createdSessions[0]).toMatchObject({
+      mode: 'human_login',
+      allowedDomains: [],
+      initialUrl: 'https://github.com/login',
+    });
+  });
+});
+
+describe('checkpoint_resolved publishing (P0-5)', () => {
+  it('complete-login publishes checkpoint_resolved when it resumes a waiting login', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/1',
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    const resolved = state.published.find((event) => (event.kind as string) === 'checkpoint_resolved');
+    expect(resolved).toBeDefined();
+    expect(resolved).toMatchObject({
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      payload: {
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+        nodeId: 'step-1',
+        attempt: 1,
+      },
+    });
+  });
+
+  it('complete-login does not publish checkpoint_resolved when there is no waiter', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/1',
+      interruptionResolved: false,
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(
+      state.published.some((event) => (event.kind as string) === 'checkpoint_resolved'),
+    ).toBe(false);
+  });
+
+  it('interruption-decision local_network_access publishes checkpoint_resolved with checkpointId and decision', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+      }),
+    );
+    expect(response.status).toBe(200);
+    const resolved = state.published.find((event) => (event.kind as string) === 'checkpoint_resolved');
+    expect(resolved).toMatchObject({
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      payload: {
+        checkpointId: 'cp-local',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+        nodeId: 'step-1',
+        attempt: 1,
+      },
+    });
+  });
+
+  it('interruption-decision sensitive_action publishes checkpoint_resolved with the decision', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-sensitive',
+        checkpointKind: 'sensitive_action',
+        decision: 'cancel',
+      }),
+    );
+    expect(response.status).toBe(200);
+    const resolved = state.published.find((event) => (event.kind as string) === 'checkpoint_resolved');
+    expect(resolved).toMatchObject({
+      payload: {
+        checkpointId: 'cp-sensitive',
+        checkpointKind: 'sensitive_action',
+        decision: 'cancel',
+      },
+    });
+  });
+});
+
+describe('deployment network helpers (P1-2)', () => {
+  it('collects non-loopback interface IPs and skips loopback entries', () => {
+    const interfaces = {
+      lo0: [
+        { address: '127.0.0.1', family: 'IPv4', internal: true, mac: '', netmask: '', cidr: null, scopeid: 0 },
+      ],
+      lo: [
+        { address: '::1', family: 'IPv6', internal: true, mac: '', netmask: '', cidr: null, scopeid: 0 },
+      ],
+      en0: [
+        { address: '192.168.1.5', family: 'IPv4', internal: false, mac: '', netmask: '', cidr: null, scopeid: 0 },
+        { address: 'fe80::1', family: 'IPv6', internal: false, mac: '', netmask: '', cidr: null, scopeid: 0 },
+      ],
+      en1: [
+        { address: '127.0.0.2', family: 'IPv4', internal: false, mac: '', netmask: '', cidr: null, scopeid: 0 },
+      ],
+    };
+    const ips = collectHostInterfaceIps(
+      interfaces as unknown as Parameters<typeof collectHostInterfaceIps>[0],
+    );
+    expect(ips).toEqual(['192.168.1.5', 'fe80::1']);
+  });
+
+  it('deploymentBlockedLocalPorts includes static defaults and config-derived ports', () => {
+    const ports = deploymentBlockedLocalPorts({
+      port: 4321,
+      databaseUrl: 'postgres://u:p@db.example:6543/x',
+      inngest: { baseUrl: 'http://127.0.0.1:9999' },
+    });
+    expect(ports).toEqual(
+      expect.arrayContaining([3000, 3080, 3099, 5174, 5432, 55432, 8288, 9222, 9223, 4321, 6543, 9999]),
+    );
+  });
+
+  it('explicitProfileKeyForCheckpoint drops implicit auto.* keys only', () => {
+    expect(explicitProfileKeyForCheckpoint('auto.douyin.com')).toBeUndefined();
+    expect(explicitProfileKeyForCheckpoint('github')).toBe('github');
+    expect(explicitProfileKeyForCheckpoint(undefined)).toBeUndefined();
+  });
+
+  it('hard-blocks infrastructure ports on host interface IPs without mis-blocking public non-standard ports', () => {
+    const hostIp = collectHostInterfaceIps()[0] ?? '203.0.113.10';
+    const portBlacklist = deploymentBlockedLocalPorts(undefined);
+    expect(
+      classifyNavigationTarget({
+        url: `http://${hostIp}:3099`,
+        mode: 'selfhost',
+        portBlacklist,
+        hostInterfaceIps: [hostIp],
+      }),
+    ).toBe('hard_block');
+    expect(
+      classifyNavigationTarget({
+        url: 'https://example.com:3000',
+        mode: 'selfhost',
+        portBlacklist,
+        hostInterfaceIps: [hostIp],
+      }),
+    ).toBe('public');
+  });
+});
+
+describe('lazy site-session resolver (P2-6)', () => {
+  it('returns decrypted state on a hit', async () => {
+    const stateObj: SerializedBrowserState = {
+      schemaVersion: 1,
+      storageState: { cookies: [], origins: [] },
+      sessionStorageByOrigin: {},
+      capturedAt: '2026-12-19T00:00:00.000Z',
+    };
+    const store = {
+      findActiveProfileForSite: async () => ({ profileKey: 'auto.douyin.com', status: 'active' }),
+      loadDecryptedState: async () => ({ profile: { profileKey: 'auto.douyin.com' }, state: stateObj }),
+    };
+    const resolved = await resolveSiteSessionState(store as never, {
+      workspaceId: 'ws',
+      actorId: 'a',
+      registrableDomain: 'douyin.com',
+    });
+    expect(resolved).toEqual({ profileKey: 'auto.douyin.com', state: stateObj });
+  });
+
+  it('logs a credential-free error and rethrows when decryption fails instead of silently degrading', async () => {
+    const errors: unknown[][] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args);
+    });
+    try {
+      const store = {
+        findActiveProfileForSite: async () => ({ profileKey: 'auto.douyin.com', status: 'active' }),
+        loadDecryptedState: async () => {
+          throw new Error('browser state ciphertext failed authentication tag check');
+        },
+      };
+      await expect(
+        resolveSiteSessionState(store as never, {
+          workspaceId: 'ws',
+          actorId: 'a',
+          registrableDomain: 'douyin.com',
+        }),
+      ).rejects.toThrow('authentication tag');
+      expect(errors).toHaveLength(1);
+      const logged = errors.flat().map(String).join(' ');
+      expect(logged).toContain('auto.douyin.com');
+      expect(logged).not.toContain('CIPHERTEXT_SECRET');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns null when no active profile matches', async () => {
+    const store = {
+      findActiveProfileForSite: async () => null,
+      loadDecryptedState: async () => {
+        throw new Error('must not be called');
+      },
+    };
+    expect(
+      await resolveSiteSessionState(store as never, {
+        workspaceId: 'ws',
+        actorId: 'a',
+        registrableDomain: 'github.com',
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('gateway onCheckpointResolved bridge (deps)', () => {
+  function fakeEventBus(): {
+    published: CanvasStreamEvent[];
+    publish: (runId: string, event: CanvasStreamEvent) => Promise<void>;
+  } {
+    const published: CanvasStreamEvent[] = [];
+    return {
+      published,
+      publish: async (_runId, event) => {
+        published.push(event);
+      },
+    };
+  }
+
+  it('publishes one checkpoint_resolved event for a recorded checkpoint id, at most once', async () => {
+    const bus = fakeEventBus();
+    const publisher = createCheckpointResolutionPublisher(bus as never);
+    publisher.record({
+      checkpointId: 'cp-1',
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 2,
+      checkpointKind: 'local_network_access',
+    });
+    await publisher.publish('cp-1', 'local_network_access', 'deny');
+    await publisher.publish('cp-1', 'local_network_access', 'deny');
+    expect(bus.published).toHaveLength(1);
+    expect(bus.published[0]).toMatchObject({
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 2,
+      kind: 'checkpoint_resolved',
+      payload: {
+        checkpointId: 'cp-1',
+        checkpointKind: 'local_network_access',
+        decision: 'deny',
+        nodeId: 'step-1',
+        attempt: 2,
+      },
+    });
+  });
+
+  it('ignores a resolution for a checkpoint that was never recorded', async () => {
+    const bus = fakeEventBus();
+    const publisher = createCheckpointResolutionPublisher(bus as never);
+    await publisher.publish('cp-unknown', 'sensitive_action', 'cancel');
+    expect(bus.published).toHaveLength(0);
+  });
+
+  it('ignores an empty checkpoint id', async () => {
+    const bus = fakeEventBus();
+    const publisher = createCheckpointResolutionPublisher(bus as never);
+    await publisher.publish(undefined, 'sensitive_action', 'cancel');
+    expect(bus.published).toHaveLength(0);
   });
 });

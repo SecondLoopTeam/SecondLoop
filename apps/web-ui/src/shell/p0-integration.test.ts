@@ -394,3 +394,78 @@ describe('run data panel docking (P1-4)', () => {
     expect(app).toContain('onToggleExpanded={() => setDataPanelExpanded((value) => !value)}');
   });
 });
+
+describe('unified browser interruption wiring (WP5b)', () => {
+  it('routes card interruptions to the dedicated dialogs and mounts them', () => {
+    expect(app).toContain("from './shell/LocalAccessDialog.js'");
+    expect(app).toContain("from './shell/SensitiveActionDialog.js'");
+    expect(app).toContain('onOpenInterruption={openInterruptionForNode}');
+    expect(app).toContain('<LocalAccessDialog');
+    expect(app).toContain('<SensitiveActionDialog');
+    expect(app).toMatch(/if \(kind === 'local_network_access'\) setLocalAccessDialog\(approval\)/u);
+    expect(app).toMatch(/else if \(kind === 'sensitive_action'\) setSensitiveActionDialog\(approval\)/u);
+  });
+
+  it('auto-opens a new browser checkpoint while on the workbench and remembers manual dismissal', () => {
+    expect(app).toContain('dismissedCheckpointsRef');
+    expect(app).toContain('pendingCheckpointKey');
+    expect(app).toMatch(/const candidate = pendingApprovals\.find\(\(entry\) => \{/u);
+    expect(app).toContain('!dismissedCheckpointsRef.current.has(key)');
+    expect(app).toMatch(/candidate\.checkpointKind === 'browser_login'\) setLoginDrawer\(candidate\)/u);
+    expect(app).toMatch(/candidate\.checkpointKind === 'local_network_access'\) setLocalAccessDialog\(candidate\)/u);
+    expect(app).toMatch(/candidate\.checkpointKind === 'sensitive_action'\) setSensitiveActionDialog\(candidate\)/u);
+    // The pending badge / card can still reopen a dismissed checkpoint.
+    expect(app).toMatch(/next\.checkpointKind === 'local_network_access'\) setLocalAccessDialog\(next\)/u);
+    expect(app).toMatch(/next\.checkpointKind === 'sensitive_action'\) setSensitiveActionDialog\(next\)/u);
+  });
+
+  it('counts the top-bar badge by checkpoint kind', () => {
+    expect(app).toContain('pendingLocalAccess={');
+    expect(app).toContain('pendingSensitiveActions={');
+    expect(app).toContain("entry.checkpointKind === undefined");
+    expect(app).toContain("entry.checkpointKind === 'browser_login'");
+    expect(app).toContain("entry.checkpointKind === 'local_network_access'");
+    expect(app).toContain("entry.checkpointKind === 'sensitive_action'");
+  });
+
+  it('passes siteDomain, hint and checkpointId into the login drawer', () => {
+    expect(app).toContain('{ checkpointId: loginDrawer.checkpointId }');
+    expect(app).toContain('{ siteDomain: loginDrawer.siteDomain }');
+    expect(app).toContain('{ hint: loginDrawer.hint }');
+  });
+});
+
+describe('WP5b rework: SSE immediacy, resolved cleanup and suspended handling', () => {
+  it('refreshes pending approvals immediately when SSE delivers a checkpoint event', () => {
+    expect(app).toContain('const displayEvents = useMemo(() => sanitizeStreamEvents(stream.events)');
+    expect(app).toContain("fresh.some((event) => event.kind === 'checkpoint_waiting')");
+    expect(app).toMatch(/if \(hasWaiting \|\| resolutions\.length > 0\) void refreshPendingApprovals\(\)/u);
+    expect(app).toContain('streamCursorRef');
+  });
+
+  it('closes dialogs and clears state on checkpoint_resolved and marks it resolved', () => {
+    expect(app).toContain("event.kind === 'checkpoint_resolved'");
+    expect(app).toContain('resolvedCheckpointsRef');
+    expect(app).toContain('approvalMatchesResolution');
+    expect(app).toContain('markCheckpointResolved');
+    expect(app).toMatch(/resolvedCheckpointsRef\.current\.has\(key\)/u);
+    expect(app).toMatch(/setLoginDrawer\(\(current\) => \{[\s\S]*?!matchesResolved\(current\)[\s\S]*?return null;/u);
+    expect(app).toMatch(/setLocalAccessDialog\(\(current\) => \{[\s\S]*?!matchesResolved\(current\)[\s\S]*?return null;/u);
+    expect(app).toMatch(/setSensitiveActionDialog\(\(current\) => \{[\s\S]*?!matchesResolved\(current\)[\s\S]*?return null;/u);
+  });
+
+  it('builds dialog payloads from the live stream before pending syncs', () => {
+    expect(app).toContain('approvalFromCheckpoint');
+    expect(app).toMatch(/checkpoint\?\.checkpointKind === 'browser_login'[\s\S]*?approvalFromCheckpoint\(/u);
+    expect(app).toMatch(/const approval =[\s\S]*?match \?\? approvalFromCheckpoint\(/u);
+  });
+
+  it('hides legacy non-login suspended checkpoints from pending, dialogs and the canvas', () => {
+    expect(app).toContain('isHiddenSuspendedInterruption');
+    expect(app).toContain('sanitizeStreamEvents');
+    expect(app).toContain("entry.checkpointKind !== 'browser_login'");
+    expect(app).toMatch(/if \(checkpoint\.suspended === true\) return;/u);
+    expect(app).toContain('events={displayEvents}');
+    expect(app).toContain('deriveNodeStreams(displayEvents');
+  });
+});

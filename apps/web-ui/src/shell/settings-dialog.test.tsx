@@ -88,16 +88,16 @@ describe('SettingsDialog heading follows the active tab', () => {
   it('switches to the accounts heading and drops the model subtitle', async () => {
     const container = await mount();
     await act(async () => {
-      buttonByText(container, '账号连接').click();
+      buttonByText(container, '网站会话').click();
     });
-    expect(title(container)).toBe('账号连接');
-    expect(container.textContent).toContain('预登录常用站点');
+    expect(title(container)).toBe('网站会话');
+    expect(container.textContent).toContain('自动记住已登录的网站');
     // The model-credential subtitle must not sit on top of the accounts tab.
     expect(container.textContent).not.toContain('首次使用只需配置 Agent 模型即可开始');
   });
 
   it('opens directly on the accounts heading when asked', async () => {
     const container = await mount('accounts');
-    expect(title(container)).toBe('账号连接');
+    expect(title(container)).toBe('网站会话');
   });
 });

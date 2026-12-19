@@ -66,10 +66,10 @@ describe('reconnect degrades path A -> path B on a released session', () => {
   it('re-issues the ticket, then falls back to a fresh login session for the profile', () => {
     expect(drawer).toContain('const reconnect = useCallback');
     expect(drawer).toContain('issueBrowserLiveViewTicket(session.sessionId)');
-    // The catch branch must open a fresh login session rather than surface a 404.
-    expect(drawer).toMatch(
-      /catch \{[\s\S]*?props\.profileKey[\s\S]*?startBrowserLoginSession\(props\.profileKey\)/u,
-    );
+    // The catch branch degrades to a fresh session (explicit profile or implicit site key)
+    // instead of surfacing a 404 or demanding a pre-bound profileKey.
+    expect(drawer).toContain('openFreshSession');
+    expect(drawer).toMatch(/catch \{[\s\S]*?const opened = await openFreshSession\(\)/u);
   });
 });
 

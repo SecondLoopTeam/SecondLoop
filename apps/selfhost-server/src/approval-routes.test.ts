@@ -106,6 +106,41 @@ function browserLogin(
   } as CanvasStreamEvent;
 }
 
+function browserCheckpoint(
+  seq: number,
+  nodeId: string,
+  checkpointKind: 'browser_login' | 'local_network_access' | 'sensitive_action',
+  payload: Record<string, unknown>,
+  attempt = 1,
+): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId,
+    attempt,
+    seq,
+    kind: 'checkpoint_waiting',
+    payload: { checkpointKind, ...payload },
+    ts: seq,
+  } as CanvasStreamEvent;
+}
+
+function checkpointResolved(
+  seq: number,
+  nodeId: string,
+  payload: Record<string, unknown>,
+  attempt = 1,
+): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId,
+    attempt,
+    seq,
+    kind: 'checkpoint_resolved',
+    payload,
+    ts: seq,
+  } as CanvasStreamEvent;
+}
+
 function artifactReady(seq: number, nodeId: string, attempt = 1): CanvasStreamEvent {
   return {
     runId: 'run-1',
@@ -359,5 +394,310 @@ describe('GET /approvals/pending', () => {
     const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
 
     await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('lists a local_network_access checkpoint on a step node with its origin fields only', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          checkpointId: 'cp-1',
+          browserSessionId: 'sess-1',
+          reason: '请求访问本地地址 http://localhost:3000',
+          currentUrl: 'http://localhost:3000/',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+          waitTimeoutSec: 300,
+          deadlineAt: '2026-12-15T10:05:00.000Z',
+          // Fields belonging to another kind must not leak through the whitelist.
+          loginUrl: 'https://github.com/login',
+          action: '发布',
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<Record<string, unknown>> };
+    expect(body.approvals).toEqual([
+      {
+        runId: 'run-1',
+        nodeId: 'step-1',
+        attempt: 1,
+        artifactNodeId: 'step-1',
+        checkpointKind: 'local_network_access',
+        checkpointId: 'cp-1',
+        browserSessionId: 'sess-1',
+        reason: '请求访问本地地址 http://localhost:3000',
+        currentUrl: 'http://localhost:3000/',
+        origin: 'http://localhost:3000',
+        host: 'localhost',
+        port: 3000,
+        protocol: 'http:',
+        waitTimeoutSec: 300,
+        deadlineAt: '2026-12-15T10:05:00.000Z',
+      },
+    ]);
+    expect(body.approvals[0]).not.toHaveProperty('loginUrl');
+    expect(body.approvals[0]).not.toHaveProperty('action');
+  });
+
+  it('lists a sensitive_action checkpoint on a step node with its action fields only', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          checkpointId: 'cp-2',
+          browserSessionId: 'sess-1',
+          reason: '即将点击「确认支付」',
+          currentUrl: 'https://shop.example.com/checkout',
+          siteDomain: 'example.com',
+          action: '点击「确认支付」',
+          targetSite: 'example.com',
+          intent: '完成订单支付',
+          elementSummary: '确认支付',
+          origin: 'http://localhost:3000',
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<Record<string, unknown>> };
+    expect(body.approvals).toEqual([
+      {
+        runId: 'run-1',
+        nodeId: 'step-1',
+        attempt: 1,
+        artifactNodeId: 'step-1',
+        checkpointKind: 'sensitive_action',
+        checkpointId: 'cp-2',
+        browserSessionId: 'sess-1',
+        reason: '即将点击「确认支付」',
+        currentUrl: 'https://shop.example.com/checkout',
+        siteDomain: 'example.com',
+        action: '点击「确认支付」',
+        targetSite: 'example.com',
+        intent: '完成订单支付',
+        elementSummary: '确认支付',
+      },
+    ]);
+    expect(body.approvals[0]).not.toHaveProperty('origin');
+  });
+
+  it('drops a suspended local_network_access checkpoint on a failed run', async () => {
+    // Only a suspended browser_login outlives its run (path B). A local-access wait resolves
+    // deny/cancel in place on timeout, so a suspended variant is a dead checkpoint.
+    const app = harness({
+      graph: stepGraph(),
+      status: 'failed',
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+          suspended: true,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('drops a suspended local_network_access checkpoint even while the run is still live', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+          suspended: true,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('drops a suspended sensitive_action checkpoint on a failed run', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      status: 'failed',
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          browserSessionId: 'sess-1',
+          action: '点击「确认支付」',
+          suspended: true,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('drops an unsuspended sensitive_action checkpoint on a failed run', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      status: 'failed',
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          browserSessionId: 'sess-1',
+          action: '点击「确认支付」',
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('drops a local_network_access checkpoint resolved in place once the step fills its artifact', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+        }),
+        artifactReady(2, 'art-1'),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('clears a checkpoint immediately when checkpoint_resolved names its checkpointId', async () => {
+    // Path A in-place decision: no artifact_ready yet, but the operator already answered.
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          checkpointId: 'cp-1',
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+        }),
+        checkpointResolved(2, 'step-1', {
+          checkpointId: 'cp-1',
+          checkpointKind: 'local_network_access',
+          decision: 'allow_once',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('clears a checkpoint when checkpoint_resolved matches node+attempt+kind without a checkpointId', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          checkpointId: 'cp-sensitive',
+          browserSessionId: 'sess-1',
+          action: '点击「确认支付」',
+        }),
+        checkpointResolved(2, 'step-1', {
+          checkpointKind: 'sensitive_action',
+          decision: 'approve',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('keeps a newer checkpoint_waiting that arrived after a checkpoint_resolved for the same node', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          checkpointId: 'cp-1',
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+        }),
+        checkpointResolved(2, 'step-1', {
+          checkpointId: 'cp-1',
+          checkpointKind: 'local_network_access',
+          decision: 'allow_once',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+        browserCheckpoint(3, 'step-1', 'local_network_access', {
+          checkpointId: 'cp-2',
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:4000',
+          host: 'localhost',
+          port: 4000,
+          protocol: 'http:',
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<Record<string, unknown>> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]).toMatchObject({ checkpointId: 'cp-2', origin: 'http://localhost:4000' });
+  });
+
+  it('does not clear a checkpoint whose kind differs from the resolved event', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'local_network_access', {
+          checkpointId: 'cp-1',
+          browserSessionId: 'sess-1',
+          origin: 'http://localhost:3000',
+          host: 'localhost',
+          port: 3000,
+          protocol: 'http:',
+        }),
+        checkpointResolved(2, 'step-1', {
+          checkpointId: 'cp-other',
+          checkpointKind: 'sensitive_action',
+          decision: 'approve',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: unknown[] };
+    expect(body.approvals).toHaveLength(1);
   });
 });
