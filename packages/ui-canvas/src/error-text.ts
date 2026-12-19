@@ -42,8 +42,25 @@ export function describeRunError(message: string): string {
   }
   const browser = describeBrowserError(message);
   if (browser !== null) return browser;
+  // A manifest media-type rejection names the slot and the kind that failed. It used to
+  // reach the card untranslated (the manifest path prefix carries CJK, see the guard below),
+  // so translate the frame to Chinese while keeping the slot, the offending kind and the
+  // allowed set: those English identifiers are the diagnosis an operator needs.
+  const mediaType =
+    /(entry "[^"]+"|artifacts?\[\d+\]):\s*type must be one of (.*?), got "([^"]+)"/i.exec(
+      message,
+    );
+  if (mediaType !== null) {
+    const [, where, allowed, got] = mediaType;
+    return `产物类型“${got}”不受支持（${where}），可选类型：${allowed}。请检查该入口或上游产物的媒体类型设置`;
+  }
   const sanitized = hideLocalPaths(message);
-  if (sanitized !== '' && !/[\u4e00-\u9fff]/u.test(sanitized)) {
+  // Decide "does this already read as Chinese?" with the path placeholder removed: the
+  // placeholder `[本机路径]` is itself Chinese, so testing the raw sanitized string let any
+  // path-prefixed English error look localized and leak through untranslated. Without the
+  // placeholder, pure English falls through to the generic hint and real Chinese is kept.
+  const withoutPath = sanitized.split(LOCAL_PATH_PLACEHOLDER).join('');
+  if (withoutPath.trim() !== '' && !/[\u4e00-\u9fff]/u.test(withoutPath)) {
     return '这一步运行没有成功，请重试';
   }
   return sanitized;
@@ -134,8 +151,15 @@ function isBrowserErrorMessage(message: string): boolean {
  */
 const LOCAL_PATH = /(?<![:/\w])\/(?:[\w.@+-]+\/)+[\w.@+-]+/g;
 
+/**
+ * The Chinese marker that replaces a machine path. Defined once so the "is it already
+ * Chinese?" check can strip it before testing: the marker itself is Chinese and must not be
+ * mistaken for localized error text.
+ */
+const LOCAL_PATH_PLACEHOLDER = '[本机路径]';
+
 function hideLocalPaths(message: string): string {
-  return message.replace(LOCAL_PATH, '[本机路径]');
+  return message.replace(LOCAL_PATH, LOCAL_PATH_PLACEHOLDER);
 }
 
 /**

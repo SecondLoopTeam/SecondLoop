@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { MEDIA_EXTENSIONS } from '@secondloop/core';
+import type { ArtifactType } from '@secondloop/core';
 import type { SkillFrontmatter } from './skill-manifest.js';
 import {
   DEFAULT_PREFETCH_THRESHOLD_BYTES,
@@ -240,6 +242,50 @@ describe('prepareWorkspaceInput', () => {
     await expect(
       prepareWorkspaceInput({ inputDir, manifest: frontmatter() }),
     ).rejects.toThrowError(/HTTP 404/);
+  });
+
+  it('accepts a "text" entry — the media kind core allows for plain entry material', async () => {
+    // A `douyin-user-target` entry material is media `text`; before the fix the whitelist
+    // hardcoded a shorter list than core's `MediaKind`, so this rejected a legal item.
+    await seed({
+      index: {
+        target: {
+          ...envelope('target', 19, `${baseUrl}/files/small.md`),
+          type: 'text',
+          storageUri: 's3://bucket/target.txt',
+        },
+      },
+    });
+
+    const report = await prepareWorkspaceInput({
+      inputDir,
+      manifest: frontmatter({ prefetchInputs: true }),
+    });
+
+    expect(report.prefetched[0]?.relativePath).toBe('upstream/target/target.txt');
+    expect(
+      await readFile(join(inputDir, 'upstream', 'target', 'target.txt'), 'utf8'),
+    ).toBe('small artifact body');
+  });
+
+  it('accepts every media kind that core declares', async () => {
+    // The whitelist must be the same set as core's `MediaKind`, not a hand-kept subset.
+    // Enumerate core's own source of truth and confirm the manifest accepts each one.
+    const kinds = Object.keys(MEDIA_EXTENSIONS) as ArtifactType[];
+    const index: Record<string, unknown> = {};
+    for (const kind of kinds) {
+      index[kind] = { ...envelope(`${kind}-artifact`, 500, `${baseUrl}/files/none`), type: kind };
+    }
+    await seed({ index });
+
+    const report = await prepareWorkspaceInput({
+      inputDir,
+      manifest: frontmatter(),
+      prefetchThresholdBytes: 1,
+    });
+
+    expect(report.prefetched).toEqual([]);
+    expect(report.deferred.map((entry) => entry.inputSlot).sort()).toEqual([...kinds].sort());
   });
 
   it('rejects an inputSlot that would escape the upstream directory', async () => {

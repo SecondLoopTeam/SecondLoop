@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import { basename, join, posix } from 'node:path';
 import type { ArtifactEnvelope, ArtifactType, BlackboardSnapshot } from '@secondloop/core';
+import { ARTIFACT_TYPES, artifactExtension } from './artifact-types.js';
 import type { SkillManifest } from './skill-manifest.js';
 
 /**
@@ -66,15 +67,6 @@ export class WorkspaceInputError extends Error {
     this.name = 'WorkspaceInputError';
   }
 }
-
-const ARTIFACT_TYPES: readonly ArtifactType[] = [
-  'markdown',
-  'image',
-  'video',
-  'audio',
-  'json',
-  'bundle',
-];
 
 export async function prepareWorkspaceInput(
   options: PrepareWorkspaceInputOptions,
@@ -267,16 +259,6 @@ function deriveFileName(entry: InputIndexEntry, inputSlot: string, taken: Set<st
   }
 }
 
-const DEFAULT_EXTENSION_BY_TYPE: Record<ArtifactType, string> = {
-  markdown: '.md',
-  text: '.txt',
-  json: '.json',
-  image: '.png',
-  audio: '.wav',
-  video: '.mp4',
-  bundle: '.zip',
-};
-
 function extensionOf(entry: InputIndexEntry): string {
   const fromUri = safeBaseName(entry.storageUri);
   if (fromUri !== null) {
@@ -286,7 +268,7 @@ function extensionOf(entry: InputIndexEntry): string {
       if (extension.length > 1) return extension;
     }
   }
-  return DEFAULT_EXTENSION_BY_TYPE[entry.type] ?? '.bin';
+  return artifactExtension(entry.type);
 }
 
 function safeBaseName(value: string): string | null {

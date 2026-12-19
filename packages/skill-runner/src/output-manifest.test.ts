@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES } from '@secondloop/core';
+import type { ArtifactType } from '@secondloop/core';
 import { collectOutput, OutputManifestError, validateOutputManifest } from './output-manifest.js';
 
 /**
@@ -187,6 +189,32 @@ describe('collectOutput — structural validation', () => {
     await writeManifest(manifestWith([artifact('story.md', { mimeType: '   ' })]));
 
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/mimeType must be a non-empty string/);
+  });
+
+  it('accepts a "text" artifact type', async () => {
+    await writeFile(join(outputDir, 'notes.txt'), 'hello', 'utf8');
+    await writeManifest(
+      manifestWith([artifact('notes.txt', { type: 'text', mimeType: 'text/plain' })]),
+    );
+
+    const { artifacts } = await collectOutput({ outputDir });
+
+    expect(artifacts[0]?.type).toBe('text');
+  });
+
+  it('accepts every media kind that core declares', async () => {
+    const kinds = Object.keys(MEDIA_EXTENSIONS) as ArtifactType[];
+    const declared: unknown[] = [];
+    for (const kind of kinds) {
+      const name = `artifact.${MEDIA_EXTENSIONS[kind]}`;
+      await writeFile(join(outputDir, name), 'x', 'utf8');
+      declared.push({ relativePath: name, type: kind, mimeType: MEDIA_MIME_TYPES[kind] });
+    }
+    await writeManifest(manifestWith(declared));
+
+    const { artifacts } = await collectOutput({ outputDir });
+
+    expect(artifacts.map((entry) => entry.type).sort()).toEqual([...kinds].sort());
   });
 
   it('rejects a type outside the ArtifactType enum', async () => {

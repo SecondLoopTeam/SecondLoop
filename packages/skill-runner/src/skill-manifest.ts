@@ -9,6 +9,7 @@ import type {
   PortSpec,
 } from '@secondloop/core';
 import { SkillManifestError } from './skill-manifest-error.js';
+import { ARTIFACT_TYPES } from './artifact-types.js';
 import { parseFlowSequence, parseScalar, stripInlineComment } from './skill-manifest-scalars.js';
 
 /**
@@ -116,15 +117,7 @@ const DELIMITER = '---';
 const KEY_PATTERN = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/;
 const SEQUENCE_ITEM_PATTERN = /^-(?:\s+(.*))?$/;
 
-const MEDIA_KINDS: readonly MediaKind[] = [
-  'markdown',
-  'text',
-  'json',
-  'image',
-  'audio',
-  'video',
-  'bundle',
-];
+const MEDIA_KINDS: readonly MediaKind[] = ARTIFACT_TYPES;
 const CARDINALITIES: readonly Cardinality[] = ['single', 'list'];
 const FIELD_KINDS: readonly FieldKind[] = ['string', 'number', 'boolean', 'array', 'object'];
 const EXECUTION_TIERS: readonly ExecutionTier[] = ['fast', 'agentic'];
