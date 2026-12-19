@@ -297,6 +297,13 @@ export const providerCredentials = pgTable(
     defaultModel: text('default_model').notNull(),
     /** Reuse the `agent` role's endpoint and key instead of the columns above. */
     inheritAgent: boolean('inherit_agent').notNull().default(false),
+    /**
+     * Whether the model can read images, as last probed (Issue #25 Cap1).
+     *
+     * Three-state so an unclassifiable probe (timeout, 5xx, an unrelated 400) is never
+     * mistaken for "no vision". `unknown` is the absence of a verdict, not a negative one.
+     */
+    supportsVision: text('supports_vision').notNull().default('unknown'),
     advancedParamsJson: jsonb('advanced_params_json').notNull().default({}),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },

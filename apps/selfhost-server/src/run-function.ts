@@ -88,6 +88,13 @@ export async function awaitSandboxResult(params: {
   loadRecorded: (iteration: number) => Promise<RecordedSandboxResult | null>;
   waitForSlice: (stepId: string, seconds: number) => Promise<RecordedSandboxResult | null>;
   isPaused: () => boolean;
+  /**
+   * Whether the node was aborted/killed out from under the wait (Issue #25 Cap5). Checked
+   * before every slice so a stopped run returns `aborted` within one slice instead of
+   * spinning to the node's whole budget. A `null` row is the primary signal; this catches
+   * the kill-without-a-row case (the container was destroyed, so it can never report).
+   */
+  probeAbort?: () => Promise<boolean>;
 }): Promise<RecordedSandboxResult | null> {
   const sliceSec = params.sliceSec ?? 15;
   // Long enough to cover a full 30-minute attended takeover plus waits/margin; the stall or
@@ -100,6 +107,9 @@ export async function awaitSandboxResult(params: {
   while (activeWaited < params.budgetSec && pausedWaited < maxPausedSec) {
     const fromRow = await params.loadRecorded(iteration);
     if (fromRow !== null) return fromRow;
+    if (params.probeAbort !== undefined && (await params.probeAbort())) {
+      return { status: 'aborted', error: 'aborted before the node reported a result' };
+    }
     const paused = params.isPaused();
     const slice = Math.min(sliceSec, Math.max(1, params.budgetSec - activeWaited));
     const delivered = await params.waitForSlice(`${params.stepIdPrefix}:${iteration}`, slice);
@@ -272,12 +282,34 @@ export function createRunFunction(deps: Dependencies) {
         // source of truth, so a missed event costs one short slice, not the whole budget.
         const budgetSec =
           context.planned.node.budget?.timeoutSec ?? resolveDefaultActiveWallclockSec();
+        // Dropping the active marker is a terminal side effect. It runs inside a memoized
+        // step (and, on success, after `record` inside the record step) so a replay that
+        // re-enters this node to execute a later step cannot observe a half-finished node.
+        const clearActive = async (): Promise<void> => {
+          try {
+            await deps.repository.clearActiveJob?.(context.runId, context.planned.node.id);
+          } catch {
+            // Best effort: a stale marker must never fail the node's outcome.
+          }
+        };
+        const clearActiveInStep = async (): Promise<void> => {
+          await step.run(`clear-active:${context.planned.node.id}:${context.attempt}`, clearActive);
+        };
         const reported = await awaitSandboxResult({
           budgetSec,
           stepIdPrefix: `${context.planned.node.id}:${context.attempt}`,
+          // The row read *and* the abort probe share one memoized step. When Inngest replays
+          // the function body to execute a later step (e.g. `record`), this step returns its
+          // recorded value instead of re-probing live state — the probe can no longer see an
+          // already-cleared `active_jobs` row and turn a succeeded step into `aborted`.
           loadRecorded: (iteration) =>
             step.run(`sandbox-replay:${context.planned.node.id}:${context.attempt}:${iteration}`, () =>
-              loadRecordedSandboxResult(deps, context.runId, context.planned.node.id, context.attempt),
+              loadOrProbeSandboxResult(
+                deps,
+                context.runId,
+                context.planned.node.id,
+                context.attempt,
+              ),
             ),
           waitForSlice: async (stepId, seconds) => {
             const delivered = await step.waitForEvent(stepId, {
@@ -308,10 +340,16 @@ export function createRunFunction(deps: Dependencies) {
                 'node_timeout',
               )
               .catch(() => undefined);
+            // The job is gone; drop its active marker in the same terminal step so it can
+            // never be aborted/killed again.
+            await clearActive();
           });
           return { status: 'timed_out', error: `node ${context.planned.node.id} timed out` };
         }
         if (reported.status !== 'succeeded') {
+          // Any non-success reported result means the container is no longer live; close the
+          // active marker in a terminal memoized step before returning.
+          await clearActiveInStep();
           return {
             status: reported.status === 'aborted' ? 'aborted' : 'failed',
             error: reported.error ?? `sandbox reported ${reported.status}`,
@@ -327,6 +365,7 @@ export function createRunFunction(deps: Dependencies) {
         );
         const artifact = collected.artifact;
         if (artifact === null) {
+          await clearActiveInStep();
           return {
             status: 'failed',
             error: `sandbox reported success but recorded no artifact for ${context.planned.node.id}`,
@@ -344,6 +383,10 @@ export function createRunFunction(deps: Dependencies) {
         };
         await step.run(`record:${context.outputArtifact.id}:${context.attempt}`, async () => {
           await deps.recordArtifact(stamped);
+          // Terminal marker cleanup belongs after the artifact row is durable, in the same
+          // memoized step: a replay that executes this step recreates the success path
+          // without ever re-probing the (now cleared) active job.
+          await clearActive();
         });
         // The container's own measurement of the work: without it the card reports a
         // sandbox step as having cost nothing, because only the artifact was read back.
@@ -448,6 +491,58 @@ export function createRunFunction(deps: Dependencies) {
       return { runId, status: result.status, executed: result.executed.length };
     },
   );
+}
+
+/**
+ * One sandbox wait iteration: read the durable result row, and only when it is absent ask
+ * whether the node was aborted out from under the wait.
+ *
+ * The row check comes first and is decisive. A succeeded row means the container reported
+ * successfully even if `runs.status` is already `aborted` or the active marker was cleared by
+ * a later step on replay — treating that as an abort is what made every normal sandbox step
+ * self-destruct on Inngest replay (Issue #25 P0 #1).
+ */
+export async function loadOrProbeSandboxResult(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<RecordedSandboxResult | null> {
+  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt);
+  if (recorded !== null) return recorded;
+  if (await nodeWasAborted(deps, runId, nodeId, attempt)) {
+    return { status: 'aborted', error: 'aborted before the node reported a result' };
+  }
+  return null;
+}
+
+/**
+ * Whether a running node's job was aborted out from under `awaitSandboxResult`.
+ *
+ * A recorded result row always wins: if the container already reported, the node finished and
+ * must never be relabelled `aborted` by a replay that runs after the active marker was cleared
+ * (Issue #25 P0 #1). Only when no result row exists do the two abort signals apply: the run was
+ * flipped to `aborted` (a global stop), or the active-job row disappeared (the abort route
+ * clears it before killing the container, and `killJobById` never posts a callback). The row is
+ * written at dispatch, so its absence before a result is an abort — not a normal finish, which
+ * clears the row only after the result is read.
+ */
+export async function nodeWasAborted(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  attempt = 1,
+): Promise<boolean> {
+  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt);
+  if (recorded !== null) return false;
+  const runRows = await deps.db
+    .select({ status: runs.status })
+    .from(runs)
+    .where(eq(runs.id, runId))
+    .limit(1);
+  if (runRows[0]?.status === 'aborted') return true;
+  const activeJobId = await deps.repository.getActiveJobId(runId, nodeId);
+  return activeJobId === null;
 }
 
 /**

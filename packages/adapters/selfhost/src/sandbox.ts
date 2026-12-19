@@ -199,9 +199,20 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const config = effectiveConfigOf(params);
     const entries = Object.entries(config).filter(([, value]) => value !== undefined);
     if (entries.length === 0) return '';
-    return `\n\nOperator config (effectiveConfig):\n${entries
+    const lines = entries
       .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
-      .join('\n')}`;
+      .join('\n');
+    // Issue #25 Cap2: a `scope` that forbids logging in used to be injected verbatim, which
+    // told the agent it may never ask a human to log in — directly at odds with the runtime's
+    // login-wall takeover. Keep the operator's wording (never delete it) but append a
+    // softening note so the original intent does not block a human-assisted login.
+    const scope = config['scope'];
+    const scopeText =
+      typeof scope === 'string' ? scope : scope === undefined ? '' : JSON.stringify(scope);
+    const softening = /不登录|禁止登录/u.test(scopeText)
+      ? "\n- scope 补充说明: （如遇登录墙，可请用户人工登录后继续；'不登录'不阻止申请人工登录）"
+      : '';
+    return `\n\nOperator config (effectiveConfig):\n${lines}${softening}`;
   }
 
   function correctionsBlock(params: DispatchSkillJobParams): string {
@@ -438,6 +449,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
             SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
             SECONDLOOP_MODEL_REF: options.modelRef ?? '',
+            SECONDLOOP_SUPPORTS_VISION: params.supportsVision ?? '',
             // The two optional tools. Empty values mean "do not offer the tool", which is
             // how a deployment without an image model avoids advertising one.
             SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',

@@ -10,6 +10,24 @@ import { activeJobs, artifacts, nodeExecutions, runs } from './schema.js';
  */
 export type RepositoryDb = PgDatabase<any>;
 
+/**
+ * Delete the active-job marker for either a whole run or one node of it.
+ *
+ * `active_jobs` is written at dispatch and used by the abort routes to find the live
+ * container. It used to be insert/select-only, so a finished or aborted node left a stale
+ * row that a later abort could aim at a container that no longer exists. Clearing it on
+ * every terminal transition keeps the table meaning "currently running".
+ */
+export async function clearActiveJob(
+  db: RepositoryDb,
+  runId: string,
+  nodeId: string,
+): Promise<void> {
+  await db
+    .delete(activeJobs)
+    .where(and(eq(activeJobs.runId, runId), eq(activeJobs.nodeId, nodeId)));
+}
+
 export function createCasRepository(db: RepositoryDb) {
   return {
     async transitionNodeStateCas(params: {
@@ -103,6 +121,10 @@ export function createCasRepository(db: RepositoryDb) {
         .where(and(eq(activeJobs.runId, runId), eq(activeJobs.nodeId, nodeId)))
         .limit(1);
       return rows[0]?.jobId ?? null;
+    },
+
+    async clearActiveJob(runId: string, nodeId: string): Promise<void> {
+      await clearActiveJob(db, runId, nodeId);
     },
   };
 }

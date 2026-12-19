@@ -1150,6 +1150,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (jobId !== null) {
       await deps.sandbox.abortJob(jobId).catch(() => undefined);
     }
+    // The node is being abandoned, so its active-job marker must go with the container.
+    await deps.repository.clearActiveJob?.(runId, nodeId).catch(() => undefined);
     // The wait is over (the operator gave up), so stop charging the step's paused clock.
     deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
 

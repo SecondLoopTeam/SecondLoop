@@ -135,6 +135,7 @@ import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
 import { liveWatchSuppressed } from './shell/live-watch-helpers.js';
+import { buildRunLog } from './shell/run-log.js';
 import { StalledDecisionDialog } from './shell/StalledDecisionDialog.js';
 import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
 import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
@@ -508,7 +509,12 @@ export function App() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [testState, setTestState] = useState<
-    Partial<Record<ProviderRole, { busy: boolean; ok?: boolean; message?: string }>>
+    Partial<
+      Record<
+        ProviderRole,
+        { busy: boolean; ok?: boolean; message?: string; supportsVision?: 'true' | 'false' | 'unknown' }
+      >
+    >
   >({});
 
   const [railOpen, setRailOpen] = useState(false);
@@ -2140,6 +2146,22 @@ export function App() {
           advancedParams: draft.advancedParams,
         });
         setSettings(saved.settings);
+        // Cap1 (Issue #25): a save now returns the freshly probed vision verdict, so mirror it
+        // into the test-state the dialog reads for the three-state badge. A text-only model is
+        // still saved successfully — this only updates the badge.
+        const savedView =
+          role === 'agent'
+            ? saved.settings.agent
+            : role === 'fast_text'
+              ? saved.settings.fastText
+              : saved.settings.image;
+        if (savedView.supportsVision !== undefined) {
+          const supportsVision = savedView.supportsVision;
+          setTestState((current) => ({
+            ...current,
+            [role]: { ...current[role], busy: false, supportsVision },
+          }));
+        }
       } catch (cause) {
         setSettingsError(messageOf(cause));
       } finally {
@@ -2179,6 +2201,27 @@ export function App() {
           ).settings;
         }
         setSettings(saved);
+        // Save-all commits every slot at once; mirror the freshly returned verdicts into the
+        // test-state the dialog reads, replacing any older test entry (including its message)
+        // so a prior draft's result cannot shadow the saved badge next time it opens.
+        if (saved !== null) {
+          setTestState((current) => {
+            const next = { ...current };
+            const savedViews = [
+              ['agent', saved.agent],
+              ['fast_text', saved.fastText],
+              ['image', saved.image],
+            ] as const;
+            for (const [role, view] of savedViews) {
+              if (view.supportsVision === undefined) {
+                delete next[role];
+              } else {
+                next[role] = { busy: false, supportsVision: view.supportsVision };
+              }
+            }
+            return next;
+          });
+        }
         setSettingsOpen(false);
       } catch (cause) {
         setSettingsError(messageOf(cause));
@@ -2202,7 +2245,14 @@ export function App() {
       });
       setTestState((current) => ({
         ...current,
-        [role]: { busy: false, ok: result.ok, message: result.message },
+        [role]: {
+          busy: false,
+          ok: result.ok,
+          message: result.message,
+          ...(result.supportsVision === undefined
+            ? {}
+            : { supportsVision: result.supportsVision }),
+        },
       }));
     } catch (cause) {
       setTestState((current) => ({
@@ -4019,6 +4069,8 @@ export function App() {
               lastTool === undefined
                 ? undefined
                 : toolActionSummary(lastTool.name, lastTool.detail);
+            // W0 wiring stub (Issue #25 Cap4): P4 renders `log`; the projection is already live.
+            const liveWatchLog = buildRunLog(displayEvents, target.nodeId);
             return (
               <LiveWatchOverlay
                 key={target.sessionId}
@@ -4026,12 +4078,14 @@ export function App() {
                 stepLabel={node?.label ?? '浏览器步骤'}
                 {...(currentUrl === undefined ? {} : { currentUrl })}
                 {...(actionSummary === undefined ? {} : { actionSummary })}
+                log={liveWatchLog}
                 {...(stream?.checkpoint?.checkpointKind === undefined
                   ? {}
                   : { checkpointKind: stream.checkpoint.checkpointKind })}
                 {...(stream?.checkpoint?.checkpointId === undefined
                   ? {}
                   : { checkpointId: stream.checkpoint.checkpointId })}
+                onOpenLogin={() => openLoginForNode(target.nodeId)}
                 onClose={() => setLiveWatch(null)}
               />
             );

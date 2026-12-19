@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderSettingsView, SettingsResponse } from '@secondloop/core';
-import { SettingsDialog } from './SettingsDialog.js';
+import { SettingsDialog, type SettingsDialogProps } from './SettingsDialog.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,7 +38,11 @@ const settings: SettingsResponse = {
   ready: { agent: true, fastText: false, image: false },
 };
 
-async function mount(initialTab?: 'models' | 'accounts') {
+async function mount(
+  initialTab?: 'models' | 'accounts',
+  settingsOverride: SettingsResponse = settings,
+  testState: SettingsDialogProps['testState'] = {},
+) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -46,13 +50,13 @@ async function mount(initialTab?: 'models' | 'accounts') {
   await act(async () => {
     root.render(
       <SettingsDialog
-        settings={settings}
+        settings={settingsOverride}
         theme="system"
         onThemeChange={() => undefined}
         onSave={() => undefined}
         onSaveAll={() => undefined}
         onTest={() => undefined}
-        testState={{}}
+        testState={testState}
         onClose={() => undefined}
         firstRun={false}
         busy={false}
@@ -64,6 +68,12 @@ async function mount(initialTab?: 'models' | 'accounts') {
     );
   });
   return container;
+}
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
@@ -100,4 +110,73 @@ describe('SettingsDialog heading follows the active tab', () => {
     const container = await mount('accounts');
     expect(title(container)).toBe('网站会话');
   });
+});
+
+describe('SettingsDialog vision badge (Issue #25 Cap1)', () => {
+  it('shows 「已开启视觉增强」 when the agent model supports vision', async () => {
+    const container = await mount(undefined, {
+      ...settings,
+      agent: view({ defaultModel: 'gpt-4.1', supportsVision: 'true' }),
+    });
+    expect(container.textContent).toContain('已开启视觉增强');
+  });
+
+  it('shows 「纯文本模式」 with a gentle note when the model is text-only', async () => {
+    const container = await mount(undefined, {
+      ...settings,
+      agent: view({ defaultModel: 'gpt-4.1', supportsVision: 'false' }),
+    });
+    expect(container.textContent).toContain('纯文本模式');
+    expect(container.textContent).toContain('常规网页操作可正常使用');
+  });
+
+  it('shows 「识图能力待确认」 when the verdict is unknown', async () => {
+    const container = await mount(undefined, {
+      ...settings,
+      agent: view({ defaultModel: 'gpt-4.1', supportsVision: 'unknown' }),
+    });
+    expect(container.textContent).toContain('识图能力待确认');
+  });
+
+  it.each(['defaultModel', 'baseUrl', 'protocol', 'apiKey'] as const)(
+    'hides the old badge once %s is edited (dirty draft -> pending)',
+    async (field) => {
+      const container = await mount(
+        undefined,
+        {
+          ...settings,
+          agent: view({ defaultModel: 'gpt-4.1', supportsVision: 'true' }),
+        },
+        { agent: { busy: false, ok: true, message: '联通成功', supportsVision: 'true' } },
+      );
+      expect(container.textContent).toContain('已开启视觉增强');
+
+      const agentSection = container.querySelector('section');
+      if (agentSection === null) throw new Error('agent section not found');
+      await act(async () => {
+        if (field === 'protocol') {
+          const select = agentSection.querySelector('select');
+          if (select === null) throw new Error('protocol select not found');
+          const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLSelectElement.prototype,
+            'value',
+          )?.set;
+          setter?.call(select, 'anthropic');
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        } else if (field === 'apiKey') {
+          const input = agentSection.querySelector('input[type="password"]');
+          if (!(input instanceof HTMLInputElement)) throw new Error('apiKey input not found');
+          setInputValue(input, 'sk-new-key');
+        } else {
+          const inputs = agentSection.querySelectorAll('input[type="text"]');
+          const input = inputs[field === 'defaultModel' ? 0 : 1];
+          if (!(input instanceof HTMLInputElement)) throw new Error(`${field} input not found`);
+          setInputValue(input, 'edited-value');
+        }
+      });
+
+      expect(container.textContent).not.toContain('已开启视觉增强');
+      expect(container.textContent).toContain('识图能力待确认');
+    },
+  );
 });

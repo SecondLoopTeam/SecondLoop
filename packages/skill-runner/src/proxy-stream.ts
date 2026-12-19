@@ -21,6 +21,14 @@ export interface ProxyStreamOptions {
    * must never break it.
    */
   onPhase?: (phase: AgentPhase) => void;
+  /**
+   * The model's vision capability as resolved on the control plane (Issue #25 Cap1).
+   *
+   * `false` means the model is known text-only, so every request skips image blocks up
+   * front (`SECONDLOOP_SUPPORTS_VISION` carries this into the container; the option is for
+   * tests). `true`/`unknown` keep sending images and rely on the runtime rejection latch.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
 }
 
 interface ProxyToolCallDelta {
@@ -46,10 +54,24 @@ interface ProxyChunk {
 export const VISION_UNSUPPORTED_NOTICE =
   '当前模型不支持看图，请改用增强结构化快照（browser_snapshot）继续任务。';
 
+/**
+ * The model's resolved vision verdict: an explicit option (tests), else the env the sandbox
+ * injected (`SECONDLOOP_SUPPORTS_VISION`), else `unknown`. An empty env value is `unknown`.
+ */
+function resolveSupportsVision(
+  value: 'true' | 'false' | 'unknown' | undefined,
+): 'true' | 'false' | 'unknown' {
+  if (value === 'true' || value === 'false') return value;
+  const raw = typeof process !== 'undefined' ? process.env.SECONDLOOP_SUPPORTS_VISION : undefined;
+  return raw === 'true' || raw === 'false' ? raw : 'unknown';
+}
+
 export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
   // One-way latch: once the upstream rejects a request carrying images, every later turn
-  // strips them up front instead of colliding with the same 400/422 again and again.
-  let visionUnsupported = false;
+  // strips them up front instead of colliding with the same 400/422 again and again. A
+  // model already known to be text-only starts latched, so its very first request carries no
+  // image and no pointless rejection round-trip is ever made.
+  let visionUnsupported = resolveSupportsVision(options.supportsVision) === 'false';
 
   return (model, context) => {
     const stream = createAssistantMessageEventStream();
@@ -119,7 +141,17 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
 
         if (!response.ok || response.body === null) {
           const detail = await response.text().catch(() => '');
-          if (includeImages && converted.hasImages && isVisionUnsupportedResponse(response.status, detail)) {
+          // Only an explicit image/vision-unsupported error on a 400/422 triggers the
+          // downgrade. An unrelated 400/422 (context length, bad params) must surface as a
+          // real error, and a 401/403/429/5xx gateway failure must never strip images
+          // permanently just because its body happens to contain "image" and "unsupported".
+          const statusAllowsVisionRejection = response.status === 400 || response.status === 422;
+          if (
+            includeImages &&
+            converted.hasImages &&
+            statusAllowsVisionRejection &&
+            isVisionUnsupportedErrorText(detail)
+          ) {
             return { kind: 'vision_error', detail: detail || `HTTP ${String(response.status)}` };
           }
           throw new Error(
@@ -254,8 +286,11 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
         let outcome = await runAttempt(!visionUnsupported);
         if (outcome.kind === 'vision_error') {
           // One retry with every image stripped. The latch makes this a one-time event for
-          // the whole job: later turns never send an image_url again.
+          // the whole job: later turns never send an image_url again. This is also the one
+          // moment a *real* downgrade is confirmed, so the execution record is told about it
+          // (Issue #25 Cap1) — a silent downgrade is exactly what the bug report was about.
           visionUnsupported = true;
+          emitPhase('vision_downgraded');
           outcome = await runAttempt(false);
           if (outcome.kind === 'vision_error') {
             throw new Error(`LLM proxy rejected images even after stripping: ${outcome.detail}`);
@@ -471,22 +506,25 @@ function withVisionFallbackNotice(messages: unknown[]): unknown[] {
   return [{ role: 'system', content: `[系统提示] ${notice}` }, ...messages];
 }
 
-/** Whether an upstream error says the model cannot accept image input. */
-function isVisionUnsupportedResponse(status: number, detail: string): boolean {
-  if (status === 400 || status === 422) return true;
-  return isVisionUnsupportedErrorText(detail);
-}
-
-function isVisionUnsupportedErrorText(text: string): boolean {
+/**
+ * Whether an upstream error says the model cannot accept image input.
+ *
+ * Deliberately narrow, and kept in lockstep with `visionUnsupportedBody` in the control
+ * plane's settings-routes: every pattern names an explicit capability rejection. An image
+ * that was merely too large, malformed or unreadable (`Invalid image: exceeds 5MB`,
+ * `Invalid image format/data`, a download error) is bad input, not "no vision", and must
+ * never lock a multimodal model into plain-text mode.
+ */
+export function isVisionUnsupportedErrorText(text: string): boolean {
   const lower = text.toLowerCase();
-  // The control-plane proxy relays an upstream 4xx as an SSE error frame with this prefix.
-  if (/\bupstream\s+(?:400|422)\b/u.test(lower)) return true;
-  const mentionsImage = /(?:image|vision|multimodal|图片|图像|视觉|看图)/u.test(lower);
+  const mentionsImage = /(?:image|vision|multimodal|modality|图片|图像|视觉|看图)/u.test(lower);
+  const textOnly = /text[\s_-]?only/u.test(lower);
+  if (!mentionsImage && !textOnly) return false;
   const unsupported =
-    /(?:unsupported|not\s+support|does\s+not\s+support|doesn't\s+support|invalid[^\n]{0,40}(?:image|content)|unknown[^\n]{0,40}(?:image|variant)|only[^\n]{0,20}text|text-only|不支持|无法识别|不支持图片|不支持图像)/u.test(
+    /(?:unsupported|not\s+support(?:s|ed)?|doesn't\s+support|invalid[^\n]{0,25}content[\s_-]*type|unknown\s+variant[^\n]{0,80}image|only[^\n]{0,20}text|不支持(?:图片|图像|视觉|多模态)|无法识别(?:图片|图像))/u.test(
       lower,
     );
-  return mentionsImage && unsupported;
+  return unsupported || textOnly;
 }
 
 function textOfMessage(content: unknown): string {

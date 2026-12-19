@@ -19,20 +19,39 @@
  * `attempt` from the job token, so the container never names its own run.
  */
 
-/** A coarse model phase. Never a token stream; see {@link AgentEventReporter.reportPhase}. */
-export type AgentPhase = 'analyzing' | 'generating' | 'tool_call' | 'waiting_human';
+/**
+ * A coarse model phase. Never a token stream; see {@link AgentEventReporter.reportPhase}.
+ *
+ * `vision_downgraded` rides the same phase-notification channel so the container's only
+ * pre-wired callback (`onPhase`) can carry it without a second transport; `reportPhase`
+ * turns it into the dedicated `vision_downgraded` wire event rather than an `assistant_delta`.
+ */
+export type AgentPhase = 'analyzing' | 'generating' | 'tool_call' | 'waiting_human' | 'vision_downgraded';
+
+/**
+ * The one-shot notice written when the runtime drops images because the model refused them
+ * (Issue #25 Cap1). Kept here, beside the wire event, so the Chinese wording the operator
+ * sees is defined in exactly one place.
+ */
+export const VISION_DOWNGRADED_REASON = '模型拒绝图片输入，已自动切换纯结构化模式继续';
 
 /** One event on the wire from the container to `/api/internal/agent-event`. */
 export type AgentEventWire =
   | { kind: 'tool_start'; toolName: string; path?: string }
   | { kind: 'tool_end'; toolName: string; path?: string; ok: boolean; error?: string }
-  | { kind: 'assistant_delta'; phase: AgentPhase; detail?: string };
+  | { kind: 'assistant_delta'; phase: AgentPhase; detail?: string }
+  | { kind: 'vision_downgraded'; reason: string };
 
 export interface AgentEventReporter {
   /** Enqueue one event. Returns immediately; never awaits the network. */
   report(event: AgentEventWire): void;
   /** Coarse phase convenience; repeated identical phases are coalesced inside the window. */
   reportPhase(phase: AgentPhase, detail?: string): void;
+  /**
+   * Report a real vision downgrade (Issue #25 Cap1). Fire-and-forget like the rest; the
+   * execution record renders {@link VISION_DOWNGRADED_REASON} so a downgrade is never silent.
+   */
+  reportVisionDowngraded(reason?: string): void;
   /** Best-effort drain of everything queued. Resolves after the POST settles (success or not). */
   flush(): Promise<void>;
   /** Stop the periodic flush and drain once. Safe to call more than once. */
@@ -132,7 +151,16 @@ export function createAgentEventReporter(
       enqueue(event);
     },
     reportPhase(phase, detail) {
+      // `vision_downgraded` is a distinct canvas event kind, not an `assistant_delta` phase.
+      // The one pre-wired phase callback carries it here so no second transport is needed.
+      if (phase === 'vision_downgraded') {
+        enqueue({ kind: 'vision_downgraded', reason: detail ?? VISION_DOWNGRADED_REASON });
+        return;
+      }
       enqueue({ kind: 'assistant_delta', phase, ...(detail === undefined ? {} : { detail }) });
+    },
+    reportVisionDowngraded(reason) {
+      enqueue({ kind: 'vision_downgraded', reason: reason ?? VISION_DOWNGRADED_REASON });
     },
     flush,
     async close() {

@@ -401,6 +401,14 @@ export async function startSandboxStep(
   // skill folder by the adapter from this markdown rather than from `skills/<id>`.
   const variant = step.skillRef?.variant;
 
+  // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
+  // known text-only model's container skips image blocks from the very first turn. It is
+  // resolved here (not at boot) for the same reason the model name is: a save is live.
+  const agentCredential =
+    deps.credentialResolver === undefined
+      ? null
+      : await deps.credentialResolver.resolve('agent').catch(() => null);
+
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
   const dispatched = await deps.sandbox.dispatchSkillJob({
@@ -421,6 +429,9 @@ export async function startSandboxStep(
     effectiveConfig: context.planned.effectiveConfig,
     budget,
     llmProxyToken,
+    // The model's vision capability (Cap1), so `SECONDLOOP_SUPPORTS_VISION` is populated in
+    // the container and a text-only model never wastes tokens on a screenshot it cannot read.
+    supportsVision: agentCredential?.supportsVision ?? 'unknown',
     // `controlBaseUrl`, not `publicBaseUrl`: the watcher POSTs this from *this* process, and
     // `host.docker.internal` is a container-only name. Using the sandbox-facing origin here
     // made every callback fail with ENOTFOUND, which is why a finished job left its node at

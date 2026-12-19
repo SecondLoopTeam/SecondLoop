@@ -117,6 +117,13 @@ export interface DispatchSkillJobParams {
    * byte-for-byte identical.
    */
   effectiveConfig?: Record<string, unknown>;
+  /**
+   * Whether the agent model can read images (Issue #25 Cap1), threaded to the container as
+   * `SECONDLOOP_SUPPORTS_VISION`. Omitted means "not yet resolved", injected as the empty
+   * string (matching how `SECONDLOOP_MODEL_REF` defaults) so an unchanged dispatch stays
+   * byte-for-byte identical. A text-only step can then skip pointless screenshots.
+   */
+  supportsVision?: 'true' | 'false' | 'unknown';
 }
 
 export interface DispatchSkillJobResult {
@@ -178,6 +185,14 @@ export interface RepositoryPort {
   ): Promise<ArtifactEnvelope | null>;
   recordActiveJob(runId: string, nodeId: string, attempt: number, jobId: string): Promise<void>;
   getActiveJobId(runId: string, nodeId: string): Promise<string | null>;
+  /**
+   * Drop the active-job marker for one node of a run.
+   *
+   * Optional only so existing in-memory/test implementations of the port stay valid; the
+   * selfhost repository always provides it, and every terminal/abort path clears through
+   * this port rather than reaching into `@secondloop/db` directly.
+   */
+  clearActiveJob?(runId: string, nodeId: string): Promise<void>;
 }
 
 export interface InvokeFastNodeParams {

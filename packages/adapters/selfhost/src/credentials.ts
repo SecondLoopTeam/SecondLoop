@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import type { ProviderProtocol, ProviderRole } from '@secondloop/core';
 import { providerCredentials } from '@secondloop/db/schema';
@@ -23,7 +23,15 @@ export interface ResolvedModel {
   apiKey: string;
   model: string;
   advancedParams: Record<string, unknown>;
+  /**
+   * Whether this model can read images (Issue #25 Cap1). `unknown` when never probed, when
+   * the probe could not classify, or for a role that is never probed (only `agent` is).
+   */
+  supportsVision: SupportsVision;
 }
+
+/** The three-state vision verdict, shared by the credential, wire and UI layers. */
+export type SupportsVision = 'true' | 'false' | 'unknown';
 
 export interface CredentialEnvDefaults {
   baseUrl: string;
@@ -46,8 +54,17 @@ export interface CredentialResolver {
     hasApiKey: boolean;
     source: 'env' | 'ui';
     inheritAgent: boolean;
+    supportsVision: SupportsVision;
     advancedParams: Record<string, unknown>;
   }>;
+  /**
+   * Persist a configuration change.
+   *
+   * Returns whether the effective configuration (endpoint, protocol, model name, or the
+   * key itself) actually changed. The caller uses that to decide whether a stale vision
+   * verdict was invalidated and must be re-probed. An omitted `supportsVision` preserves
+   * the stored verdict when nothing changed and resets it to `unknown` when something did.
+   */
   save(params: {
     role: ProviderRole;
     protocol: ProviderProtocol;
@@ -56,9 +73,26 @@ export interface CredentialResolver {
     apiKey?: string;
     inheritAgent?: boolean;
     advancedParams?: Record<string, unknown>;
-  }): Promise<void>;
+    supportsVision?: SupportsVision;
+  }): Promise<{ configChanged: boolean }>;
+  /** Persist only a freshly probed vision verdict for a role. */
+  setSupportsVision(role: ProviderRole, supportsVision: SupportsVision): Promise<void>;
   /** Whether every role the workbench needs is usable. `agent` is the only hard one. */
   ready(): Promise<{ agent: boolean; fastText: boolean; image: boolean }>;
+}
+
+/** Narrow a stored/probed value to the three-state verdict, defaulting to `unknown`. */
+function asSupportsVision(value: unknown): SupportsVision {
+  return value === 'true' || value === 'false' ? value : 'unknown';
+}
+
+/** Decrypt without throwing; a corrupt ciphertext is treated as "changed" by the caller. */
+function safeDecrypt(secret: string, ciphertext: string): string | null {
+  try {
+    return decryptSecret(secret, ciphertext);
+  } catch {
+    return null;
+  }
 }
 
 export function createCredentialResolver(params: {
@@ -96,6 +130,7 @@ export function createCredentialResolver(params: {
           hasApiKey: env.apiKey !== '',
           source: 'env',
           inheritAgent: false,
+          supportsVision: 'unknown',
           advancedParams: {},
         };
       }
@@ -106,6 +141,7 @@ export function createCredentialResolver(params: {
         hasApiKey: row.apiKeyCiphertext !== '',
         source: 'ui',
         inheritAgent: row.inheritAgent,
+        supportsVision: asSupportsVision(row.supportsVision),
         advancedParams: (row.advancedParamsJson ?? {}) as Record<string, unknown>,
       };
     },
@@ -147,6 +183,7 @@ export function createCredentialResolver(params: {
         apiKey,
         model: row?.defaultModel === undefined || row.defaultModel === '' ? envModelFor(role) : row.defaultModel,
         advancedParams: (row?.advancedParamsJson ?? {}) as Record<string, unknown>,
+        supportsVision: asSupportsVision(row?.supportsVision),
       };
     },
 
@@ -154,10 +191,29 @@ export function createCredentialResolver(params: {
       const existing = await rowFor(params.role);
       // An omitted or empty key keeps the stored ciphertext: retyping a key to change a
       // model name would otherwise silently wipe it.
+      const providedKey = params.apiKey !== undefined && params.apiKey !== '' ? params.apiKey : undefined;
       const ciphertext =
-        params.apiKey === undefined || params.apiKey === ''
-          ? (existing?.apiKeyCiphertext ?? '')
-          : encryptSecret(signingSecret, params.apiKey);
+        providedKey === undefined ? (existing?.apiKeyCiphertext ?? '') : encryptSecret(signingSecret, providedKey);
+
+      // "Actually changed" includes the decrypted key: an operator who retypes the same key
+      // changed nothing, and resetting the vision verdict for that would be wrong.
+      const keyChanged =
+        providedKey !== undefined &&
+        (existing === null ||
+          existing.apiKeyCiphertext === '' ||
+          safeDecrypt(signingSecret, existing.apiKeyCiphertext) !== providedKey);
+      const configChanged =
+        existing === null ||
+        existing.protocol !== params.protocol ||
+        existing.baseUrl !== params.baseUrl ||
+        existing.defaultModel !== params.defaultModel ||
+        keyChanged;
+
+      // An explicit verdict (just probed) wins. Otherwise a real config change invalidates
+      // the old one and an unchanged config preserves it.
+      const supportsVision: SupportsVision =
+        params.supportsVision ??
+        (configChanged ? 'unknown' : asSupportsVision(existing?.supportsVision));
 
       const values = {
         workspaceId,
@@ -167,6 +223,7 @@ export function createCredentialResolver(params: {
         apiKeyCiphertext: ciphertext,
         defaultModel: params.defaultModel,
         inheritAgent: params.inheritAgent ?? false,
+        supportsVision,
         advancedParamsJson: params.advancedParams ?? {},
         updatedAt: new Date(),
       };
@@ -182,10 +239,29 @@ export function createCredentialResolver(params: {
             apiKeyCiphertext: values.apiKeyCiphertext,
             defaultModel: values.defaultModel,
             inheritAgent: values.inheritAgent,
+            supportsVision: values.supportsVision,
             advancedParamsJson: values.advancedParamsJson,
             updatedAt: values.updatedAt,
           },
         });
+
+      return { configChanged };
+    },
+
+    async setSupportsVision(role, supportsVision) {
+      // Update-only on purpose: a workspace still running on environment defaults has no row,
+      // and inserting an empty one (blank baseUrl/key) would shadow the env fallback and make
+      // `resolve(role)` return null. Probe results are persisted only for saved
+      // configurations, which already own a row.
+      await db
+        .update(providerCredentials)
+        .set({ supportsVision, updatedAt: new Date() })
+        .where(
+          and(
+            eq(providerCredentials.workspaceId, workspaceId),
+            eq(providerCredentials.provider, role),
+          ),
+        );
     },
 
     async ready() {

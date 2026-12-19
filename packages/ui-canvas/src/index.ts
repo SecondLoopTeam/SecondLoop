@@ -146,6 +146,7 @@ export {
   runtimesFromRunView,
   stepDurationMs,
   totalRunDurationMs,
+  totalRunTokens,
   cacheHitCount,
   toolActionSummary,
 } from './run-state.js';

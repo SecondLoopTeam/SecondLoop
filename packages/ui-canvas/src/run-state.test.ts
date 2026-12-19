@@ -8,6 +8,7 @@ import {
   runtimesFromRunView,
   toolActionSummary,
   totalRunDurationMs,
+  totalRunTokens,
 } from './run-state.js';
 
 /**
@@ -163,8 +164,48 @@ describe('totalRunDurationMs', () => {
   });
 });
 
-describe('cacheHitCount', () => {
-  it('counts only step nodes explicitly marked as served from cache', () => {
+describe('totalRunTokens', () => {
+  it('sums prompt+completion across step nodes and includes an aborted step', () => {
+    const run = {
+      nodes: [
+        {
+          nodeId: 'ok',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          usage: { promptTokens: 300, completionTokens: 140 },
+        },
+        {
+          nodeId: 'gone',
+          nodeType: 'step',
+          state: 'aborted',
+          attempt: 1,
+          usage: { promptTokens: 800, completionTokens: 220 },
+        },
+      ],
+    } as never;
+    expect(totalRunTokens(run)).toBe(1460);
+  });
+
+  it('does not double-count the artifact that repeats its step’s usage', () => {
+    const run = {
+      nodes: [
+        { nodeId: 's1', nodeType: 'step', state: 'succeeded', attempt: 1, usage: { promptTokens: 100, completionTokens: 50 } },
+        { nodeId: 'a1', nodeType: 'artifact', state: 'succeeded', attempt: 1, usage: { promptTokens: 100, completionTokens: 50 } },
+      ],
+    } as never;
+    expect(totalRunTokens(run)).toBe(150);
+  });
+
+  it('treats a step that reported no usage as zero', () => {
+    const run = {
+      nodes: [{ nodeId: 's', nodeType: 'step', state: 'queued', attempt: 1 }],
+    } as never;
+    expect(totalRunTokens(run)).toBe(0);
+  });
+});
+
+describe('cacheHitCount', () => {  it('counts only step nodes explicitly marked as served from cache', () => {
     const run = {
       nodes: [
         { nodeId: 'a', nodeType: 'step', state: 'succeeded', attempt: 1, fromCache: true },

@@ -14,6 +14,7 @@ import {
   describeRunError,
   stepDurationMs,
   totalRunDurationMs,
+  totalRunTokens,
 } from '@secondloop/ui-canvas';
 import { getArtifactPreview } from '../api.js';
 import { Icon } from '../icons/Icon.js';
@@ -377,6 +378,7 @@ export function RunDataPanel(props: RunDataPanelProps) {
 
   const totalDurationMs = run === null ? 0 : totalRunDurationMs(run);
   const cacheCount = run === null ? 0 : cacheHitCount(run);
+  const totalTokens = run === null ? 0 : totalRunTokens(run);
 
   const previewCopyText = (node: RunNodeView): string => {
     const artifact = node.artifact;
@@ -538,7 +540,13 @@ export function RunDataPanel(props: RunDataPanelProps) {
             </div>
             {run !== null ? (
               <div className="truncate font-label-sm text-label-sm text-text-muted">
-                总耗时 {formatSeconds(totalDurationMs)} · 缓存命中 {cacheCount} 处
+                {[
+                  `总耗时 ${formatSeconds(totalDurationMs)}`,
+                  totalTokens > 0 ? `已用 ${totalTokens.toLocaleString('zh-CN')} Token` : null,
+                  `缓存命中 ${cacheCount} 处`,
+                ]
+                  .filter((part): part is string => part !== null)
+                  .join(' · ')}
               </div>
             ) : null}
           </div>

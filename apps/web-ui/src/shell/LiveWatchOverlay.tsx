@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { LiveLogEntry } from '@secondloop/core';
+import { describeRunError } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import {
   issueBrowserLiveViewTicket,
@@ -7,7 +9,13 @@ import {
   type BrowserLoginSession,
   type BrowserTakeoverResponse,
 } from '../api.js';
-import { displayUrl, liveWatchPhasePill, type LiveWatchPhase } from './live-watch-helpers.js';
+import {
+  displayUrl,
+  filterNoiseLog,
+  liveWatchPhasePill,
+  takeoverBar,
+  type LiveWatchPhase,
+} from './live-watch-helpers.js';
 
 /**
  * The read-only Live Watch overlay for a running browser step (Issue #23 WP3/WP4).
@@ -45,9 +53,22 @@ export interface LiveWatchOverlayProps {
   currentUrl?: string;
   /** A short Chinese summary of what the AI is doing right now (from the live stream). */
   actionSummary?: string;
+  /**
+   * The per-step live execution log (Issue #25 Cap4), built from `canvas_events` by
+   * `buildRunLog`. The small window shows it behind a toggle; full screen lays it out beside
+   * the live frame. Kept optional so the read-only viewer still works before the stream
+   * produces its first tool event.
+   */
+  log?: readonly LiveLogEntry[];
   /** Live checkpoint kind for this session, so a parked operator_takeover flips to interactive. */
   checkpointKind?: string;
   checkpointId?: string;
+  /**
+   * Open the interactive login flow for the session's `browser_login` checkpoint (Issue #25
+   * P0#5). The gateway is parked inside the login interruption, so requesting a takeover would
+   * queue a pause that can never be reached; the login drawer resolves the checkpoint instead.
+   */
+  onOpenLogin?: () => void;
   client?: LiveWatchClient;
   onClose(): void;
 }
@@ -60,6 +81,8 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   const [busy, setBusy] = useState(false);
   const [hint, setHint] = useState('');
   const [expanded, setExpanded] = useState(false);
+  // Small window hides the log until asked; full screen always shows it beside the frame.
+  const [showLog, setShowLog] = useState(false);
 
   const openTicket = useCallback(
     async (readOnly: boolean, nextPhase: LiveWatchPhase): Promise<void> => {
@@ -114,6 +137,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     }
   }, [client, props.sessionId]);
 
+  const openLoginOrTakeover = useCallback(() => {
+    if (props.checkpointKind === 'browser_login') {
+      props.onOpenLogin?.();
+      return;
+    }
+    void startTakeover();
+  }, [props.checkpointKind, props.onOpenLogin, startTakeover]);
+
   const decide = useCallback(
     async (decision: 'continue' | 'stop') => {
       setBusy(true);
@@ -136,11 +167,19 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
 
   const pill = liveWatchPhasePill(phase);
   const interactive = phase === 'interactive';
+  const logEntries = filterNoiseLog(props.log ?? []);
+  // Cap2 × Cap4: a deterministic browser_login checkpoint is a detected auth wall; failing
+  // that, repeated consecutive failures mean the agent is likely stuck behind an overlay.
+  const takeover = takeoverBar(props.log ?? [], {
+    authWall: props.checkpointKind === 'browser_login',
+  });
+  const showTakeoverBar = takeover.show && !interactive;
+  const logVisible = expanded || showLog;
   const shell = expanded
     ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
     : 'fixed bottom-4 right-4 z-[70] w-[460px] max-w-[calc(100vw-2rem)]';
   const panel = expanded
-    ? 'flex w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow'
+    ? 'flex h-[calc(100vh-2rem)] max-h-[880px] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow'
     : 'flex flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow';
 
   return (
@@ -189,6 +228,16 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             )}
             <button
               type="button"
+              aria-label="实时日志"
+              aria-pressed={expanded || showLog}
+              data-live-watch-log-toggle="true"
+              onClick={() => setShowLog((value) => !value)}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+            >
+              <Icon name="fact_check" size={16} />
+            </button>
+            <button
+              type="button"
               aria-label={expanded ? '退出全屏' : '放大全屏'}
               onClick={() => setExpanded((value) => !value)}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
@@ -206,8 +255,30 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
           </div>
         </header>
 
-        {/* Body: the live frame plus, when interactive, the takeover guidance */}
-        <div className="flex min-h-0 flex-col bg-surface-sunken/40 p-2">
+        {/* Body: the live frame plus the log; the takeover bar sits above both (Cap2 × Cap4). */}
+        <div className="flex min-h-0 flex-1 flex-col bg-surface-sunken/40 p-2">
+          {showTakeoverBar ? (
+            <div
+              role="status"
+              data-live-watch-takeover-bar="true"
+              className="mb-1.5 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-warning/50 bg-warning-soft px-2.5 py-1.5"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 font-body-sm text-body-sm text-warning-ink">
+                <Icon name="warning" size={14} className="shrink-0" />
+                <span className="min-w-0 truncate">{takeover.text}</span>
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                data-live-watch-takeover-bar-action="true"
+                onClick={openLoginOrTakeover}
+                className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-amber-800 px-2.5 font-label-sm text-label-sm text-white hover:bg-amber-900 disabled:opacity-40 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
+              >
+                <Icon name="smart_toy" size={14} />
+                {takeover.actionText}
+              </button>
+            </div>
+          ) : null}
           {interactive ? (
             <p
               className="mb-1.5 shrink-0 rounded-lg border border-success/40 bg-success-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-success-ink"
@@ -217,24 +288,98 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             </p>
           ) : null}
           <div
-            className={`relative mx-auto w-full overflow-hidden rounded-xl border border-border bg-live-view-bg ${
-              expanded ? 'aspect-[16/10] max-h-[calc(100vh-260px)]' : 'aspect-[16/10]'
-            }`}
+            className={
+              expanded
+                ? 'flex min-h-0 flex-1 flex-col gap-2 md:flex-row'
+                : 'flex flex-col gap-2'
+            }
           >
-            {embedUrl === null ? (
-              <div className="absolute inset-0 flex items-center justify-center px-4 text-center font-body-sm text-body-sm text-white/80">
-                {error ?? '正在连接实时画面…'}
-              </div>
-            ) : (
-              <iframe
-                key={embedUrl}
-                title={`实时观看：${props.stepLabel}`}
-                src={embedUrl}
-                className="h-full w-full border-0"
-                allow="clipboard-write"
-                data-live-watch-frame="true"
-              />
-            )}
+            <div
+              className={`relative min-h-0 overflow-hidden rounded-xl border border-border bg-live-view-bg ${
+                expanded ? 'flex-1' : 'mx-auto w-full aspect-[16/10]'
+              }`}
+            >
+              {embedUrl === null ? (
+                <div className="absolute inset-0 flex items-center justify-center px-4 text-center font-body-sm text-body-sm text-white/80">
+                  {error ?? '正在连接实时画面…'}
+                </div>
+              ) : (
+                <iframe
+                  key={embedUrl}
+                  title={`实时观看：${props.stepLabel}`}
+                  src={embedUrl}
+                  className="h-full w-full border-0"
+                  allow="clipboard-write"
+                  data-live-watch-frame="true"
+                />
+              )}
+            </div>
+            {logVisible ? (
+              <aside
+                data-live-watch-log="true"
+                className={
+                  expanded
+                    ? 'flex min-h-0 w-full shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-surface md:w-[340px]'
+                    : 'flex max-h-[200px] flex-col overflow-hidden rounded-xl border border-border bg-surface'
+                }
+              >
+                <div className="flex shrink-0 items-center gap-1 border-b border-border bg-surface-sunken/60 px-2.5 py-1.5 font-label-sm text-label-sm text-text-secondary">
+                  <Icon name="fact_check" size={13} className="shrink-0" />
+                  实时执行日志
+                  <span className="ml-auto text-text-muted">{logEntries.length} 条</span>
+                </div>
+                {logEntries.length === 0 ? (
+                  <p className="px-3 py-3 font-body-sm text-body-sm text-text-muted">
+                    暂无动作记录，稍候…
+                  </p>
+                ) : (
+                  <ul className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+                    {logEntries.map((entry, index) => {
+                      const failed = entry.status === 'fail';
+                      const detail =
+                        entry.detailZh === undefined
+                          ? undefined
+                          : failed
+                            ? describeRunError(entry.detailZh)
+                            : entry.detailZh;
+                      return (
+                        <li
+                          key={`${String(entry.ts)}-${String(index)}`}
+                          data-live-watch-log-entry={entry.status}
+                          className="mb-1 rounded-lg px-2 py-1.5 last:mb-0 hover:bg-surface-sunken/40"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="shrink-0 rounded bg-surface-sunken px-1 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                              {entry.phase}
+                            </span>
+                            <span
+                              className={`shrink-0 font-label-sm text-label-sm ${
+                                failed ? 'text-danger' : 'text-success'
+                              }`}
+                            >
+                              {failed ? '失败' : '成功'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 break-words font-body-sm text-body-sm text-text-primary">
+                            {entry.summaryZh}
+                          </p>
+                          {detail === undefined || detail === '' ? null : (
+                            <p
+                              className={`mt-0.5 break-words font-body-sm text-body-sm ${
+                                failed ? 'text-danger' : 'text-text-secondary'
+                              }`}
+                              data-live-watch-log-detail="true"
+                            >
+                              {detail}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </aside>
+            ) : null}
           </div>
         </div>
 
@@ -285,7 +430,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               <button
                 type="button"
                 disabled={busy || phase === 'connecting'}
-                onClick={() => void startTakeover()}
+                onClick={openLoginOrTakeover}
                 className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
                 data-live-watch-takeover="true"
               >

@@ -7,6 +7,7 @@
  * - a stall decision deadline reads as a plain Chinese countdown, and past zero it says the
  *   system will auto-stop rather than showing a negative number.
  */
+import type { LiveLogEntry } from '@secondloop/core';
 
 /** The four states the Live Watch top bar can be in. */
 export type LiveWatchPhase = 'connecting' | 'readonly' | 'pausing' | 'interactive';
@@ -115,4 +116,89 @@ export function liveWatchSuppressed(
   if (target === null) return false;
   const { sessionId } = target;
   return sessionId === opts.loginSessionId || sessionId === opts.stalledSessionId;
+}
+
+/**
+ * Drop back-to-back identical rows from the Live Watch log.
+ *
+ * The stream emits one `tool_start` per call and the model frequently polls with the same
+ * action (wait / snapshot / check-control) several times in a row. Rendering each copy turns
+ * the panel into a wall of identical lines and buries the one failure that matters, so a run
+ * of rows with the same phase, summary and status collapses to the first. Distinct actions are
+ * never merged: the operator still sees every real step.
+ */
+export function filterNoiseLog(entries: readonly LiveLogEntry[]): LiveLogEntry[] {
+  const filtered: LiveLogEntry[] = [];
+  for (const entry of entries) {
+    const last = filtered.at(-1);
+    if (
+      last !== undefined &&
+      last.summaryZh === entry.summaryZh &&
+      last.phase === entry.phase &&
+      last.status === entry.status
+    ) {
+      continue;
+    }
+    filtered.push(entry);
+  }
+  return filtered;
+}
+
+/** How many failing rows sit at the tail of the log before the first success. */
+export function trailingFailureStreak(entries: readonly LiveLogEntry[]): number {
+  let streak = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry === undefined) continue;
+    if (entry.status !== 'fail') break;
+    streak += 1;
+  }
+  return streak;
+}
+
+export type TakeoverBarReason = 'auth_wall' | 'repeated_failure';
+
+export interface TakeoverBar {
+  show: boolean;
+  reason: TakeoverBarReason | null;
+  /** The prominent Chinese sentence the bar prints. Empty when the bar is hidden. */
+  text: string;
+  /** The button label. Empty when the bar is hidden. */
+  actionText: string;
+}
+
+/** Consecutive failures that count as "the step is stuck and needs a human". */
+const REPEATED_FAILURE_THRESHOLD = 2;
+
+/**
+ * The top/bottom highlight bar that offers a one-click takeover (Cap2 × Cap4, Issue #25).
+ *
+ * A deterministic `browser_login` checkpoint (auth wall) is the strongest signal and gets the
+ * login-specific wording. Failing that, several consecutive failed actions mean the agent is
+ * likely stuck behind an overlay it cannot dismiss, so offer the same takeover entry without
+ * pretending a login wall was detected.
+ */
+export function takeoverBar(
+  entries: readonly LiveLogEntry[],
+  options: { authWall?: boolean; threshold?: number } = {},
+): TakeoverBar {
+  if (options.authWall === true) {
+    return {
+      show: true,
+      reason: 'auth_wall',
+      text: '检测到登录遮罩，点此我来登录/接管',
+      actionText: '我来登录/接管',
+    };
+  }
+  const streak = trailingFailureStreak(entries);
+  const threshold = options.threshold ?? REPEATED_FAILURE_THRESHOLD;
+  if (streak >= threshold) {
+    return {
+      show: true,
+      reason: 'repeated_failure',
+      text: `连续 ${String(streak)} 次操作失败，页面可能被遮挡或卡住，点此我来接管`,
+      actionText: '我来接管',
+    };
+  }
+  return { show: false, reason: null, text: '', actionText: '' };
 }

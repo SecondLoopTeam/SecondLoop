@@ -2100,3 +2100,510 @@ describe('step-internal control routes', () => {
     expect(response.status).toBe(409);
   });
 });
+
+/**
+ * Node-level abort must close the loop, not leave it hanging (Issue #25 Cap5).
+ *
+ * The route used to only kill the container and write `node_aborted`: `killJobById` posts no
+ * callback and no `RUN_ABORTED_EVENT` was sent, so `awaitSandboxResult` spun to the node's
+ * whole budget while `runs.status` stayed `running`. These pin the missing pieces: a partial
+ * usage row is written before the kill, the orchestration is cancelled, the active-job row is
+ * cleared, and a second/racing click does nothing.
+ */
+describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
+  function harness(opts?: {
+    claim?: boolean;
+    runStatus?: string;
+    activeJob?: Record<string, unknown> | null;
+    activeJobs?: Array<Record<string, unknown>>;
+    events?: CanvasStreamEvent[];
+    graph?: GraphIR;
+    pausedMs?: number;
+    llmUsage?: { promptTokens: number; completionTokens: number; modelCalls: number };
+  }) {
+    const claimed = opts?.claim ?? true;
+    const runStatus = opts?.runStatus ?? 'running';
+    const activeJob =
+      opts?.activeJob === undefined
+        ? { runId: 'run-1', nodeId: 'n1', attempt: 2, jobId: 'job-9', updatedAt: new Date() }
+        : opts.activeJob;
+    const activeRows =
+      opts?.activeJobs !== undefined
+        ? opts.activeJobs
+        : activeJob === null
+          ? []
+          : [activeJob];
+    const events = opts?.events ?? [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 2, ts: 1500, kind: 'tool_start', payload: { toolName: 'browser_click', path: 'e1' } },
+    ];
+    const published: CanvasStreamEvent[] = [];
+    const sent: Array<{ name: string; data: unknown }> = [];
+    const sendSandboxResult = vi.fn(async (_body: Record<string, unknown>) => {});
+    const abortJob = vi.fn(async () => {});
+    const killJob = vi.fn(async () => {});
+    const clearedActive: Array<{ runId: string; nodeId: string }> = [];
+    let selectCount = 0;
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const isRunLookup = selectCount === 0;
+          selectCount += 1;
+          const rows = isRunLookup
+            ? [{ status: runStatus, ...(opts?.graph === undefined ? {} : { graphSnapshot: opts.graph }) }]
+            : activeRows;
+          const sub = {
+            from: () => sub,
+            where: () => sub,
+            limit: async () => rows,
+            orderBy: () => sub,
+            then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+          };
+          return sub;
+        },
+        update: () => ({
+          set: () => ({
+            where: () => ({ returning: async () => (claimed ? [{ id: 'run-1' }] : []) }),
+          }),
+        }),
+        delete: () => ({
+          where: async () => undefined,
+        }),
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        replayAfterSeq: async () => events,
+        publish: async (_runId: string, event: CanvasStreamEvent) => {
+          published.push(event);
+        },
+      },
+      inngest: {
+        send: async (message: { name: string; data: unknown }) => {
+          sent.push(message);
+        },
+      },
+      sandbox: {
+        abortJob,
+        killJob,
+        pausedMsByRun: () => opts?.pausedMs ?? 0,
+      },
+      durableRunner: { runner: { sendHumanSignal: async () => {}, sendSandboxResult } },
+      llmGateway: {
+        getStepUsage: () =>
+          opts?.llmUsage === undefined
+            ? undefined
+            : { ...opts.llmUsage, sandboxSeconds: 0 },
+      },
+      repository: {
+        getActiveJobId: async () => activeJob?.jobId ?? null,
+        clearActiveJob: async (runId: string, nodeId: string) => {
+          clearedActive.push({ runId, nodeId });
+        },
+      },
+      browserGateway: undefined,
+    } as unknown as Dependencies;
+    return {
+      app: createApiRoutes(deps),
+      published,
+      sent,
+      sendSandboxResult,
+      abortJob,
+      killJob,
+      clearedActive,
+    };
+  }
+
+  function request(): Request {
+    return new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' });
+  }
+
+  it('records the spent work, kills the container, cancels the run, and clears the job', async () => {
+    const h = harness();
+
+    const response = await h.app.request(request());
+
+    expect(response.status).toBe(200);
+    // The aborted row is written before the kill (no callback follows a kill).
+    expect(h.sendSandboxResult).toHaveBeenCalledTimes(1);
+    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as {
+      status: string;
+      attempt: number;
+      idempotencyKey: string;
+      usage?: { durationMs?: number };
+      error?: string;
+    };
+    expect(body.status).toBe('aborted');
+    expect(body.attempt).toBe(2);
+    expect(body.idempotencyKey).toContain('abort');
+    expect(body.usage?.durationMs).toBeGreaterThanOrEqual(0);
+
+    expect(h.abortJob).toHaveBeenCalledWith('job-9');
+    expect(h.killJob).toHaveBeenCalledWith('job-9');
+
+    // Exactly one terminal event, carrying the same usage, and the orchestration cancel.
+    const terminal = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.payload['reason']).toBe('operator_aborted');
+    expect(terminal[0]!.payload['usage']).toBeDefined();
+    expect(h.sent).toHaveLength(1);
+    expect((h.sent[0]!.data as { runId: string }).runId).toBe('run-1');
+
+    expect(h.clearedActive).toEqual([{ runId: 'run-1', nodeId: 'n1' }]);
+  });
+
+  it('is idempotent: a second abort on an already-terminal run does nothing', async () => {
+    const h = harness({ claim: false, runStatus: 'aborted' });
+
+    const response = await h.app.request(request());
+
+    expect(response.status).toBe(200);
+    expect(h.sendSandboxResult).not.toHaveBeenCalled();
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.killJob).not.toHaveBeenCalled();
+    expect(h.published).toEqual([]);
+    expect(h.sent).toEqual([]);
+    expect(h.clearedActive).toEqual([]);
+  });
+
+  it('uses the last gateway cumulative token figure when no usage was reported', async () => {
+    const events: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 2, ts: 2000, kind: 'budget_soft_exceeded', payload: { tokens: 1234 } },
+    ];
+    const h = harness({ events });
+
+    await h.app.request(request());
+
+    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as { usage?: { promptTokens: number } };
+    expect(body.usage?.promptTokens).toBe(1234);
+  });
+
+  it('uses exact gateway usage and nets paused time out of durationMs', async () => {
+    const now = Date.now();
+    const events: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: now - 20_000, kind: 'node_started', payload: {} },
+    ];
+    const h = harness({
+      events,
+      pausedMs: 12_000,
+      llmUsage: { promptTokens: 321, completionTokens: 123, modelCalls: 4 },
+    });
+
+    await h.app.request(request());
+
+    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as {
+      usage?: {
+        promptTokens: number;
+        completionTokens: number;
+        modelCalls: number;
+        durationMs?: number;
+      };
+    };
+    expect(body.usage?.promptTokens).toBe(321);
+    expect(body.usage?.completionTokens).toBe(123);
+    expect(body.usage?.modelCalls).toBe(4);
+    // ~20s elapsed minus 12s paused for a human leaves ~8s.
+    expect(body.usage?.durationMs).toBeGreaterThanOrEqual(7_000);
+    expect(body.usage?.durationMs).toBeLessThan(10_000);
+  });
+
+  it('only stops the target node when siblings are still live: no run status flip, no cancel event', async () => {
+    const events: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'n2', attempt: 1, seq: 2, ts: 1100, kind: 'node_started', payload: {} },
+    ];
+    const h = harness({
+      events,
+      activeJobs: [
+        { runId: 'run-1', nodeId: 'n1', attempt: 2, jobId: 'job-9', updatedAt: new Date() },
+        { runId: 'run-1', nodeId: 'n2', attempt: 1, jobId: 'job-2', updatedAt: new Date() },
+      ],
+    });
+
+    const response = await h.app.request(request());
+
+    expect(response.status).toBe(200);
+    // The sibling's container must not be killed, the run must not be cancelled, and the
+    // active marker cleared is only the target's.
+    expect(h.abortJob).toHaveBeenCalledTimes(1);
+    expect(h.abortJob).toHaveBeenCalledWith('job-9');
+    expect(h.killJob).toHaveBeenCalledTimes(1);
+    expect(h.sent).toEqual([]);
+    expect(h.published.map((event) => `${event.nodeId}:${event.kind}`)).toEqual(['n1:node_aborted']);
+    expect(h.clearedActive).toEqual([{ runId: 'run-1', nodeId: 'n1' }]);
+  });
+
+  it('never overwrites a succeeded step whose artifact_ready landed on the produced artifact', async () => {
+    const graph = {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'n1',
+          nodeType: 'step' as const,
+          label: 'step',
+          kind: 'skill' as const,
+          executionTier: 'agentic' as const,
+          skillRef: { skillId: 's', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        },
+        {
+          id: 'a1',
+          nodeType: 'artifact' as const,
+          label: 'out',
+          dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'n1', target: 'a1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    } as unknown as GraphIR;
+    const events: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'a1', attempt: 2, seq: 2, ts: 2000, kind: 'artifact_ready', payload: {} },
+    ];
+    const h = harness({ events, graph, activeJob: null });
+
+    const response = await h.app.request(request());
+
+    expect(response.status).toBe(200);
+    expect(h.published).toEqual([]);
+    expect(h.sendSandboxResult).not.toHaveBeenCalled();
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.clearedActive).toEqual([]);
+  });
+});
+
+/**
+ * A global stop leaves no active-job row behind either (Issue #25 Cap5 #4).
+ *
+ * The container is killed, so its marker must go in the same pass; a stale row could point a
+ * later abort at a job that no longer exists.
+ */
+describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
+  function harness(opts?: {
+    claimed?: boolean;
+    liveJobs?: Array<Record<string, unknown>>;
+    events?: CanvasStreamEvent[];
+    llmUsage?: { promptTokens: number; completionTokens: number; modelCalls: number };
+    pausedMs?: number;
+  }) {
+    const published: CanvasStreamEvent[] = [];
+    const sent: Array<{ name: string; data: unknown }> = [];
+    const clearedActive: Array<{ runId: string; nodeId: string }> = [];
+    const sendSandboxResult = vi.fn(async (_body: Record<string, unknown>) => {});
+    const abortJob = vi.fn(async () => {});
+    const killJob = vi.fn(async () => {});
+    const liveJobs =
+      opts?.liveJobs ?? [
+        {
+          runId: 'run-1',
+          nodeId: 'n1',
+          attempt: 1,
+          jobId: 'job-1',
+          updatedAt: new Date(),
+        },
+      ];
+    let selectCount = 0;
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const isRunLookup = selectCount === 0;
+          selectCount += 1;
+          const rows = isRunLookup ? [{ id: 'run-1', status: 'running' }] : liveJobs;
+          const sub = {
+            from: () => sub,
+            where: () => sub,
+            limit: async () => rows,
+            orderBy: () => sub,
+            then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+          };
+          return sub;
+        },
+        update: () => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => (opts?.claimed === false ? [] : [{ id: 'run-1' }]),
+            }),
+          }),
+        }),
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        replayAfterSeq: async () => opts?.events ?? [],
+        publish: async (_runId: string, event: CanvasStreamEvent) => {
+          published.push(event);
+        },
+      },
+      inngest: {
+        send: async (message: { name: string; data: unknown }) => {
+          sent.push(message);
+        },
+      },
+      sandbox: {
+        abortJob,
+        killJob,
+        pausedMsByRun: () => opts?.pausedMs ?? 0,
+      },
+      durableRunner: {
+        runner: { sendHumanSignal: async () => {}, sendSandboxResult },
+      },
+      llmGateway: {
+        getStepUsage: () =>
+          opts?.llmUsage === undefined
+            ? undefined
+            : { ...opts.llmUsage, sandboxSeconds: 0 },
+      },
+      repository: {
+        getActiveJobId: async () => 'job-1',
+        clearActiveJob: async (runId: string, nodeId: string) => {
+          clearedActive.push({ runId, nodeId });
+        },
+      },
+      browserGateway: undefined,
+    } as unknown as Dependencies;
+    return {
+      app: createApiRoutes(deps),
+      published,
+      sent,
+      clearedActive,
+      sendSandboxResult,
+      abortJob,
+      killJob,
+    };
+  }
+
+  it('deletes the active marker for every live job it stops', async () => {
+    const h = harness();
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.clearedActive).toEqual([{ runId: 'run-1', nodeId: 'n1' }]);
+    expect(h.published.map((event) => event.kind)).toEqual(['node_aborted']);
+  });
+
+  it('writes exact usage, recentActions and paused-adjusted duration for every stopped job', async () => {
+    const now = Date.now();
+    const events: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 1, seq: 1, ts: now - 15_000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'n1', attempt: 1, seq: 2, ts: now - 14_000, kind: 'tool_start', payload: { toolName: 'browser_click', path: 'e1' } },
+    ];
+    const h = harness({
+      events,
+      pausedMs: 5_000,
+      llmUsage: { promptTokens: 900, completionTokens: 100, modelCalls: 3 },
+    });
+
+    await h.app.request(new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }));
+
+    expect(h.sendSandboxResult).toHaveBeenCalledTimes(1);
+    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as {
+      status: string;
+      usage?: {
+        promptTokens: number;
+        completionTokens: number;
+        modelCalls: number;
+        durationMs?: number;
+      };
+    };
+    expect(body.status).toBe('aborted');
+    expect(body.usage?.promptTokens).toBe(900);
+    expect(body.usage?.completionTokens).toBe(100);
+    expect(body.usage?.modelCalls).toBe(3);
+    expect(body.usage?.durationMs).toBeGreaterThanOrEqual(8_000);
+    expect(body.usage?.durationMs).toBeLessThan(12_000);
+
+    const terminal = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.payload['recentActions']).toEqual(['browser_click e1']);
+    expect(terminal[0]!.payload['usage']).toBeDefined();
+    expect(h.abortJob).toHaveBeenCalledWith('job-1');
+    expect(h.killJob).toHaveBeenCalledWith('job-1');
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('is idempotent: a lost CAS claim does nothing', async () => {
+    const h = harness({ claimed: false });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.sendSandboxResult).not.toHaveBeenCalled();
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.published).toEqual([]);
+    expect(h.sent).toEqual([]);
+    expect(h.clearedActive).toEqual([]);
+  });
+});
+
+/**
+ * `/internal/agent-event` must accept the `vision_downgraded` kind (Issue #25 Cap1 hand-off).
+ *
+ * The container reports a real image→text downgrade on the same event channel; if the
+ * validator drops it as unknown, the node's execution record can never show the Chinese
+ * notice and the downgrade stays silent.
+ */
+describe('POST /internal/agent-event vision_downgraded', () => {
+  it('publishes a redacted reason as a vision_downgraded canvas event', async () => {
+    const published: CanvasStreamEvent[] = [];
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      verifyProxyToken: () => ({ runId: 'run-1', nodeId: 'n1', attempt: 1 }),
+      eventBus: {
+        publish: async (_runId: string, event: CanvasStreamEvent) => {
+          published.push(event);
+        },
+      },
+      durableRunner: { runner: { sendHumanSignal: async () => {} } },
+      sandbox: { abortJob: async () => {}, killJob: async () => {} },
+      repository: { getActiveJobId: async () => null },
+      inngest: { send: async () => undefined },
+    } as unknown as Dependencies;
+
+    const app = createApiRoutes(deps);
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/agent-event', {
+        method: 'POST',
+        headers: { authorization: 'Bearer proxy-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          events: [{ kind: 'vision_downgraded', reason: '模型拒绝图片输入，已自动切换纯结构化模式继续' }],
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(202);
+    const downgraded = published.filter((event) => event.kind === 'vision_downgraded');
+    expect(downgraded).toHaveLength(1);
+    expect(downgraded[0]!.payload['reason']).toContain('模型拒绝图片输入');
+    expect(downgraded[0]!.runId).toBe('run-1');
+    expect(downgraded[0]!.nodeId).toBe('n1');
+  });
+});

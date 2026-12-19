@@ -62,6 +62,7 @@ import {
   usageLine,
   type StepStatusKey,
   type TimelineEntry,
+  type UsageLike,
 } from './node-detail-helpers.js';
 
 /**
@@ -196,6 +197,7 @@ const STATUS_TONE: Record<StepStatusKey, 'neutral' | 'accent' | 'success' | 'war
   needs_login: 'warning',
   succeeded: 'success',
   failed: 'danger',
+  aborted: 'warning',
   skipped: 'neutral',
 };
 
@@ -399,7 +401,7 @@ function StepOverview(
     node: StepNode;
     status: StepStatusKey;
     loginWaiting: boolean;
-    usage: { durationMs?: number; tokens?: number; estimatedCostUsdMicros?: number } | undefined;
+    usage: UsageLike | undefined;
     stream: NodeStream | undefined;
     runNodeError: string | undefined;
     runAvailable: boolean;
@@ -696,7 +698,24 @@ function StepOverview(
         </div>
       ) : null}
 
-      {status === 'succeeded' && usageText !== '' ? (
+      {status === 'aborted' ? (
+        <div
+          className="space-y-2 rounded-xl border border-warning/40 bg-warning-soft/50 p-space-md"
+          data-step-aborted="true"
+        >
+          <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+            已中止，可按需重试
+          </p>
+          {props.runNodeError === undefined ? null : (
+            <p className="font-label-sm text-label-sm text-text-secondary">
+              {describeRunError(props.runNodeError)}
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {(status === 'succeeded' || status === 'aborted' || status === 'failed') &&
+      usageText !== '' ? (
         <div
           data-usage-line="true"
           className="flex items-center justify-between rounded-lg bg-surface-sunken px-3 py-2 font-label-sm text-label-sm text-text-secondary"

@@ -17,7 +17,7 @@ const noop = (): void => undefined;
 
 function runtime(
   checkpoint: NodeCheckpoint | undefined,
-  over: { state?: 'waiting_approval' | 'running'; stream?: Partial<NodeStream> } = {},
+  over: { state?: 'waiting_approval' | 'running' | 'aborted' | 'failed'; stream?: Partial<NodeStream> } = {},
 ): CanvasRuntimeValue {
   const state = over.state ?? 'waiting_approval';
   return {
@@ -207,5 +207,34 @@ describe('StepCard live watch + 2A stall (Issue #23)', () => {
     const html = render({ checkpointKind: 'operator_takeover' });
     expect(html).toContain('人工接管中');
     expect(html).toContain('打开接管画面');
+  });
+});
+
+describe('StepCard aborted terminal state (Issue #25 UX R1)', () => {
+  it('shows 公共 · 已中止 and gentle copy instead of the red failure state', () => {
+    const html = renderRuntime(runtime(undefined, { state: 'aborted' }));
+    expect(html).toContain('公共 · 已中止');
+    expect(html).toContain('已中止，可按需重试');
+    // An operator stop must never look like a crash.
+    expect(html).not.toContain('执行失败');
+    expect(html).not.toContain('这一步没有跑成功');
+    expect(html).not.toContain('bg-step-fail-bg');
+    expect(html).not.toContain('border-step-fail-border');
+  });
+
+  it('shows the persisted token usage on an aborted card', () => {
+    const html = renderRuntime(
+      runtime(undefined, {
+        state: 'aborted',
+        stream: { usage: { durationMs: 8000, tokens: 1020 } },
+      }),
+    );
+    expect(html).toContain('1,020 tok');
+    expect(html).toContain('8.0 s');
+  });
+
+  it('still renders a true failure as 执行失败', () => {
+    const html = renderRuntime(runtime(undefined, { state: 'failed' }));
+    expect(html).toContain('执行失败');
   });
 });

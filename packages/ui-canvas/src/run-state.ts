@@ -348,6 +348,11 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'budget_soft_exceeded':
       return { ...stream, lastSeq: event.seq };
 
+    // Issue #25 Cap1: a real vision downgrade. The card stream only advances its seq here;
+    // the execution-record timeline (drawn from the same events) renders the Chinese note.
+    case 'vision_downgraded':
+      return { ...stream, lastSeq: event.seq };
+
     case 'artifact_ready':
       return {
         ...stream,
@@ -361,11 +366,26 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'artifact_edited':
       return { ...stream, lastSeq: event.seq, edited: true };
 
+    case 'node_aborted': {
+      // The backend's abort path writes the exact usage it counted onto the `node_aborted`
+      // payload (Issue #25). Merge it into the stream's usage so a step stopped mid-run still
+      // shows what it spent, exactly like a completed `artifact_ready`. The run view carries
+      // the same numbers after a refresh because `usageFromEvents` reads this very event, but
+      // the live stream has to fold it in itself or the card reads as free until a refetch.
+      const usage = readUsage(event.payload);
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        waiting: false,
+        checkpoint: undefined,
+        ...(usage === undefined ? {} : { usage }),
+      };
+    }
+
     case 'node_queued':
     case 'node_started':
     case 'steering_applied':
     case 'node_failed':
-    case 'node_aborted':
     case 'node_skipped':
       return { ...stream, lastSeq: event.seq, waiting: false, checkpoint: undefined };
   }
@@ -630,6 +650,27 @@ function spanBetween(startedAt?: string, finishedAt?: string): number | undefine
   const end = Date.parse(finishedAt);
   if (Number.isNaN(start) || Number.isNaN(end)) return undefined;
   return end - start;
+}
+
+/**
+ * Total tokens a run spent, summed across its *step* nodes.
+ *
+ * Mirrors `totalRunDurationMs`: only steps count (an artifact repeats its step's cost, so
+ * counting both doubled the figure), and a step that reported no usage adds nothing. It reads
+ * the server `UsageReport`'s prompt/completion halves — the shape a refreshed run view carries
+ * — so an aborted step, whose abort path now persists `usage`, still contributes here.
+ */
+export function totalRunTokens(run: RunView): number {
+  let total = 0;
+  for (const node of run.nodes) {
+    if (node.nodeType !== 'step') continue;
+    const prompt = node.usage?.promptTokens;
+    const completion = node.usage?.completionTokens;
+    if (typeof prompt === 'number' && typeof completion === 'number') {
+      total += prompt + completion;
+    }
+  }
+  return total;
 }
 
 /** How many *step* nodes were served from cache instead of recomputed. */

@@ -17,6 +17,8 @@ import {
   replayOnceOnlyKeys,
   awaitSandboxResult,
   resolveDefaultMaxPausedSec,
+  nodeWasAborted,
+  loadOrProbeSandboxResult,
 } from './run-function.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 
@@ -504,5 +506,148 @@ describe('awaitSandboxResult pause accounting', () => {
     });
     expect(result).toEqual({ status: 'succeeded' });
     expect(waits).toBe(20);
+  });
+});
+
+/**
+ * Aborting a node must cut the wait short (Issue #25 Cap5).
+ *
+ * `killJobById` deliberately posts no callback, so without an abort probe `awaitSandboxResult`
+ * only ever exits on a result row that will never arrive or on the node's whole budget — the
+ * "container gone, canvas still shows running for 10 minutes" bug. The probe is checked before
+ * every slice, so a stop returns `aborted` in one slice, never after the budget.
+ */
+describe('awaitSandboxResult abort detection', () => {
+  it('returns aborted within a slice when the node is aborted, not after the budget', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 900,
+      sliceSec: 2,
+      stepIdPrefix: 'node:abort',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        return null;
+      },
+      isPaused: () => false,
+      // Abort becomes visible only after the first slice — a click arriving mid-wait.
+      probeAbort: async () => waits >= 1,
+    });
+    expect(result).toEqual({ status: 'aborted', error: 'aborted before the node reported a result' });
+    // One wait happened, then the next probe ended the loop: nowhere near the 900s budget.
+    expect(waits).toBe(1);
+  });
+
+  it('does not abort while the job is still live', async () => {
+    let waits = 0;
+    const result = await awaitSandboxResult({
+      budgetSec: 4,
+      sliceSec: 2,
+      stepIdPrefix: 'node:live',
+      loadRecorded: async () => null,
+      waitForSlice: async () => {
+        waits += 1;
+        return null;
+      },
+      isPaused: () => false,
+      probeAbort: async () => false,
+    });
+    // Genuine budget exhaustion, not a false abort.
+    expect(result).toBeNull();
+    expect(waits).toBe(2);
+  });
+
+  it('lets a real result win over the abort probe', async () => {
+    // The row is read before the probe, so a container that reported just before the abort
+    // is still credited with its result rather than being forced to `aborted`.
+    const result = await awaitSandboxResult({
+      budgetSec: 30,
+      sliceSec: 2,
+      stepIdPrefix: 'node:race',
+      loadRecorded: async () => ({ status: 'succeeded' }),
+      waitForSlice: async () => null,
+      isPaused: () => false,
+      probeAbort: async () => true,
+    });
+    expect(result).toEqual({ status: 'succeeded' });
+  });
+});
+
+/**
+ * `nodeWasAborted` is the probe's payload: either the run was flipped to `aborted`, or the
+ * active-job row the abort route clears is gone. Both are server-known within a slice.
+ *
+ * A recorded result row always wins (Issue #25 P0 #1): once the container reported, a replay
+ * that sees an already-cleared active row must not relabel a succeeded step `aborted`.
+ */
+describe('nodeWasAborted', () => {
+  function depsWith(
+    status: string | undefined,
+    activeJobId: string | null,
+    recorded?: { status: string; error?: string },
+  ): Dependencies {
+    const runRows = status === undefined ? [] : [{ status }];
+    const resultRows = recorded === undefined ? [] : [recorded];
+    let selectCount = 0;
+    const chainFor = (rows: unknown[]) => {
+      const chain = {
+        from: () => chain,
+        where: () => chain,
+        limit: async () => rows,
+        orderBy: () => chain,
+        then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+      };
+      return chain;
+    };
+    return {
+      db: {
+        select: () => {
+          selectCount += 1;
+          // First select is the recorded-result lookup, second is the run status lookup.
+          return chainFor(selectCount === 1 ? resultRows : runRows);
+        },
+      },
+      repository: { getActiveJobId: async () => activeJobId },
+    } as unknown as Dependencies;
+  }
+
+  it('reports aborted when the run status is aborted', async () => {
+    expect(await nodeWasAborted(depsWith('aborted', 'job-1'), 'run-1', 'node-a', 1)).toBe(true);
+  });
+
+  it('reports aborted when the active-job row is gone', async () => {
+    expect(await nodeWasAborted(depsWith('running', null), 'run-1', 'node-a', 1)).toBe(true);
+  });
+
+  it('does not abort while the run is live and the job row exists', async () => {
+    expect(await nodeWasAborted(depsWith('running', 'job-1'), 'run-1', 'node-a', 1)).toBe(false);
+  });
+
+  it('never aborts when a recorded result row already exists', async () => {
+    // The replay scenario: the job row was cleared by a later step, but the container had
+    // already reported success. The row is decisive over both abort signals.
+    expect(
+      await nodeWasAborted(
+        depsWith('aborted', null, { status: 'succeeded' }),
+        'run-1',
+        'node-a',
+        1,
+      ),
+    ).toBe(false);
+  });
+
+  it('returns the recorded result instead of an abort on replay', async () => {
+    const deps = depsWith('aborted', null, { status: 'succeeded' });
+    await expect(loadOrProbeSandboxResult(deps, 'run-1', 'node-a', 1)).resolves.toEqual({
+      status: 'succeeded',
+    });
+  });
+
+  it('probes abort only when no result row exists', async () => {
+    const deps = depsWith('running', null);
+    await expect(loadOrProbeSandboxResult(deps, 'run-1', 'node-a', 1)).resolves.toEqual({
+      status: 'aborted',
+      error: 'aborted before the node reported a result',
+    });
   });
 });

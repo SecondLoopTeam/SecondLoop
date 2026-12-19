@@ -1490,3 +1490,298 @@ describe('SkillHarness — non-browser agent events', () => {
     expect(error.length).toBeLessThanOrEqual(240);
   });
 });
+
+/**
+ * Sliding-window same-page stall through the harness (Issue #25 Cap3).
+ *
+ * The result-state streak guards key on `toolName + fingerprint`, so alternating tools and
+ * changing selectors keep them at 0/1. This pins that the harness now feeds the tracker a
+ * *result-state* observation per call, so a blocked page that keeps returning the same
+ * nothing still trips the window while a genuinely advancing scroll never does.
+ */
+describe('same-page sliding-window stall (harness side)', () => {
+  function toolCallMessage(name: string, args: Record<string, unknown>, id: string) {
+    return {
+      role: 'assistant' as const,
+      content: [{ type: 'toolCall' as const, id, name, arguments: args }],
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  async function writeBrowserSkill(dirName: string, allowedTools: readonly string[]): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: same-page-skill',
+        'description: exercises the sliding window',
+        'prefetchInputs: false',
+        'allowedTools:',
+        ...allowedTools.map((tool) => `  - ${tool}`),
+        '---',
+        '',
+        '# Role',
+        'browse.',
+      ].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  it('trips when wait/screenshot/click(different selectors)/extract spin on a blocked page', async () => {
+    const dir = await writeBrowserSkill('same-page-blocked', [
+      'browser_wait',
+      'browser_screenshot',
+      'browser_click',
+      'browser_extract',
+    ]);
+    const pageUrl = 'https://www.douyin.com/user/blocked';
+    const tools = ['browser_wait', 'browser_screenshot', 'browser_click', 'browser_extract'];
+    let turn = 0;
+    let clickSeq = 0;
+    const streamFn = (() => {
+      const i = turn;
+      turn += 1;
+      if (i < 40) {
+        const name = tools[i % tools.length]!;
+        return fakeStream(
+          toolCallMessage(name, name === 'browser_click' ? { selector: `.close-${String(i)}` } : {}, `c-${String(i)}`) as never,
+        );
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const okJson = (extra: Record<string, unknown>) => ({
+      content: [{ type: 'text' as const, text: JSON.stringify({ url: pageUrl, title: 'blocked', ...extra }) }],
+      details: undefined,
+    });
+    const tool = (
+      name: string,
+      execute: () => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean; details?: unknown }>,
+    ) =>
+      ({
+        name,
+        label: name,
+        description: name,
+        parameters: { type: 'object', properties: {} },
+        execute,
+      }) as never;
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [
+        tool('browser_wait', async () => okJson({ ok: true, waitedMs: 100 })),
+        tool('browser_screenshot', async () => okJson({})),
+        tool('browser_extract', async () => okJson({ content: '请登录', truncated: false })),
+        tool('browser_click', async () => {
+          // Every click uses a different selector but the same failure category.
+          clickSeq += 1;
+          return {
+            content: [{ type: 'text', text: `等待 10 秒未找到元素 [data-sl-ref="e${String(clickSeq)}"]` }],
+            isError: true,
+          };
+        }),
+      ],
+    });
+
+    await expect(harness.run('browse a blocked page')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('does not trip a long growing scroll even interleaved with snapshots', async () => {
+    const dir = await writeBrowserSkill('same-page-scroll', ['browser_scroll', 'browser_snapshot']);
+    let turn = 0;
+    const streamFn = (() => {
+      const i = turn;
+      turn += 1;
+      if (i < 24) {
+        const name = i % 3 === 0 ? 'browser_snapshot' : 'browser_scroll';
+        return fakeStream(toolCallMessage(name, {}, `c-${String(i)}`) as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    let scrollCall = 0;
+    let elementCount = 10;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 6,
+        scrollNoProgress: 8,
+        stallWindowSteps: 10,
+        stallWindowMs: 45_000,
+      },
+      extraTools: [
+        {
+          name: 'browser_scroll',
+          label: 'Scroll',
+          description: 'scroll',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            scrollCall += 1;
+            elementCount += 3;
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({
+                    url: 'https://example.com/list',
+                    title: 'list',
+                    scrollY: scrollCall * 800,
+                    scrollHeight: 4000 + scrollCall * 800,
+                    viewportHeight: 800,
+                    contentChanged: true,
+                    visibleSummary: `rows-${String(scrollCall)}`,
+                  }),
+                },
+              ],
+              details: undefined,
+            };
+          },
+        },
+        {
+          name: 'browser_snapshot',
+          label: 'Snapshot',
+          description: 'snapshot',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => ({
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  url: 'https://example.com/list',
+                  title: 'list',
+                  elements: Array.from({ length: elementCount }, (_v, k) => ({
+                    ref: `e${String(k)}`,
+                    role: 'link',
+                    name: `row-${String(k)}`,
+                  })),
+                }),
+              },
+            ],
+            details: undefined,
+          }),
+        },
+      ] as never,
+    });
+
+    const result = await harness.run('scroll a growing list');
+    expect(result.outputText).toBe('done');
+  });
+
+  // P1#2 (b) 人工暂停: a browser tool that comes back from a human login/takeover hand-back
+  // (`status: 'resumed'`) must reset the window, so the wall clock the person spent waiting is
+  // not charged as a same-page stall.
+  it('does not count a human resume against the window (P1#2 误杀)', async () => {
+    const dir = await writeBrowserSkill('same-page-resume', ['browser_snapshot', 'browser_click']);
+    const pageUrl = 'https://www.douyin.com/user/blocked';
+    const plan = ['browser_snapshot', 'browser_snapshot', 'browser_click', 'browser_snapshot', 'browser_snapshot'];
+    let turn = 0;
+    const streamFn = (() => {
+      const i = turn;
+      turn += 1;
+      if (i < plan.length) return fakeStream(toolCallMessage(plan[i]!, {}, `c-${String(i)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    const snapshotResult = {
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify({
+            url: pageUrl,
+            title: 'blocked',
+            elements: Array.from({ length: 5 }, (_v, k) => ({ ref: `e${String(k)}`, role: 'link', name: `row-${String(k)}` })),
+          }),
+        },
+      ],
+      details: undefined,
+    };
+    const mkTool = (name: string, execute: () => Promise<unknown>) =>
+      ({ name, label: name, description: name, parameters: { type: 'object', properties: {} }, execute }) as never;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: { errRepeat: 5, noProgress: 6, scrollNoProgress: 8, stallWindowSteps: 4, stallWindowMs: 45_000 },
+      extraTools: [
+        mkTool('browser_snapshot', async () => snapshotResult),
+        mkTool('browser_click', async () => ({
+          content: [{ type: 'text' as const, text: JSON.stringify({ status: 'resumed', message: '人工登录完成，浏览器会话已原位恢复。' }) }],
+          details: undefined,
+        })),
+      ] as never,
+    });
+    const result = await harness.run('wait for human login');
+    expect(result.outputText).toBe('done');
+  });
+
+  // Control: the same loop without the human-resume signal still trips under the same reduced
+  // window, proving the reset above is what keeps the wait from being read as a stall.
+  it('a same-page loop without a resume still trips under the reduced window (control)', async () => {
+    const dir = await writeBrowserSkill('same-page-resume-control', ['browser_snapshot', 'browser_click']);
+    const pageUrl = 'https://www.douyin.com/user/blocked';
+    const plan = [
+      'browser_snapshot',
+      'browser_snapshot',
+      'browser_click',
+      'browser_snapshot',
+      'browser_snapshot',
+      'browser_snapshot',
+      'browser_snapshot',
+    ];
+    let turn = 0;
+    const streamFn = (() => {
+      const i = turn;
+      turn += 1;
+      if (i < plan.length) return fakeStream(toolCallMessage(plan[i]!, {}, `c-${String(i)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    const snapshotResult = {
+      content: [
+        {
+          type: 'text' as const,
+          text: JSON.stringify({
+            url: pageUrl,
+            title: 'blocked',
+            elements: Array.from({ length: 5 }, (_v, k) => ({ ref: `e${String(k)}`, role: 'link', name: `row-${String(k)}` })),
+          }),
+        },
+      ],
+      details: undefined,
+    };
+    const mkTool = (name: string, execute: () => Promise<unknown>) =>
+      ({ name, label: name, description: name, parameters: { type: 'object', properties: {} }, execute }) as never;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: { errRepeat: 5, noProgress: 6, scrollNoProgress: 8, stallWindowSteps: 4, stallWindowMs: 45_000 },
+      extraTools: [
+        mkTool('browser_snapshot', async () => snapshotResult),
+        mkTool('browser_click', async () => ({
+          content: [{ type: 'text' as const, text: JSON.stringify({ url: pageUrl, title: 'blocked' }) }],
+          details: undefined,
+        })),
+      ] as never,
+    });
+    await expect(harness.run('loop without a human resume')).rejects.toThrow(/停留在同一页面/u);
+  });
+});
