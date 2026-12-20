@@ -266,6 +266,61 @@ describe('DiffPreviewPanel', () => {
     expect(emptyButton?.disabled).toBe(true);
     expect(textOf(empty.innerHTML)).toContain('没有改动');
   });
+  it('treats a pure shared-settings change as a real change, not "没有改动"', async () => {
+    // Issue #33 FIX-D: a setBlackboard batch changes neither nodes nor edges, but it IS a
+    // draft change. Counting `diff.blackboardChanged` keeps the Apply button enabled and the
+    // summary honest instead of leaving the change unapplied (and lost on refresh).
+    const blackboardOnly: GraphDiff = {
+      addedNodes: [],
+      removedNodeIds: [],
+      modifiedNodes: [],
+      addedEdges: [],
+      removedEdgeIds: [],
+      modifiedEdges: [],
+      variants: [],
+      promotedSkillIds: [],
+      blackboardChanged: true,
+    };
+    const onApply = vi.fn();
+    const container = await mount(
+      <DiffPreviewPanel {...props({ diff: blackboardOnly, graph: undefined, onApply })} />,
+    );
+    const text = textOf(container.innerHTML);
+    expect(text).toContain('更新共享设定（参数/素材）');
+    expect(text).not.toContain('没有改动');
+    expect(text).not.toContain('这次没有改动内容');
+    expect(container.querySelector('[data-diff-count="blackboard"]')).not.toBeNull();
+    // The header count reflects the one blackboard item.
+    expect(text).toContain('1 项改动');
+    const applyButton = Array.from(container.querySelectorAll('button')).find(
+      (candidate) => (candidate.textContent ?? '').trim() === '应用到画布',
+    ) as HTMLButtonElement | undefined;
+    expect(applyButton?.disabled).toBe(false);
+    if (applyButton === undefined) throw new Error('apply button missing');
+    act(() => {
+      applyButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onApply).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reads "没有改动" when nothing changed and the blackboard is untouched', () => {
+    const emptyDiff: GraphDiff = {
+      addedNodes: [],
+      removedNodeIds: [],
+      modifiedNodes: [],
+      addedEdges: [],
+      removedEdgeIds: [],
+      modifiedEdges: [],
+      variants: [],
+      promotedSkillIds: [],
+      blackboardChanged: false,
+    };
+    const markup = renderToStaticMarkup(
+      <DiffPreviewPanel {...props({ diff: emptyDiff, graph: undefined })} />,
+    );
+    expect(textOf(markup)).toContain('没有改动');
+    expect(markup).not.toContain('更新共享设定（参数/素材）');
+  });
 });
 
 describe('PreviewingNotice', () => {

@@ -403,6 +403,18 @@ export function App() {
   );
   const workbench = useWorkbench(workbenchApi);
   const [preview, dispatch] = useReducer(previewReducer, initialPreviewState(0, false, false));
+  /**
+   * The latest revision and draft, read synchronously by the shared-settings writer.
+   *
+   * That writer runs off React's render cycle (a serial async queue), so it cannot rely on the
+   * `preview.revision` / `workbench` captured in the render that enqueued it: a write queued
+   * behind an in-flight one must build on the revision that write just committed, not the one
+   * from before it. Updated every render; also bumped explicitly after each landed write.
+   */
+  const previewRevisionRef = useRef(preview.revision);
+  previewRevisionRef.current = preview.revision;
+  const workbenchRef = useRef(workbench);
+  workbenchRef.current = workbench;
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -1280,6 +1292,10 @@ export function App() {
     },
     [workbench, sizeRuntimesFor],
   );
+  // The queue reads the *latest* commit routine, so a write that was enqueued before a render
+  // still adopts what the server returned with the current workbench closures.
+  const commitAppliedBatchRef = useRef(commitAppliedBatch);
+  commitAppliedBatchRef.current = commitAppliedBatch;
 
   const applyPreview = useCallback(async () => {
     if (preview.preview === null) return;
@@ -1384,6 +1400,81 @@ export function App() {
       }
     },
     [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+  );
+
+  /**
+   * Serial queue for manual shared-settings writes.
+   *
+   * Manual edits to the shared settings (parameters, sensitive placeholders, assets, pending
+   * slots) are concrete operator actions, not proposals: they are written straight through a
+   * non-dry-run `mutateWorkbench` + `commitAppliedBatch`, never the dry-run preview sheet. Two
+   * such writes can still overlap — the debounced blackboard flush and an asset upload, or a
+   * fresh keystroke burst while a write is on the wire. `applyMutationsDirect` *drops* an
+   * overlapping structural gesture to avoid a self-inflicted 409; for shared settings a drop
+   * would silently lose a manual edit, so this path queues instead: the newest pending
+   * snapshot is written once the current write lands, each time rebuilt against the revision
+   * and baseline that write just committed.
+   */
+  const sharedPersistPendingRef = useRef<{ next: BlackboardSnapshot; label: string } | null>(null);
+  const sharedPersistRunningRef = useRef(false);
+
+  const flushSharedPersist = useCallback(async (): Promise<void> => {
+    if (sharedPersistRunningRef.current) return;
+    sharedPersistRunningRef.current = true;
+    try {
+      while (sharedPersistPendingRef.current !== null) {
+        const pending = sharedPersistPendingRef.current;
+        sharedPersistPendingRef.current = null;
+        // Diff against the last server-acknowledged board (not the optimistic one) so a
+        // deletion made inside the queue window still names its `removeKeys` (P1-8).
+        const mutation = blackboardMutation(pending.next, lastSyncedBlackboardRef.current);
+        dispatch({ type: 'applyStarted' });
+        try {
+          const result = await mutateWorkbench({
+            mutations: [mutation],
+            baseRevision: previewRevisionRef.current,
+            label: pending.label,
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          if (result.revision !== undefined) previewRevisionRef.current = result.revision;
+          await commitAppliedBatchRef.current(result);
+        } catch (cause) {
+          if (cause instanceof ApiRequestError && cause.status === 409) {
+            // Another writer moved the revision. Reload to adopt it and drop the stale
+            // snapshot rather than replaying it onto a base it was not computed against.
+            await reloadAfterConflict();
+            break;
+          }
+          dispatch({ type: 'applyFailed', error: messageOf(cause) });
+          reportError(cause);
+          break;
+        }
+        // A newer edit arrived mid-write: the commit adopted the server's snapshot, which
+        // predates it. Re-assert the newest optimistic value so the rail keeps showing it
+        // until the next queued write lands.
+        const newer = sharedPersistPendingRef.current as {
+          next: BlackboardSnapshot;
+          label: string;
+        } | null;
+        if (newer !== null && workbenchRef.current.blackboard !== null) {
+          workbenchRef.current.setBlackboard(newer.next);
+        }
+      }
+    } finally {
+      sharedPersistRunningRef.current = false;
+    }
+  }, [reloadAfterConflict, reportError]);
+
+  /**
+   * Persist one manual shared-settings snapshot immediately (non-dry-run). Coalesces with any
+   * write still in flight via {@link flushSharedPersist}; never opens the AI preview sheet.
+   */
+  const persistSharedSettings = useCallback(
+    (next: BlackboardSnapshot, label: string): void => {
+      sharedPersistPendingRef.current = { next, label };
+      void flushSharedPersist();
+    },
+    [flushSharedPersist],
   );
 
   const handleUndo = useCallback(async () => {
@@ -2303,12 +2394,14 @@ export function App() {
           };
         }
         workbench.setBlackboard(next);
-        await propose([blackboardMutation(next)], '上传共享素材');
+        // A manual upload is a real write, not an AI proposal: persist it immediately so it
+        // survives a refresh instead of waiting on a preview sheet the operator must apply.
+        persistSharedSettings(next, '上传共享素材');
       } catch (cause) {
         reportError(cause);
       }
     },
-    [blackboard, propose, reportError, workbench],
+    [blackboard, persistSharedSettings, reportError, workbench],
   );
 
   /** Reveal one sensitive parameter's plaintext for the transient eye toggle (never cached). */
@@ -3364,29 +3457,26 @@ export function App() {
   );
 
   /**
-   * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
+   * Blackboard edits arrive once per keystroke, so they are debounced into one save.
    *
-   * They go through the same preview machine as every other edit rather than writing
-   * directly. Two reasons, and the second is the one that forced it: a blackboard entry has
-   * no shape to diff, so "just write it" looks tempting — but a direct write would advance
-   * the revision underneath an open preview and silently discard it. One machine means the
-   * revision only ever moves by an operator's explicit Apply.
+   * These are manual shared-settings edits, not AI proposals: they are written straight
+   * through `persistSharedSettings` (non-dry-run + undo stack) rather than the preview
+   * machine. A dry-run proposal would leave a pure blackboard change looking like "没有任何改动"
+   * — the preview sheet could never apply it — so the value was lost on refresh. Writing
+   * directly keeps the on-screen value and the persisted value identical, and still debounces
+   * a burst of keystrokes into a single write.
    */
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
       workbench.setBlackboard(next);
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
-        // Diff against what the server last acknowledged, not the optimistic local copy: a
-        // second edit inside the debounce window must still see the first edit's removals, or
-        // `removeKeys` goes empty and the removed entry resurrects on save (P1-8).
-        void propose(
-          [blackboardMutation(next, lastSyncedBlackboardRef.current)],
-          'edit the blackboard',
-        );
+        // Diff against what the server last acknowledged (inside the queue) so a deletion made
+        // inside the debounce window still names its `removeKeys` (P1-8).
+        persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
-    [propose, workbench],
+    [persistSharedSettings, workbench],
   );
 
   const highlight: FlowHighlight = useMemo(() => {
