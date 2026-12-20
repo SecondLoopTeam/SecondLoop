@@ -327,6 +327,46 @@
   }
 }
 
+/*
+ * Build-progress motion: the breathing status dot and the flowing draft edge.
+ *
+ * Both are drawn from currentColor / the semantic tokens by the callers, so there is no
+ * literal colour here; the keyframes only describe motion. Kept in the theme so a
+ * prefers-reduced-motion visitor gets still dots and still edges rather than a jitter.
+ */
+@keyframes sl-pulse-dot {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-pulse-dot {
+  animation: sl-pulse-dot 1.6s ease-in-out infinite;
+}
+
+@keyframes sl-dash-flow {
+  to {
+    stroke-dashoffset: -18;
+  }
+}
+
+.animate-dash-flow {
+  animation: sl-dash-flow 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot,
+  .animate-dash-flow {
+    animation: none;
+  }
+}
+
 /* The screens' one shared elevation: floating panels, not cards. */
 .floating-shadow {
   box-shadow: 0 4px 12px rgb(19 27 46 / 0.06);

@@ -196,6 +196,17 @@ export function createSelfhostLlmGateway(
     return error.name === 'AbortError' || error.name === 'TimeoutError';
   }
 
+  /**
+   * The reason an aborted signal carries: a manual stop is an `AbortError`, an expired
+   * `AbortSignal.timeout` budget is a `TimeoutError`. Preserve it so the build runner maps a
+   * 300s stall to `code: 'timeout'` rather than the generic `aborted` (R1 P2).
+   */
+  function abortReason(signal: AbortSignal): Error {
+    return signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('aborted'), { name: 'AbortError' });
+  }
+
   function retryDelay(attempt: number, signal?: AbortSignal | null): Promise<void> {
     if (signal?.aborted === true) return Promise.resolve();
     const base = retryBaseDelayMs * (attempt + 1);
@@ -237,6 +248,12 @@ export function createSelfhostLlmGateway(
         // Any non-abort throw out of fetch is a network-level failure; fall through to retry.
       }
       await retryDelay(attempt, init.signal);
+      // The backoff wait may itself have been cut short by an abort; do not start another try
+      // against an already-aborted signal (P1-3).
+      const signal = init.signal;
+      if (signal !== null && signal !== undefined && signal.aborted) {
+        throw abortReason(signal);
+      }
     }
     // Unreachable: the loop returns or throws on its last iteration.
     throw new Error('upstream request failed after retries');
@@ -352,6 +369,10 @@ export function createSelfhostLlmGateway(
         ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
         : creds.advancedParams;
 
+      const combinedSignal =
+        params.signal === undefined
+          ? AbortSignal.timeout(modelRequestTimeoutMs)
+          : AbortSignal.any([params.signal, AbortSignal.timeout(modelRequestTimeoutMs)]);
       const response = await fetchWithRetry(upstreamUrl('chat/completions', baseUrl), {
         method: 'POST',
         headers: {
@@ -366,7 +387,10 @@ export function createSelfhostLlmGateway(
           max_tokens: params.budget.maxTokens,
           ...advancedBody(advanced),
         }),
-        signal: AbortSignal.timeout(modelRequestTimeoutMs),
+        // Combine the caller's cancellation with the per-request timeout: either aborts the
+        // upstream call (Issue #35). `AbortSignal.any` needs at least one signal; the timeout
+        // is always present, and the caller signal is added only when supplied.
+        signal: combinedSignal,
       });
 
       if (!response.ok || response.body === null) {
@@ -380,20 +404,35 @@ export function createSelfhostLlmGateway(
       }
 
       const pieces: string[] = [];
+      const reasoningPieces: string[] = [];
       let usage: UsageReport = emptyUsage();
-      for await (const chunk of readOpenAiSse(response.body)) {
+      for await (const chunk of readOpenAiSse(response.body, combinedSignal)) {
+        // A stop can land mid-stream; do not dispatch a late delta to the caller (P1-3).
+        if (combinedSignal.aborted) break;
         if (chunk.delta !== '') {
           pieces.push(chunk.delta);
           // Awaited on purpose: the caller persists each delta to the event log, and the
           // contract is that no delta is still in flight when the call resolves.
           await params.onDelta(chunk.delta);
         }
+        if (chunk.reasoning !== undefined && chunk.reasoning !== '') {
+          reasoningPieces.push(chunk.reasoning);
+          // Reasoning is kept out of `outputText` and forwarded on its own channel so a UI
+          // can show a thinking stream without polluting the answer (Issue #35).
+          if (params.onReasoning !== undefined) await params.onReasoning(chunk.reasoning);
+        }
         if (chunk.usage !== undefined) usage = chunk.usage;
+      }
+      // Surface a mid-stream abort to the caller with the signal's own reason: a manual stop
+      // throws `AbortError`, an expired request budget throws `TimeoutError` (R1 P2).
+      if (combinedSignal.aborted) {
+        throw abortReason(combinedSignal);
       }
 
       return {
         outputText: pieces.join(''),
         usage: { ...usage, modelCalls: Math.max(1, usage.modelCalls) },
+        ...(reasoningPieces.length === 0 ? {} : { reasoningText: reasoningPieces.join('') }),
       };
     },
 
@@ -617,6 +656,8 @@ interface OpenAiToolCallDelta {
 
 interface OpenAiChunk {
   delta: string;
+  /** Reasoning/thinking delta, when the provider streams one (`reasoning_content`/`reasoning`/`thinking`). */
+  reasoning?: string;
   toolCalls?: OpenAiToolCallDelta[];
   finishReason?: string;
   usage?: UsageReport;
@@ -630,27 +671,56 @@ interface OpenAiChunk {
  */
 async function* readOpenAiSse(
   body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
 ): AsyncGenerator<OpenAiChunk, void, undefined> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let aborted = false;
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value !== undefined) buffer += decoder.decode(value, { stream: true });
+  // Explicitly cancel the reader the instant the caller aborts — do not rely on the underlying
+  // fetch surfacing the abort from a blocking read (P1-3, Spec §1.6).
+  const onAbort = (): void => {
+    aborted = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
 
-    let separator = buffer.indexOf('\n\n');
-    while (separator !== -1) {
-      const frame = buffer.slice(0, separator);
-      buffer = buffer.slice(separator + 2);
-      separator = buffer.indexOf('\n\n');
-      const chunk = parseOpenAiFrame(frame);
-      if (chunk !== null) yield chunk;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || aborted) break;
+      if (value !== undefined) buffer += decoder.decode(value, { stream: true });
+
+      let separator = buffer.indexOf('\n\n');
+      while (separator !== -1) {
+        if (aborted) break;
+        const frame = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        separator = buffer.indexOf('\n\n');
+        const chunk = parseOpenAiFrame(frame);
+        if (chunk !== null) yield chunk;
+      }
+    }
+    if (!aborted) {
+      const tail = parseOpenAiFrame(buffer);
+      if (tail !== null) yield tail;
+    }
+  } finally {
+    if (signal !== undefined) signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released/cancelled; nothing to do.
     }
   }
-  const tail = parseOpenAiFrame(buffer);
-  if (tail !== null) yield tail;
 }
 
 function parseOpenAiFrame(frame: string): OpenAiChunk | null {
@@ -672,7 +742,13 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
 
   const record = parsed as {
     choices?: Array<{
-      delta?: { content?: unknown; tool_calls?: unknown };
+      delta?: {
+        content?: unknown;
+        tool_calls?: unknown;
+        reasoning_content?: unknown;
+        reasoning?: unknown;
+        thinking?: unknown;
+      };
       finish_reason?: unknown;
     }>;
     usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
@@ -681,6 +757,20 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
   const delta = choice?.delta?.content;
   const usage = record.usage;
   const chunk: OpenAiChunk = { delta: typeof delta === 'string' ? delta : '' };
+
+  // Reasoning/thinking arrives under one of three vendor-specific keys. Take the first
+  // non-empty string; a model that streams none simply never sets it (honest fallback).
+  const reasoningFields = [
+    choice?.delta?.reasoning_content,
+    choice?.delta?.reasoning,
+    choice?.delta?.thinking,
+  ];
+  for (const candidate of reasoningFields) {
+    if (typeof candidate === 'string' && candidate !== '') {
+      chunk.reasoning = candidate;
+      break;
+    }
+  }
 
   // Tool calls arrive as fragments: the first carries id and name, the rest only append
   // to `arguments`. They must be relayed verbatim — dropping them leaves the model with

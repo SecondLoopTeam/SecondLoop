@@ -99,6 +99,12 @@ export {
 } from './browser.js';
 
 export type {
+  BuildEvent,
+  BuildPhase,
+  BuildStreamEvent,
+} from './build.js';
+
+export type {
   StepControlCommand,
   StepControlCommandKind,
   StepCheckpointKind,

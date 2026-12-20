@@ -12,6 +12,7 @@ import type {
   UsageReport,
 } from '../contracts/graph.js';
 import type { BrowserProfileStorePort, BrowserProviderPort } from './browser.js';
+import type { BuildEventPort, BuildJobPort } from './build-job.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -218,11 +219,26 @@ export interface InvokeFastNodeParams {
    */
   role?: 'agent' | 'fast_text';
   onDelta: (delta: string) => Promise<void>;
+  /**
+   * Real reasoning/thinking deltas, when the model streams them.
+   *
+   * Kept separate from {@link onDelta} so `outputText` only ever accumulates answer content;
+   * a model that emits no reasoning simply never calls this (honest fallback to a
+   * content-character heartbeat rather than fabricated thinking text).
+   */
+  onReasoning?: (delta: string) => Promise<void>;
+  /**
+   * Caller-owned cancellation. The gateway combines this with its own request timeout so a
+   * `stop` can actually abort the upstream call instead of only stopping consumption.
+   */
+  signal?: AbortSignal;
 }
 
 export interface InvokeFastNodeResult {
   outputText: string;
   usage: UsageReport;
+  /** Reasoning text collected for this call, when the model streams any. */
+  reasoningText?: string;
 }
 
 export interface IssueSandboxProxyTokenParams {
@@ -293,7 +309,11 @@ export interface PlatformAdapters {
   /** Optional: absent on deployments that have not enabled browser automation. */
   browserProvider?: BrowserProviderPort;
   browserProfileStore?: BrowserProfileStorePort;
+  /** Optional build-job persistence/event ports (Issue #35); absent until implemented. */
+  buildJobs?: BuildJobPort;
+  buildEvents?: BuildEventPort;
 }
 
 export * from './browser.js';
 export * from './secret-vault.js';
+export * from './build-job.js';

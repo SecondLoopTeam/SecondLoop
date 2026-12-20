@@ -61,9 +61,11 @@ describe('empty workbench wiring (module C)', () => {
     expect(app).toMatch(/<EmptyWorkbench[\s\S]*?error=\{shellError\}/u);
   });
 
-  it('forwards prompt attachments to createWorkflow and clears the error banner', () => {
+  it('starts a build job from a prompt with attachments and clears the error banner', () => {
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\?: SourceAttachment\[\]/u);
-    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?seed: 'agent'/u);
+    // The prompt path no longer calls the synchronous `createWorkflow`; it POSTs a build job
+    // (Issue #35) so the agent's phases stream back instead of blocking on one request.
+    expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?createBuildJob\(/u);
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?attachments\.length > 0 \? \{ attachments \}/u);
     expect(app).toMatch(/handleCreateFromPrompt[\s\S]*?setShellError\(null\)/u);
   });
@@ -104,7 +106,10 @@ describe('pre-run check wiring (module D)', () => {
   });
 
   it('keeps 运行 clickable on a graph with errors so the check can explain them', () => {
-    expect(app).toContain('canRun={graph !== null}');
+    // Still enabled on an error graph (the preflight check explains the errors); it is only
+    // additionally disabled while a build job owns the canvas, because Run is meaningless
+    // against a draft that has not settled yet.
+    expect(app).toContain('canRun={graph !== null && buildJob === null}');
     expect(app).not.toContain('errors.length === 0');
   });
 
@@ -385,6 +390,11 @@ describe('run data panel docking (P1-4)', () => {
     // Exactly one collapsed-capsule placement: a pointer-events-auto wrapper inside the dock.
     expect(app).toMatch(
       /dataPanelExpanded \? null : \(\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}<\/div>/u,
+    );
+    // The whole dock (run data + agent trigger) is hidden while a build foreground owns the
+    // canvas, with the rest of the floor chrome.
+    expect(app).toMatch(
+      /buildJob !== null \? null : \(\s*<div\s+data-canvas-bottom-dock=""/u,
     );
     // It lives inside the canvas `<section>`, so it is measured against the visible canvas.
     const capsule = app.indexOf('{renderRunDataPanel(false)}');

@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import type {
   AgentMutateResponse,
   AgentScope,
   ArtifactNode,
   BlackboardSnapshot,
   BrowserProfileSummary,
+  BuildDraftSnapshot,
+  BuildPhase,
   DataTypeSpec,
   GraphIR,
   GraphMutation,
@@ -11,6 +14,7 @@ import type {
   MediaKind,
   SkillSummary,
   StepNode,
+  UsageReport,
 } from '@secondloop/core';
 import {
   applyMutations,
@@ -20,6 +24,7 @@ import {
   consumersOf,
   isArtifactNode,
   isStepNode,
+  maskSensitive,
   normalizeBlackboard,
   producerOf,
   secretParamKeys,
@@ -70,6 +75,277 @@ export interface ProposeParams {
   browserProfiles?: readonly BrowserProfileSummary[];
 }
 
+/** Number of consecutive failed validation rounds before a soft pause (Issue #35). */
+const MAX_CONSECUTIVE_FAILED_ROUNDS = 3;
+
+/** A stable, short hash of a mutation batch, for A<->B oscillation detection. */
+function hashMutations(mutations: readonly GraphMutation[]): string {
+  return createHash('sha256').update(JSON.stringify(mutations)).digest('hex').slice(0, 32);
+}
+
+/**
+ * The pure "how do I describe the prompt to the model" input, split out from
+ * {@link ProposeParams} so both the one-shot proposer and the pausable build agent share it.
+ */
+export interface PromptInput {
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  skills: readonly SkillSummary[];
+  scope: AgentScope;
+  instruction: string;
+  browserProfiles?: readonly BrowserProfileSummary[];
+  /** A scrubbed summary of the last valid draft, so a `continue` can repair the actual graph. */
+  previousDraftSummary?: string;
+}
+
+/** One repair round's outcome, handed to the build orchestrator for persistence. */
+export interface BuildRoundOutcome {
+  /** One-based attempt index (Protocol #1: all build events use 1-based rounds). */
+  round: number;
+  ok: boolean;
+  validatorReason?: string;
+  mutationHash?: string;
+  lastValidDraft?: BuildDraftSnapshot;
+  /** Raw model reply prefix; the orchestrator scrubs it before it is stored. */
+  excerpt: string;
+  usage: UsageReport;
+}
+
+/** Parameters for one run of the pausable build agent (Issue #35 WP-B). */
+export interface RunBuildAgentParams {
+  llmGateway: LlmGatewayPort;
+  config: ServerConfig;
+  /** The base graph each round's complete-replacement mutations are applied onto. */
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  skills: readonly SkillSummary[];
+  instruction: string;
+  scope?: AgentScope;
+  browserProfiles?: readonly BrowserProfileSummary[];
+  /** Caller-owned cancellation threaded all the way to the upstream fetch. */
+  signal?: AbortSignal;
+  /** Continue: keep round numbering (1-based) and seed the first repair hint from the last pause. */
+  initialRound?: number;
+  initialRepair?: string;
+  /** A scrubbed summary of the last valid draft, injected into a `continue` prompt. */
+  previousDraftSummary?: string;
+  onStage?: (
+    phase: BuildPhase,
+    status: 'started' | 'done' | 'error',
+    detail?: string,
+    durationMs?: number,
+  ) => Promise<void> | void;
+  /** Real reasoning/thinking deltas (only when the model streams them). */
+  onReasoning?: (text: string) => Promise<void> | void;
+  /** Content delta length (real received-character activity, no fabricated progress). */
+  onDelta?: (chars: number) => Promise<void> | void;
+  /** Emitted before each round's model call (Protocol #1: `round_started` precedes the invoke). */
+  onRoundStarted?: (round: number) => Promise<void> | void;
+  /** A parsed draft batch, emitted before it is validated. */
+  onDraft?: (mutations: GraphMutation[], round: number) => Promise<void> | void;
+  /** The validation verdict for one round. */
+  onValidation?: (
+    round: number,
+    ok: boolean,
+    conflicts: string[],
+    reason?: string,
+  ) => Promise<void> | void;
+  /** A failed round's human-readable repair reason (emitted for every failed round, Protocol #2). */
+  onRepairRound?: (round: number, reason: string) => Promise<void> | void;
+  /** End-of-round summary for persistence (draft snapshot + audit log). */
+  onRoundResult?: (outcome: BuildRoundOutcome) => Promise<void> | void;
+}
+
+/** The terminal outcome of {@link runBuildAgent}. */
+export interface RunBuildAgentResult {
+  status: 'completed' | 'paused_duplicate' | 'paused_max_rounds' | 'failed';
+  finalMutations?: GraphMutation[];
+  failureReason?: string;
+  /**
+   * Which `failed` shape this is: an empty upstream reply / a valid-but-empty batch / a
+   * shared-settings merge failure. The one-shot wrapper maps each to its established surface.
+   */
+  failureKind?: 'empty_output' | 'no_mutations' | 'blackboard';
+  /** Last parsed summary, so callers can echo it. */
+  summary?: string;
+  /** Number of rounds actually attempted (1 for a first-round pass). */
+  rounds: number;
+}
+
+/**
+ * The workbench's built-in agent, as a pausable step function.
+ *
+ * The loop exits when the proposal passes validation (`completed`), when the next round would
+ * repeat an earlier failure/mutation set (`paused_duplicate`), or after
+ * {@link MAX_CONSECUTIVE_FAILED_ROUNDS} consecutive failed rounds (`paused_max_rounds`). Both
+ * pauses are *soft*: they keep the last valid draft and the full round log, and a later
+ * `continue` invokes this again with a fresh round budget — the fourth fixable round is never
+ * hard-capped. Every callback is awaited so the caller can persist/publish before the next
+ * delta arrives.
+ */
+export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBuildAgentResult> {
+  const scope = params.scope ?? { kind: 'graph' };
+  const input: PromptInput = {
+    graph: params.graph,
+    blackboard: params.blackboard,
+    skills: params.skills,
+    scope,
+    instruction: params.instruction,
+    ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
+    ...(params.previousDraftSummary === undefined
+      ? {}
+      : { previousDraftSummary: params.previousDraftSummary }),
+  };
+  const context = describeScope({ graph: params.graph, scope });
+  const secretKeys = secretParamKeys(normalizeBlackboard(params.blackboard));
+
+  let repair = params.initialRepair;
+  // Protocol #1: rounds are 1-based. `initialRound` (continue) is the next 1-based round.
+  let round = params.initialRound ?? 1;
+  let consecutiveFailures = 0;
+
+  // Historical (not merely adjacent) repeat detection: any earlier identical failure reason or
+  // mutation set means the model is oscillating, so a pause spares a pointless extra round.
+  const seenFailures = new Set<string>();
+  const seenMutationHashes = new Set<string>();
+
+  // The safe base blackboard for every round's draft snapshot (secret values already masked).
+  const baseDraftBlackboard = maskSensitive(normalizeBlackboard(params.blackboard));
+
+  await params.onStage?.('drafting', 'started', `开始起草（第 ${round} 轮）`);
+
+  for (;;) {
+    // Emit `round_started` BEFORE the round's model call (Protocol #1), so the UI can open the
+    // round while the model is still thinking.
+    await params.onRoundStarted?.(round);
+
+    const prompt = buildPrompt(input, context, repair);
+    const reply = await params.llmGateway.invokeFastNode({
+      actorId: params.config.actorId,
+      modelRef: '',
+      messages: [{ role: 'user', content: prompt }],
+      budget: { maxTokens: 4096 },
+      onDelta: async (delta) => {
+        await params.onDelta?.(delta.length);
+      },
+      ...(params.onReasoning === undefined
+        ? {}
+        : { onReasoning: async (delta: string) => {
+            await params.onReasoning?.(delta);
+          } }),
+      ...(params.signal === undefined ? {} : { signal: params.signal }),
+    });
+
+    // An upstream that streams nothing is a failure, not a repairable proposal.
+    if (reply.outputText.trim() === '') {
+      return {
+        status: 'failed',
+        failureKind: 'empty_output',
+        failureReason: '模型没有返回任何内容，请重试或换一个模型。',
+        rounds: round,
+      };
+    }
+
+    const parsed = parseAgentReply(reply.outputText);
+    const mutations = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
+    if (mutations.length === 0) {
+      // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
+      // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
+      return {
+        status: 'failed',
+        failureKind: 'no_mutations',
+        failureReason: '模型没有生成有效工作流，请重试或换一个模型。',
+        summary: parsed.summary,
+        rounds: round,
+      };
+    }
+
+    await params.onDraft?.(mutations, round);
+
+    // A draft snapshot lets a refresh / continue rebuild the canvas before anything is
+    // persisted to `workbench_drafts` / `workflows` (the anti-orphan rule).
+    let draftGraph: GraphIR | null = null;
+    try {
+      draftGraph = applyMutationsLenient(params.graph, mutations, { validate: false }).graph;
+    } catch {
+      draftGraph = null;
+    }
+    const lastValidDraft: BuildDraftSnapshot | undefined =
+      draftGraph === null
+        ? undefined
+        : { graph: draftGraph, positions: {}, blackboard: baseDraftBlackboard };
+
+    const check = checkProposal(params.graph, scope, mutations);
+    // Success reports out-of-scope damage via `collectConflicts`; a failure reports the concrete
+    // node/edge diagnostics (P0-1) so the canvas can highlight them (never an empty array when
+    // the round failed).
+    const conflicts = check.ok
+      ? collectConflicts(params.graph, mutations, scope)
+      : check.conflicts;
+    await params.onValidation?.(round, check.ok, conflicts, check.ok ? undefined : check.reason);
+
+    const mutationHash = hashMutations(mutations);
+    const outcome: BuildRoundOutcome = {
+      round,
+      ok: check.ok,
+      ...(check.ok ? {} : { validatorReason: check.reason }),
+      mutationHash,
+      ...(lastValidDraft === undefined ? {} : { lastValidDraft }),
+      excerpt: reply.outputText.slice(0, 2000),
+      usage: reply.usage,
+    };
+    await params.onRoundResult?.(outcome);
+
+    if (check.ok) {
+      return {
+        status: 'completed',
+        finalMutations: mutations,
+        summary: parsed.summary,
+        rounds: round,
+      };
+    }
+
+    // Every failed round — including the third that trips the soft pause — announces its repair
+    // reason (Protocol #2), so the round log has all three.
+    await params.onRepairRound?.(round, check.reason);
+
+    const repeated = seenFailures.has(check.reason) || seenMutationHashes.has(mutationHash);
+    seenFailures.add(check.reason);
+    seenMutationHashes.add(mutationHash);
+    if (repeated) {
+      return {
+        status: 'paused_duplicate',
+        finalMutations: mutations,
+        failureReason: check.reason,
+        summary: parsed.summary,
+        rounds: round,
+      };
+    }
+
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILED_ROUNDS) {
+      return {
+        status: 'paused_max_rounds',
+        finalMutations: mutations,
+        failureReason: check.reason,
+        summary: parsed.summary,
+        rounds: round,
+      };
+    }
+
+    repair = check.reason;
+    round += 1;
+  }
+}
+
+/**
+ * The one-shot proposer, kept for the drawer's single-turn mutate and the streaming chat.
+ *
+ * It is a thin wrapper over {@link runBuildAgent}: a completed build returns its mutations; a
+ * soft pause returns the last attempt so the caller's `applyMutationsLenient` gate renders its
+ * established Chinese 4xx; an empty upstream reply still throws (route 502) and a valid-but-
+ * empty batch still returns empty (route 400), exactly as before the build-agent refactor.
+ */
 export async function proposeMutations(params: ProposeParams): Promise<AgentMutateResponse> {
   if (params.scope.kind === 'node' && params.scope.mode === 'runtime') {
     // Runtime steering is not a graph edit at all. Saying so explicitly is the whole point
@@ -87,103 +363,43 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     };
   }
 
-  const context = describeScope(params);
-  let repair: string | undefined;
-  let lastSummary = 'Proposed change';
-  let lastNonEmpty: GraphMutation[] | null = null;
-  // Historical repeat detection, not an attempt ceiling (Issue #30 rework P2-3): a model
-  // that repeats any earlier failure or any earlier proposal — including an A↔B oscillation
-  // where each turn differs from the one before — has made no progress and exits. Distinct
-  // failures keep looping.
-  const seenFailures = new Set<string>();
-  const seenMutationHashes = new Set<string>();
+  const result = await runBuildAgent({
+    llmGateway: params.llmGateway,
+    config: params.config,
+    graph: params.graph,
+    blackboard: params.blackboard,
+    skills: params.skills,
+    instruction: params.instruction,
+    scope: params.scope,
+    ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
+  });
 
-  // No fixed turn ceiling (Issue #30). The loop exits when the proposal passes validation,
-  // returns nothing usable, or repeats a failure/proposal seen on any earlier turn (an
-  // anti-idle exit, not an arbitrary attempt count). On failure the exact validator message
-  // is fed back into the next turn's instruction, which is the one-shot analogue of the
-  // chat panel's `propose_workflow_changes` tool loop.
-  for (;;) {
-    const prompt = buildPrompt(params, context, repair);
-
-    const reply = await params.llmGateway.invokeFastNode({
-      actorId: params.config.actorId,
-      // Empty on purpose: the gateway resolves the agent role at call time, so a model saved
-      // in the settings dialog reaches the graph-editing conversation instead of the value
-      // the process happened to boot with.
-      modelRef: '',
-      messages: [{ role: 'user', content: prompt }],
-      // Only the single-request output cap remains; the request timeout is the gateway's
-      // own independent constant (Issue #30).
-      budget: { maxTokens: 4096 },
-      onDelta: async () => {},
-    });
-
-    // An upstream that streams no deltas is not a successful proposal. Without this the
-    // caller applies an empty batch and the operator gets a workflow whose canvas is blank,
-    // with nothing to explain why — which is exactly what "generate from one sentence"
-    // looked like before the empty case was distinguished from the "no change" case. An
-    // empty reply is an upstream failure, not a repairable proposal, so it aborts the loop.
-    if (reply.outputText.trim() === '') {
-      throw new Error('模型没有返回任何内容，请重试或换一个模型。');
+  if (result.status === 'failed') {
+    if (result.failureKind === 'no_mutations') {
+      return { mutations: [], summary: result.summary ?? 'Proposed change', conflicts: [] };
     }
-
-    const parsed = parseAgentReply(reply.outputText);
-    lastSummary = parsed.summary;
-    const mutations = sanitizeMutations(
-      parsed.mutations,
-      params.graph,
-      params.scope,
-      secretParamKeys(normalizeBlackboard(params.blackboard)),
-    );
-
-    if (mutations.length === 0) {
-      // Valid JSON but nothing survived sanitising: the model answered "no change", used a
-      // shape/ids the mutation layer drops, or returned an empty batch. This is not a
-      // *repairable* proposal (there is nothing to validate and feed back), and the one-shot
-      // drawer's `agentMutate` relies on a single model turn here — so return empty straight
-      // away and let the caller keep its established "没有生成有效工作流" 400.
-      return { mutations: [], summary: parsed.summary, conflicts: [] };
-    }
-
-    const check = checkProposal(params.graph, params.scope, mutations);
-    if (check.ok) {
-      return {
-        mutations,
-        summary: parsed.summary,
-        conflicts: collectConflicts(params.graph, mutations, params.scope),
-      };
-    }
-    const mutationHash = JSON.stringify(mutations);
-    const repeated = seenFailures.has(check.reason) || seenMutationHashes.has(mutationHash);
-    seenFailures.add(check.reason);
-    seenMutationHashes.add(mutationHash);
-    lastNonEmpty = mutations;
-    if (repeated) break;
-    repair = check.reason;
+    throw new Error(result.failureReason ?? '模型没有返回任何内容，请重试或换一个模型。');
   }
 
-  // Every turn produced a structurally valid but unusable graph. Return the last proposal so
-  // the route's own `applyMutationsLenient` gate renders its established clear-Chinese 4xx
-  // ("方案无法应用") and logs the exact rejection — rather than throwing a raw MutationError.
-  // The repair loop's job was to raise the chance the model *converges*; the fallback is
-  // unchanged from before this fix.
-  if (lastNonEmpty !== null) {
-    return {
-      mutations: lastNonEmpty,
-      summary: lastSummary,
-      conflicts: collectConflicts(params.graph, lastNonEmpty, params.scope),
-    };
-  }
-
-  // Nothing but empty replies: preserve the previous "no mutations" result so the route's
-  // existing 400 ("模型没有生成有效工作流") still fires.
-  return { mutations: [], summary: lastSummary, conflicts: [] };
+  const mutations = result.finalMutations ?? [];
+  return {
+    mutations,
+    summary: result.summary ?? 'Proposed change',
+    conflicts: collectConflicts(params.graph, mutations, params.scope),
+  };
 }
 
 interface ProposalCheck {
   ok: boolean;
   reason: string;
+  /** Non-empty whenever `ok` is false: the node/edge ids + diagnostics to highlight (P0-1). */
+  conflicts: string[];
+}
+
+/** One concrete problem plus the node/edge ids it touches. */
+interface ProblemDetail {
+  message: string;
+  refs: string[];
 }
 
 /**
@@ -193,15 +409,17 @@ interface ProposalCheck {
  * `setApproval` hung on a step) are skipped rather than failing the whole batch — matching
  * the route. Then the two checks the route's final `applyMutationsLenient` relies on:
  * `validateGraph` for topology (entry artifact / orphan step / cycles) and `validateTypes`
- * for incompatible ports inside the editable scope. Anything that fails becomes the repair
- * instruction for the next turn.
+ * for incompatible ports inside the editable scope. A failure carries the concrete conflicts so
+ * the canvas can highlight the offending nodes/edges (P0-1).
  */
 function checkProposal(graph: GraphIR, scope: AgentScope, mutations: readonly GraphMutation[]): ProposalCheck {
   let next: GraphIR;
   try {
     next = applyMutationsLenient(graph, mutations, { validate: false }).graph;
   } catch (error) {
-    if (error instanceof MutationError) return { ok: false, reason: error.message };
+    if (error instanceof MutationError) {
+      return { ok: false, reason: error.message, conflicts: [error.message] };
+    }
     throw error;
   }
 
@@ -209,26 +427,56 @@ function checkProposal(graph: GraphIR, scope: AgentScope, mutations: readonly Gr
   // unrelated diagnostic must not be rejected for something the proposal never touched, so
   // the input graph's own problems are subtracted before deciding whether to repair.
   const before = new Set(problemMessages(graph, scope));
-  const introduced = problemMessages(next, scope).filter((message) => !before.has(message));
+  const introduced = problemDetails(next, scope).filter((detail) => !before.has(detail.message));
 
-  if (introduced.length > 0) return { ok: false, reason: introduced.join('；') };
-  return { ok: true, reason: '' };
+  if (introduced.length > 0) {
+    return {
+      ok: false,
+      reason: introduced.map((detail) => detail.message).join('；'),
+      conflicts: introduced.map(formatProblemDetail),
+    };
+  }
+  return { ok: true, reason: '', conflicts: [] };
 }
 
-/** Topology + in-scope type-incompatibility messages for one graph. */
+/** Topology + in-scope type-incompatibility messages for one graph (used only for subtraction). */
 function problemMessages(graph: GraphIR, scope: AgentScope): string[] {
-  const scopeIds =
-    scope.kind === 'node' ? new Set([scope.nodeId]) : new Set(graph.nodes.map((node) => node.id));
-  const issues = validateGraph(graph).map((issue) => issue.message);
-  const incompatible = validateTypes(graph)
-    .filter((diagnostic) => {
-      if (diagnostic.state !== 'incompatible') return false;
-      const edge = graph.edges.find((candidate) => candidate.id === diagnostic.edgeId);
-      if (edge === undefined) return false;
-      return scopeIds.has(edge.source) && scopeIds.has(edge.target);
-    })
-    .map((diagnostic) => diagnostic.message);
-  return [...issues, ...incompatible];
+  return problemDetails(graph, scope).map((detail) => detail.message);
+}
+
+/**
+ * Concrete topology/type problems with the node/edge ids they touch (P0-1).
+ *
+ * Whole-graph scope sees every edge, so a build-from-scratch failure highlights every defect
+ * instead of the empty array the old `collectConflicts` produced. Node scope keeps the previous
+ * "only edges whose both ends are the edited node" rule, so a one-node edit is not rejected for
+ * a neighbour's unrelated problem.
+ */
+function problemDetails(graph: GraphIR, scope: AgentScope): ProblemDetail[] {
+  const scopeIds = scope.kind === 'node' ? new Set([scope.nodeId]) : null;
+  const details: ProblemDetail[] = [];
+  for (const issue of validateGraph(graph)) {
+    const refs: string[] = [];
+    if (issue.nodeId !== undefined) refs.push(`node:${issue.nodeId}`);
+    if (issue.edgeId !== undefined) refs.push(`edge:${issue.edgeId}`);
+    details.push({ message: issue.message, refs });
+  }
+  for (const diagnostic of validateTypes(graph)) {
+    if (diagnostic.state !== 'incompatible') continue;
+    const edge = graph.edges.find((candidate) => candidate.id === diagnostic.edgeId);
+    if (edge === undefined) continue;
+    if (scopeIds !== null && !(scopeIds.has(edge.source) && scopeIds.has(edge.target))) continue;
+    const refs: string[] = [];
+    if (diagnostic.edgeId !== null) refs.push(`edge:${diagnostic.edgeId}`);
+    if (diagnostic.nodeId !== undefined) refs.push(`node:${diagnostic.nodeId}`);
+    details.push({ message: diagnostic.message, refs });
+  }
+  return details;
+}
+
+/** One `ProblemDetail` as a single canvas-parseable string (ids + diagnosis). */
+function formatProblemDetail(detail: ProblemDetail): string {
+  return detail.refs.length === 0 ? detail.message : `${detail.refs.join(' ')}：${detail.message}`;
 }
 
 interface ScopeContext {
@@ -237,23 +485,24 @@ interface ScopeContext {
   neighbours: Array<{ nodeId: string; summary: string }>;
 }
 
-function describeScope(params: ProposeParams): ScopeContext {
-  if (params.scope.kind === 'node') {
+function describeScope(input: { graph: GraphIR; scope: AgentScope }): ScopeContext {
+  const { graph, scope } = input;
+  if (scope.kind === 'node') {
     // Hoisted: the narrowing does not survive into the callbacks below.
-    const scopedNodeId = params.scope.nodeId;
-    const node = params.graph.nodes.find((candidate) => candidate.id === scopedNodeId);
+    const scopedNodeId = scope.nodeId;
+    const node = graph.nodes.find((candidate) => candidate.id === scopedNodeId);
     const neighbours: ScopeContext['neighbours'] = [];
     if (node !== undefined && isStepNode(node)) {
-      for (const consumer of consumersOf(params.graph, neighbourArtifactOf(params.graph, node))) {
+      for (const consumer of consumersOf(graph, neighbourArtifactOf(graph, node))) {
         neighbours.push({ nodeId: consumer.id, summary: describeNode(consumer) });
       }
     }
     if (node !== undefined && isArtifactNode(node)) {
-      const producer = producerOf(params.graph, node.id);
+      const producer = producerOf(graph, node.id);
       if (producer !== undefined) {
         neighbours.push({ nodeId: producer.id, summary: describeNode(producer) });
       }
-      for (const consumer of consumersOf(params.graph, node.id)) {
+      for (const consumer of consumersOf(graph, node.id)) {
         neighbours.push({ nodeId: consumer.id, summary: describeNode(consumer) });
       }
     }
@@ -265,7 +514,7 @@ function describeScope(params: ProposeParams): ScopeContext {
     };
   }
   return {
-    editableNodeIds: params.graph.nodes.map((node) => node.id),
+    editableNodeIds: graph.nodes.map((node) => node.id),
     neighbours: [],
   };
 }
@@ -378,7 +627,7 @@ export function describeConfigField(field: SkillSummary['configSchema'][number])
   return parts.join(' ');
 }
 
-function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: string): string {
+function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string): string {
   const scopeLine =
     params.scope.kind === 'node'
       ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
@@ -472,6 +721,13 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
         ]),
     SKILL_AUTHORING_RULES,
     '',
+    ...(params.previousDraftSummary === undefined || params.previousDraftSummary === ''
+      ? []
+      : [
+          'Previous valid draft (CONTINUE from this — repair it and return a COMPLETE replacement mutations array):',
+          params.previousDraftSummary,
+          '',
+        ]),
     `Instruction: ${params.instruction}`,
   ].join('\n');
 }
@@ -531,6 +787,10 @@ export function sanitizeMutations(
 ): GraphMutation[] {
   const allowed = new Set(graph.nodes.map((node) => node.id));
   const result: GraphMutation[] = [];
+  // Accumulate secret keys *across* the batch (P1-4): a model that splits `secret:true` in one
+  // `setBlackboard` and the plaintext entry in a later one must not slip past the check. Mirror
+  // the merge semantics: a param marked `secret:true` adds its key, `secret:false` downgrades.
+  const activeSecretKeys = new Set<string>(secretKeys ?? []);
 
   for (const mutation of mutations) {
     if (typeof mutation !== 'object' || mutation === null) continue;
@@ -578,9 +838,23 @@ export function sanitizeMutations(
     // this is the one-shot analogue of the streaming `validateMutationStructure` check.
     if (kind === 'setBlackboard') {
       if (
-        validateSetBlackboardShape(mutation as Record<string, unknown>, { secretKeys }) !== null
+        validateSetBlackboardShape(mutation as Record<string, unknown>, {
+          secretKeys: activeSecretKeys,
+        }) !== null
       ) {
         continue;
+      }
+      // Only after the shape passes: fold this batch's secret declarations into the running set
+      // so a later mutation cannot write a plaintext entry for a key declared secret here.
+      const params = (mutation as { params?: unknown }).params;
+      if (Array.isArray(params)) {
+        for (const candidate of params) {
+          if (typeof candidate !== 'object' || candidate === null) continue;
+          const entry = candidate as { key?: unknown; secret?: unknown };
+          if (typeof entry.key !== 'string') continue;
+          if (entry.secret === true) activeSecretKeys.add(entry.key);
+          else if (entry.secret === false) activeSecretKeys.delete(entry.key);
+        }
       }
     }
     result.push(mutation);

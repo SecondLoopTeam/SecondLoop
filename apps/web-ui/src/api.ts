@@ -6,6 +6,8 @@ import type {
   ArtifactPreviewResponse,
   CreateWorkflowRequest,
   CreateWorkflowResponse,
+  BuildJobStatus,
+  SourceAttachment,
   GraphDiff,
   GraphMutation,
   ListDeliverablesResponse,
@@ -237,6 +239,68 @@ export function listWorkflows(): Promise<ListWorkflowsResponse> {
 
 export function createWorkflow(request: CreateWorkflowRequest): Promise<CreateWorkflowResponse> {
   return sendJson<CreateWorkflowResponse>('/workflows', 'POST', request);
+}
+
+/* ------------------------------------------------------------------ *
+ * Build jobs (Issue #35): the background, resumable "build a workflow
+ * from a sentence" task. The prompt path POSTs a job, subscribes to its
+ * SSE stream, and drives the progress UI from the projected events.
+ * ------------------------------------------------------------------ */
+
+export interface CreateBuildJobRequest {
+  name: string;
+  instruction: string;
+  attachments?: SourceAttachment[];
+}
+
+export interface CreateBuildJobResponse {
+  creationId: string;
+  graphId: string;
+}
+
+/** One active/recoverable job, as the 2B top-bar badge reads it. */
+export interface ActiveBuildJobSummary {
+  creationId: string;
+  graphId: string;
+  status: BuildJobStatus;
+  round: number;
+  updatedAt: number;
+  /** The original (already scrubbed) request, so resuming can restore it into the card/card box. */
+  instruction: string;
+}
+
+/** Start a build job. 202 with the ids the stream and canvas key off. */
+export function createBuildJob(request: CreateBuildJobRequest): Promise<CreateBuildJobResponse> {
+  return sendJson<CreateBuildJobResponse>('/build-jobs', 'POST', request);
+}
+
+/** Jobs still running or awaiting recovery — the source of the resume badge. */
+export function listActiveBuildJobs(): Promise<ActiveBuildJobSummary[]> {
+  return sendJson<ActiveBuildJobSummary[]>('/build-jobs?status=active', 'GET');
+}
+
+/** Stop a running job; it keeps its last valid draft as a recoverable scene. */
+export function stopBuildJob(creationId: string): Promise<void> {
+  return send(`/build-jobs/${encodeURIComponent(creationId)}/stop`, 'POST', {});
+}
+
+/** Continue a soft-paused job with a fresh repair budget on the current draft. */
+export function continueBuildJob(creationId: string): Promise<void> {
+  return send(`/build-jobs/${encodeURIComponent(creationId)}/continue`, 'POST', {});
+}
+
+/** Retry: with an instruction it regenerates from the edited request, without it retries as-is. */
+export function retryBuildJob(creationId: string, instruction?: string): Promise<void> {
+  return send(
+    `/build-jobs/${encodeURIComponent(creationId)}/retry`,
+    'POST',
+    instruction === undefined ? {} : { instruction },
+  );
+}
+
+/** Abandon the draft and return to an empty workbench; no workflow is written. */
+export function abandonBuildJob(creationId: string): Promise<void> {
+  return send(`/build-jobs/${encodeURIComponent(creationId)}/abandon`, 'POST', {});
 }
 
 export function listWorkflowTemplates(): Promise<ListWorkflowTemplatesResponse> {

@@ -13,6 +13,19 @@ export {
 export { createSelfhostEventBus, type SelfhostEventBus } from './event-bus.js';
 
 export {
+  createSelfhostBuildJobStore,
+  type SelfhostBuildJobStore,
+  type SelfhostBuildJobStoreOptions,
+} from './build-job-store.js';
+
+export {
+  createSelfhostBuildEventBus,
+  phaseForEvent,
+  type SelfhostBuildEventBus,
+  type SelfhostBuildEventBusOptions,
+} from './build-event-bus.js';
+
+export {
   createSelfhostLlmGateway,
   type SandboxProxyTokenClaims,
   type SelfhostLlmGateway,

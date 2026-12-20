@@ -29,6 +29,10 @@ import {
   type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
   type SelfhostSandbox,
+  createSelfhostBuildJobStore,
+  createSelfhostBuildEventBus,
+  type SelfhostBuildJobStore,
+  type SelfhostBuildEventBus,
 } from '@secondloop/adapters-selfhost';
 import {
   createWorkbenchStore,
@@ -79,6 +83,10 @@ export interface Dependencies {
    */
   workflows: WorkflowStore;
   eventBus: EventBusPort;
+  /** Postgres-backed background build-job persistence (Issue #35 2B resume). */
+  buildJobs: SelfhostBuildJobStore;
+  /** Postgres-backed, sequence-numbered build event log (Issue #35 SSE). */
+  buildEvents: SelfhostBuildEventBus;
   repository: RepositoryPort;
   /** Writes the artifact row a cache lookup reads; without it nothing is ever cached. */
   recordArtifact: (artifact: ArtifactEnvelope) => Promise<void>;
@@ -374,6 +382,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   });
 
   const eventBus = createSelfhostEventBus({ db });
+  const buildEvents = createSelfhostBuildEventBus({ db });
+  const buildJobs = createSelfhostBuildJobStore({ db });
   const { repository, seed } = createSelfhostRepository({ db, workspaceId: config.workspaceId });
 
   // The dialog writes to `provider_credentials`; the gateway has to read it per call or a
@@ -1006,6 +1016,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     workbench,
     workflows,
     eventBus,
+    buildJobs,
+    buildEvents,
     repository,
     recordArtifact: (artifact: ArtifactEnvelope) =>
       seed.seedArtifact(config.workspaceId, artifact),

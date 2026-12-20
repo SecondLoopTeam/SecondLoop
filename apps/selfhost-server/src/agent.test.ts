@@ -8,7 +8,7 @@ import {
   type GraphMutation,
   type SkillSummary,
 } from '@secondloop/core';
-import { proposeMutations } from './agent.js';
+import { proposeMutations, runBuildAgent, sanitizeMutations } from './agent.js';
 import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 
 /**
@@ -508,6 +508,43 @@ function proposeDouyin(replies: unknown[]) {
   };
 }
 
+function runBuildDouyin(replies: unknown[]) {
+  const seq = sequencedGateway(replies);
+  const rounds: number[] = [];
+  const repairs: Array<{ round: number; reason: string }> = [];
+  const validations: Array<{ round: number; ok: boolean; conflicts: string[] }> = [];
+  const drafts: number[] = [];
+  return {
+    prompts: seq.prompts,
+    rounds,
+    repairs,
+    validations,
+    drafts,
+    run: () =>
+      runBuildAgent({
+        llmGateway: seq.gateway as never,
+        config: { actorId: 'operator' } as never,
+        graph: EMPTY_GRAPH,
+        blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+        skills: [WEB_RESEARCHER],
+        instruction: DOUYIN_INSTRUCTION,
+        browserProfiles: [DOUYIN_PROFILE] as never,
+        onRoundStarted: (round) => {
+          rounds.push(round);
+        },
+        onDraft: (_mutations, round) => {
+          drafts.push(round);
+        },
+        onValidation: (round, ok, conflicts) => {
+          validations.push({ round, ok, conflicts });
+        },
+        onRepairRound: (round, reason) => {
+          repairs.push({ round, reason });
+        },
+      }),
+  };
+}
+
 describe('proposeMutations bounded repair loop (P0-1)', () => {
   it('repairs the real "step inputs [] / no entry artifact" payload into a valid, wired graph', async () => {
     const { run, prompts } = proposeDouyin([REAL_FAILURE_REPLY, CORRECTED_REPLY]);
@@ -554,31 +591,57 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
   });
 
-  it('keeps repairing past three turns when each failure is different (no fixed attempt cap)', async () => {
-    const { run, prompts } = proposeDouyin([
+  it('soft-pauses after three consecutive failed rounds instead of repairing forever (Issue #35)', async () => {
+    const captured = runBuildDouyin([
       REAL_FAILURE_REPLY,
       OTHER_INVALID_REPLY,
       THIRD_INVALID_REPLY,
       CORRECTED_REPLY,
     ]);
-    const result = await run();
-    expect(prompts.length).toBe(4);
-    expect(validateGraph(applyMutationsLenient(EMPTY_GRAPH, result.mutations).graph)).toEqual([]);
+    const result = await captured.run();
+    // Three distinct failures in a row trip the soft pause; the fixable fourth round is NOT
+    // auto-run (it stays reachable through `continue`), so only three prompts were sent.
+    expect(captured.prompts.length).toBe(3);
+    expect(result.status).toBe('paused_max_rounds');
+    expect(result.rounds).toBe(3);
+
+    // Protocol #1: every build event round is 1-based and round_started precedes each round.
+    expect(captured.rounds).toEqual([1, 2, 3]);
+    expect(captured.drafts).toEqual([1, 2, 3]);
+    // Protocol #2: EVERY failed round (including the third that pauses) emits a validation
+    // (ok:false, non-empty conflicts) and a repair_round with its own 1-based round.
+    expect(captured.validations.map((v) => v.round)).toEqual([1, 2, 3]);
+    for (const validation of captured.validations) {
+      expect(validation.ok).toBe(false);
+      expect(validation.conflicts.length).toBeGreaterThan(0);
+    }
+    expect(captured.repairs.map((r) => r.round)).toEqual([1, 2, 3]);
+    // The last attempt is still handed back so the route gate renders its Chinese 4xx.
+    expect(result.finalMutations?.length ?? 0).toBeGreaterThan(0);
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.finalMutations ?? [])).toThrow();
   });
 
-  it('stops on A↔B oscillation across non-adjacent repeats (P2-3)', async () => {
-    // Each turn differs from the turn immediately before it, so a same-as-last streak check
-    // would loop forever; historical repeat detection ends the loop at the first repeat.
-    const { run, prompts } = proposeDouyin([
+  it('soft-pauses on a historical A↔B repeat rather than breaking (Issue #35)', async () => {
+    // Each turn differs from the one immediately before it, so an adjacent-only streak check
+    // would loop forever; historical repeat detection pauses at the first repeated proposal.
+    const captured = runBuildDouyin([
       REAL_FAILURE_REPLY,
       OTHER_INVALID_REPLY,
       REAL_FAILURE_REPLY,
       CORRECTED_REPLY,
     ]);
-    const result = await run();
-    expect(prompts.length).toBe(3);
-    // The repaired proposal was never reached and the last attempt is handed to the route gate.
-    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
+    const result = await captured.run();
+    expect(captured.prompts.length).toBe(3);
+    expect(result.status).toBe('paused_duplicate');
+    expect(result.rounds).toBe(3);
+    // Even the duplicate round reports its conflict + repair reason (1-based).
+    expect(captured.repairs.map((r) => r.round)).toEqual([1, 2, 3]);
+    for (const validation of captured.validations) {
+      expect(validation.ok).toBe(false);
+      expect(validation.conflicts.length).toBeGreaterThan(0);
+    }
+    // The repaired proposal was never reached; the last attempt is still unusable.
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.finalMutations ?? [])).toThrow();
   });
 
   it('teaches the one-shot prompt the well-formedness rules and shows the minimal example', async () => {
@@ -634,5 +697,56 @@ describe('proposeMutations prompt — shared settings context', () => {
     expect(captured).toContain('{{param:key}}');
     expect(captured).toContain('assetSlots');
     expect(captured).toContain('secret:true');
+  });
+});
+
+describe('sanitizeMutations — secret split bypass (P1-4)', () => {
+  it('drops a plaintext entry for a key declared secret by an earlier setBlackboard in the same batch', () => {
+    const mutations = [
+      { kind: 'setBlackboard', params: [{ key: 'apiToken', secret: true }] },
+      { kind: 'setBlackboard', entries: { apiToken: 'PLAINTEXTVALUE' } },
+    ] as never;
+
+    const result = sanitizeMutations(mutations, EMPTY_GRAPH);
+    // The second setBlackboard must be dropped: it writes a value into entries for a key the
+    // batch already declared `secret:true` (otherwise the plaintext would reach draft_ready).
+    const wrotePlaintext = result.some(
+      (mutation: { kind?: string; entries?: Record<string, unknown> }) =>
+        mutation.kind === 'setBlackboard' &&
+        typeof mutation.entries === 'object' &&
+        mutation.entries !== null &&
+        mutation.entries['apiToken'] !== undefined,
+    );
+    expect(wrotePlaintext).toBe(false);
+    // The declaration itself survives.
+    expect(
+      result.some(
+        (mutation: { kind?: string; params?: unknown }) =>
+          mutation.kind === 'setBlackboard' && Array.isArray(mutation.params),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('runBuildAgent — continue context (P2-3)', () => {
+  it('injects the last valid draft summary into the prompt when provided', async () => {
+    let capturedPrompt = '';
+    await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          capturedPrompt = String(params.messages[0]?.content ?? '');
+          return { outputText: JSON.stringify(CORRECTED_REPLY), usage: { promptTokens: 0, completionTokens: 0, sandboxSeconds: 0, modelCalls: 1 } };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [WEB_RESEARCHER],
+      instruction: '继续修复',
+      previousDraftSummary: 'Nodes:\n- step douyin-scraper (抓取)',
+    });
+
+    expect(capturedPrompt).toContain('Previous valid draft');
+    expect(capturedPrompt).toContain('douyin-scraper');
   });
 });

@@ -71,6 +71,13 @@
 			"when": 1796235200000,
 			"tag": "0009_shared_secret_vault",
 			"breakpoints": true
+		},
+		{
+			"idx": 10,
+			"version": "7",
+			"when": 1796238800000,
+			"tag": "0010_build_jobs",
+			"breakpoints": true
 		}
 	]
 }

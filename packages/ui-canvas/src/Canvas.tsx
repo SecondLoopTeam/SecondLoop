@@ -495,7 +495,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         else fitPendingRef.current = false;
         return;
       }
-      void fitView({ padding: 0.2, duration: 200 });
+      void fitView({ padding: '15%', duration: 200 });
     };
     first = requestAnimationFrame(() => {
       second = requestAnimationFrame(run);
@@ -607,7 +607,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       if (!fitPendingRef.current) return;
       requestAnimationFrame(() => {
         if (fitPendingRef.current && currentViewportSize() !== null) {
-          void fitView({ padding: 0.2, duration: 0 });
+          void fitView({ padding: '15%', duration: 0 });
         }
       });
     });
@@ -909,6 +909,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         minZoom={MIN_CANVAS_ZOOM}
         maxZoom={MAX_CANVAS_ZOOM}
         fitView
+        fitViewOptions={{ padding: '15%' }}
         proOptions={{ hideAttribution: true }}
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >

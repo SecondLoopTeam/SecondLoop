@@ -284,3 +284,25 @@ node .ux-audit/mock-provider.mjs          # http://127.0.0.1:4599/v1
 上传目标此前只签 `key/expires/maxBytes`，PUT 的 `content-type` 从不校验，声明的类型只是回显到响应头：声明 `text/plain` 的目标可以塞进图片字节，仍然 200。现在 mime 一起进 HMAC，PUT 时比对（忽略 `charset` 等参数），不符返回 415，改 `mime` 参数即签名失效返回 403。
 
 判据记在这里而不是代码注释里：**上传 URL 的签名必须覆盖它授权的全部维度**——漏掉任何一个，那个维度就退化成客户端的自我声明。同类维度还有大小（已签）与过期（已签）。
+
+## Issue #35 验收夹具与剧本（建流进度 1B/2B）
+
+6 份定稿设计 HTML 逐字节落盘于 `docs/design/<screenId>.html`，配套明暗双主题 flow 剧本。完整对照见 `.ux-audit/build-progress-map.md`（screenId ↔ 场景 ↔ 明暗 ↔ 组件 ↔ 剧本）。
+
+| 场景 | 剧本（浅 / 深） | 覆盖 |
+| --- | --- | --- |
+| 场景 1 · 建流初期居中进度卡（首轮通过） | `flows/issue35-build-progress-scene1-light.json` / `-scene1-dark.json` | 顶栏「新建工作流 · 生成中」、需求摘要、离开页面不中断、已读取可用能力、AI 构思起草、AI 思考摘要、停止生成；首轮通过后「工作流已生成并就绪 / 首次校验通过」摘要轻浮条（微态①） |
+| 场景 2 · 画布虚线草图预览 + 第 2 轮自动修复 → 折叠胶囊 | `flows/issue35-build-progress-scene2-light.json` / `-scene2-dark.json` | 草稿预览顶栏轻提示、自动修复中、结构校验与自动修复、查看思考与轮次详情、停止生成；点「折叠为迷你胶囊」后胶囊阶段短文案与独立停止仍在（微态②） |
+| 场景 3/4/6/7 · 连续 3 轮软暂停保留现场恢复态 + 顶栏 2B 续看徽章 | `flows/issue35-build-progress-scene3-light.json` / `-scene3-dark.json` | 顶栏「后台建流 · 1 个任务待恢复」徽章、「未通过最终校验 · 仅草稿预览」横条、恢复卡「自动修复已暂停」、微调需求输入、三级行动组、展开 3 轮修复记录 |
+
+每套剧本自设 1280×800 与 1440×900 两档 viewport、明暗各一套（暗色套先点「切换到暗色」）、`assert` 只用 `expect.text` 与 `probe:['overlap']`，不断言随数据变化的计数。
+
+前置：`pixi run dev-local`，三处 Base URL 指向 `.ux-audit/mock-provider.mjs`；scene1 需 mock 流式回放短推理后返回通过首轮校验的草案，scene2 需 mock 首轮注入类型冲突进入第 2 轮修复，scene3 需库中恰有 1 个 `paused_max_rounds` 建流任务（真实推进或后续 WP-A/C 夹具 seed）。这些剧本依赖 WP-A/B/C/D 的建流后端与前端，落地后由 `bot:UX 审计师` 动态验收执行。
+
+静态自检（无需起栈）：
+
+```
+node .ux-audit/design-assets-check.mjs   # 6 份 HTML 存在 + 逐字节一致 + 待办弱化 WCAG AA token/对比度
+```
+
+WCAG 待办弱化：浅色场景 2 用语义 Token `#5b6175`、深色用 `#94a3b8`，无低透明度叠加；浅色场景 1 居中卡的待办步仍用 `text-on-surface-variant/75`（约 4.64:1，仍 ≥ AA 4.5:1），因设计逐字节冻结未擅改，校验脚本以 advisory 报告给 owner 裁定。

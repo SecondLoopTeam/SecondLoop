@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 工作台（草稿恢复）</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed-variant": "#6e3900",
+            "secondary-container": "#7cf994",
+            "inverse-on-surface": "#eef0ff",
+            "primary-fixed": "#dbe1ff",
+            "on-primary-container": "#eeefff",
+            "tertiary-container": "#a65900",
+            "outline-variant": "#c3c6d7",
+            "on-surface": "#131b2e",
+            "on-error": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "surface-container-lowest": "#ffffff",
+            "surface-dim": "#d2d9f4",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary": "#ffffff",
+            "on-secondary": "#ffffff",
+            "inverse-surface": "#283044",
+            "on-tertiary": "#ffffff",
+            "background": "#faf8ff",
+            "surface-container-high": "#e2e7ff",
+            "secondary-fixed": "#7ffc97",
+            "on-primary-fixed": "#00174b",
+            "primary": "#004ac6",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container": "#eaedff",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary-container": "#ffede1",
+            "on-tertiary-fixed": "#2f1500",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-variant": "#dae2fd",
+            "on-error-container": "#93000a",
+            "error": "#ba1a1a",
+            "surface": "#faf8ff",
+            "on-surface-variant": "#434655",
+            "primary-container": "#2563eb",
+            "on-background": "#131b2e",
+            "on-secondary-fixed": "#002109",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-bright": "#faf8ff",
+            "tertiary-fixed": "#ffdcc3",
+            "surface-container-low": "#f2f3ff",
+            "error-container": "#ffdad6",
+            "surface-container-highest": "#dae2fd",
+            "secondary": "#006e2d",
+            "on-secondary-container": "#007230",
+            "tertiary": "#824500",
+            "surface-tint": "#0053db",
+            "outline": "#737686"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body-md text-body-md antialiased overflow-hidden select-none h-screen w-screen flex flex-col">
+<!-- 1. 顶部单行导航栏 (48px) -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- 左侧：品牌 Logo + 工作流切换器 + 2B 后台建流任务徽章 -->
+<div class="flex items-center gap-space-md">
+<!-- Brand -->
+<a class="flex items-center gap-2 pr-space-sm" href="#">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]" data-icon="all_inclusive">all_inclusive</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface tracking-tight">SecondLoop</span>
+</a>
+<div class="h-4 w-px bg-outline-variant"></div>
+<!-- 工作流切换下拉 -->
+<button class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg hover:bg-surface-container-low text-on-surface transition-colors" type="button">
+<span class="text-label-md font-label-md text-on-surface">抖音视频点赞汇总（草稿）</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="expand_more">expand_more</span>
+</button>
+<!-- 2B 后台建流任务徽章 (迷你进度胶囊) -->
+<button class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-tertiary-fixed/40 border border-tertiary-fixed-dim/60 hover:bg-tertiary-fixed/70 transition-all active:scale-95" title="点击切回后台建流任务" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary animate-pulse"></span>
+<span class="text-label-sm font-label-sm text-on-tertiary-fixed-variant">后台建流 · 1 个任务待恢复</span>
+<span class="material-symbols-outlined text-[14px] text-on-tertiary-fixed-variant" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+<!-- 右侧：禁用态「运行」按钮 + 设置齿轮 -->
+<div class="flex items-center gap-space-sm">
+<button class="flex items-center gap-1.5 h-7 px-3 rounded-lg bg-surface-container-low border border-outline-variant text-outline cursor-not-allowed" disabled="" type="button">
+<span class="material-symbols-outlined text-[15px]" data-icon="play_arrow">play_arrow</span>
+<span class="text-label-md font-label-md">运行</span>
+</button>
+<button aria-label="设置" class="w-7 h-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- 2. 浅色点阵画布背景层 -->
+<main class="relative flex-1 w-full dot-grid-canvas overflow-hidden flex items-center justify-center">
+<!-- 画布顶部居中轻提示条：温和琥珀警示态 -->
+<div class="absolute top-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 rounded-full bg-tertiary-fixed/50 border border-tertiary-fixed-dim shadow-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span class="text-label-md font-label-md text-on-tertiary-fixed-variant">未通过最终校验 · 仅草稿预览</span>
+</div>
+<!-- 背景现场：完整保留最后一次解析出的 4 个半透明虚线「草稿态」节点与水平虚线连线 -->
+<div class="w-full max-w-[1220px] px-8 flex items-center justify-between opacity-55 pointer-events-none select-none -mt-12">
+<!-- 节点 1：入口 · 指定抖音账号与数量 -->
+<div class="w-[236px] bg-surface-container-lowest/90 border border-dashed border-outline rounded-xl p-3">
+<div class="flex items-center justify-between mb-2 pb-1.5 border-b border-dashed border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="input">input</span>
+<span class="text-title-md font-title-md text-on-surface">入口 · 指定账号与数量</span>
+</div>
+</div>
+<div class="space-y-1.5 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between">
+<span>target_account</span>
+<span class="text-on-surface">@douyin_user</span>
+</div>
+<div class="flex justify-between">
+<span>limit</span>
+<span class="text-on-surface">20</span>
+</div>
+</div>
+</div>
+<!-- 虚线连线 1 -> 2 -->
+<div class="flex-1 flex items-center px-1">
+<div class="w-full border-t-2 border-dashed border-outline-variant"></div>
+<span class="material-symbols-outlined text-[14px] text-outline -ml-1" data-icon="chevron_right">chevron_right</span>
+</div>
+<!-- 节点 2：抓取视频列表 -->
+<div class="w-[236px] bg-surface-container-lowest/90 border border-dashed border-outline rounded-xl p-3">
+<div class="flex items-center justify-between mb-2 pb-1.5 border-b border-dashed border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="video_library">video_library</span>
+<span class="text-title-md font-title-md text-on-surface">抓取视频列表</span>
+</div>
+</div>
+<div class="space-y-1.5 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between">
+<span>IN</span>
+<span class="text-on-surface">account_id</span>
+</div>
+<div class="flex justify-between">
+<span>OUT</span>
+<span class="text-on-surface">video_items[]</span>
+</div>
+</div>
+</div>
+<!-- 虚线连线 2 -> 3 -->
+<div class="flex-1 flex items-center px-1">
+<div class="w-full border-t-2 border-dashed border-outline-variant"></div>
+<span class="material-symbols-outlined text-[14px] text-outline -ml-1" data-icon="chevron_right">chevron_right</span>
+</div>
+<!-- 节点 3：提取点赞数（带温和琥珀警示角标「字段映射冲突」） -->
+<div class="relative w-[236px] bg-surface-container-lowest/95 border border-dashed border-tertiary rounded-xl p-3">
+<div class="absolute -top-2.5 right-2.5 flex items-center gap-1 px-2 py-0.5 rounded-lg bg-tertiary-fixed border border-tertiary-fixed-dim text-on-tertiary-fixed-variant text-label-sm font-label-sm">
+<span class="material-symbols-outlined text-[12px]" data-icon="warning">warning</span>
+<span>字段映射冲突</span>
+</div>
+<div class="flex items-center justify-between mb-2 pb-1.5 border-b border-dashed border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-tertiary" data-icon="thumb_up">thumb_up</span>
+<span class="text-title-md font-title-md text-on-surface">提取点赞数</span>
+</div>
+</div>
+<div class="space-y-1.5 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between">
+<span>IN</span>
+<span class="text-on-surface">video_items[]</span>
+</div>
+<div class="flex justify-between">
+<span>OUT</span>
+<span class="text-tertiary">digg_count ?</span>
+</div>
+</div>
+</div>
+<!-- 虚线连线 3 -> 4 -->
+<div class="flex-1 flex items-center px-1">
+<div class="w-full border-t-2 border-dashed border-tertiary-fixed-dim"></div>
+<span class="material-symbols-outlined text-[14px] text-tertiary -ml-1" data-icon="chevron_right">chevron_right</span>
+</div>
+<!-- 节点 4：汇总导出表格 -->
+<div class="w-[236px] bg-surface-container-lowest/90 border border-dashed border-outline rounded-xl p-3">
+<div class="flex items-center justify-between mb-2 pb-1.5 border-b border-dashed border-outline-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="table_chart">table_chart</span>
+<span class="text-title-md font-title-md text-on-surface">汇总导出表格</span>
+</div>
+</div>
+<div class="space-y-1.5 text-mono-sm font-mono-sm text-on-surface-variant">
+<div class="flex justify-between">
+<span>IN</span>
+<span class="text-tertiary">likes_total ?</span>
+</div>
+<div class="flex justify-between">
+<span>OUT</span>
+<span class="text-on-surface">export.xlsx</span>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. 居中醒目呈现「恢复操作进度卡」（宽 520px，纯白表面 + 1px 细边框 + 柔和阴影） -->
+<section class="z-30 w-[520px] bg-surface-container-lowest border border-outline-variant rounded-xl shadow-[0_8px_30px_rgba(19,27,46,0.08)] p-5 flex flex-col gap-4 absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+<!-- 卡片头部 -->
+<div class="flex items-start gap-3">
+<div class="w-8 h-8 rounded-lg bg-tertiary-fixed/60 border border-tertiary-fixed-dim flex items-center justify-center shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[18px] text-tertiary" data-icon="warning">warning</span>
+</div>
+<div class="flex flex-col gap-1">
+<h1 class="text-headline-sm font-headline-sm text-on-surface">自动修复已暂停 · 第 3 轮仍存在配置冲突</h1>
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+            「提取点赞数」与「汇总导出」的数据字段未能自动对齐，已为你保留当前草稿现场，可原样重试或补充说明。
+          </p>
+</div>
+</div>
+<!-- 真实阶段时间轴（无任何百分比进度条） -->
+<div class="bg-surface-container-low/60 border border-outline-variant/60 rounded-lg p-3 space-y-2.5">
+<!-- 阶段 1 -->
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="check_circle">check_circle</span>
+<span class="text-label-md font-label-md text-on-surface">已读取可用能力</span>
+</div>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">6 个技能 · 2 个已连账号</span>
+</div>
+<!-- 阶段 2 -->
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-secondary" data-icon="check_circle">check_circle</span>
+<span class="text-label-md font-label-md text-on-surface">AI 已完成首轮草案</span>
+</div>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">4 个步骤 · 3 条连线</span>
+</div>
+<!-- 阶段 3（默认收起，可点击展开） -->
+<div class="pt-1 border-t border-outline-variant/50">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-tertiary" data-icon="error">error</span>
+<span class="text-label-md font-label-md text-on-tertiary-fixed-variant">结构校验与自动修复 · 已达 3 轮上限</span>
+</div>
+<button class="flex items-center gap-0.5 text-label-sm font-label-sm text-primary hover:underline cursor-pointer" id="toggle-repair-log" type="button">
+<span id="toggle-repair-text">展开 3 轮修复记录</span>
+<span class="material-symbols-outlined text-[14px] transition-transform duration-150" data-icon="expand_more" id="toggle-repair-icon">expand_more</span>
+</button>
+</div>
+<!-- 折叠内容 -->
+<div class="hidden mt-2.5 pl-6 space-y-1.5 text-body-sm font-body-sm text-on-surface-variant border-l-2 border-tertiary-fixed-dim ml-2" id="repair-log-details">
+<div class="flex items-center justify-between">
+<span>第 1 轮：尝试将输出字段映射为 <code class="font-mono-sm text-on-surface">digg_count</code></span>
+<span class="text-tertiary text-label-sm">未对齐</span>
+</div>
+<div class="flex items-center justify-between">
+<span>第 2 轮：尝试按表格列头自动推断 <code class="font-mono-sm text-on-surface">likes_total</code></span>
+<span class="text-tertiary text-label-sm">类型冲突</span>
+</div>
+<div class="flex items-center justify-between">
+<span>第 3 轮：尝试插入中间转换节点并校验</span>
+<span class="text-tertiary text-label-sm">仍存在冲突</span>
+</div>
+</div>
+</div>
+</div>
+<!-- 内联紧凑可编辑需求框 -->
+<div class="flex flex-col gap-1.5">
+<label class="text-label-md font-label-md text-on-surface" for="requirement-input">微调需求（可选）</label>
+<textarea class="w-full rounded-lg bg-surface-container-lowest border border-outline-variant px-3 py-2 text-body-md font-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 resize-none" id="requirement-input" rows="2">抓取指定抖音账号最近 20 条视频点赞数并汇总成表格</textarea>
+<span class="text-label-sm font-label-sm text-on-surface-variant">可补充字段或格式要求，无需重新输入</span>
+</div>
+<!-- 底部 3 级行动组 -->
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60">
+<button class="text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors whitespace-nowrap" type="button">
+          放弃草稿并返回空工作台
+        </button>
+<div class="flex items-center gap-2">
+<button class="h-8 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface hover:bg-surface-container-low transition-colors active:scale-95 whitespace-nowrap" type="button">
+            按修改后需求重新生成
+          </button>
+<button class="h-8 px-3.5 rounded-lg bg-primary-container text-label-md font-label-md text-on-primary hover:bg-primary transition-colors active:scale-95 whitespace-nowrap" type="button">
+            原样重试
+          </button>
+</div>
+</div>
+</section>
+</main>
+<script>
+    const toggleBtn = document.getElementById('toggle-repair-log');
+    const detailsEl = document.getElementById('repair-log-details');
+    const toggleText = document.getElementById('toggle-repair-text');
+    const toggleIcon = document.getElementById('toggle-repair-icon');
+
+    toggleBtn.addEventListener('click', () => {
+      const isHidden = detailsEl.classList.contains('hidden');
+      if (isHidden) {
+        detailsEl.classList.remove('hidden');
+        toggleText.textContent = '收起 3 轮修复记录';
+        toggleIcon.style.transform = 'rotate(180deg)';
+      } else {
+        detailsEl.classList.add('hidden');
+        toggleText.textContent = '展开 3 轮修复记录';
+        toggleIcon.style.transform = 'rotate(0deg)';
+      }
+    });
+  </script>
+</body></html>

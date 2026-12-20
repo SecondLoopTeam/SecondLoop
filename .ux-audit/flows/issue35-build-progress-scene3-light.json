@@ -1,0 +1,32 @@
+{
+  "targetType": "web",
+  "name": "issue35-build-progress-scene3-light",
+  "description": "Issue #35 场景 3/4/6/7 浅色（定稿 docs/design/ee8a5649b4ec4162a3bf7072867bb634.html）：建流连续 3 轮自动修复未通过后进入软暂停保留现场恢复态。进入前顶栏显示「后台建流 · 1 个任务待恢复」2B 续看徽章，进入恢复卡后该前台任务从徽章去重隐藏并改显前景状态胶囊「新建工作流 · 已暂停」（与画布「未通过最终校验 · 仅草稿预览」横条在图标/底色上清晰区分）；画布保留最后一次有效虚线草稿；居中恢复卡「自动修复已暂停」+ 人话原因 + 内联可编辑「微调需求（可选）」+ 三级行动组（放弃草稿并返回空工作台 / 按修改后需求重新生成 / 原样重试），并可展开 3 轮修复记录。1280×800 与 1440×900 两档 + overlap 探针。前置：库中恰有 1 个处于 paused_max_rounds（连续 3 轮失败软暂停）的建流任务——由建流后端真实推进到该态，或后续 WP-A/C 的建流夹具 seed；真实模型亦可达但耗时不稳。",
+  "url": "{{baseUrl}}/",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open-app", "action": "goto", "url": "{{baseUrl}}/" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "resume-2b-badge-present", "action": "assert", "expect": { "text": "后台建流 · 1 个任务待恢复" } },
+    { "name": "resume-build-job", "action": "click", "target": "后台建流 · 1 个任务待恢复" },
+    { "name": "resume-settle", "action": "wait", "ms": 1800 },
+    { "name": "foreground-paused-pill", "action": "assert", "expect": { "text": "新建工作流 · 已暂停" } },
+    { "name": "draft-only-hint", "action": "assert", "expect": { "text": "未通过最终校验 · 仅草稿预览" } },
+    { "name": "recovery-title", "action": "assert", "expect": { "text": "自动修复已暂停" } },
+    { "name": "editable-requirement", "action": "assert", "expect": { "text": "微调需求（可选）" } },
+    { "name": "requirement-hint", "action": "assert", "expect": { "text": "可补充字段或格式要求，无需重新输入" } },
+    { "name": "abandon-action", "action": "assert", "expect": { "text": "放弃草稿并返回空工作台" } },
+    { "name": "regen-action", "action": "assert", "expect": { "text": "按修改后需求重新生成" } },
+    { "name": "retry-action", "action": "assert", "expect": { "text": "原样重试" } },
+    { "name": "probe-overlap-light-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "expand-3-rounds", "action": "click", "target": "展开 3 轮修复记录" },
+    { "name": "expand-settle", "action": "wait", "ms": 500 },
+    { "name": "round-detail", "action": "assert", "expect": { "text": "第 1 轮" }, "screenshot": "viewport" },
+    { "name": "probe-overlap-light-1280-expanded", "action": "assert", "probe": ["overlap"] },
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 600 },
+    { "name": "wide-recovery-title", "action": "assert", "expect": { "text": "自动修复已暂停" } },
+    { "name": "wide-paused-pill", "action": "assert", "expect": { "text": "新建工作流 · 已暂停" } },
+    { "name": "probe-overlap-light-1440", "action": "assert", "probe": ["overlap"] }
+  ]
+}

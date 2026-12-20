@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 抖音视频点赞汇总（草稿）</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary": "#824500",
+            "surface-bright": "#faf8ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary-container": "#a65900",
+            "on-tertiary-fixed": "#2f1500",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "secondary-fixed": "#7ffc97",
+            "primary": "#004ac6",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-secondary": "#ffffff",
+            "primary-fixed-dim": "#b4c5ff",
+            "error": "#ba1a1a",
+            "on-primary-container": "#eeefff",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-fixed-variant": "#005320",
+            "on-primary-fixed": "#00174b",
+            "error-container": "#ffdad6",
+            "secondary-container": "#7cf994",
+            "primary-container": "#2563eb",
+            "outline": "#737686",
+            "inverse-surface": "#283044",
+            "on-primary": "#ffffff",
+            "on-error-container": "#93000a",
+            "outline-variant": "#c3c6d7",
+            "surface-container-lowest": "#ffffff",
+            "on-background": "#131b2e",
+            "surface-container-highest": "#dae2fd",
+            "surface": "#faf8ff",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-container": "#ffede1",
+            "inverse-on-surface": "#eef0ff",
+            "on-secondary-container": "#007230",
+            "inverse-primary": "#b4c5ff",
+            "background": "#faf8ff",
+            "surface-container-low": "#f2f3ff",
+            "tertiary-fixed": "#ffdcc3",
+            "on-error": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "on-surface": "#131b2e",
+            "secondary-fixed-dim": "#62df7d",
+            "secondary": "#006e2d",
+            "surface-tint": "#0053db",
+            "surface-container": "#eaedff",
+            "on-surface-variant": "#434655",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-high": "#e2e7ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .canvas-dot-grid {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    @keyframes dashFlow {
+      to {
+        stroke-dashoffset: -24;
+      }
+    }
+    .animate-dash-flow {
+      animation: dashFlow 1.2s linear infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% {
+        opacity: 1;
+        transform: scale(1);
+      }
+      50% {
+        opacity: 0.45;
+        transform: scale(0.85);
+      }
+    }
+    .animate-pulse-dot {
+      animation: pulseDot 1.6s ease-in-out infinite;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] font-body-md antialiased overflow-hidden h-screen w-screen flex flex-col select-none">
+<!-- TopNavBar -->
+<header class="bg-[#151c2c] border-b border-[#263147] flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- Left Cluster -->
+<div class="flex items-center gap-space-md">
+<!-- Brand Logo -->
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-[#3b82f6] flex items-center justify-center text-[#ffffff] shadow-sm">
+<span class="material-symbols-outlined text-[16px]">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<!-- Vertical Divider -->
+<div class="h-4 w-px bg-[#263147]"></div>
+<!-- Workflow Switcher Dropdown -->
+<button class="flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-[#1e293b] transition-colors text-[#f1f5f9] font-label-md text-label-md" type="button">
+<span>抖音视频点赞汇总（草稿）</span>
+<span class="material-symbols-outlined text-[16px] text-[#94a3b8]">expand_more</span>
+</button>
+<!-- Dynamic Status Pill -->
+<div class="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] border border-[#3b82f6]/30 font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#3b82f6] animate-pulse-dot"></span>
+<span>新建工作流 · 生成中</span>
+</div>
+</div>
+<!-- Right Cluster -->
+<div class="flex items-center gap-space-sm">
+<!-- Disabled Run Button -->
+<button class="flex items-center gap-1 px-3 h-7 rounded-lg bg-[#1e293b] text-[#64748b] border border-[#263147] font-label-md text-label-md cursor-not-allowed opacity-80" disabled="" type="button">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>运行</span>
+</button>
+<!-- Settings Gear Icon -->
+<button class="w-7 h-7 flex items-center justify-center rounded-lg text-[#94a3b8] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Canvas Viewport -->
+<main class="relative flex-1 w-full h-full canvas-dot-grid overflow-hidden">
+<!-- Top Center Subtle Hint Pill -->
+<div class="absolute top-4 left-1/2 -translate-x-1/2 z-20">
+<div class="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#151c2c]/90 backdrop-blur-sm border border-[#263147] shadow-[0_4px_12px_rgba(0,0,0,0.35)] font-label-md text-label-md text-[#aebccd]">
+<span class="w-1.5 h-1.5 rounded-full bg-[#f59e0b] animate-pulse-dot"></span>
+<span>草稿预览 · 校验与自动修复中（通过后自动定型）</span>
+</div>
+</div>
+<!-- Center-Right Spacious Area: 4 Draft Workflow Nodes & Bezier Connections -->
+<div class="absolute inset-0 flex items-center justify-center pl-28 pr-8 pb-12">
+<div class="relative w-[1060px] h-[260px] flex items-center justify-between">
+<!-- SVG Bezier Connections Layer (Behind Nodes, Port-to-Port) -->
+<!-- Node widths: 224px (w-56). Positions:
+             Node 1: x=0..224 (right port: 224, y=130)
+             Node 2: x=278..502 (left port: 278, right port: 502, y=130)
+             Node 3: x=556..780 (left port: 556, right port: 780, y=130)
+             Node 4: x=836..1060 (left port: 836, y=130)
+        -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none z-0" fill="none" viewbox="0 0 1060 260">
+<!-- Connection 1 -> 2 (Muted Slate Dashed) -->
+<path class="animate-dash-flow" d="M 224 130 C 248 130, 254 130, 278 130" stroke="#475569" stroke-dasharray="5 4" stroke-width="1.5"></path>
+<!-- Connection 2 -> 3 (Muted Slate Dashed) -->
+<path class="animate-dash-flow" d="M 502 130 C 526 130, 532 130, 556 130" stroke="#475569" stroke-dasharray="5 4" stroke-width="1.5"></path>
+<!-- Connection 3 -> 4 (Amber Highlighted Dashed) -->
+<path class="animate-dash-flow" d="M 780 130 C 804 130, 812 130, 836 130" stroke="#f59e0b" stroke-dasharray="5 4" stroke-width="1.75"></path>
+</svg>
+<!-- Node 1: 入口 · 指定抖音账号与数量（20条） -->
+<div class="relative z-10 w-56 bg-[#151c2c]/90 backdrop-blur-[2px] border-[1.5px] border-dashed border-[#334155] rounded-xl p-3 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
+<!-- Top Draft Badge -->
+<div class="flex items-center justify-between mb-2">
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#94a3b8] font-label-sm text-label-sm">草稿</span>
+<span class="material-symbols-outlined text-[15px] text-[#3b82f6]">input</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">入口 · 指定抖音账号</div>
+<div class="font-body-sm text-body-sm text-[#aebccd]">触发器 · 最近 20 条视频</div>
+<!-- Right Output Port -->
+<div class="absolute -right-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#64748b]"></div>
+</div>
+<!-- Node 2: 抓取视频列表 -->
+<div class="relative z-10 w-56 bg-[#151c2c]/90 backdrop-blur-[2px] border-[1.5px] border-dashed border-[#334155] rounded-xl p-3 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
+<!-- Left Input Port -->
+<div class="absolute -left-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#64748b]"></div>
+<!-- Top Draft Badge -->
+<div class="flex items-center justify-between mb-2">
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#94a3b8] font-label-sm text-label-sm">草稿</span>
+<span class="material-symbols-outlined text-[15px] text-[#3b82f6]">video_library</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">抓取视频列表</div>
+<div class="font-body-sm text-body-sm text-[#aebccd]">抖音技能 · 已连账号</div>
+<!-- Right Output Port -->
+<div class="absolute -right-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#64748b]"></div>
+</div>
+<!-- Node 3: 提取点赞数 (Amber Repairing State) -->
+<div class="relative z-10 w-56 bg-[#151c2c]/95 backdrop-blur-[2px] border-[1.5px] border-dashed border-[#f59e0b] rounded-xl p-3 shadow-[0_4px_20px_rgba(245,158,11,0.12)]">
+<!-- Left Input Port -->
+<div class="absolute -left-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#f59e0b]"></div>
+<!-- Top Amber Repair Badge -->
+<div class="flex items-center justify-between mb-2">
+<span class="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#451a03] text-[#fcd34d] font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#f59e0b] animate-pulse-dot"></span>
+<span>第 2 轮修复中</span>
+</span>
+<span class="material-symbols-outlined text-[15px] text-[#f59e0b]">auto_fix_high</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">提取点赞数</div>
+<div class="font-body-sm text-body-sm text-[#fcd34d]">正在补齐字段映射...</div>
+<!-- Right Output Port -->
+<div class="absolute -right-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#f59e0b]"></div>
+</div>
+<!-- Node 4: 汇总导出表格 -->
+<div class="relative z-10 w-56 bg-[#151c2c]/90 backdrop-blur-[2px] border-[1.5px] border-dashed border-[#334155] rounded-xl p-3 shadow-[0_4px_16px_rgba(0,0,0,0.3)]">
+<!-- Left Input Port -->
+<div class="absolute -left-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#151c2c] border-2 border-[#f59e0b]"></div>
+<!-- Top Draft Badge -->
+<div class="flex items-center justify-between mb-2">
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#94a3b8] font-label-sm text-label-sm">草稿</span>
+<span class="material-symbols-outlined text-[15px] text-[#3b82f6]">table_chart</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">汇总导出表格</div>
+<div class="font-body-sm text-body-sm text-[#aebccd]">输出 CSV / 表格</div>
+</div>
+</div>
+</div>
+<!-- Bottom-Left Docked Live Progress Floating Panel -->
+<aside class="fixed bottom-4 left-4 w-[350px] bg-[#151c2c] border border-[#263147] rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.45)] z-30 overflow-hidden transition-all duration-200" id="progress-panel">
+<!-- Panel Header -->
+<div class="flex items-center justify-between px-3.5 py-2.5 border-b border-[#263147]">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#f59e0b] animate-pulse-dot"></span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">自动修复中</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-[#aebccd]">00:19</span>
+<button class="w-6 h-6 flex items-center justify-center rounded-lg text-[#94a3b8] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" id="collapse-btn" title="折叠为迷你胶囊" type="button">
+<span class="material-symbols-outlined text-[16px]">unfold_less</span>
+</button>
+<button class="px-2 py-0.5 rounded-lg border border-[#263147] bg-[#111827] hover:bg-[#450a0a] hover:text-[#fca5a5] hover:border-[#ef4444]/40 text-[#aebccd] font-label-sm text-label-sm transition-colors" type="button">
+            停止生成
+          </button>
+</div>
+</div>
+<!-- 4-Step Timeline Body (No Percentage Progress Bar) -->
+<div class="p-3.5 space-y-3" id="panel-body">
+<!-- Step 1: Completed -->
+<div class="flex items-start gap-2.5">
+<div class="w-4 h-4 rounded-full bg-[#052e16] text-[#22c55e] border border-[#22c55e]/30 flex items-center justify-center shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[12px] font-bold">check</span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-md text-label-md text-[#f1f5f9]">已读取可用能力</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#94a3b8] font-label-sm text-label-sm shrink-0">6 个技能 · 2 个已连账号</span>
+</div>
+</div>
+</div>
+<!-- Step 2: Completed -->
+<div class="flex items-start gap-2.5">
+<div class="w-4 h-4 rounded-full bg-[#052e16] text-[#22c55e] border border-[#22c55e]/30 flex items-center justify-center shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[12px] font-bold">check</span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-md text-label-md text-[#f1f5f9]">AI 已完成首轮草案</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#94a3b8] font-label-sm text-label-sm shrink-0">4 个步骤 · 3 条连线</span>
+</div>
+</div>
+</div>
+<!-- Step 3: In Progress (Amber Breathing Dot + Expanded Repair Card) -->
+<div class="flex items-start gap-2.5">
+<div class="w-4 h-4 rounded-full bg-[#451a03] border border-[#f59e0b]/40 flex items-center justify-center shrink-0 mt-0.5">
+<span class="w-2 h-2 rounded-full bg-[#f59e0b] animate-pulse-dot"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="font-label-md text-label-md text-[#f1f5f9] mb-1.5">结构校验与自动修复 · 第 2 轮</div>
+<!-- Human-readable repair reason card -->
+<div class="p-2.5 rounded-lg bg-[#451a03]/60 border border-[#f59e0b]/30 text-[#fcd34d] font-body-sm text-body-sm leading-relaxed">
+              检测到「提取点赞数」输出格式与「汇总导出」输入不匹配，正在自动补齐字段映射
+            </div>
+<!-- Collapsible thinking & round details trigger -->
+<button class="mt-1.5 flex items-center gap-1 text-[#94a3b8] hover:text-[#f1f5f9] font-label-sm text-label-sm transition-colors" id="toggle-details-btn" type="button">
+<span>查看思考与轮次详情</span>
+<span class="material-symbols-outlined text-[14px] transition-transform duration-150" id="details-chevron">expand_more</span>
+</button>
+<div class="hidden mt-1.5 pl-2 border-l-2 border-[#263147] text-[#aebccd] font-body-sm text-body-sm space-y-1" id="details-content">
+<div>· 第 1 轮：完成节点拓扑与技能绑定</div>
+<div>· 第 2 轮：校验字段类型，正在对齐点赞数数值字段</div>
+</div>
+</div>
+</div>
+<!-- Step 4: Pending -->
+<div class="flex items-start gap-2.5">
+<div class="w-4 h-4 rounded-full border-[1.5px] border-[#334155] bg-[#111827] shrink-0 mt-0.5"></div>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md text-[#94a3b8]">确认定型并打开画布</span>
+</div>
+</div>
+</div>
+</aside>
+</main>
+<script>
+    // Toggle thinking & round details
+    const toggleDetailsBtn = document.getElementById('toggle-details-btn');
+    const detailsContent = document.getElementById('details-content');
+    const detailsChevron = document.getElementById('details-chevron');
+
+    toggleDetailsBtn.addEventListener('click', () => {
+      const isHidden = detailsContent.classList.contains('hidden');
+      if (isHidden) {
+        detailsContent.classList.remove('hidden');
+        detailsChevron.style.transform = 'rotate(180deg)';
+      } else {
+        detailsContent.classList.add('hidden');
+        detailsChevron.style.transform = 'rotate(0deg)';
+      }
+    });
+
+    // Collapse to mini pill
+    const collapseBtn = document.getElementById('collapse-btn');
+    const panelBody = document.getElementById('panel-body');
+    const progressPanel = document.getElementById('progress-panel');
+    let isCollapsed = false;
+
+    collapseBtn.addEventListener('click', () => {
+      isCollapsed = !isCollapsed;
+      if (isCollapsed) {
+        panelBody.classList.add('hidden');
+        progressPanel.classList.remove('w-[350px]');
+        progressPanel.classList.add('w-auto');
+        collapseBtn.querySelector('span').textContent = 'unfold_more';
+      } else {
+        panelBody.classList.remove('hidden');
+        progressPanel.classList.add('w-[350px]');
+        progressPanel.classList.remove('w-auto');
+        collapseBtn.querySelector('span').textContent = 'unfold_less';
+      }
+    });
+  </script>
+</body></html>

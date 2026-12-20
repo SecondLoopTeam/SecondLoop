@@ -460,3 +460,67 @@ export const sharedSecretVault = pgTable(
   },
   (table) => [primaryKey({ columns: [table.workspaceId, table.vaultId] })],
 );
+
+/**
+ * One background workflow-build job (Issue #35 1B+2B).
+ *
+ * A job runs independently of any HTTP request so a browser refresh cannot orphan it, and it
+ * never writes `workbench_drafts` / `workflows` until it settles — the draft lives in
+ * `last_valid_draft` instead, which is exactly what keeps an unfinished build from leaving a
+ * half-baked workflow behind. `seq` is the highest published event seq (reconnect `afterSeq`
+ * bound); `expires_at` is the post-terminal TTL a `prune()` sweep removes on.
+ *
+ * No foreign keys, matching the rest of this schema.
+ */
+export const buildJobs = pgTable(
+  'build_jobs',
+  {
+    creationId: text('creation_id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    instruction: text('instruction').notNull(),
+    attachments: jsonb('attachments').notNull().default([]),
+    /** queued|running|drafting|repairing|paused_duplicate|paused_max_rounds|completed|stopped|failed|abandoned */
+    status: text('status').notNull().default('queued'),
+    round: integer('round').notNull().default(0),
+    /** Highest event seq published so far. */
+    seq: bigint('seq', { mode: 'number' }).notNull().default(0),
+    /** Desensitized GraphIR + positions + safe-blackboard snapshot; never plaintext secrets. */
+    lastValidDraft: jsonb('last_valid_draft'),
+    /** [{round, atMs, validatorReason?, mutationHash?, scrubbedExcerpt, usage}]. */
+    roundLog: jsonb('round_log').notNull().default([]),
+    failureReason: text('failure_reason'),
+    /** Epoch milliseconds. */
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+    /** Post-terminal TTL as epoch ms; null while the job is active. */
+    expiresAt: bigint('expires_at', { mode: 'number' }),
+  },
+  (table) => [
+    index('build_jobs_ws_status_idx').on(table.workspaceId, table.status, table.updatedAt),
+    index('build_jobs_expires_idx').on(table.expiresAt),
+  ],
+);
+
+/**
+ * The append-only, sequence-numbered event log for {@link buildJobs}.
+ *
+ * Kept in its own table (not `canvas_events`) so a build job's phase-level stream never
+ * collides with a live run's node-level events. `payload` is the desensitized event body;
+ * `phase` is the coarse overall phase at emit time.
+ */
+export const buildEvents = pgTable(
+  'build_events',
+  {
+    creationId: text('creation_id').notNull(),
+    seq: bigint('seq', { mode: 'number' }).notNull(),
+    /** Epoch milliseconds. */
+    ts: bigint('ts', { mode: 'number' }).notNull(),
+    /** loading_capabilities|drafting|validating|repairing|finalizing|done */
+    phase: text('phase').notNull(),
+    kind: text('kind').notNull(),
+    /** Desensitized event body. */
+    payload: jsonb('payload').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.creationId, table.seq] })],
+);

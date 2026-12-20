@@ -64,6 +64,9 @@ import {
   buildDisconnectMutations,
   buildRenameMutations,
   useRunStream,
+  useBuildJobStream,
+  initBuildProgress,
+  projectBuildEvent,
   useWorkbench,
   toolActionSummary,
   zoomReadout,
@@ -73,6 +76,7 @@ import type {
   ApprovalSubmission,
   BranchCompareCandidate,
   BrokenLink,
+  BuildSettledSummary,
   CanvasHandle,
   DecisionOptions,
   FlowHighlight,
@@ -90,12 +94,16 @@ import {
   abortNode,
   abortRun,
   agentMutate,
+  abandonBuildJob,
+  continueBuildJob,
+  createBuildJob,
   createUploadTarget,
   createWorkflow,
   deleteWorkflow,
   getArtifactPreview,
   getSettings,
   getWorkbench,
+  listActiveBuildJobs,
   listDeliverables,
   listBrowserProfiles,
   listPendingApprovals,
@@ -109,6 +117,7 @@ import {
   redoWorkbench,
   rerunNode,
   restoreArtifactVersion,
+  retryBuildJob,
   revealSharedSecret,
   saveArtifactVersion,
   saveSharedSecret,
@@ -116,11 +125,13 @@ import {
   saveWorkbench,
   startRun,
   steerNode,
+  stopBuildJob,
   submitApproval,
   submitRelay,
   testSettings,
   undoWorkbench,
 } from './api.js';
+import type { ActiveBuildJobSummary } from './api.js';
 import type { RelayPayload } from './lib/useRelay.js';
 import { groupForArtifact, groupImageCandidates } from './lib/branchGroups.js';
 import { deriveWorkflowName } from './lib/workflowName.js';
@@ -152,6 +163,10 @@ import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
 import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
+import { BuildWorkspace } from './shell/BuildWorkspace.js';
+import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
+import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
+import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
 import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
 import { buildCommands } from './shell/command-registry.js';
@@ -502,6 +517,54 @@ export function App() {
   const renameNonceRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  /**
+   * The live build job for the "one sentence → workflow" path (Issue #35).
+   *
+   * `null` means no build is in flight: the blank/template paths never set it, so they keep
+   * the synchronous `bootstrapping` behaviour untouched. When set, the shell renders the
+   * {@link BuildWorkspace} overlay and disables Run until the job settles.
+   */
+  const [buildJob, setBuildJob] = useState<{
+    creationId: string;
+    graphId: string;
+    name: string;
+    instruction: string;
+  } | null>(null);
+  const [buildStartedAt, setBuildStartedAt] = useState(0);
+  /** A once-a-second clock so the elapsed timer ticks without re-reading Date.now per render. */
+  const [buildClock, setBuildClock] = useState(0);
+  const [completionToast, setCompletionToast] = useState<BuildSettledSummary | null>(null);
+  /** Guards the settle→reload transition so a replayed `settled` cannot reload twice. */
+  const settledHandledRef = useRef<string | null>(null);
+  /** Set when a build settles so the freshly mounted Canvas gets one fitView with padding. */
+  const fitAfterBuildRef = useRef(false);
+  /** Active/recoverable jobs for the 2B top-bar badge, polled from `listActiveBuildJobs`. */
+  const [activeBuilds, setActiveBuilds] = useState<ActiveBuildJobSummary[]>([]);
+  /** Re-read the 2B badge list immediately (after an action, so it never waits for the poll). */
+  const refreshActiveBuilds = useCallback(async (): Promise<void> => {
+    try {
+      const list = await listActiveBuildJobs();
+      setActiveBuilds(list);
+    } catch {
+      // Badge only; keep the last known list on a transient failure.
+    }
+  }, []);
+  /** Optimistically move one job's status so the badge updates before the refetch lands. */
+  const patchActiveBuild = useCallback(
+    (creationId: string, status: ActiveBuildJobSummary['status']): void => {
+      setActiveBuilds((list) =>
+        list.map((entry) =>
+          entry.creationId === creationId ? { ...entry, status } : entry,
+        ),
+      );
+    },
+    [],
+  );
+  const buildStream = useBuildJobStream(buildJob?.creationId ?? null, { token: operatorToken() });
+  const buildProgress = useMemo(
+    () => buildStream.events.reduce(projectBuildEvent, initBuildProgress(buildJob?.graphId ?? '')),
+    [buildStream.events, buildJob?.graphId],
+  );
   /**
    * The pre-run check report, when something needs the operator's attention.
    *
@@ -2167,6 +2230,9 @@ export function App() {
   /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
   const switchWorkflow = useCallback(
     async (graphId: string) => {
+      // Close the build overlay but let the background job keep running: switching away is how
+      // the operator inspects another workflow while the 2B badge tracks the build.
+      setBuildJob(null);
       chooseGraphId(graphId);
       setSelectedRunId(null);
       setSelectedNodeId(null);
@@ -2213,6 +2279,9 @@ export function App() {
   }, []);
 
   const handleCreateWorkflow = useCallback(async () => {
+    // A brand-new blank workflow replaces the build view; the build keeps running in the
+    // background and reappears through the 2B badge.
+    setBuildJob(null);
     setBootstrapping(true);
     try {
       const created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
@@ -2254,29 +2323,198 @@ export function App() {
     [activeGraphId, reportError, workbench],
   );
 
-  /** Ask the agent for a starting graph, then land on it. */
+  /**
+   * Start a build job from a sentence, then drive the canvas from its SSE stream.
+   *
+   * Unlike the blank/template paths this does not wait for a finished graph: it POSTs the job,
+   * stores the ids, and returns. `useBuildJobStream` then feeds `projectBuildEvent`, and the
+   * shell renders {@link BuildWorkspace} until the job settles (which reloads the persisted
+   * graph and lets the real `Canvas` take over).
+   */
   const handleCreateFromPrompt = useCallback(
     async (instruction: string, attachments?: SourceAttachment[]) => {
-      setBootstrapping(true);
       setShellError(null);
+      const name = deriveWorkflowName(instruction);
       try {
-        const created = await createWorkflow({
-          name: deriveWorkflowName(instruction),
-          seed: 'agent',
+        const created = await createBuildJob({
+          name,
           instruction,
           ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
         });
-        await refreshWorkflows();
-        chooseGraphId(created.workflow.graphId);
-        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
+        settledHandledRef.current = null;
+        setBuildStartedAt(Date.now());
+        setBuildClock(Date.now());
+        setBuildJob({
+          creationId: created.creationId,
+          graphId: created.graphId,
+          name,
+          instruction,
+        });
+        // Pull the new job into the badge list now so switching away shows it without waiting
+        // for the poll (the badge itself hides the foreground job by creationId).
+        void refreshActiveBuilds();
+      } catch (cause) {
+        reportError(cause);
+      }
+    },
+    [refreshActiveBuilds, reportError],
+  );
+
+  const handleStopBuild = useCallback(async () => {
+    if (buildJob === null) return;
+    const id = buildJob.creationId;
+    // Optimistic badge update; the refetch after the call corrects any drift.
+    patchActiveBuild(id, 'stopped');
+    try {
+      await stopBuildJob(id);
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
+    }
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
+
+  const handleContinueBuild = useCallback(async () => {
+    if (buildJob === null) return;
+    const id = buildJob.creationId;
+    patchActiveBuild(id, 'running');
+    try {
+      await continueBuildJob(id);
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
+    }
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
+
+  const handleRetryBuild = useCallback(async () => {
+    if (buildJob === null) return;
+    const id = buildJob.creationId;
+    patchActiveBuild(id, 'running');
+    try {
+      await retryBuildJob(id);
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
+    }
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
+
+  const handleRegenerateBuild = useCallback(
+    async (instruction: string) => {
+      if (buildJob === null) return;
+      const trimmed = instruction.trim();
+      // Never send the empty string: it would blank the stored request on retry.
+      if (trimmed === '') return;
+      const id = buildJob.creationId;
+      patchActiveBuild(id, 'running');
+      try {
+        await retryBuildJob(id, trimmed);
+        setBuildJob((current) =>
+          current === null ? current : { ...current, instruction: trimmed },
+        );
       } catch (cause) {
         reportError(cause);
       } finally {
-        setBootstrapping(false);
+        void refreshActiveBuilds();
       }
     },
-    [refreshWorkflows, reportError, workbench],
+    [buildJob, patchActiveBuild, refreshActiveBuilds, reportError],
   );
+
+  const handleAbandonBuild = useCallback(async () => {
+    if (buildJob === null) return;
+    const id = buildJob.creationId;
+    // Optimistically drop it from the badge list; refetch confirms.
+    setActiveBuilds((list) => list.filter((entry) => entry.creationId !== id));
+    try {
+      await abandonBuildJob(id);
+    } catch (cause) {
+      reportError(cause);
+    } finally {
+      // Abandon never writes a workflow, so returning to the empty workbench is just clearing
+      // the overlay: the blank state underneath was never replaced.
+      settledHandledRef.current = id;
+      setBuildJob(null);
+      void refreshActiveBuilds();
+    }
+  }, [buildJob, refreshActiveBuilds, reportError]);
+
+  const handleResumeBuild = useCallback(() => {
+    const target = activeBuilds.find((entry) => entry.creationId !== buildJob?.creationId);
+    if (target === undefined) return;
+    settledHandledRef.current = null;
+    setBuildStartedAt(Date.now());
+    setBuildClock(Date.now());
+    setBuildJob({
+      creationId: target.creationId,
+      graphId: target.graphId,
+      name: deriveWorkflowName(target.instruction),
+      instruction: target.instruction,
+    });
+  }, [activeBuilds, buildJob?.creationId]);
+
+  // Tick the elapsed timer once a second while a build is in flight.
+  useEffect(() => {
+    if (buildJob === null) return;
+    setBuildClock(Date.now());
+    const timer = setInterval(() => setBuildClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [buildJob]);
+
+  // Poll listActiveBuildJobs so the 2B resume badge reflects background jobs (best effort:
+  // a failed poll must never raise a canvas error the operator cannot act on). The actions
+  // above also refetch immediately, so an operator never waits out the 5s interval.
+  useEffect(() => {
+    void refreshActiveBuilds();
+    const timer = setInterval(() => void refreshActiveBuilds(), 5000);
+    return () => clearInterval(timer);
+  }, [refreshActiveBuilds]);
+
+  // When the job settles, load the persisted graph (its positions already written) and let
+  // the real Canvas take over, then show the 6-second completion toast.
+  useEffect(() => {
+    if (buildJob === null) return;
+    if (buildProgress.status !== 'settled') return;
+    if (settledHandledRef.current === buildJob.creationId) return;
+    settledHandledRef.current = buildJob.creationId;
+    const summary = buildProgress.settled;
+    void (async () => {
+      try {
+        await refreshWorkflows();
+        chooseGraphId(summary?.graphId ?? buildJob.graphId);
+        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
+        // Fit once the Canvas actually mounts with the persisted graph (see the effect below).
+        fitAfterBuildRef.current = true;
+        if (summary !== null) setCompletionToast(summary);
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setBuildJob(null);
+        void refreshActiveBuilds();
+      }
+    })();
+  }, [
+    buildProgress.status,
+    buildProgress.settled,
+    buildJob,
+    refreshActiveBuilds,
+    refreshWorkflows,
+    chooseGraphId,
+    workbench,
+    dispatch,
+    reportError,
+  ]);
+
+  // After a settled build hands the canvas back, trigger exactly one fitView once the real
+  // Canvas is mounted with the persisted graph, so the first frame is not clipped left/right.
+  useEffect(() => {
+    if (!fitAfterBuildRef.current) return;
+    if (buildJob !== null) return;
+    if (graph === null || graph.nodes.length === 0) return;
+    fitAfterBuildRef.current = false;
+    setFitViewKey((value) => value + 1);
+  }, [buildJob, graph]);
 
   /**
    * Give an empty graph its first node.
@@ -2334,6 +2572,7 @@ export function App() {
   /** Instantiate a ready-made pipeline, then land on it. */
   const handleCreateFromTemplate = useCallback(
     async (templateId: string, name: string) => {
+      setBuildJob(null);
       setBootstrapping(true);
       try {
         const created = await createWorkflow({ name, seed: 'template', templateId });
@@ -3577,8 +3816,26 @@ export function App() {
   }, [graph, edgeWarningNodeId]);
 
   const workflowName =
-    workflows.find((workflow) => workflow.graphId === activeGraphId)?.name ??
-    '未命名工作流';
+    buildJob !== null
+      ? `${buildJob.name === '' ? '新建工作流' : buildJob.name}（草稿）`
+      : (workflows.find((workflow) => workflow.graphId === activeGraphId)?.name ??
+        '未命名工作流');
+
+  /** Real elapsed for the build UI: measured from the first event, or from submit before it. */
+  const buildElapsedMs =
+    buildJob === null
+      ? 0
+      : Math.max(0, (buildClock === 0 ? Date.now() : buildClock) - (buildProgress.startedAt ?? buildStartedAt));
+
+  /**
+   * Background/recoverable jobs for the 2B badge. Protocol #4: the list endpoint already
+   * returns every recoverable job (running, paused, failed, stopped). The job currently open
+   * foreground is excluded so the same task never renders both the status pill and a resume
+   * badge (and never overflows the 1280/1440 top bar); it only reappears after switching away.
+   */
+  const resumableBuilds = activeBuilds.filter(
+    (entry) => entry.creationId !== buildJob?.creationId,
+  );
 
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
@@ -3731,7 +3988,8 @@ export function App() {
         deliverablesOpen ||
         loginDrawer !== null ||
         localAccessDialog !== null ||
-        sensitiveActionDialog !== null,
+        sensitiveActionDialog !== null ||
+        buildJob !== null,
     },
   );
 
@@ -3966,9 +4224,17 @@ export function App() {
           pendingApprovals.filter((entry) => entry.checkpointKind === 'sensitive_action').length
         }
         deliverableCount={deliverables.length}
-        canRun={graph !== null}
+        canRun={graph !== null && buildJob === null}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
+        buildSlot={
+          <div className="flex min-w-0 items-center gap-1.5">
+            {buildJob !== null && buildProgress.status !== 'settled' ? (
+              <BuildStatusPill status={buildProgress.status} />
+            ) : null}
+            <BuildResumeBadge jobs={resumableBuilds} onResume={handleResumeBuild} />
+          </div>
+        }
         onOpenWorkflowMenu={() => {
           // On a phone the agent drawer and this dropdown can both sit at the bottom edge;
           // close the drawer so "新建工作流" is never intercepted by it.
@@ -4034,6 +4300,34 @@ export function App() {
         />
 
         <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
+          {/* The live build surface (Issue #35). It fills the canvas as an overlay so the top
+              bar, menus and toasts keep working and the blank/template content underneath is
+              untouched; it unmounts itself the moment the job settles. */}
+          {buildJob !== null ? (
+            <div className="absolute inset-0 z-30">
+              <BuildWorkspace
+                key={`${buildJob.creationId}:${buildJob.instruction}`}
+                progress={buildProgress}
+                instruction={buildJob.instruction}
+                elapsedMs={buildElapsedMs}
+                onStop={() => void handleStopBuild()}
+                onContinue={() => void handleContinueBuild()}
+                onRetry={() => void handleRetryBuild()}
+                onRegenerate={(next) => void handleRegenerateBuild(next)}
+                onAbandon={() => void handleAbandonBuild()}
+              />
+            </div>
+          ) : null}
+
+          {/* The completion summary toast (micro-state ①), shown over the freshly settled
+              canvas for six seconds. */}
+          {completionToast !== null ? (
+            <BuildCompletionToast
+              summary={completionToast}
+              onClose={() => setCompletionToast(null)}
+            />
+          ) : null}
+
           {workflowMenuOpen ? (
             <div className="absolute left-3 top-14 z-[60]">
               <WorkflowMenu
@@ -4265,6 +4559,9 @@ export function App() {
                 </div>
               )}
 
+              {/* The build overlay owns the canvas: zoom controls and the run-data capsule
+                  belong to the settled canvas, not to a draft in progress. */}
+              {buildJob === null ? (
               <ZoomCluster
                 zoomPercent={zoomPercent}
                 zoomOutDisabled={!canZoomOut}
@@ -4274,6 +4571,7 @@ export function App() {
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
+              ) : null}
 
               {/* The collapsed run-data capsule and the "修改工作流" trigger share one bottom
                   dock inside the canvas. It is centred on the visible canvas `<section>` —
@@ -4285,7 +4583,10 @@ export function App() {
                   layer is `pointer-events-none` so it never eats canvas drags; only the two
                   capsules opt back in. Expanded, the panel is not drawn here at all — the
                   shell renders it as the flex-none block below the row (see the dock after
-                  the row), so the canvas gives up its height instead of being covered. */}
+                  the row), so the canvas gives up its height instead of being covered.
+                  While a build foreground owns the canvas, the whole dock (run data and the
+                  agent trigger) is hidden with the rest of the floor chrome. */}
+              {buildJob !== null ? null : (
               <div
                 data-canvas-bottom-dock=""
                 className="pointer-events-none absolute inset-0 z-30 @container flex items-end justify-center"
@@ -4301,6 +4602,7 @@ export function App() {
                   />
                 </div>
               </div>
+              )}
             </>
           )}
 
@@ -4336,6 +4638,9 @@ export function App() {
           )}
         </section>
 
+        {/* The "修改工作流" capsule hides while a build foreground owns the canvas, so the
+            draft preview / recovery card is never sharing the floor with unrelated chrome. */}
+        {buildJob === null ? (
         <WorkflowAgentPanel
           key={activeGraphId ?? 'default'}
           activeGraphId={activeGraphId}
@@ -4362,6 +4667,7 @@ export function App() {
           seedInstruction={agentSeed?.text}
           seedNonce={agentSeed?.nonce}
         />
+        ) : null}
 
         {selectedNode === undefined ? null : (
           <NodeDetailDrawer
@@ -4434,7 +4740,7 @@ export function App() {
           whole point: the canvas row loses exactly the panel's height, so the zoom cluster,
           the minimap and the "修改工作流" capsule stay on the canvas floor, above the
           panel, with no overlap in either theme. */}
-      {!isBlankGraph && dataPanelExpanded ? (
+      {buildJob === null && !isBlankGraph && dataPanelExpanded ? (
         <div data-run-data-dock="" className="flex-none border-t border-border bg-surface">
           {renderRunDataPanel(true)}
         </div>
