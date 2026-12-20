@@ -1,0 +1,32 @@
+{
+  "targetType": "web",
+  "name": "issue35-build-progress-scene1-dark",
+  "description": "Issue #35 场景 1 深色（定稿 docs/design/c4a32e8985644bbaa59eeda0254f79aa.html）：与 scene1-light 同一段「一句话建流 · 居中进度卡 → 首轮通过定型」旅程，全程处于深色主题。先切到暗色再提交，断言顶栏徽章、需求摘要、离开页面不中断、已读取可用能力、AI 正在构思并起草工作流、AI 思考摘要、停止生成，以及首轮通过后「工作流已生成并就绪 / 首次校验通过」摘要轻浮条；1280×800 与 1440×900 两档 + overlap 探针。前置同 scene1-light（mock 建流模式流式短推理 → 可通过首轮校验的草案）。placeholder / 「生成工作流」文案若随 WP-C 微调需同步。",
+  "url": "{{baseUrl}}/",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open-empty-workbench", "action": "goto", "url": "{{baseUrl}}/" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "to-dark", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 500 },
+    { "name": "type-requirement", "action": "fill", "target": "例如：根据新品卖点生成小红书种草文案和 3 张封面配图…", "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" },
+    { "name": "submit-build", "action": "click", "target": "生成工作流" },
+    { "name": "drafting-visible", "action": "wait", "ms": 1600 },
+    { "name": "topbar-building-badge", "action": "assert", "expect": { "text": "新建工作流 · 生成中" } },
+    { "name": "requirement-summary", "action": "assert", "expect": { "text": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" } },
+    { "name": "leave-hint", "action": "assert", "expect": { "text": "离开页面不中断" } },
+    { "name": "ability-loaded", "action": "assert", "expect": { "text": "已读取可用能力" } },
+    { "name": "drafting-step", "action": "assert", "expect": { "text": "AI 正在构思并起草工作流" } },
+    { "name": "thinking-summary", "action": "assert", "expect": { "text": "AI 思考摘要" } },
+    { "name": "stop-button", "action": "assert", "expect": { "text": "停止生成" } },
+    { "name": "probe-overlap-dark-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "await-completion", "action": "wait", "ms": 4000 },
+    { "name": "completion-toast", "action": "assert", "expect": { "text": "工作流已生成并就绪" } },
+    { "name": "first-pass", "action": "assert", "expect": { "text": "首次校验通过" }, "screenshot": "viewport" },
+    { "name": "probe-overlap-dark-1280-complete", "action": "assert", "probe": ["overlap"] },
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 600 },
+    { "name": "wide-ready-canvas", "action": "assert", "expect": { "text": "运行" } },
+    { "name": "probe-overlap-dark-1440", "action": "assert", "probe": ["overlap"] }
+  ]
+}

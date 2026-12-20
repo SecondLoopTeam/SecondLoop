@@ -1,0 +1,30 @@
+{
+  "targetType": "web",
+  "name": "issue35-build-progress-scene2-light",
+  "description": "Issue #35 场景 2 浅色（定稿 docs/design/08b251ecb51948e2b2e8ce133c1a811a.html）：首轮草案存在字段映射冲突，画布亮出 4 步虚线「草稿」预览、顶部轻提示「草稿预览 · 校验与自动修复中（通过后自动定型）」，左下浮窗展示「自动修复中」、结构校验与自动修复、「查看思考与轮次详情」与停止生成；点浮窗折叠按钮收起为左下角迷你进度胶囊（微态②，断言「自动修复中」阶段短文案与独立停止仍在），无遮挡审视画布。1280×800 与 1440×900 两档 + 折叠前后 overlap 探针。前置：mock 建流模式在首轮草案注入一处类型/字段冲突，使校验失败进入第 2 轮自动修复（WP-B/agent 修复状态机落地后）；真实模型亦可但轮次与耗时不稳。折叠按钮 title「折叠为迷你胶囊」随 WP-C 落点时需与本剧本一致。",
+  "url": "{{baseUrl}}/",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open-empty-workbench", "action": "goto", "url": "{{baseUrl}}/" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "type-requirement", "action": "fill", "target": "例如：根据新品卖点生成小红书种草文案和 3 张封面配图…", "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" },
+    { "name": "submit-build", "action": "click", "target": "生成工作流" },
+    { "name": "await-repair", "action": "wait", "ms": 6000 },
+    { "name": "draft-preview-hint", "action": "assert", "expect": { "text": "草稿预览 · 校验与自动修复中（通过后自动定型）" } },
+    { "name": "auto-repairing-title", "action": "assert", "expect": { "text": "自动修复中" } },
+    { "name": "validate-step", "action": "assert", "expect": { "text": "结构校验与自动修复" } },
+    { "name": "repair-reason-toggle", "action": "assert", "expect": { "text": "查看思考与轮次详情" } },
+    { "name": "stop-button", "action": "assert", "expect": { "text": "停止生成" } },
+    { "name": "probe-overlap-light-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "collapse-to-capsule", "action": "click", "target": "[title=\"折叠为迷你胶囊\"]" },
+    { "name": "collapse-settle", "action": "wait", "ms": 700 },
+    { "name": "capsule-stage", "action": "assert", "expect": { "text": "自动修复中" } },
+    { "name": "capsule-stop-still", "action": "assert", "expect": { "text": "停止生成" }, "screenshot": "viewport" },
+    { "name": "probe-overlap-light-1280-capsule", "action": "assert", "probe": ["overlap"] },
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 600 },
+    { "name": "wide-draft-hint", "action": "assert", "expect": { "text": "草稿预览 · 校验与自动修复中（通过后自动定型）" } },
+    { "name": "wide-capsule-stage", "action": "assert", "expect": { "text": "自动修复中" } },
+    { "name": "probe-overlap-light-1440", "action": "assert", "probe": ["overlap"] }
+  ]
+}

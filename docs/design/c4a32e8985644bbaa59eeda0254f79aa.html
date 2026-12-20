@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 新建工作流</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-fixed": "#ffdcc3",
+            "primary-fixed": "#dbe1ff",
+            "on-primary-container": "#eeefff",
+            "secondary": "#006e2d",
+            "surface-container-highest": "#dae2fd",
+            "error": "#ba1a1a",
+            "surface-container-low": "#f2f3ff",
+            "tertiary-container": "#a65900",
+            "on-tertiary-container": "#ffede1",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary-fixed-dim": "#ffb77d",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-variant": "#dae2fd",
+            "surface-bright": "#faf8ff",
+            "surface-tint": "#0053db",
+            "surface-dim": "#d2d9f4",
+            "surface": "#faf8ff",
+            "on-secondary-fixed": "#002109",
+            "on-surface-variant": "#434655",
+            "primary": "#004ac6",
+            "on-error": "#ffffff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-background": "#131b2e",
+            "error-container": "#ffdad6",
+            "outline-variant": "#c3c6d7",
+            "tertiary": "#824500",
+            "on-surface": "#131b2e",
+            "on-primary": "#ffffff",
+            "on-primary-fixed": "#00174b",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary": "#ffffff",
+            "background": "#faf8ff",
+            "outline": "#737686",
+            "primary-container": "#2563eb",
+            "surface-container": "#eaedff",
+            "on-secondary-container": "#007230",
+            "inverse-on-surface": "#eef0ff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "inverse-primary": "#b4c5ff",
+            "inverse-surface": "#283044",
+            "secondary-container": "#7cf994",
+            "surface-container-high": "#e2e7ff",
+            "secondary-fixed": "#7ffc97",
+            "on-tertiary": "#ffffff",
+            "on-error-container": "#93000a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .canvas-dot-grid {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .ambient-card-shadow {
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.25);
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    @keyframes pulse-ring {
+      0% {
+        transform: scale(0.95);
+        box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.55);
+      }
+      70% {
+        transform: scale(1);
+        box-shadow: 0 0 0 5px rgba(59, 130, 246, 0);
+      }
+      100% {
+        transform: scale(0.95);
+        box-shadow: 0 0 0 0 rgba(59, 130, 246, 0);
+      }
+    }
+    .animate-pulse-ring {
+      animation: pulse-ring 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] antialiased selection:bg-[#172554] selection:text-[#93c5fd] overflow-hidden h-screen w-screen flex flex-col">
+<!-- 顶部单行导航栏 (48px 高) -->
+<header class="bg-[#151c2c] border-b border-[#263147] flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- 左侧：品牌 Logo + 工作流切换下拉 + 动态徽章 -->
+<div class="flex items-center gap-space-md">
+<!-- 品牌 Logo -->
+<div class="flex items-center gap-2 pr-space-sm">
+<div class="w-5 h-5 rounded-lg bg-[#2563eb] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[14px]">all_inclusive</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-px bg-[#263147]"></div>
+<!-- 工作流切换下拉 -->
+<button class="flex items-center gap-1.5 px-space-sm py-1 rounded-lg hover:bg-[#1e293b] transition-colors duration-150 text-[#f1f5f9]" type="button">
+<span class="font-title-md text-title-md">未命名工作流</span>
+<span class="material-symbols-outlined text-[16px] text-[#94a3b8]">keyboard_arrow_down</span>
+</button>
+<!-- 柔和深蓝动态徽章 -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#172554] border border-[#1e3a8a]/70">
+<span class="w-1.5 h-1.5 rounded-full bg-[#3b82f6] animate-pulse"></span>
+<span class="font-label-sm text-label-sm text-[#93c5fd]">新建工作流 · 生成中</span>
+</div>
+</div>
+<!-- 右侧：禁用态「运行」按钮 + 设置齿轮图标按钮 -->
+<div class="flex items-center gap-space-sm">
+<button aria-disabled="true" class="inline-flex items-center gap-1.5 h-7 px-3 rounded-lg bg-[#1e293b] text-[#94a3b8]/60 border border-[#263147] font-label-md text-label-md cursor-not-allowed" disabled="" type="button">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>运行</span>
+</button>
+<button aria-label="设置" class="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[#94a3b8] hover:bg-[#1e293b] hover:text-[#f1f5f9] active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+</header>
+<!-- 背景层：16px 间距点阵空画布 -->
+<main class="flex-1 w-full canvas-dot-grid flex items-center justify-center p-space-xl relative">
+<!-- 画布正中央：克制、工程秩序感的深色进度工作卡 (宽约 560px) -->
+<section class="w-full max-w-[560px] bg-[#151c2c] rounded-xl border border-[#263147] ambient-card-shadow overflow-hidden">
+<!-- 卡头区（带底部分隔线） -->
+<div class="px-space-xl py-4 border-b border-[#263147] flex items-start justify-between gap-space-lg">
+<!-- 左侧：用户原始需求摘要 + 轻量标识 -->
+<div class="flex flex-col gap-2 min-w-0">
+<h1 class="font-title-md text-title-md text-[#f1f5f9] leading-snug line-clamp-2">
+            抓取指定抖音账号最近 20 条视频点赞数并汇总成表格
+          </h1>
+<div class="flex items-center">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#1e293b] border border-[#263147] font-label-sm text-label-sm text-[#aebccd]">
+<span class="material-symbols-outlined text-[13px] text-[#aebccd]">cloud_done</span>
+<span>离开页面不中断</span>
+</span>
+</div>
+</div>
+<!-- 右侧：等宽字体实时已用时 + 停止生成按钮 -->
+<div class="flex items-center gap-space-md shrink-0 pt-0.5">
+<span class="font-mono-md text-mono-md text-[#aebccd] tabular-nums" id="elapsed-timer">00:08</span>
+<button class="inline-flex items-center justify-center h-7 px-3 rounded-lg bg-[#1e293b] border border-[#334155] text-[#f1f5f9] hover:bg-[#263147] active:scale-95 transition-all duration-150 font-label-md text-label-md" id="stop-btn" type="button">
+            停止生成
+          </button>
+</div>
+</div>
+<!-- 主体区：4 步真实后端阶段时间轴 -->
+<div class="px-space-xl py-5">
+<ol class="relative flex flex-col">
+<!-- 步骤 1：已完成 -->
+<li class="relative flex gap-3.5 pb-5">
+<!-- 垂直连线 -->
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]"></div>
+<!-- 绿色实心圆对勾 -->
+<div class="relative z-10 w-[18px] h-[18px] rounded-full bg-[#052e16] border border-[#22c55e]/60 flex items-center justify-center shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[12px] text-[#22c55e]" style="font-variation-settings: 'wght' 600;">check</span>
+</div>
+<!-- 内容 -->
+<div class="flex-1 flex items-center justify-between gap-2 min-w-0">
+<span class="font-body-md text-body-md font-medium text-[#f1f5f9]">已读取可用能力</span>
+<div class="flex items-center gap-2 shrink-0">
+<span class="inline-flex items-center px-2 py-0.5 rounded-lg bg-[#1e293b] border border-[#263147] font-label-sm text-label-sm text-[#aebccd]">
+                  6 个技能 · 2 个已连账号
+                </span>
+<span class="font-mono-sm text-mono-sm text-[#94a3b8] tabular-nums">0.4s</span>
+</div>
+</div>
+</li>
+<!-- 步骤 2：进行中 -->
+<li class="relative flex gap-3.5 pb-5">
+<!-- 垂直连线 -->
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]"></div>
+<!-- 品牌蓝呼吸圆点 -->
+<div class="relative z-10 w-[18px] h-[18px] rounded-full bg-[#172554] border border-[#3b82f6]/40 flex items-center justify-center shrink-0 mt-0.5">
+<span class="w-2 h-2 rounded-full bg-[#3b82f6] animate-pulse-ring"></span>
+</div>
+<!-- 内容 + 可折叠 AI 思考摘要 -->
+<div class="flex-1 flex flex-col gap-2.5 min-w-0">
+<div class="flex items-center justify-between">
+<span class="font-body-md text-body-md font-semibold text-[#f1f5f9]">AI 正在构思并起草工作流</span>
+</div>
+<!-- 默认展开的可折叠「AI 思考摘要」流式文本区 -->
+<div class="rounded-xl bg-[#111827] border border-[#263147] overflow-hidden">
+<div class="flex items-center justify-between px-3 py-1.5 border-b border-[#263147]">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px] text-[#3b82f6]">psychology</span>
+<span class="font-label-sm text-label-sm text-[#94a3b8]">AI 思考摘要</span>
+</div>
+<button class="font-label-sm text-label-sm text-[#94a3b8] hover:text-[#f1f5f9] transition-colors px-1.5 py-0.5 rounded-lg hover:bg-[#1e293b]" id="toggle-thinking-btn" type="button">
+                    收起
+                  </button>
+</div>
+<div class="px-3 py-2.5 font-body-sm text-body-sm text-[#aebccd] space-y-1.5 leading-relaxed" id="thinking-content">
+<p>1. 识别抖音平台与已授权技能；</p>
+<p>2. 规划 4 步流水线；</p>
+<p class="text-[#f1f5f9] flex items-center gap-1.5">
+<span>3. 正在生成节点端口与字段 Schema…</span>
+</p>
+</div>
+</div>
+</div>
+</li>
+<!-- 步骤 3：待执行 -->
+<li class="relative flex gap-3.5 pb-5">
+<!-- 垂直连线 -->
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]/70"></div>
+<!-- 中性灰空心圆 -->
+<div class="relative z-10 w-[18px] h-[18px] rounded-full bg-[#151c2c] border-[1.5px] border-[#94a3b8]/60 shrink-0 mt-0.5"></div>
+<!-- 内容 -->
+<div class="flex-1 flex items-center">
+<span class="font-body-md text-body-md text-[#94a3b8]">结构校验与自动修复</span>
+</div>
+</li>
+<!-- 步骤 4：待执行 -->
+<li class="relative flex gap-3.5">
+<!-- 中性灰空心圆 -->
+<div class="relative z-10 w-[18px] h-[18px] rounded-full bg-[#151c2c] border-[1.5px] border-[#94a3b8]/60 shrink-0 mt-0.5"></div>
+<!-- 内容 -->
+<div class="flex-1 flex items-center">
+<span class="font-body-md text-body-md text-[#94a3b8]">确认定型并打开画布</span>
+</div>
+</li>
+</ol>
+</div>
+</section>
+</main>
+<script>
+    // 折叠/展开 AI 思考摘要
+    const toggleBtn = document.getElementById('toggle-thinking-btn');
+    const thinkingContent = document.getElementById('thinking-content');
+    let isExpanded = true;
+
+    toggleBtn.addEventListener('click', () => {
+      isExpanded = !isExpanded;
+      if (isExpanded) {
+        thinkingContent.classList.remove('hidden');
+        toggleBtn.textContent = '收起';
+      } else {
+        thinkingContent.classList.add('hidden');
+        toggleBtn.textContent = '展开';
+      }
+    });
+
+    // 实时已用时微交互（从 00:08 起步）
+    const timerEl = document.getElementById('elapsed-timer');
+    const stopBtn = document.getElementById('stop-btn');
+    let seconds = 8;
+    let isRunning = true;
+
+    const timerInterval = setInterval(() => {
+      if (!isRunning) return;
+      seconds += 1;
+      const mins = String(Math.floor(seconds / 60)).padStart(2, '0');
+      const secs = String(seconds % 60).padStart(2, '0');
+      timerEl.textContent = `${mins}:${secs}`;
+    }, 1000);
+
+    stopBtn.addEventListener('click', () => {
+      isRunning = false;
+      clearInterval(timerInterval);
+      stopBtn.textContent = '已停止';
+      stopBtn.disabled = true;
+      stopBtn.classList.add('opacity-50', 'cursor-not-allowed');
+    });
+  </script>
+</body></html>

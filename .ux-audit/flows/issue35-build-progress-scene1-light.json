@@ -1,0 +1,30 @@
+{
+  "targetType": "web",
+  "name": "issue35-build-progress-scene1-light",
+  "description": "Issue #35 场景 1 浅色（定稿 docs/design/60122491f1f642298cb980bfa42fb25c.html）：空工作台「一句话生成工作流」提交后，画布正中央展开实时建流进度卡——顶栏动态徽章「新建工作流 · 生成中」、需求摘要、离开页面不中断、等宽计时、停止生成、已读取可用能力、AI 正在构思并起草工作流与可折叠 AI 思考摘要；首轮校验通过后画布顶部滑出「工作流已生成并就绪 / 首次校验通过」摘要轻浮条（微态①）。1280×800 与 1440×900 两档各跑一次，浅色主题，均运行 overlap 探针。前置：pixi run dev-local 起栈；Agent/快速文本/生图三处 Base URL 指向 .ux-audit/mock-provider.mjs，且 mock 在该建流请求上流式回放短推理后返回一份可通过首轮校验的草案（WP-A 落地后 mock 的建流模式；真实模型亦可但耗时不稳）。输入框 placeholder 与「生成工作流」按钮文案若随 WP-C 微调，请同步本剧本。",
+  "url": "{{baseUrl}}/",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open-empty-workbench", "action": "goto", "url": "{{baseUrl}}/" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "type-requirement", "action": "fill", "target": "例如：根据新品卖点生成小红书种草文案和 3 张封面配图…", "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" },
+    { "name": "submit-build", "action": "click", "target": "生成工作流" },
+    { "name": "drafting-visible", "action": "wait", "ms": 1600 },
+    { "name": "topbar-building-badge", "action": "assert", "expect": { "text": "新建工作流 · 生成中" } },
+    { "name": "requirement-summary", "action": "assert", "expect": { "text": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" } },
+    { "name": "leave-hint", "action": "assert", "expect": { "text": "离开页面不中断" } },
+    { "name": "ability-loaded", "action": "assert", "expect": { "text": "已读取可用能力" } },
+    { "name": "drafting-step", "action": "assert", "expect": { "text": "AI 正在构思并起草工作流" } },
+    { "name": "thinking-summary", "action": "assert", "expect": { "text": "AI 思考摘要" } },
+    { "name": "stop-button", "action": "assert", "expect": { "text": "停止生成" } },
+    { "name": "probe-overlap-light-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "await-completion", "action": "wait", "ms": 4000 },
+    { "name": "completion-toast", "action": "assert", "expect": { "text": "工作流已生成并就绪" } },
+    { "name": "first-pass", "action": "assert", "expect": { "text": "首次校验通过" }, "screenshot": "viewport" },
+    { "name": "probe-overlap-light-1280-complete", "action": "assert", "probe": ["overlap"] },
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 600 },
+    { "name": "wide-ready-canvas", "action": "assert", "expect": { "text": "运行" } },
+    { "name": "probe-overlap-light-1440", "action": "assert", "probe": ["overlap"] }
+  ]
+}
