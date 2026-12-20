@@ -1,5 +1,5 @@
-import { chmod, cp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { chmod, chown, cp, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ArtifactEnvelope,
   ArtifactType,
@@ -7,10 +7,13 @@ import type {
   DispatchSkillJobResult,
   SandboxPort,
   SandboxResultStatus,
+  SkillProcessSummary,
   StoragePort,
   UsageReport,
 } from '@secondloop/core';
 import {
+  SKILL_SCRIPT_MAX_BYTES,
+  SKILL_VARIANT_MAX_BYTES,
   normalizeBlackboard,
   scrubKnownSecrets,
   scrubPatterns,
@@ -22,6 +25,7 @@ import {
 import type { SandboxLimits } from './config.js';
 import type { ContainerState, DockerEngine } from './docker.js';
 import { hmacSha256Hex } from './signing.js';
+import { scrubProcessSummary } from './process-summary-scrub.js';
 
 /**
  * OrbStack Docker sandbox.
@@ -54,6 +58,8 @@ export interface SandboxContainerOutput {
     durationMs?: number;
     estimatedCostUsdMicros?: number;
   };
+  /** The container harness's compact, desensitised step-level process summary (Issue #42). */
+  processSummary?: SkillProcessSummary;
 }
 
 export interface SandboxJobCallbackBody {
@@ -67,6 +73,12 @@ export interface SandboxJobCallbackBody {
   error?: string;
   /** The container's raw output; the receiver parses it for artifacts and diagnostics. */
   logs?: string;
+  /**
+   * The container's compact, desensitised step-level process summary (Issue #42). WP2
+   * forwards it from the container result and WP4 persists it on
+   * `sandbox_results.process_summary`; absent when the container emitted none.
+   */
+  processSummary?: SkillProcessSummary;
 }
 
 export const SANDBOX_SIGNATURE_HEADER = 'x-secondloop-signature';
@@ -471,6 +483,13 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       status === 'succeeded' ? await collectArtifacts(record, parsed, scrub) : [];
     const scrubbedError = failureMessage === undefined ? undefined : scrub(failureMessage);
     const scrubbedLogs = scrub(logs);
+    // Issue #42 P0-2: the process summary is a durable surface too; scrub it recursively
+    // against the run's known secrets (plus this job's decrypted secretParams) before it
+    // enters the callback body and `sandbox_results.process_summary`.
+    const scrubbedProcessSummary =
+      parsed.processSummary === undefined
+        ? undefined
+        : scrubProcessSummary(record.params.runId, parsed.processSummary, secretValues);
 
     const body: SandboxJobCallbackBody = {
       runId: record.params.runId,
@@ -485,6 +504,11 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       // Kept on failure too: without the container's own output a user debugging the node sees
       // only the harness's one-line summary, never the tool errors that led to it.
       logs: scrubbedLogs,
+      // Issue #42: the harness's compact process summary rides the callback so WP4 can
+      // aggregate it into `skill_run_insights` (recursively scrubbed above).
+      ...(scrubbedProcessSummary === undefined
+        ? {}
+        : { processSummary: scrubbedProcessSummary }),
     };
 
     // Issue #33 P0-1: write the *scrubbed* container log. The raw log can echo a controlled
@@ -668,16 +692,28 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             cpus: options.limits.cpus,
             pidsLimit: options.limits.pidsLimit,
             ...(options.network === undefined ? {} : { network: options.network }),
-            // Source equals target on every entry: the identical-path contract. The nested
-            // skill mount wins over the parent one by path depth, which is how the Skill stays
-            // read-only while the rest of the workspace is writable.
+            // The identical-path mount keeps the control plane and the harness on the same
+            // absolute paths; the nested skill mount wins over the parent one by path depth,
+            // which is how the Skill stays read-only while the rest of the workspace is
+            // writable.
             //
             // input/ is deliberately writable: the harness prefetches upstream artifacts into
             // input/upstream/<slot>/ before the Skill reads them, so a read-only input mount
             // makes every downstream node fail with EROFS during preparation.
+            //
+            // The `/workspace/{input,output,skill}` alias mounts make a companion script see
+            // the same view as the harness file tools. The image ships empty `/workspace/*`
+            // dirs, and SKILL.md tells scripts to write `/workspace/output`; without these
+            // mounts a script writes to the image's empty dir and `collectOutput` misses the
+            // manifest under the real workdir. The aliases bind to the same physical dirs as
+            // `<workspaceDir>/{input,output,skill}`, and `/workspace/skill` stays read-only
+            // because it is a separate `ro` bind (a nested mount, not the parent `/workspace`).
             mounts: [
               { source: workspaceDir, target: workspaceDir },
               { source: join(workspaceDir, 'skill'), target: join(workspaceDir, 'skill'), readOnly: true },
+              { source: join(workspaceDir, 'input'), target: '/workspace/input' },
+              { source: join(workspaceDir, 'output'), target: '/workspace/output' },
+              { source: join(workspaceDir, 'skill'), target: '/workspace/skill', readOnly: true },
             ],
           },
         );
@@ -872,6 +908,99 @@ async function postCallback(
   throw lastError;
 }
 
+/** Container user uid; script files/dirs are opened up the same way as the secret channel. */
+const VARIANT_SCRIPT_UID = 10001;
+/** Host process usually cannot chown to another uid without root; permissions still carry access. */
+async function chownToContainerUser(target: string): Promise<void> {
+  await chown(target, VARIANT_SCRIPT_UID, VARIANT_SCRIPT_UID).catch(() => {});
+}
+
+/** Resolve one variant script path strictly inside `<workspaceDir>/skill/scripts`. */
+function variantScriptTarget(scriptsRoot: string, relPath: string): string {
+  if (relPath === '' || relPath.includes('\0') || isAbsolute(relPath)) {
+    throw new Error(`invalid skill script path: ${JSON.stringify(relPath)}`);
+  }
+  const segments = relPath.split(/[\\/]/u);
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`skill script path escapes scripts directory: ${JSON.stringify(relPath)}`);
+  }
+  const target = resolve(scriptsRoot, relPath);
+  if (!isWithinRoot(scriptsRoot, target)) {
+    throw new Error(`skill script path escapes scripts directory: ${JSON.stringify(relPath)}`);
+  }
+  return target;
+}
+
+/**
+ * Materialise a draft-private variant's companion scripts into `skill/scripts/<relPath>`
+ * (Issue #42), host-side before the read-only skill mount exists.
+ *
+ * Directories are 0755, `.sh` files 0755 and everything else 0644 so the container's uid
+ * 10001 can read (and execute shell scripts) while the host owns the files. Paths must stay
+ * strictly inside `skill/scripts`, and the package obeys the shared per-file and whole-variant
+ * byte budgets.
+ */
+async function writeVariantScripts(
+  skillDir: string,
+  scripts: Record<string, string> | undefined,
+  skillMarkdown: string,
+): Promise<void> {
+  if (scripts === undefined) return;
+  const entries = Object.entries(scripts);
+  if (entries.length === 0) return;
+
+  let totalBytes = Buffer.byteLength(skillMarkdown, 'utf8');
+  for (const [relPath, source] of entries) {
+    const bytes = Buffer.byteLength(source, 'utf8');
+    if (bytes > SKILL_SCRIPT_MAX_BYTES) {
+      throw new Error(
+        `skill script ${JSON.stringify(relPath)} exceeds ${String(SKILL_SCRIPT_MAX_BYTES)} bytes`,
+      );
+    }
+    totalBytes += bytes;
+  }
+  if (totalBytes > SKILL_VARIANT_MAX_BYTES) {
+    throw new Error(`skill variant package exceeds ${String(SKILL_VARIANT_MAX_BYTES)} bytes`);
+  }
+
+  const scriptsRoot = join(skillDir, 'scripts');
+  await mkdir(scriptsRoot, { recursive: true });
+  await chmod(scriptsRoot, 0o755).catch(() => {});
+  await chownToContainerUser(scriptsRoot);
+  const realRoot = await realpath(scriptsRoot);
+
+  for (const [relPath, source] of entries) {
+    const target = variantScriptTarget(scriptsRoot, relPath);
+    const parentDir = resolve(target, '..');
+    const relDir = relative(scriptsRoot, parentDir);
+    let current = scriptsRoot;
+    if (relDir !== '') {
+      for (const segment of relDir.split(sep)) {
+        current = join(current, segment);
+        await mkdir(current, { recursive: true });
+        await chmod(current, 0o755).catch(() => {});
+        await chownToContainerUser(current);
+      }
+    }
+    const realParent = await realpath(parentDir);
+    if (realParent !== realRoot && !isWithinRoot(realRoot, realParent)) {
+      throw new Error(`skill script path escapes scripts directory: ${JSON.stringify(relPath)}`);
+    }
+    const finalTarget = join(realParent, basename(target));
+    if (!isWithinRoot(realRoot, finalTarget)) {
+      throw new Error(`skill script path escapes scripts directory: ${JSON.stringify(relPath)}`);
+    }
+    const existing = await lstat(finalTarget).catch(() => null);
+    if (existing !== null && existing.isSymbolicLink()) {
+      throw new Error(`skill script path is a symlink: ${JSON.stringify(relPath)}`);
+    }
+    await writeFile(finalTarget, source, 'utf8');
+    const executable = relPath.toLowerCase().endsWith('.sh');
+    await chmod(finalTarget, executable ? 0o755 : 0o644).catch(() => {});
+    await chownToContainerUser(finalTarget);
+  }
+}
+
 async function prepareWorkspace(
   workspaceDir: string,
   params: DispatchSkillJobParams,
@@ -915,6 +1044,7 @@ async function prepareWorkspace(
     // progressive-disclosure contract; copy them too or a variant cannot read its own
     // on-demand references.
     await copySkillReferences(params.skillUri, skillDir, options.skillsRoot);
+    await writeVariantScripts(skillDir, params.scripts, params.skillMarkdown);
     await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');

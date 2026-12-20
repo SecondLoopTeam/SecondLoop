@@ -11,6 +11,7 @@ import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
+import { createSkillEvolveFunction } from './skill-evolve-function.js';
 
 /**
  * The self-hosted control plane: one Node process serving the workbench, the API, the
@@ -108,7 +109,7 @@ async function main(): Promise<void> {
     '/inngest',
     inngestServe({
       client: deps.inngest,
-      functions: [runFunction],
+      functions: [runFunction, createSkillEvolveFunction(deps)],
       serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
     }),
   );

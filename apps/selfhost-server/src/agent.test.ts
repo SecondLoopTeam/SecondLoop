@@ -220,7 +220,6 @@ describe('proposeMutations prompt — real account connections', () => {
     expect(prompt).toContain('config.objective');
     expect(prompt).not.toContain('Target URL 可选');
     expect(prompt).toContain('browser-agent');
-    expect(prompt).toContain('web-researcher');
     expect(prompt).not.toContain('命中上述某个站点');
     // …and the browser-capable skill is flagged in the palette.
     expect(prompt).toMatch(/douyin-crawl.*browser/iu);
@@ -292,9 +291,9 @@ const DOUYIN_PROFILE = {
   updatedAt: '2026-01-01T00:00:00Z',
 } as const;
 
-const WEB_RESEARCHER: SkillSummary = {
-  uri: 'skill://web-researcher',
-  name: 'web-researcher',
+const BROWSER_SKILL: SkillSummary = {
+  uri: 'skill://browser-agent',
+  name: 'browser-agent',
   description: '浏览器调研',
   allowedTools: ['browser_goto', 'browser_snapshot', 'browser_extract'],
   executionTier: 'agentic',
@@ -317,7 +316,7 @@ const REAL_FAILURE_REPLY = {
         label: '抓取抖音主页视频点赞',
         kind: 'skill',
         executionTier: 'agentic',
-        skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+        skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
         inputs: [],
         outputs: [
           {
@@ -369,7 +368,7 @@ const CORRECTED_REPLY = {
         label: '登录抖音并抓取',
         kind: 'skill',
         executionTier: 'agentic',
-        skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+        skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
         inputs: [
           { slot: 'target', label: '抓取需求', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
         ],
@@ -500,7 +499,7 @@ function proposeDouyin(replies: unknown[]) {
         config: { actorId: 'operator' } as never,
         graph: EMPTY_GRAPH,
         blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
-        skills: [WEB_RESEARCHER],
+        skills: [BROWSER_SKILL],
         scope: { kind: 'graph' },
         instruction: DOUYIN_INSTRUCTION,
         browserProfiles: [DOUYIN_PROFILE] as never,
@@ -526,7 +525,7 @@ function runBuildDouyin(replies: unknown[]) {
         config: { actorId: 'operator' } as never,
         graph: EMPTY_GRAPH,
         blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
-        skills: [WEB_RESEARCHER],
+        skills: [BROWSER_SKILL],
         instruction: DOUYIN_INSTRUCTION,
         browserProfiles: [DOUYIN_PROFILE] as never,
         onRoundStarted: (round) => {
@@ -741,7 +740,7 @@ describe('runBuildAgent — continue context (P2-3)', () => {
       config: { actorId: 'operator' } as never,
       graph: EMPTY_GRAPH,
       blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
-      skills: [WEB_RESEARCHER],
+      skills: [BROWSER_SKILL],
       instruction: '继续修复',
       previousDraftSummary: 'Nodes:\n- step douyin-scraper (抓取)',
     });

@@ -11,6 +11,7 @@ import type {
   SandboxResultStatus,
   UsageReport,
 } from '../contracts/graph.js';
+import type { SkillProcessSummary } from '../contracts/skill-evolution.js';
 import type { BrowserProfileStorePort, BrowserProviderPort } from './browser.js';
 import type { BuildEventPort, BuildJobPort } from './build-job.js';
 
@@ -50,6 +51,12 @@ export interface SendSandboxResultParams {
   artifacts?: ArtifactEnvelope[];
   usage?: UsageReport;
   error?: string;
+  /**
+   * The container's compact step-level process summary (Issue #42), passed through the
+   * callback chain so WP4 can persist it on `sandbox_results.process_summary` and aggregate
+   * it into `skill_run_insights`. Absent for callbacks that carry no summary.
+   */
+  processSummary?: SkillProcessSummary;
 }
 
 export interface DurableRunnerPort {
@@ -80,6 +87,16 @@ export interface DispatchSkillJobParams {
    * to the public skill directory.
    */
   skillMarkdown?: string;
+  /**
+   * Companion `scripts/` files of the draft-private variant (Issue #42), keyed by file name.
+   *
+   * The authoritative whole set — never overlaid on the public skill's base directory.
+   * WP2 materialises them into the sandbox's `skill/scripts/` directory; when the map is
+   * non-empty the runtime also auto-grants `run_skill_script` (`SKILL_EVOLVE_TOOL_NAME`)
+   * regardless of the skill's `allowedTools`. Absent for public skills and old drafts so an
+   * unchanged dispatch stays byte-for-byte identical.
+   */
+  scripts?: Record<string, string>;
   /**
    * Upstream artifacts keyed by input slot. The workspace contract is
    * `/workspace/input/upstream/<slot>/`, so the slot — not the artifact id — is what names

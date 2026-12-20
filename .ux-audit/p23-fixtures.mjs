@@ -216,7 +216,7 @@ function browserFlowGraph(graphId, prefix, stepLabel, sourceUrl, outLabel = '抓
     skillStep(
       stepId,
       stepLabel,
-      'web-researcher',
+      'browser-agent',
       [port('target', '任务对象', 'markdown', 'single')],
       [port('report', outLabel, outType, 'single')],
       { objective: `打开 ${sourceUrl} 并按任务说明抓取网页内容` },

@@ -10,6 +10,7 @@ import type {
   LightTransformOp,
   RerunScope,
   RunView,
+  SkillEvolutionNodeState,
   SkillSummary,
   SourceAttachment,
   StepNode,
@@ -37,6 +38,7 @@ import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
+import { SkillEvolutionPanel } from './SkillEvolutionPanel.js';
 import {
   ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
   isTopEscapeScope,
@@ -94,6 +96,8 @@ export interface NodeDetailDrawerProps {
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
   previewErrors: Readonly<Record<string, string>>;
   initialTab?: DrawerTab;
+  /** Bumped by the shell to re-request `initialTab` even when the tab value is unchanged. */
+  initialTabNonce?: number;
   /** A single-node agent turn is in flight. */
   busy?: boolean;
   /** 该节点是否存在不可变 AI 原稿（用于守护「恢复 AI 原稿」入口）。 */
@@ -126,6 +130,14 @@ export interface NodeDetailDrawerProps {
   onLoadPreview(nodeId: string): void;
   onReplaceArtifact(nodeId: string, file: File): void;
   onRestoreArtifact(nodeId: string): void;
+  /** Per-node Skill evolution state for the open draft (Issue #42). */
+  evolutionState?: SkillEvolutionNodeState;
+  /** Accept a pending evolution suggestion; the shell refreshes canvas + evolution state. */
+  onAcceptEvolution?(proposalId: string): Promise<void> | void;
+  /** Ignore a pending evolution suggestion. */
+  onRejectEvolution?(proposalId: string): Promise<void> | void;
+  /** One-click restore of this node's applied evolution variant (single-node, no global undo). */
+  onRestoreEvolution?(nodeId: string): Promise<void> | void;
   onUploadSourceAsset(nodeId: string, files: File[]): Promise<void>;
   /**
    * Keys of the current blackboard's sensitive parameters. When a step's prompt/config
@@ -325,6 +337,11 @@ function stepIcon(node: StepNode) {
 function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
   const { node, graph, run, runtimes, streams, skills } = props;
   const [tab, setTab] = useState<DrawerTab>(props.initialTab ?? 'overview');
+  // A card's "查看改动对比" / "查看过程" can request a tab on a drawer already open for this
+  // node; without following the request, a new `initialTab` would only apply on remount.
+  useEffect(() => {
+    if (props.initialTab !== undefined) setTab(props.initialTab);
+  }, [props.node.id, props.initialTab, props.initialTabNonce]);
 
   const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
   const stream = streams[node.id];
@@ -873,6 +890,14 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   const { node, onPropose, onApplyDirect, skills } = props;
   const variant = node.skillRef?.variant;
   const [body, setBody] = useState(variant?.skillMarkdown ?? '');
+  const [scripts, setScripts] = useState<Record<string, string>>(() => ({
+    ...(variant?.scripts ?? {}),
+  }));
+  const [selectedScript, setSelectedScript] = useState<string | null>(
+    () => Object.keys(variant?.scripts ?? {}).sort()[0] ?? null,
+  );
+  const [newScriptName, setNewScriptName] = useState('');
+  const [scriptError, setScriptError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const skillId = node.skillRef?.skillId;
@@ -898,6 +923,104 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
       active = false;
     };
   }, [variant, skillId]);
+
+  // Follow external variant rewrites (accept, restore, undo/redo) without resetting an
+  // in-progress local edit: the signature only changes when the applied package changes.
+  useEffect(() => {
+    if (variant !== undefined) setBody(variant.skillMarkdown);
+  }, [node.id, variant?.skillMarkdown]);
+
+  const variantScriptsKey =
+    variant?.scripts === undefined
+      ? ''
+      : JSON.stringify(Object.entries(variant.scripts).sort(([a], [b]) => a.localeCompare(b)));
+  useEffect(() => {
+    const next = { ...(variant?.scripts ?? {}) };
+    setScripts(next);
+    setSelectedScript((current) =>
+      current !== null && Object.hasOwn(next, current)
+        ? current
+        : (Object.keys(next).sort()[0] ?? null),
+    );
+    setScriptError(null);
+  }, [node.id, variantScriptsKey]);
+
+  const scriptNames = Object.keys(scripts).sort();
+
+  const addScript = (): void => {
+    const name = newScriptName.trim();
+    if (name === '') {
+      setScriptError('请输入脚本文件名');
+      return;
+    }
+    if (Object.hasOwn(scripts, name)) {
+      setScriptError('已有同名脚本，已在列表中选中');
+      setSelectedScript(name);
+      return;
+    }
+    setScripts((current) => ({ ...current, [name]: '' }));
+    setSelectedScript(name);
+    setNewScriptName('');
+    setScriptError(null);
+  };
+
+  const removeScript = (name: string): void => {
+    const remaining = Object.keys(scripts).filter((item) => item !== name).sort();
+    setScripts((current) => {
+      const next = { ...current };
+      delete next[name];
+      return next;
+    });
+    setSelectedScript((current) =>
+      current === name ? (remaining[0] ?? null) : current,
+    );
+    setScriptError(null);
+  };
+
+  /**
+   * Save the body and the authoritative whole script set together.
+   *
+   * An existing variant goes through `updateStep` with the FULL variant object: dropping
+   * `baseSkillId`/`baseSkillVersion`/`variantId`/`inputs`/`outputs` would corrupt its
+   * identity, and omitting `scripts` would clear companion files the operator did not touch.
+   * A public-skill step forks a private variant carrying the same complete package.
+   */
+  const saveVariant = (): void => {
+    if (variant !== undefined) {
+      onPropose(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: node.id,
+            patch: {
+              variant: {
+                baseSkillId: variant.baseSkillId,
+                baseSkillVersion: variant.baseSkillVersion,
+                variantId: variant.variantId,
+                skillMarkdown: body,
+                scripts: { ...scripts },
+                inputs: variant.inputs,
+                outputs: variant.outputs,
+              },
+            },
+          },
+        ],
+        '保存为本图定制指令',
+      );
+      return;
+    }
+    onPropose(
+      [
+        {
+          kind: 'forkSkillVariant',
+          nodeId: node.id,
+          skillMarkdown: body,
+          scripts: { ...scripts },
+        },
+      ],
+      '保存为本图定制指令',
+    );
+  };
 
   const fields = configFields(node, props.skill?.configSchema ?? []);
   const initialDrafts = (): Record<string, string> => {
@@ -950,9 +1073,17 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
 
   return (
     <div className="space-y-space-lg">
+      <SkillEvolutionPanel
+        nodeId={node.id}
+        state={props.evolutionState}
+        currentVariant={variant ?? { skillMarkdown: body, scripts }}
+        onAccept={props.onAcceptEvolution}
+        onReject={props.onRejectEvolution}
+        onRestore={props.onRestoreEvolution}
+      />
       <section className="space-y-1.5">
         <div className="flex items-center justify-between">
-          <label className="block font-label-md text-label-md text-text-primary">步骤指令</label>
+          <label className="block font-label-md text-label-md text-text-primary">步骤指令（Skill 规范）</label>
           <span className="font-label-sm text-label-sm text-text-muted">
             {variant !== undefined ? '本图定制指令' : '公共技能原文'}
           </span>
@@ -967,6 +1098,8 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
         )}
         <textarea
           rows={6}
+          data-skill-markdown-editor="true"
+          aria-label="Skill 规范正文"
           value={body}
           onChange={(event) => setBody(event.target.value)}
           placeholder="这一步的指令 / 提示词…"
@@ -976,16 +1109,111 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           texts={[body, JSON.stringify(node.config)]}
           secretKeys={props.secretParamKeys ?? []}
         />
+
+        <div
+          data-skill-scripts="true"
+          className="space-y-1.5 border-t border-border/60 pt-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <label className="block font-label-md text-label-md text-text-primary">
+              随附脚本
+            </label>
+            <span className="font-label-sm text-label-sm text-text-muted">
+              {scriptNames.length === 0 ? '无脚本' : `${String(scriptNames.length)} 个文件`}
+            </span>
+          </div>
+          <p className="font-body-sm text-body-sm leading-snug text-text-muted">
+            随本图定制指令一起保存；可新增、修改或删除脚本文件。
+          </p>
+          {scriptNames.length === 0 ? (
+            <p data-skill-scripts-empty="true" className="font-body-sm text-body-sm text-text-muted">
+              暂无脚本文件
+            </p>
+          ) : (
+            <ul className="space-y-1">
+              {scriptNames.map((name) => (
+                <li key={name} className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={selectedScript === name}
+                    data-script-file={name}
+                    onClick={() => setSelectedScript(name)}
+                    className={`flex h-7 min-w-0 flex-1 items-center rounded-lg border px-2 text-left font-mono-sm text-mono-sm ${
+                      selectedScript === name
+                        ? 'border-accent bg-accent-soft/60 text-accent-ink'
+                        : 'border-border bg-surface-raised text-text-primary hover:bg-surface-sunken'
+                    }`}
+                  >
+                    <span className="truncate">{name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除脚本 ${name}`}
+                    data-script-delete={name}
+                    onClick={() => removeScript(name)}
+                    className="flex h-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft/50"
+                  >
+                    删除
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              aria-label="新脚本文件名"
+              value={newScriptName}
+              onChange={(event) => setNewScriptName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  addScript();
+                }
+              }}
+              placeholder="新脚本文件名，如 normalize-likes.mjs"
+              className={`${INPUT_CLASS} min-w-0 flex-1`}
+            />
+            <button
+              type="button"
+              data-script-add="true"
+              onClick={addScript}
+              className={SECONDARY_BTN}
+            >
+              新增脚本
+            </button>
+          </div>
+          {scriptError === null ? null : (
+            <p role="alert" className="font-label-sm text-label-sm text-danger-ink">
+              {scriptError}
+            </p>
+          )}
+          {selectedScript === null ? null : (
+            <div className="space-y-1" data-script-editor={selectedScript}>
+              <label className="block font-label-sm text-label-sm text-text-secondary">
+                脚本正文：{selectedScript}
+              </label>
+              <textarea
+                rows={8}
+                aria-label={`脚本正文 ${selectedScript}`}
+                value={scripts[selectedScript] ?? ''}
+                onChange={(event) =>
+                  setScripts((current) => ({
+                    ...current,
+                    [selectedScript]: event.target.value,
+                  }))
+                }
+                placeholder="脚本内容…"
+                className={`${TEXTAREA_CLASS} font-mono-sm text-mono-sm`}
+              />
+            </div>
+          )}
+        </div>
+
         <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
             className={PRIMARY_BTN}
-            onClick={() =>
-              onPropose(
-                [{ kind: 'forkSkillVariant', nodeId: node.id, skillMarkdown: body }],
-                '保存为本图定制指令',
-              )
-            }
+            onClick={saveVariant}
           >
             保存为本图定制指令
           </button>

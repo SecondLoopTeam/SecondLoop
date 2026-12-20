@@ -20,7 +20,7 @@ function graph(): GraphIR {
         label: '研究',
         kind: 'skill',
         executionTier: 'agentic',
-        skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0' },
+        skillRef: { skillId: 'browser-agent', skillVersion: '0.1.0' },
         config: {},
         inputs: [],
         outputs: [],

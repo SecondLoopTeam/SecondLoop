@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { starterGraph } from './starter-graph.js';
+import { isStepNode, validateGraph } from '@secondloop/core';
+import { STARTER_POSITIONS, starterGraph } from './starter-graph.js';
 
 describe('starterGraph defaults (Issue #30)', () => {
   it('seeds every step without artificial step or wall-clock limits', () => {
@@ -13,5 +14,19 @@ describe('starterGraph defaults (Issue #30)', () => {
       expect('timeoutSec' in (step.budget ?? {})).toBe(false);
       expect('maxTotalTokens' in (step.budget ?? {})).toBe(false);
     }
+  });
+});
+
+describe('starterGraph placeholder (Issue #42)', () => {
+  it('is a valid, skill-free first draft that needs no skill package or model call', () => {
+    const graph = starterGraph();
+
+    expect(validateGraph(graph)).toEqual([]);
+    // The built-in content skills are gone; the starter must not point at a package that no
+    // longer exists, so its one step is a deterministic light transform instead.
+    const steps = graph.nodes.filter(isStepNode);
+    expect(steps.length).toBeGreaterThan(0);
+    for (const step of steps) expect(step.kind).toBe('light');
+    expect(Object.keys(STARTER_POSITIONS).sort()).toEqual(graph.nodes.map((node) => node.id).sort());
   });
 });

@@ -1,14 +1,22 @@
 import type {
+  AcceptSkillEvolutionProposalRequest,
+  AcceptSkillEvolutionProposalResponse,
   AgentMutateResponse,
   AgentScope,
   ArtifactPreviewResponse,
   BlackboardSnapshot,
   BlackboardSnapshotV2,
   BrowserProfileSummary,
+  GetSkillEvolutionStateResponse,
+  GraphIR,
   GraphMutation,
   MutateWorkbenchResponse,
+  RejectSkillEvolutionProposalResponse,
+  RestoreSkillEvolutionRequest,
+  RestoreSkillEvolutionResponse,
   SecretRef,
   SkillSummary,
+  StepNode,
   UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
@@ -16,6 +24,7 @@ import type { MediaKind } from '@secondloop/core';
 import {
   MEDIA_MIME_TYPES,
   MutationError,
+  SKILL_EVOLUTION_ROUTES,
   applyMutations,
   canRun,
   mergeSharedSettings,
@@ -23,7 +32,20 @@ import {
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
+import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
+import {
+  ProposalNotFound,
+  ProposalNotPending,
+  bindSkillEvolutionDeps,
+  buildSkillVariantOverride,
+  computeSkillEvolutionState,
+  latestAppliedSkillEvolutionProposal,
+  loadSkillEvolutionNodeState,
+  loadSkillEvolutionProposal,
+  setSkillEvolutionProposalStatus,
+  toSkillEvolutionProposalView,
+} from './skill-evolve-guard.js';
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
 import { listSkills } from './skills.js';
@@ -587,4 +609,324 @@ export function validateBlackboardForStore(raw: unknown): BlackboardStoreValidat
   if (shapeError !== null) return { ok: false, error: shapeError };
 
   return { ok: true, blackboard: normalizeBlackboard(raw) };
+}
+
+// ---------------------------------------------------------------------------
+// Issue #42 WP6: Skill evolution routes (state / accept / reject / restore)
+// ---------------------------------------------------------------------------
+
+function requireEvolutionStepNode(graph: GraphIR, nodeId: string): StepNode {
+  const found = graph.nodes.find((node) => node.id === nodeId);
+  if (found === undefined || found.nodeType !== 'step') {
+    throw new Error(`step node "${nodeId}" does not exist in graph "${graph.graphId}"`);
+  }
+  if (found.skillRef === undefined) {
+    throw new Error(`step node "${nodeId}" has no skill binding`);
+  }
+  return found;
+}
+
+/**
+ * Accept one pending proposal: apply its `proposedVariant` to that single node through the
+ * ordinary mutation path (CAS + undo) and mark the proposal `applied`.
+ *
+ * Explicit adoption works even when the draft has moved past the proposal's own
+ * `baseRevision` (that revision is the auto-apply baseline, not the explicit-accept
+ * baseline): a pending suggestion staged after a concurrent edit must stay adoptable. Only a
+ * stale `baseRevision` supplied by the caller, or a CAS loss while saving, answers 409.
+ */
+export async function acceptSkillEvolutionProposal(
+  deps: Dependencies,
+  proposalId: string,
+  body: AcceptSkillEvolutionProposalRequest,
+): Promise<AcceptSkillEvolutionProposalResponse> {
+  if (
+    body.baseRevision !== undefined &&
+    (typeof body.baseRevision !== 'number' || !Number.isInteger(body.baseRevision))
+  ) {
+    throw new Error('baseRevision 必须是整数');
+  }
+  const workspaceId = deps.config.workspaceId;
+  const row = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
+  if (row === null) throw new ProposalNotFound();
+  if (row.status !== 'pending') throw new ProposalNotPending(row.status);
+
+  const draft = await deps.workbench.load(workspaceId, row.graphId);
+  if (draft === null) throw new DraftMissing();
+  if (body.baseRevision !== undefined && body.baseRevision !== draft.revision) {
+    throw new RevisionConflict(draft.revision);
+  }
+
+  const node = requireEvolutionStepNode(draft.graph, row.nodeId);
+  // Capture the node's actual package *before* overwriting it: when a pending proposal is
+  // accepted after the operator hand-edited the node, "恢复上一版" must return to that hand
+  // edit rather than the stale snapshot the proposal was originally computed against.
+  const currentVariant = node.skillRef?.variant;
+  const currentPackage = {
+    skillMarkdown: currentVariant?.skillMarkdown ?? '',
+    scripts: { ...(currentVariant?.scripts ?? {}) },
+  };
+  const preChangeRevision = draft.revision;
+  const mutation: GraphMutation = {
+    kind: 'updateStep',
+    nodeId: row.nodeId,
+    patch: {
+      variant: buildSkillVariantOverride(node, row.proposedVariant),
+    },
+  };
+  const applied = await mutateDraft(deps, {
+    graphId: row.graphId,
+    baseRevision: draft.revision,
+    mutations: [mutation],
+    label: 'skill evolution accept',
+  });
+  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  const updatedRow = await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'applied', {
+    expectedStatus: 'pending',
+    previousVariant: currentPackage,
+    preChangeRevision,
+  });
+  if (updatedRow === null) {
+    const latest = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
+    throw new ProposalNotPending(latest?.status ?? 'applied');
+  }
+  const nodeState = await loadSkillEvolutionNodeState(
+    deps,
+    workspaceId,
+    row.graphId,
+    row.nodeId,
+  );
+  return {
+    revision: applied.revision,
+    graph: applied.graph,
+    blackboard: applied.blackboard,
+    diff: applied.diff,
+    canUndo: applied.canUndo,
+    canRedo: applied.canRedo,
+    proposal: toSkillEvolutionProposalView(updatedRow),
+    node: nodeState,
+  };
+}
+
+/** Reject one pending proposal without touching the draft. */
+export async function rejectSkillEvolutionProposal(
+  deps: Dependencies,
+  proposalId: string,
+): Promise<RejectSkillEvolutionProposalResponse> {
+  const workspaceId = deps.config.workspaceId;
+  const row = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
+  if (row === null) throw new ProposalNotFound();
+  if (row.status !== 'pending') throw new ProposalNotPending(row.status);
+  const updatedRow =
+    (await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'rejected')) ?? {
+      ...row,
+      status: 'rejected' as const,
+    };
+  const node = await loadSkillEvolutionNodeState(deps, workspaceId, row.graphId, row.nodeId);
+  return {
+    proposal: toSkillEvolutionProposalView(updatedRow),
+    node,
+  };
+}
+
+/**
+ * Restore the node's most recent applied proposal's `previousVariant`.
+ *
+ * This is a single-node `updateStep` whole-object replacement through `mutateDraft` + undo,
+ * never the global draft undo: other nodes edited after the evolution stay exactly as they
+ * are. The restored proposal is marked `rejected` because it is no longer in effect.
+ */
+export async function restoreSkillEvolution(
+  deps: Dependencies,
+  request: RestoreSkillEvolutionRequest,
+): Promise<RestoreSkillEvolutionResponse> {
+  if (typeof request.graphId !== 'string' || request.graphId === '') {
+    throw new Error('graphId 必填');
+  }
+  if (typeof request.nodeId !== 'string' || request.nodeId === '') {
+    throw new Error('nodeId 必填');
+  }
+  if (
+    request.baseRevision !== undefined &&
+    (typeof request.baseRevision !== 'number' || !Number.isInteger(request.baseRevision))
+  ) {
+    throw new Error('baseRevision 必须是整数');
+  }
+  const workspaceId = deps.config.workspaceId;
+  const draft = await deps.workbench.load(workspaceId, request.graphId);
+  if (draft === null) throw new DraftMissing();
+  if (request.baseRevision !== undefined && request.baseRevision !== draft.revision) {
+    throw new RevisionConflict(draft.revision);
+  }
+  const appliedRow = await latestAppliedSkillEvolutionProposal(
+    deps,
+    workspaceId,
+    request.graphId,
+    request.nodeId,
+  );
+  if (appliedRow === null) throw new ProposalNotFound();
+
+  const node = requireEvolutionStepNode(draft.graph, request.nodeId);
+  const mutation: GraphMutation = {
+    kind: 'updateStep',
+    nodeId: request.nodeId,
+    patch: {
+      variant: buildSkillVariantOverride(node, appliedRow.previousVariant),
+    },
+  };
+  const applied = await mutateDraft(deps, {
+    graphId: request.graphId,
+    baseRevision: draft.revision,
+    mutations: [mutation],
+    label: 'skill evolution restore',
+  });
+  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  await setSkillEvolutionProposalStatus(deps, workspaceId, appliedRow.id, 'rejected');
+  const nodeState = await loadSkillEvolutionNodeState(
+    deps,
+    workspaceId,
+    request.graphId,
+    request.nodeId,
+  );
+  return {
+    revision: applied.revision,
+    graph: applied.graph,
+    blackboard: applied.blackboard,
+    diff: applied.diff,
+    canUndo: applied.canUndo,
+    canRedo: applied.canRedo,
+    node: nodeState,
+  };
+}
+
+/**
+ * Register the four locked evolution routes on the workbench API.
+ *
+ * Kept as its own `register*` function like the other domain modules; the caller mounts it
+ * with a single `registerSkillEvolutionRoutes(api, deps)` line. Registering also binds the
+ * server deps for the two-argument `applyOrStageSkillEvolution` contract.
+ */
+export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): void {
+  bindSkillEvolutionDeps(deps);
+
+  const requireIdentity = async (context: {
+    req: { raw: Request };
+    json: (body: unknown, status?: 400 | 401 | 403 | 404 | 409 | 500) => Response;
+  }) => {
+    const identity = await deps.auth.verifyRequest(context.req.raw);
+    if (identity === null) {
+      return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
+    }
+    return { identity, response: null };
+  };
+
+  const errorResponse = (
+    c: {
+      json: (body: unknown, status?: 400 | 401 | 403 | 404 | 409 | 500) => Response;
+    },
+    error: unknown,
+  ): Response => {
+    if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
+    if (error instanceof ProposalNotFound) {
+      return c.json({ error: 'proposal_not_found' }, 404);
+    }
+    if (error instanceof ProposalNotPending) {
+      return c.json({ error: 'proposal_not_pending', status: error.status }, 409);
+    }
+    if (error instanceof RevisionConflict) {
+      return c.json({ error: error.reason, revision: error.revision }, 409);
+    }
+    return c.json(
+      { error: error instanceof Error ? error.message : String(error) },
+      400,
+    );
+  };
+
+  api.get(SKILL_EVOLUTION_ROUTES.state, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const resolvedGraphId = await resolveGraphId(deps, c.req.query('graphId'));
+    if (resolvedGraphId === null) return c.json({ error: 'no draft' }, 404);
+    try {
+      const draft = await loadDraft(deps, resolvedGraphId);
+      const state: GetSkillEvolutionStateResponse = await computeSkillEvolutionState(
+        deps,
+        deps.config.workspaceId,
+        resolvedGraphId,
+        draft.graph,
+      );
+      return c.json(state);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.accept, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const proposalId = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as AcceptSkillEvolutionProposalRequest;
+    if (
+      body !== null &&
+      typeof body === 'object' &&
+      body.baseRevision !== undefined &&
+      (typeof body.baseRevision !== 'number' || !Number.isInteger(body.baseRevision))
+    ) {
+      return c.json({ error: 'baseRevision 必须是整数' }, 400);
+    }
+    try {
+      const result = await acceptSkillEvolutionProposal(
+        deps,
+        proposalId,
+        body !== null && typeof body === 'object' ? body : {},
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.reject, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const proposalId = c.req.param('id');
+    try {
+      return c.json(await rejectSkillEvolutionProposal(deps, proposalId));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.restore, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const raw = await c.req.json().catch(() => null);
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return c.json({ error: '请求体必须是 JSON 对象' }, 400);
+    }
+    const body = raw as Partial<RestoreSkillEvolutionRequest>;
+    if (typeof body.graphId !== 'string' || body.graphId === '' || typeof body.nodeId !== 'string' || body.nodeId === '') {
+      return c.json({ error: 'graphId 和 nodeId 必填' }, 400);
+    }
+    if (
+      body.baseRevision !== undefined &&
+      (typeof body.baseRevision !== 'number' || !Number.isInteger(body.baseRevision))
+    ) {
+      return c.json({ error: 'baseRevision 必须是整数' }, 400);
+    }
+    try {
+      const result = await restoreSkillEvolution(deps, {
+        graphId: body.graphId,
+        nodeId: body.nodeId,
+        ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
+      });
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
 }

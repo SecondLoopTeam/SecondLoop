@@ -185,3 +185,93 @@ describe('SelfhostDurableRunner.sendSandboxResult secret scrubbing (Issue #33 WP
     expect(insertedValues[0]!['error']).toBe('timed out while rendering the cover');
   });
 });
+
+/**
+ * Issue #42: the container's compact process summary must land verbatim on
+ * `sandbox_results.process_summary`; callbacks without one store NULL rather than undefined.
+ */
+describe('SelfhostDurableRunner.sendSandboxResult processSummary (Issue #42)', () => {
+  it('persists processSummary on the sandbox_results row', async () => {
+    const { runner, insertedValues } = harness();
+    const processSummary = {
+      version: 1 as const,
+      steps: [
+        { kind: 'script' as const, name: 'collect.py', ok: true, inputShape: '{url:string}' },
+        { kind: 'tool' as const, name: 'read_file', ok: false, error: 'ENOENT' },
+      ],
+      retries: 1,
+      outputStructure: { items: 'string[]' },
+      repeatedMechanicalOpsHint: true,
+    };
+
+    await runner.sendSandboxResult({
+      runId: 'run-summary',
+      nodeId: 'node-a',
+      attempt: 1,
+      idempotencyKey: 'idem-summary',
+      status: 'succeeded',
+      processSummary,
+    });
+
+    expect(insertedValues[0]!['processSummary']).toEqual(processSummary);
+  });
+
+  it('scrubs registered secrets from processSummary before storing (P0-2)', async () => {
+    const { runner, insertedValues } = harness();
+    const runId = 'run-summary-secret';
+    const SECRET = 'vault-secret-value-42';
+    registerRunSecret(runId, SECRET);
+    try {
+      await runner.sendSandboxResult({
+        runId,
+        nodeId: 'node-a',
+        attempt: 1,
+        idempotencyKey: 'idem-summary-secret',
+        status: 'failed',
+        processSummary: {
+          version: 1,
+          steps: [
+            {
+              kind: 'tool',
+              name: 'read_file',
+              ok: false,
+              error: `failed with ${SECRET}`,
+              inputShape: '{token:string}',
+              resultShape: `value:${SECRET}`,
+            },
+          ],
+          outputStructure: {
+            nested: `echoed ${SECRET}`,
+            items: ['kept', SECRET],
+          },
+          repeatedMechanicalOpsHint: true,
+        },
+      });
+
+      const stored = insertedValues[0]!['processSummary'] as {
+        steps: { error?: string; inputShape?: string; resultShape?: string }[];
+        outputStructure: unknown;
+      };
+      expect(JSON.stringify(stored)).not.toContain(SECRET);
+      expect(stored.steps[0]?.error).toContain('***');
+      expect(stored.steps[0]?.resultShape).not.toContain(SECRET);
+      // Shape strings are structural and must not be corrupted by credential patterns.
+      expect(stored.steps[0]?.inputShape).toBe('{token:string}');
+      expect(JSON.stringify(stored.outputStructure)).toContain('***');
+    } finally {
+      clearRunSecrets(runId);
+    }
+  });
+
+  it('stores null when the callback carried no processSummary', async () => {
+    const { runner, insertedValues } = harness();
+    await runner.sendSandboxResult({
+      runId: 'run-no-summary',
+      nodeId: 'node-a',
+      attempt: 1,
+      idempotencyKey: 'idem-no-summary',
+      status: 'succeeded',
+    });
+    expect(insertedValues[0]!['processSummary']).toBeNull();
+  });
+});

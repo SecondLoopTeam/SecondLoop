@@ -24,7 +24,7 @@
  * One deterministic graph per flow, plus one fixed browser session (`p20-douyin-test`):
  *
  *   p20-zero-gate  graph `p20-zero-gate` (draft only, no run)
- *                  douyin-user-id → fetch-douyin-likes (skill web-researcher, config
+ *                  douyin-user-id → fetch-douyin-likes (skill browser-agent, config
  *                  browserProfileKey=p20-douyin-test) → likes-report → summarize-likes → summary.
  *                  Running preflight yields only the soft suggestion 「网站会话需重新登录」.
  *
@@ -192,7 +192,7 @@ function douyinGraph(graphId) {
     skillStep(
       'fetch-douyin-likes',
       '打开抖音用户主页抓取最近20个视频点赞数',
-      'web-researcher',
+      'browser-agent',
       [port('user-id', '抖音用户ID', 'markdown', 'single')],
       [port('report', '视频点赞数报告', 'json', 'single')],
       {
@@ -240,7 +240,7 @@ function browserRunGraph(graphId, stepId, stepLabel, targetUrl, withProfileKey) 
     skillStep(
       stepId,
       stepLabel,
-      'web-researcher',
+      'browser-agent',
       [port('target', '任务对象', 'markdown', 'single')],
       [port('report', '抓取结果', 'json', 'single')],
       {

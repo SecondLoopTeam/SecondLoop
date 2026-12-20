@@ -11,7 +11,7 @@
  *   PORT=5000 node .ux-audit/mock-provider.mjs
  *
  * What it can and cannot stand in for:
- * - Chat completions: any *fast* step (for example `xhs-note-writer`) gets the canned note
+ * - Chat completions: any *fast* step (for example a light inline-prompt step) gets the canned note
  *   JSON below. Agentic image steps get the two tool rounds they ask for (render + manifest),
  *   and the streaming workflow agent gets inspect → propose → a closing sentence.
  * - Workflow generation: the one-shot `POST /workflows { seed: 'agent' }` prompt is

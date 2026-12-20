@@ -17,6 +17,7 @@ import {
   toApprovalEventData,
 } from './inngest.js';
 import { scrubRunText } from '../secret-registry.js';
+import { scrubProcessSummary } from '../process-summary-scrub.js';
 
 /**
  * `DurableRunnerPort` on top of self-hosted Inngest.
@@ -193,6 +194,12 @@ export function createSelfhostDurableRunner(
               ...artifact,
               summary: scrubRunText(runId, artifact.summary),
             }));
+      // Issue #42 P0-2: `sandbox_results` is durable, so the process summary must be scrubbed
+      // recursively here as well — never persist a plaintext echoed by a failed tool/script.
+      const processSummary =
+        params.processSummary === undefined || params.processSummary === null
+          ? null
+          : scrubProcessSummary(runId, params.processSummary);
 
       const inserted = await insertOnce(() =>
         db
@@ -206,6 +213,9 @@ export function createSelfhostDurableRunner(
             artifacts,
             usage: params.usage ?? null,
             error: error ?? null,
+            // Issue #42: the container's compact process summary lands on
+            // `sandbox_results.process_summary` for WP4 to aggregate, scrubbed above.
+            processSummary,
           })
           .onConflictDoNothing()
           .returning({ idempotencyKey: sandboxResults.idempotencyKey }),

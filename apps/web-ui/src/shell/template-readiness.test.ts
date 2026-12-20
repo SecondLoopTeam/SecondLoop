@@ -43,22 +43,22 @@ function skill(name: string): SkillSummary {
 
 function template(overrides: Partial<WorkflowTemplate> = {}): WorkflowTemplate {
   return {
-    id: 'xhs-image-note',
+    id: 'sample-image-note',
     name: '小红书图文',
     description: '写笔记并生成封面图。',
-    skills: ['xhs-note-writer', 'xhs-cover-maker'],
+    skills: ['skill-creator', 'browser-agent'],
     stepCount: 2,
     artifactCount: 3,
     requirements: {
       roles: ['agent', 'fast_text', 'image'],
       browser: false,
-      skills: ['xhs-note-writer', 'xhs-cover-maker'],
+      skills: ['skill-creator', 'browser-agent'],
     },
     ...overrides,
   };
 }
 
-const SKILLS = [skill('xhs-note-writer'), skill('xhs-cover-maker')];
+const SKILLS = [skill('skill-creator'), skill('browser-agent')];
 
 describe('templateReadiness', () => {
   it('reports unknown while settings have not loaded', () => {
@@ -107,7 +107,7 @@ describe('templateReadiness', () => {
 
   it('names an unavailable skill', () => {
     expect(
-      templateReadiness(template(), { settings: settings(), skills: [skill('xhs-note-writer')] }),
+      templateReadiness(template(), { settings: settings(), skills: [skill('skill-creator')] }),
     ).toEqual({ state: 'missing', label: '技能不可用', missing: ['skill'] });
   });
 

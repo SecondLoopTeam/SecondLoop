@@ -52,7 +52,7 @@ function sha(t){return createHash('sha256').update(t,'utf8').digest('hex');}
 function emptyBlackboard(){const entries={};const assetUris={};return{version:1,contentHash:sha(canonicalJson({entries,assetUris})),entries,assetUris};}
 function artifactNode(id,label,media,card='single',extra={}){return{id,nodeType:'artifact',label,dataType:{media,cardinality:card},...extra};}
 function port(slot,label,media){return{slot,label,required:true,dataType:{media,cardinality:'single'}};}
-function skillStep(id,label,inputs,outputs,config={}){return{id,nodeType:'step',label,kind:'skill',executionTier:'agentic',skillRef:{skillId:'web-researcher',skillVersion:'1.0.0'},inputs,outputs,config,budget:{...BUDGET}};}
+function skillStep(id,label,inputs,outputs,config={}){return{id,nodeType:'step',label,kind:'skill',executionTier:'agentic',skillRef:{skillId:'browser-agent',skillVersion:'1.0.0'},inputs,outputs,config,budget:{...BUDGET}};}
 function dataEdge(nodes,source,target,slot){const s=nodes.find(n=>n.id===source);const direction=s?.nodeType==='artifact'?'artifact_to_step':'step_to_artifact';return{id:`e-${source}-${target}-${slot}`,source,target,slot,kind:'data',direction};}
 function flowGraph(graphId,prefix,stepLabel,sourceUrl,outLabel='抓取结果',outType='json'){
   const briefId=`${prefix}-brief`,stepId=`${prefix}-step`,outId=`${prefix}-out`;

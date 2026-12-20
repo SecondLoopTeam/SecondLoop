@@ -9,14 +9,20 @@ import {
  * The starter templates an empty workspace can be created from.
  *
  * A template is not a hand-written graph. It is a *chain of skills that already exist in
- * `skills/`*, wired by the ports those skills declare for themselves — `xhs-note-writer`
- * outputs a `xhs-note` json, `xhs-cover-maker` takes one on its `note` input, so the edge
- * between them is a fact of the contracts, not a scenario this file invents. If a skill is
- * renamed or its ports change, `buildTemplateGraph` fails loudly instead of shipping a
- * template whose middle node has nothing to read.
+ * `skills/`*, wired by the ports those skills declare for themselves: a skill that outputs a
+ * note-shaped json and a skill that takes one on its `note` input are edge-compatible because
+ * their contracts say so, not because this file invents a scenario. If a skill is renamed or
+ * its ports change, `buildTemplateGraph` fails loudly instead of shipping a template whose
+ * middle node has nothing to read.
  *
  * That is the plan's rule: templates are "以 skills/ 现有 Skill 组合为底座，不硬编码新场景".
  * The only per-template data here is the id, the label, and the order of skill ids.
+ *
+ * Issue #42 removed the five built-in content skills (note writer, cover maker, image card
+ * maker, brief writer and web researcher), so no shipped combination survives and `SPECS` is
+ * deliberately empty: `listTemplates` then returns `[]` and the empty workbench hides the
+ * template section instead of offering a card that cannot be built. The machinery stays so a
+ * future combination of real skills can be declared here without reviving this file's shape.
  */
 
 interface TemplateSpec {
@@ -27,21 +33,8 @@ interface TemplateSpec {
   skills: string[];
 }
 
-/** Two combinations the shipped skills genuinely support — the edges are type-compatible. */
-const SPECS: readonly TemplateSpec[] = [
-  {
-    id: 'xhs-image-note',
-    name: '小红书图文',
-    description: '写一篇小红书笔记，再由封面技能生成 3:4 封面图。',
-    skills: ['xhs-note-writer', 'xhs-cover-maker'],
-  },
-  {
-    id: 'brief-to-card',
-    name: '简报转图文卡',
-    description: '把一段素材整理成结构化简报，再渲染成一张图文卡片。',
-    skills: ['text-brief-writer', 'image-card-maker'],
-  },
-];
+/** No shipped combination survives Issue #42; see the file comment. */
+const SPECS: readonly TemplateSpec[] = [];
 
 const STEP_BUDGET = {
   maxTokens: 8192,
@@ -94,8 +87,8 @@ export function listTemplates(skills: readonly SkillSummary[]): WorkflowTemplate
  * The first skill gets an entry artifact on its first declared input; each later skill is
  * fed from the previous skill's first output. That is a chain, not a general graph solver —
  * these templates are all linear, and a linear chain is what an empty-workspace
- * starter should be. A skill declaring no inputs (`xhs-note-writer`) simply starts the
- * chain without an entry artifact in front of it.
+ * starter should be. A skill declaring no inputs simply starts the chain without an entry
+ * artifact in front of it.
  */
 export function buildTemplateGraph(
   templateId: string,
@@ -122,9 +115,8 @@ export function buildTemplateGraph(
     const stepId = `step-${skillName}`;
     // A skill that declares no inputs still needs a start: the validator refuses a step with
     // no ports and no incoming edge, and a chain that begins with one cannot be run. Give it
-    // the same optional `upstream` port the starter graph gives `xhs-note-writer`, so an
-    // entry artifact can feed it. The port is optional, so a skill that ignores it is
-    // unaffected.
+    // the same optional `upstream` port the starter graph gives a no-input skill, so an entry
+    // artifact can feed it. The port is optional, so a skill that ignores it is unaffected.
     const declaredInputs =
       skill.inputs.length > 0
         ? skill.inputs

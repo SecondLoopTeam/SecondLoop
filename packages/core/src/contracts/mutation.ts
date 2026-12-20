@@ -10,6 +10,7 @@ import type {
   SkillVariantOverride,
   SourceAttachment,
 } from './graph.js';
+import type { SkillPackageDiff } from './skill-evolution.js';
 
 /**
  * Graph mutations and the diagnostics they produce.
@@ -86,6 +87,16 @@ export type GraphMutation =
         label?: string;
         skillId?: string;
         skillVersion?: string;
+        /**
+         * Whole-object replacement of the node's private variant (`null` drops it).
+         *
+         * This is the one atomic edit that carries `{ skillMarkdown, scripts }` together:
+         * `variant.scripts` is the authoritative whole set (see `SkillVariantOverride`), so
+         * the supplied object's `scripts` replace the stored map outright — a file missing
+         * from it is deleted. Omitting `scripts` on the supplied object therefore clears the
+         * node's scripts, which is why a caller that only edits the body must carry the
+         * existing `scripts` forward itself.
+         */
         variant?: SkillVariantOverride | null;
         lightPrompt?: string;
         transformOp?: LightTransformOp;
@@ -100,6 +111,11 @@ export type GraphMutation =
       nodeId: string;
       /** The derived body. Everything else is taken from the node and its skill. */
       skillMarkdown: string;
+      /**
+       * The variant's companion scripts (whole set, Issue #42). Omitted keeps whatever the
+       * node's existing variant carried; `{}` clears them; a supplied map replaces them.
+       */
+      scripts?: Record<string, string>;
       inputs?: PortSpec[];
       outputs?: PortSpec[];
     }
@@ -153,9 +169,23 @@ export interface GraphDiff {
   modifiedEdges: Array<{ edgeId: string; before: BipartiteEdge; after: BipartiteEdge }>;
   /** Variants created or replaced by this batch, keyed by the node that owns them. */
   variants: Array<{ nodeId: string; variantId: string; baseSkillId: string }>;
+  /**
+   * File-level variant package changes written by this batch (Issue #42): which scripts were
+   * added/updated/removed and whether the `SKILL.md` body changed, one entry per affected
+   * node. Optional so diff literals built before the field existed stay valid; every
+   * `applyMutations` call fills it for a variant write.
+   */
+  variantChanges?: VariantPackageChange[];
   /** Skill packages a promotion or export wrote, for the confirmation panel. */
   promotedSkillIds: string[];
   blackboardChanged: boolean;
+}
+
+/** One variant package a mutation batch wrote, with its file-level change set. */
+export interface VariantPackageChange {
+  nodeId: string;
+  variantId: string;
+  packageDiff: SkillPackageDiff;
 }
 
 /** A media kind paired with the canonical extension a rendered artifact gets on disk. */

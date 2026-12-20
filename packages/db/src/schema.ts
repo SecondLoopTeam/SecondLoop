@@ -10,6 +10,13 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import type {
+  SkillEvolutionProposalStatus,
+  SkillProcessSummary,
+  SkillRunOutcome,
+  SkillRunSignals,
+  SkillVariantPackage,
+} from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
   id: text('id').primaryKey(),
@@ -188,6 +195,12 @@ export const sandboxResults = pgTable(
     artifacts: jsonb('artifacts').notNull().default([]),
     usage: jsonb('usage'),
     error: text('error'),
+    /**
+     * Compact container-level step summary (Issue #42), forwarded from the sandbox
+     * callback's `processSummary`. Feeds `skill_run_insights` (WP4). Never plaintext secrets
+     * or binary payloads; nullable because pre-#42 rows and summary-less callbacks have none.
+     */
+    processSummary: jsonb('process_summary').$type<SkillProcessSummary>(),
     appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -503,6 +516,42 @@ export const buildJobs = pgTable(
 );
 
 /**
+ * Per-attempt evidence for Skill evolution (Issue #42).
+ *
+ * One row per `(run, node, attempt)`: the run's outcome, a compact desensitised
+ * `SkillProcessSummary` aggregated from `sandbox_results.process_summary`, and the plain
+ * `signals` booleans/counts that `shouldEvolve` (WP4) decides over. Never a raw container
+ * log — a secret plaintext or binary payload has no column here to land in.
+ */
+export const skillRunInsights = pgTable(
+  'skill_run_insights',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    skillId: text('skill_id').notNull(),
+    skillVersion: text('skill_version').notNull(),
+    /** The draft-private variant that ran; null when a public skill ran directly. */
+    variantId: text('variant_id'),
+    outcome: text('outcome').$type<SkillRunOutcome>().notNull(),
+    /** Why this attempt was recorded/considered; null when nothing triggered it. */
+    triggerReason: text('trigger_reason'),
+    /** Compact container-level process summary (WP4 aggregation). */
+    summary: jsonb('summary').$type<SkillProcessSummary>().notNull(),
+    signals: jsonb('signals').$type<SkillRunSignals>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    // One recorded attempt; a replayed callback lands on the same key instead of double-counting.
+    uniqueIndex('skill_run_insights_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    // Insights are read one run at a time when a run finishes.
+    index('skill_run_insights_run_idx').on(table.runId),
+  ],
+);
+
+/**
  * The append-only, sequence-numbered event log for {@link buildJobs}.
  *
  * Kept in its own table (not `canvas_events`) so a build job's phase-level stream never
@@ -523,4 +572,43 @@ export const buildEvents = pgTable(
     payload: jsonb('payload').notNull(),
   },
   (table) => [primaryKey({ columns: [table.creationId, table.seq] })],
+);
+
+/**
+ * One node's proposed variant change (Issue #42).
+ *
+ * `previous_variant` holds the node's complete `{ skillMarkdown, scripts }` snapshot taken
+ * before the change; `proposed_variant` the candidate. Keeping the whole snapshot is what
+ * makes "restore previous version" a single-node atomic mutation of THIS row's snapshot
+ * instead of a global draft undo that would also revert later edits on other nodes.
+ *
+ * `baseRevision` is the draft revision the proposal was computed against;
+ * `preChangeRevision` the revision right before the apply landed (the pushed undo row's
+ * revision). `status` is a closed set: `pending` | `applied` | `rejected` (a restore marks
+ * the applied row `rejected` because it is no longer in effect).
+ */
+export const skillEvolutionProposals = pgTable(
+  'skill_evolution_proposals',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    baseRevision: integer('base_revision').notNull(),
+    preChangeRevision: integer('pre_change_revision').notNull(),
+    previousVariant: jsonb('previous_variant').$type<SkillVariantPackage>().notNull(),
+    proposedVariant: jsonb('proposed_variant').$type<SkillVariantPackage>().notNull(),
+    /** Operator-facing one-line Chinese explanation of the proposal. */
+    summary: text('summary').notNull(),
+    status: text('status').$type<SkillEvolutionProposalStatus>().notNull().default('pending'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    // The panel reads one node's pending/applied proposal; so does the restore lookup.
+    index('skill_evolution_proposals_node_status_idx').on(
+      table.graphId,
+      table.nodeId,
+      table.status,
+    ),
+  ],
 );

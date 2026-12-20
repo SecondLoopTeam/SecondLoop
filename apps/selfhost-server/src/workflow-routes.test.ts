@@ -4,6 +4,7 @@ import type { BlackboardSnapshot, BrowserProfileSummary, GraphIR } from '@second
 import { computeBlackboardContentHash } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
+import { listSkills } from './skills.js';
 import { createApiRoutes } from './routes.js';
 
 /**
@@ -197,7 +198,7 @@ const REAL_FAILURE_AGENT_REPLY = {
         nodeType: 'step',
         label: '抓取抖音',
         kind: 'skill',
-        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        skillRef: { skillId: 'browser-agent', skillVersion: '1' },
         executionTier: 'agentic',
         inputs: [],
         outputs: [
@@ -236,7 +237,7 @@ const CORRECTED_AGENT_REPLY = {
         nodeType: 'step',
         label: '登录抖音并抓取',
         kind: 'skill',
-        skillRef: { skillId: 'web-researcher', skillVersion: '1' },
+        skillRef: { skillId: 'browser-agent', skillVersion: '1' },
         executionTier: 'agentic',
         inputs: [
           { slot: 'target', label: '需求', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
@@ -339,21 +340,20 @@ describe('POST /workflows', () => {
     expect(prompts).toEqual([]);
   });
 
-  it('ignores attachments for a template and keeps its sample blackboard', async () => {
-    const { app, savedDrafts, prompts } = harness([], { skillsRoot: REPO_SKILLS });
-    const response = await app.request(
-      call('POST', '/workflows', {
-        name: '模板流程',
-        seed: 'template',
-        templateId: 'xhs-image-note',
-        attachments: [{ assetUri: 'sl://local/uploads/a/file1.png', name: 'file1.png' }],
-      }),
-    );
-    expect(response.status).toBe(201);
-    expect(savedDrafts[0]?.nodes).toBeGreaterThan(0);
-    expect(savedDrafts[0]?.blackboard.assetUris).toEqual({});
-    expect(savedDrafts[0]?.blackboard.entries.topic).toBeDefined();
-    expect(prompts).toEqual([]);
+  it('offers no template for the shipped skills (Issue #42 removed the content skills)', async () => {
+    // The shipped catalogue is `browser-agent` + `skill-creator`, which compose into no
+    // template, so the empty workbench must not be offered a card it cannot build.
+    const { app } = harness([], { skillsRoot: REPO_SKILLS });
+    const body = (await (await app.request(call('GET', '/workflow-templates'))).json()) as {
+      templates: unknown[];
+    };
+    expect(body.templates).toEqual([]);
+    // The palette is read from `skills/` itself, so this also proves both surviving packages
+    // parse: a frontmatter outside the small YAML subset would silently drop one.
+    expect((await listSkills(REPO_SKILLS)).map((skill) => skill.name)).toEqual([
+      'browser-agent',
+      'skill-creator',
+    ]);
   });
 
 });

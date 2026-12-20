@@ -1,0 +1,17 @@
+skills/skill-creator
+====================
+
+This skill is derived from Anthropic's public "skill-creator" skill.
+
+  Source:       https://github.com/anthropics/skills (skill-creator/SKILL.md)
+  Copyright:    Copyright 2026 Anthropic, PBC.
+  License:      Apache License, Version 2.0 — see LICENSE.txt in this directory.
+
+Modifications by SecondLoop: the SKILL.md body was rewritten into a shorter
+methodology for the SecondLoop workbench and sandbox. The upstream evaluation
+machinery was removed and is not part of this package: the Python evaluation
+aggregators under scripts/, the eval-viewer HTML review, run_loop.py scoring,
+description/trigger-word optimization, the assets/ dialog templates, and the
+agents/ sub-agent instructions.
+
+The full Apache-2.0 license text is reproduced verbatim in LICENSE.txt.

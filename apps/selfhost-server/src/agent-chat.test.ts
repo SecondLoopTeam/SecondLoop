@@ -179,8 +179,8 @@ describe('list_skills', () => {
   it('projects the skill palette and its port contract', () => {
     const skills: SkillSummary[] = [
       {
-        uri: 'skill://xhs-note-writer',
-        name: 'xhs-note-writer',
+        uri: 'skill://note-writer',
+        name: 'note-writer',
         description: '写小红书图文',
         allowedTools: [],
         executionTier: 'fast',
@@ -207,7 +207,7 @@ describe('list_skills', () => {
         configKeys: Array<Record<string, unknown>>;
       }>;
     };
-    expect(result.skills[0]?.name).toBe('xhs-note-writer');
+    expect(result.skills[0]?.name).toBe('note-writer');
     expect(result.skills[0]?.skillVersion).toBe('1.0.0');
     // Config keys carry type/default/description so the model never guesses their shape.
     expect(result.skills[0]?.configKeys).toEqual([
@@ -695,7 +695,6 @@ describe('website account connections', () => {
     expect(prompt).toContain('config.objective');
     expect(prompt).not.toContain('Target URL 可选');
     expect(prompt).toContain('browser-agent');
-    expect(prompt).toContain('web-researcher');
     expect(prompt).not.toContain('命中上述某个站点');
   });
 

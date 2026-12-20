@@ -10,6 +10,7 @@ import type {
   CanvasStreamEvent,
   DataTypeSpec,
   DeliverableEntry,
+  GraphDiff,
   GraphIR,
   GraphMutation,
   MutateWorkbenchResponse,
@@ -24,6 +25,7 @@ import type {
   SettingsResponse,
   SharedAssetMeta,
   SharedParamMeta,
+  SkillEvolutionNodeState,
   SkillSummary,
   SourceAttachment,
   SourceInput,
@@ -93,6 +95,7 @@ import type {
 import {
   abortNode,
   abortRun,
+  acceptSkillEvolutionProposal,
   agentMutate,
   abandonBuildJob,
   continueBuildJob,
@@ -102,6 +105,7 @@ import {
   deleteWorkflow,
   getArtifactPreview,
   getSettings,
+  getSkillEvolutionState,
   getWorkbench,
   listActiveBuildJobs,
   listDeliverables,
@@ -115,8 +119,10 @@ import {
   operatorToken,
   renameWorkflow,
   redoWorkbench,
+  rejectSkillEvolutionProposal,
   rerunNode,
   restoreArtifactVersion,
+  restoreSkillEvolutionNode,
   retryBuildJob,
   revealSharedSecret,
   saveArtifactVersion,
@@ -183,7 +189,13 @@ import {
   needsNodeLayout,
   proposalBaseRevision,
 } from './apply-helpers.js';
-import { alignedRunStatus, deliverablesRefreshKey } from './run-refresh.js';
+import { alignedRunStatus, deliverablesRefreshKey, isTerminalRunStatus } from './run-refresh.js';
+import {
+  EVOLUTION_CONFLICT_MESSAGE,
+  evolutionPollDelayMs,
+  evolutionStateChanged,
+  isEvolutionRevisionConflict,
+} from './evolution-refresh.js';
 import {
   emptyPreviewCache,
   previewCacheReducer,
@@ -441,6 +453,8 @@ export function App() {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   /** Which tab a freshly mounted node drawer should open on; `null` means its default. */
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
+  /** Re-requests `drawerTab` when a card asks for the same tab on an already-open drawer. */
+  const [drawerTabNonce, setDrawerTabNonce] = useState(0);
   /**
    * A one-shot instruction to pre-fill the workflow agent's composer, used by the edge
    * warning's "交给助手修复". `nonce` forces a re-seed when the same text is sent twice.
@@ -477,6 +491,15 @@ export function App() {
   }, [selectedRunId]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsError, setSkillsError] = useState<string | null>(null);
+  /** Per-node evolution state for the draft on screen, tagged with the graph it belongs to. */
+  const [evolution, setEvolution] = useState<{
+    graphId: string;
+    nodes: Record<string, SkillEvolutionNodeState>;
+  } | null>(null);
+  const evolutionRef = useRef(evolution);
+  evolutionRef.current = evolution;
+  const evolutionGraphIdRef = useRef<string | null>(null);
+  const evolutionRequestSeqRef = useRef(0);
   const [agentPending, setAgentPending] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
   /** A one-line success/explanation note from the last single-node turn, shown in the inspector. */
@@ -1027,10 +1050,9 @@ export function App() {
    * something. The status passed here is aligned to `selectedRunId` so the previous run's
    * terminal state cannot suppress the refetch for a newly selected run.
    */
-  const deliverablesKey = deliverablesRefreshKey(
-    selectedRunId,
-    alignedRunStatus(fetchedRun, selectedRunId),
-  );
+  const selectedRunStatus = alignedRunStatus(fetchedRun, selectedRunId);
+  const selectedRunTerminal = isTerminalRunStatus(selectedRunStatus);
+  const deliverablesKey = deliverablesRefreshKey(selectedRunId, selectedRunStatus);
   useEffect(() => {
     if (selectedRunId === null) {
       setDeliverables([]);
@@ -1054,6 +1076,123 @@ export function App() {
 
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;
+
+  /*
+   * Skill evolution state for the draft on screen (Issue #42).
+   *
+   * Reloaded when the active graph changes and whenever the draft revision advances — which
+   * covers every mutation apply (accept/restore included) and undo/redo. Reject does not move
+   * the revision, so its handler reloads explicitly. A failed read leaves the canvas usable
+   * with no badges rather than blocking the draft.
+   */
+  const evolutionGraphId = graph?.graphId ?? null;
+  evolutionGraphIdRef.current = evolutionGraphId;
+  const reloadEvolution = useCallback(async (graphId: string | null): Promise<void> => {
+    const seq = ++evolutionRequestSeqRef.current;
+    if (graphId === null) {
+      setEvolution(null);
+      return;
+    }
+    try {
+      const result = await getSkillEvolutionState(graphId);
+      if (seq !== evolutionRequestSeqRef.current) return;
+      setEvolution({ graphId, nodes: result.nodes ?? {} });
+    } catch {
+      if (seq !== evolutionRequestSeqRef.current) return;
+      setEvolution((current) =>
+        current?.graphId === graphId ? { graphId, nodes: {} } : current,
+      );
+    }
+  }, []);
+  useEffect(() => {
+    void reloadEvolution(graph?.graphId ?? null);
+  }, [graph?.graphId, preview.revision, reloadEvolution]);
+  const evolutionNodes = useMemo(
+    () => (evolution !== null && evolution.graphId === evolutionGraphId ? evolution.nodes : {}),
+    [evolution, evolutionGraphId],
+  );
+
+  /*
+   * Background evolution runs after the selected run reaches a terminal status and changes
+   * the draft silently on the server. Poll with escalating backoff inside a bounded window
+   * (plus an immediate catch-up on focus/visibility) so the canvas shows the applied badge or
+   * pending suggestion without a manual refresh (Issue #42 P1-5).
+   */
+  useEffect(() => {
+    if (selectedRunId === null || !selectedRunTerminal || evolutionGraphId === null) return;
+    const graphId = evolutionGraphId;
+    let cancelled = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    const startedAt = Date.now();
+
+    function schedule(): void {
+      if (cancelled) return;
+      const delay = evolutionPollDelayMs(Date.now() - startedAt, attempt);
+      if (delay === null) return;
+      attempt += 1;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void poll();
+      }, delay);
+    }
+
+    async function poll(): Promise<void> {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      let shouldRefreshEvolution = false;
+      try {
+        const [state, draft] = await Promise.all([
+          getSkillEvolutionState(graphId),
+          getWorkbench(graphId),
+        ]);
+        if (cancelled) return;
+        const currentNodes =
+          evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
+        const changed = evolutionStateChanged(currentNodes, state.nodes ?? {});
+        const revisionAdvanced = draft.revision > previewRevisionRef.current;
+        if (revisionAdvanced) {
+          const reloaded = await workbenchRef.current.reload();
+          if (cancelled) return;
+          dispatch(resetPreviewFromWorkbench(reloaded));
+        }
+        shouldRefreshEvolution = changed || revisionAdvanced;
+      } catch {
+        // Best-effort polling: a transient read failure must not disturb the canvas.
+      } finally {
+        inFlight = false;
+      }
+      if (cancelled) return;
+      if (shouldRefreshEvolution) await reloadEvolution(graphId);
+      if (cancelled) return;
+      schedule();
+    }
+
+    const refreshNow = (): void => {
+      if (cancelled) return;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      void poll();
+    };
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'visible') refreshNow();
+    };
+    const onFocus = (): void => refreshNow();
+
+    schedule();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [selectedRunId, selectedRunTerminal, evolutionGraphId, reloadEvolution]);
+
   // A `RunView` fetched for the previous selection stays in state until the next fetch
   // resolves. Acting on it would post decisions to the run the operator just left.
   const run = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
@@ -1478,6 +1617,104 @@ export function App() {
       }
     },
     [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+  );
+
+  /**
+   * Adopt the graph a skill-evolution accept/restore response returned.
+   *
+   * These routes already wrote one node's variant atomically on the server and pushed their
+   * own undo entry; the client adopts the returned graph/revision exactly like any other
+   * applied mutation. It never calls the global draft undo.
+   */
+  const adoptEvolutionWrite = useCallback(
+    (result: {
+      revision: number;
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      canUndo: boolean;
+      canRedo: boolean;
+      diff: GraphDiff;
+    }): void => {
+      previewRevisionRef.current = result.revision;
+      workbench.replace(
+        result.graph,
+        stableBlackboard(result.blackboard, workbench.blackboard),
+        result.canUndo,
+        result.canRedo,
+      );
+      dispatch({
+        type: 'applied',
+        revision: result.revision,
+        canUndo: result.canUndo,
+        canRedo: result.canRedo,
+        diff: result.diff,
+      });
+    },
+    [workbench],
+  );
+
+  const applyEvolutionNode = useCallback((nodeId: string, node: SkillEvolutionNodeState): void => {
+    setEvolution((current) => {
+      const graphId = current?.graphId ?? evolutionGraphIdRef.current;
+      if (graphId === null) return current;
+      return {
+        graphId,
+        nodes: { ...(current?.graphId === graphId ? current.nodes : {}), [nodeId]: node },
+      };
+    });
+  }, []);
+
+  const handleAcceptEvolution = useCallback(
+    async (proposalId: string): Promise<void> => {
+      try {
+        const result = await acceptSkillEvolutionProposal(proposalId, {
+          baseRevision: previewRevisionRef.current,
+        });
+        applyEvolutionNode(result.proposal.nodeId, result.node);
+        adoptEvolutionWrite(result);
+      } catch (cause) {
+        if (isEvolutionRevisionConflict(cause)) {
+          await reloadAfterConflict();
+          await reloadEvolution(evolutionGraphIdRef.current);
+          throw new Error(EVOLUTION_CONFLICT_MESSAGE);
+        }
+        throw cause;
+      }
+    },
+    [adoptEvolutionWrite, applyEvolutionNode, reloadAfterConflict, reloadEvolution],
+  );
+
+  const handleRejectEvolution = useCallback(
+    async (proposalId: string): Promise<void> => {
+      const result = await rejectSkillEvolutionProposal(proposalId);
+      applyEvolutionNode(result.proposal.nodeId, result.node);
+      await reloadEvolution(result.proposal.graphId);
+    },
+    [applyEvolutionNode, reloadEvolution],
+  );
+
+  const handleRestoreEvolution = useCallback(
+    async (nodeId: string): Promise<void> => {
+      const graphId = evolutionGraphIdRef.current;
+      if (graphId === null) return;
+      try {
+        const result = await restoreSkillEvolutionNode({
+          graphId,
+          nodeId,
+          baseRevision: previewRevisionRef.current,
+        });
+        applyEvolutionNode(nodeId, result.node);
+        adoptEvolutionWrite(result);
+      } catch (cause) {
+        if (isEvolutionRevisionConflict(cause)) {
+          await reloadAfterConflict();
+          await reloadEvolution(evolutionGraphIdRef.current);
+          throw new Error(EVOLUTION_CONFLICT_MESSAGE);
+        }
+        throw cause;
+      }
+    },
+    [adoptEvolutionWrite, applyEvolutionNode, reloadAfterConflict, reloadEvolution],
   );
 
   /**
@@ -4494,6 +4731,7 @@ export function App() {
                   // The trace now lives in the step drawer's "执行记录" tab.
                   setSelectedNodeId(nodeId);
                   setDrawerTab('history');
+                  setDrawerTabNonce((value) => value + 1);
                   setAgentPanelOpen(false);
                 }}
                 onOpenAgent={() => {
@@ -4517,6 +4755,17 @@ export function App() {
                 onNodeSizesChange={handleNodeSizesChange}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
                 onOpenSettings={() => openSettings('models')}
+                evolution={evolutionNodes}
+                onOpenEvolution={(nodeId) => {
+                  setSelectedNodeId(nodeId);
+                  setSelectedEdgeId(null);
+                  setDrawerTab('settings');
+                  setDrawerTabNonce((value) => value + 1);
+                  setAgentPanelOpen(false);
+                }}
+                onRestoreEvolution={(nodeId) => {
+                  void handleRestoreEvolution(nodeId).catch((cause: unknown) => reportError(cause));
+                }}
                 blockedEdgeIds={blockedEdgeIds}
                 focusRequest={focusRequest ?? undefined}
                 onNodeAction={handleNodeAction}
@@ -4684,8 +4933,13 @@ export function App() {
             previews={previews}
             previewErrors={previewErrors}
             initialTab={drawerTab ?? undefined}
+            initialTabNonce={drawerTabNonce}
             busy={agentPending}
             hasAiOriginal={selectedHasAiOriginal}
+            evolutionState={evolutionNodes[selectedNode.id]}
+            onAcceptEvolution={handleAcceptEvolution}
+            onRejectEvolution={handleRejectEvolution}
+            onRestoreEvolution={handleRestoreEvolution}
             error={agentError}
             notice={agentNotice}
             secretParamKeys={secretParamKeyList}
@@ -4693,6 +4947,7 @@ export function App() {
             onSelectNode={(nodeId, tab) => {
               setSelectedNodeId(nodeId);
               setDrawerTab(tab ?? null);
+              if (tab !== undefined) setDrawerTabNonce((value) => value + 1);
               setAgentPanelOpen(false);
             }}
             onPropose={(mutations, label) => void propose(mutations, label)}

@@ -76,6 +76,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const { lod, runtimes, streams, highlight } = runtime;
   const node = runtimes[id];
   const stream = streams[id];
+  const evolutionState = runtime.evolution?.[id];
+  const evolutionApplied = evolutionState?.applied !== undefined;
+  const evolutionPending = evolutionState?.pending !== undefined;
   const [steering, setSteering] = useState(false);
   const [instruction, setInstruction] = useState('');
 
@@ -174,7 +177,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     errorText !== undefined ||
     hasBrowserCheckpoint ||
     stalled ||
-    operatorTakeover;
+    operatorTakeover ||
+    evolutionApplied ||
+    evolutionPending;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
@@ -269,6 +274,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     errorText,
     data.label,
     diffBadge,
+    evolutionApplied,
+    evolutionPending,
   ]);
 
   const iconBg =
@@ -396,6 +403,61 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           )}
         </div>
       </div>
+
+      {evolutionApplied || evolutionPending ? (
+        <div
+          className="flex w-full min-w-0 flex-row flex-wrap items-center gap-1.5"
+          data-evolution-badge-group="true"
+        >
+          {evolutionApplied ? (
+            <div
+              data-evolution-badge="applied"
+              className="nodrag nopan flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 rounded-[8px] border border-accent/30 bg-accent-soft/50 px-2 py-1 font-label-sm text-label-sm leading-tight text-accent-ink"
+            >
+              <span className="whitespace-nowrap font-medium">已自动优化</span>
+              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
+                ·
+              </span>
+              <button
+                type="button"
+                data-evolution-action="view-diff"
+                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => {
+                  if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+                  else runtime.onSelectNode(id);
+                }}
+              >
+                查看改动对比
+              </button>
+              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
+                /
+              </span>
+              <button
+                type="button"
+                data-evolution-action="restore"
+                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => runtime.onRestoreEvolution?.(id)}
+              >
+                一键恢复上一版
+              </button>
+            </div>
+          ) : null}
+          {evolutionPending ? (
+            <button
+              type="button"
+              data-evolution-badge="pending"
+              className="nodrag nopan inline-flex w-fit items-center gap-1 whitespace-nowrap rounded-full border border-accent/30 bg-accent-soft/50 px-2 py-0.5 font-label-sm text-label-sm text-accent-ink hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              onClick={() => {
+                if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+                else runtime.onSelectNode(id);
+              }}
+            >
+              <CardIcon name="auto_awesome" size={11} />
+              待查看优化建议
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {status === 'busy' ? (
         <div className="flex flex-col gap-2">

@@ -855,3 +855,195 @@ describe('applyMutationsLenient', () => {
     ).toThrow(MutationError);
   });
 });
+
+describe('variant scripts (Issue #42)', () => {
+  it('forks a scripts map as the authoritative whole set and reports it in variantChanges', () => {
+    const source = { 'collect.py': 'print("v1")', 'helper.py': 'x = 1' };
+    const forked = applyMutations(pipelineGraph(), [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v1', scripts: source },
+    ]);
+
+    const variant = nodeOf<StepNode>(forked.graph, 's-draft').skillRef?.variant;
+    expect(variant?.scripts).toEqual({ 'collect.py': 'print("v1")', 'helper.py': 'x = 1' });
+    expect(forked.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: true,
+          scripts: { added: ['collect.py', 'helper.py'], updated: [], removed: [] },
+        },
+      },
+    ]);
+
+    // The stored map is a copy: mutating the caller's object cannot reach the graph.
+    source['collect.py'] = 'print("mutated")';
+    expect(nodeOf<StepNode>(forked.graph, 's-draft').skillRef?.variant?.scripts?.['collect.py']).toBe(
+      'print("v1")',
+    );
+  });
+
+  it('keeps the pre-#42 shape when a fork carries no scripts', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v1' },
+    ]);
+    const variant = nodeOf<StepNode>(forked.graph, 's-draft').skillRef?.variant;
+    expect(variant).toBeDefined();
+    expect(Object.hasOwn(variant ?? {}, 'scripts')).toBe(false);
+    expect(forked.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: true,
+          scripts: { added: [], updated: [], removed: [] },
+        },
+      },
+    ]);
+  });
+
+  it('replaces the whole variant in one updateStep and diffs scripts at file level', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        scripts: { 'keep.py': 'same', 'edit.py': 'old', 'drop.py': 'bye' },
+      },
+    ]);
+    const before = nodeOf<StepNode>(forked.graph, 's-draft').skillRef?.variant;
+    if (before === undefined) throw new Error('missing variant');
+
+    const updated = applyMutations(forked.graph, [
+      {
+        kind: 'updateStep',
+        nodeId: 's-draft',
+        patch: {
+          variant: {
+            ...before,
+            skillMarkdown: '# Draft v2',
+            scripts: { 'keep.py': 'same', 'edit.py': 'new', 'add.py': 'hi' },
+          },
+        },
+      },
+    ]);
+
+    const after = nodeOf<StepNode>(updated.graph, 's-draft').skillRef?.variant;
+    expect(after?.scripts).toEqual({ 'keep.py': 'same', 'edit.py': 'new', 'add.py': 'hi' });
+    // A deleted key is gone from the whole set, not tombstoned.
+    expect(Object.hasOwn(after?.scripts ?? {}, 'drop.py')).toBe(false);
+    expect(updated.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: true,
+          scripts: { added: ['add.py'], updated: ['edit.py'], removed: ['drop.py'] },
+        },
+      },
+    ]);
+  });
+
+  it('reports markdown-only edits without inventing script changes', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        scripts: { 'collect.py': 'print(1)' },
+      },
+    ]);
+    const before = nodeOf<StepNode>(forked.graph, 's-draft').skillRef?.variant;
+    if (before === undefined) throw new Error('missing variant');
+    const updated = applyMutations(forked.graph, [
+      {
+        kind: 'updateStep',
+        nodeId: 's-draft',
+        patch: { variant: { ...before, skillMarkdown: '# Draft v2' } },
+      },
+    ]);
+    expect(updated.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: true,
+          scripts: { added: [], updated: [], removed: [] },
+        },
+      },
+    ]);
+  });
+
+  it('inherits scripts when re-forking without them and clears them with an empty map', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        scripts: { 'collect.py': 'print(1)' },
+      },
+    ]);
+    const reforked = applyMutations(forked.graph, [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v2' },
+    ]);
+    expect(nodeOf<StepNode>(reforked.graph, 's-draft').skillRef?.variant?.scripts).toEqual({
+      'collect.py': 'print(1)',
+    });
+
+    const cleared = applyMutations(reforked.graph, [
+      { kind: 'forkSkillVariant', nodeId: 's-draft', skillMarkdown: '# Draft v2', scripts: {} },
+    ]);
+    const variant = nodeOf<StepNode>(cleared.graph, 's-draft').skillRef?.variant;
+    expect(Object.hasOwn(variant ?? {}, 'scripts')).toBe(false);
+    expect(cleared.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: false,
+          scripts: { added: [], updated: [], removed: ['collect.py'] },
+        },
+      },
+    ]);
+  });
+
+  it('changes the step input hash when only a script changes', () => {
+    const withScript = (source: string): string => {
+      const applied = applyMutations(pipelineGraph(), [
+        {
+          kind: 'forkSkillVariant',
+          nodeId: 's-draft',
+          skillMarkdown: '# Draft v1',
+          scripts: { 'collect.py': source },
+        },
+      ]);
+      return identityOf(nodeOf<StepNode>(applied.graph, 's-draft'));
+    };
+    expect(withScript('print(1)')).not.toBe(withScript('print(2)'));
+    expect(withScript('print(1)')).toBe(withScript('print(1)'));
+  });
+
+  it('reports the dropped package when updateStep sets variant to null', () => {
+    const forked = applyMutations(pipelineGraph(), [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-draft',
+        skillMarkdown: '# Draft v1',
+        scripts: { 'collect.py': 'print(1)' },
+      },
+    ]);
+    const dropped = applyMutations(forked.graph, [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { variant: null } },
+    ]);
+    expect(dropped.diff.variantChanges).toEqual([
+      {
+        nodeId: 's-draft',
+        variantId: 's-draft-variant',
+        packageDiff: {
+          skillMarkdownChanged: true,
+          scripts: { added: [], updated: [], removed: ['collect.py'] },
+        },
+      },
+    ]);
+  });
+});

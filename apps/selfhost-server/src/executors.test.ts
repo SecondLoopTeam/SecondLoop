@@ -5,7 +5,9 @@ import type {
   NodeExecutionContext,
   StepNode,
 } from '@secondloop/core';
+import { SKILL_EVOLVE_TOOL_NAME } from '@secondloop/core';
 import { clearRunSecrets, knownRunSecrets } from '@secondloop/adapters-selfhost';
+import { parseSkillManifest } from '@secondloop/skill-runner';
 import type { Dependencies } from './deps.js';
 import {
   DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC,
@@ -34,7 +36,7 @@ function step(): StepNode {
     label: 'Render the cover',
     kind: 'skill',
     executionTier: 'agentic',
-    skillRef: { skillId: 'xhs-cover-maker', skillVersion: '1.0.0' },
+    skillRef: { skillId: 'cover-renderer', skillVersion: '1.0.0' },
     inputs: [
       {
         slot: 'note',
@@ -463,7 +465,7 @@ describe('startSandboxStep', () => {
             skillId: 'renamed-variant',
             skillVersion: '1.0.0',
             variant: {
-              baseSkillId: 'xhs-cover-maker',
+              baseSkillId: 'cover-renderer',
               baseSkillVersion: '1.0.0',
               variantId: 'v1',
               skillMarkdown: '---\nname: renamed-variant\n---\n',
@@ -476,7 +478,7 @@ describe('startSandboxStep', () => {
     });
 
     expect(dispatchSkillJob.mock.calls[0]?.[0]).toMatchObject({
-      skillUri: 'skill://xhs-cover-maker',
+      skillUri: 'skill://cover-renderer',
     });
   });
 
@@ -522,7 +524,7 @@ describe('executeFastStep — empty output', () => {
       label: 'Write the note',
       kind: 'skill',
       executionTier: 'fast',
-      skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.0.0' },
+      skillRef: { skillId: 'note-writer', skillVersion: '1.0.0' },
       inputs: [
         {
           slot: 'upstream',
@@ -592,14 +594,14 @@ describe('executeFastStep — empty output', () => {
  */
 describe('startSandboxStep — step budget (Issue #30)', () => {
   const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
-    baseSkillId: 'web-researcher',
+    baseSkillId: 'browser-agent',
     baseSkillVersion: '0.1.0',
     variantId: 'variant-1',
     inputs: [],
     outputs: [],
     skillMarkdown: [
       '---',
-      'name: web-researcher',
+      'name: browser-agent',
       'description: research through the controlled browser',
       'allowedTools:',
       '  - browser_goto',
@@ -619,7 +621,7 @@ describe('startSandboxStep — step budget (Issue #30)', () => {
         ...base.planned,
         node: {
           ...base.planned.node,
-          skillRef: { skillId: 'web-researcher', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
+          skillRef: { skillId: 'browser-agent', skillVersion: '0.1.0', variant: BROWSER_VARIANT },
         },
       },
     };
@@ -1007,5 +1009,127 @@ describe('executeFastStep — v1 shared asset without sizeBytes is inlined (Issu
 
     expect(outcome.status).toBe('succeeded');
     expect(prompt).toContain('品牌手册正文');
+  });
+});
+
+/**
+ * Issue #42: a draft-private variant's companion scripts must ride the dispatch payload and
+ * auto-grant `run_skill_script` in the dispatched SKILL.md, even when the frontmatter did not
+ * list it. An empty scripts map stays byte-for-byte unchanged.
+ */
+describe('startSandboxStep — variant scripts (Issue #42)', () => {
+  function variantContext(
+    variant: NonNullable<StepNode['skillRef']>['variant'],
+  ): NodeExecutionContext {
+    const base = context();
+    return {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...base.planned.node,
+          skillRef: { skillId: 'demo-skill', skillVersion: '1.0.0', variant },
+        },
+      },
+    };
+  }
+
+  function variantWith(
+    skillMarkdown: string,
+    scripts: Record<string, string>,
+  ): NonNullable<StepNode['skillRef']>['variant'] {
+    return {
+      baseSkillId: 'demo-skill',
+      baseSkillVersion: '1.0.0',
+      variantId: 'variant-1',
+      skillMarkdown,
+      scripts,
+      inputs: [],
+      outputs: [],
+    };
+  }
+
+  it('forwards non-empty scripts and auto-grants run_skill_script in SKILL.md allowedTools', async () => {
+    const scripts = { 'collect.py': 'print("hi")\n', 'run.sh': '#!/bin/sh\necho hi\n' };
+    const markdown = [
+      '---',
+      'name: demo-skill',
+      'description: demo',
+      'allowedTools:',
+      '  - read_file',
+      '---',
+      '',
+      '# Role',
+      'Do the thing.',
+    ].join('\n');
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, variantContext(variantWith(markdown, scripts)));
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      scripts?: Record<string, string>;
+      skillMarkdown?: string;
+    };
+    expect(payload.scripts).toEqual(scripts);
+    const manifest = parseSkillManifest(payload.skillMarkdown ?? '', 'SKILL.md');
+    expect(manifest.frontmatter.allowedTools).toEqual(['read_file', SKILL_EVOLVE_TOOL_NAME]);
+  });
+
+  it('keeps an omitted/empty allowedTools unrestricted when scripts are present (P0-1)', async () => {
+    const markdown = ['---', 'name: demo-skill', 'description: demo', '---', '', '# Role'].join('\n');
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(
+      deps,
+      variantContext(variantWith(markdown, { 'collect.py': 'print(1)' })),
+    );
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as { skillMarkdown?: string };
+    expect(payload.skillMarkdown).toBe(markdown);
+    const manifest = parseSkillManifest(payload.skillMarkdown ?? '', 'SKILL.md');
+    expect(manifest.frontmatter.allowedTools).toEqual([]);
+
+    const explicitEmpty = [
+      '---',
+      'name: demo-skill',
+      'description: demo',
+      'allowedTools: []',
+      '---',
+      '',
+      '# Role',
+    ].join('\n');
+    await startSandboxStep(
+      deps,
+      variantContext(variantWith(explicitEmpty, { 'collect.js': 'process.stdout.write("ok");' })),
+    );
+    const secondPayload = dispatchSkillJob.mock.calls[1]?.[0] as unknown as {
+      skillMarkdown?: string;
+    };
+    expect(secondPayload.skillMarkdown).toBe(explicitEmpty);
+  });
+
+  it('omits scripts and keeps allowedTools untouched when the scripts map is empty', async () => {
+    const markdown = [
+      '---',
+      'name: demo-skill',
+      'description: demo',
+      'allowedTools:',
+      '  - read_file',
+      '---',
+      '',
+      '# Role',
+    ].join('\n');
+    const { deps, dispatchSkillJob } = harness();
+
+    await startSandboxStep(deps, variantContext(variantWith(markdown, {})));
+
+    const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
+      scripts?: Record<string, string>;
+      skillMarkdown?: string;
+    };
+    expect(payload.scripts).toBeUndefined();
+    expect(payload.skillMarkdown).toBe(markdown);
+    const manifest = parseSkillManifest(payload.skillMarkdown ?? '', 'SKILL.md');
+    expect(manifest.frontmatter.allowedTools).toEqual(['read_file']);
   });
 });

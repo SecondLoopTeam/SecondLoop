@@ -1,12 +1,20 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpOutputSaver } from '@earendil-works/pi-mcp';
-import type { ArtifactType, OutputManifest, StallReport } from '@secondloop/core';
+import { SKILL_EVOLVE_TOOL_NAME, scrubPatterns } from '@secondloop/core';
+import type {
+  ArtifactType,
+  OutputManifest,
+  SkillProcessSummary,
+  SkillProcessSummaryStep,
+  StallReport,
+} from '@secondloop/core';
 import type { AgentEventReporter } from './agent-event-reporter.js';
 import {
+  OUTPUT_MANIFEST_FILE_NAME,
   collectOutput,
   type CollectableArtifact,
   type ValidatedOutput,
@@ -516,7 +524,8 @@ function summarizeAction(name: string, args: unknown, result: unknown): {
     }
     return { summary: url === undefined ? bare : `${bare} ${url}`, ...(url === undefined ? {} : { currentUrl: url }) };
   }
-  const path = args !== null && typeof args === 'object' ? (args as { path?: unknown }).path : undefined;
+  const record = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
+  const path = record?.['path'] ?? record?.['script'];
   return { summary: typeof path === 'string' ? `${name} ${path}` : name };
 }
 
@@ -531,7 +540,12 @@ function summarizeAction(name: string, args: unknown, result: unknown): {
 function reportableToolPath(workspaceDir: string, toolName: string, args: unknown): string | undefined {
   if (args === null || typeof args !== 'object') return undefined;
   const record = args as Record<string, unknown>;
-  const raw = toolName === 'copy_file' ? record['to'] : record['path'];
+  const raw =
+    toolName === 'copy_file'
+      ? record['to']
+      : toolName === SKILL_EVOLVE_TOOL_NAME
+        ? record['script']
+        : record['path'];
   if (typeof raw !== 'string' || raw === '') return undefined;
   const aliased =
     raw === '/workspace'
@@ -553,6 +567,137 @@ function redactedErrorSummary(workspaceDir: string, result: unknown): string | u
     .replace(/\s+/gu, ' ')
     .trim();
   return text === '' ? undefined : text.slice(0, 240);
+}
+
+/** The live state behind {@link SkillHarness.processSummarySnapshot}. */
+interface ProcessSummaryTracker {
+  steps: SkillProcessSummaryStep[];
+  /** Repeated identical tool/script calls, counted as observed tool retries. */
+  retries: number;
+  callCounts: Map<string, number>;
+  /** Non-browser, non-control tool/script calls (a hint that a script could batch them). */
+  mechanicalCalls: number;
+  scriptCalls: number;
+}
+
+/** A bounded, value-free shape string for a tool input or result, e.g. `{url:string}`. */
+function compactShapeOf(value: unknown, depth = 0): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'string') return 'string';
+  if (typeof value === 'number') return 'number';
+  if (typeof value === 'boolean') return 'boolean';
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]';
+    return depth >= 3 ? 'array' : `array<${compactShapeOf(value[0], depth + 1)}>`;
+  }
+  if (typeof value === 'object') {
+    if (depth >= 3) return 'object';
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return '{}';
+    const maxKeys = 12;
+    const parts = entries
+      .slice(0, maxKeys)
+      .map(([key, nested]) => `${safeShapeKey(key)}:${compactShapeOf(nested, depth + 1)}`);
+    if (entries.length > maxKeys) parts.push('…');
+    return `{${parts.join(',')}}`;
+  }
+  return typeof value;
+}
+
+/** Sanitise an object key for a compact shape or output skeleton. */
+function safeShapeKey(key: string): string {
+  const clean = scrubPatterns(key).replace(/[^\w$.-]/gu, '_').slice(0, 40);
+  return clean === '' ? '_' : clean;
+}
+
+/** Shape of a tool result: JSON keys/types, details keys/types or a text byte count. */
+function compactResultShape(result: unknown): string {
+  const parts: string[] = [];
+  const text = resultTextOf(result).trim();
+  if (text !== '') {
+    let parsedJson = false;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      parts.push(`json:${compactShapeOf(parsed)}`);
+      parsedJson = true;
+    } catch {
+      // Not JSON: report only the size, never the text.
+    }
+    if (!parsedJson) parts.push(`text(${String(Buffer.byteLength(text, 'utf8'))}B)`);
+  }
+  const details =
+    result !== null && typeof result === 'object'
+      ? (result as { details?: unknown }).details
+      : undefined;
+  if (details !== undefined && details !== null) {
+    parts.push(`details:${compactShapeOf(details)}`);
+  }
+  return parts.length === 0 ? 'empty' : parts.join(' ');
+}
+
+/** Key/type-only JSON skeleton for the final output manifest (no values, ever). */
+function skeletonOf(value: unknown, depth = 0): unknown {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) {
+    if (depth >= 5) return 'array';
+    return value.length === 0 ? [] : [skeletonOf(value[0], depth + 1)];
+  }
+  switch (typeof value) {
+    case 'string':
+      return 'string';
+    case 'number':
+      return 'number';
+    case 'boolean':
+      return 'boolean';
+    case 'object': {
+      if (depth >= 5) return 'object';
+      const out: Record<string, unknown> = {};
+      for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+        out[safeShapeKey(key)] = skeletonOf(nested, depth + 1);
+      }
+      return out;
+    }
+    default:
+      return typeof value;
+  }
+}
+
+function safeJsonForSignature(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** A workspace-redacted, credential-scrubbed tool error summary for events/summaries. */
+function sanitizedErrorSummary(workspaceDir: string, result: unknown): string | undefined {
+  const raw = redactedErrorSummary(workspaceDir, result);
+  if (raw === undefined) return undefined;
+  const clean = scrubPatterns(raw).replace(/\s+/gu, ' ').trim();
+  return clean === '' ? undefined : clean.slice(0, 240);
+}
+
+/** True when `dir` contains at least one regular file (recursively, depth-bounded). */
+async function containsRegularFile(dir: string, depth = 0): Promise<boolean> {
+  if (depth > 4) return false;
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry.isFile()) return true;
+    if (entry.isDirectory()) {
+      if (await containsRegularFile(join(dir, entry.name), depth + 1)) return true;
+    } else if (entry.isSymbolicLink()) {
+      const info = await stat(join(dir, entry.name)).catch(() => null);
+      if (info?.isFile() === true) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -628,6 +773,8 @@ export class SkillHarness {
   private readonly progress: ProgressTracker;
   /** The step-internal control channel, when one is wired. */
   private readonly control?: ControlPoller;
+  /** The container-level compact step summary tracked over the run (Issue #42). */
+  private readonly processTracker: ProcessSummaryTracker;
   /** The non-browser tool/phase event reporter (Issue #23 WP5), when one is wired. */
   private readonly agentEvents?: AgentEventReporter;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -643,6 +790,7 @@ export class SkillHarness {
     closeMcp: () => Promise<void>;
     guard: LoopGuard;
     progress: ProgressTracker;
+    processTracker: ProcessSummaryTracker;
     control?: ControlPoller;
     sleep: (ms: number) => Promise<void>;
     pollIntervalMs: number;
@@ -657,6 +805,7 @@ export class SkillHarness {
     this.closeMcp = params.closeMcp;
     this.guard = params.guard;
     this.progress = params.progress;
+    this.processTracker = params.processTracker;
     if (params.control !== undefined) this.control = params.control;
     if (params.agentEvents !== undefined) this.agentEvents = params.agentEvents;
     this.sleep = params.sleep;
@@ -692,10 +841,22 @@ export class SkillHarness {
     // `content`, so sections would be silently dropped before the model ever saw them.
     const systemMessage = composeSystemMessage(skillSystemMessage, mcp.instructions);
 
-    const allowed = new Set(skillManifest.frontmatter.allowedTools);
-    const extras = (options.extraTools ?? []).filter(
-      (tool) => allowed.size === 0 || allowed.has(tool.name),
-    );
+    // A non-public variant with a non-empty `scripts/` directory auto-grants
+    // `run_skill_script` (Issue #42): the companion scripts are the skill's own files, so a
+    // frontmatter that forgot to list the tool must not leave it unreachable. The original
+    // empty-allow-list meaning ("no restriction") is preserved for every other tool, but
+    // `run_skill_script` is gated separately so a script-less node never sees it even when
+    // `allowedTools` is omitted (Issue #42 P0-1).
+    const allowAllDeclaredTools = skillManifest.frontmatter.allowedTools.length === 0;
+    const hasScripts = await containsRegularFile(join(skillDir, 'scripts'));
+    const effectiveAllowed = new Set(skillManifest.frontmatter.allowedTools);
+    if (hasScripts) effectiveAllowed.add(SKILL_EVOLVE_TOOL_NAME);
+    const extras = (options.extraTools ?? []).filter((tool) => {
+      if (tool.name === SKILL_EVOLVE_TOOL_NAME) {
+        return hasScripts || effectiveAllowed.has(SKILL_EVOLVE_TOOL_NAME);
+      }
+      return allowAllDeclaredTools || effectiveAllowed.has(tool.name);
+    });
 
     // Browser-first fail-fast (Issue #23 WP0). A Skill that declares the controlled browser
     // tools must actually receive them. If the assembled tool set has no browser tool at all
@@ -722,6 +883,13 @@ export class SkillHarness {
       recentActions: [],
     };
     const progress = new ProgressTracker(options.progressLimits ?? resolveProgressLimits());
+    const processTracker: ProcessSummaryTracker = {
+      steps: [],
+      retries: 0,
+      callCounts: new Map(),
+      mechanicalCalls: 0,
+      scriptCalls: 0,
+    };
 
     // `beforeToolCall`/`afterToolCall` run during `run()`, after the instance exists, so a
     // captured reference is enough to reach the instance helpers from the closures.
@@ -814,10 +982,10 @@ export class SkillHarness {
         // payload carries only the tool name, the relative path, success and a bounded
         // redacted error — never the tool result (which can be file content) and never a host
         // absolute path. Browser tools are the gateway's to report.
+        const path = reportableToolPath(workspaceDir, name, context.args);
+        const ok = !context.isError;
+        const error = ok ? undefined : sanitizedErrorSummary(workspaceDir, context.result);
         if (!isBrowserToolName(name)) {
-          const path = reportableToolPath(workspaceDir, name, context.args);
-          const ok = !context.isError;
-          const error = ok ? undefined : redactedErrorSummary(workspaceDir, context.result);
           self!.agentEvents?.report({
             kind: 'tool_end',
             toolName: name,
@@ -826,6 +994,9 @@ export class SkillHarness {
             ...(error === undefined ? {} : { error }),
           });
         }
+        // Container-level process summary (Issue #42): record every executed tool/script
+        // call's compact, desensitised step in order, plus retry and heuristic counters.
+        self!.recordProcessStep(name, context.args, context.result, ok, error);
         if (guard.browserStep && isBrowserToolName(name) && !context.isError) {
           guard.browserNavSucceeded = true;
           guard.leadingNonBrowserBeforeBrowser = 0;
@@ -895,6 +1066,7 @@ export class SkillHarness {
       closeMcp: mcp.close,
       guard,
       progress,
+      processTracker,
       ...(options.control === undefined ? {} : { control: options.control }),
       sleep: options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
       pollIntervalMs: options.controlPollIntervalMs ?? 1000,
@@ -1065,6 +1237,87 @@ export class SkillHarness {
       outputDir: join(this.workspaceDir, OUTPUT_DIR_NAME),
       metrics: this.measureMetrics(),
     });
+  }
+
+  /** Record one compact, desensitised process step and update retry/mechanical counters. */
+  private recordProcessStep(
+    name: string,
+    args: unknown,
+    result: unknown,
+    ok: boolean,
+    error: string | undefined,
+  ): void {
+    const tracker = this.processTracker;
+    const isScript = name === SKILL_EVOLVE_TOOL_NAME;
+    const record =
+      args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
+    const rawScript = typeof record?.['script'] === 'string' ? record['script'].trim() : '';
+    const rawName = isScript ? (rawScript === '' ? '(missing script)' : rawScript) : name;
+    const safeName =
+      scrubPatterns(rawName).replace(/[\r\n\t]/gu, ' ').trim().slice(0, 120) || '(unnamed)';
+    // Shape strings contain only sanitised keys and type names (never values), so they are
+    // safe to keep verbatim; scrubbing them would turn `token:string` into `token=***`.
+    const inputShape = compactShapeOf(args);
+    const resultShape = compactResultShape(result);
+    tracker.steps.push({
+      kind: isScript ? 'script' : 'tool',
+      name: safeName,
+      ok,
+      ...(error === undefined ? {} : { error }),
+      ...(inputShape === '' ? {} : { inputShape }),
+      ...(resultShape === '' ? {} : { resultShape }),
+    });
+    const signature = digest(`${name}|${safeJsonForSignature(args)}`);
+    const seen = tracker.callCounts.get(signature) ?? 0;
+    if (seen > 0) tracker.retries += 1;
+    tracker.callCounts.set(signature, seen + 1);
+    if (isScript) tracker.scriptCalls += 1;
+    if (!isBrowserToolName(name) && name !== 'check_control') tracker.mechanicalCalls += 1;
+  }
+
+  /**
+   * Synchronous snapshot of the container-level compact process summary.
+   *
+   * Used by the signal/error paths where no manifest read is safe; the step order and
+   * compact shapes are the same as {@link buildProcessSummary}, only `outputStructure` is
+   * added by the async variant when the final manifest exists.
+   */
+  processSummarySnapshot(): SkillProcessSummary {
+    const tracker = this.processTracker;
+    let assistantErrorTurns = 0;
+    for (const message of this.agent.state.messages) {
+      if (message.role === 'assistant' && message.stopReason === 'error') assistantErrorTurns += 1;
+    }
+    const retries = tracker.retries + assistantErrorTurns;
+    const repeatedMechanicalOpsHint =
+      retries > 0 || tracker.mechanicalCalls >= 4 || tracker.scriptCalls >= 2;
+    return {
+      version: 1,
+      steps: tracker.steps.map((step) => ({ ...step })),
+      ...(retries > 0 ? { retries } : {}),
+      ...(repeatedMechanicalOpsHint ? { repeatedMechanicalOpsHint: true } : {}),
+    };
+  }
+
+  /**
+   * Build the container-level compact process summary, including the final output JSON's
+   * key/type skeleton when `/workspace/output/manifest.json` is present and parseable.
+   */
+  async buildProcessSummary(): Promise<SkillProcessSummary> {
+    const base = this.processSummarySnapshot();
+    try {
+      const raw = await readFile(
+        join(this.workspaceDir, OUTPUT_DIR_NAME, OUTPUT_MANIFEST_FILE_NAME),
+        'utf8',
+      );
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed !== null && typeof parsed === 'object') {
+        return { ...base, outputStructure: skeletonOf(parsed) };
+      }
+    } catch {
+      // No readable manifest (for example a failed run): emit the summary without a structure.
+    }
+    return base;
   }
 
   /**

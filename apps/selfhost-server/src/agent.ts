@@ -36,6 +36,7 @@ import {
 } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
+import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
@@ -595,7 +596,7 @@ export function describeAccountConnections(
   connections: readonly AccountConnectionSummary[],
 ): string {
   const rules =
-    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。浏览器步骤只需在 node.config.objective 写清目标（可含起始网址/站点名；需求没有给出网址时不要编造固定网址，写站点名让浏览器步骤自行搜索）；不要再填 targetUrl、maxPages、scope。浏览器类任务优先推荐 `browser-agent` 技能，兼容使用 `web-researcher`。';
+    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。浏览器步骤只需在 node.config.objective 写清目标（可含起始网址/站点名；需求没有给出网址时不要编造固定网址，写站点名让浏览器步骤自行搜索）；不要再填 targetUrl、maxPages、scope。浏览器类任务统一使用 `browser-agent` 技能。';
   if (connections.length === 0) {
     return [
       '可用账号连接：（暂无）',
@@ -728,6 +729,8 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
           params.previousDraftSummary,
           '',
         ]),
+    SKILL_CREATOR_METHODOLOGY,
+    '',
     `Instruction: ${params.instruction}`,
   ].join('\n');
 }

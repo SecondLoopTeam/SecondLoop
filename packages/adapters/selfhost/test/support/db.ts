@@ -32,6 +32,7 @@ const MIGRATIONS = [
   '0007_browser_local_access.sql',
   '0008_provider_vision.sql',
   '0009_shared_secret_vault.sql',
+  '0011_skill_evolution.sql',
 ];
 
 export interface TestDatabase {
@@ -109,6 +110,10 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0008_provider_vision.sql': { table: 'provider_credentials', column: 'supports_vision' },
   // 0009 creates the encrypted shared secret vault.
   '0009_shared_secret_vault.sql': 'shared_secret_vault',
+  // 0010 adds `sandbox_results.process_summary` and then creates the insight and proposal
+  // tables with `IF NOT EXISTS`. Guarding on the column the file adds (as 0005/0008 do) keeps
+  // a re-run of the whole file a no-op.
+  '0011_skill_evolution.sql': { table: 'sandbox_results', column: 'process_summary' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

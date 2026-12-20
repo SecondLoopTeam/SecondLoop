@@ -18,7 +18,7 @@ import { writeSkillPackageFromNode } from './skill-package.js';
  * `skills/` directory, and they compare the public file's bytes before and after.
  */
 
-const PUBLIC_SKILL_ID = 'xhs-note-writer';
+const PUBLIC_SKILL_ID = 'note-writer';
 const PUBLIC_BODY = '# Public note writer\n\nWrite a note.\n';
 
 let root: string;

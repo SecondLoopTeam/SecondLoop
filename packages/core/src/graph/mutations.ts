@@ -11,7 +11,8 @@ import type {
   StepNode,
 } from '../contracts/graph.js';
 import { sourceInputAttachments } from '../contracts/graph.js';
-import type { GraphDiff, GraphMutation } from '../contracts/mutation.js';
+import type { GraphDiff, GraphMutation, VariantPackageChange } from '../contracts/mutation.js';
+import { diffSkillVariants } from '../contracts/skill-evolution.js';
 import { DEFAULT_STEP_BUDGET, isArtifactNode, isStepNode, validateGraph } from './topology.js';
 
 /**
@@ -383,6 +384,9 @@ function applyOne(
       if (base === undefined) {
         throw new MutationError(mutation, `step "${node.id}" has no public skill to derive from`);
       }
+      // Scripts are the variant's whole set (Issue #42): an omitted map inherits what the
+      // previous variant carried, `{}` clears it, and a supplied map replaces it.
+      const scripts = resolvedScripts(mutation.scripts ?? base.variant?.scripts);
       const variant: SkillVariantOverride = {
         baseSkillId: base.skillId,
         baseSkillVersion: base.skillVersion,
@@ -391,6 +395,7 @@ function applyOne(
         // back on exactly the previous body.
         variantId: `${node.id}-variant`,
         skillMarkdown: mutation.skillMarkdown,
+        ...(scripts === undefined ? {} : { scripts }),
         inputs: mutation.inputs ?? base.variant?.inputs ?? node.inputs,
         outputs: mutation.outputs ?? base.variant?.outputs ?? node.outputs,
       };
@@ -624,6 +629,25 @@ function requireStep(
   return node;
 }
 
+/**
+ * The scripts map to store on a forked variant, cloned so the caller's object is never
+ * shared with the graph. An empty map is stored as absence: for the hash, the serialised
+ * draft and the diff, "no scripts" and "an empty script set" are the same thing.
+ */
+function resolvedScripts(
+  scripts: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (scripts === undefined) return undefined;
+  const names = Object.keys(scripts);
+  if (names.length === 0) return undefined;
+  const copy: Record<string, string> = {};
+  for (const name of names) {
+    const source = scripts[name];
+    if (source !== undefined) copy[name] = source;
+  }
+  return copy;
+}
+
 /** Stable edge id, so the same connection drawn twice resolves to the same edge. */
 export function defaultEdgeId(source: string, target: string, slot: string): string {
   return `e-${source}-${target}-${slot}`;
@@ -692,9 +716,44 @@ function buildDiff(
     removedEdgeIds,
     modifiedEdges,
     variants,
+    variantChanges: collectVariantChanges(nodeChanges),
     promotedSkillIds,
     blackboardChanged,
   };
+}
+
+/** The private variant a node carries, if any. */
+function variantOfNode(node: GraphNode): SkillVariantOverride | undefined {
+  return isStepNode(node) ? node.skillRef?.variant : undefined;
+}
+
+/**
+ * Derive the file-level variant package changes from the recorded node changes.
+ *
+ * Done from `before`/`after` nodes rather than inside each mutation arm so every path that
+ * writes a variant (fork, whole-object `updateStep`, dropping the variant) reports the same
+ * file-level added/updated/removed set. `scripts` is diffed as a whole set, so a key that
+ * disappeared is `removed`.
+ */
+function collectVariantChanges(nodeChanges: readonly NodeChange[]): VariantPackageChange[] {
+  const changes: VariantPackageChange[] = [];
+  for (const change of nodeChanges) {
+    if (change.type === 'remove') continue;
+    const before = change.type === 'modify' ? variantOfNode(change.before) : undefined;
+    const afterNode = change.type === 'add' ? change.node : change.after;
+    const after = variantOfNode(afterNode);
+    if (before === undefined && after === undefined) continue;
+    const packageDiff = diffSkillVariants(before, after);
+    const scriptsChanged =
+      packageDiff.scripts.added.length > 0 ||
+      packageDiff.scripts.updated.length > 0 ||
+      packageDiff.scripts.removed.length > 0;
+    if (!packageDiff.skillMarkdownChanged && !scriptsChanged) continue;
+    const variantId = after?.variantId ?? before?.variantId;
+    if (variantId === undefined) continue;
+    changes.push({ nodeId: afterNode.id, variantId, packageDiff });
+  }
+  return changes;
 }
 
 /** Whether a diff changes nothing an operator would need to look at. */
@@ -707,6 +766,7 @@ export function isEmptyDiff(diff: GraphDiff): boolean {
     diff.removedEdgeIds.length === 0 &&
     diff.modifiedEdges.length === 0 &&
     diff.variants.length === 0 &&
+    (diff.variantChanges?.length ?? 0) === 0 &&
     diff.promotedSkillIds.length === 0 &&
     !diff.blackboardChanged
   );

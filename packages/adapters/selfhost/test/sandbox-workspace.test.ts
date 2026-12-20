@@ -1,9 +1,15 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  SKILL_SCRIPT_MAX_BYTES,
+  SKILL_VARIANT_MAX_BYTES,
+  type SkillProcessSummary,
+} from '@secondloop/core';
 import type { ContainerSpec, DockerEngine } from '../src/docker.js';
 import { createSelfhostSandbox, type SelfhostSandbox } from '../src/sandbox.js';
+import { clearRunSecrets, registerRunSecret } from '../src/secret-registry.js';
 
 /**
  * The workspace layout a skill is handed.
@@ -117,6 +123,20 @@ describe('dispatchSkillJob workspace layout', () => {
     // The skill body itself has to land where the harness looks for it.
     const skill = await readFile(join(workspaceDir, 'skill', 'SKILL.md'), 'utf8');
     expect(skill).toContain('demo-skill');
+
+    // A companion script must see the same `/workspace/{input,output,skill}` view as the
+    // file tools. The aliases bind to the same physical dirs, and `/workspace/skill` stays
+    // read-only so the Skill still cannot rewrite itself.
+    const mounts = docker.specs[0]?.mounts ?? [];
+    const findMount = (target: string) => mounts.find((mount) => mount.target === target);
+    expect(findMount('/workspace/input')?.source).toBe(join(workspaceDir, 'input'));
+    expect(findMount('/workspace/output')?.source).toBe(join(workspaceDir, 'output'));
+    expect(findMount('/workspace/output')?.readOnly).not.toBe(true);
+    expect(findMount('/workspace/skill')?.source).toBe(join(workspaceDir, 'skill'));
+    expect(findMount('/workspace/skill')?.readOnly).toBe(true);
+    // The original identical-path mounts remain, so existing tools keep working.
+    expect(findMount(workspaceDir)?.source).toBe(workspaceDir);
+    expect(findMount(join(workspaceDir, 'skill'))?.readOnly).toBe(true);
   });
 
   it('appends operator revision notes to the job prompt the container receives', async () => {
@@ -179,8 +199,8 @@ describe('dispatchSkillJob workspace layout', () => {
       runId: 'run-1',
       nodeId: 'node-1',
       attempt: 1,
-      skillUri: 'skill://web-researcher',
-      skillMarkdown: '---\nname: web-researcher\ndescription: demo\n---\n',
+      skillUri: 'skill://browser-agent',
+      skillMarkdown: '---\nname: browser-agent\ndescription: demo\n---\n',
       upstream: [],
       blackboardSnapshot: {
         version: 1,
@@ -513,5 +533,294 @@ describe('dispatchSkillJob workspace layout', () => {
     await dispatch({ objective: '仅抓取主页列表', targetUrl: 'https://www.douyin.com' });
     prompt = docker.specs[3]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
     expect(prompt).not.toContain('补充说明');
+  });
+});
+
+/**
+ * Issue #42 WP2: a draft-private variant's companion scripts are materialised host-side into
+ * `skill/scripts/<relPath>` before the read-only skill mount, with strict path and size gates.
+ */
+describe('dispatchSkillJob variant scripts materialisation (Issue #42)', () => {
+  let workdirRoot: string;
+  let skillsRoot: string;
+  let sandbox: SelfhostSandbox;
+
+  beforeEach(async () => {
+    workdirRoot = await mkdtemp(join(tmpdir(), 'sl-workdirs-'));
+    skillsRoot = join(workdirRoot, 'skills');
+    sandbox = createSelfhostSandbox({
+      docker: fakeDocker(),
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+  });
+
+  afterEach(async () => {
+    await sandbox?.cleanup();
+    await rm(workdirRoot, { recursive: true, force: true });
+  });
+
+  function variantParams(scripts: Record<string, string>) {
+    return {
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: variant\n---\n\n# Role\n',
+      scripts,
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral' as const,
+    };
+  }
+
+  function workspaceOf(docker: ReturnType<typeof fakeDocker>): string {
+    return join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+  }
+
+  it('writes scripts under skill/scripts with 0644 / 0755 permissions', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob(
+      variantParams({
+        'collect.py': 'print("hi")\n',
+        'run.sh': '#!/bin/sh\necho hi\n',
+        'tools/deep.js': 'console.log(1);\n',
+      }),
+    );
+
+    const workspaceDir = workspaceOf(docker);
+    const scriptsDir = join(workspaceDir, 'skill', 'scripts');
+    expect(await readFile(join(scriptsDir, 'collect.py'), 'utf8')).toBe('print("hi")\n');
+    expect(await readFile(join(scriptsDir, 'run.sh'), 'utf8')).toBe('#!/bin/sh\necho hi\n');
+    expect(await readFile(join(scriptsDir, 'tools', 'deep.js'), 'utf8')).toBe('console.log(1);\n');
+
+    expect((await stat(scriptsDir)).mode & 0o777).toBe(0o755);
+    expect((await stat(join(scriptsDir, 'tools'))).mode & 0o777).toBe(0o755);
+    expect((await stat(join(scriptsDir, 'collect.py'))).mode & 0o777).toBe(0o644);
+    expect((await stat(join(scriptsDir, 'tools', 'deep.js'))).mode & 0o777).toBe(0o644);
+    expect((await stat(join(scriptsDir, 'run.sh'))).mode & 0o777).toBe(0o755);
+
+    // Host materialisation finishes before the container is told about the workspace.
+    expect(docker.created).toHaveLength(1);
+  });
+
+  it.each(['../escape.sh', 'sub/../../escape.sh', '/abs/escape.sh'])(
+    'rejects escaping script path %s',
+    async (badPath) => {
+      const docker = fakeDocker();
+
+      await expect(
+        sandbox.dispatchSkillJob(variantParams({ [badPath]: 'echo nope' })),
+      ).rejects.toThrow(/skill script path/u);
+      expect(docker.created).toHaveLength(0);
+    },
+  );
+
+  it('rejects a script over the per-file byte budget', async () => {
+    const docker = fakeDocker();
+
+    await expect(
+      sandbox.dispatchSkillJob(
+        variantParams({ 'huge.txt': 'x'.repeat(SKILL_SCRIPT_MAX_BYTES + 1) }),
+      ),
+    ).rejects.toThrow(/exceeds/u);
+    expect(docker.created).toHaveLength(0);
+  });
+
+  it('rejects a variant package over the whole-package byte budget', async () => {
+    const docker = fakeDocker();
+    const chunk = 'x'.repeat(SKILL_SCRIPT_MAX_BYTES);
+    const scripts: Record<string, string> = {};
+    // Each file fits the per-file budget; together they exceed the package budget.
+    const count = Math.ceil(SKILL_VARIANT_MAX_BYTES / SKILL_SCRIPT_MAX_BYTES) + 1;
+    for (let index = 0; index < count; index += 1) scripts[`part-${String(index)}.txt`] = chunk;
+
+    await expect(sandbox.dispatchSkillJob(variantParams(scripts))).rejects.toThrow(
+      /variant package exceeds/u,
+    );
+    expect(docker.created).toHaveLength(0);
+  });
+});
+
+/**
+ * Issue #42 WP2: `finish()` must forward the container result's `processSummary` on the
+ * signed callback without disturbing the idempotency key or the rest of the envelope.
+ */
+describe('dispatchSkillJob processSummary forwarding (Issue #42)', () => {
+  let workdirRoot: string;
+  let sandbox: SelfhostSandbox | undefined;
+
+  beforeEach(async () => {
+    workdirRoot = await mkdtemp(join(tmpdir(), 'sl-workdirs-'));
+  });
+
+  afterEach(async () => {
+    if (sandbox !== undefined) await sandbox.cleanup().catch(() => {});
+    sandbox = undefined;
+    vi.unstubAllGlobals();
+    await rm(workdirRoot, { recursive: true, force: true });
+  });
+
+  it('carries processSummary from the container result into the callback body', async () => {
+    const processSummary: SkillProcessSummary = {
+      version: 1,
+      steps: [
+        { kind: 'script', name: 'collect.py', ok: true, inputShape: '{url:string}' },
+        { kind: 'tool', name: 'read_file', ok: false, error: 'ENOENT' },
+      ],
+      retries: 1,
+      outputStructure: { items: 'string[]' },
+      repeatedMechanicalOpsHint: true,
+    };
+    const docker = {
+      ...fakeDocker(),
+      specs: [] as ContainerSpec[],
+      async inspectState() {
+        return { running: false, exitCode: 0 };
+      },
+      async logs() {
+        return JSON.stringify({ ok: true, artifacts: [], processSummary });
+      },
+    } as unknown as DockerEngine & { specs: ContainerSpec[] };
+
+    let callbackBody: Record<string, unknown> | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        callbackBody = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;
+        return new Response(null, { status: 204 });
+      }),
+    );
+
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      pollIntervalMs: 10,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-summary',
+      nodeId: 'node-summary',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: variant\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (callbackBody === undefined) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for sandbox callback');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(callbackBody?.['processSummary']).toEqual(processSummary);
+    expect(String(callbackBody?.['idempotencyKey'] ?? '')).toMatch(/^sandbox-result:/u);
+  });
+
+  it('scrubs registered secrets from processSummary before posting the callback (P0-2)', async () => {
+    const runId = 'run-summary-scrub';
+    const SECRET = 'vault-secret-value-42';
+    registerRunSecret(runId, SECRET);
+    const processSummary: SkillProcessSummary = {
+      version: 1,
+      steps: [
+        {
+          kind: 'tool',
+          name: 'read_file',
+          ok: false,
+          error: `failed with ${SECRET}`,
+          inputShape: '{token:string}',
+        },
+      ],
+      outputStructure: { nested: `echoed ${SECRET}` },
+    };
+    const docker = {
+      ...fakeDocker(),
+      async inspectState() {
+        return { running: false, exitCode: 0 };
+      },
+      async logs() {
+        return JSON.stringify({ ok: true, artifacts: [], processSummary });
+      },
+    } as unknown as DockerEngine;
+
+    let callbackBody: Record<string, unknown> | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        callbackBody = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;
+        return new Response(null, { status: 204 });
+      }),
+    );
+
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      pollIntervalMs: 10,
+    });
+
+    try {
+      await sandbox.dispatchSkillJob({
+        runId,
+        nodeId: 'node-summary-scrub',
+        attempt: 1,
+        skillUri: 'skill://demo-skill',
+        skillMarkdown: '---\nname: demo-skill\ndescription: variant\n---\n',
+        upstream: [],
+        blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+        budget: { maxTokens: 100 },
+        llmProxyToken: 'token',
+        callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+        callbackSecret: 'secret',
+        lifecycleMode: 'ephemeral',
+      });
+
+      const deadline = Date.now() + 5_000;
+      while (callbackBody === undefined) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for sandbox callback');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const body = callbackBody?.['processSummary'] as {
+        steps: { error?: string; inputShape?: string }[];
+        outputStructure: unknown;
+      };
+      expect(JSON.stringify(body)).not.toContain(SECRET);
+      expect(body.steps[0]?.error).toContain('***');
+      expect(body.steps[0]?.inputShape).toBe('{token:string}');
+      expect(JSON.stringify(body.outputStructure)).toContain('***');
+    } finally {
+      clearRunSecrets(runId);
+    }
   });
 });

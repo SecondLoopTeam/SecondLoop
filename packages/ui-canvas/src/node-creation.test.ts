@@ -87,14 +87,14 @@ describe('rankSkillsForArtifact', () => {
 describe('filterSkills', () => {
   it('matches on name or description, case-insensitively', () => {
     const options = [
-      skill('image-card-maker'),
-      { ...skill('xhs-note-writer'), description: 'Write a note for XHS' },
+      skill('card-renderer'),
+      { ...skill('note-writer'), description: 'Write a note for XHS' },
     ];
     expect(filterSkills(options, 'card').map((entry) => entry.skillId)).toEqual([
-      'image-card-maker',
+      'card-renderer',
     ]);
     expect(filterSkills(options, 'NOTE').map((entry) => entry.skillId)).toEqual([
-      'xhs-note-writer',
+      'note-writer',
     ]);
   });
 

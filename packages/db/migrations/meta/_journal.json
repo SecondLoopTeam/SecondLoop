@@ -78,6 +78,13 @@
 			"when": 1796238800000,
 			"tag": "0010_build_jobs",
 			"breakpoints": true
+		},
+		{
+			"idx": 11,
+			"version": "7",
+			"when": 1796242400000,
+			"tag": "0011_skill_evolution",
+			"breakpoints": true
 		}
 	]
 }

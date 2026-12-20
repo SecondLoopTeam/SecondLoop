@@ -11,7 +11,7 @@ describe('default step budget (Issue #30)', () => {
   });
 
   it('new library-created skill and light steps inherit the trimmed budget', () => {
-    const skillStep = newStepNode({ id: 's1', label: 'draft', skillId: 'xhs-note-writer' });
+    const skillStep = newStepNode({ id: 's1', label: 'draft', skillId: 'note-writer' });
     const lightStep = newLightStep({ id: 's2', label: 'light', prompt: 'hi' });
     expect(skillStep.budget).toEqual({ maxTokens: 8192 });
     expect(lightStep.budget).toEqual({ maxTokens: 8192 });

@@ -113,7 +113,7 @@ function legacyGraph() {
       label: '读取列表页最近20个视频点赞数',
       kind: 'skill',
       executionTier: 'agentic',
-      skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+      skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
       inputs: [port('target', '任务对象', 'markdown')],
       outputs: [port('report', '抓取结果', 'json')],
       // All three pre-Issue-#30 keys are present: the drawer must hide them and show only
