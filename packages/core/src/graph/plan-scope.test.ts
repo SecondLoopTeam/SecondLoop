@@ -38,7 +38,7 @@ function stepNode(id: string, inputs: string[], outputs: string[]): StepNode {
     inputs: inputs.map(port),
     outputs: outputs.map(port),
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 180 },
+    budget: { maxTokens: 8192 },
   };
 }
 

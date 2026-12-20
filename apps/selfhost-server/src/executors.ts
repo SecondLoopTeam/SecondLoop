@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { isIP } from 'node:net';
 import { join } from 'node:path';
 import {
   loadSkillManifest,
@@ -15,16 +14,10 @@ import type {
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import {
-  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
-  DEFAULT_STEP_MAX_TOTAL_TOKENS,
-  isBlockedHostLikelyInternal,
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
-  normalizeHostname,
   runBuiltinTransform,
   skillDeclaresBrowserTools,
-  STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV,
-  STEP_MAX_TOTAL_TOKENS_ENV,
 } from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
@@ -39,38 +32,12 @@ import type { Dependencies } from './deps.js';
  * signed callback.
  */
 
-// Image generation is the slowest step the golden flow runs: one call takes 30-90s in the
-// common case and has been observed near 6 minutes when the provider queues it, on top of
-// the turns that write the manifest. There is no fixed step count any more (Issue #23 WP1):
-// a step is bounded by cumulative tokens and by the active wall-clock, which excludes time
-// the operator spends on a login/approval pause.
+// There is no step ceiling, cumulative token budget or active wall-clock any more (Issue
+// #30). Only the single-request output cap remains; long steps end when the work finishes
+// or the operator stops them.
 export const DEFAULT_BUDGET: NodeBudget = {
-  // Kept only for old graphs' validation; the execution layer ignores it.
-  maxSteps: 15,
   maxTokens: 8192,
-  maxTotalTokens: DEFAULT_STEP_MAX_TOTAL_TOKENS,
-  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
 };
-
-function positiveInt(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-/** Default cumulative token soft limit, overridable by env. */
-export function resolveDefaultMaxTotalTokens(
-  env: Record<string, string | undefined> = process.env,
-): number {
-  return positiveInt(env[STEP_MAX_TOTAL_TOKENS_ENV]) ?? DEFAULT_STEP_MAX_TOTAL_TOKENS;
-}
-
-/** Default active execution wall-clock seconds, overridable by env. */
-export function resolveDefaultActiveWallclockSec(
-  env: Record<string, string | undefined> = process.env,
-): number {
-  return positiveInt(env[STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV]) ?? DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC;
-}
 
 export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
 
@@ -88,19 +55,12 @@ export function stepPath(step: StepNode): StepPath {
 }
 
 /**
- * The budget a step actually runs with.
- *
- * It fills the two WP1 defaults when an old graph omits them, and it deliberately does NOT
- * raise `maxSteps` for a browser step any more: there is no step ceiling to raise.
+ * The budget a step actually runs with: only the single-request output cap.
+ * Legacy `maxSteps` / `maxTotalTokens` / `timeoutSec` fields on old graphs are ignored.
  */
 function budgetFor(context: NodeExecutionContext): NodeBudget {
   const base = context.planned.node.budget ?? DEFAULT_BUDGET;
-  return {
-    maxSteps: base.maxSteps,
-    maxTokens: base.maxTokens,
-    maxTotalTokens: base.maxTotalTokens ?? resolveDefaultMaxTotalTokens(),
-    timeoutSec: base.timeoutSec ?? resolveDefaultActiveWallclockSec(),
-  };
+  return { maxTokens: base.maxTokens };
 }
 
 /**
@@ -392,9 +352,8 @@ export async function startSandboxStep(
       : await deps.credentialResolver.resolve('agent').catch(() => null);
   const supportsVision = agentCredential?.supportsVision ?? 'unknown';
 
-  // Resolve the browser capability first; the LLM proxy budget and the browser token both
-  // derive from the same effective budget. There is no browser-specific step ceiling any
-  // more (Issue #23 WP1).
+  // Resolve the browser capability first; there is no browser-specific step ceiling any
+  // more (Issue #23 WP1, Issue #30).
   const browserMcp = await maybeIssueBrowserMcp(deps, context, supportsVision);
   const budget = budgetFor(context);
 
@@ -410,13 +369,23 @@ export async function startSandboxStep(
   // skill folder by the adapter from this markdown rather than from `skills/<id>`.
   const variant = step.skillRef?.variant;
 
+  // Claim the active-job row before the container can issue its first model/browser call
+  // (Issue #30 rework P1-4): the gateways check `isJobActive` unconditionally, so waiting
+  // until dispatch returns would race the first request into a spurious 401. The row is
+  // re-keyed to the real job id below, or rolled back when dispatch fails.
+  const provisionalJobId = `pending:${context.runId}:${step.id}:${String(attempt)}`;
+  await deps.repository.recordActiveJob(context.runId, step.id, attempt, provisionalJobId);
+
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
-  const dispatched = await deps.sandbox.dispatchSkillJob({
+  const dispatched = await deps.sandbox
+    .dispatchSkillJob({
     runId: context.runId,
     nodeId: step.id,
     attempt,
-    skillUri: `skill://${step.skillRef?.skillId ?? step.id}`,
+    // A draft variant lives under its base skill's id on disk (`plan.ts` resolves the same
+    // way), so references/ must be looked up via baseSkillId when it differs.
+    skillUri: `skill://${step.skillRef?.variant?.baseSkillId ?? step.skillRef?.skillId ?? step.id}`,
     ...(variant === undefined ? {} : { skillMarkdown: variant.skillMarkdown }),
     // Keyed by the *input slot*: the workspace contract reads
     // `/workspace/input/upstream/<slot>/`, and keying by artifact id made every prefetch
@@ -425,8 +394,8 @@ export async function startSandboxStep(
       artifacts.map((artifact) => ({ slot, artifact })),
     ),
     blackboardSnapshot: context.blackboard,
-    // The step's complete effective config (targetUrl / objective / maxPages / optional
-    // scope) must reach the sandbox so the Skill can read it without a second lookup.
+    // The step's projected effective config (a single `objective`, plus any skill-specific
+    // keys) must reach the sandbox so the Skill can read it without a second lookup.
     effectiveConfig: context.planned.effectiveConfig,
     budget,
     llmProxyToken,
@@ -449,7 +418,11 @@ export async function startSandboxStep(
       ? {}
       : { revisionInstructions: context.revisionInstructions }),
     ...(browserMcp === undefined ? {} : browserMcp),
-  });
+    })
+    .catch(async (error: unknown) => {
+      await deps.repository.clearActiveJob?.(context.runId, step.id).catch(() => undefined);
+      throw error;
+    });
 
   await deps.repository.recordActiveJob(context.runId, step.id, attempt, dispatched.jobId);
 
@@ -459,76 +432,6 @@ export async function startSandboxStep(
       ? {}
       : { sandboxSessionId: dispatched.sandboxSessionId }),
   };
-}
-
-/**
- * The optional domain restriction a browser step explicitly asked for.
- *
- * Browser steps browse the public web freely by default; only an explicit `scope` or
- * `allowedDomains` in the step config narrows navigation. Missing `targetUrl` no longer
- * produces an empty allowlist that would deny everything — no explicit scope returns `[]`,
- * meaning "no extra restriction" (the provider still enforces protocol and hard-block rules).
- *
- * Explicit entries are normalised and validated the same way as before: a URL becomes its
- * host + apex + wildcard, a bare domain/wildcard stays as written, non-http protocols and
- * internal hosts (loopback / private / link-local / bare service names) are rejected.
- */
-export function deriveAllowedDomainsFromConfig(config: Record<string, unknown>): string[] {
-  const entries = [
-    ...scopeEntries(config['scope']),
-    ...scopeEntries(config['allowedDomains']),
-  ];
-  const domains = new Set<string>();
-  for (const entry of entries) {
-    if (typeof entry !== 'string') continue;
-    for (const domain of normalizeExplicitDomain(entry)) domains.add(domain);
-  }
-  return [...domains];
-}
-
-function scopeEntries(value: unknown): unknown[] {
-  if (value === undefined || value === null) return [];
-  if (typeof value === 'string') {
-    return value.split(',').map((part) => part.trim()).filter((part) => part !== '');
-  }
-  if (Array.isArray(value)) return value;
-  if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const inner = record['allowedDomains'] ?? record['domains'] ?? record['hosts'];
-    if (inner !== undefined) return scopeEntries(inner);
-  }
-  return [];
-}
-
-function normalizeExplicitDomain(raw: string): string[] {
-  const value = raw.trim();
-  if (value === '') return [];
-  if (value.includes('://')) {
-    let parsed: URL;
-    try {
-      parsed = new URL(value);
-    } catch {
-      return [];
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
-    const host = normalizeHostname(parsed.hostname);
-    if (host === '' || isBlockedHostLikelyInternal(host)) return [];
-    if (isIP(host) !== 0) return [host];
-    if (!host.includes('.')) return [];
-    const apex = host.startsWith('www.') ? host.slice('www.'.length) : host;
-    return [...new Set([host, apex, `*.${apex}`])];
-  }
-  const normalized = normalizeHostname(value);
-  if (normalized === '') return [];
-  if (normalized.startsWith('*.')) {
-    const suffix = normalized.slice(2);
-    if (suffix === '' || !suffix.includes('.') || isBlockedHostLikelyInternal(suffix)) return [];
-    return [normalized];
-  }
-  if (isBlockedHostLikelyInternal(normalized)) return [];
-  if (isIP(normalized) !== 0) return [normalized];
-  if (!normalized.includes('.')) return [];
-  return [normalized];
 }
 
 function profileIsExpired(expiresAt: string | undefined, now: number): boolean {
@@ -570,25 +473,24 @@ async function resolveExplicitBrowserProfileKey(
 }
 
 /**
- * How long a browser MCP token must stay valid for one step.
+ * Fallback lifetime of a browser MCP token, independent of any step wall-clock.
  *
- * The token is checked on every MCP request, and a human pause now stops the step's active
- * clock without stopping wall-clock time. A token minted for only `timeoutSec` would expire
- * while the operator is still typing a login, and the first tool call after resume would
- * be a 401. Add the human-wait window plus a small buffer so resume always has a live token.
+ * The gateway also accepts an expired token while its job is still active (Issue #30), so
+ * this constant is only the ceiling when no active job can be confirmed.
  */
-function browserMcpTokenTtlSec(deps: Dependencies, budget: NodeBudget): number {
-  const configured = (deps.config as { browserHumanLoginWaitSec?: number }).browserHumanLoginWaitSec;
-  const waitSec = typeof configured === 'number' && configured > 0 ? configured : 300;
-  return budget.timeoutSec + waitSec + 60;
+export const DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC = 3600;
+
+function browserMcpTokenTtlSec(): number {
+  return DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC;
 }
 
 /**
  * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
  * tools. Returns undefined for every non-browser step, so their container env stays identical.
  *
- * The token carries no Cookie, storage or CDP endpoint — only the semantic tool surface, an
- * optional explicitly-bound profileKey, and the step's explicit scope constraints.
+ * The token carries no Cookie, storage or CDP endpoint — only the semantic tool surface and
+ * an optional explicitly-bound profileKey. There is no step-level domain allowlist
+ * (Issue #30): `allowedDomains` is always `[]` (public-open, profile whitelist still applies).
  */
 async function maybeIssueBrowserMcp(
   deps: Dependencies,
@@ -623,7 +525,6 @@ async function maybeIssueBrowserMcp(
 
   const config = context.planned.effectiveConfig;
   const profileKey = await resolveExplicitBrowserProfileKey(deps, config);
-  const allowedDomains = deriveAllowedDomainsFromConfig(config);
 
   const issued = gateway.issueToken({
     actorId: deps.config.actorId,
@@ -632,12 +533,11 @@ async function maybeIssueBrowserMcp(
     nodeId: step.id,
     attempt: context.attempt,
     ...(profileKey === undefined ? {} : { profileKey }),
-    allowedDomains,
+    // Issue #30 (2A): no step-level domain allowlist; public-open, profile whitelist applies.
+    allowedDomains: [],
     // Issue #26: the gateway gates SoM annotation / coordinate click on this per-step value.
     supportsVision,
-    // Cover the active wall-clock AND a human-wait window, or a pause that is exempt from
-    // the step clock would still let the token expire and every tool after resume would 401.
-    ttlSec: browserMcpTokenTtlSec(deps, budgetFor(context)),
+    ttlSec: browserMcpTokenTtlSec(),
   });
   return {
     browserMcpUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/browser/mcp`,

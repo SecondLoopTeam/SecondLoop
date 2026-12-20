@@ -7,11 +7,9 @@ import type {
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import {
+  DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC,
   DEFAULT_BUDGET,
-  deriveAllowedDomainsFromConfig,
   executeFastStep,
-  resolveDefaultActiveWallclockSec,
-  resolveDefaultMaxTotalTokens,
   startSandboxStep,
 } from './executors.js';
 
@@ -59,7 +57,7 @@ function step(): StepNode {
       },
     ],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
   };
 }
 
@@ -111,6 +109,7 @@ function context(): NodeExecutionContext {
 function harness() {
   const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-1' }));
   const recordActiveJob = vi.fn(async () => {});
+  const clearActiveJob = vi.fn(async () => {});
   const deps = {
     config: {
       actorId: 'operator',
@@ -118,85 +117,23 @@ function harness() {
       signingSecret: 'secret',
     },
     sandbox: { dispatchSkillJob },
-    repository: { recordActiveJob },
+    repository: { recordActiveJob, clearActiveJob },
     llmGateway: {
       issueSandboxProxyToken: async () => 'token',
     },
   } as unknown as Dependencies;
-  return { deps, dispatchSkillJob, recordActiveJob };
+  return { deps, dispatchSkillJob, recordActiveJob, clearActiveJob };
 }
-
-describe('deriveAllowedDomainsFromConfig', () => {
-  it('returns no constraint when no explicit scope or allowedDomains is configured', () => {
-    // Public browsing is open by default; targetUrl alone no longer narrows navigation.
-    expect(deriveAllowedDomainsFromConfig({})).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: 'https://www.douyin.com/' })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ targetUrl: '   ' })).toEqual([]);
-  });
-
-  it('derives explicit scope entries, including a URL turned into host + apex + wildcard', () => {
-    expect(deriveAllowedDomainsFromConfig({ scope: ['douyin.com', '*.douyin.com'] })).toEqual([
-      'douyin.com',
-      '*.douyin.com',
-    ]);
-    expect(deriveAllowedDomainsFromConfig({ scope: 'example.com, *.example.com' })).toEqual([
-      'example.com',
-      '*.example.com',
-    ]);
-    expect(deriveAllowedDomainsFromConfig({ allowedDomains: ['example.com'] })).toEqual([
-      'example.com',
-    ]);
-    expect(deriveAllowedDomainsFromConfig({ scope: { allowedDomains: ['example.com'] } })).toEqual([
-      'example.com',
-    ]);
-    const fromUrl = deriveAllowedDomainsFromConfig({ scope: 'https://www.douyin.com/pricing' });
-    expect(fromUrl).toContain('douyin.com');
-    expect(fromUrl).toContain('*.douyin.com');
-    expect(fromUrl).toContain('www.douyin.com');
-  });
-
-  it('allows only the exact host for a public IP literal in scope', () => {
-    expect(deriveAllowedDomainsFromConfig({ scope: ['93.184.216.34'] })).toEqual([
-      '93.184.216.34',
-    ]);
-    expect(deriveAllowedDomainsFromConfig({ scope: ['http://93.184.216.34/page'] })).toEqual([
-      '93.184.216.34',
-    ]);
-  });
-
-  it.each([
-    'http://127.0.0.1:8080/',
-    'http://localhost:3000',
-    'http://10.0.0.5/',
-    'http://[::1]/',
-    'http://169.254.169.254/',
-    'http://redis:6379/',
-    '*.localhost',
-    'localhost',
-  ])('refuses an internal or single-label host in scope: %s', (entry) => {
-    expect(deriveAllowedDomainsFromConfig({ scope: [entry] })).toEqual([]);
-  });
-
-  it('ignores a non-http protocol in scope', () => {
-    expect(deriveAllowedDomainsFromConfig({ scope: ['ftp://example.com/file'] })).toEqual([]);
-  });
-
-  it('returns nothing for blank or unparseable scope entries', () => {
-    expect(deriveAllowedDomainsFromConfig({ scope: ['   '] })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ scope: ['not a url'] })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ scope: [42] })).toEqual([]);
-    expect(deriveAllowedDomainsFromConfig({ allowedDomains: 42 })).toEqual([]);
-  });
-});
 
 /**
  * A browser step runs without any pre-bound account and browses the public web by default.
  *
- * Its token carries no domain restriction unless the step explicitly configured a scope, and
- * it never pins an implicit site session into claims.profileKey — the gateway/provider lazily
+ * Its token never carries a step-level domain allowlist any more (Issue #30 removed
+ * `deriveAllowedDomainsFromConfig`; legacy `scope` is projected into `objective`), and it
+ * never pins an implicit site session into claims.profileKey — the gateway/provider lazily
  * injects the right site session per navigated registrable domain.
  */
-describe('startSandboxStep — browser session matching and scope', () => {
+describe('startSandboxStep — browser session matching and allowedDomains', () => {
   const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
     baseSkillId: 'browser-agent',
     baseSkillVersion: '0.1.0',
@@ -327,18 +264,19 @@ describe('startSandboxStep — browser session matching and scope', () => {
     expect(getProfile).not.toHaveBeenCalled();
   });
 
-  it('carries explicit scope constraints into the token', async () => {
+  it('always issues allowedDomains=[] even when a legacy scope is present', async () => {
     const { deps, issueToken } = browserHarness({ getProfile: async () => null });
 
     await startSandboxStep(
       deps,
       browserContext({
-        targetUrl: 'https://www.douyin.com/',
+        objective: '抓取公开视频',
         scope: ['douyin.com', '*.douyin.com'],
+        allowedDomains: ['douyin.com'],
       }),
     );
 
-    expect(issuedClaims(issueToken).allowedDomains).toEqual(['douyin.com', '*.douyin.com']);
+    expect(issuedClaims(issueToken).allowedDomains).toEqual([]);
   });
 
   it('writes an explicit active unexpired profileKey into the token claims', async () => {
@@ -432,13 +370,10 @@ describe('startSandboxStep — browser session matching and scope', () => {
     expect(getProfile).toHaveBeenCalledWith('ws-1', 'operator', 'ghost-account');
   });
 
-  it('passes the complete effectiveConfig to the sandbox dispatch payload', async () => {
+  it('passes the planned effectiveConfig to the sandbox dispatch payload', async () => {
     const { deps, dispatchSkillJob } = browserHarness({ getProfile: async () => null });
     const effectiveConfig = {
-      targetUrl: 'https://www.douyin.com/',
       objective: '抓取前 20 个视频点赞数',
-      maxPages: 8,
-      scope: ['douyin.com', '*.douyin.com'],
     };
 
     await startSandboxStep(deps, browserContext(effectiveConfig));
@@ -481,13 +416,67 @@ describe('startSandboxStep', () => {
     expect(bySlot.get('style')).toBe('a-style');
   });
 
-  it('records the active job so an abort can find it', async () => {
-    const { deps, recordActiveJob } = harness();
+  it('records the active job before dispatch and re-keys it to the real job id (P1-4)', async () => {
+    const { deps, recordActiveJob, dispatchSkillJob } = harness();
+    const order: string[] = [];
+    recordActiveJob.mockImplementation(async (...args: unknown[]) => {
+      order.push(`record:${String(args[3])}`);
+    });
+    dispatchSkillJob.mockImplementation(async () => {
+      order.push('dispatch');
+      return { jobId: 'job-1' };
+    });
 
     const dispatched = await startSandboxStep(deps, context());
 
     expect(dispatched.jobId).toBe('job-1');
-    expect(recordActiveJob).toHaveBeenCalledWith('run-1', 's-cover', 2, 'job-1');
+    // The active row exists before the container can issue its first gated request, and is
+    // then re-keyed to the real job id used by abort.
+    expect(order[0]).toBe('record:pending:run-1:s-cover:2');
+    expect(order[1]).toBe('dispatch');
+    expect(order[2]).toBe('record:job-1');
+    expect(recordActiveJob).toHaveBeenLastCalledWith('run-1', 's-cover', 2, 'job-1');
+  });
+
+  it('rolls back the active job when dispatch or container start fails', async () => {
+    const { deps, dispatchSkillJob, recordActiveJob, clearActiveJob } = harness();
+    dispatchSkillJob.mockRejectedValue(new Error('container start failed'));
+
+    await expect(startSandboxStep(deps, context())).rejects.toThrow('container start failed');
+
+    expect(recordActiveJob).toHaveBeenCalledTimes(1);
+    expect(recordActiveJob).toHaveBeenCalledWith('run-1', 's-cover', 2, 'pending:run-1:s-cover:2');
+    expect(clearActiveJob).toHaveBeenCalledWith('run-1', 's-cover');
+  });
+
+  it('dispatches a draft variant under its base skill id so references resolve (P1-3)', async () => {
+    const { deps, dispatchSkillJob } = harness();
+    const base = context();
+    await startSandboxStep(deps, {
+      ...base,
+      planned: {
+        ...base.planned,
+        node: {
+          ...step(),
+          skillRef: {
+            skillId: 'renamed-variant',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'xhs-cover-maker',
+              baseSkillVersion: '1.0.0',
+              variantId: 'v1',
+              skillMarkdown: '---\nname: renamed-variant\n---\n',
+              inputs: [],
+              outputs: [],
+            },
+          },
+        },
+      },
+    });
+
+    expect(dispatchSkillJob.mock.calls[0]?.[0]).toMatchObject({
+      skillUri: 'skill://xhs-cover-maker',
+    });
   });
 
   it('carries the operator revision notes onto the dispatch payload', async () => {
@@ -550,7 +539,7 @@ describe('executeFastStep — empty output', () => {
         },
       ],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      budget: { maxTokens: 8192 },
     };
   }
 
@@ -596,10 +585,11 @@ describe('executeFastStep — empty output', () => {
 });
 
 /**
- * Issue #23 WP1: there is no fixed step ceiling to raise for a browser step, and the budget
- * now carries the cumulative token soft limit and the 900s active wall-clock default.
+ * Issue #30: there is no step ceiling, cumulative token budget or active wall-clock. Only
+ * the single-request `maxTokens` cap remains, and the browser token TTL is an independent
+ * constant decoupled from any step timeout.
  */
-describe('startSandboxStep — step budget (Issue #23 WP1)', () => {
+describe('startSandboxStep — step budget (Issue #30)', () => {
   const BROWSER_VARIANT: NonNullable<StepNode['skillRef']>['variant'] = {
     baseSkillId: 'web-researcher',
     baseSkillVersion: '0.1.0',
@@ -648,7 +638,6 @@ describe('startSandboxStep — step budget (Issue #23 WP1)', () => {
         workspaceId: 'ws-1',
         publicBaseUrl: 'http://127.0.0.1:3099',
         signingSecret: 'secret',
-        browserHumanLoginWaitSec: 300,
       },
       sandbox: { dispatchSkillJob },
       repository: { recordActiveJob },
@@ -661,48 +650,44 @@ describe('startSandboxStep — step budget (Issue #23 WP1)', () => {
     return { deps, dispatchSkillJob, issueSandboxProxyToken, issueToken };
   }
 
-  it('does not raise maxSteps for a browser step any more', async () => {
+  it('strips legacy maxSteps/maxTotalTokens/timeoutSec from the dispatched budget', async () => {
     const { deps, dispatchSkillJob, issueSandboxProxyToken } = browserHarness();
+    const base = browserContext();
+    const legacyBudget = {
+      maxSteps: 15,
+      maxTokens: 4096,
+      maxTotalTokens: 1_500_000,
+      timeoutSec: 900,
+    } as unknown as NonNullable<StepNode['budget']>;
+    const withLegacy: NodeExecutionContext = {
+      ...base,
+      planned: { ...base.planned, node: { ...base.planned.node, budget: legacyBudget } },
+    };
 
-    await startSandboxStep(deps, browserContext());
+    await startSandboxStep(deps, withLegacy);
 
     const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
-      budget: { maxSteps: number; maxTotalTokens?: number };
+      budget: Record<string, unknown>;
     };
-    // The legacy field is carried through unchanged, but nothing inflates it to 45.
-    expect(dispatched.budget.maxSteps).toBe(15);
-    expect(dispatched.budget.maxTotalTokens).toBe(1_500_000);
+    expect(dispatched.budget).toEqual({ maxTokens: 4096 });
     const proxyBudget = (issueSandboxProxyToken.mock.calls[0]?.[0] as unknown as {
-      budget: { maxSteps: number; maxTotalTokens?: number };
+      budget: Record<string, unknown>;
     }).budget;
-    expect(proxyBudget.maxSteps).toBe(15);
-    expect(proxyBudget.maxTotalTokens).toBe(1_500_000);
+    expect(proxyBudget).toEqual({ maxTokens: 4096 });
   });
 
-  it('mints a browser MCP token that outlives the active clock plus a human wait', async () => {
+  it('mints a browser MCP token with an independent TTL (>= 3600s)', async () => {
     const { deps, issueToken } = browserHarness();
 
     await startSandboxStep(deps, browserContext());
 
     const params = issueToken.mock.calls[0]?.[0] as unknown as { ttlSec: number };
-    // Step budget timeout 600 + human wait 300 + 60s buffer.
-    expect(params.ttlSec).toBeGreaterThanOrEqual(600 + 300);
+    expect(params.ttlSec).toBe(DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC);
+    expect(params.ttlSec).toBeGreaterThanOrEqual(3600);
   });
 
-  it('DEFAULT_BUDGET carries the 900s wall-clock and 1.5M token defaults', () => {
-    expect(DEFAULT_BUDGET.maxTotalTokens).toBe(1_500_000);
-    expect(DEFAULT_BUDGET.timeoutSec).toBe(900);
-  });
-
-  it('resolves the WP1 defaults from env overrides', () => {
-    expect(resolveDefaultMaxTotalTokens({})).toBe(1_500_000);
-    expect(
-      resolveDefaultMaxTotalTokens({ SECONDLOOP_STEP_MAX_TOTAL_TOKENS: '250000' }),
-    ).toBe(250_000);
-    expect(resolveDefaultActiveWallclockSec({})).toBe(900);
-    expect(
-      resolveDefaultActiveWallclockSec({ SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC: '1200' }),
-    ).toBe(1200);
+  it('DEFAULT_BUDGET carries only the single-request output cap', () => {
+    expect(DEFAULT_BUDGET).toEqual({ maxTokens: 8192 });
   });
 });
 

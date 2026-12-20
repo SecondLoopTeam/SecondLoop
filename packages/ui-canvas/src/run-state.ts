@@ -343,11 +343,6 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'checkpoint_resolved':
       return { ...stream, lastSeq: event.seq };
 
-    // WP1 only emits the soft-limit seam; the 2A pause UI (WP2) will decide how to present
-    // it. Treat it as a no-op stream advance so it never disturbs the card.
-    case 'budget_soft_exceeded':
-      return { ...stream, lastSeq: event.seq };
-
     // Issue #25 Cap1: a real vision downgrade. The card stream only advances its seq here;
     // the execution-record timeline (drawn from the same events) renders the Chinese note.
     case 'vision_downgraded':

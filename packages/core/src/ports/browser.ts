@@ -33,10 +33,12 @@ export interface BrowserActionResult {
   newTab?: BrowserNewTabInfo;
 }
 
+export type BrowserExtractMode = 'text' | 'markdown' | 'links' | 'table_json' | 'cards';
+
 export interface BrowserExtractParams {
   sessionId: string;
   selector?: string;
-  mode: 'text' | 'markdown' | 'links' | 'table_json';
+  mode: BrowserExtractMode;
   maxChars?: number;
 }
 

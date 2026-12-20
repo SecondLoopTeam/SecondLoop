@@ -76,7 +76,7 @@ function graph(media: MediaKind): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        budget: { maxTokens: 1 },
       },
       {
         id: 'art-1',
@@ -344,7 +344,7 @@ describe('FailureRelayPanel 失败态与草稿隔离（P1-8）', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'art-2',

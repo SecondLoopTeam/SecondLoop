@@ -108,21 +108,19 @@ describeLlmGatewayPortContract('selfhost openai-compatible proxy', () => gateway
 });
 
 describe('Selfhost LLM proxy token', () => {
-  it('round-trips its claims through verification', () => {
-    const token = gateway.issueSandboxProxyToken({
+  it('round-trips its claims through verification', async () => {
+    const token = await gateway.issueSandboxProxyToken({
       actorId: 'actor-adapter-tests',
       runId: 'run-1',
       nodeId: 'node-a',
       attempt: 2,
-      budget: { maxSteps: 15, maxTokens: 4096, timeoutSec: 180 },
+      budget: { maxTokens: 4096 },
     });
-    return token.then((value) => {
-      const claims = gateway.verifySandboxProxyToken(value);
-      expect(claims?.runId).toBe('run-1');
-      expect(claims?.nodeId).toBe('node-a');
-      expect(claims?.attempt).toBe(2);
-      expect(claims?.budget.maxTokens).toBe(4096);
-    });
+    const claims = await gateway.verifySandboxProxyToken(token);
+    expect(claims?.runId).toBe('run-1');
+    expect(claims?.nodeId).toBe('node-a');
+    expect(claims?.attempt).toBe(2);
+    expect(claims?.budget.maxTokens).toBe(4096);
   });
 
   it('rejects a token whose payload was edited after signing', async () => {
@@ -131,7 +129,7 @@ describe('Selfhost LLM proxy token', () => {
       runId: 'run-1',
       nodeId: 'node-a',
       attempt: 1,
-      budget: { maxSteps: 15, maxTokens: 4096, timeoutSec: 180 },
+      budget: { maxTokens: 4096 },
     });
     const [prefix, , signature] = token.split('.');
     const forged = Buffer.from(
@@ -141,13 +139,13 @@ describe('Selfhost LLM proxy token', () => {
         runId: 'run-1',
         nodeId: 'node-a',
         attempt: 1,
-        budget: { maxSteps: 15, maxTokens: 999999, timeoutSec: 180 },
+        budget: { maxTokens: 999999 },
         expiresAtSec: Math.floor(Date.now() / 1000) + 600,
       }),
       'utf8',
     ).toString('base64url');
 
-    expect(gateway.verifySandboxProxyToken(`${prefix}.${forged}.${signature}`)).toBeNull();
+    expect(await gateway.verifySandboxProxyToken(`${prefix}.${forged}.${signature}`)).toBeNull();
   });
 
   it('refuses a proxy request with no token', async () => {
@@ -246,7 +244,7 @@ describe('role routing and advanced params', () => {
         modelRef: '',
         role: 'fast_text',
         messages: [{ role: 'user', content: 'summarise' }],
-        budget: { maxSteps: 1, maxTokens: 256, timeoutSec: 30 },
+        budget: { maxTokens: 256 },
         onDelta: async () => {},
       });
 
@@ -280,7 +278,7 @@ describe('role routing and advanced params', () => {
         modelRef: '',
         role: 'fast_text',
         messages: [{ role: 'user', content: 'summarise' }],
-        budget: { maxSteps: 1, maxTokens: 256, timeoutSec: 30 },
+        budget: { maxTokens: 256 },
         onDelta: async () => {},
       });
 
@@ -380,7 +378,7 @@ async function requestImage(
     runId: 'run-image',
     nodeId: 'card',
     attempt: 1,
-    budget: { maxSteps: 15, maxTokens: 4096, timeoutSec: 60 },
+    budget: { maxTokens: 4096 },
   });
   return imageGateway.handleImageRequest(
     new Request('http://control/api/llm/proxy/images', {

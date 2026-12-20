@@ -64,19 +64,6 @@ export interface ProposeParams {
   browserProfiles?: readonly BrowserProfileSummary[];
 }
 
-/**
- * How many model turns the home-page proposal may spend before giving up.
- *
- * The chat panel has always repaired a rejected proposal (its tool loop feeds the exact
- * `validateGraph` / `validateTypes` error back to the model). The one-shot text path had no
- * such loop, so a model that emitted a step with `inputs: []` and no incoming edge — the
- * exact shape `group/deepseek-flash` produced for the Douyin instruction — was rejected by
- * `applyMutationsLenient` on the very first try and the operator saw a bare "方案无法应用".
- * Three turns mirror the panel's practical repair budget without letting a stuck model burn
- * an unbounded number of calls.
- */
-export const MAX_PROPOSAL_ATTEMPTS = 3;
-
 export async function proposeMutations(params: ProposeParams): Promise<AgentMutateResponse> {
   if (params.scope.kind === 'node' && params.scope.mode === 'runtime') {
     // Runtime steering is not a graph edit at all. Saying so explicitly is the whole point
@@ -98,13 +85,19 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
   let repair: string | undefined;
   let lastSummary = 'Proposed change';
   let lastNonEmpty: GraphMutation[] | null = null;
+  // Historical repeat detection, not an attempt ceiling (Issue #30 rework P2-3): a model
+  // that repeats any earlier failure or any earlier proposal — including an A↔B oscillation
+  // where each turn differs from the one before — has made no progress and exits. Distinct
+  // failures keep looping.
+  const seenFailures = new Set<string>();
+  const seenMutationHashes = new Set<string>();
 
-  // Bounded repair loop: validate the proposal with the *same* primitives the route applies
-  // it with (`applyMutationsLenient` + `validateGraph` + `validateTypes`), and on failure feed
-  // the precise error back into the next turn's instruction. This is the one-shot analogue
-  // of the chat panel's `propose_workflow_changes` tool loop, which is why the panel builds a
-  // working graph where the home page used to fail.
-  for (let attempt = 0; attempt < MAX_PROPOSAL_ATTEMPTS; attempt += 1) {
+  // No fixed turn ceiling (Issue #30). The loop exits when the proposal passes validation,
+  // returns nothing usable, or repeats a failure/proposal seen on any earlier turn (an
+  // anti-idle exit, not an arbitrary attempt count). On failure the exact validator message
+  // is fed back into the next turn's instruction, which is the one-shot analogue of the
+  // chat panel's `propose_workflow_changes` tool loop.
+  for (;;) {
     const prompt = buildPrompt(params, context, repair);
 
     const reply = await params.llmGateway.invokeFastNode({
@@ -114,7 +107,9 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
       // the process happened to boot with.
       modelRef: '',
       messages: [{ role: 'user', content: prompt }],
-      budget: { maxSteps: 1, maxTokens: 4096, timeoutSec: 120 },
+      // Only the single-request output cap remains; the request timeout is the gateway's
+      // own independent constant (Issue #30).
+      budget: { maxTokens: 4096 },
       onDelta: async () => {},
     });
 
@@ -148,7 +143,12 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
         conflicts: collectConflicts(params.graph, mutations, params.scope),
       };
     }
+    const mutationHash = JSON.stringify(mutations);
+    const repeated = seenFailures.has(check.reason) || seenMutationHashes.has(mutationHash);
+    seenFailures.add(check.reason);
+    seenMutationHashes.add(mutationHash);
     lastNonEmpty = mutations;
+    if (repeated) break;
     repair = check.reason;
   }
 
@@ -335,7 +335,7 @@ export function describeAccountConnections(
   connections: readonly AccountConnectionSummary[],
 ): string {
   const rules =
-    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。Target URL 可选：需求没有给出具体网址时不要编造固定网址，由浏览器步骤自主搜索站点或进入目标官网。浏览器类任务优先推荐 `browser-agent` 技能，兼容使用 `web-researcher`。';
+    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。浏览器步骤只需在 node.config.objective 写清目标（可含起始网址/站点名；需求没有给出网址时不要编造固定网址，写站点名让浏览器步骤自行搜索）；不要再填 targetUrl、maxPages、scope。浏览器类任务优先推荐 `browser-agent` 技能，兼容使用 `web-researcher`。';
   if (connections.length === 0) {
     return [
       '可用账号连接：（暂无）',
@@ -356,6 +356,17 @@ export function describeAccountConnections(
   ].join('\n');
 }
 
+/** One config field as the prompt shows it: key, type, required/default and description. */
+export function describeConfigField(field: SkillSummary['configSchema'][number]): string {
+  const parts = [`${field.key}:${field.type}`];
+  if (field.required) parts.push('required');
+  if (field.default !== undefined) parts.push(`default=${JSON.stringify(field.default)}`);
+  if (field.description !== undefined && field.description !== '') {
+    parts.push(`(${field.description})`);
+  }
+  return parts.join(' ');
+}
+
 function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: string): string {
   const scopeLine =
     params.scope.kind === 'node'
@@ -369,7 +380,7 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
           .join(',')}] out=[${skill.outputs
           .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
-          .join(',')}] config=[${skill.configSchema.map((field) => field.key).join(',')}]${
+          .join(',')}] config=[${skill.configSchema.map(describeConfigField).join(',')}]${
           skillDeclaresBrowserTools(skill.allowedTools) ? ' browser' : ''
         }`,
     )
@@ -427,7 +438,7 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
     '- Every step must declare at least one input port AND be connected from an upstream artifact into that input port. A step with `inputs: []` and no incoming edge is an orphan the validator rejects.',
     '- A skill whose palette entry shows `in=[]` declares no input ports of its own. If you place such a skill in the pipeline you MUST add an input port to that step (dataType matching the upstream artifact) and connect an upstream artifact into it — do not leave `inputs: []`.',
     '- Wire each link as: entry artifact → step (artifact→step, slot = the step input port) → output artifact (step→artifact, slot = the step output port).',
-    '- Browser steps: do NOT write a "no login" / "must not log in" prohibition into a step\'s `scope` or `objective` unless the operator explicitly demands it. At runtime a login wall pauses the step for a human to log in and then continues; baking in that prohibition only deadlocks the step at the wall. A `scope` that only lists allowed domains is fine.',
+    '- Browser steps: do NOT write a "no login" / "must not log in" prohibition into a step\'s `objective` unless the operator explicitly demands it. At runtime a login wall pauses the step for a human to log in and then continues; baking in that prohibition only deadlocks the step at the wall.',
     '',
     'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
     renderGraphMutationExample(),

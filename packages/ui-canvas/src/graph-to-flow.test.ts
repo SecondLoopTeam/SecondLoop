@@ -46,7 +46,7 @@ function step(id: string, overrides: Partial<StepNode> = {}): StepNode {
     inputs: [port('source', { media: 'markdown', cardinality: 'single' })],
     outputs: [port('card', { media: 'image', cardinality: 'single' })],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+    budget: { maxTokens: 100_000 },
     ...overrides,
   };
 }
@@ -507,6 +507,7 @@ describe('Chinese static edge labels', () => {
         edge('bad', 'img', 'writer', 'source', 'data'),
         edge('warn', 'note', 'jsonStep', 'note', 'data'),
         { id: 'loop', source: 'writer', target: 'card', slot: 'card', kind: 'loop', direction: 'step_to_artifact', maxIterations: 3 },
+        { id: 'loop-open', source: 'writer', target: 'card', slot: 'card', kind: 'loop', direction: 'step_to_artifact' },
         { id: 'prune', source: 'writer', target: 'card', slot: 'card', kind: 'prune', direction: 'step_to_artifact' },
         { id: 'branch', source: 'writer', target: 'card', slot: 'card', kind: 'branch', direction: 'step_to_artifact', condition: '审核通过' },
       ],
@@ -514,7 +515,10 @@ describe('Chinese static edge labels', () => {
     const byId = new Map(graphToFlow(g, {}).edges.map((entry) => [entry.id, entry]));
     expect(byId.get('bad')?.label).toBe('source · 格式不匹配');
     expect(byId.get('warn')?.label).toBe('note · 请检查字段');
+    // maxIterations is only shown when the user set it; there is no implicit 20 ceiling.
     expect(byId.get('loop')?.label).toBe('最多循环 3 次');
+    expect(byId.get('loop-open')?.label).toBe('循环');
+    expect(byId.get('loop-open')?.data?.maxIterations).toBeUndefined();
     expect(byId.get('prune')?.label).toBe('未采用分支');
     expect(byId.get('branch')?.label).toBe('审核通过');
   });

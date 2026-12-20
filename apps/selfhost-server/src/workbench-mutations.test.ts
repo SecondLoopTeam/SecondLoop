@@ -49,7 +49,7 @@ function step(id: string, label: string): StepNode {
     inputs: [PORT('upstream')],
     outputs: [PORT('result')],
     config: {},
-    budget: { maxSteps: 5, maxTokens: 2048, timeoutSec: 60 },
+    budget: { maxTokens: 2048 },
   };
 }
 

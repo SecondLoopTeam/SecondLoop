@@ -24,7 +24,7 @@ function graph(): GraphIR {
         config: {},
         inputs: [],
         outputs: [],
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       { id: 'art-1', nodeType: 'artifact', label: '报告', dataType: { media: 'markdown', cardinality: 'single' } },
     ],

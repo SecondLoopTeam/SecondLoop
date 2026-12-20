@@ -56,7 +56,7 @@ function skillStep(id,label,inputs,outputs,config={}){return{id,nodeType:'step',
 function dataEdge(nodes,source,target,slot){const s=nodes.find(n=>n.id===source);const direction=s?.nodeType==='artifact'?'artifact_to_step':'step_to_artifact';return{id:`e-${source}-${target}-${slot}`,source,target,slot,kind:'data',direction};}
 function flowGraph(graphId,prefix,stepLabel,sourceUrl,outLabel='抓取结果',outType='json'){
   const briefId=`${prefix}-brief`,stepId=`${prefix}-step`,outId=`${prefix}-out`;
-  const nodes=[artifactNode(briefId,'任务对象（抖音主页）','markdown','single',{sourceInput:{value:sourceUrl}}),skillStep(stepId,stepLabel,[port('target','任务对象','markdown')],[port('report',outLabel,outType)],{targetUrl:sourceUrl}),artifactNode(outId,outLabel,outType,'single')];
+  const nodes=[artifactNode(briefId,'任务对象（抖音主页）','markdown','single',{sourceInput:{value:sourceUrl}}),skillStep(stepId,stepLabel,[port('target','任务对象','markdown')],[port('report',outLabel,outType)],{objective:`打开 ${sourceUrl} 并按任务说明抓取网页内容`}),artifactNode(outId,outLabel,outType,'single')];
   const edges=[dataEdge(nodes,briefId,stepId,'target'),dataEdge(nodes,stepId,outId,'report')];
   return{graph:{graphId,version:1,blackboardSchemaVersion:1,nodes,edges},ids:{briefId,stepId,outId},positions:{[briefId]:{x:0,y:0},[stepId]:{x:360,y:0},[outId]:{x:720,y:0}}};
 }

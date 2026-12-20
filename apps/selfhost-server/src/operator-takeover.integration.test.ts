@@ -29,7 +29,6 @@ interface State {
   queued: Array<{ location: { runId: string; nodeId: string; attempt: number }; command: Record<string, unknown> }>;
   resolvedInterruptions: Array<{ sessionId: string; selector?: string; outcome: string; hint?: string }>;
   idleStops: string[];
-  timers: Array<{ id: number; ms: number; cleared: boolean }>;
 }
 
 function build() {
@@ -43,23 +42,8 @@ function build() {
     queued: [],
     resolvedInterruptions: [],
     idleStops: [],
-    timers: [],
   };
-  let nextTimer = 0;
   const hubDeps: StepControlHubDeps = {
-    unattendedTimeoutMs: 600_000,
-    operatorIdleTimeoutMs: 30 * 60 * 1000,
-    now: () => 1_000_000,
-    setTimer: (_fn, ms) => {
-      nextTimer += 1;
-      const timer = { id: nextTimer, ms, cleared: false };
-      state.timers.push(timer);
-      return timer.id as unknown as ReturnType<typeof setTimeout>;
-    },
-    clearTimer: (id) => {
-      const timer = state.timers.find((entry) => entry.id === (id as unknown as number));
-      if (timer !== undefined) timer.cleared = true;
-    },
     pauseClock: (location) => {
       state.pausedClocks.push(location);
     },
@@ -78,7 +62,7 @@ function build() {
           checkpointKind: params.checkpointKind,
           checkpointId: params.checkpointId,
           stallReason: params.stallReason,
-          deadlineAtMs: params.deadlineAtMs,
+          ...(params.deadlineAtMs === undefined ? {} : { deadlineAtMs: params.deadlineAtMs }),
           ...(params.browserSessionId === undefined
             ? {}
             : { browserSessionId: params.browserSessionId }),
@@ -107,9 +91,6 @@ function build() {
     listBrowserSessions: () => [SESSION],
     setBrowserSessionStatus: async (sessionId, status) => {
       state.statuses.push({ sessionId, status });
-    },
-    onOperatorIdleStop: async ({ message }) => {
-      state.idleStops.push(message);
     },
   };
   const hub = new StepControlHub(hubDeps);
@@ -156,7 +137,7 @@ function build() {
       },
     },
     stepControl,
-    verifyProxyToken: (token: string) =>
+    verifyProxyToken: async (token: string) =>
       token === 'job-token'
         ? {
             version: 1,
@@ -164,7 +145,7 @@ function build() {
             runId: 'run-1',
             nodeId: 'step-1',
             attempt: 1,
-            budget: { maxSteps: 0, maxTokens: 1000, timeoutSec: 60 },
+            budget: { maxTokens: 1000 },
             expiresAtSec: 9_999_999_999,
           }
         : null,
@@ -280,24 +261,23 @@ describe('harness-first freeze receipt closes the double gate (P0-1)', () => {
     expect(receipt.status).toBe(200);
     expect(await receipt.json()).toMatchObject({ ok: true, mode: 'operator_takeover' });
 
-    // The control plane published the checkpoint, paused the clock, marked the session and
-    // armed the 30-minute idle timer exactly once.
+    // The control plane published the checkpoint, paused the clock and marked the session
+    // exactly once; no auto-stop timer is armed (Issue #30).
     const waiting = state.published.filter(
       (event) => event.kind === 'checkpoint_waiting' && event.payload['checkpointKind'] === 'operator_takeover',
     );
     expect(waiting).toHaveLength(1);
     expect(state.pausedClocks).toEqual([LOCATION]);
     expect(state.statuses).toContainEqual({ sessionId: 'sess-1', status: 'awaiting_human_login' });
-    expect(state.timers.filter((timer) => timer.ms === 30 * 60 * 1000 && !timer.cleared)).toHaveLength(1);
+    expect(state.idleStops).toHaveLength(0);
 
-    // A repeated receipt is deduped — no second publish or timer.
+    // A repeated receipt is deduped — no second publish.
     await post(api, '/internal/control/paused', {}, { authorization: 'Bearer job-token' });
     expect(
       state.published.filter(
         (event) => event.kind === 'checkpoint_waiting' && event.payload['checkpointKind'] === 'operator_takeover',
       ),
     ).toHaveLength(1);
-    expect(state.timers.filter((timer) => timer.ms === 30 * 60 * 1000)).toHaveLength(1);
 
     // 3. Hand-back with a hint resolves in place, restores the browser, clears the takeover
     //    record and queues only the hint (the stale pause was already consumed).
@@ -310,7 +290,6 @@ describe('harness-first freeze receipt closes the double gate (P0-1)', () => {
     expect(hub.stalledFor(LOCATION)).toBeUndefined();
     expect(state.statuses).toContainEqual({ sessionId: 'sess-1', status: 'active' });
     expect(hub.drainCommands(LOCATION).map((command) => command.kind)).toEqual(['hint']);
-    expect(state.timers.every((timer) => timer.cleared)).toBe(true);
     expect(state.published.some((event) => event.kind === 'checkpoint_resolved')).toBe(true);
   });
 

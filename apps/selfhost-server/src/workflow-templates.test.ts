@@ -166,10 +166,15 @@ describe('workflow-templates', () => {
     expect(deliverables.length).toBe(2);
   });
 
-  it('creates template steps with the 900s active wall-clock default (P1-3)', () => {
+  it('creates template steps with only the single-request maxTokens cap (Issue #30)', () => {
     const graph = buildTemplateGraph('brief-to-card', 'g-test', ALL);
     for (const node of graph.nodes) {
-      if (node.nodeType === 'step') expect(node.budget?.timeoutSec).toBe(900);
+      if (node.nodeType === 'step') {
+        expect(node.budget).toEqual({ maxTokens: 8192 });
+        expect(node.budget).not.toHaveProperty('maxSteps');
+        expect(node.budget).not.toHaveProperty('timeoutSec');
+        expect(node.budget).not.toHaveProperty('maxTotalTokens');
+      }
     }
   });
 });

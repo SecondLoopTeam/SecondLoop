@@ -4,10 +4,10 @@ import type {
   DataTypeSpec,
   GraphIR,
   GraphNode,
+  NodeBudget,
   PortSpec,
   StepNode,
 } from '../contracts/graph.js';
-import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC } from '../contracts/graph.js';
 import type { TypeDiagnostic, TypeMatchState } from '../contracts/mutation.js';
 import { compareDataTypes, worstState } from './data-type.js';
 
@@ -33,7 +33,6 @@ export type GraphIssueCode =
   | 'duplicate_port_slot'
   | 'invalid_port_slot'
   | 'loop_edge_without_iteration_ceiling'
-  | 'loop_iteration_ceiling_exceeded'
   | 'unbounded_cycle'
   | 'invalid_budget'
   | 'light_step_without_spec'
@@ -47,16 +46,9 @@ export interface GraphIssue {
   edgeId?: string;
 }
 
-/** The plan's hard ceiling on quality-loop iterations, whatever an edge declares. */
-export const MAX_LOOP_ITERATIONS = 20;
-
-/** Default applied when a `loop` edge omits `maxIterations`. */
-export const DEFAULT_LOOP_ITERATIONS = 20;
-
-export const DEFAULT_STEP_BUDGET = {
-  maxSteps: 15,
+/** Default per-step budget: only the single-request output cap remains (Issue #30). */
+export const DEFAULT_STEP_BUDGET: NodeBudget = {
   maxTokens: 8192,
-  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
 };
 
 export function isArtifactNode(node: GraphNode): node is ArtifactNode {
@@ -165,21 +157,13 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
 
     issues.push(...validateEdgeBipartite(edge, source, target));
 
-    if (edge.kind === 'loop') {
-      if (edge.maxIterations !== undefined) {
-        if (edge.maxIterations < 1) {
-          issues.push({
-            code: 'loop_edge_without_iteration_ceiling',
-            message: `loop edge "${edge.id}" has maxIterations ${edge.maxIterations}; must be >= 1`,
-            edgeId: edge.id,
-          });
-        } else if (edge.maxIterations > MAX_LOOP_ITERATIONS) {
-          issues.push({
-            code: 'loop_iteration_ceiling_exceeded',
-            message: `loop edge "${edge.id}" declares maxIterations ${edge.maxIterations}; the hard ceiling is ${MAX_LOOP_ITERATIONS}`,
-            edgeId: edge.id,
-          });
-        }
+    if (edge.kind === 'loop' && edge.maxIterations !== undefined) {
+      if (edge.maxIterations < 1) {
+        issues.push({
+          code: 'loop_edge_without_iteration_ceiling',
+          message: `loop edge "${edge.id}" has maxIterations ${edge.maxIterations}; must be >= 1`,
+          edgeId: edge.id,
+        });
       }
     }
   }
@@ -264,7 +248,10 @@ function validateStepNode(node: StepNode): GraphIssue[] {
       nodeId: node.id,
     });
   }
-  if (node.budget.maxSteps < 1 || node.budget.timeoutSec < 1 || node.budget.maxTokens < 0) {
+  if (
+    node.budget?.maxTokens !== undefined &&
+    (!Number.isFinite(node.budget.maxTokens) || node.budget.maxTokens < 0)
+  ) {
     issues.push({
       code: 'invalid_budget',
       message: `step "${node.id}" has an invalid budget`,

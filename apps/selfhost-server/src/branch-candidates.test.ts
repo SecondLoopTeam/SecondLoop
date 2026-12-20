@@ -19,7 +19,7 @@ function graph(): GraphIR {
     nodes: [
       { id: 'pick', nodeType: 'step', label: 'Pick', kind: 'light', executionTier: 'fast',
         lightSpec: { mode: 'builtin_transform', transformOp: 'merge_inputs' },
-        inputs: [], outputs: [], config: {}, budget: { maxSteps: 15, maxTokens: 1, timeoutSec: 60 } },
+        inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
       { id: 'sel', nodeType: 'artifact', label: 'Sel', dataType: img },
       { id: 'a', nodeType: 'artifact', label: 'A', dataType: img },
       { id: 'b', nodeType: 'artifact', label: 'B', dataType: img },
@@ -47,7 +47,7 @@ describe('branchCandidatesOf', () => {
     });
     plain.nodes.push({ id: 'mk', nodeType: 'step', label: 'Mk', kind: 'light', executionTier: 'fast',
       lightSpec: { mode: 'builtin_transform', transformOp: 'merge_inputs' },
-      inputs: [], outputs: [], config: {}, budget: { maxSteps: 15, maxTokens: 1, timeoutSec: 60 } });
+      inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } });
     plain.nodes.push({ id: 'plain', nodeType: 'artifact', label: 'Plain',
       dataType: { media: 'image', cardinality: 'single' } });
     expect(branchCandidatesOf(plain, 'plain')).toEqual([]);

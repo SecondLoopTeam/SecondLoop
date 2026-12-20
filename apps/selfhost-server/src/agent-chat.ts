@@ -1,5 +1,5 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { convertToModelMessages, safeValidateUIMessages, stepCountIs, streamText, tool } from 'ai';
+import { convertToModelMessages, isLoopFinished, safeValidateUIMessages, streamText, tool } from 'ai';
 import type { ToolSet, UIMessage } from 'ai';
 import { z } from 'zod';
 import type {
@@ -110,7 +110,16 @@ export function listSkillsForAgent(skills: readonly SkillSummary[]): Record<stri
       skillVersion: '1.0.0',
       inputs: skill.inputs.map(toPort),
       outputs: skill.outputs.map(toPort),
-      configKeys: skill.configSchema.map((field) => field.key),
+      // Typed list so the model never has to guess a field's shape (a legacy `scope`
+      // declared as array was written as free text precisely because only key names were
+      // shown). Legacy browser keys are already projected away before planning.
+      configKeys: skill.configSchema.map((field) => ({
+        key: field.key,
+        type: field.type,
+        required: field.required,
+        ...(field.default === undefined ? {} : { default: field.default }),
+        ...(field.description === undefined ? {} : { description: field.description }),
+      })),
       // Lets the model tell a browser step (which can bind a website account) from a plain one.
       browser: skillDeclaresBrowserTools(skill.allowedTools),
     })),
@@ -162,18 +171,16 @@ function isValidPort(value: unknown): boolean {
   return typeof port['slot'] === 'string' && port['slot'] !== '' && isValidDataType(port['dataType']);
 }
 
-/** Matches `validateStepNode`'s budget floor so a `{}` budget cannot slip through. */
+/**
+ * Matches `validateStepNode`'s budget rule (Issue #30): `budget` is optional and only the
+ * single-request `maxTokens` cap remains. `maxSteps` / `maxTotalTokens` / `timeoutSec` are
+ * legacy fields the runtime ignores.
+ */
 function isValidBudget(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const budget = value as Record<string, unknown>;
-  return (
-    Number.isFinite(budget['maxSteps']) &&
-    (budget['maxSteps'] as number) >= 1 &&
-    Number.isFinite(budget['maxTokens']) &&
-    (budget['maxTokens'] as number) >= 0 &&
-    Number.isFinite(budget['timeoutSec']) &&
-    (budget['timeoutSec'] as number) >= 1
-  );
+  if (budget['maxTokens'] === undefined) return true;
+  return Number.isFinite(budget['maxTokens']) && (budget['maxTokens'] as number) >= 0;
 }
 
 /**
@@ -255,8 +262,8 @@ export function validateMutationStructure(
             }
           }
         }
-        if (!isValidBudget(nodeRecord['budget'])) {
-          return `第 ${position} 条 addStep 的 node.budget 必须包含有限数字 maxSteps/maxTokens/timeoutSec（maxSteps≥1、timeoutSec≥1、maxTokens≥0）。`;
+        if (nodeRecord['budget'] !== undefined && !isValidBudget(nodeRecord['budget'])) {
+          return `第 ${position} 条 addStep 的 node.budget 若提供，maxTokens 必须是非负有限数字（budget 可省略）。`;
         }
       }
     }
@@ -636,8 +643,8 @@ export function buildSystemPrompt(
     '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
     '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
     '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
-    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。Target URL 可选，未提供时不要编造固定网址，由浏览器步骤自主搜索站点或进入目标官网；浏览器类任务优先选用 `browser-agent` 技能，兼容使用 `web-researcher`。',
-    '- 不要为浏览器步骤的 scope / objective 写入「不登录」「无需登录」「禁止登录」等禁止登录的强禁令，除非操作者明确要求禁止登录：运行时遇到登录墙会主动请求人工登录并继续，写入此禁令只会让步骤在登录墙前卡死。',
+    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务优先选用 `browser-agent` 技能，兼容使用 `web-researcher`。',
+    '- 不要为浏览器步骤的 objective 写入「不登录」「无需登录」「禁止登录」等禁止登录的强禁令，除非操作者明确要求禁止登录：运行时遇到登录墙会主动请求人工登录并继续，写入此禁令只会让步骤在登录墙前卡死。',
     '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',
     '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
     '- 单节点模式下只能用 updateStep / updateArtifactType / setApproval / setSourceInput 等单节点修改，不能新增/删除节点或改连线。',
@@ -658,40 +665,6 @@ export interface AgentChatParams {
   scope?: unknown;
   messages: unknown;
 }
-
-/**
- * Hard ceiling on model steps for one chat turn.
- *
- * Five was too tight: a model that needs inspect → propose → (repair → propose) → summary
- * hit the ceiling at step 5 with `finishReason: "tool-calls"`, leaving only red tool cards
- * and no prose. Eight leaves room for two more repair rounds.
- */
-export const AGENT_MAX_STEPS = 8;
-
-/** The final, 0-indexed step: index 7 when `AGENT_MAX_STEPS` is 8. */
-export const AGENT_FINAL_STEP = AGENT_MAX_STEPS - 1;
-
-/**
- * Disable tools on the last step so the model must spend it writing a closing summary.
- *
- * Without this a model that kept calling tools simply ran out of budget: the run ended on
- * `finishReason: "tool-calls"` with no text, so the operator saw failed cards and no
- * explanation. Exported as a pure function so the behaviour is testable without a model.
- */
-export function prepareAgentStep(stepNumber: number): { toolChoice: 'none' } | undefined {
-  return stepNumber >= AGENT_FINAL_STEP ? { toolChoice: 'none' } : undefined;
-}
-
-/**
- * Appended to the system prompt on the forced final step.
- *
- * `toolChoice: 'none'` stops new tool calls, but a model that was mid-tool-loop can still
- * answer with an empty or cryptic turn when the tools vanish. This one line tells it what
- * the step is (the last one) and what to do instead (summarise in Simplified Chinese), so
- * the turn reliably ends with readable prose.
- */
-export const FINAL_STEP_HINT =
-  '注意：本轮是本次对话的最后一步，且已禁用工具调用。请不要再请求任何工具，直接用简体中文总结已完成的进展、已提交方案的校验结果，或说明仍未解决的阻塞原因。';
 
 /**
  * Build and return the UI-message stream for one chat turn.
@@ -799,17 +772,10 @@ export async function streamAgentChat(
     system: systemPrompt,
     messages: modelMessages,
     tools: createWorkflowAgentTools(snapshot),
-    // Eight steps: inspect → propose → (repair → propose) → (repair → propose) → summary,
-    // still bounded for a model stuck in a retry loop.
-    stopWhen: stepCountIs(AGENT_MAX_STEPS),
-    // On the final step, force a text summary instead of another tool call, so a model that
-    // kept calling tools ends with prose rather than a `finishReason: "tool-calls"` dead stop.
-    // The system override repeats the full prompt (an override replaces it) plus the hint.
-    prepareStep: ({ stepNumber }) => {
-      const step = prepareAgentStep(stepNumber);
-      if (step === undefined) return undefined;
-      return { ...step, system: `${systemPrompt}\n\n${FINAL_STEP_HINT}` };
-    },
+    // No fixed step ceiling (Issue #30). The SDK's default is one step, so the explicit
+    // `isLoopFinished()` condition lets the tool loop continue until the model naturally
+    // ends its turn with a non-tool-call response.
+    stopWhen: isLoopFinished(),
     abortSignal: signal,
     // One retry absorbs a single network blip without making a hard 5xx
     //（or a bad key) wait ~10s through the SDK's default backoff before failing.

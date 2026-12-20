@@ -1,14 +1,21 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { NodeBudget } from '@secondloop/core';
-import { createSelfhostLlmGateway, resolveStepTokenLimits } from '../src/llm-gateway.js';
+import {
+  createSelfhostLlmGateway,
+  DEFAULT_IMAGE_REQUEST_TIMEOUT_MS,
+  DEFAULT_MODEL_REQUEST_TIMEOUT_MS,
+  resolveImageRequestTimeoutMs,
+  resolveModelRequestTimeoutMs,
+} from '../src/llm-gateway.js';
 
 /**
- * Silent upstream retries and the cumulative token budget.
+ * Silent upstream retries, token renewal and the removed cumulative token budget.
  *
- * Both are behaviours a real network produces and a happy-path contract test never sees, so
- * they are pinned here with an injected `fetch`: a transient 5xx or a dropped connection must
- * be retried without surfacing, a hard 4xx must fail at once, and the per-(run,node,attempt)
- * token total must raise the soft signal once and hard-stop with a Chinese error.
+ * Retries are pinned with an injected `fetch`: a transient 5xx or a dropped connection must
+ * be retried without surfacing, and a hard 4xx must fail at once. Issue #30 removed the
+ * cumulative token soft/hard budget, so these also pin that a long step keeps making
+ * requests, that the `usage` frame survives, and that an expired token is accepted while
+ * its job is active and rejected once the job is gone.
  */
 
 function okSse(delta = 'hello', promptTokens = 3, completionTokens = 2): Response {
@@ -27,7 +34,10 @@ function okSse(delta = 'hello', promptTokens = 3, completionTokens = 2): Respons
 
 function makeGateway(
   fetchImpl: typeof fetch,
-  onBudgetSoftLimit?: (event: { tokens: number; softLimit: number; hardLimit: number }) => void,
+  options: {
+    proxyTokenTtlSec?: number;
+    isJobActive?: (claims: { runId: string; nodeId: string; attempt: number }) => Promise<boolean>;
+  } = {},
 ) {
   return createSelfhostLlmGateway({
     llm: {
@@ -37,11 +47,11 @@ function makeGateway(
       imageModel: 'fixture/image',
     },
     signingSecret: 'unit-test-signing-secret',
-    proxyTokenTtlSec: 60,
+    proxyTokenTtlSec: options.proxyTokenTtlSec ?? 60,
     fetchImpl,
     // The whole point: run the retry path instantly.
     retryDelayMs: 0,
-    ...(onBudgetSoftLimit === undefined ? {} : { onBudgetSoftLimit }),
+    ...(options.isJobActive === undefined ? {} : { isJobActive: options.isJobActive }),
   });
 }
 
@@ -54,7 +64,7 @@ async function tokenFor(
     runId: 'run-x',
     nodeId: 'node-y',
     attempt: 1,
-    budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 30, ...budget },
+    budget: { maxTokens: 100, ...budget },
   });
 }
 
@@ -81,7 +91,7 @@ describe('invokeFastNode upstream retry', () => {
       modelRef: '',
       role: 'agent',
       messages: [{ role: 'user', content: 'hi' }],
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 30 },
+      budget: { maxTokens: 100 },
       onDelta: async () => {},
     });
 
@@ -103,7 +113,7 @@ describe('invokeFastNode upstream retry', () => {
         modelRef: '',
         role: 'agent',
         messages: [{ role: 'user', content: 'hi' }],
-        budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 30 },
+        budget: { maxTokens: 100 },
         onDelta: async () => {},
       }),
     ).rejects.toThrow(/401/u);
@@ -124,7 +134,7 @@ describe('invokeFastNode upstream retry', () => {
       modelRef: '',
       role: 'agent',
       messages: [{ role: 'user', content: 'hi' }],
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 30 },
+      budget: { maxTokens: 100 },
       onDelta: async () => {},
     });
     expect(result.outputText).toBe('ok');
@@ -132,16 +142,39 @@ describe('invokeFastNode upstream retry', () => {
   });
 });
 
-describe('handleProxyRequest cumulative token budget', () => {
-  it('does not stop at a request count: a long step keeps making requests when tokens are fine', async () => {
+describe('single-request timeouts (Issue #30)', () => {
+  it('defaults to 5 minutes for models and 10 minutes for images', () => {
+    expect(DEFAULT_MODEL_REQUEST_TIMEOUT_MS).toBe(300_000);
+    expect(DEFAULT_IMAGE_REQUEST_TIMEOUT_MS).toBe(600_000);
+    expect(resolveModelRequestTimeoutMs({})).toBe(300_000);
+    expect(resolveImageRequestTimeoutMs({})).toBe(600_000);
+  });
+
+  it('honours env overrides and ignores invalid values', () => {
+    expect(
+      resolveModelRequestTimeoutMs({ SECONDLOOP_MODEL_REQUEST_TIMEOUT_MS: '120000' }),
+    ).toBe(120_000);
+    expect(resolveModelRequestTimeoutMs({ SECONDLOOP_MODEL_REQUEST_TIMEOUT_MS: '0' })).toBe(
+      300_000,
+    );
+    expect(
+      resolveImageRequestTimeoutMs({ SECONDLOOP_IMAGE_REQUEST_TIMEOUT_MS: '900000' }),
+    ).toBe(900_000);
+    expect(resolveImageRequestTimeoutMs({ SECONDLOOP_IMAGE_REQUEST_TIMEOUT_MS: 'nope' })).toBe(
+      600_000,
+    );
+  });
+});
+
+describe('handleProxyRequest has no cumulative token budget (Issue #30)', () => {
+  it('does not stop at a request count: a long step keeps making requests', async () => {
     let calls = 0;
     const fetchImpl = (async () => {
       calls += 1;
       return okSse('ok', 1, 1);
     }) as unknown as typeof fetch;
     const gateway = makeGateway(fetchImpl);
-    // maxSteps is 1 on purpose: it must have no effect any more.
-    const token = await tokenFor(gateway, { maxSteps: 1, maxTotalTokens: 1_000 });
+    const token = await tokenFor(gateway);
 
     for (let index = 0; index < 6; index += 1) {
       const response = await gateway.handleProxyRequest(proxyRequest(token));
@@ -152,106 +185,133 @@ describe('handleProxyRequest cumulative token budget', () => {
     expect(calls).toBe(6);
   });
 
-  it('fires the soft signal once when accumulated tokens cross the soft limit', async () => {
-    let calls = 0;
-    const softEvents: Array<{ tokens: number; softLimit: number; hardLimit: number }> = [];
-    const fetchImpl = (async () => {
-      calls += 1;
-      return okSse('ok', 40, 20); // 60 tokens per request
-    }) as unknown as typeof fetch;
-    const gateway = makeGateway(fetchImpl, (event) => softEvents.push(event));
-    const token = await tokenFor(gateway, { maxTotalTokens: 100 }); // soft 100, hard 150
-
-    const first = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-    expect(first).not.toContain('budgetSoftExceeded');
-    expect(softEvents).toHaveLength(0);
-
-    const second = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-    // 60 + 60 = 120: soft crossed, hard not yet.
-    expect(second).toContain('budgetSoftExceeded');
-    expect(second).not.toContain('为保护费用');
-    expect(softEvents).toEqual([
-      expect.objectContaining({ tokens: 120, softLimit: 100, hardLimit: 150 }),
-    ]);
-
-    // Crossing again must not re-notify.
-    const third = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-    expect(third).toContain('"delta":"ok"');
-    expect(softEvents).toHaveLength(1);
-    expect(calls).toBe(3);
-  });
-
-  it('hard-stops with a Chinese error once accumulated tokens reach 1.5x the soft limit', async () => {
-    let calls = 0;
-    const fetchImpl = (async () => {
-      calls += 1;
-      return okSse('ok', 80, 40); // 120 tokens per request
-    }) as unknown as typeof fetch;
+  it('still yields the usage frame for the cost readout', async () => {
+    const fetchImpl = (async () => okSse('ok', 7, 5)) as unknown as typeof fetch;
     const gateway = makeGateway(fetchImpl);
-    const token = await tokenFor(gateway, { maxTotalTokens: 100 }); // hard 150
+    const token = await tokenFor(gateway);
 
-    await (await gateway.handleProxyRequest(proxyRequest(token))).text(); // 120, below hard
-    const crossing = await (await gateway.handleProxyRequest(proxyRequest(token))).text(); // 240
-    expect(crossing).toContain('为保护费用，本步骤累计消耗已达上限');
-    expect(crossing).toContain('240');
-    expect(calls).toBe(2);
-
-    // The next request is refused before reaching upstream at all.
-    const blocked = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-    expect(blocked).toContain('为保护费用，本步骤累计消耗已达上限');
-    expect(calls).toBe(2);
-  });
-
-  it('reclaims an expired counter so a fresh token for the same step starts at zero', async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
-      let calls = 0;
-      const fetchImpl = (async () => {
-        calls += 1;
-        return okSse('ok', 80, 40);
-      }) as unknown as typeof fetch;
-      const gateway = makeGateway(fetchImpl);
-      const first = await tokenFor(gateway, { maxTotalTokens: 100 });
-      // Spend past the hard cap (150) so the counter is over the ceiling.
-      await (await gateway.handleProxyRequest(proxyRequest(first))).text();
-      const blocked = await (await gateway.handleProxyRequest(proxyRequest(first))).text();
-      expect(blocked).toContain('为保护费用');
-      // Past the token TTL the old counter entry expires and must be reclaimed.
-      vi.setSystemTime(new Date('2030-01-01T00:02:00.000Z'));
-      const fresh = await tokenFor(gateway, { maxTotalTokens: 100 });
-      const response = await gateway.handleProxyRequest(proxyRequest(fresh));
-      const body = await response.text();
-      expect(body).not.toContain('为保护费用');
-      expect(body).toContain('"delta":"ok"');
-      // first request + crossing request + the fresh request after expiry
-      expect(calls).toBe(3);
-    } finally {
-      vi.useRealTimers();
-    }
+    const body = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
+    expect(body).toContain('"usage":{"promptTokens":7,"completionTokens":5}');
+    expect(body).toContain('"done":true');
   });
 });
 
-describe('resolveStepTokenLimits', () => {
-  it('defaults to 1.5M soft / 2.25M hard and honours env override', () => {
-    expect(resolveStepTokenLimits(undefined, {})).toEqual({
-      softLimit: 1_500_000,
-      hardLimit: 2_250_000,
+describe('active-job token renewal (Issue #30)', () => {
+  it('rejects an unexpired token immediately once its job is no longer active (P1-4)', async () => {
+    const fetchImpl = (async () => okSse('ok')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: 60,
+      isJobActive: async () => false,
     });
-    expect(
-      resolveStepTokenLimits(undefined, { SECONDLOOP_STEP_MAX_TOTAL_TOKENS: '1000' }),
-    ).toEqual({ softLimit: 1000, hardLimit: 1500 });
-    // An explicit budget wins over env; invalid values fall through.
-    expect(
-      resolveStepTokenLimits(
-        { maxTotalTokens: 400 },
-        { SECONDLOOP_STEP_MAX_TOTAL_TOKENS: '1000' },
-      ),
-    ).toEqual({ softLimit: 400, hardLimit: 600 });
-    expect(resolveStepTokenLimits({ maxTotalTokens: 0 }, {})).toEqual({
-      softLimit: 1_500_000,
-      hardLimit: 2_250_000,
+    const token = await tokenFor(gateway);
+    expect(await gateway.verifySandboxProxyToken(token)).toBeNull();
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(401);
+  });
+
+  it('checks the active-job authority inside the unexpired window and accepts an active job', async () => {
+    let checks = 0;
+    const fetchImpl = (async () => okSse('alive')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: 60,
+      isJobActive: async () => {
+        checks += 1;
+        return true;
+      },
     });
+    const token = await tokenFor(gateway);
+    const claims = await gateway.verifySandboxProxyToken(token);
+    expect(claims?.runId).toBe('run-x');
+    expect(checks).toBe(1);
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(200);
+    expect(checks).toBe(2);
+  });
+
+  it('fails closed when the active-job check throws', async () => {
+    const fetchImpl = (async () => okSse('ok')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: 60,
+      isJobActive: async () => {
+        throw new Error('db unavailable');
+      },
+    });
+    const token = await tokenFor(gateway);
+    expect(await gateway.verifySandboxProxyToken(token)).toBeNull();
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(401);
+  });
+
+  it('falls back to expiry when no active-job authority is injected', async () => {
+    const fetchImpl = (async () => okSse('ok')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, { proxyTokenTtlSec: 60 });
+    const token = await tokenFor(gateway);
+    expect(await gateway.verifySandboxProxyToken(token)).not.toBeNull();
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(200);
+  });
+
+  it('rejects an expired token when its job is no longer active', async () => {
+    const fetchImpl = (async () => okSse('ok')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: -5,
+      isJobActive: async () => false,
+    });
+    const token = await tokenFor(gateway);
+    expect(await gateway.verifySandboxProxyToken(token)).toBeNull();
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects an expired token when no active-job check is injected', async () => {
+    const fetchImpl = (async () => okSse('ok')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, { proxyTokenTtlSec: -5 });
+    const token = await tokenFor(gateway);
+    expect(await gateway.verifySandboxProxyToken(token)).toBeNull();
+  });
+
+  it('accepts an expired token while its job is active', async () => {
+    const seen: Array<{ runId: string; nodeId: string; attempt: number }> = [];
+    const fetchImpl = (async () => okSse('renewed')) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: -5,
+      isJobActive: async (claims) => {
+        seen.push(claims);
+        return claims.runId === 'run-x' && claims.nodeId === 'node-y' && claims.attempt === 1;
+      },
+    });
+    const token = await tokenFor(gateway);
+
+    const claims = await gateway.verifySandboxProxyToken(token);
+    expect(claims?.runId).toBe('run-x');
+    expect(claims?.nodeId).toBe('node-y');
+
+    const response = await gateway.handleProxyRequest(proxyRequest(token));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('renewed');
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen[0]).toMatchObject({ runId: 'run-x', nodeId: 'node-y', attempt: 1 });
+  });
+
+  it('accepts an expired token for image generation while its job is active', async () => {
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ data: [{ b64_json: Buffer.from('png').toString('base64') }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl, {
+      proxyTokenTtlSec: -5,
+      isJobActive: async () => true,
+    });
+    const token = await tokenFor(gateway);
+    const response = await gateway.handleImageRequest(
+      new Request('http://control/api/llm/proxy/images', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ prompt: 'a cat' }),
+      }),
+    );
+    expect(response.status).toBe(200);
   });
 });
 
@@ -268,7 +328,7 @@ describe('handleProxyRequest error handling', () => {
       runId: 'run-n',
       nodeId: 'node-n',
       attempt: 1,
-      budget: { maxSteps: 3, maxTokens: 100, timeoutSec: 30 },
+      budget: { maxTokens: 100 },
     });
     const response = await gateway.handleProxyRequest(
       new Request('http://control/api/llm/proxy', {
@@ -299,7 +359,7 @@ describe('handleProxyRequest error handling', () => {
         modelRef: '',
         role: 'agent',
         messages: [{ role: 'user', content: 'hi' }],
-        budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 1 },
+        budget: { maxTokens: 100 },
         onDelta: async () => {},
       }),
     ).rejects.toThrow(/timeout|aborted/iu);
@@ -320,33 +380,5 @@ describe('handleProxyRequest error handling', () => {
     const body = await response.text();
     expect(body).toContain('relayed');
     expect(calls).toBe(3);
-  });
-});
-
-describe('getStepUsage', () => {
-  it('splits prompt/completion tokens and model calls per step attempt', async () => {
-    let calls = 0;
-    const fetchImpl = (async () => {
-      calls += 1;
-      return okSse('ok', 7, 5);
-    }) as unknown as typeof fetch;
-    const gateway = makeGateway(fetchImpl);
-    const token = await tokenFor(gateway, { maxTotalTokens: 10_000 });
-
-    // No calls yet: nothing observed for the key.
-    expect(gateway.getStepUsage('run-x', 'node-y', 1)).toBeUndefined();
-
-    await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-    await (await gateway.handleProxyRequest(proxyRequest(token))).text();
-
-    expect(calls).toBe(2);
-    expect(gateway.getStepUsage('run-x', 'node-y', 1)).toEqual({
-      promptTokens: 14,
-      completionTokens: 10,
-      sandboxSeconds: 0,
-      modelCalls: 2,
-    });
-    // Attempt is part of the key: another attempt has no usage of its own.
-    expect(gateway.getStepUsage('run-x', 'node-y', 2)).toBeUndefined();
   });
 });

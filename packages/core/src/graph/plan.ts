@@ -5,6 +5,7 @@ import type {
   RerunScope,
   StepNode,
 } from '../contracts/graph.js';
+import { projectLegacyBrowserConfig } from './config-compat.js';
 import {
   computeInputHash,
   effectiveNodeConfig,
@@ -259,7 +260,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
       const skillId = node.skillRef?.variant?.baseSkillId ?? node.skillRef?.skillId;
       const defaults =
         (skillId === undefined ? undefined : options.configDefaultsBySkill?.get(skillId)) ?? {};
-      const effectiveConfig = effectiveNodeConfig(node, defaults);
+      const effectiveConfig = projectLegacyBrowserConfig(effectiveNodeConfig(node, defaults));
 
       const inputHash = computeInputHash({
         upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),

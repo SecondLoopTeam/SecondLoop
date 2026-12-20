@@ -60,7 +60,7 @@ function stepData(over: Partial<StepFlowData> = {}): StepFlowData {
     typeState: 'valid',
     kind: 'skill',
     executionTier: 'fast',
-    budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+    budget: { maxTokens: 1 },
     inputPorts: [],
     outputPorts: [],
     branchOutputs: [],
@@ -100,7 +100,7 @@ function graphWithProducer(): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        budget: { maxTokens: 1 },
       },
       {
         id: 'n1',

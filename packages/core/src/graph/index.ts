@@ -1,4 +1,5 @@
 export type { InputHashComponents } from './input-hash.js';
+export { LEGACY_BROWSER_CONFIG_KEYS, projectLegacyBrowserConfig } from './config-compat.js';
 export {
   artifactNodes,
   computeBlackboardContentHash,
@@ -22,10 +23,8 @@ export type {
   GraphIssueCode,
 } from './topology.js';
 export {
-  DEFAULT_LOOP_ITERATIONS,
   DEFAULT_STEP_BUDGET,
   GraphValidationError,
-  MAX_LOOP_ITERATIONS,
   assertValidGraph,
   canRun,
   collectDownstream,

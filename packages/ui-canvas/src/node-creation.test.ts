@@ -40,7 +40,7 @@ function step(id: string, overrides: Partial<StepNode> = {}): StepNode {
     inputs: [port('source', 'markdown')],
     outputs: [port('out', 'image')],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
     ...overrides,
   };
 }
@@ -144,6 +144,11 @@ describe('buildStepFromSkill', () => {
     expect(add.node.nodeType).toBe('step');
     expect(add.node.skillRef?.skillId).toBe('renderer');
     expect(add.node.inputs).toBe(choice.inputs);
+    // Issue #30: new nodes carry no step-count / wall-clock defaults, only the optional
+    // single-request output cap.
+    expect(add.node.budget).toEqual({ maxTokens: 8192 });
+    expect('maxSteps' in (add.node.budget ?? {})).toBe(false);
+    expect('timeoutSec' in (add.node.budget ?? {})).toBe(false);
 
     expect(connect.kind).toBe('connect');
     if (connect.kind !== 'connect') throw new Error('expected connect');

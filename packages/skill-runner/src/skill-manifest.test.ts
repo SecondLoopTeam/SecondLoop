@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { BROWSER_TOOL_NAMES } from '@secondloop/core';
 import {
   loadSkillManifest,
   mergeConfigDefaults,
@@ -617,6 +618,36 @@ describe('the checked-in skill packages', () => {
       },
     ]);
   });
+
+  // Issue #30 §1.3-L3 contract: the browser skills may be slimmed down at any time, but
+  // every browser_*/request_* name they mention (in prose or `allowedTools`) must still be
+  // one of the 18 statically defined browser tools. This holds both before and after the
+  // SKILL.md slimming: it forbids stale/invented names, it does not require every name.
+  for (const skillId of ['browser-agent', 'web-researcher'] as const) {
+    it(`${skillId} only mentions browser_*/request_* names from the 18-tool contract`, async () => {
+      const manifest = await loadSkillManifest(join(skillsRoot, skillId));
+      const browserTools = new Set(BROWSER_TOOL_NAMES);
+
+      const mentioned = manifest.body.match(/\b(?:browser_[A-Za-z0-9_]+|request_[A-Za-z0-9_]+)\b/gu) ?? [];
+      const unknownMentions = [...new Set(mentioned)].filter((name) => !browserTools.has(name));
+      expect(unknownMentions).toEqual([]);
+
+      const allowedBrowserTools = manifest.frontmatter.allowedTools.filter((name) =>
+        /^(?:browser_|request_)/u.test(name),
+      );
+      const unknownAllowed = allowedBrowserTools.filter((name) => !browserTools.has(name));
+      expect(unknownAllowed).toEqual([]);
+
+      // Non-browser tools in the allow-list must be the workspace file tools, not a typo
+      // masquerading as a browser tool.
+      const nonBrowserAllowed = manifest.frontmatter.allowedTools.filter(
+        (name) => !browserTools.has(name),
+      );
+      expect(nonBrowserAllowed.filter((name) => !['read_file', 'write_file'].includes(name))).toEqual(
+        [],
+      );
+    });
+  }
 
   it('parses text-brief-writer as markdown in, markdown out', async () => {
     const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'text-brief-writer'));

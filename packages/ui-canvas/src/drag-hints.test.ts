@@ -21,7 +21,7 @@ function step(id: string, overrides: Partial<StepNode> = {}): StepNode {
     inputs: [],
     outputs: [],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
     ...overrides,
   };
 }

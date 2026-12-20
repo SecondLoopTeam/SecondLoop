@@ -1,19 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC } from '../contracts/graph.js';
 import { DEFAULT_STEP_BUDGET } from './topology.js';
 import { newLightStep, newStepNode } from './mutations.js';
 
-/** P1-3: every default budget path carries the 900s active wall-clock, not the old 600s. */
-describe('default step budget (P1-3)', () => {
-  it('uses the 900s active wall-clock constant', () => {
-    expect(DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC).toBe(900);
-    expect(DEFAULT_STEP_BUDGET.timeoutSec).toBe(900);
+/** Issue #30: the default budget keeps only the single-request output cap. */
+describe('default step budget (Issue #30)', () => {
+  it('carries maxTokens only, never maxSteps or timeoutSec', () => {
+    expect(DEFAULT_STEP_BUDGET).toEqual({ maxTokens: 8192 });
+    expect('maxSteps' in DEFAULT_STEP_BUDGET).toBe(false);
+    expect('timeoutSec' in DEFAULT_STEP_BUDGET).toBe(false);
   });
 
-  it('new library-created skill and light steps inherit timeoutSec 900', () => {
+  it('new library-created skill and light steps inherit the trimmed budget', () => {
     const skillStep = newStepNode({ id: 's1', label: 'draft', skillId: 'xhs-note-writer' });
     const lightStep = newLightStep({ id: 's2', label: 'light', prompt: 'hi' });
-    expect(skillStep.budget?.timeoutSec).toBe(900);
-    expect(lightStep.budget?.timeoutSec).toBe(900);
+    expect(skillStep.budget).toEqual({ maxTokens: 8192 });
+    expect(lightStep.budget).toEqual({ maxTokens: 8192 });
   });
 });

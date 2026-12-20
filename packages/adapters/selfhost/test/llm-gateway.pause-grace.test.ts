@@ -26,16 +26,16 @@ describe('sandbox proxy token pause grace', () => {
       runId: 'run-pause',
       nodeId: 'node-pause',
       attempt: 1,
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 30 },
+      budget: { maxTokens: 100 },
     });
   }
 
   it('rejects an expired token without grace and accepts it within paused time', async () => {
     const strict = gateway();
-    expect(strict.verifySandboxProxyToken(await expiredToken(strict))).toBeNull();
+    expect(await strict.verifySandboxProxyToken(await expiredToken(strict))).toBeNull();
 
     const graced = gateway((claims) => (claims.runId === 'run-pause' ? 60_000 : 0));
-    const claims = graced.verifySandboxProxyToken(await expiredToken(graced));
+    const claims = await graced.verifySandboxProxyToken(await expiredToken(graced));
     expect(claims).not.toBeNull();
     expect(claims?.runId).toBe('run-pause');
   });

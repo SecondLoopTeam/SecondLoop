@@ -156,9 +156,6 @@ export interface GraphInterpreterDeps {
   repository: RepositoryPort;
 }
 
-/** The plan's hard ceiling on quality-loop iterations, whatever an edge declares. */
-const HARD_LOOP_CEILING = 20;
-
 /**
  * The key a once-only lifecycle event is deduplicated by, or `undefined` for kinds that
  * may legitimately repeat within a run.
@@ -548,8 +545,9 @@ export class GraphInterpreter {
   }
 
   /**
-   * Re-run the body of every satisfiable `loop` edge, bounded by that edge's own ceiling
-   * and by the plan's hard limit.
+   * Re-run the body of every satisfiable `loop` edge, bounded only by the edge's own
+   * optional `maxIterations`; when omitted the loop runs until its condition stops holding
+   * (Issue #30 removed the hard ceiling and default injection).
    *
    * A loop body is re-executed in wave order, one iteration at a time, so two independent
    * loops can never interleave their bodies into an inconsistent state.
@@ -576,7 +574,7 @@ export class GraphInterpreter {
 
     for (const edge of graph.edges) {
       if (edge.kind !== 'loop') continue;
-      const ceiling = Math.min(edge.maxIterations ?? HARD_LOOP_CEILING, HARD_LOOP_CEILING);
+      const ceiling = edge.maxIterations ?? Number.POSITIVE_INFINITY;
       // A loop edge points from the checking step back at the artifact it wants redone, so
       // the body is everything downstream of that artifact.
       const body = [...collectSubtree(graph, edge.target)]

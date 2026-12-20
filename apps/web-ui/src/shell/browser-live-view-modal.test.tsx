@@ -18,7 +18,10 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(addressUrl: string): Promise<HTMLElement> {
+async function mount(
+  addressUrl: string,
+  deadlineAt: string | null = new Date(Date.now() + 300_000).toISOString(),
+): Promise<HTMLElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -33,7 +36,7 @@ async function mount(addressUrl: string): Promise<HTMLElement> {
         addressUrl={addressUrl}
         guidance="该站点要求登录后继续，请在此完成登录。"
         embedUrl="https://x/embed"
-        deadlineAt={new Date(Date.now() + 300_000).toISOString()}
+        {...(deadlineAt === null ? {} : { deadlineAt })}
         busy={false}
         error={null}
         savingLabel="我已完成登录，继续运行"
@@ -74,5 +77,29 @@ describe('BrowserLiveViewModal long URL layout', () => {
   it('keeps the visible copy free of the retired ambiguous phrase', async () => {
     const container = await mount(`https://example.com/${'y'.repeat(220)}`);
     expect(container.textContent ?? '').not.toContain('\u6539\u56fe');
+  });
+});
+
+describe('Issue #30 human login wait without a backend deadline', () => {
+  it('shows a steady waiting badge and never a countdown or timeout overlay', async () => {
+    const container = await mount('https://example.com/', null);
+    const wait = container.querySelector<HTMLElement>('[data-live-view-wait="true"]');
+    expect(wait?.getAttribute('data-live-view-wait-mode')).toBe('steady');
+    expect(wait?.textContent).toContain('等待登录中');
+    expect(container.textContent ?? '').not.toContain('剩余');
+    expect(container.textContent ?? '').not.toContain('等待已超时');
+    expect(container.textContent ?? '').not.toContain('等待登录已超时');
+  });
+
+  it('keeps the countdown and timeout overlay for an explicit backend deadline', async () => {
+    const container = await mount(
+      'https://example.com/',
+      new Date(Date.now() - 1000).toISOString(),
+    );
+    expect(
+      container.querySelector('[data-live-view-wait="true"]')?.getAttribute('data-live-view-wait-mode'),
+    ).toBe('timeout');
+    expect(container.textContent).toContain('等待已超时');
+    expect(container.textContent).toContain('等待登录已超时');
   });
 });

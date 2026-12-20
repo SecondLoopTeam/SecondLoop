@@ -278,12 +278,19 @@ export type ConfigSchemaEntry = {
  */
 const RESERVED_CONFIG_KEYS = new Set<string>(['browserProfileKey']);
 
+/**
+ * Config keys from pre-Issue-#30 browser graphs. The runtime projects them into `objective`
+ * (and drops `maxPages`), so the drawer must neither render them as JSON text fields nor
+ * trigger array/object parse errors on their old values.
+ */
+const LEGACY_CONFIG_KEYS = new Set<string>(['targetUrl', 'maxPages', 'scope']);
+
 export function configFields(
   node: StepNode,
   schema: readonly ConfigSchemaEntry[],
 ): ConfigField[] {
   const fields: ConfigField[] = schema
-    .filter((entry) => !RESERVED_CONFIG_KEYS.has(entry.key))
+    .filter((entry) => !RESERVED_CONFIG_KEYS.has(entry.key) && !LEGACY_CONFIG_KEYS.has(entry.key))
     .map((entry) => ({
       key: entry.key,
       label: entry.label,
@@ -298,6 +305,7 @@ export function configFields(
   for (const [key, value] of Object.entries(node.config)) {
     if (declared.has(key)) continue;
     if (RESERVED_CONFIG_KEYS.has(key)) continue;
+    if (LEGACY_CONFIG_KEYS.has(key)) continue;
     fields.push({
       key,
       label: key,

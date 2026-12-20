@@ -1,0 +1,235 @@
+{
+  "targetType": "web",
+  "name": "legacy-config-compat",
+  "description": "Issue #30 旧版浏览器参数兼容回归：固定图 legacy-config 的步骤 config 仍带 targetUrl/maxPages/自然语言 scope 与 objective。打开工作流与已完成 Run 不报错；步骤抽屉「设置与指令」只显示单一 Objective 输入框及其说明（What the operator wants to learn from the site. Include a starting URL here when one is given.），旧键 targetUrl/maxPages/scope 不渲染为 JSON 字段、不出现「格式不正确」；1280×800 / 1440×900 × 明暗双主题与 overlap 探针。前置：node .ux-audit/legacy-config-fixtures.mjs seed（graph legacy-config）；结束 node .ux-audit/legacy-config-fixtures.mjs clean。旧键不出现的精确字段计数由 packages/ui-canvas/src/skill-variant.test.ts 与 apps/web-ui/src/shell/node-drawer.test.tsx 覆盖（DSL 只能断言出现文本，不能断言不存在）。",
+  "url": "{{baseUrl}}/?graph=legacy-config",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=legacy-config"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "workflow-name",
+      "action": "assert",
+      "expect": {
+        "text": "Issue #30 验收 · 旧版浏览器参数兼容"
+      }
+    },
+    {
+      "name": "step-label",
+      "action": "assert",
+      "expect": {
+        "text": "读取列表页最近20个视频点赞数"
+      }
+    },
+    {
+      "name": "probe-canvas",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "[data-node-id=\"legacy-step\"] h3"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "open-settings-tab",
+      "action": "click",
+      "target": "[data-drawer-tabs=\"true\"] [data-tab=\"settings\"]"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "step-instructions",
+      "action": "assert",
+      "expect": {
+        "text": "步骤指令"
+      }
+    },
+    {
+      "name": "objective-section",
+      "action": "assert",
+      "expect": {
+        "text": "技能参数"
+      }
+    },
+    {
+      "name": "objective-label",
+      "action": "assert",
+      "expect": {
+        "text": "Objective"
+      }
+    },
+    {
+      "name": "objective-description",
+      "action": "assert",
+      "expect": {
+        "text": "What the operator wants to learn from the site. Include a starting URL here when one is given."
+      }
+    },
+    {
+      "name": "scroll-drawer-probe-overlap-drawer-1280",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 1200
+    },
+    {
+      "name": "scroll-drawer-settle-probe-overlap-drawer-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "probe-overlap-drawer-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "to-dark-1280",
+      "action": "click",
+      "target": "切换到暗色"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "dark-objective-description",
+      "action": "assert",
+      "expect": {
+        "text": "What the operator wants to learn from the site. Include a starting URL here when one is given."
+      }
+    },
+    {
+      "name": "scroll-drawer-probe-overlap-dark-1280",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 1200
+    },
+    {
+      "name": "scroll-drawer-settle-probe-overlap-dark-1280",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "probe-overlap-dark-1280",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "desktop-1440-dark",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "wide-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "wide-objective-label",
+      "action": "assert",
+      "expect": {
+        "text": "Objective"
+      }
+    },
+    {
+      "name": "scroll-drawer-probe-overlap-dark-1440",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 1200
+    },
+    {
+      "name": "scroll-drawer-settle-probe-overlap-dark-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "probe-overlap-dark-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "to-light-1440",
+      "action": "click",
+      "target": "切换到明色"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "light-objective-description",
+      "action": "assert",
+      "expect": {
+        "text": "What the operator wants to learn from the site. Include a starting URL here when one is given."
+      }
+    },
+    {
+      "name": "scroll-drawer-probe-overlap-light-1440",
+      "action": "scroll",
+      "target": "[data-drawer-panel=\"settings\"]",
+      "direction": "down",
+      "amount": 1200
+    },
+    {
+      "name": "scroll-drawer-settle-probe-overlap-light-1440",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "probe-overlap-light-1440",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-closed",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

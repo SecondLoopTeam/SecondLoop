@@ -11,8 +11,10 @@ import {
   type Page,
 } from 'playwright-core';
 import type {
+  AccessibleNameSource,
   AuthWallKind,
   BrowserActionResult,
+  BrowserExtractMode,
   BrowserExtractParams,
   BrowserLiveViewTicket,
   BrowserLocalNetworkMode,
@@ -23,6 +25,7 @@ import type {
   BrowserScreenshotMetadata,
   BrowserSessionHandle,
   BrowserSessionStatus,
+  BrowserSnapshotCard as CoreBrowserSnapshotCard,
   CreateBrowserSessionParams,
   IssueLiveViewTicketParams,
   SerializedBrowserState,
@@ -51,6 +54,7 @@ import {
 } from './browser-live-view.js';
 import {
   accumulateFrameOffsets,
+  collectCardsInPage,
   collectSnapshotInPage,
   createSnapshotGeneration,
   cssPointToNormalized,
@@ -131,6 +135,12 @@ export interface BrowserSnapshotElement {
   value?: string;
   checked?: boolean;
   disabled?: boolean;
+  /** Where `name` came from (Issue #30 accname order); absent on older providers. */
+  nameSource?: AccessibleNameSource;
+  /** Raw aria-label when it differs from `name`. */
+  ariaLabel?: string;
+  /** Raw title attribute when non-empty and different from `name`. */
+  title?: string;
   /** Bounding box in CSS viewport pixels, top-page relative (Issue #26). */
   rect?: { x: number; y: number; width: number; height: number };
   inViewport?: boolean;
@@ -148,11 +158,8 @@ export interface BrowserSnapshotFrame {
   text: string;
 }
 
-export interface BrowserSnapshotCard {
-  title: string;
-  text: string;
-  href?: string;
-}
+/** One card/list item; the core contract carries metrics/labels/groupBy/ref (Issue #30). */
+export type BrowserSnapshotCard = CoreBrowserSnapshotCard;
 
 export interface SelfhostBrowserSnapshot extends BrowserPageSnapshot {
   elements: BrowserSnapshotElement[];
@@ -166,6 +173,8 @@ export interface SelfhostBrowserSnapshot extends BrowserPageSnapshot {
   cards?: BrowserSnapshotCard[];
   /** Bounded summary of the CDP accessibility tree (DOM extraction stays the fallback). */
   axSummary?: string;
+  /** Bounded Playwright ariaSnapshot of the detected list container (Issue #30). */
+  semanticOutline?: string;
   truncated?: boolean;
   /** True when the element pool exceeded the cap and was truncated after tier sorting (Issue #26). */
   elementsTruncated?: boolean;
@@ -270,10 +279,9 @@ export interface SelfhostBrowserProviderOptions {
    * (e.g. `host.docker.internal`). Production leaves this empty so internal names stay blocked.
    */
   extraAllowedInternalHosts?: string[];
-  defaultMaxDurationSec?: number;
-  defaultIdleTimeoutSec?: number;
-  reaperIntervalMs?: number;
   cdpReadyTimeoutMs?: number;
+  /** Character budget for the CDP accessibility summary (Issue #30, default 3000). */
+  axSummaryMaxChars?: number;
   /** Maximum interactive elements kept per snapshot after tier sorting (Issue #26, default 300). */
   snapshotElementCap?: number;
   /**
@@ -341,12 +349,6 @@ interface SessionRecord {
   tabCounter: number;
   createdAtMs: number;
   lastActivityMs: number;
-  maxDurationMs: number;
-  idleTimeoutMs: number;
-  /** Set while the session is `awaiting_human_login`; pause time is excluded from max-duration. */
-  pausedAtMs?: number;
-  /** Total milliseconds already spent paused for a human across pauses. */
-  pausedMs: number;
   closing: boolean;
   runContext?: CreateBrowserSessionParams['runContext'];
   /** The profile/start URL the session was opened for, when one was given. */
@@ -374,76 +376,6 @@ interface SessionRecord {
   snapshotSomLabels?: Map<string, string>;
   /** Refs whose owning iframe offset was unreachable: readable only, never clickable (Issue #26 P1-4). */
   snapshotUnclickableRefs?: Set<string>;
-}
-
-/** The subset of a session record needed to measure active (non-paused) lifetime. */
-export interface SessionActivityClock {
-  createdAtMs: number;
-  pausedAtMs?: number;
-  pausedMs: number;
-}
-
-/** Total paused milliseconds, including an ongoing human wait. */
-export function sessionPausedMs(clock: SessionActivityClock, now: number): number {
-  const ongoing = clock.pausedAtMs === undefined ? 0 : Math.max(0, now - clock.pausedAtMs);
-  return Math.max(0, clock.pausedMs) + ongoing;
-}
-
-/**
- * Active elapsed milliseconds: wall time minus every human pause.
- *
- * A 15-minute operator takeover on top of a 1-minute active step must not make the session
- * look 16 minutes old the instant it resumes (Issue #23 P0-3).
- */
-export function sessionActiveElapsedMs(clock: SessionActivityClock, now: number): number {
-  return Math.max(0, now - clock.createdAtMs - sessionPausedMs(clock, now));
-}
-
-/**
- * Bank the paused interval on a status transition.
- *
- * Entering `awaiting_human_login` records the pause start; leaving it banks `now - pausedAtMs`
- * into `pausedMs`. Any other transition is a no-op so repeated `active` calls stay idempotent.
- */
-export function applySessionPauseTransition(
-  clock: { pausedAtMs?: number; pausedMs: number },
-  wasAwaitingHuman: boolean,
-  nowAwaitingHuman: boolean,
-  now: number,
-): void {
-  if (!wasAwaitingHuman && nowAwaitingHuman) {
-    clock.pausedAtMs = now;
-    return;
-  }
-  if (wasAwaitingHuman && !nowAwaitingHuman && clock.pausedAtMs !== undefined) {
-    clock.pausedMs = Math.max(0, clock.pausedMs) + Math.max(0, now - clock.pausedAtMs);
-    clock.pausedAtMs = undefined;
-  }
-}
-
-/** The limit a session has crossed, or null while it is still live. */
-export interface SessionExpiryState extends SessionActivityClock {
-  status: BrowserSessionStatus;
-  lastActivityMs: number;
-  maxDurationMs: number;
-  idleTimeoutMs: number;
-}
-
-/**
- * Which lifetime rule a session has exceeded, if any.
- *
- * `awaiting_human_login` exempts the session from both caps (a human is attending it); the
- * absolute max-duration check uses active elapsed time, not wall time, so a long pause is
- * never charged to the budget once the operator hands back.
- */
-export function sessionExpiryReason(
-  state: SessionExpiryState,
-  now: number,
-): 'max_duration' | 'idle_timeout' | null {
-  if (state.status === 'awaiting_human_login') return null;
-  if (sessionActiveElapsedMs(state, now) > state.maxDurationMs) return 'max_duration';
-  if (now - state.lastActivityMs > state.idleTimeoutMs) return 'idle_timeout';
-  return null;
 }
 
 /**
@@ -1318,6 +1250,137 @@ function iso(ms: number): string {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Snapshot payload budget kept below the 20 KiB MCP output window (Issue #30). */
+const SNAPSHOT_PAYLOAD_BUDGET_BYTES = 18 * 1024;
+
+function snapshotSerializedBytes(snapshot: SelfhostBrowserSnapshot): number {
+  const { screenshotBase64: _screenshot, ...rest } = snapshot;
+  void _screenshot;
+  return Buffer.byteLength(JSON.stringify(rest), 'utf8');
+}
+
+function trimSnapshotText(
+  snapshot: SelfhostBrowserSnapshot,
+  field: 'accessibilityTree' | 'axSummary' | 'semanticOutline',
+  limit: number,
+): boolean {
+  const current = snapshot[field];
+  if (typeof current !== 'string' || current === '') return false;
+  if (snapshotSerializedBytes(snapshot) <= limit) return false;
+  let lo = 0;
+  let hi = current.length;
+  const target = snapshot as unknown as Record<string, unknown>;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    target[field] = current.slice(0, mid);
+    if (snapshotSerializedBytes(snapshot) <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  if (lo === 0) {
+    // accessibilityTree is a required string field in the core contract; never delete it.
+    if (field === 'accessibilityTree') target[field] = '';
+    else delete target[field];
+  } else {
+    target[field] = current.slice(0, lo);
+  }
+  return true;
+}
+
+/**
+ * Binary-search the longest prefix of a snapshot array that fits the budget, instead of
+ * re-serializing the whole snapshot after each single pop (O(N²)).
+ */
+function trimSnapshotArray(
+  snapshot: SelfhostBrowserSnapshot,
+  field: 'elements' | 'cards',
+  limit: number,
+): boolean {
+  const current = snapshot[field];
+  if (!Array.isArray(current) || current.length === 0) return false;
+  const original = current as unknown[];
+  if (snapshotSerializedBytes(snapshot) <= limit) return false;
+  const target = snapshot as unknown as Record<string, unknown>;
+  let lo = 0;
+  let hi = original.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    target[field] = original.slice(0, mid);
+    if (snapshotSerializedBytes(snapshot) <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  if (field === 'elements') {
+    snapshot.elements = original.slice(0, lo) as SelfhostBrowserSnapshot['elements'];
+    if (lo < original.length) snapshot.elementsTruncated = true;
+  } else if (lo === 0) {
+    delete snapshot.cards;
+  } else {
+    snapshot.cards = original.slice(0, lo) as BrowserSnapshotCard[];
+  }
+  return true;
+}
+
+/**
+ * Keep the serialized snapshot under ~18 KiB by trimming the lowest-value fields first:
+ * long text → axSummary/semanticOutline → frames → elements tail → cards tail.
+ * Structured fields stay at the front of the JSON so a host that truncates middle never
+ * drops them (Issue #30).
+ */
+function fitSnapshotPayload(snapshot: SelfhostBrowserSnapshot): SelfhostBrowserSnapshot {
+  const limit = SNAPSHOT_PAYLOAD_BUDGET_BYTES;
+  if (snapshotSerializedBytes(snapshot) <= limit) return snapshot;
+  if (trimSnapshotText(snapshot, 'accessibilityTree', limit)) snapshot.truncated = true;
+  trimSnapshotText(snapshot, 'semanticOutline', limit);
+  trimSnapshotText(snapshot, 'axSummary', limit);
+  while (snapshotSerializedBytes(snapshot) > limit && (snapshot.frames?.length ?? 0) > 1) {
+    snapshot.frames?.pop();
+  }
+  if (snapshotSerializedBytes(snapshot) > limit && snapshot.frames !== undefined) {
+    delete snapshot.frames;
+  }
+  trimSnapshotArray(snapshot, 'elements', limit);
+  trimSnapshotArray(snapshot, 'cards', limit);
+  if (snapshotSerializedBytes(snapshot) > limit && snapshot.tabs !== undefined) {
+    delete snapshot.tabs;
+  }
+  return snapshot;
+}
+
+/**
+ * Trim a cards array from the tail by whole cards until its JSON fits `maxChars`.
+ *
+ * Unlike text/links/table_json, `cards` must stay valid JSON so the model and the harness
+ * fingerprint can parse it; `truncated: true` signals cards were dropped (Issue #30 P2-5).
+ */
+export function boundCardsJson(cards: unknown, maxChars: number): { content: string; truncated: boolean } {
+  const list: unknown[] = Array.isArray(cards) ? cards : [];
+  const full = JSON.stringify(list);
+  if (full.length <= maxChars) return { content: full, truncated: false };
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit < 2) return { content: '[]', truncated: true };
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (JSON.stringify(list.slice(0, mid)).length <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return { content: JSON.stringify(list.slice(0, lo)), truncated: true };
+}
+
+function boundSemanticOutline(text: string): string {
+  const lines = String(text).split(/\r?\n/u);
+  const kept: string[] = [];
+  let total = 0;
+  for (const rawLine of lines) {
+    if (kept.length >= 120) break;
+    const line = rawLine.length > 300 ? rawLine.slice(0, 300) : rawLine;
+    if (total + line.length + 1 > 6_000) break;
+    kept.push(line);
+    total += line.length + 1;
+  }
+  return kept.join('\n');
+}
+
 export function createSelfhostBrowserProvider(
   options: SelfhostBrowserProviderOptions,
 ): SelfhostBrowserProvider {
@@ -1352,10 +1415,8 @@ export function createSelfhostBrowserProvider(
   }
   const maxConcurrency = Math.max(1, options.maxConcurrency ?? 2);
   const snapshotElementCap = Math.max(1, Math.floor(options.snapshotElementCap ?? 300));
-  const defaultMaxDurationSec = options.defaultMaxDurationSec ?? 900;
-  const defaultIdleTimeoutSec = options.defaultIdleTimeoutSec ?? 120;
+  const axSummaryMaxChars = Math.max(200, Math.floor(options.axSummaryMaxChars ?? 3_000));
   const cdpReadyTimeoutMs = options.cdpReadyTimeoutMs ?? 20_000;
-  const reaperIntervalMs = options.reaperIntervalMs ?? 1_000;
   const tickets: LiveViewTicketAuthority = createLiveViewTicketAuthority({
     signingSecret: options.signingSecret,
   });
@@ -2116,32 +2177,6 @@ export function createSelfhostBrowserProvider(
     void reason;
   }
 
-  const reaper = setInterval(() => {
-    const now = Date.now();
-    for (const [sessionId, record] of [...sessions.entries()]) {
-      if (record.closing) continue;
-      // A human pause (login / local access / sensitive action / operator takeover) is exempt
-      // from both caps; when it resumes, max-duration uses active (non-paused) time only.
-      const reason = sessionExpiryReason(
-        {
-          status: record.handle.status,
-          createdAtMs: record.createdAtMs,
-          lastActivityMs: record.lastActivityMs,
-          maxDurationMs: record.maxDurationMs,
-          idleTimeoutMs: record.idleTimeoutMs,
-          pausedMs: record.pausedMs,
-          ...(record.pausedAtMs === undefined ? {} : { pausedAtMs: record.pausedAtMs }),
-        },
-        now,
-      );
-      if (reason !== null) {
-        // Same release reason labels as before (`max_duration` / `idle_timeout`).
-        void releaseInternal(sessionId, reason);
-      }
-    }
-  }, reaperIntervalMs);
-  reaper.unref?.();
-
   async function buildContext(
     browser: Browser,
     viewport: { width: number; height: number },
@@ -2368,9 +2403,10 @@ export function createSelfhostBrowserProvider(
     params: CreateBrowserSessionParams,
   ): Promise<BrowserSessionHandle> {
     const sessionId = randomUUID();
-    const maxDurationMs = Math.max(1, params.maxDurationSec ?? defaultMaxDurationSec) * 1000;
-    const idleTimeoutMs = Math.max(1, params.idleTimeoutSec ?? defaultIdleTimeoutSec) * 1000;
     const now = Date.now();
+    // Issue #30: no in-run session lifetime cap. The container lives until the job ends or is
+    // aborted (releaseJobSession / releaseSession), not until a wall-clock or idle timer fires.
+    const reportedExpiresAtMs = now + Math.max(1, params.maxDurationSec) * 1000;
     const containerName = `secondloop-browser-${sessionId}`;
     const networkName = await ensureNetwork();
     // Per-session CDP token: the forwarder rejects any request without it, so a Skill
@@ -2442,7 +2478,7 @@ export function createSelfhostBrowserProvider(
         viewport,
         providerSessionRef: containerId,
         createdAt: iso(now),
-        expiresAt: iso(now + maxDurationMs),
+        expiresAt: iso(reportedExpiresAtMs),
       };
       const record: SessionRecord = {
         handle,
@@ -2457,9 +2493,6 @@ export function createSelfhostBrowserProvider(
         tabCounter: 1,
         createdAtMs: now,
         lastActivityMs: now,
-        maxDurationMs,
-        idleTimeoutMs,
-        pausedMs: 0,
         closing: false,
         ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
         ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
@@ -3042,22 +3075,66 @@ export function createSelfhostBrowserProvider(
     // A new generation invalidates any previous annotate `[eN]` labels (P2-2).
     record.snapshotSomLabels = undefined;
 
+    // Issue #30: site-agnostic card grouping (semantic markup first, repeated structure
+    // fallback). Runs after the element pass so interactive card roots can carry their refs.
+    let cards: BrowserSnapshotCard[] | undefined;
+    let semanticOutline: string | undefined;
+    if (snapshotOptions?.mode === 'structured') {
+      try {
+        const collected = await page.evaluate(collectCardsInPage, {
+          rootSelector: null,
+          cap: 30,
+          refPrefix: `${generation}:`,
+          markListRoot: true,
+        });
+        if (Array.isArray(collected) && collected.length > 0) cards = collected;
+      } catch {
+        cards = undefined;
+      }
+      if (cards !== undefined) {
+        try {
+          const listLocator = page.locator('[data-sl-list="1"]').first();
+          if ((await listLocator.count()) > 0) {
+            const outline = await listLocator.ariaSnapshot({ timeout: 1_500 });
+            if (typeof outline === 'string' && outline.trim() !== '') {
+              semanticOutline = boundSemanticOutline(outline);
+            }
+          }
+        } catch {
+          semanticOutline = undefined;
+        }
+      }
+    }
+
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
-    // DOM extraction above stays the fallback if the CDP call fails.
+    // DOM extraction above stays the fallback if the CDP call fails. Issue #30 denoise: skip
+    // InlineTextBox noise and StaticText already contained in its parent's name.
     let axSummary: string | undefined;
     try {
       const axClient = await record.context.newCDPSession(page);
       try {
         const tree = (await axClient.send('Accessibility.getFullAXTree')) as unknown as {
           nodes?: Array<{
+            nodeId?: string;
+            parentId?: string;
             ignored?: boolean;
             role?: { value?: unknown };
             name?: { value?: unknown };
           }>;
         };
+        const nodes = tree.nodes ?? [];
+        const byId = new Map<string, { role: string; name: string }>();
+        for (const node of nodes) {
+          if (typeof node.nodeId !== 'string') continue;
+          byId.set(node.nodeId, {
+            role: typeof node.role?.value === 'string' ? node.role.value : '',
+            name: typeof node.name?.value === 'string' ? node.name.value.replace(/\s+/gu, ' ').trim() : '',
+          });
+        }
         const lines: string[] = [];
+        const seenStaticText = new Set<string>();
         let total = 0;
-        for (const node of tree.nodes ?? []) {
+        for (const node of nodes) {
           if (node.ignored === true) continue;
           const role = typeof node.role?.value === 'string' ? node.role.value : '';
           const name =
@@ -3065,8 +3142,17 @@ export function createSelfhostBrowserProvider(
               ? node.name.value.replace(/\s+/gu, ' ').trim()
               : '';
           if (role === '' || role === 'none' || role === 'generic' || name === '') continue;
+          if (role === 'InlineTextBox') continue;
+          if (role === 'StaticText') {
+            const parent = typeof node.parentId === 'string' ? byId.get(node.parentId) : undefined;
+            if (parent !== undefined && parent.role !== 'StaticText' && parent.name.includes(name)) {
+              continue;
+            }
+            if (seenStaticText.has(name)) continue;
+            seenStaticText.add(name);
+          }
           const line = `${role}: ${name.slice(0, 120)}`;
-          if (total + line.length > 3_000) break;
+          if (total + line.length > axSummaryMaxChars) break;
           lines.push(line);
           total += line.length + 1;
         }
@@ -3103,22 +3189,26 @@ export function createSelfhostBrowserProvider(
 
     const tabs = await listTabs(record);
     const bodyText = String(main.bodyText ?? '');
-    return {
+    // Structured fields come before long text (Issue #30); `visibleText` duplicates
+    // `accessibilityTree` verbatim and is omitted to keep the 20 KiB window useful.
+    const snapshot: SelfhostBrowserSnapshot = {
       url: main.url,
       title: main.title,
-      accessibilityTree: bodyText,
-      elements: elements as unknown as BrowserSnapshotElement[],
-      visibleText: bodyText,
-      truncated: bodyText.length >= 12_000,
       snapshotId: generation,
       elementsTruncated,
-      tabs,
-      ...(frames.length > 0 ? { frames } : {}),
-      ...(main.cards === undefined ? {} : { cards: main.cards }),
+      ...(cards === undefined ? {} : { cards }),
+      elements: elements as unknown as BrowserSnapshotElement[],
       ...(axSummary === undefined ? {} : { axSummary }),
-      ...(screenshotBase64 === undefined ? {} : { screenshotBase64 }),
+      ...(semanticOutline === undefined ? {} : { semanticOutline }),
+      ...(tabs === undefined ? {} : { tabs }),
+      ...(frames.length > 0 ? { frames } : {}),
+      accessibilityTree: bodyText,
+      truncated: bodyText.length >= 12_000,
       ...(authWall === undefined ? {} : { authWall }),
     };
+    const fitted = fitSnapshotPayload(snapshot);
+    if (screenshotBase64 !== undefined) fitted.screenshotBase64 = screenshotBase64;
+    return fitted;
   }
 
   return {
@@ -3148,36 +3238,13 @@ export function createSelfhostBrowserProvider(
       const record = sessions.get(sessionId);
       if (record === undefined) return null;
       if (record.closing) return { ...record.handle, status: 'closed' };
-      const now = Date.now();
-      const expired =
-        sessionExpiryReason(
-          {
-            status: record.handle.status,
-            createdAtMs: record.createdAtMs,
-            lastActivityMs: record.lastActivityMs,
-            maxDurationMs: record.maxDurationMs,
-            idleTimeoutMs: record.idleTimeoutMs,
-            pausedMs: record.pausedMs,
-            ...(record.pausedAtMs === undefined ? {} : { pausedAtMs: record.pausedAtMs }),
-          },
-          now,
-        ) !== null;
-      if (expired) {
-        void releaseInternal(sessionId, 'expired');
-        return { ...record.handle, status: 'closed' };
-      }
       return record.handle;
     },
 
     async setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void> {
       const record = sessions.get(sessionId);
       if (record === undefined || record.closing) return;
-      const now = Date.now();
-      const wasAwaitingHuman = record.handle.status === 'awaiting_human_login';
-      applySessionPauseTransition(record, wasAwaitingHuman, status === 'awaiting_human_login', now);
       record.handle.status = status;
-      // A status transition is an activity: waking from a login wait must restart the idle
-      // clock rather than inherit the (long) time the operator spent typing.
       touch(record);
       await persistStatus(sessionId, status, false);
     },
@@ -4014,8 +4081,21 @@ export function createSelfhostBrowserProvider(
     async extract(params: BrowserExtractParams): Promise<{ content: string; truncated: boolean; url: string }> {
       const record = require(params.sessionId);
       touch(record);
-      const mode = params.mode ?? 'text';
+      const mode: BrowserExtractMode = params.mode ?? 'text';
       const maxChars = params.maxChars ?? 16_000;
+      if (mode === 'cards') {
+        // Same self-contained collector as browser_snapshot({mode:'structured'}).cards.
+        const cards = await record.page.evaluate(collectCardsInPage, {
+          rootSelector: params.selector ?? null,
+          cap: 30,
+        });
+        const bounded = boundCardsJson(cards, maxChars);
+        return {
+          content: bounded.content,
+          truncated: bounded.truncated,
+          url: record.page.url(),
+        };
+      }
       const content = await record.page.evaluate(
         ({ selector, extractMode }: { selector: string | null; extractMode: string }) => {
           const g = globalThis as unknown as { document: any };
@@ -4071,7 +4151,6 @@ export function createSelfhostBrowserProvider(
     },
 
     async dispose(): Promise<void> {
-      clearInterval(reaper);
       await this.cleanup();
     },
 

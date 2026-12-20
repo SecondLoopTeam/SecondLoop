@@ -66,7 +66,7 @@ function graphFor(media: 'json' | 'text' | 'markdown'): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 10, maxTokens: 100, timeoutSec: 10 },
+        budget: { maxTokens: 100 },
       },
       {
         id: 'up-1',
@@ -84,7 +84,7 @@ function graphFor(media: 'json' | 'text' | 'markdown'): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 10, maxTokens: 100, timeoutSec: 10 },
+        budget: { maxTokens: 100 },
       },
       { ...artifactNode(media), id: 'art-1' },
     ],

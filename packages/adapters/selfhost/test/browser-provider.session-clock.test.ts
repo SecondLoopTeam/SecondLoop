@@ -1,79 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  applySessionPauseTransition,
-  readScrollStateInPage,
-  scrollAtBottomInPage,
-  sessionActiveElapsedMs,
-  sessionExpiryReason,
-  sessionPausedMs,
-  type SessionExpiryState,
-} from '../src/browser-provider.js';
+import { boundCardsJson, readScrollStateInPage, scrollAtBottomInPage } from '../src/browser-provider.js';
 
 /**
- * P0-3 / P1-4 pure seams of the browser provider.
+ * P1-4 pure seams of the browser provider.
  *
- * - `session*` helpers pin that human pauses (`awaiting_human_login`) are exempt from the
- *   reaper and excluded from the max-duration budget, so resuming after a 15-minute takeover
- *   does not look like a 16-minute session and get reaped immediately.
- * - `readScrollStateInPage` / `scrollAtBottomInPage` pin the selector-container geometry and
- *   viewport-window visible text sample that replaced always reading `window.scrollY` and
- *   `innerText.slice(0, 300)` (which made local scroll containers look stuck).
+ * `readScrollStateInPage` / `scrollAtBottomInPage` pin the selector-container geometry and
+ * viewport-window visible text sample that replaced always reading `window.scrollY` and
+ * `innerText.slice(0, 300)` (which made local scroll containers look stuck).
  */
-
-describe('browser session active clock (P0-3)', () => {
-  it('excludes paused intervals from active elapsed time and expiry', () => {
-    const clock = { createdAtMs: 0, pausedMs: 0 };
-    // 60s active, then a 15-minute human takeover (awaiting_human_login), then resumed.
-    applySessionPauseTransition(clock, false, true, 60_000);
-    expect(sessionPausedMs(clock, 960_000)).toBe(900_000);
-    expect(sessionActiveElapsedMs(clock, 960_000)).toBe(60_000);
-    applySessionPauseTransition(clock, true, false, 960_000);
-    expect(clock.pausedMs).toBe(900_000);
-
-    const state: SessionExpiryState = {
-      ...clock,
-      status: 'active',
-      lastActivityMs: 960_000,
-      maxDurationMs: 900_000,
-      idleTimeoutMs: 120_000,
-    };
-    // Wall time is 16 minutes, but active time is only 60s: not expired at all.
-    expect(sessionExpiryReason(state, 960_009)).toBeNull();
-
-    // While awaiting a human both caps are fully exempt.
-    expect(
-      sessionExpiryReason(
-        {
-          status: 'awaiting_human_login',
-          createdAtMs: 0,
-          pausedMs: 0,
-          pausedAtMs: 60_000,
-          lastActivityMs: 0,
-          maxDurationMs: 10_000,
-          idleTimeoutMs: 10_000,
-        },
-        500_000,
-      ),
-    ).toBeNull();
-
-    // After enough *active* time (901s total active) max_duration fires.
-    expect(sessionExpiryReason(state, 960_000 + 900_000)).toBe('max_duration');
-  });
-
-  it('idle timeout still applies to an active resumed session after the pause', () => {
-    const state: SessionExpiryState = {
-      status: 'active',
-      createdAtMs: 0,
-      pausedMs: 900_000,
-      pausedAtMs: undefined,
-      lastActivityMs: 960_000,
-      maxDurationMs: 10_000_000,
-      idleTimeoutMs: 120_000,
-    };
-    expect(sessionExpiryReason(state, 960_000 + 119_000)).toBeNull();
-    expect(sessionExpiryReason(state, 960_000 + 121_000)).toBe('idle_timeout');
-  });
-});
 
 interface FakeElement {
   scrollTop: number;
@@ -156,5 +90,40 @@ describe('selector scroll state and visible window (P1-4)', () => {
     expect(state.scrollHeight).toBe(1000);
     expect(state.viewportHeight).toBe(500);
     expect(state.visibleSummary).not.toContain('page-0 ');
+  });
+});
+
+
+describe('extract cards JSON budget (Issue #30 P2-5)', () => {
+  const cards = [
+    { title: '作品一', text: '第一条作品正文内容', metrics: [{ label: '点赞', labelSource: 'aria-label', value: '5883', paired: true }] },
+    { title: '作品二', text: '第二条作品正文内容', metrics: [{ label: '点赞', labelSource: 'aria-label', value: '12.4万', paired: true }] },
+    { title: '作品三', text: '第三条作品正文内容', metrics: [{ label: '点赞', labelSource: 'aria-label', value: '1024', paired: true }] },
+  ];
+
+  it('returns the full JSON unchanged when within maxChars', () => {
+    const result = boundCardsJson(cards, 10_000);
+    expect(result.truncated).toBe(false);
+    expect(JSON.parse(result.content)).toEqual(cards);
+  });
+
+  it('drops whole cards from the tail and keeps valid JSON when over maxChars', () => {
+    const full = JSON.stringify(cards);
+    const maxChars = full.length - 20;
+    const result = boundCardsJson(cards, maxChars);
+    expect(result.truncated).toBe(true);
+    expect(result.content.length).toBeLessThanOrEqual(maxChars);
+    const parsed = JSON.parse(result.content) as typeof cards;
+    expect(Array.isArray(parsed)).toBe(true);
+    expect(parsed.length).toBeGreaterThan(0);
+    expect(parsed.length).toBeLessThan(cards.length);
+    expect(parsed).toEqual(cards.slice(0, parsed.length));
+  });
+
+  it('stays valid JSON even for a tiny budget', () => {
+    const result = boundCardsJson(cards, 1);
+    expect(result.truncated).toBe(true);
+    expect(result.content).toBe('[]');
+    expect(JSON.parse(result.content)).toEqual([]);
   });
 });

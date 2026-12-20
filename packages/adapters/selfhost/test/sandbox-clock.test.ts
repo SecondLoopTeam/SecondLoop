@@ -6,12 +6,11 @@ import type { ContainerSpec, DockerEngine } from '../src/docker.js';
 import { createSelfhostSandbox, type SelfhostSandbox } from '../src/sandbox.js';
 
 /**
- * Active wall-clock semantics (Issue #23 WP1).
+ * Sandbox clock semantics after Issue #30.
  *
- * The node budget used to be one fixed deadline. With human-in-the-loop pauses, time the
- * operator spends logging in or confirming an action must not count against the step's
- * execution budget: `pauseJobClock` freezes the charge, `resumeJobClock` banks the paused
- * interval, and only active milliseconds can trip the timeout.
+ * There is no active wall-clock ceiling any more: a job runs until its container exits or the
+ * operator stops it. The pause/resume clock bookkeeping is kept because token grace and the
+ * outer wait still ask how long a job spent paused for a human.
  */
 
 function clockDocker(): DockerEngine & {
@@ -42,7 +41,7 @@ function clockDocker(): DockerEngine & {
   } as unknown as DockerEngine & { killed: boolean; specs: ContainerSpec[] };
 }
 
-describe('sandbox active wall-clock', () => {
+describe('sandbox job clock', () => {
   let workdirRoot: string;
   let sandbox: SelfhostSandbox | undefined;
 
@@ -64,7 +63,7 @@ describe('sandbox active wall-clock', () => {
     await rm(workdirRoot, { recursive: true, force: true });
   });
 
-  it('does not count a paused interval toward the node timeout', async () => {
+  it('never kills a running job for elapsed time (no active wall-clock ceiling)', async () => {
     const docker = clockDocker();
     sandbox = createSelfhostSandbox({
       docker,
@@ -83,26 +82,23 @@ describe('sandbox active wall-clock', () => {
       skillUri: 'skill://nonexistent',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 10 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
       lifecycleMode: 'ephemeral',
     });
 
-    // 6s of active work: below the 10s cap.
-    await vi.advanceTimersByTimeAsync(6_000);
+    // Far past any old wall-clock budget: the job stays alive, no timeout kill.
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
     expect(docker.killed).toBe(false);
 
-    // Pause, then let 20s pass for a human. None of it is charged.
+    // Pause/resume bookkeeping still works (used by token grace).
     expect(sandbox.pauseJobClock(jobId)).toBe(true);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(docker.killed).toBe(false);
-
-    // Resume and spend 5 more active seconds: 6 + 5 = 11 > 10, so it finally times out.
     expect(sandbox.resumeJobClock(jobId)).toBe(true);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(docker.killed).toBe(true);
+    expect(docker.killed).toBe(false);
   });
 
   it('reports accumulated paused milliseconds for token-grace accounting (P0-3)', async () => {
@@ -125,7 +121,7 @@ describe('sandbox active wall-clock', () => {
       skillUri: 'skill://nonexistent',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 10 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
@@ -162,7 +158,7 @@ describe('sandbox active wall-clock', () => {
       skillUri: 'skill://nonexistent',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 15, maxTokens: 100, timeoutSec: 10 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',

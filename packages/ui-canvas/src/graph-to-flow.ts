@@ -88,7 +88,7 @@ export type StepFlowData = {
   variantId?: string;
   lightMode?: 'inline_prompt' | 'builtin_transform';
   transformOp?: LightTransformOp;
-  budget: NodeBudget;
+  budget?: NodeBudget;
   inputPorts: readonly PortSpec[];
   outputPorts: readonly PortSpec[];
   /**
@@ -410,7 +410,7 @@ function stepData(
     ...(node.lightSpec?.transformOp === undefined
       ? {}
       : { transformOp: node.lightSpec.transformOp }),
-    budget: node.budget,
+    ...(node.budget === undefined ? {} : { budget: node.budget }),
     inputPorts: node.inputs,
     outputPorts: node.outputs,
     branchOutputs,

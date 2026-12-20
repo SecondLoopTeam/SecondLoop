@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -160,6 +160,43 @@ describe('SkillHarness.create', () => {
     expect(first?.role).toBe('system');
     expect(harness.skillManifest.frontmatter.allowedTools).toEqual(['read_file']);
     expect(harness.skillManifest.frontmatter.prefetchInputs).toBe(true);
+  });
+
+  it('appends each contributing MCP server instructions to the leading system message', async () => {
+    const client = {
+      callTool: async () => ({ content: [] }),
+      close: async () => {},
+      instructions: '  Always call browser_snapshot before clicking.  ',
+    };
+    const connection: McpServerConnection = {
+      server: 'files',
+      client: client as unknown as McpClient,
+      tools: [{ name: 'read_file', inputSchema: {} }] as McpToolDefinition[],
+    };
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+      mcpConnections: [connection],
+    });
+
+    // SKILL.md first, then the MCP instructions; both on the single leading system message's
+    // `content` (proxy-stream only renders content, never `sections`).
+    expect(harness.systemMessage.indexOf('# Role')).toBeLessThan(
+      harness.systemMessage.indexOf('Always call browser_snapshot before clicking.'),
+    );
+    expect(harness.systemMessage).not.toContain('  Always call');
+    expect(harness.agent.state.systemPrompt).toBe(harness.systemMessage);
+    const first = harness.agent.state.messages[0];
+    expect(first?.role).toBe('system');
+    expect(typeof first?.content === 'string' ? first.content : '').toContain(
+      'Always call browser_snapshot before clicking.',
+    );
+    expect(harness.agent.state.messages.filter((message) => message.role === 'system')).toHaveLength(
+      1,
+    );
+
+    await harness.close();
   });
 
   it('gives the agent only the MCP tools the SKILL.md allow-list names', async () => {
@@ -997,6 +1034,100 @@ describe('result-state no-progress guard (all tools)', () => {
     const result = await harness.run('scroll virtual list');
     expect(result.outputText).toBe('done');
   });
+
+  it('treats growing structured snapshot cards as progress even when the rest repeats', async () => {
+    const dir = await writeSkill('guard-cards-snapshot', ['browser_snapshot']);
+    let call = 0;
+    const snapshotTool = fakeTool('browser_snapshot', async () => {
+      call += 1;
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({
+              url: 'https://example.com/list',
+              title: 'list',
+              mode: 'structured',
+              elements: [{ ref: 'e1', role: 'link', name: 'fixed' }],
+              visibleText: 'fixed visible text',
+              cards: Array.from({ length: 1 + call }, (_v, k) => ({
+                title: `card-${String(k)}`,
+                href: `https://example.com/item/${String(k)}`,
+                text: `row-${String(k)}`,
+                metrics: [{ label: null, labelSource: 'none', value: String(100 + k), paired: false }],
+              })),
+            }),
+          },
+        ],
+      };
+    });
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('browser_snapshot', () => ({ mode: 'structured' }), 8),
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 3,
+        scrollNoProgress: 8,
+        stallWindowSteps: 100,
+        stallWindowMs: 45_000,
+      },
+      extraTools: [snapshotTool],
+    });
+    const result = await harness.run('read a growing list');
+    expect(result.outputText).toBe('done');
+  });
+
+  it('treats growing extract cards past the 4000-char prefix as progress', async () => {
+    const dir = await writeSkill('guard-cards-extract', ['browser_extract']);
+    const padding = 'x'.repeat(5_000);
+    let call = 0;
+    const extractTool = fakeTool('browser_extract', async () => {
+      call += 1;
+      const cards = [
+        {
+          title: 'first',
+          href: 'https://example.com/1',
+          text: padding,
+          metrics: [{ label: null, labelSource: 'none', value: '1', paired: false }],
+        },
+        ...Array.from({ length: call }, (_v, k) => ({
+          title: `extra-${String(k)}`,
+          href: `https://example.com/extra/${String(k)}`,
+          text: 'row',
+          metrics: [{ label: null, labelSource: 'none', value: String(100 + k), paired: false }],
+        })),
+      ];
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({
+              url: 'https://example.com/list',
+              mode: 'cards',
+              content: JSON.stringify(cards),
+              truncated: false,
+            }),
+          },
+        ],
+      };
+    });
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: loopThenFinal('browser_extract', () => ({ mode: 'cards' }), 8),
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 3,
+        scrollNoProgress: 8,
+        stallWindowSteps: 100,
+        stallWindowMs: 45_000,
+      },
+      extraTools: [extractTool],
+    });
+    const result = await harness.run('extract a growing list');
+    expect(result.outputText).toBe('done');
+  });
 });
 
 /**
@@ -1116,6 +1247,43 @@ describe('stalled soft-pause decisions (harness side)', () => {
 
     await expect(harness.run('loop')).rejects.toThrow(/用户已停止/u);
     expect(control.reports).toHaveLength(1);
+  });
+
+  it('waits indefinitely for a decision even when the old unattended timeout env is tiny', async () => {
+    const previous = process.env['SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS'];
+    process.env['SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS'] = '1';
+    try {
+      const dir = await writeReadSkill('stall-infinite');
+      let reported = false;
+      let polls = 0;
+      const control: ControlPoller = {
+        async reportStall() {
+          reported = true;
+        },
+        async pollCommands() {
+          if (!reported) return [];
+          polls += 1;
+          // Well past the old 1 ms local timeout; only an unbounded wait reaches the hint.
+          return polls >= 25 ? [{ id: 'hint-infinite', kind: 'hint', instruction: '继续' }] : [];
+        },
+      };
+      const harness = await SkillHarness.create({
+        workspaceDir,
+        skillDir: dir,
+        streamFn: loopThenFinal('read_file', 6),
+        extraTools: [constantRead()],
+        control,
+        sleep: async () => {},
+        controlPollIntervalMs: 1,
+      });
+
+      const result = await harness.run('loop');
+      expect(result.outputText).toBe('done');
+      expect(polls).toBe(25);
+    } finally {
+      if (previous === undefined) delete process.env['SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS'];
+      else process.env['SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS'] = previous;
+    }
   });
 });
 
@@ -1246,7 +1414,6 @@ describe('step-internal control boundary', () => {
       control: scriptedControl([[{ id: 'p', kind: 'pause' }, { id: 'h', kind: 'hint', instruction: '继续' }], []], events),
       sleep: async () => {},
       controlPollIntervalMs: 1,
-      decisionTimeoutMs: 5,
     });
 
     const result = await harness.run('go');
@@ -1272,7 +1439,7 @@ describe('step-internal control boundary', () => {
         events.push('poll');
         if (pauseReported === 0) return [{ id: 'p', kind: 'pause' }];
         pollsAfterPause += 1;
-        // Far past the tiny decisionTimeoutMs below: only an unbounded takeover wait reaches it.
+        // Far past the old 10-minute local timeout: only an unbounded wait reaches it.
         return pollsAfterPause >= 20
           ? [{ id: 'h', kind: 'hint', instruction: '交回 AI 继续' }]
           : [];
@@ -1286,7 +1453,6 @@ describe('step-internal control boundary', () => {
       control,
       sleep: async () => {},
       controlPollIntervalMs: 1,
-      decisionTimeoutMs: 5,
     });
 
     const result = await harness.run('go');
@@ -1783,5 +1949,131 @@ describe('same-page sliding-window stall (harness side)', () => {
       ] as never,
     });
     await expect(harness.run('loop without a human resume')).rejects.toThrow(/停留在同一页面/u);
+  });
+});
+
+/**
+ * Context folding through the harness (Issue #30 §1.1.4): `transformContext` shrinks old
+ * large tool outputs in the model request, while `agent.state.messages` keeps every original
+ * so metrics and failure diagnosis are unchanged.
+ */
+describe('context folding (harness side)', () => {
+  it('folds old outputs only in the model request and keeps state.messages and metrics intact', async () => {
+    const dir = join(workspaceDir, 'fold-skill');
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        'name: fold-skill',
+        'description: exercises request-time folding',
+        'prefetchInputs: false',
+        'allowedTools:',
+        '  - browser_snapshot',
+        '---',
+        '',
+        '# Role',
+        'browse.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const padding = 'v'.repeat(3_000);
+    const requestToolTexts: string[][] = [];
+    let requests = 0;
+    const streamFn = ((_model: unknown, context: { messages: Array<{ role: string; content?: unknown }> }) => {
+      requestToolTexts.push(
+        context.messages
+          .filter((message) => message.role === 'toolResult')
+          .map((message) => JSON.stringify(message.content)),
+      );
+      requests += 1;
+      if (requests <= 8) {
+        const message = {
+          role: 'assistant' as const,
+          content: [
+            {
+              type: 'toolCall' as const,
+              id: `fold-call-${String(requests)}`,
+              name: 'browser_snapshot',
+              arguments: {},
+            },
+          ],
+          api: 'faux',
+          provider: 'faux',
+          model: 'faux-1',
+          usage: {
+            input: 1_200,
+            output: 300,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 1_500,
+            cost: { input: 0.005, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.007 },
+          },
+          stopReason: 'toolUse' as const,
+          timestamp: Date.now(),
+        };
+        return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    let calls = 0;
+    const snapshotTool = {
+      name: 'browser_snapshot',
+      label: 'Snapshot',
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        calls += 1;
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                url: 'https://example.com/list',
+                title: 'list',
+                visibleText: `page-${String(calls)}-${padding}`,
+                elements: [{ ref: 'e1', role: 'link', name: `row-${String(calls)}` }],
+              }),
+            },
+          ],
+          details: undefined,
+        };
+      },
+    } as never;
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [snapshotTool],
+    });
+    const result = await harness.run('browse a long list');
+    expect(result.outputText).toBe('done');
+
+    // state.messages keeps every raw output (metrics/diagnosis/guard read this).
+    const stateToolResults = harness.agent.state.messages.filter(
+      (message) => message.role === 'toolResult',
+    );
+    expect(stateToolResults).toHaveLength(8);
+    for (const message of stateToolResults) {
+      if (message.role !== 'toolResult') continue;
+      expect(JSON.stringify(message.content)).toContain(padding);
+    }
+    const metrics = harness.measureMetrics();
+    expect(metrics.stepsUsed).toBe(9);
+    expect(metrics.promptTokens).toBe(9 * 1_200);
+
+    // The final model request sees the two oldest tool results folded and the recent ones raw.
+    const lastRequest = requestToolTexts.at(-1) ?? [];
+    expect(lastRequest).toHaveLength(8);
+    const folded = lastRequest.filter((text) => text.includes('[secondloop:folded]'));
+    expect(folded).toHaveLength(2);
+    expect(lastRequest.at(-1)).toContain(padding);
+
+    // Folded originals were saved once each under mcp-output/folded-* despite 9 projections.
+    const saved = await readdir(join(workspaceDir, 'mcp-output'));
+    expect(saved.filter((name) => name.startsWith('folded-'))).toHaveLength(2);
   });
 });

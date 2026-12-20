@@ -198,7 +198,10 @@ function p0PreflightGraph() {
       skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
       inputs: [port('brief', '简报', 'markdown', 'single')],
       outputs: [port('report', '调研报告', 'json', 'single')],
-      config: { browserProfileKey: PROFILE_KEY, targetUrl: 'https://creator.xiaohongshu.com/' },
+      config: {
+        browserProfileKey: PROFILE_KEY,
+        objective: '打开 https://creator.xiaohongshu.com/ 调研创作者中心的产品与功能。',
+      },
       budget: { ...BUDGET },
     },
     artifactNode('p0pf-report', '调研报告', 'json'),

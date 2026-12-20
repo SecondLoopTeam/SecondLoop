@@ -27,7 +27,7 @@ function graph(): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 10, maxTokens: 100, timeoutSec: 10 },
+        budget: { maxTokens: 100 },
       },
       { id: 'art-1', nodeType: 'artifact', label: '封面', dataType: { media: 'image', cardinality: 'list' }, requiresApproval: true },
     ],

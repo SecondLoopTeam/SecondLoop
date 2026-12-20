@@ -99,7 +99,7 @@ function imageGraph(ids: readonly string[]): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+        budget: { maxTokens: 1 },
       },
       ...ids.map((id) => ({
         id,

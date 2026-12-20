@@ -81,7 +81,7 @@ function stepData(): StepFlowData {
     typeState: 'valid',
     kind: 'skill',
     executionTier: 'agentic',
-    budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+    budget: { maxTokens: 1 },
     inputPorts: [],
     outputPorts: [],
     branchOutputs: [],

@@ -619,7 +619,7 @@ describe('GET /runs/:runId run-data derivations', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'art-1',
@@ -833,7 +833,7 @@ describe('run status across the history list and the detail view', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'art-1',
@@ -902,7 +902,6 @@ describe('run status across the history list and the detail view', () => {
       config: {
         workspaceId: 'ws-test',
         signingSecret: 'secret',
-        nodeTimeoutSec: 3600,
         llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
         imageModel: 'gpt-image-2',
       },
@@ -1006,7 +1005,7 @@ describe('GET /runs/:runId exposes the AI original behind a manual edit', () => 
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'art-1',
@@ -1172,7 +1171,7 @@ describe('POST /runs/:runId/nodes/:nodeId/relay', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'a-draft',
@@ -1190,7 +1189,7 @@ describe('POST /runs/:runId/nodes/:nodeId/relay', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'a-final',
@@ -1208,7 +1207,7 @@ describe('POST /runs/:runId/nodes/:nodeId/relay', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'a-x',
@@ -1792,7 +1791,7 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
       blackboardSchemaVersion: 1,
       nodes: [
         { id: 'a-topic', nodeType: 'artifact' as const, label: '入口', dataType: { media: 'text' as const, cardinality: 'single' as const } },
-        { id: 's-draft', nodeType: 'step' as const, label: '写稿', kind: 'skill' as const, executionTier: 'fast' as const, skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } },
+        { id: 's-draft', nodeType: 'step' as const, label: '写稿', kind: 'skill' as const, executionTier: 'fast' as const, skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
         { id: 'a-draft', nodeType: 'artifact' as const, label: '草稿', dataType: { media: 'markdown' as const, cardinality: 'single' as const } },
       ],
       edges: [
@@ -1937,7 +1936,7 @@ describe('step-internal control routes', () => {
 
   it('returns both legacy instructions and typed commands on /internal/control', async () => {
     const deps = baseDeps({
-      verifyProxyToken: () => claims,
+      verifyProxyToken: async () => claims,
       drainSteering: () => ['make it warmer'],
       stepControl: {
         drainCommands: (location: { runId: string; nodeId: string; attempt: number }) => {
@@ -1961,7 +1960,7 @@ describe('step-internal control routes', () => {
   });
 
   it('rejects /internal/control without a valid job token', async () => {
-    const app = createApiRoutes(baseDeps({ verifyProxyToken: () => null }));
+    const app = createApiRoutes(baseDeps({ verifyProxyToken: async () => null }));
     const response = await app.request(
       new Request('http://127.0.0.1/internal/control', { headers: { authorization: 'Bearer bad' } }),
     );
@@ -1971,7 +1970,7 @@ describe('step-internal control routes', () => {
   it('opens a stall checkpoint from /internal/stall using the token location, not the body', async () => {
     const reported: Array<{ location: unknown; report: unknown }> = [];
     const deps = baseDeps({
-      verifyProxyToken: () => claims,
+      verifyProxyToken: async () => claims,
       stepControl: {
         reportStall: async (report: unknown, location: unknown) => {
           reported.push({ report, location });
@@ -2005,7 +2004,7 @@ describe('step-internal control routes', () => {
 
   it('rejects /internal/stall without a stallReason', async () => {
     const deps = baseDeps({
-      verifyProxyToken: () => claims,
+      verifyProxyToken: async () => claims,
       stepControl: { reportStall: async () => ({ checkpointId: 'x' }) },
     });
     const app = createApiRoutes(deps);
@@ -2119,7 +2118,6 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
     events?: CanvasStreamEvent[];
     graph?: GraphIR;
     pausedMs?: number;
-    llmUsage?: { promptTokens: number; completionTokens: number; modelCalls: number };
   }) {
     const claimed = opts?.claim ?? true;
     const runStatus = opts?.runStatus ?? 'running';
@@ -2194,12 +2192,6 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
         pausedMsByRun: () => opts?.pausedMs ?? 0,
       },
       durableRunner: { runner: { sendHumanSignal: async () => {}, sendSandboxResult } },
-      llmGateway: {
-        getStepUsage: () =>
-          opts?.llmUsage === undefined
-            ? undefined
-            : { ...opts.llmUsage, sandboxSeconds: 0 },
-      },
       repository: {
         getActiveJobId: async () => activeJob?.jobId ?? null,
         clearActiveJob: async (runId: string, nodeId: string) => {
@@ -2271,29 +2263,12 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
     expect(h.clearedActive).toEqual([]);
   });
 
-  it('uses the last gateway cumulative token figure when no usage was reported', async () => {
-    const events: CanvasStreamEvent[] = [
-      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
-      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 2, ts: 2000, kind: 'budget_soft_exceeded', payload: { tokens: 1234 } },
-    ];
-    const h = harness({ events });
-
-    await h.app.request(request());
-
-    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as { usage?: { promptTokens: number } };
-    expect(body.usage?.promptTokens).toBe(1234);
-  });
-
-  it('uses exact gateway usage and nets paused time out of durationMs', async () => {
+  it('degrades abort usage to event reports and keeps duration (no gateway counters)', async () => {
     const now = Date.now();
     const events: CanvasStreamEvent[] = [
       { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: now - 20_000, kind: 'node_started', payload: {} },
     ];
-    const h = harness({
-      events,
-      pausedMs: 12_000,
-      llmUsage: { promptTokens: 321, completionTokens: 123, modelCalls: 4 },
-    });
+    const h = harness({ events, pausedMs: 12_000 });
 
     await h.app.request(request());
 
@@ -2305,9 +2280,10 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
         durationMs?: number;
       };
     };
-    expect(body.usage?.promptTokens).toBe(321);
-    expect(body.usage?.completionTokens).toBe(123);
-    expect(body.usage?.modelCalls).toBe(4);
+    // No event carried a usage report, so the counters stay zero rather than invented.
+    expect(body.usage?.promptTokens).toBe(0);
+    expect(body.usage?.completionTokens).toBe(0);
+    expect(body.usage?.modelCalls).toBe(0);
     // ~20s elapsed minus 12s paused for a human leaves ~8s.
     expect(body.usage?.durationMs).toBeGreaterThanOrEqual(7_000);
     expect(body.usage?.durationMs).toBeLessThan(10_000);
@@ -2355,7 +2331,7 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
           inputs: [],
           outputs: [],
           config: {},
-          budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+          budget: { maxTokens: 1 },
         },
         {
           id: 'a1',
@@ -2395,7 +2371,6 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
     claimed?: boolean;
     liveJobs?: Array<Record<string, unknown>>;
     events?: CanvasStreamEvent[];
-    llmUsage?: { promptTokens: number; completionTokens: number; modelCalls: number };
     pausedMs?: number;
   }) {
     const published: CanvasStreamEvent[] = [];
@@ -2464,12 +2439,6 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
       durableRunner: {
         runner: { sendHumanSignal: async () => {}, sendSandboxResult },
       },
-      llmGateway: {
-        getStepUsage: () =>
-          opts?.llmUsage === undefined
-            ? undefined
-            : { ...opts.llmUsage, sandboxSeconds: 0 },
-      },
       repository: {
         getActiveJobId: async () => 'job-1',
         clearActiveJob: async (runId: string, nodeId: string) => {
@@ -2507,11 +2476,7 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
       { runId: 'run-1', nodeId: 'n1', attempt: 1, seq: 1, ts: now - 15_000, kind: 'node_started', payload: {} },
       { runId: 'run-1', nodeId: 'n1', attempt: 1, seq: 2, ts: now - 14_000, kind: 'tool_start', payload: { toolName: 'browser_click', path: 'e1' } },
     ];
-    const h = harness({
-      events,
-      pausedMs: 5_000,
-      llmUsage: { promptTokens: 900, completionTokens: 100, modelCalls: 3 },
-    });
+    const h = harness({ events, pausedMs: 5_000 });
 
     await h.app.request(new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }));
 
@@ -2526,9 +2491,9 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
       };
     };
     expect(body.status).toBe('aborted');
-    expect(body.usage?.promptTokens).toBe(900);
-    expect(body.usage?.completionTokens).toBe(100);
-    expect(body.usage?.modelCalls).toBe(3);
+    expect(body.usage?.promptTokens).toBe(0);
+    expect(body.usage?.completionTokens).toBe(0);
+    expect(body.usage?.modelCalls).toBe(0);
     expect(body.usage?.durationMs).toBeGreaterThanOrEqual(8_000);
     expect(body.usage?.durationMs).toBeLessThan(12_000);
 
@@ -2576,7 +2541,7 @@ describe('POST /internal/agent-event vision_downgraded', () => {
       },
       db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
-      verifyProxyToken: () => ({ runId: 'run-1', nodeId: 'n1', attempt: 1 }),
+      verifyProxyToken: async () => ({ runId: 'run-1', nodeId: 'n1', attempt: 1 }),
       eventBus: {
         publish: async (_runId: string, event: CanvasStreamEvent) => {
           published.push(event);

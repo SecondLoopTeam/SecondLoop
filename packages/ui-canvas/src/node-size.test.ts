@@ -35,7 +35,7 @@ function step(): StepNode {
     inputs: [],
     outputs: [],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+    budget: { maxTokens: 100_000 },
   };
 }
 

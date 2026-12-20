@@ -8,7 +8,7 @@ import {
   type GraphMutation,
   type SkillSummary,
 } from '@secondloop/core';
-import { MAX_PROPOSAL_ATTEMPTS, proposeMutations } from './agent.js';
+import { proposeMutations } from './agent.js';
 
 /**
  * One-sentence workflow generation on a *blank* canvas.
@@ -61,7 +61,7 @@ const PROPOSAL: GraphMutation[] = [
         },
       ],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      budget: { maxTokens: 8192 },
     },
   },
   {
@@ -216,7 +216,8 @@ describe('proposeMutations prompt — real account connections', () => {
     // …but binding is opt-in only; the old "match the site and bind it" rule is gone.
     expect(prompt).toContain('默认不绑账号');
     expect(prompt).toContain('pending_login');
-    expect(prompt).toContain('Target URL 可选');
+    expect(prompt).toContain('config.objective');
+    expect(prompt).not.toContain('Target URL 可选');
     expect(prompt).toContain('browser-agent');
     expect(prompt).toContain('web-researcher');
     expect(prompt).not.toContain('命中上述某个站点');
@@ -288,7 +289,7 @@ const REAL_FAILURE_REPLY = {
           },
         ],
         config: { targetUrl: 'https://www.douyin.com', objective: '抓取点赞', browserProfileKey: 'douyin-test' },
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     {
@@ -337,7 +338,7 @@ const CORRECTED_REPLY = {
           { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
         ],
         config: { targetUrl: 'https://www.douyin.com', objective: '抓取点赞', browserProfileKey: 'douyin-test' },
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     {
@@ -351,6 +352,81 @@ const CORRECTED_REPLY = {
     },
     { kind: 'connect', edge: { source: 'douyin-brief', target: 'douyin-scraper', slot: 'target' } },
     { kind: 'connect', edge: { source: 'douyin-scraper', target: 'douyin-report', slot: 'report' } },
+  ],
+};
+
+const OTHER_INVALID_REPLY = {
+  summary: '另一个坏方案',
+  mutations: [
+    {
+      kind: 'addStep',
+      node: {
+        id: 'solo',
+        nodeType: 'step',
+        label: 'Solo',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxTokens: 100 },
+      },
+    },
+  ],
+};
+
+const THIRD_INVALID_REPLY = {
+  summary: '第三个坏方案',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'c-brief',
+        nodeType: 'artifact',
+        label: 'C 需求',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'c-step',
+        nodeType: 'step',
+        label: 'C Step',
+        kind: 'light',
+        executionTier: 'fast',
+        inputs: [
+          {
+            slot: 'in',
+            label: 'In',
+            required: true,
+            dataType: { media: 'markdown', cardinality: 'single' },
+          },
+        ],
+        outputs: [
+          {
+            slot: 'out',
+            label: 'Out',
+            required: true,
+            dataType: { media: 'markdown', cardinality: 'single' },
+          },
+        ],
+        config: {},
+        budget: { maxTokens: 100 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'c-out',
+        nodeType: 'artifact',
+        label: 'C Out',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+    },
+    { kind: 'connect', edge: { source: 'c-brief', target: 'c-step', slot: 'in' } },
+    { kind: 'connect', edge: { source: 'c-step', target: 'c-out', slot: 'out' } },
   ],
 };
 
@@ -427,15 +503,42 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     expect((step as { config?: { browserProfileKey?: string } }).config?.browserProfileKey).toBe('douyin-test');
   });
 
-  it('is bounded at MAX_PROPOSAL_ATTEMPTS and returns the last proposal for the route gate', async () => {
+  it('stops after two consecutive identical failures and returns the last proposal for the route gate', async () => {
     const { run, prompts } = proposeDouyin([REAL_FAILURE_REPLY]);
     // Does not throw: the proposer hands the last attempt back so the route's own
     // applyMutationsLenient gate renders its clear Chinese 4xx and logs the rejection.
     const result = await run();
-    expect(MAX_PROPOSAL_ATTEMPTS).toBe(3);
-    expect(prompts.length).toBe(MAX_PROPOSAL_ATTEMPTS);
+    // Anti-idle exit: the same validator error twice in a row ends the repair loop.
+    expect(prompts.length).toBe(2);
     expect(result.mutations.length).toBeGreaterThan(0);
     // Still unusable, so the downstream gate (not a raw English 500) is what surfaces it.
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
+  });
+
+  it('keeps repairing past three turns when each failure is different (no fixed attempt cap)', async () => {
+    const { run, prompts } = proposeDouyin([
+      REAL_FAILURE_REPLY,
+      OTHER_INVALID_REPLY,
+      THIRD_INVALID_REPLY,
+      CORRECTED_REPLY,
+    ]);
+    const result = await run();
+    expect(prompts.length).toBe(4);
+    expect(validateGraph(applyMutationsLenient(EMPTY_GRAPH, result.mutations).graph)).toEqual([]);
+  });
+
+  it('stops on A↔B oscillation across non-adjacent repeats (P2-3)', async () => {
+    // Each turn differs from the turn immediately before it, so a same-as-last streak check
+    // would loop forever; historical repeat detection ends the loop at the first repeat.
+    const { run, prompts } = proposeDouyin([
+      REAL_FAILURE_REPLY,
+      OTHER_INVALID_REPLY,
+      REAL_FAILURE_REPLY,
+      CORRECTED_REPLY,
+    ]);
+    const result = await run();
+    expect(prompts.length).toBe(3);
+    // The repaired proposal was never reached and the last attempt is handed to the route gate.
     expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
   });
 

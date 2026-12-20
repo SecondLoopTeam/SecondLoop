@@ -50,15 +50,12 @@ export const DEFAULT_SCROLL_NO_PROGRESS_LIMIT = 8;
  */
 export const DEFAULT_STALL_WINDOW_STEPS = 10;
 export const DEFAULT_STALL_WINDOW_MS = 45_000;
-/** Unattended stall wait before the control plane auto-stops a run (10 minutes). */
-export const DEFAULT_STALL_UNATTENDED_TIMEOUT_MS = 600_000;
 
 export const STEP_ERR_REPEAT_LIMIT_ENV = 'SECONDLOOP_STEP_ERR_REPEAT_LIMIT';
 export const STEP_NO_PROGRESS_LIMIT_ENV = 'SECONDLOOP_STEP_NO_PROGRESS_LIMIT';
 export const STEP_NO_PROGRESS_LIMIT_SCROLL_ENV = 'SECONDLOOP_STEP_NO_PROGRESS_LIMIT_SCROLL';
 export const STEP_STALL_WINDOW_STEPS_ENV = 'SECONDLOOP_STEP_STALL_WINDOW_STEPS';
 export const STEP_STALL_WINDOW_MS_ENV = 'SECONDLOOP_STEP_STALL_WINDOW_MS';
-export const STALL_UNATTENDED_TIMEOUT_MS_ENV = 'SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS';
 
 /**
  * The smallest sane sliding-window settings (Issue #25 P2#2). A one/two-step window or a
@@ -104,11 +101,6 @@ export function resolveProgressLimits(env: NodeJS.ProcessEnv = process.env): Pro
       MIN_STALL_WINDOW_MS,
     ),
   };
-}
-
-/** Resolve the unattended stall timeout (ms) from an environment object. */
-export function resolveStallUnattendedTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  return readPositiveInt(env[STALL_UNATTENDED_TIMEOUT_MS_ENV], DEFAULT_STALL_UNATTENDED_TIMEOUT_MS);
 }
 
 /**
@@ -322,7 +314,7 @@ export class ProgressTracker {
     const fingerprint = params.fingerprint;
     if (fingerprint === undefined) {
       // No stable fingerprint: never treat as a repeat. A wrong hard stop is worse than a
-      // missed nudge, and the wall-clock/token bounds still cap a genuinely stuck step.
+      // missed nudge; every known tool has a fingerprint, and the operator can always stop.
       this.lastProgressFp = undefined;
       this.noProgressStreak = 0;
       return { tripped: false, streak: 0 };

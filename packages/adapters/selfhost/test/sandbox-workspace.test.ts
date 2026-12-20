@@ -88,7 +88,7 @@ describe('dispatchSkillJob workspace layout', () => {
         entries: { tone: 'warm' },
         assetUris: {},
       },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
@@ -137,7 +137,7 @@ describe('dispatchSkillJob workspace layout', () => {
       skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n\n# Role\n',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
@@ -158,7 +158,7 @@ describe('dispatchSkillJob workspace layout', () => {
     expect(promptFile).toContain('- 把标题写得更口语化');
   });
 
-  it('carries effectiveConfig into prompt.txt, blackboard.json, input/config.json and mcp-output', async () => {
+  it('renders the task goal as a single objective section without duplicating config', async () => {
     const docker = fakeDocker();
     sandbox = createSelfhostSandbox({
       docker,
@@ -183,51 +183,213 @@ describe('dispatchSkillJob workspace layout', () => {
         entries: { tone: 'warm' },
         assetUris: {},
       },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
       lifecycleMode: 'ephemeral',
       effectiveConfig: {
         objective: '对比三款咖啡机的价格',
-        maxPages: 4,
-        scope: ['example.com'],
       },
     };
 
     await sandbox.dispatchSkillJob(params);
 
     const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
-    expect(prompt).toContain('Operator config (effectiveConfig):');
-    expect(prompt).toContain('- objective: 对比三款咖啡机的价格');
-    expect(prompt).toContain('- maxPages: 4');
-    expect(prompt).toContain('- scope: ["example.com"]');
+    expect(prompt).toContain('## 任务目标');
+    expect(prompt).toContain('对比三款咖啡机的价格');
+    expect(prompt).not.toContain('Operator config (effectiveConfig):');
+    expect(prompt).not.toContain('- objective:');
 
     const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
     expect(await readFile(join(workspaceDir, 'prompt.txt'), 'utf8')).toBe(prompt);
 
-    // The skill can read the same config from the blackboard entries and the input file.
+    // The blackboard carries real inputs only: objective is never folded into entries.
     const blackboard = JSON.parse(
       await readFile(join(workspaceDir, 'input', 'blackboard.json'), 'utf8'),
     ) as { entries: Record<string, unknown> };
-    expect(blackboard.entries).toEqual({
-      tone: 'warm',
-      objective: '对比三款咖啡机的价格',
-      maxPages: 4,
-      scope: ['example.com'],
-    });
-    const config = JSON.parse(
-      await readFile(join(workspaceDir, 'input', 'config.json'), 'utf8'),
-    ) as Record<string, unknown>;
-    expect(config).toEqual({
-      objective: '对比三款咖啡机的价格',
-      maxPages: 4,
-      scope: ['example.com'],
-    });
+    expect(blackboard.entries).toEqual({ tone: 'warm' });
+
+    // `input/config.json` is no longer written; objective lives in the user message only.
+    await expect(stat(join(workspaceDir, 'input', 'config.json'))).rejects.toThrow();
 
     // Oversized MCP output is saved here by the harness; it must exist and be writable.
     const mcpOutput = await stat(join(workspaceDir, 'mcp-output'));
     expect(mcpOutput.isDirectory()).toBe(true);
+  });
+
+  it('keeps explicit config keys beside a non-empty objective (Issue #30 rework P2-2)', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      effectiveConfig: {
+        objective: '写一条产品文案',
+        tone: 'warm',
+        maxWords: 120,
+        browserProfileKey: 'secret-profile',
+      },
+    });
+
+    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).toContain('## 任务目标');
+    expect(prompt).toContain('写一条产品文案');
+    // The extra parameters follow the objective instead of being silently dropped.
+    expect(prompt).toContain('tone: warm');
+    expect(prompt).toContain('maxWords: 120');
+    expect(prompt.indexOf('写一条产品文案')).toBeLessThan(prompt.indexOf('tone: warm'));
+    // The account binding stays an internal routing key, never prompt text.
+    expect(prompt).not.toContain('browserProfileKey');
+    expect(prompt).not.toContain('secret-profile');
+  });
+
+  it('rejects a skill:// path escaping skillsRoot and does not copy references (P1-3)', async () => {
+    const outsideDir = join(workdirRoot, 'outside');
+    await (await import('node:fs/promises')).mkdir(join(outsideDir, 'references'), {
+      recursive: true,
+    });
+    await (await import('node:fs/promises')).writeFile(
+      join(outsideDir, 'SKILL.md'),
+      '---\nname: outside\ndescription: leaked\n---\n',
+      'utf8',
+    );
+    await (await import('node:fs/promises')).writeFile(
+      join(outsideDir, 'references', 'secret.md'),
+      '# host secret\n',
+      'utf8',
+    );
+
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    // Variant path: SKILL.md comes from the dispatch payload, references must not.
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://../outside',
+      skillMarkdown: '---\nname: demo\ndescription: variant\n---\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    });
+    const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+    await expect(stat(join(workspaceDir, 'skill', 'references'))).rejects.toThrow();
+    await expect(stat(join(workspaceDir, 'skill', 'references', 'secret.md'))).rejects.toThrow();
+
+    // Disk-materialised path: the traversal URI resolves to no skill, so the stub is written
+    // rather than copying the outside directory.
+    const docker2 = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker: docker2,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://../outside',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    });
+    const workspaceDir2 = join(workdirRoot, docker2.created[0]?.replace('secondloop-job-', '') ?? '');
+    const skill = await readFile(join(workspaceDir2, 'skill', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('missing-skill');
+    expect(skill).not.toContain('leaked');
+    await expect(stat(join(workspaceDir2, 'skill', 'references', 'secret.md'))).rejects.toThrow();
+  });
+
+  it('copies the base skill references beside a draft variant SKILL.md', async () => {
+    const baseDir = join(skillsRoot, 'demo-skill');
+    await (await import('node:fs/promises')).mkdir(join(baseDir, 'references'), {
+      recursive: true,
+    });
+    await (await import('node:fs/promises')).writeFile(
+      join(baseDir, 'SKILL.md'),
+      '---\nname: demo-skill\ndescription: demo\n---\n',
+      'utf8',
+    );
+    await (await import('node:fs/promises')).writeFile(
+      join(baseDir, 'references', 'guide.md'),
+      '# Guide\n',
+      'utf8',
+    );
+
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      skillMarkdown: '---\nname: demo-skill\ndescription: variant\n---\n\nEdited body.\n',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    });
+
+    const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+    expect(await readFile(join(workspaceDir, 'skill', 'SKILL.md'), 'utf8')).toContain(
+      'Edited body.',
+    );
+    expect(await readFile(join(workspaceDir, 'skill', 'references', 'guide.md'), 'utf8')).toContain(
+      '# Guide',
+    );
   });
 
   it('leaves the job prompt free of a corrections section when there are no notes', async () => {
@@ -250,7 +412,7 @@ describe('dispatchSkillJob workspace layout', () => {
       skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
@@ -281,7 +443,7 @@ describe('dispatchSkillJob workspace layout', () => {
       skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
       upstream: [],
       blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
+      budget: { maxTokens: 100 },
       llmProxyToken: 'token',
       callbackUrl: 'http://control.test/api/internal/sandbox-callback',
       callbackSecret: 'secret',
@@ -294,7 +456,7 @@ describe('dispatchSkillJob workspace layout', () => {
     expect(docker.specs[0]?.env['SECONDLOOP_SUPPORTS_VISION']).toBe('false');
   });
 
-  it('softens a scope that forbids logging in, without deleting the operator wording', async () => {
+  it('softens a no-login instruction found anywhere in effectiveConfig, without deleting it', async () => {
     const docker = fakeDocker();
     sandbox = createSelfhostSandbox({
       docker,
@@ -306,27 +468,45 @@ describe('dispatchSkillJob workspace layout', () => {
       skillsRoot,
     });
 
-    await sandbox.dispatchSkillJob({
-      runId: 'run-1',
-      nodeId: 'node-1',
-      attempt: 1,
-      skillUri: 'skill://demo-skill',
-      skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
-      upstream: [],
-      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
-      budget: { maxSteps: 5, maxTokens: 100, timeoutSec: 60 },
-      llmProxyToken: 'token',
-      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
-      callbackSecret: 'secret',
-      lifecycleMode: 'ephemeral',
-      effectiveConfig: { objective: '抓取抖音用户主页公开视频', scope: '只抓公开视频，不登录' },
-    });
+    const dispatch = async (effectiveConfig: Record<string, unknown>) =>
+      sandbox.dispatchSkillJob({
+        runId: 'run-1',
+        nodeId: 'node-1',
+        attempt: 1,
+        skillUri: 'skill://demo-skill',
+        skillMarkdown: '---\nname: demo-skill\ndescription: demo\n---\n',
+        upstream: [],
+        blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+        budget: { maxTokens: 100 },
+        llmProxyToken: 'token',
+        callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+        callbackSecret: 'secret',
+        lifecycleMode: 'ephemeral',
+        effectiveConfig,
+      });
 
-    const prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    await dispatch({ objective: '抓取抖音用户主页公开视频，不登录' });
+    let prompt = docker.specs[0]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
     // The operator's own words survive verbatim...
-    expect(prompt).toContain('- scope: 只抓公开视频，不登录');
+    expect(prompt).toContain('抓取抖音用户主页公开视频，不登录');
     // ...but a human-login escape hatch is appended so the runtime takeover is not blocked.
-    expect(prompt).toContain('scope 补充说明');
+    expect(prompt).toContain('补充说明');
     expect(prompt).toContain('可请用户人工登录后继续');
+    expect(prompt).not.toContain('scope 补充说明');
+
+    // The softening regex scans the whole effectiveConfig text, not a single key: a legacy
+    // `scope` (before projection) and an English phrase both trigger it.
+    await dispatch({ objective: '抓取公开视频', scope: '只抓公开视频，不登录' });
+    prompt = docker.specs[1]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).toContain('可请用户人工登录后继续');
+
+    await dispatch({ objective: 'no login required, scrape public list' });
+    prompt = docker.specs[2]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).toContain('可请用户人工登录后继续');
+
+    // Negative: an ordinary objective gets no softening note.
+    await dispatch({ objective: '仅抓取主页列表', targetUrl: 'https://www.douyin.com' });
+    prompt = docker.specs[3]?.env['SECONDLOOP_SKILL_PROMPT'] ?? '';
+    expect(prompt).not.toContain('补充说明');
   });
 });

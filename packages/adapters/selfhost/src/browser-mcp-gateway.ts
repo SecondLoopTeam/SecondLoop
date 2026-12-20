@@ -62,6 +62,25 @@ const TOKEN_PURPOSE = 'browser-mcp';
 /** The only protocol version this gateway answers; the client accepts it from its supported set. */
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 
+/**
+ * Server-level instructions returned by `initialize` (Issue #30 L2).
+ *
+ * Must stay a stable, site-agnostic constant: UTF-8 ≤ 4096 bytes, and the first 512
+ * characters must already be self-contained (identity + default public browsing + snapshot
+ * first + list-page extraction/citation rule + human-login/high-risk handoff).
+ */
+const MCP_SERVER_INSTRUCTIONS = [
+  '你是 SecondLoop 的浏览器操作代理，通过 browser_* 与 request_* 工具操作受控浏览器；公开网站默认可直接浏览。',
+  '',
+  '1. 动手前先 browser_snapshot 取页面与元素引用（ref），再用 ref 操作；跳转或重新快照后旧 ref 失效，须重新 snapshot。',
+  "2. 列表页/总览页已展示的目标信息（标题、链接、计数等）直接用 browser_extract（mode:'cards'/text/links）或 browser_snapshot({mode:'structured'}) 的 cards 汇总并引用该列表页；严禁为补引用逐条点开详情页，至多抽查 1 条确认裸数字含义。metrics 中 label:null 表示页面未提供语义标签，请结合任务目标与跨卡一致性判断，不要臆造字段名。",
+  '3. 登录墙、验证码、扫码、滑块一律 request_human_login 请操作员处理，不要反复关弹窗或绕圈换链接。',
+  '4. 同一页面未变化时不要重复 extract；发布、提交、支付、删除、改密码等不可逆高危操作前先 request_sensitive_action 请求确认。',
+  '5. 仅识图模型可用 browser_click_at；纯文本模型始终用 browser_snapshot 的 ref 调 browser_click。截图用 browser_screenshot。',
+  '',
+  '输出事实必须来自本会话实际读取的页面；列表页已展示的数据可直接引用列表页 URL。',
+].join('\n');
+
 export interface BrowserMcpTokenClaims {
   version: 1;
   actorId: string;
@@ -230,41 +249,19 @@ export interface BrowserMcpGatewayOptions {
   onOperatorTakeoverWaiting?: (
     checkpoint: OperatorTakeoverCheckpoint,
   ) => void | Promise<void>;
-  /**
-   * Called when an attended operator takeover idle-times-out (no user input for
-   * `operatorTakeoverIdleMs`). The server aborts the sandbox job and records the Chinese
-   * reason; the gateway has already released the browser container.
-   */
-  onOperatorIdleStop?: (info: {
-    runId: string;
-    nodeId: string;
-    attempt: number;
-    browserSessionId: string;
-    message: string;
-  }) => void | Promise<void>;
-  /**
-   * Attended operator takeover is exempt from the short unattended timeout, but a takeover
-   * left unattended for this long (no keyboard/mouse input) auto-stops and releases. Default 30
-   * minutes (Issue #23 裁定 4).
-   */
-  operatorTakeoverIdleMs?: number;
-  /** Test-injectable clock/timers, used only by the operator-takeover idle window. */
-  now?: () => number;
-  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
-  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
-  /** Default token lifetime; matches a node budget. */
+  /** Default token lifetime; the active-job check below keeps a long run's token valid. */
   tokenTtlSec?: number;
   /**
    * Extra token lifetime (ms) granted for the job's accumulated human-pause time, so a long
    * login or operator takeover cannot expire the token under the resumed step (Issue #23 P0-3).
    */
   pausedGraceMs?: (claims: BrowserMcpTokenClaims) => number;
-  /** Default browser session lifetime. */
-  maxSessionTtlSec?: number;
-  /** Default session idle timeout. */
-  idleTimeoutSec?: number;
-  /** How long any interruption waits for a human decision before releasing the session (ms). */
-  humanLoginWaitMs?: number;
+  /**
+   * Active-job check for an expired token (Issue #30 §1.1.3, shared option name with WP1).
+   * A signed token whose `expiresAtSec` has passed is still accepted while its job is active;
+   * an inactive job is rejected immediately. Throwing/absent falls back to rejecting.
+   */
+  isJobActive?: (claims: { runId: string; nodeId: string; attempt: number }) => Promise<boolean>;
 }
 
 export interface BrowserMcpGateway {
@@ -327,10 +324,6 @@ interface GatewaySession {
   pauseRequested: boolean;
   /** True while an `operator_takeover` wait is parked (a tool call is blocked). */
   operatorWaitActive: boolean;
-  /** Wall-clock of the last user input during a takeover, for the idle window. */
-  lastInputAtMs: number;
-  /** Re-arm the attended-takeover idle timer after an input event (set while parked). */
-  resetOperatorIdle?: () => void;
 }
 
 interface PendingInterruption {
@@ -338,7 +331,6 @@ interface PendingInterruption {
   checkpointId: string;
   sessionId: string;
   resolve: (result: InterruptionResult) => void;
-  timer: ReturnType<typeof setTimeout>;
   currentUrl?: string;
 }
 
@@ -346,9 +338,6 @@ interface InterruptionResult {
   outcome: BrowserInterruptionOutcome;
   message: string;
   currentUrl?: string;
-  /** True only when a browser_login wait elapsed, the container was released and the
-   * checkpoint is re-published as suspended. Local/sensitive timeouts never set this. */
-  suspended?: boolean;
 }
 
 /** Extra provider capabilities the selfhost runtime implements; optional for fakes. */
@@ -399,39 +388,73 @@ interface GatewayProviderExtras {
 const TOOL_DEFINITIONS = [
   {
     name: 'browser_goto',
-    description: 'Navigate the sandboxed browser to a URL (public sites are open by default).',
+    description:
+      'Navigate the sandboxed browser to a URL. Public sites are open by default; non-http(s) schemes, cloud metadata endpoints, private/loopback hosts without an operator grant, and host infrastructure ports are hard-blocked.',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string' },
+        url: { type: 'string', description: 'Absolute http(s) URL to open.' },
         waitUntil: {
           type: 'string',
           enum: ['load', 'domcontentloaded', 'networkidle', 'commit'],
+          description: 'When the navigation resolves: load (default), domcontentloaded, networkidle or commit.',
         },
-        timeoutMs: { type: 'number' },
+        timeoutMs: { type: 'number', description: 'Optional navigation timeout in milliseconds.' },
       },
       required: ['url'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: false,
     },
   },
   {
     name: 'browser_snapshot',
     description:
-      'Return the current page URL, title, readable visible text, interactive element refs, tabs and visible iframe content.',
+      "Return the current page URL, title, readable visible text, interactive element refs, tabs, visible iframe content and (with mode:'structured') structured cards for list pages. Refs are temporary to this snapshot generation: call browser_snapshot again after navigation or page changes. mode:'structured' adds cards (title/text/href/metrics/labels/groupBy); metric labels come only from page-provided semantics (aria-label/aria-labelledby/title/svg-title) and unlabeled numbers are reported honestly as label:null.",
     inputSchema: {
       type: 'object',
       properties: {
-        includeScreenshot: { type: 'boolean' },
-        mode: { type: 'string', enum: ['text', 'structured'] },
+        includeScreenshot: {
+          type: 'boolean',
+          description: 'Include a compressed JPEG screenshot as an image block.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['text', 'structured'],
+          description:
+            "'text' (default) returns page text and refs; 'structured' also returns cards for list pages and a bounded semantic outline.",
+        },
       },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'browser_click',
     description:
-      'Click an element by the ref from browser_snapshot, or a CSS selector. Reports a newly opened tab when one appears.',
+      'Click an element by the ref from the most recent browser_snapshot, or a CSS selector. A stale ref fails fast with a Chinese diagnosis; reports a newly opened tab when one appears. High-risk write targets pause for operator confirmation.',
     inputSchema: {
       type: 'object',
-      properties: { ref: { type: 'string' }, selector: { type: 'string' } },
+      properties: {
+        ref: { type: 'string', description: 'Element ref from the most recent browser_snapshot.' },
+        selector: {
+          type: 'string',
+          description: 'CSS or Playwright selector when no snapshot ref is available.',
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
     },
   },
   {
@@ -456,93 +479,183 @@ const TOOL_DEFINITIONS = [
       },
       required: ['x', 'y'],
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
+    },
   },
   {
     name: 'browser_fill',
-    description: 'Fill an input/text field by ref or CSS selector, optionally pressing Enter.',
+    description:
+      'Fill an input/text field by ref or CSS selector, optionally pressing Enter (which may submit and trigger sensitive-action confirmation).',
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string' },
-        selector: { type: 'string' },
-        value: { type: 'string' },
-        clear: { type: 'boolean' },
-        pressEnter: { type: 'boolean' },
+        ref: { type: 'string', description: 'Element ref from the most recent browser_snapshot.' },
+        selector: { type: 'string', description: 'CSS selector when no snapshot ref is available.' },
+        value: { type: 'string', description: 'Text to type into the field.' },
+        clear: { type: 'boolean', description: 'Clear the existing value before typing (default true).' },
+        pressEnter: { type: 'boolean', description: 'Press Enter after filling the field.' },
       },
       required: ['value'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
     },
   },
   {
     name: 'browser_extract',
-    description: 'Extract readable text, links or tables from the page or a selector.',
+    description:
+      "Extract readable text, links, tables or structured cards from the page or a selector. mode:'text'/'markdown' return readable text; 'links' returns JSON [{text,href}]; 'table_json' returns nested table arrays; 'cards' returns JSON cards with title/text/href/metrics/labels/groupBy (labels only from page-provided semantics; unlabeled numbers have label:null). maxChars defaults to 16000 and truncates the head with truncated:true.",
     inputSchema: {
       type: 'object',
       properties: {
-        selector: { type: 'string' },
-        mode: { type: 'string', enum: ['text', 'markdown', 'links', 'table_json'] },
-        maxChars: { type: 'number' },
+        selector: {
+          type: 'string',
+          description: 'Optional CSS selector scoping the extraction (defaults to the whole page).',
+        },
+        mode: {
+          type: 'string',
+          enum: ['text', 'markdown', 'links', 'table_json', 'cards'],
+          description:
+            "'text' (default), 'markdown', 'links', 'table_json' or 'cards' (site-agnostic list/card items with metrics).",
+        },
+        maxChars: {
+          type: 'number',
+          description: 'Maximum characters returned (default 16000); content is cut from the head and truncated:true is set.',
+        },
       },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'browser_scroll',
     description:
-      'Scroll the page or a scrollable element down/up/to top/to bottom; bottom supports infinite lists via maxScrolls.',
+      'Scroll the page or a scrollable element down/up/to top/to bottom; bottom supports infinite lists via maxScrolls. Returns scroll geometry plus contentChanged/visibleSummary progress signals.',
     inputSchema: {
       type: 'object',
       properties: {
-        direction: { type: 'string', enum: ['down', 'up', 'top', 'bottom'] },
-        amount: { type: 'number' },
-        selector: { type: 'string' },
-        maxScrolls: { type: 'number' },
+        direction: {
+          type: 'string',
+          enum: ['down', 'up', 'top', 'bottom'],
+          description: 'Scroll direction or edge target.',
+        },
+        amount: { type: 'number', description: 'Pixels to scroll for down/up (default one viewport).' },
+        selector: {
+          type: 'string',
+          description: 'Optional CSS selector of a scrollable container; defaults to the window.',
+        },
+        maxScrolls: {
+          type: 'number',
+          description: 'For direction bottom: how many successive scrolls to try for infinite lists.',
+        },
       },
       required: ['direction'],
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'browser_press_key',
-    description: 'Press a keyboard key (Enter, Escape, Tab, ArrowDown, PageDown, …), optionally with modifiers.',
+    description:
+      'Press a keyboard key (Enter, Escape, Tab, ArrowDown, PageDown, …), optionally with modifiers.',
     inputSchema: {
       type: 'object',
       properties: {
-        key: { type: 'string' },
+        key: { type: 'string', description: 'Key name, e.g. Enter, Escape, Tab, ArrowDown.' },
         modifiers: {
           type: 'array',
           items: { type: 'string', enum: ['Control', 'Shift', 'Alt', 'Meta'] },
+          description: 'Modifier keys held while pressing the key.',
         },
       },
       required: ['key'],
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
+    },
   },
   {
     name: 'browser_wait',
-    description: 'Wait for an element, a text string, network idle, or a fixed timeout.',
+    description:
+      "Wait for an element, a text string, network idle, or a fixed timeout. mode 'selector'/'text' uses value; 'timeout' uses timeoutMs.",
     inputSchema: {
       type: 'object',
       properties: {
-        mode: { type: 'string', enum: ['selector', 'text', 'networkidle', 'timeout'] },
-        value: { type: 'string' },
-        timeoutMs: { type: 'number' },
+        mode: {
+          type: 'string',
+          enum: ['selector', 'text', 'networkidle', 'timeout'],
+          description: 'What to wait for.',
+        },
+        value: {
+          type: 'string',
+          description: 'CSS selector (mode selector) or text substring (mode text).',
+        },
+        timeoutMs: { type: 'number', description: 'Maximum wait in milliseconds.' },
       },
       required: ['mode'],
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'browser_back',
     description: 'Navigate back in the browser history.',
     inputSchema: { type: 'object', properties: {} },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: false,
+    },
   },
   {
     name: 'browser_forward',
     description: 'Navigate forward in the browser history.',
     inputSchema: { type: 'object', properties: {} },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: false,
+    },
   },
   {
     name: 'browser_hover',
     description: 'Hover over an element by ref or CSS selector (for hover menus).',
     inputSchema: {
       type: 'object',
-      properties: { ref: { type: 'string' }, selector: { type: 'string' } },
+      properties: {
+        ref: { type: 'string', description: 'Element ref from the most recent browser_snapshot.' },
+        selector: { type: 'string', description: 'CSS selector when no snapshot ref is available.' },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
@@ -551,36 +664,60 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {
-        ref: { type: 'string' },
-        selector: { type: 'string' },
-        values: { type: 'array', items: { type: 'string' } },
+        ref: { type: 'string', description: 'Element ref from the most recent browser_snapshot.' },
+        selector: { type: 'string', description: 'CSS selector when no snapshot ref is available.' },
+        values: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Option values or labels to select.',
+        },
       },
       required: ['values'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
     },
   },
   {
     name: 'browser_tabs',
     description: 'List every open tab with its tabId, URL, title and which one is active.',
     inputSchema: { type: 'object', properties: {} },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
+    },
   },
   {
     name: 'browser_switch_tab',
     description: 'Switch the active tab to the given tabId from browser_tabs.',
     inputSchema: {
       type: 'object',
-      properties: { tabId: { type: 'string' } },
+      properties: {
+        tabId: { type: 'string', description: 'Tab id returned by browser_tabs.' },
+      },
       required: ['tabId'],
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'browser_screenshot',
     description:
-      'Capture a compressed JPEG screenshot of the current page and return it as an image block with metadata.',
+      'Capture a compressed JPEG screenshot of the current page and return it as an image block with metadata. Text-only models can still request it; annotate (Set-of-Marks) is skipped when vision is unavailable.',
     inputSchema: {
       type: 'object',
       properties: {
-        fullPage: { type: 'boolean' },
-        scale: { type: 'number' },
+        fullPage: { type: 'boolean', description: 'Capture the whole scrollable page instead of the viewport.' },
+        scale: { type: 'number', description: 'Optional device scale factor for the capture.' },
         annotate: {
           type: 'boolean',
           description:
@@ -588,28 +725,41 @@ const TOOL_DEFINITIONS = [
         },
         clip: {
           type: 'object',
+          description: 'Optional CSS-pixel clip rectangle.',
           properties: {
-            x: { type: 'number' },
-            y: { type: 'number' },
-            width: { type: 'number' },
-            height: { type: 'number' },
+            x: { type: 'number', description: 'Clip left in CSS pixels.' },
+            y: { type: 'number', description: 'Clip top in CSS pixels.' },
+            width: { type: 'number', description: 'Clip width in CSS pixels.' },
+            height: { type: 'number', description: 'Clip height in CSS pixels.' },
           },
         },
       },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: true,
     },
   },
   {
     name: 'request_human_login',
     description:
-      'Ask the operator to complete a login / 2FA / CAPTCHA via the interactive Live View, then resume or suspend.',
+      'Ask the operator to complete a login / 2FA / CAPTCHA / QR / slider via the interactive Live View, then resume or suspend. Use whenever a login wall or verification blocks progress; do not loop closing overlays or switching links.',
     inputSchema: {
       type: 'object',
       properties: {
-        reason: { type: 'string' },
-        currentUrl: { type: 'string' },
-        hint: { type: 'string' },
+        reason: { type: 'string', description: 'Why a human login or verification is needed.' },
+        currentUrl: { type: 'string', description: 'Optional current page URL shown with the checkpoint.' },
+        hint: { type: 'string', description: 'Optional instruction shown to the operator.' },
       },
       required: ['reason'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: true,
+      idempotentHint: false,
     },
   },
   {
@@ -619,11 +769,17 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {
-        reason: { type: 'string' },
-        action: { type: 'string' },
-        target: { type: 'string' },
+        reason: { type: 'string', description: 'Why this action is high-risk.' },
+        action: { type: 'string', description: 'The concrete action to confirm, e.g. 点击「发布」.' },
+        target: { type: 'string', description: 'Optional target site or page description.' },
       },
       required: ['reason', 'action'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+      idempotentHint: false,
     },
   },
 ] as const;
@@ -748,6 +904,7 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
         markdown: '提取网页内容',
         links: '提取页面链接',
         table_json: '提取表格数据',
+        cards: '提取卡片列表',
       };
       return clean(mode === undefined ? '提取网页内容' : (labels[mode] ?? '提取网页内容'));
     }
@@ -905,7 +1062,7 @@ function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
     case 'stopped':
       return '人工接管已结束，该步骤已停止。';
     case 'suspended_for_later':
-      return '等待人工处理超时，浏览器会话已释放，可稍后继续。';
+      return '人工处理已挂起，浏览器会话已释放，可稍后继续。';
     case 'aborted':
       return '操作员放弃了本次等待，浏览器会话已释放。';
     case 'allow_once':
@@ -995,13 +1152,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   };
   const tokenKey = deriveSecret(options.signingSecret, TOKEN_PURPOSE);
   const tokenTtlSec = options.tokenTtlSec ?? 600;
-  const maxSessionTtlSec = options.maxSessionTtlSec ?? 900;
-  const idleTimeoutSec = options.idleTimeoutSec ?? 120;
-  const humanLoginWaitMs = options.humanLoginWaitMs ?? 300_000;
-  const operatorTakeoverIdleMs = options.operatorTakeoverIdleMs ?? 30 * 60 * 1000;
-  const nowFn = options.now ?? (() => Date.now());
-  const setTimerFn = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-  const clearTimerFn = options.clearTimer ?? ((timer) => clearTimeout(timer));
   // A dismissed SPA login modal often runs a 150–300ms exit animation; re-snapshot only after a
   // short settle so an in-flight unmount is not mistaken for a still-blocked page (Issue #25 P1 #3).
   const AUTH_WALL_DISMISS_SETTLE_MS = 280;
@@ -1024,7 +1174,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return hmacSha256Base64Url(tokenKey, encoded);
   }
 
-  function verifyToken(token: string): BrowserMcpTokenClaims | null {
+  async function verifyToken(token: string): Promise<BrowserMcpTokenClaims | null> {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [prefix, encoded, signature] = parts;
@@ -1037,9 +1187,30 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       return null;
     }
     if (claims.version !== 1) return null;
+    if (!Array.isArray(claims.allowedDomains)) return null;
+    if (typeof claims.expiresAtSec !== 'number' || !Number.isFinite(claims.expiresAtSec)) {
+      return null;
+    }
+    if (options.isJobActive !== undefined) {
+      // Issue #30 §1.1.3 / review P1-4: when an active-job authority is wired, every request
+      // is checked against it — including inside the initial TTL window — so a finished,
+      // failed or aborted job loses its token immediately. Fail closed on false/throw.
+      let active = false;
+      try {
+        active = await options.isJobActive({
+          runId: claims.runId,
+          nodeId: claims.nodeId,
+          attempt: claims.attempt,
+        });
+      } catch {
+        active = false;
+      }
+      if (!active) return null;
+      return claims;
+    }
+    // Pure-unit fallback when no active-job authority is injected: honour expiry + pause grace.
     const graceMs = Math.max(0, options.pausedGraceMs?.(claims) ?? 0);
     if (claims.expiresAtSec * 1000 + graceMs < Date.now()) return null;
-    if (!Array.isArray(claims.allowedDomains)) return null;
     return claims;
   }
 
@@ -1058,6 +1229,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       let initialUrl: string | undefined;
       let state: SerializedBrowserState | undefined;
       let profileId: string | undefined;
+      let profileAllowedDomains: string[] | undefined;
       const boundProfileKey = explicitProfileKey(claims);
       if (boundProfileKey !== undefined && options.profileStore !== undefined) {
         // Deliberately *not* `.catch(() => null)`. A tampered ciphertext, a wrong key or a
@@ -1071,6 +1243,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (loaded !== null) {
           initialUrl = loaded.profile.startUrl;
           profileId = loaded.profile.id;
+          profileAllowedDomains = loaded.profile.allowedDomains;
           if (loaded.state !== null) state = loaded.state;
         }
       }
@@ -1082,11 +1255,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           mode: 'automation',
           ...(profileId === undefined ? {} : { profileId }),
           ...(state === undefined ? {} : { initialState: state }),
-          allowedDomains: claims.allowedDomains,
+          // Defense in depth (Issue #30 §1.2.2): a profile-bound session is always filtered by
+          // the profile's own allowlist, even when the step token no longer carries a scope.
+          allowedDomains:
+            claims.allowedDomains.length > 0
+              ? claims.allowedDomains
+              : (profileAllowedDomains ?? []),
           ...(initialUrl === undefined ? {} : { initialUrl }),
           runContext: { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
-          maxDurationSec: maxSessionTtlSec,
-          idleTimeoutSec,
+          // Metadata only (core still requires the fields); the provider no longer kills a
+          // live session by wall-clock or idle timer (Issue #30 §1.1.1-F).
+          maxDurationSec: 31_536_000,
+          idleTimeoutSec: 31_536_000,
         });
         const session: GatewaySession = {
           sessionId: handle.sessionId,
@@ -1094,7 +1274,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           createdAtMs: Date.now(),
           pauseRequested: false,
           operatorWaitActive: false,
-          lastInputAtMs: Date.now(),
         };
         sessions.set(identity, session);
         // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
@@ -1179,18 +1358,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    * and — when the wait elapsed — releases the container and re-publishes the checkpoint as
    * `suspended` so a later resume can still pick it up.
    */
+  /**
+   * The single human-pause channel (Issue #30 §1.1.1-F: waits indefinitely).
+   *
+   * Publishes the checkpoint, parks the session as `awaiting_human_login`, waits until
+   * `resolveInterruption` (or an aborted triggering navigation), then restores `active`.
+   * There is deliberately no wall-clock timeout: the container is released when the job ends
+   * or is aborted, not after a fixed human-wait window.
+   */
   async function awaitInterruption(params: {
     session: { sessionId: string; claims: BrowserMcpTokenClaims };
     build: (checkpointId: string) => BrowserCheckpoint;
-    timeoutOutcome: BrowserInterruptionOutcome;
-    timeoutMessage: string;
-    releaseReason: string;
-    /**
-     * Only `browser_login` suspends on timeout (releases the container and re-publishes the
-     * checkpoint as `suspended`). `local_network_access` / `sensitive_action` timeouts resolve
-     * as deny/cancel and keep the container alive so the model can retry.
-     */
-    suspendOnTimeout: boolean;
+    /** Outcome used when the triggering navigation aborts the wait (signal). */
+    abortOutcome: BrowserInterruptionOutcome;
     /** Aborted when the triggering navigation ended; cancels the wait without suspending. */
     signal?: AbortSignal;
   }): Promise<InterruptionResult> {
@@ -1202,63 +1382,34 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const key = `${sessionId}:${checkpointId}`;
     const result = await new Promise<InterruptionResult>((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
       const finish = (value: InterruptionResult): void => {
         if (settled) return;
         settled = true;
-        if (timer !== undefined) clearTimeout(timer);
         if (onAbort !== undefined) params.signal?.removeEventListener('abort', onAbort);
         pendingInterruptions.delete(key);
         resolve(value);
       };
-      /**
-       * Tell the control plane this non-login pause is over without an operator decision, so
-       * it can publish `checkpoint_resolved` and clear the badge/card. Login pauses keep the
-       * suspended semantics and are handled by the `suspended: true` re-publish below.
-       */
       const notifyResolved = async (): Promise<void> => {
-        if (params.suspendOnTimeout) return;
+        if (checkpoint.checkpointKind === 'browser_login') return;
         try {
           await options.onCheckpointResolved?.(
             checkpointId,
             checkpoint.checkpointKind,
-            params.timeoutOutcome,
+            params.abortOutcome,
           );
         } catch {
           // The pause is already answered; a notification failure must not fail the tool.
         }
       };
-      timer = setTimeout(() => {
-        if (params.suspendOnTimeout) {
-          // Path B: nobody answered the login window; release the container to stop spend and
-          // let the orchestrator keep the checkpoint for a later resume. Await the release so
-          // the tool does not resolve before the container is gone.
-          void (async () => {
-            await provider.releaseSession(sessionId, params.releaseReason).catch(() => undefined);
-            finish({ outcome: params.timeoutOutcome, message: params.timeoutMessage, suspended: true });
-          })();
-        } else {
-          // A local-access / sensitive-action timeout is a deny/cancel answer: keep the
-          // container, publish nothing suspended, and let the model retry or wrap up. Remove
-          // the pending entry first so a late operator decision cannot race the timeout.
-          pendingInterruptions.delete(key);
-          void (async () => {
-            await notifyResolved();
-            finish({ outcome: params.timeoutOutcome, message: params.timeoutMessage, suspended: false });
-          })();
-        }
-      }, humanLoginWaitMs);
-      timer.unref?.();
       onAbort = () => {
         if (settled) return;
         pendingInterruptions.delete(key);
         void (async () => {
           await notifyResolved();
           finish({
-            outcome: params.timeoutOutcome,
+            outcome: params.abortOutcome,
             message: '导航已结束，已自动取消本次等待。',
-            suspended: false,
           });
         })();
       };
@@ -1267,7 +1418,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         checkpointId,
         sessionId,
         resolve: finish,
-        timer,
         ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
       });
       if (params.signal !== undefined) {
@@ -1275,11 +1425,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         else params.signal.addEventListener('abort', onAbort, { once: true });
       }
     });
-    // A release (operator abort or timeout) may already have torn the session down.
+    // A release (operator abort or cleanup) may already have torn the session down.
     await provider.setSessionStatus(sessionId, 'active').catch(() => undefined);
-    if (result.suspended === true) {
-      await options.onCheckpointWaiting?.({ ...checkpoint, suspended: true });
-    }
     return result;
   }
 
@@ -1314,7 +1461,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       }
       return false;
     }
-    clearTimeout(found.timer);
     pendingInterruptions.delete(`${found.sessionId}:${found.checkpointId}`);
     const resolvedUrl = extra?.currentUrl ?? found.currentUrl;
     const hint = extra?.hint;
@@ -1335,9 +1481,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    *
    * The control plane also queues a `pause` on the step-internal channel (the harness-side
    * gate); whichever the step reaches first freezes it. Here the browser tool boundary parks
-   * the tool call on an `operator_takeover` wait until the operator hands back or stops. The
-   * wait is exempt from the short unattended timeout but auto-stops after `operatorTakeoverIdleMs`
-   * of zero user input (裁定 4).
+   * the tool call on an `operator_takeover` wait until the operator hands back or stops.
+   * Issue #30 §1.1.1-F: no 30-minute idle auto-stop — the wait is steady until an operator
+   * decision or the job ends/aborts.
    */
   async function awaitOperatorTakeover(session: GatewaySession): Promise<'resumed' | 'stopped'> {
     const claims = session.claims;
@@ -1362,7 +1508,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       ...(profileKey === undefined ? {} : { profileKey }),
       ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
       ...(siteDomain === undefined ? {} : { siteDomain }),
-      deadlineAtMs: nowFn() + operatorTakeoverIdleMs,
     };
     try {
       await options.onOperatorTakeoverWaiting?.(checkpoint);
@@ -1373,14 +1518,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const key = `${session.sessionId}:${checkpointId}`;
     return await new Promise<'resumed' | 'stopped'>((resolve) => {
       let settled = false;
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (outcome: 'resumed' | 'stopped'): void => {
         if (settled) return;
         settled = true;
-        if (idleTimer !== undefined) clearTimerFn(idleTimer);
         pendingInterruptions.delete(key);
         session.operatorWaitActive = false;
-        session.resetOperatorIdle = undefined;
         session.pauseRequested = false;
         void provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
         resolve(outcome);
@@ -1390,37 +1532,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         checkpointId,
         sessionId: session.sessionId,
         resolve: (result) => finish(result.outcome === 'resumed' ? 'resumed' : 'stopped'),
-        timer: undefined as unknown as ReturnType<typeof setTimeout>,
         ...(currentUrl === undefined ? {} : { currentUrl }),
       };
-      const armIdle = (): void => {
-        if (idleTimer !== undefined) clearTimerFn(idleTimer);
-        session.lastInputAtMs = nowFn();
-        idleTimer = setTimerFn(() => {
-          void (async () => {
-            await provider
-              .releaseSession(session.sessionId, 'operator_takeover_idle_timeout')
-              .catch(() => undefined);
-            const message = '人工接管 30 分钟无操作，已自动停止并释放资源';
-            try {
-              await options.onOperatorIdleStop?.({
-                runId: claims.runId,
-                nodeId: claims.nodeId,
-                attempt: claims.attempt,
-                browserSessionId: session.sessionId,
-                message,
-              });
-            } catch {
-              // Recording the timeout must not re-open the wait.
-            }
-            finish('stopped');
-          })();
-        }, operatorTakeoverIdleMs);
-        idleTimer.unref?.();
-        pending.timer = idleTimer;
-      };
-      session.resetOperatorIdle = armIdle;
-      armIdle();
       pendingInterruptions.set(key, pending);
     });
   }
@@ -1444,9 +1557,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   function recordUserInputImpl(sessionId: string): void {
     const session = findSessionBySessionId(sessionId);
     if (session === undefined) return;
-    session.lastInputAtMs = nowFn();
     extras.noteUserActivity?.(session.sessionId);
-    if (session.operatorWaitActive) session.resetOperatorIdle?.();
   }
 
   async function handleLocalAccessRequest(request: LocalAccessRequest): Promise<LocalAccessDecision> {
@@ -1456,10 +1567,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const profileKey = explicitProfileKey(session.claims);
     const result = await awaitInterruption({
       session,
-      timeoutOutcome: 'deny',
-      timeoutMessage: '等待本地地址授权超时，已拒绝访问该地址。',
-      releaseReason: 'local_access_timeout',
-      suspendOnTimeout: false,
+      abortOutcome: 'deny',
       ...(request.signal === undefined ? {} : { signal: request.signal }),
       build: (checkpointId): LocalNetworkAccessCheckpoint => ({
         checkpointKind: 'local_network_access',
@@ -1593,10 +1701,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           : `页面元素命中高危动作关键词「${keyword}」`;
     const result = await awaitInterruption({
       session,
-      timeoutOutcome: 'cancel',
-      timeoutMessage: '等待高危操作确认超时，已取消该操作。',
-      releaseReason: 'sensitive_action_timeout',
-      suspendOnTimeout: false,
+      abortOutcome: 'cancel',
       build: (checkpointId): SensitiveActionCheckpoint => ({
         checkpointKind: 'sensitive_action',
         checkpointId,
@@ -1811,7 +1916,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         .call(provider, session.sessionId)
         .catch(() => false);
       if (dismissed === true) {
-        await new Promise<void>((resolve) => setTimerFn(() => resolve(), AUTH_WALL_DISMISS_SETTLE_MS));
+        await new Promise<void>((resolve) => setTimeout(resolve, AUTH_WALL_DISMISS_SETTLE_MS));
         const after = await snapshotForAuthWall(session);
         if (after !== null) {
           current = after;
@@ -1831,10 +1936,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const profileKey = explicitProfileKey(claims);
     const result = await awaitInterruption({
       session,
-      timeoutOutcome: 'suspended_for_later',
-      timeoutMessage: '等待人工登录超时，浏览器会话已释放，可稍后继续。',
-      releaseReason: 'login_wall_timeout',
-      suspendOnTimeout: true,
+      abortOutcome: 'suspended_for_later',
       build: (checkpointId): BrowserLoginCheckpoint => ({
         checkpointKind: 'browser_login',
         checkpointId,
@@ -1876,10 +1978,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       const profileKey = explicitProfileKey(claims);
       const result = await awaitInterruption({
         session,
-        timeoutOutcome: 'suspended_for_later',
-        timeoutMessage: '等待人工登录超时，浏览器会话已释放，可稍后继续。',
-        releaseReason: 'login_wait_timeout',
-        suspendOnTimeout: true,
+        abortOutcome: 'suspended_for_later',
         build: (checkpointId): BrowserLoginCheckpoint => ({
           checkpointKind: 'browser_login',
           checkpointId,
@@ -2082,7 +2181,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           sessionId: session.sessionId,
           ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
           mode:
-            mode === 'markdown' || mode === 'links' || mode === 'table_json' ? mode : 'text',
+            mode === 'markdown' || mode === 'links' || mode === 'table_json' || mode === 'cards'
+              ? mode
+              : 'text',
           ...(typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
         });
         return toolResult(result);
@@ -2246,10 +2347,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         const profileKey = explicitProfileKey(claims);
         const result = await awaitInterruption({
           session,
-          timeoutOutcome: 'cancel',
-          timeoutMessage: '等待高危操作确认超时，已取消该操作。',
-          releaseReason: 'sensitive_action_timeout',
-          suspendOnTimeout: false,
+          abortOutcome: 'cancel',
           build: (checkpointId): SensitiveActionCheckpoint => ({
             checkpointKind: 'sensitive_action',
             checkpointId,
@@ -2305,6 +2403,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: { name: 'secondloop-browser-gateway', version: '1.0.0' },
+          instructions: MCP_SERVER_INSTRUCTIONS,
         },
       };
     }
@@ -2361,7 +2460,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         // anyone who can reach the port drop a running browser mid-login.
         const header = request.headers.get('authorization') ?? '';
         const token = /^Bearer\s+(.+)$/iu.exec(header.trim())?.[1]?.trim() ?? '';
-        if (verifyToken(token) === null) return unauthorized();
+        if ((await verifyToken(token)) === null) return unauthorized();
         return new Response(null, { status: 204 });
       }
       if (request.method !== 'POST') {
@@ -2369,7 +2468,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       }
       const header = request.headers.get('authorization') ?? '';
       const token = /^Bearer\s+(.+)$/iu.exec(header.trim())?.[1]?.trim() ?? '';
-      const claims = verifyToken(token);
+      const claims = await verifyToken(token);
       if (claims === null) return unauthorized();
 
       let body: unknown;
@@ -2457,7 +2556,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         // container that is already gone. Resolve every pending interruption of the session.
         for (const [key, pending] of [...pendingInterruptions.entries()]) {
           if (pending.sessionId !== session.sessionId) continue;
-          clearTimeout(pending.timer);
           pendingInterruptions.delete(key);
           // An explicit operator abort is a terminal answer, not "try again later": resolving
           // it as `suspended_for_later` would let the step re-publish a `checkpoint_waiting
@@ -2494,7 +2592,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
     async cleanup() {
       for (const pending of pendingInterruptions.values()) {
-        clearTimeout(pending.timer);
         pending.resolve({
           outcome: 'suspended_for_later',
           message: '浏览器网关正在关闭，等待已中止。',

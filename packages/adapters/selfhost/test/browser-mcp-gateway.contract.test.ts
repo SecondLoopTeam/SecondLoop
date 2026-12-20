@@ -215,6 +215,40 @@ beforeAll(async () => {
       );
       return;
     }
+    // Issue #30: site-agnostic card list with page-provided aria-label metrics.
+    if (url.pathname === '/cards') {
+      const card = (index: number, label: string, value: string) =>
+        `<article style="display:block;padding:8px">
+           <h3>作品 ${index}</h3>
+           <div><svg role="img" aria-label="${label}" width="16" height="16"></svg><span>${value}</span></div>
+           <a href="/video/${index}">观看作品 ${index}</a>
+         </article>`;
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Cards Page</title></head><body>
+         ${card(1, '点赞', '5883')}
+         ${card(2, '点赞', '12.4万')}
+         ${card(3, '点赞', '1024')}
+         </body></html>`,
+      );
+      return;
+    }
+    // Issue #30: same structure but the numeric icons carry NO aria-label/title.
+    if (url.pathname === '/cards-unlabeled') {
+      const card = (index: number, value: string) =>
+        `<article style="display:block;padding:8px">
+           <h3>作品 ${index}</h3>
+           <div><svg width="16" height="16"></svg><span>${value}</span></div>
+           <a href="/unlabeled/${index}">观看作品 ${index}</a>
+         </article>`;
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Unlabeled Cards Page</title></head><body>
+         ${card(1, '5883')}
+         ${card(2, '12.4万')}
+         ${card(3, '1024')}
+         </body></html>`,
+      );
+      return;
+    }
     res.end(
       `<!doctype html><html><head><meta charset="utf-8"><title>MCP Test Site</title></head><body>
        <input id="username" placeholder="type here" />
@@ -233,7 +267,6 @@ beforeAll(async () => {
     signingSecret: ROOT_SECRET,
     maxConcurrency: 4,
     extraAllowedInternalHosts: [testHost],
-    reaperIntervalMs: 1_000,
     onPointerEvent: (payload) => {
       pointerEvents.push(payload);
     },
@@ -252,14 +285,13 @@ interface GatewayHarness {
   resolved: Array<{ checkpointId: string; kind: string; decision: string }>;
 }
 
-function makeGateway(opts: { humanLoginWaitMs?: number } = {}): GatewayHarness {
+function makeGateway(): GatewayHarness {
   if (provider === undefined) throw new Error('provider missing');
   const checkpoints: BrowserCheckpoint[] = [];
   const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
   const gateway = createBrowserMcpGateway({
     provider,
     signingSecret: ROOT_SECRET,
-    ...(opts.humanLoginWaitMs === undefined ? {} : { humanLoginWaitMs: opts.humanLoginWaitMs }),
     onCheckpointWaiting: async (checkpoint) => {
       checkpoints.push(checkpoint);
     },
@@ -338,6 +370,16 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     const client = await connectClient(gateway, issueToken(gateway));
     try {
       const tools = await client.listTools();
+      // Issue #30 L1: every tool carries MCP annotations; L2: initialize returns instructions.
+      for (const tool of tools) {
+        const annotations = (tool as unknown as { annotations?: Record<string, unknown> }).annotations;
+        expect(annotations, `${tool.name} should carry annotations`).toBeTruthy();
+        expect(typeof annotations?.['readOnlyHint']).toBe('boolean');
+        expect(typeof annotations?.['destructiveHint']).toBe('boolean');
+        expect(typeof annotations?.['openWorldHint']).toBe('boolean');
+      }
+      expect(typeof client.instructions).toBe('string');
+      expect(client.instructions).toContain('browser_snapshot');
       expect(tools.map((tool) => tool.name).sort()).toEqual(
         [
           'browser_goto',
@@ -432,7 +474,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
   });
 
   it('request_human_login resumes in place when woken (path A) and passes hint through', async () => {
-    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 60_000 });
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-login-a' }));
     try {
       const pending = client.callTool('request_human_login', {
@@ -634,7 +676,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
   }, 60_000);
 
   it('pauses a keyword click for sensitive_action confirmation and approves in place', async () => {
-    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-sensitive' }));
     try {
       await client.callTool('browser_goto', { url: `${base}/danger` });
@@ -659,7 +701,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
   }, 60_000);
 
   it('pauses a localhost navigation for local_network_access and continues in place after allow_once', async () => {
-    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(
       gateway,
       issueToken(gateway, { runId: 'run-local', allowedDomains: [] }),
@@ -700,14 +742,22 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     }
   }, 60_000);
 
-  it('request_human_login suspends and releases when nobody logs in (path B)', async () => {
-    const { gateway, resolved } = makeGateway({ humanLoginWaitMs: 400 });
+  it('request_human_login waits indefinitely (no human-login timeout) and resumes in place', async () => {
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-login-b' }));
     try {
-      const result = await client.callTool('request_human_login', { reason: '2FA required' });
+      const pending = client.callTool('request_human_login', { reason: '2FA required' });
+      const deadline = Date.now() + 10_000;
+      while (checkpoints.length === 0 && Date.now() < deadline) await sleep(50);
+      expect(checkpoints[0]?.checkpointKind).toBe('browser_login');
+      // Longer than the old 300ms test window: the wait must still be parked, not timed out.
+      await sleep(450);
+      expect(checkpoints).toHaveLength(1);
+      const sessionId = checkpoints[0]?.browserSessionId ?? '';
+      expect(gateway.resumePendingLogin(sessionId)).toBe(true);
+      const result = await pending;
       const payload = JSON.parse(textOf(result));
-      expect(payload.status).toBe('suspended_for_later');
-      expect(resolved).toEqual([]);
+      expect(payload.status).toBe('resumed');
     } finally {
       await client.close().catch(() => undefined);
       await gateway.cleanup();
@@ -715,7 +765,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
   });
 
   it('blocks Playwright-selector sensitive targets and never clicks them on cancel', async () => {
-    const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(
       gateway,
       issueToken(gateway, { runId: 'run-sensitive-selectors' }),
@@ -748,57 +798,66 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     }
   }, 90_000);
 
-  it('keeps the session alive when a local_network_access wait times out', async () => {
-    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 300 });
+  it('keeps the session alive when a local_network_access wait is denied after a long wait', async () => {
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(
       gateway,
       issueToken(gateway, { runId: 'run-local-timeout', allowedDomains: [] }),
     );
     try {
-      const result = await client.callTool('browser_goto', {
+      const pending = client.callTool('browser_goto', {
         url: `http://localhost:${String(port)}/login`,
       });
-      expect(result.isError).toBe(true);
+      const deadline = Date.now() + 10_000;
+      while (checkpoints.length === 0 && Date.now() < deadline) await sleep(50);
       expect(checkpoints).toHaveLength(1);
       expect(checkpoints[0]?.checkpointKind).toBe('local_network_access');
-      const sessionId = checkpoints[0]?.browserSessionId ?? '';
-      const session = await provider?.getSession(sessionId);
+      // No timeout: a 450ms wait is still parked (old test used a 300ms timeout).
+      await sleep(450);
+      expect(checkpoints).toHaveLength(1);
+      const checkpoint = checkpoints[0];
+      if (checkpoint === undefined) throw new Error('local access checkpoint missing');
+      expect(
+        gateway.resolveInterruption(checkpoint.browserSessionId, checkpoint.checkpointId, 'deny'),
+      ).toBe(true);
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      const session = await provider?.getSession(checkpoint.browserSessionId);
       expect(session).not.toBeNull();
       expect(session?.status).toBe('active');
-      expect(resolved).toEqual([
-        {
-          checkpointId: checkpoints[0]?.checkpointId,
-          kind: 'local_network_access',
-          decision: 'deny',
-        },
-      ]);
     } finally {
       await client.close().catch(() => undefined);
       await gateway.cleanup();
     }
   }, 60_000);
 
-  it('keeps the session alive when a sensitive_action wait times out', async () => {
-    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 300 });
+  it('keeps the session alive when a sensitive_action wait is cancelled after a long wait', async () => {
+    const { gateway, checkpoints } = makeGateway();
     const client = await connectClient(
       gateway,
       issueToken(gateway, { runId: 'run-sensitive-timeout' }),
     );
     try {
       await client.callTool('browser_goto', { url: `${base}/login` });
-      const result = await client.callTool('request_sensitive_action', {
+      const pending = client.callTool('request_sensitive_action', {
         reason: '准备删除',
         action: '点击「删除」',
       });
-      expect(textOf(result)).toContain('denied');
+      const deadline = Date.now() + 10_000;
+      while (checkpoints.length === 0 && Date.now() < deadline) await sleep(50);
       expect(checkpoints).toHaveLength(1);
-      const sessionId = checkpoints[0]?.browserSessionId ?? '';
-      const session = await provider?.getSession(sessionId);
+      await sleep(450);
+      expect(checkpoints).toHaveLength(1);
+      const checkpoint = checkpoints[0];
+      if (checkpoint === undefined) throw new Error('sensitive checkpoint missing');
+      expect(
+        gateway.resolveInterruption(checkpoint.browserSessionId, checkpoint.checkpointId, 'cancel'),
+      ).toBe(true);
+      const result = await pending;
+      expect(textOf(result)).toContain('denied');
+      const session = await provider?.getSession(checkpoint.browserSessionId);
       expect(session).not.toBeNull();
       expect(session?.status).toBe('active');
-      expect(resolved).toEqual([
-        { checkpointId: checkpoints[0]?.checkpointId, kind: 'sensitive_action', decision: 'cancel' },
-      ]);
     } finally {
       await client.close().catch(() => undefined);
       await gateway.cleanup();
@@ -806,7 +865,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
   }, 60_000);
 
   it('cleans up a pending local-access wait when the navigation times out', async () => {
-    const { gateway, checkpoints, resolved } = makeGateway({ humanLoginWaitMs: 60_000 });
+    const { gateway, checkpoints, resolved } = makeGateway();
     const client = await connectClient(
       gateway,
       issueToken(gateway, { runId: 'run-redirect-abort', allowedDomains: [] }),
@@ -1158,10 +1217,12 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
           truncated?: boolean;
         };
         expect(payload.elementsTruncated ?? payload.truncated).toBe(true);
-        expect(payload.elements).toHaveLength(300);
-        // The top-layer dialog (container [role=dialog] + its close button) both sit in tier 0
-        // and sort ahead of the viewport links, so neither is dropped by the 300 cap.
+        // Issue #30: the total payload budget (~18 KiB) may trim elements below the 300 cap,
+        // but structured fields stay in front and the top-layer dialog close button survives.
+        expect(payload.elements.length).toBeGreaterThan(0);
+        expect(payload.elements.length).toBeLessThanOrEqual(300);
         expect(payload.elements.slice(0, 2).some((el) => el.name === '关闭弹窗' && el.tag === 'button')).toBe(true);
+        expect(Buffer.byteLength(textOf(snap), 'utf8')).toBeLessThanOrEqual(20 * 1024);
       } finally {
         await client.close().catch(() => undefined);
         await gateway.cleanup();
@@ -1260,7 +1321,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     }, 90_000);
 
     it('clicks a canvas hotspot via normalized coordinates and gates a sensitive coordinate target', async () => {
-      const { gateway, checkpoints } = makeGateway({ humanLoginWaitMs: 30_000 });
+      const { gateway, checkpoints } = makeGateway();
       const client = await connectClient(
         gateway,
         issueToken(gateway, { runId: 'run-clickat', supportsVision: 'true' }),
@@ -1361,5 +1422,78 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
         await gateway.cleanup();
       }
     }, 60_000);
+  });
+
+  describe('Issue #30 list/card semantics (site-agnostic)', () => {
+    it('extracts semantic cards with paired aria-label metrics and honest label:null when unlabeled', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-cards' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/cards` });
+        const structured = await client.callTool('browser_snapshot', { mode: 'structured' });
+        expect(structured.isError ?? false).toBe(false);
+        const snapshotPayload = JSON.parse(textOf(structured)) as {
+          cards?: Array<{
+            title: string;
+            text: string;
+            href?: string;
+            groupBy?: string;
+            labels?: string[];
+            metrics?: Array<{ label: string | null; labelSource: string; value: string; paired: boolean }>;
+          }>;
+          visibleText?: string;
+        };
+        expect(snapshotPayload.visibleText).toBeUndefined();
+        expect(snapshotPayload.cards).toHaveLength(3);
+        expect(snapshotPayload.cards?.[0]?.groupBy).toBe('semantic');
+        expect(snapshotPayload.cards?.[0]?.title).toBe('作品 1');
+        expect(snapshotPayload.cards?.[0]?.metrics).toEqual([
+          { label: '点赞', labelSource: 'aria-label', value: '5883', paired: true },
+        ]);
+        expect(snapshotPayload.cards?.[0]?.labels).toContain('点赞');
+
+        const extracted = await client.callTool('browser_extract', { mode: 'cards' });
+        expect(extracted.isError ?? false).toBe(false);
+        const extractPayload = JSON.parse(textOf(extracted)) as { content: string };
+        const cards = JSON.parse(extractPayload.content) as Array<{
+          title: string;
+          metrics?: Array<{ label: string | null; labelSource: string; value: string; paired: boolean }>;
+        }>;
+        expect(cards).toHaveLength(3);
+        expect(cards[0]?.title).toBe('作品 1');
+        expect(cards[0]?.metrics?.[0]).toEqual({
+          label: '点赞',
+          labelSource: 'aria-label',
+          value: '5883',
+          paired: true,
+        });
+        expect(cards[1]?.metrics?.[0]?.value).toBe('12.4万');
+
+        await client.callTool('browser_goto', { url: `${base}/cards-unlabeled` });
+        const unlabeledSnap = await client.callTool('browser_snapshot', { mode: 'structured' });
+        const unlabeledPayload = JSON.parse(textOf(unlabeledSnap)) as {
+          cards?: Array<{
+            metrics?: Array<{ label: string | null; labelSource: string; value: string; paired: boolean }>;
+          }>;
+        };
+        expect(unlabeledPayload.cards).toHaveLength(3);
+        expect(unlabeledPayload.cards?.[0]?.metrics).toEqual([
+          { label: null, labelSource: 'none', value: '5883', paired: false },
+        ]);
+
+        const unlabeledExtract = await client.callTool('browser_extract', { mode: 'cards' });
+        const unlabeledExtractPayload = JSON.parse(textOf(unlabeledExtract)) as { content: string };
+        const unlabeledCards = JSON.parse(unlabeledExtractPayload.content) as Array<{
+          metrics?: Array<{ label: string | null; labelSource: string; value: string; paired: boolean }>;
+        }>;
+        expect(unlabeledCards).toHaveLength(3);
+        expect(unlabeledCards[0]?.metrics).toEqual([
+          { label: null, labelSource: 'none', value: '5883', paired: false },
+        ]);
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 90_000);
   });
 });

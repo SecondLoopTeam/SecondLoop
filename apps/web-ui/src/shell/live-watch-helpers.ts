@@ -124,17 +124,13 @@ export function pointerToFrame(nx: number, ny: number, imgW: number, imgH: numbe
 }
 
 /**
- * The 2A window's title, chosen by why the checkpoint opened.
+ * The 2A window's title.
  *
- * A cumulative-token soft limit and a genuine no-progress stall both park the step on a
- * `stalled` checkpoint, but they ask the operator different questions: "confirm you want to
- * keep spending" vs "the step looks stuck, step in". The soft-limit path writes a reason that
- * names 保护软上限, so that phrase selects the budget title; every other reason is a real stall.
+ * A `stalled` checkpoint now only comes from the no-progress/anti-idle guard (Issue #30
+ * removed the cumulative-token soft limit), so the title is always the stall wording.
  */
-export function stalledDecisionTitle(stallReason: string | undefined): string {
-  return stallReason !== undefined && /保护软上限|用量已达保护/u.test(stallReason)
-    ? '用量已达保护提醒，需要确认'
-    : '疑似卡住，需要人工介入';
+export function stalledDecisionTitle(_stallReason: string | undefined): string {
+  return '疑似卡住，需要人工介入';
 }
 
 export interface StallDeadline {
@@ -146,11 +142,12 @@ export interface StallDeadline {
  * The unattended-timer line under a `stalled` decision window.
  *
  * `deadlineAtMs` is an absolute epoch-ms deadline the backend enriched the checkpoint with.
- * A missing/invalid deadline degrades to a neutral sentence instead of a bogus countdown.
+ * A missing/invalid deadline means the backend no longer auto-stops the step (Issue #30), so
+ * it degrades to a steady waiting sentence instead of a bogus countdown.
  */
 export function stalledDeadlineText(deadlineAtMs: number | undefined, now: number): StallDeadline {
   if (deadlineAtMs === undefined || !Number.isFinite(deadlineAtMs)) {
-    return { text: '若长时间无人处理，系统会自动安全停止该步骤', expired: false };
+    return { text: '步骤已暂停，将持续等待您选择继续或停止', expired: false };
   }
   const remainingMs = deadlineAtMs - now;
   if (remainingMs <= 0) {

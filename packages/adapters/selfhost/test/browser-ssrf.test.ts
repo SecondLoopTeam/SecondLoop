@@ -127,7 +127,6 @@ beforeAll(async () => {
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
     extraAllowedInternalHosts: [testHost, ...(lanAddress === undefined ? [] : [lanAddress])],
-    reaperIntervalMs: 500,
     // Deterministic resolver: the exempted test host resolves for real, everything else is
     // public unless the test says otherwise.
     resolveHost: async (host) => {
@@ -144,7 +143,6 @@ beforeAll(async () => {
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
     extraAllowedInternalHosts: [testHost],
-    reaperIntervalMs: 500,
     resolveHost: async (host) => {
       if (host === testHost) return [{ address: '192.168.215.254', family: 4 }];
       if (host === 'evil.local') return [{ address: '169.254.169.254', family: 4 }];
@@ -179,7 +177,6 @@ beforeAll(async () => {
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
     extraAllowedInternalHosts: [testHost],
-    reaperIntervalMs: 500,
     resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
     localNetworkMode: 'cloud',
     requestLocalAccess: async () => {
@@ -422,7 +419,6 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
       signingSecret: 'contract-root-secret',
       maxConcurrency: 1,
       extraAllowedInternalHosts: [testHost],
-      reaperIntervalMs: 500,
       resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
     });
     try {

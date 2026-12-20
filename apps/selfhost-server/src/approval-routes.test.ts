@@ -169,7 +169,7 @@ function stepGraph(stepId = 'step-1', artifactId = 'art-1'): GraphIR {
         config: {},
         inputs: [],
         outputs: [],
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       {
         id: artifactId,

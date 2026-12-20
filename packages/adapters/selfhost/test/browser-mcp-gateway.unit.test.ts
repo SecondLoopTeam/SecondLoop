@@ -289,13 +289,16 @@ describe('browser MCP gateway failure handling', () => {
     expect(calls.created).toBe(0);
   });
 
-  it('parks the session as awaiting_human_login for the wait window and restores active', async () => {
+  it('parks the session as awaiting_human_login indefinitely and restores active on resume', async () => {
     const calls = newCalls();
     const resolved: unknown[] = [];
+    const checkpoints: BrowserCheckpoint[] = [];
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(calls),
       signingSecret: SECRET,
-      humanLoginWaitMs: 30,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
       onCheckpointResolved: (...args) => {
         resolved.push(args);
       },
@@ -309,12 +312,17 @@ describe('browser MCP gateway failure handling', () => {
       allowedDomains: ['example.com'],
     });
 
-    const { text } = await toolText(await callTool(gateway, token, 'request_human_login', { reason: '需要登录' }));
-    expect(text).toContain('suspended_for_later');
+    const pending = callTool(gateway, token, 'request_human_login', { reason: '需要登录' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(checkpoints).toHaveLength(1);
+    expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login']);
+    // No timeout: the container is not released while waiting for a human.
+    expect(calls.released).not.toContain('sess-unit');
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'resumed')).toBe(true);
+    const { text } = await toolText(await pending);
+    expect(text).toContain('resumed');
     expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
-    // Path B releases the container when nobody logs in.
-    expect(calls.released).toContain('sess-unit');
-    // Login pauses keep the suspended semantics and never emit checkpoint_resolved.
+    // Login pauses never emit checkpoint_resolved (the routes publish that themselves).
     expect(resolved).toEqual([]);
   });
 
@@ -347,7 +355,6 @@ describe('abandoning a human login does not resurrect a suspended checkpoint (F-
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(calls),
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -403,7 +410,6 @@ describe('browser MCP gateway tool events', () => {
     const gateway = createBrowserMcpGateway({
       provider: overrides.provider ?? fakeProvider(newCalls()),
       signingSecret: SECRET,
-      humanLoginWaitMs: 20,
       onToolEvent: (event) => {
         events.push(event as unknown as Record<string, unknown>);
       },
@@ -481,7 +487,10 @@ describe('browser MCP gateway tool events', () => {
 
   it('emits a start before a login wait and an end after it settles', async () => {
     const { gateway, events } = captureGateway();
-    await callTool(gateway, newToken(gateway), 'request_human_login', { reason: '需要登录' });
+    const pending = callTool(gateway, newToken(gateway), 'request_human_login', { reason: '需要登录' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.resolveInterruption('sess-unit', 'browser_login', 'resumed')).toBe(true);
+    await pending;
     expect(events.map((event) => event['phase'])).toEqual(['start', 'end']);
     expect(events[0]?.['detail']).toBe('需要登录');
   });
@@ -499,10 +508,13 @@ describe('browser MCP gateway tool events', () => {
 
   it('redacts a CDP devtools endpoint and a base64 image echoed in the reason', async () => {
     const { gateway, events } = captureGateway();
-    await callTool(gateway, newToken(gateway), 'request_human_login', {
+    const pending = callTool(gateway, newToken(gateway), 'request_human_login', {
       reason:
         'open ws://127.0.0.1:9222/devtools/browser/abc?token=cdp-secret then data:image/png;base64,AAAABBBBCCCC',
     });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(gateway.resolveInterruption('sess-unit', 'browser_login', 'resumed')).toBe(true);
+    await pending;
     const serialized = JSON.stringify(events);
     expect(serialized).not.toContain('devtools/browser/abc');
     expect(serialized).not.toContain('cdp-secret');
@@ -646,7 +658,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -683,25 +694,20 @@ describe('browser MCP gateway unified interruptions', () => {
     expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
   });
 
-  it('denies local access on timeout without destroying the session or publishing a suspended checkpoint', async () => {
+  it('denies local access when the operator denies, without destroying the session', async () => {
     const calls = richCalls();
     const checkpoints: BrowserCheckpoint[] = [];
-    const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
     const provider = richProvider(calls);
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 30,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
-      },
-      onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
-        resolved.push({ checkpointId, kind: checkpointKind, decision });
       },
     });
     const token = newToken(gateway);
     await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/' });
-    const decision = await calls.localHandler!({
+    const decision = calls.localHandler!({
       sessionId: 'sess-unit',
       workspaceId: 'ws-1',
       ownerActorId: 'actor-1',
@@ -711,17 +717,14 @@ describe('browser MCP gateway unified interruptions', () => {
       port: 3000,
       protocol: 'http:',
     });
-    expect(decision).toBe('deny');
-    // No suspended re-publish: the checkpoint was answered by the timeout itself.
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(checkpoints).toHaveLength(1);
     expect(checkpoints[0]).toMatchObject({ checkpointKind: 'local_network_access' });
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'deny')).toBe(true);
+    await expect(decision).resolves.toBe('deny');
     expect(calls.released).not.toContain('sess-unit');
     // The session was parked and restored, never torn down.
     expect(calls.statuses.map((entry) => entry.status)).toEqual(['awaiting_human_login', 'active']);
-    // The control plane is told the pause resolved as a deny, so the badge/card can clear.
-    expect(resolved).toEqual([
-      { checkpointId: checkpoints[0]?.checkpointId, kind: 'local_network_access', decision: 'deny' },
-    ]);
   });
 
   it('cancels a local-access wait on abort without suspending or releasing the session', async () => {
@@ -732,7 +735,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 60_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -767,35 +769,28 @@ describe('browser MCP gateway unified interruptions', () => {
     ]);
   });
 
-  it('cancels a sensitive_action wait on timeout without destroying the session', async () => {
+  it('cancels a sensitive_action wait when the operator cancels, without destroying the session', async () => {
     const calls = richCalls();
     const checkpoints: BrowserCheckpoint[] = [];
-    const resolved: Array<{ checkpointId: string; kind: string; decision: string }> = [];
     const provider = richProvider(calls);
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 30,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
-      onCheckpointResolved: (checkpointId, checkpointKind, decision) => {
-        resolved.push({ checkpointId, kind: checkpointKind, decision });
-      },
     });
     const token = newToken(gateway);
-    const result = await toolText(
-      await callTool(gateway, token, 'request_sensitive_action', {
-        reason: '准备支付',
-        action: '点击「确认支付」',
-      }),
-    );
-    expect(result.text).toContain('denied');
+    const pending = callTool(gateway, token, 'request_sensitive_action', {
+      reason: '准备支付',
+      action: '点击「确认支付」',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(checkpoints).toHaveLength(1);
+    expect(gateway.resolveInterruption('sess-unit', checkpoints[0]?.checkpointId, 'cancel')).toBe(true);
+    const result = await toolText(await pending);
+    expect(result.text).toContain('denied');
     expect(calls.released).not.toContain('sess-unit');
-    expect(resolved).toEqual([
-      { checkpointId: checkpoints[0]?.checkpointId, kind: 'sensitive_action', decision: 'cancel' },
-    ]);
   });
 
   it('keeps concurrent interruptions of different kinds apart and resolves each by id/kind', async () => {
@@ -805,7 +800,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -850,7 +844,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -878,7 +871,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -899,7 +891,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -925,7 +916,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -963,7 +953,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -986,7 +975,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -1007,7 +995,6 @@ describe('browser MCP gateway unified interruptions', () => {
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -1125,7 +1112,6 @@ describe('browser MCP gateway Issue #20 tools, image blocks and lazy site inject
     const gateway = createBrowserMcpGateway({
       provider: toolProvider(toolCalls()),
       signingSecret: SECRET,
-      humanLoginWaitMs: 20,
       onToolEvent: (event) => {
         events.push(event as unknown as Record<string, unknown>);
       },
@@ -1141,7 +1127,13 @@ describe('browser MCP gateway Issue #20 tools, image blocks and lazy site inject
     await callTool(gateway, token, 'browser_tabs');
     await callTool(gateway, token, 'browser_switch_tab', { tabId: 't2' });
     await callTool(gateway, token, 'browser_screenshot');
-    await callTool(gateway, token, 'request_sensitive_action', { reason: '准备发布', action: '点击「发布」' });
+    const sensitivePending = callTool(gateway, token, 'request_sensitive_action', {
+      reason: '准备发布',
+      action: '点击「发布」',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    gateway.resolveInterruption('sess-unit', 'sensitive_action', 'cancel');
+    await sensitivePending;
     await callTool(gateway, token, 'browser_snapshot');
     const details = events.filter((event) => event['phase'] === 'start').map((event) => event['detail']);
     expect(details).toEqual([
@@ -1277,7 +1269,6 @@ describe('browser MCP gateway Issue #20 tools, image blocks and lazy site inject
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10_000,
       profileStore: {
         listProfiles: async () => [],
         getProfile: async () => null,
@@ -1558,7 +1549,6 @@ describe('browser_click_at fail-closed when describePoint cannot resolve (P0-1)'
     const gateway = createBrowserMcpGateway({
       provider,
       signingSecret: SECRET,
-      humanLoginWaitMs: 10,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint as unknown as { checkpointKind: string });
       },
@@ -1575,12 +1565,27 @@ describe('browser_click_at fail-closed when describePoint cannot resolve (P0-1)'
     return { gateway, token, state, checkpoints };
   }
 
+  async function resolveSensitive(
+    gateway: ReturnType<typeof createBrowserMcpGateway>,
+    token: string,
+    args: Record<string, unknown>,
+    checkpoints: Array<{ checkpointKind: string }>,
+  ): Promise<void> {
+    const pending = callTool(gateway, token, 'browser_click_at', args);
+    const deadline = Date.now() + 2_000;
+    while (checkpoints.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(checkpoints.some((entry) => entry.checkpointKind === 'sensitive_action')).toBe(true);
+    expect(gateway.resolveInterruption('sess-unit', 'sensitive_action', 'cancel')).toBe(true);
+    await pending;
+  }
+
   it('forces a sensitive_action confirmation when describePoint throws', async () => {
     const { gateway, token, state, checkpoints } = coordinateProvider(async () => {
       throw new Error('describePoint boom');
     });
-    await toolText(await callTool(gateway, token, 'browser_click_at', { x: 0.5, y: 0.5 }));
-    expect(checkpoints.some((entry) => entry.checkpointKind === 'sensitive_action')).toBe(true);
+    await resolveSensitive(gateway, token, { x: 0.5, y: 0.5 }, checkpoints);
     expect(state.clicked).toBe(0);
   });
 
@@ -1590,8 +1595,285 @@ describe('browser_click_at fail-closed when describePoint cannot resolve (P0-1)'
       text: '',
       tag: '',
     }));
-    await toolText(await callTool(gateway, token, 'browser_click_at', { x: 0.4, y: 0.6 }));
-    expect(checkpoints.some((entry) => entry.checkpointKind === 'sensitive_action')).toBe(true);
+    await resolveSensitive(gateway, token, { x: 0.4, y: 0.6 }, checkpoints);
     expect(state.clicked).toBe(0);
+  });
+});
+
+describe('browser MCP gateway Issue #30 L1/L2 progressive disclosure', () => {
+  const calls = newCalls();
+  const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+  const { token } = gateway.issueToken({
+    actorId: 'actor-1',
+    workspaceId: 'ws-1',
+    runId: 'run-1',
+    nodeId: 'node-1',
+    attempt: 1,
+    allowedDomains: ['example.com'],
+  });
+
+  it('returns initialize.instructions within 4096 UTF-8 bytes with a self-contained first 512 chars', async () => {
+    const response = await gateway.handleHttpRequest(
+      new Request('http://gateway.local/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+      }),
+    );
+    const body = (await response.json()) as { result?: { instructions?: string } };
+    const instructions = body.result?.instructions;
+    expect(typeof instructions).toBe('string');
+    const text = instructions ?? '';
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(4096);
+    const first512 = text.slice(0, 512);
+    // Identity, default public browsing, snapshot-first, list-page direct extraction/citation,
+    // no detail-page crawl, human-login and high-risk handoff are all in the first 512 chars.
+    expect(first512).toContain('browser_snapshot');
+    expect(first512).toContain('公开网站');
+    expect(first512).toContain('列表页');
+    expect(first512).toContain('详情页');
+    expect(first512).toContain('抽查 1 条');
+    expect(first512).toContain('request_human_login');
+    expect(first512).toContain('request_sensitive_action');
+  });
+
+  it('publishes annotations on all 18 tools and the cards enum on browser_extract', async () => {
+    const response = await gateway.handleHttpRequest(
+      new Request('http://gateway.local/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      }),
+    );
+    const body = (await response.json()) as {
+      result?: {
+        tools?: Array<{
+          name: string;
+          description?: string;
+          inputSchema?: { properties?: Record<string, { enum?: string[]; description?: string }> };
+          annotations?: Record<string, unknown>;
+        }>;
+      };
+    };
+    const tools = body.result?.tools ?? [];
+    expect(tools).toHaveLength(18);
+    for (const tool of tools) {
+      expect(tool.annotations, `${tool.name} annotations`).toBeTruthy();
+      expect(typeof tool.annotations?.['readOnlyHint']).toBe('boolean');
+      expect(typeof tool.annotations?.['destructiveHint']).toBe('boolean');
+      expect(typeof tool.annotations?.['openWorldHint']).toBe('boolean');
+    }
+    const extract = tools.find((tool) => tool.name === 'browser_extract');
+    expect(extract?.inputSchema?.properties?.['mode']?.enum).toContain('cards');
+    expect(extract?.description).toContain('cards');
+    const snapshot = tools.find((tool) => tool.name === 'browser_snapshot');
+    expect(snapshot?.description).toContain('structured');
+    expect(snapshot?.inputSchema?.properties?.['mode']?.description).toBeTruthy();
+  });
+});
+
+describe('browser MCP gateway Issue #30 extract cards', () => {
+  it('passes mode:cards through, redacts credentials and summarises it in Chinese', async () => {
+    const calls = newCalls();
+    const events: Array<Record<string, unknown>> = [];
+    const provider = fakeProvider(calls);
+    const seenModes: string[] = [];
+    provider.extract = async (params) => {
+      seenModes.push(params.mode);
+      return {
+        content: JSON.stringify([
+          {
+            title: '作品一',
+            text: 'Authorization: Bearer card-token-value',
+            metrics: [{ label: '点赞', labelSource: 'aria-label', value: '5883', paired: true }],
+            groupBy: 'semantic',
+          },
+        ]),
+        truncated: false,
+        url: 'https://example.com/cards',
+      };
+    };
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+    const { text, isError } = await toolText(await callTool(gateway, token, 'browser_extract', { mode: 'cards' }));
+    expect(isError).toBe(false);
+    expect(seenModes).toEqual(['cards']);
+    expect(text).toContain('作品一');
+    expect(text).toContain('点赞');
+    expect(text).not.toContain('card-token-value');
+    expect(text).toContain('[redacted]');
+    expect(events[0]?.['detail']).toBe('提取卡片列表');
+  });
+});
+
+describe('browser MCP gateway Issue #30 token active-job renewal', () => {
+  function expiredToken(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-active',
+      nodeId: 'node-1',
+      attempt: 2,
+      allowedDomains: [],
+      ttlSec: -5,
+    }).token;
+  }
+
+  function freshToken(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
+    return gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-active',
+      nodeId: 'node-1',
+      attempt: 2,
+      allowedDomains: [],
+      ttlSec: 600,
+    }).token;
+  }
+
+  async function ping(gateway: ReturnType<typeof createBrowserMcpGateway>, token: string): Promise<Response> {
+    return gateway.handleHttpRequest(
+      new Request('http://gateway.local/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      }),
+    );
+  }
+
+  it('accepts an expired token while its job is active and rejects an inactive job', async () => {
+    const calls = newCalls();
+    const checked: Array<{ runId: string; nodeId: string; attempt: number }> = [];
+    const activeGateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      isJobActive: async (claims) => {
+        checked.push(claims);
+        return true;
+      },
+    });
+    const accepted = await ping(activeGateway, expiredToken(activeGateway));
+    expect(accepted.status).toBe(200);
+    expect(checked).toEqual([{ runId: 'run-active', nodeId: 'node-1', attempt: 2 }]);
+
+    const inactiveGateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      isJobActive: async () => false,
+    });
+    expect((await ping(inactiveGateway, expiredToken(inactiveGateway))).status).toBe(401);
+
+    // Fail closed when the active-job check throws.
+    const throwingGateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      isJobActive: async () => {
+        throw new Error('db down');
+      },
+    });
+    expect((await ping(throwingGateway, expiredToken(throwingGateway))).status).toBe(401);
+
+    // Without the option, an expired token is still rejected.
+    const strictGateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    expect((await ping(strictGateway, expiredToken(strictGateway))).status).toBe(401);
+  });
+
+  it('checks isJobActive even inside the unexpired TTL window (immediate revocation)', async () => {
+    const calls = newCalls();
+    let active = true;
+    const checks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      isJobActive: async (claims) => {
+        checks.push(claims);
+        return active;
+      },
+    });
+    // Fresh (unexpired) token: active job passes and the authority was consulted.
+    expect((await ping(gateway, freshToken(gateway))).status).toBe(200);
+    expect(checks).toHaveLength(1);
+    // Same fresh token, job now finished/aborted: rejected immediately without waiting for TTL.
+    active = false;
+    expect((await ping(gateway, freshToken(gateway))).status).toBe(401);
+    expect(checks).toHaveLength(2);
+
+    // Without isJobActive injected, an unexpired token still passes on expiresAtSec alone.
+    const strictGateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    expect((await ping(strictGateway, freshToken(strictGateway))).status).toBe(200);
+  });
+});
+
+describe('browser MCP gateway Issue #30 profile allowlist defense in depth', () => {
+  it('falls back to the bound profile allowlist when the step token carries an empty list', async () => {
+    const calls = newCalls();
+    const createParams: Array<Record<string, unknown>> = [];
+    const provider = fakeProvider(calls);
+    provider.createSession = async (params) => {
+      calls.created += 1;
+      createParams.push(params as unknown as Record<string, unknown>);
+      return handleFor(params);
+    };
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      profileStore: {
+        listProfiles: async () => [],
+        getProfile: async () => null,
+        upsertProfile: async () => {
+          throw new Error('not used');
+        },
+        loadDecryptedState: async () => ({
+          profile: {
+            id: 'profile-1',
+            workspaceId: 'ws-1',
+            ownerActorId: 'actor-1',
+            profileKey: 'github',
+            displayName: 'GitHub',
+            startUrl: 'https://github.com/',
+            allowedDomains: ['github.com', '*.github.com'],
+            status: 'active',
+            stateVersion: 1,
+            updatedAt: new Date().toISOString(),
+          },
+          state: {
+            schemaVersion: 1,
+            storageState: { cookies: [], origins: [] },
+            sessionStorageByOrigin: {},
+            capturedAt: new Date().toISOString(),
+          },
+        }),
+        saveEncryptedState: async () => {
+          throw new Error('not used');
+        },
+        markStatus: async () => undefined,
+        deleteProfile: async () => undefined,
+      },
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      profileKey: 'github',
+      profileBinding: 'explicit',
+      allowedDomains: [],
+    });
+    await callTool(gateway, token, 'browser_goto', { url: 'https://github.com/' });
+    expect(createParams[0]?.['allowedDomains']).toEqual(['github.com', '*.github.com']);
   });
 });

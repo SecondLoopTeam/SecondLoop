@@ -16,7 +16,6 @@ import {
   loadExistingArtifacts,
   replayOnceOnlyKeys,
   awaitSandboxResult,
-  resolveDefaultMaxPausedSec,
   nodeWasAborted,
   loadOrProbeSandboxResult,
 } from './run-function.js';
@@ -290,7 +289,7 @@ function tinyGraph(): GraphIR {
       inputs: [{ slot: 'topic', label: 'topic', required: true, dataType: { ...MD } }],
       outputs: [{ slot: 'draft', label: 'draft', required: true, dataType: { ...MD } }],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 180 },
+      budget: { maxTokens: 8192 },
     },
     {
       id: 'a-draft',
@@ -405,73 +404,31 @@ describe('replayOnceOnlyKeys', () => {
 });
 
 /**
- * Pause-aware outer durable wait (Issue #23 WP2).
+ * Outer durable wait after Issue #30.
  *
- * A node's active budget must not be spent while a human is answering a checkpoint. The old
- * loop charged every slice; a long pause or takeover then tripped the node timeout and killed
- * a step that was merely waiting. These pin the new accounting: paused slices are free, and
- * the total paused extension is still capped so a dead control plane cannot park forever.
+ * There is no active wall-clock, pause cap or slice budget any more: the wait keeps polling
+ * until a result row arrives or an abort probe ends it. These pin that a long wait (and a
+ * long human pause) never times out, and that an abort still returns within a slice.
  */
-describe('awaitSandboxResult pause accounting', () => {
-  it('waits through a long pause without timing out and returns the later result', async () => {
+describe('awaitSandboxResult wait semantics', () => {
+  it('waits indefinitely through a long pause and returns the later result', async () => {
     let waits = 0;
     const result = await awaitSandboxResult({
-      budgetSec: 10,
       sliceSec: 2,
-      maxPausedSec: 6000,
       stepIdPrefix: 'node:1',
       loadRecorded: async () => null,
       waitForSlice: async () => {
         waits += 1;
-        // Delivered far past budget/slice (=5 slices); only possible if paused time is free.
         return waits >= 30 ? { status: 'succeeded' } : null;
       },
-      isPaused: () => true,
     });
     expect(result).toEqual({ status: 'succeeded' });
     expect(waits).toBe(30);
   });
 
-  it('times out after the budget when nothing reports and the clock is not paused', async () => {
-    let waits = 0;
-    const result = await awaitSandboxResult({
-      budgetSec: 10,
-      sliceSec: 2,
-      stepIdPrefix: 'node:2',
-      loadRecorded: async () => null,
-      waitForSlice: async () => {
-        waits += 1;
-        return null;
-      },
-      isPaused: () => false,
-    });
-    expect(result).toBeNull();
-    // 5 slices of 2s = the 10s budget, then one final row probe.
-    expect(waits).toBe(5);
-  });
-
-  it('caps the paused extension so a dead control plane cannot park forever', async () => {
-    let waits = 0;
-    const result = await awaitSandboxResult({
-      budgetSec: 10,
-      sliceSec: 2,
-      maxPausedSec: 6,
-      stepIdPrefix: 'node:3',
-      loadRecorded: async () => null,
-      waitForSlice: async () => {
-        waits += 1;
-        return null;
-      },
-      isPaused: () => true,
-    });
-    expect(result).toBeNull();
-    expect(waits).toBe(3);
-  });
-
   it('returns a result the row probe finds before waiting again', async () => {
     let waits = 0;
     const result = await awaitSandboxResult({
-      budgetSec: 10,
       sliceSec: 2,
       stepIdPrefix: 'node:4',
       loadRecorded: async (iteration) => (iteration === 2 ? { status: 'succeeded' } : null),
@@ -479,33 +436,25 @@ describe('awaitSandboxResult pause accounting', () => {
         waits += 1;
         return null;
       },
-      isPaused: () => false,
     });
     expect(result).toEqual({ status: 'succeeded' });
     // Probed at iterations 0,1 (null) then 2 (found) — no wait after finding it.
     expect(waits).toBe(2);
   });
 
-  it('covers a 30-minute attended takeover by default (P0-3)', async () => {
-    delete process.env.SECONDLOOP_STEP_MAX_PAUSED_SEC;
-    expect(resolveDefaultMaxPausedSec(60)).toBeGreaterThanOrEqual(3600);
-
+  it('covers a 30-minute attended takeover without any paused cap (P0-3)', async () => {
     let waits = 0;
-    // 20 paused 60s slices = 20 minutes: far past the old ~12-minute default, still inside
-    // the new 30-minute takeover coverage.
     const result = await awaitSandboxResult({
-      budgetSec: 300,
       sliceSec: 60,
       stepIdPrefix: 'node:5',
       loadRecorded: async () => null,
       waitForSlice: async () => {
         waits += 1;
-        return waits >= 20 ? { status: 'succeeded' } : null;
+        return waits >= 35 ? { status: 'succeeded' } : null;
       },
-      isPaused: () => true,
     });
     expect(result).toEqual({ status: 'succeeded' });
-    expect(waits).toBe(20);
+    expect(waits).toBe(35);
   });
 });
 
@@ -513,15 +462,13 @@ describe('awaitSandboxResult pause accounting', () => {
  * Aborting a node must cut the wait short (Issue #25 Cap5).
  *
  * `killJobById` deliberately posts no callback, so without an abort probe `awaitSandboxResult`
- * only ever exits on a result row that will never arrive or on the node's whole budget — the
- * "container gone, canvas still shows running for 10 minutes" bug. The probe is checked before
- * every slice, so a stop returns `aborted` in one slice, never after the budget.
+ * would only ever exit on a result row that will never arrive. The probe is checked before
+ * every slice, so a stop returns `aborted` in one slice, never after a fixed timeout.
  */
 describe('awaitSandboxResult abort detection', () => {
-  it('returns aborted within a slice when the node is aborted, not after the budget', async () => {
+  it('returns aborted within a slice when the node is aborted', async () => {
     let waits = 0;
     const result = await awaitSandboxResult({
-      budgetSec: 900,
       sliceSec: 2,
       stepIdPrefix: 'node:abort',
       loadRecorded: async () => null,
@@ -529,44 +476,40 @@ describe('awaitSandboxResult abort detection', () => {
         waits += 1;
         return null;
       },
-      isPaused: () => false,
       // Abort becomes visible only after the first slice — a click arriving mid-wait.
       probeAbort: async () => waits >= 1,
     });
-    expect(result).toEqual({ status: 'aborted', error: 'aborted before the node reported a result' });
-    // One wait happened, then the next probe ended the loop: nowhere near the 900s budget.
+    expect(result).toEqual({
+      status: 'aborted',
+      error: 'aborted before the node reported a result',
+    });
     expect(waits).toBe(1);
   });
 
-  it('does not abort while the job is still live', async () => {
+  it('keeps waiting while the job is still live', async () => {
     let waits = 0;
     const result = await awaitSandboxResult({
-      budgetSec: 4,
       sliceSec: 2,
       stepIdPrefix: 'node:live',
       loadRecorded: async () => null,
       waitForSlice: async () => {
         waits += 1;
-        return null;
+        return waits >= 3 ? { status: 'succeeded' } : null;
       },
-      isPaused: () => false,
       probeAbort: async () => false,
     });
-    // Genuine budget exhaustion, not a false abort.
-    expect(result).toBeNull();
-    expect(waits).toBe(2);
+    expect(result).toEqual({ status: 'succeeded' });
+    expect(waits).toBe(3);
   });
 
   it('lets a real result win over the abort probe', async () => {
     // The row is read before the probe, so a container that reported just before the abort
     // is still credited with its result rather than being forced to `aborted`.
     const result = await awaitSandboxResult({
-      budgetSec: 30,
       sliceSec: 2,
       stepIdPrefix: 'node:race',
       loadRecorded: async () => ({ status: 'succeeded' }),
       waitForSlice: async () => null,
-      isPaused: () => false,
       probeAbort: async () => true,
     });
     expect(result).toEqual({ status: 'succeeded' });

@@ -16,9 +16,7 @@ import {
   safeAdvancedParams,
   buildSystemPrompt,
   createWorkflowAgentTools,
-  prepareAgentStep,
   validateMutationStructure,
-  AGENT_FINAL_STEP,
   type ChatSnapshot,
 } from './agent-chat.js';
 import {
@@ -82,7 +80,7 @@ const PROPOSAL: GraphMutation[] = [
         },
       ],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      budget: { maxTokens: 8192 },
     },
   },
   {
@@ -130,7 +128,16 @@ describe('list_skills', () => {
         executionTier: 'fast',
         inputs: [{ slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
         outputs: [{ slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } }],
-        configSchema: [],
+        configSchema: [
+          {
+            key: 'objective',
+            label: 'Objective',
+            type: 'string',
+            required: false,
+            default: '写一篇图文',
+            description: 'What the operator wants to accomplish.',
+          },
+        ],
       },
     ];
     const result = listSkillsForAgent(skills) as {
@@ -139,10 +146,21 @@ describe('list_skills', () => {
         skillVersion: string;
         inputs: Array<Record<string, unknown>>;
         outputs: Array<Record<string, unknown>>;
+        configKeys: Array<Record<string, unknown>>;
       }>;
     };
     expect(result.skills[0]?.name).toBe('xhs-note-writer');
     expect(result.skills[0]?.skillVersion).toBe('1.0.0');
+    // Config keys carry type/default/description so the model never guesses their shape.
+    expect(result.skills[0]?.configKeys).toEqual([
+      {
+        key: 'objective',
+        type: 'string',
+        required: false,
+        default: '写一篇图文',
+        description: 'What the operator wants to accomplish.',
+      },
+    ]);
     // Ports must be full PortSpec objects the model can copy verbatim into a step.
     expect(result.skills[0]?.inputs[0]).toEqual({
       slot: 'brief',
@@ -207,7 +225,7 @@ describe('propose_workflow_changes', () => {
           ],
           outputs: [],
           config: {},
-          budget: { maxSteps: 5, maxTokens: 1024, timeoutSec: 60 },
+          budget: { maxTokens: 1024 },
         },
       },
       { kind: 'connect', edge: { source: 'brief', target: 'needs-json', slot: 'in' } },
@@ -358,7 +376,7 @@ describe('structural validation names the exact defect', () => {
           { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
         ],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     connect: { kind: 'connect', edge: { source: 'a1', target: 's1', slot: 'in' } },
@@ -398,18 +416,18 @@ describe('structural validation names the exact defect', () => {
     ],
     [
       'addStep bad node.kind',
-      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'agent', inputs: [], outputs: [], budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } } }],
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'agent', inputs: [], outputs: [], budget: { maxTokens: 1 } } }],
       /addStep 的 node\.kind 必须是 "skill" 或 "light"/u,
     ],
     [
       'addStep inputs not an array',
-      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: {}, outputs: [], budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } } }],
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: {}, outputs: [], budget: { maxTokens: 1 } } }],
       /addStep 的 node\.inputs 必须是数组/u,
     ],
     [
-      'addStep budget empty',
-      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: [], outputs: [], budget: {} } }],
-      /addStep 的 node\.budget 必须包含有限数字/u,
+      'addStep budget negative maxTokens',
+      [{ kind: 'addStep', node: { id: 's1', nodeType: 'step', label: 'S', kind: 'light', inputs: [], outputs: [], budget: { maxTokens: -1 } } }],
+      /addStep 的 node\.budget 若提供，maxTokens 必须是非负有限数字/u,
     ],
     ['updateStep missing patch', [{ kind: 'updateStep', nodeId: 's1' }], /updateStep 必须包含 patch 对象/u],
     ['setApproval non-boolean', [{ kind: 'setApproval', nodeId: 'a1', requiresApproval: 'yes' }], /setApproval 必须包含布尔字段 requiresApproval/u],
@@ -430,16 +448,6 @@ describe('structural validation names the exact defect', () => {
     const error = validateMutationStructure(mutations, { kind: 'graph' });
     expect(error).not.toBeNull();
     expect(error ?? '').toMatch(pattern);
-  });
-});
-
-describe('step budget forces a closing summary', () => {
-  it('disables tools on the final step only', () => {
-    for (let step = 0; step < AGENT_FINAL_STEP; step += 1) {
-      expect(prepareAgentStep(step)).toBeUndefined();
-    }
-    expect(prepareAgentStep(AGENT_FINAL_STEP)).toEqual({ toolChoice: 'none' });
-    expect(prepareAgentStep(AGENT_FINAL_STEP + 1)).toEqual({ toolChoice: 'none' });
   });
 });
 
@@ -588,7 +596,8 @@ describe('website account connections', () => {
     expect(prompt).toContain('browserProfileKey');
     expect(prompt).toContain('默认不绑账号');
     expect(prompt).toContain('pending_login');
-    expect(prompt).toContain('Target URL 可选');
+    expect(prompt).toContain('config.objective');
+    expect(prompt).not.toContain('Target URL 可选');
     expect(prompt).toContain('browser-agent');
     expect(prompt).toContain('web-researcher');
     expect(prompt).not.toContain('命中上述某个站点');
@@ -1036,10 +1045,11 @@ describe('multi-step tool-calling self-correction', () => {
   });
 });
 
-describe('last-step wrap-up is not a silent tool-calls stop', () => {
-  it('sets tool_choice:none on the final step and streams a closing summary', async () => {
+describe('no fixed step ceiling (Issue #30)', () => {
+  it('lets the model keep calling tools past the old 8-step cap until it ends naturally', async () => {
     const seenToolChoice: string[] = [];
     let toolRounds = 0;
+    const MAX_ROUNDS = 10;
 
     const server = createServer((request, response) => {
       const chunks: Buffer[] = [];
@@ -1047,31 +1057,31 @@ describe('last-step wrap-up is not a silent tool-calls stop', () => {
       request.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
           tool_choice?: string;
+          messages?: Array<{ role?: string; tool_calls?: unknown[] }>;
         };
-        const choice = body.tool_choice ?? 'auto';
-        seenToolChoice.push(choice);
+        seenToolChoice.push(body.tool_choice ?? 'auto');
+        const round = (body.messages ?? []).filter(
+          (m) => m.role === 'assistant' && Array.isArray(m.tool_calls),
+        ).length;
         response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
 
-        if (choice === 'none') {
-          // Final step: the model must answer in prose, exactly what prepareStep forces.
-          const chunk = (delta: object, finish: string | null): string =>
-            `data: ${JSON.stringify({
-              id: 'chatcmpl-stub',
-              object: 'chat.completion.chunk',
-              created: 1,
-              model: 'ux-mock',
-              choices: [{ index: 0, delta, finish_reason: finish }],
-            })}\n\n`;
-          response.write(chunk({ role: 'assistant', content: '已整理好方案，共新增 3 个节点与 2 条连线。' }, null));
-          response.write(chunk({}, 'stop'));
-          response.write('data: [DONE]\n\n');
-          response.end();
+        if (round < MAX_ROUNDS) {
+          writeToolCallChunk(response, `call_${String(toolRounds)}`, 'inspect_workflow', {});
+          toolRounds += 1;
           return;
         }
-
-        // Otherwise keep calling a real tool to burn the step budget.
-        writeToolCallChunk(response, `call_${String(toolRounds)}`, 'inspect_workflow', {});
-        toolRounds += 1;
+        const chunk = (delta: object, finish: string | null): string =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-stub',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: 'ux-mock',
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`;
+        response.write(chunk({ role: 'assistant', content: '已整理好方案。' }, null));
+        response.write(chunk({}, 'stop'));
+        response.write('data: [DONE]\n\n');
+        response.end();
       });
     });
 
@@ -1087,10 +1097,9 @@ describe('last-step wrap-up is not a silent tool-calls stop', () => {
       );
       expect(response.status).toBe(200);
       const text = await response.text();
-      // Every non-final step allows tools (auto); only the final step disables them.
-      expect(seenToolChoice).toEqual([...Array<string>(AGENT_FINAL_STEP).fill('auto'), 'none']);
-      expect(toolRounds).toBe(AGENT_FINAL_STEP);
-      // …and the turn ended with Chinese prose instead of a bare tool-calls stop.
+      // Tools stay available on every step; the turn ends when the model answers in prose.
+      expect(seenToolChoice.every((choice) => choice !== 'none')).toBe(true);
+      expect(toolRounds).toBe(MAX_ROUNDS);
       expect(text).toContain('已整理好方案');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

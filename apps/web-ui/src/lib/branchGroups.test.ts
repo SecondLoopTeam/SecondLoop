@@ -24,7 +24,7 @@ function stepNode(id: string): StepNode {
     inputs: [],
     outputs: [],
     config: {},
-    budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 },
+    budget: { maxTokens: 1 },
   };
 }
 

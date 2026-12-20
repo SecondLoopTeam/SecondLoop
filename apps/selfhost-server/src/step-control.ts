@@ -14,9 +14,10 @@ import type {
  *
  * - a per-`(run,node,attempt)` queue of typed `StepControlCommand`s the container drains on
  *   its poll, and
- * - the live step checkpoint: a `stalled` soft pause (10-minute unattended timer) or an
- *   `operator_takeover` attended pause (30-minute zero-input idle timer, refreshed by user
- *   input).
+ * - the live step checkpoint: a `stalled` soft pause or an `operator_takeover` attended
+ *   pause. Both wait indefinitely for an operator decision (Issue #30 removed the 10-minute
+ *   unattended and 30-minute idle auto-stop timers); only `resume` / `hint` / `stop` ends
+ *   them.
  *
  * Both gates of the operator-takeover double lock converge here: the gateway-side gate
  * reports through `beginOperatorTakeover` when a browser tool boundary parks, and the
@@ -55,25 +56,15 @@ export interface StalledCheckpoint {
   siteDomain?: string;
   /** Explicit profile binding carried by the gateway checkpoint, when known. */
   profileKey?: string;
-  deadlineAtMs: number;
-  /** Set once the operator takes over; suppresses the unattended timeout. */
+  /** Optional display deadline carried from a gateway checkpoint; no server timer enforces it. */
+  deadlineAtMs?: number;
+  /** Set once the operator takes over. */
   operatorTakeover: boolean;
 }
 
-type CheckpointEntry = StalledCheckpoint & {
-  unattendedTimer?: ReturnType<typeof setTimeout>;
-  idleTimer?: ReturnType<typeof setTimeout>;
-  /** Incremented on every re-arm/clear so a stale timeout callback is a no-op. */
-  idleGeneration?: number;
-};
+type CheckpointEntry = StalledCheckpoint;
 
 export interface StepControlHubDeps {
-  unattendedTimeoutMs: number;
-  /** Zero-input idle window for an attended operator takeover. Defaults to 30 minutes. */
-  operatorIdleTimeoutMs?: number;
-  now: () => number;
-  setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
-  clearTimer: (timer: ReturnType<typeof setTimeout>) => void;
   pauseClock: (location: StepLocation) => void;
   resumeClock: (location: StepLocation) => void;
   /** Publish `checkpoint_waiting` for the given kind. */
@@ -87,7 +78,7 @@ export interface StepControlHubDeps {
     browserSessionId?: string;
     siteDomain?: string;
     profileKey?: string;
-    deadlineAtMs: number;
+    deadlineAtMs?: number;
   }) => Promise<void>;
   /** Publish `checkpoint_resolved` for the given decision. */
   publishCheckpointResolved: (params: {
@@ -105,16 +96,6 @@ export interface StepControlHubDeps {
     sessionId: string,
     status: 'awaiting_human_login' | 'active',
   ) => void | Promise<void>;
-  /**
-   * Called when a control-plane-owned attended takeover idles out (no user input for the
-   * idle window). The caller aborts the job, releases the browser session and records the
-   * Chinese reason.
-   */
-  onOperatorIdleStop?: (params: {
-    location: StepLocation;
-    browserSessionId?: string;
-    message: string;
-  }) => void | Promise<void>;
 }
 
 function keyOf(location: StepLocation): string {
@@ -125,11 +106,9 @@ export class StepControlHub {
   private readonly deps: StepControlHubDeps;
   private readonly queues = new Map<string, StepControlCommand[]>();
   private readonly stalled = new Map<string, CheckpointEntry>();
-  private readonly idleTimeoutMs: number;
 
   constructor(deps: StepControlHubDeps) {
     this.deps = deps;
-    this.idleTimeoutMs = deps.operatorIdleTimeoutMs ?? 30 * 60 * 1000;
   }
 
   /**
@@ -164,18 +143,13 @@ export class StepControlHub {
 
   /** The live checkpoint for a step, if any (for tests / status). */
   stalledFor(location: StepLocation): StalledCheckpoint | undefined {
-    const entry = this.stalled.get(keyOf(location));
-    if (entry === undefined) return undefined;
-    const { unattendedTimer: _unattended, idleTimer: _idle, ...rest } = entry;
-    void _unattended;
-    void _idle;
-    return rest;
+    return this.stalled.get(keyOf(location));
   }
 
   /**
-   * Open the stalled checkpoint: pause the step clock, publish `checkpoint_waiting` and start
-   * the unattended timer. Idempotent per step — a second report while one is live returns the
-   * existing checkpoint rather than opening a second countdown.
+   * Open the stalled checkpoint: pause the step clock and publish `checkpoint_waiting`.
+   * Idempotent per step — a second report while one is live returns the existing checkpoint.
+   * There is no unattended timer: the step waits until the operator answers (Issue #30).
    */
   async reportStall(report: StallReport, location: StepLocation): Promise<{ checkpointId: string }> {
     const key = keyOf(location);
@@ -183,7 +157,6 @@ export class StepControlHub {
     if (existing !== undefined) return { checkpointId: existing.checkpointId };
 
     const checkpointId = randomUUID();
-    const deadlineAtMs = this.deps.now() + this.deps.unattendedTimeoutMs;
     const browserSessionId = this.resolveBrowserSession(location, report.browserSessionId);
     this.deps.pauseClock(location);
     const entry: CheckpointEntry = {
@@ -194,16 +167,12 @@ export class StepControlHub {
       recentActions: report.recentActions,
       ...(report.currentUrl === undefined ? {} : { currentUrl: report.currentUrl }),
       ...(browserSessionId === undefined ? {} : { browserSessionId }),
-      deadlineAtMs,
       operatorTakeover: false,
     };
-    entry.unattendedTimer = this.deps.setTimer(() => {
-      void this.onTimeout(key, checkpointId);
-    }, this.deps.unattendedTimeoutMs);
     this.stalled.set(key, entry);
 
     // A stalled step's browser session must not be idle-reaped while the operator is
-    // deciding; mark it as waiting for a human and restore it on continue/stop/timeout.
+    // deciding; mark it as waiting for a human and restore it on continue/stop.
     await this.setBrowserStatus(browserSessionId, 'awaiting_human_login');
 
     await this.deps.publishCheckpointWaiting({
@@ -214,7 +183,6 @@ export class StepControlHub {
       recentActions: report.recentActions,
       ...(report.currentUrl === undefined ? {} : { currentUrl: report.currentUrl }),
       ...(browserSessionId === undefined ? {} : { browserSessionId }),
-      deadlineAtMs,
     });
     return { checkpointId };
   }
@@ -224,9 +192,8 @@ export class StepControlHub {
    *
    * - `continue`: queue a `hint` (or a plain `resume` when no hint was given), resume the
    *   clock, restore the browser session and resolve the checkpoint as `resumed`.
-   * - `takeover`: keep the step paused for interactive control, cancel the unattended timer
-   *   (a human is now attending), publish as `operator_takeover` and arm the 30-minute idle
-   *   timer. A later `continue`/`stop` finishes it.
+   * - `takeover`: keep the step paused for interactive control, publish as
+   *   `operator_takeover`. A later `continue`/`stop` finishes it.
    * - `stop`: queue `stop`, abort/release the step and resolve as `stopped`.
    *
    * Returns false when there is no live checkpoint for the location.
@@ -243,16 +210,11 @@ export class StepControlHub {
     if (decision === 'takeover') {
       entry.operatorTakeover = true;
       entry.checkpointKind = 'operator_takeover';
-      if (entry.unattendedTimer !== undefined) {
-        this.deps.clearTimer(entry.unattendedTimer);
-        entry.unattendedTimer = undefined;
-      }
       const browserSessionId =
         entry.browserSessionId ?? this.resolveBrowserSession(location, undefined);
       if (browserSessionId !== undefined) entry.browserSessionId = browserSessionId;
       await this.setBrowserStatus(entry.browserSessionId, 'awaiting_human_login');
       this.queueCommand(location, { id: randomUUID(), kind: 'pause' });
-      this.armIdleTimer(key, entry);
       await this.deps.publishCheckpointWaiting({
         location,
         checkpointId: entry.checkpointId,
@@ -265,12 +227,11 @@ export class StepControlHub {
           : { browserSessionId: entry.browserSessionId }),
         ...(entry.siteDomain === undefined ? {} : { siteDomain: entry.siteDomain }),
         ...(entry.profileKey === undefined ? {} : { profileKey: entry.profileKey }),
-        deadlineAtMs: entry.deadlineAtMs,
+        ...(entry.deadlineAtMs === undefined ? {} : { deadlineAtMs: entry.deadlineAtMs }),
       });
       return true;
     }
 
-    this.clearTimers(entry);
     this.stalled.delete(key);
     await this.setBrowserStatus(entry.browserSessionId, 'active');
     this.deps.resumeClock(location);
@@ -336,10 +297,9 @@ export class StepControlHub {
   /**
    * Open (or dedupe) an attended `operator_takeover` checkpoint.
    *
-   * Two callers reach this: the gateway gate when a parked browser tool boundary fires
-   * (`idleTimerManagedByGateway: true`, the gateway owns its own 30-minute timer) and the
-   * harness-first receipt above. A second call for the same step is a no-op so a checkpoint
-   * is never published or timed twice.
+   * Two callers reach this: the gateway gate when a parked browser tool boundary fires and
+   * the harness-first receipt above. A second call for the same step is a no-op so a
+   * checkpoint is never published twice. There is no idle auto-stop timer (Issue #30).
    */
   async beginOperatorTakeover(
     params: {
@@ -352,7 +312,7 @@ export class StepControlHub {
       profileKey?: string;
       deadlineAtMs?: number;
     },
-    options: { idleTimerManagedByGateway: boolean },
+    _options?: { idleTimerManagedByGateway?: boolean },
   ): Promise<{ checkpointId: string; deduped: boolean }> {
     const key = keyOf(params.location);
     const existing = this.stalled.get(key);
@@ -370,12 +330,7 @@ export class StepControlHub {
     );
     let entry: CheckpointEntry;
     if (existing !== undefined) {
-      // A `stalled` checkpoint transitioned to takeover: preserve the stall context but
-      // replace the unattended countdown with the attended idle window.
-      if (existing.unattendedTimer !== undefined) {
-        this.deps.clearTimer(existing.unattendedTimer);
-        existing.unattendedTimer = undefined;
-      }
+      // A `stalled` checkpoint transitioned to takeover: preserve the stall context.
       existing.operatorTakeover = true;
       existing.checkpointKind = 'operator_takeover';
       if (params.checkpointId !== undefined) existing.checkpointId = params.checkpointId;
@@ -396,8 +351,7 @@ export class StepControlHub {
         ...(params.siteDomain === undefined ? {} : { siteDomain: params.siteDomain }),
         ...(params.profileKey === undefined ? {} : { profileKey: params.profileKey }),
         ...(resolvedSession === undefined ? {} : { browserSessionId: resolvedSession }),
-        deadlineAtMs:
-          params.deadlineAtMs ?? this.deps.now() + this.idleTimeoutMs,
+        ...(params.deadlineAtMs === undefined ? {} : { deadlineAtMs: params.deadlineAtMs }),
         operatorTakeover: true,
       };
       this.deps.pauseClock(params.location);
@@ -405,13 +359,6 @@ export class StepControlHub {
     }
 
     await this.setBrowserStatus(entry.browserSessionId, 'awaiting_human_login');
-    if (options.idleTimerManagedByGateway) {
-      // The gateway arms and refreshes its own idle timer and reports its timeout through
-      // `onOperatorIdleStop`; the hub only records the deadline for the UI countdown.
-      if (params.deadlineAtMs !== undefined) entry.deadlineAtMs = params.deadlineAtMs;
-    } else {
-      this.armIdleTimer(key, entry);
-    }
 
     await this.deps.publishCheckpointWaiting({
       location: params.location,
@@ -425,31 +372,20 @@ export class StepControlHub {
         : { browserSessionId: entry.browserSessionId }),
       ...(entry.siteDomain === undefined ? {} : { siteDomain: entry.siteDomain }),
       ...(entry.profileKey === undefined ? {} : { profileKey: entry.profileKey }),
-      deadlineAtMs: entry.deadlineAtMs,
+      ...(entry.deadlineAtMs === undefined ? {} : { deadlineAtMs: entry.deadlineAtMs }),
     });
     return { checkpointId: entry.checkpointId, deduped: false };
   }
 
   /**
-   * Refresh the attended-takeover idle clock on user input (`recordUserInput`).
-   *
-   * Only control-plane-owned timers are refreshed here; a gateway-owned wait resets its own
-   * timer from the same input event. A no-op when no takeover matches the session.
+   * Retained as a no-op for the operator-input route: the attended-takeover idle timer was
+   * removed (Issue #30), so input no longer needs to refresh a deadline.
    */
-  recordOperatorInput(sessionId: string): void {
-    for (const [key, entry] of this.stalled) {
-      if (entry.checkpointKind !== 'operator_takeover') continue;
-      const entrySession =
-        entry.browserSessionId ?? this.resolveBrowserSession(entry.location, undefined);
-      if (entrySession !== sessionId) continue;
-      if (entry.idleTimer === undefined) continue;
-      this.armIdleTimer(key, entry);
-    }
-  }
+  recordOperatorInput(_sessionId: string): void {}
 
   /**
-   * End a takeover (or any step checkpoint) from an HTTP decision: clear the record and its
-   * timers and restore the browser session to `active`.
+   * End a takeover (or any step checkpoint) from an HTTP decision: clear the record and
+   * restore the browser session to `active`.
    *
    * Clearing the entry is what keeps a later stall report from hitting the idempotent branch
    * and staying permanently silent (Issue #23 P0-2).
@@ -458,88 +394,8 @@ export class StepControlHub {
     const key = keyOf(location);
     const entry = this.stalled.get(key);
     if (entry === undefined) return;
-    this.clearTimers(entry);
     this.stalled.delete(key);
     await this.setBrowserStatus(entry.browserSessionId, 'active');
-  }
-
-  /** The unattended timer fired: auto-stop and release, recording the timeout reason. */
-  private async onTimeout(key: string, checkpointId: string): Promise<void> {
-    const entry = this.stalled.get(key);
-    if (entry === undefined || entry.checkpointId !== checkpointId) return;
-    // A taken-over checkpoint is attended; its timer was cancelled, but be defensive.
-    if (entry.operatorTakeover) return;
-    this.clearTimers(entry);
-    this.stalled.delete(key);
-    const reason = '疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源';
-    // The stop command's reason is the operator-facing text the container prints as its
-    // failure record; the machine label lives on the resolved event (`stalled_timeout`).
-    this.queueCommand(entry.location, { id: randomUUID(), kind: 'stop', reason });
-    this.deps.resumeClock(entry.location);
-    await this.setBrowserStatus(entry.browserSessionId, 'active');
-    await this.deps.stopStep(entry.location, reason).catch(() => undefined);
-    await this.deps
-      .publishCheckpointResolved({
-        location: entry.location,
-        checkpointId,
-        checkpointKind: 'stalled',
-        decision: 'stalled_timeout',
-      })
-      .catch(() => undefined);
-  }
-
-  /** The attended-takeover idle timer fired: stop and release after the zero-input window. */
-  private async onOperatorIdleTimeout(
-    key: string,
-    checkpointId: string,
-    generation: number,
-  ): Promise<void> {
-    const entry = this.stalled.get(key);
-    if (entry === undefined || entry.checkpointId !== checkpointId) return;
-    if (entry.checkpointKind !== 'operator_takeover') return;
-    if (entry.idleGeneration !== generation) return;
-    this.clearTimers(entry);
-    this.stalled.delete(key);
-    const minutes = Math.max(1, Math.round(this.idleTimeoutMs / 60_000));
-    const message = `人工接管 ${String(minutes)} 分钟无操作，已自动停止并释放资源`;
-    this.queueCommand(entry.location, { id: randomUUID(), kind: 'stop', reason: message });
-    await this.setBrowserStatus(entry.browserSessionId, 'active');
-    try {
-      await this.deps.onOperatorIdleStop?.({
-        location: entry.location,
-        ...(entry.browserSessionId === undefined
-          ? {}
-          : { browserSessionId: entry.browserSessionId }),
-        message,
-      });
-    } catch {
-      // Recording the timeout must not reopen a released wait; fall back to stopStep.
-      await this.deps.stopStep(entry.location, message).catch(() => undefined);
-    }
-  }
-
-  private armIdleTimer(key: string, entry: CheckpointEntry): void {
-    if (entry.idleTimer !== undefined) this.deps.clearTimer(entry.idleTimer);
-    entry.idleGeneration = (entry.idleGeneration ?? 0) + 1;
-    const generation = entry.idleGeneration;
-    entry.deadlineAtMs = this.deps.now() + this.idleTimeoutMs;
-    const checkpointId = entry.checkpointId;
-    entry.idleTimer = this.deps.setTimer(() => {
-      void this.onOperatorIdleTimeout(key, checkpointId, generation);
-    }, this.idleTimeoutMs);
-  }
-
-  private clearTimers(entry: CheckpointEntry): void {
-    if (entry.unattendedTimer !== undefined) {
-      this.deps.clearTimer(entry.unattendedTimer);
-      entry.unattendedTimer = undefined;
-    }
-    if (entry.idleTimer !== undefined) {
-      this.deps.clearTimer(entry.idleTimer);
-      entry.idleTimer = undefined;
-    }
-    // Invalidate any callback that was already queued before the clear.
-    entry.idleGeneration = (entry.idleGeneration ?? 0) + 1;
   }
 
   private resolveBrowserSession(
@@ -569,39 +425,9 @@ export class StepControlHub {
     }
   }
 
-  /** Cancel every pending timer (shutdown). */
+  /** Clear every live checkpoint (shutdown). */
   dispose(): void {
-    for (const entry of this.stalled.values()) {
-      this.clearTimers(entry);
-    }
     this.stalled.clear();
     this.queues.clear();
   }
-}
-
-/**
- * The 2A soft-pause trigger for the 1.5M cumulative token soft limit (Issue #23 P1-1).
- *
- * Opens the stalled checkpoint with a Chinese reason naming the limit and asks the operator
- * whether to continue / take over / stop, then queues a `pause` so the harness parks at its
- * next tool boundary. The hard stop at 2.25M remains the gateway's own `STEP_TOKEN_HARD_LIMIT_FACTOR`.
- */
-export async function openBudgetSoftLimitStall(
-  hub: StepControlHub,
-  location: StepLocation,
-  event: { tokens: number; softLimit: number; hardLimit: number },
-): Promise<void> {
-  const tokens = event.tokens.toLocaleString('en-US');
-  const soft = event.softLimit.toLocaleString('en-US');
-  const hard = event.hardLimit.toLocaleString('en-US');
-  await hub.reportStall(
-    {
-      stallReason: `本步骤累计用量已达保护软上限（${tokens} / ${soft} tokens），请确认是否继续、人工接管或停止`,
-      recentActions: [
-        `累计使用 ${tokens} tokens（软上限 ${soft}，硬停止 ${hard}）`,
-      ],
-    },
-    location,
-  );
-  hub.queueCommand(location, { id: randomUUID(), kind: 'pause' });
 }
