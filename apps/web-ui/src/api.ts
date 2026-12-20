@@ -290,12 +290,15 @@ export function continueBuildJob(creationId: string): Promise<void> {
 }
 
 /** Retry: with an instruction it regenerates from the edited request, without it retries as-is. */
-export function retryBuildJob(creationId: string, instruction?: string): Promise<void> {
-  return send(
-    `/build-jobs/${encodeURIComponent(creationId)}/retry`,
-    'POST',
-    instruction === undefined ? {} : { instruction },
-  );
+export function retryBuildJob(
+  creationId: string,
+  instruction?: string,
+  name?: string,
+): Promise<void> {
+  const body: { instruction?: string; name?: string } = {};
+  if (instruction !== undefined) body.instruction = instruction;
+  if (name !== undefined) body.name = name;
+  return send(`/build-jobs/${encodeURIComponent(creationId)}/retry`, 'POST', body);
 }
 
 /** Abandon the draft and return to an empty workbench; no workflow is written. */

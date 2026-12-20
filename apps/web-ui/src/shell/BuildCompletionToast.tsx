@@ -22,6 +22,8 @@ export function completionText(summary: BuildSettledSummary): string {
 
 export function BuildCompletionToast(props: {
   summary: BuildSettledSummary;
+  /** The settled workflow's formal name, when the refreshed list already has one (Issue #41). */
+  workflowName?: string;
   onClose(): void;
 }) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -48,6 +50,11 @@ export function BuildCompletionToast(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const title =
+    props.workflowName === undefined || props.workflowName === ''
+      ? '工作流已生成并就绪'
+      : `工作流「${props.workflowName}」已生成并就绪`;
+
   return (
     <div
       className="pointer-events-none absolute left-1/2 top-4 z-30 -translate-x-1/2"
@@ -65,8 +72,11 @@ export function BuildCompletionToast(props: {
         }}
       >
         <Icon name="check_circle" size={16} className="shrink-0 text-success" />
-        <span className="whitespace-nowrap font-body-sm text-body-sm text-text-primary">
-          工作流已生成并就绪
+        <span
+          className="whitespace-nowrap font-body-sm text-body-sm text-text-primary"
+          title={props.workflowName}
+        >
+          {title}
         </span>
         <span className="whitespace-nowrap font-mono-sm text-mono-sm tabular-nums text-text-secondary">
           {completionText(props.summary).replace('工作流已生成并就绪 · ', '')}

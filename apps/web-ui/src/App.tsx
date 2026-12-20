@@ -245,6 +245,14 @@ const ACTOR_ID = 'local-operator';
 const RUNS_POLL_MS = 5000;
 
 /**
+ * Issue #41 timing B: after a build settles, the server may finish naming the workflow a
+ * moment later. Poll briefly and quietly for the AI name to replace the heuristic
+ * placeholder — bounded so a failed naming never leaves a timer running forever.
+ */
+const NAME_BACKFILL_INTERVAL_MS = 1500;
+const NAME_BACKFILL_MAX_MS = 12_000;
+
+/**
  * Status words for the top bar's run badge, matching the design's `待拍板`.
  *
  * Duplicated from the run-history menu rather than exported from it: the menu's copy also
@@ -2278,6 +2286,71 @@ export function App() {
     return result;
   }, []);
 
+  /** The bounded name-backfill poll currently running, if any (Issue #41 timing B). */
+  const nameBackfillRef = useRef<{
+    graphId: string;
+    cancelled: boolean;
+    interval: ReturnType<typeof setInterval> | null;
+    deadline: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  /** Graphs the operator renamed by hand, so the backfill never overwrites their edit. */
+  const manuallyRenamedGraphIdsRef = useRef<Set<string>>(new Set());
+
+  const stopNameBackfill = useCallback(() => {
+    const active = nameBackfillRef.current;
+    if (active === null) return;
+    active.cancelled = true;
+    if (active.interval !== null) clearInterval(active.interval);
+    if (active.deadline !== null) clearTimeout(active.deadline);
+    nameBackfillRef.current = null;
+  }, []);
+
+  const startNameBackfill = useCallback(
+    (settledGraphId: string, placeholderName: string) => {
+      stopNameBackfill();
+      const state: {
+        graphId: string;
+        cancelled: boolean;
+        interval: ReturnType<typeof setInterval> | null;
+        deadline: ReturnType<typeof setTimeout> | null;
+      } = { graphId: settledGraphId, cancelled: false, interval: null, deadline: null };
+      const tick = async (): Promise<void> => {
+        if (state.cancelled || manuallyRenamedGraphIdsRef.current.has(settledGraphId)) return;
+        try {
+          const result = await listWorkflows();
+          if (
+            state.cancelled ||
+            nameBackfillRef.current !== state ||
+            manuallyRenamedGraphIdsRef.current.has(settledGraphId)
+          ) {
+            return;
+          }
+          const found = result.workflows.find((workflow) => workflow.graphId === settledGraphId);
+          if (found === undefined) return;
+          const newName = found.name;
+          if (newName === placeholderName) return;
+          // Second check inside the updater: never overwrite a name the operator changed.
+          setWorkflows((prev) =>
+            prev.map((workflow) =>
+              workflow.graphId === settledGraphId && workflow.name === placeholderName
+                ? { ...workflow, name: newName }
+                : workflow,
+            ),
+          );
+          stopNameBackfill();
+        } catch {
+          // Best effort: a transient poll failure waits for the next tick or the deadline.
+        }
+      };
+      nameBackfillRef.current = state;
+      state.interval = setInterval(() => void tick(), NAME_BACKFILL_INTERVAL_MS);
+      state.deadline = setTimeout(() => stopNameBackfill(), NAME_BACKFILL_MAX_MS);
+    },
+    [stopNameBackfill],
+  );
+
+  useEffect(() => () => stopNameBackfill(), [stopNameBackfill]);
+
   const handleCreateWorkflow = useCallback(async () => {
     // A brand-new blank workflow replaces the build view; the build keeps running in the
     // background and reappears through the 2B badge.
@@ -2299,18 +2372,21 @@ export function App() {
     async (graphId: string, name: string) => {
       try {
         const result = await renameWorkflow(graphId, name);
+        manuallyRenamedGraphIdsRef.current.add(graphId);
+        if (nameBackfillRef.current?.graphId === graphId) stopNameBackfill();
         setWorkflows(result.workflows);
       } catch (cause) {
         reportError(cause);
       }
     },
-    [reportError],
+    [reportError, stopNameBackfill],
   );
 
   const handleDeleteWorkflow = useCallback(
     async (graphId: string) => {
       try {
         const result = await deleteWorkflow(graphId);
+        if (nameBackfillRef.current?.graphId === graphId) stopNameBackfill();
         setWorkflows(result.workflows);
         if (result.activeGraphId !== null && result.activeGraphId !== activeGraphId) {
           chooseGraphId(result.activeGraphId);
@@ -2320,7 +2396,7 @@ export function App() {
         reportError(cause);
       }
     },
-    [activeGraphId, reportError, workbench],
+    [activeGraphId, reportError, stopNameBackfill, workbench],
   );
 
   /**
@@ -2406,12 +2482,13 @@ export function App() {
       const trimmed = instruction.trim();
       // Never send the empty string: it would blank the stored request on retry.
       if (trimmed === '') return;
+      const name = deriveWorkflowName(trimmed);
       const id = buildJob.creationId;
       patchActiveBuild(id, 'running');
       try {
-        await retryBuildJob(id, trimmed);
+        await retryBuildJob(id, trimmed, name);
         setBuildJob((current) =>
-          current === null ? current : { ...current, instruction: trimmed },
+          current === null ? current : { ...current, instruction: trimmed, name },
         );
       } catch (cause) {
         reportError(cause);
@@ -2479,14 +2556,24 @@ export function App() {
     if (settledHandledRef.current === buildJob.creationId) return;
     settledHandledRef.current = buildJob.creationId;
     const summary = buildProgress.settled;
+    const settledGraphId = summary?.graphId ?? buildJob.graphId;
+    const placeholderName = buildJob?.name ?? '';
     void (async () => {
       try {
-        await refreshWorkflows();
+        const refreshed = await refreshWorkflows();
         chooseGraphId(summary?.graphId ?? buildJob.graphId);
         dispatch(resetPreviewFromWorkbench(await workbench.reload()));
         // Fit once the Canvas actually mounts with the persisted graph (see the effect below).
         fitAfterBuildRef.current = true;
-        if (summary !== null) setCompletionToast(summary);
+        if (summary !== null) {
+          setCompletionToast(summary);
+          const currentName = refreshed.workflows.find(
+            (workflow) => workflow.graphId === settledGraphId,
+          )?.name;
+          if (currentName === placeholderName) {
+            startNameBackfill(settledGraphId, placeholderName);
+          }
+        }
       } catch (cause) {
         reportError(cause);
       } finally {
@@ -2504,6 +2591,7 @@ export function App() {
     workbench,
     dispatch,
     reportError,
+    startNameBackfill,
   ]);
 
   // After a settled build hands the canvas back, trigger exactly one fitView once the real
@@ -4324,6 +4412,9 @@ export function App() {
           {completionToast !== null ? (
             <BuildCompletionToast
               summary={completionToast}
+              workflowName={
+                workflows.find((workflow) => workflow.graphId === completionToast.graphId)?.name
+              }
               onClose={() => setCompletionToast(null)}
             />
           ) : null}

@@ -118,6 +118,51 @@ describe('workflow store', () => {
     });
   });
 
+  it('renameIfCurrent updates only when the stored name still equals the expected name', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      await store.create({ workspaceId, graphId: 'g', name: '占位名' });
+
+      const hit = await store.renameIfCurrent(workspaceId, 'g', '占位名', 'AI 名');
+      expect(hit).toBe(true);
+      expect((await store.get(workspaceId, 'g'))?.name).toBe('AI 名');
+    });
+  });
+
+  it('renameIfCurrent is a no-op (0 rows, false) when the name was already changed', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      await store.create({ workspaceId, graphId: 'g', name: '用户手改名' });
+
+      const hit = await store.renameIfCurrent(workspaceId, 'g', '占位名', 'AI 名');
+      expect(hit).toBe(false);
+      // The operator's manual rename must survive a late naming write.
+      expect((await store.get(workspaceId, 'g'))?.name).toBe('用户手改名');
+    });
+  });
+
+  it('renameIfCurrent does not change updated_at', async () => {
+    await withDb(async (db) => {
+      const store = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      await store.create({ workspaceId, graphId: 'g', name: '占位名' });
+      await store.touch(workspaceId, 'g');
+      const before = await store.get(workspaceId, 'g');
+      expect(before).not.toBeNull();
+
+      // Enough of a gap that a naive `set({ name, updatedAt: now() })` would visibly move it.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const hit = await store.renameIfCurrent(workspaceId, 'g', '占位名', 'AI 名');
+      expect(hit).toBe(true);
+
+      const after = await store.get(workspaceId, 'g');
+      expect(after?.name).toBe('AI 名');
+      expect(after?.updatedAt.getTime()).toBe(before?.updatedAt.getTime());
+    });
+  });
+
   it('removes the workflow together with its draft and undo rows', async () => {
     // A leftover draft would resurrect the workflow on the next fallback-to-latest, and a
     // leftover undo row would be restored into a draft that no longer exists.

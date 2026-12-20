@@ -42,7 +42,11 @@ function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement
   return match;
 }
 
-async function mount(onRename = vi.fn(), onDelete = vi.fn()) {
+async function mount(
+  onRename = vi.fn(),
+  onDelete = vi.fn(),
+  workflows: WorkflowSummary[] = [workflow('g1', '工作流一'), workflow('g2', '工作流二')],
+) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -50,7 +54,7 @@ async function mount(onRename = vi.fn(), onDelete = vi.fn()) {
   await act(async () => {
     root.render(
       <WorkflowMenu
-        workflows={[workflow('g1', '工作流一'), workflow('g2', '工作流二')]}
+        workflows={workflows}
         activeGraphId="g1"
         onSelect={() => undefined}
         onCreate={() => undefined}
@@ -130,6 +134,19 @@ describe('WorkflowMenu rename uses inline editing, not prompt()', () => {
       input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
     expect(onRename).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkflowMenu shows the full name on hover (Issue #41 scene 12)', () => {
+  it('puts the untruncated workflow name in the name span title', async () => {
+    const longName = '这是一个被手动改成非常非常长的正式工作流名称用于悬停查看全称';
+    const { container } = await mount(vi.fn(), vi.fn(), [workflow('g1', longName)]);
+    const span = Array.from(container.querySelectorAll('span')).find(
+      (candidate) => candidate.textContent === longName,
+    );
+    expect(span).toBeDefined();
+    expect(span?.getAttribute('title')).toBe(longName);
+    expect(span?.className).toContain('truncate');
   });
 });
 
