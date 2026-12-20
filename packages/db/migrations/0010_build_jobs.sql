@@ -10,8 +10,10 @@
 -- `build_events` is deliberately its own table rather than reusing `canvas_events`, so a
 -- build job's phase-level stream never mixes with a live run's node-level events.
 --
--- `IF NOT EXISTS` + `--> statement-breakpoint` matches the hand-written style of 0009 (no
--- transaction; drizzle-orm/postgres compatible) and keeps the migration idempotent.
+-- `IF NOT EXISTS` + the statement-breakpoint marker (arrow + the phrase, not spelled out
+-- here so drizzle's splitter cannot mistake this comment for a separator) matches the
+-- hand-written style of 0009 (no transaction; drizzle-orm/postgres compatible) and keeps the
+-- migration idempotent.
 CREATE TABLE IF NOT EXISTS "build_jobs" (
 	"creation_id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
