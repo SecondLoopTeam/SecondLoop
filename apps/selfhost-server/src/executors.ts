@@ -9,6 +9,11 @@ import type {
   ArtifactEnvelope,
   ArtifactNode,
   BlackboardSnapshotV2,
+  EnvKind,
+  EnvironmentRefCandidate,
+  EnvironmentResolutionSource,
+  EnvironmentStepConfig,
+  EnvironmentStorePort,
   InterpolateResolver,
   InterpolateWarning,
   MediaKind,
@@ -27,6 +32,7 @@ import {
   collectInterpolationReferences,
   interpolate,
   normalizeBlackboard,
+  resolveEnvironmentRef,
   runBuiltinTransform,
   scrubKnownSecrets,
   scrubPatterns,
@@ -120,6 +126,401 @@ function secretVaultOf(deps: Dependencies): SecretVaultPort | undefined {
   return (deps as { secretVault?: SecretVaultPort }).secretVault;
 }
 
+/** Access the optional global environment store (Issue #47 WP1). Absent until wired. */
+function environmentStoreOf(deps: Dependencies): EnvironmentStorePort | undefined {
+  return (deps as { environment?: EnvironmentStorePort }).environment;
+}
+
+/** Source/kind of each resolved environment key, for operator-facing annotations (no values). */
+export interface StepEnvironmentSources {
+  [key: string]: { source: EnvironmentResolutionSource; kind: EnvKind };
+}
+
+/** The one resolution result the executor produces per step (Issue #47 §3). */
+export interface StepEnvironmentResolution {
+  /** Winning plain variables, keyed by their original names. */
+  plain: Record<string, string>;
+  /** Explicitly referenced / bound secrets only; keyed by their original names. */
+  secrets: Record<string, string>;
+  /** Layer + kind for every key seen at any layer, including unauthorised secrets. */
+  sources: StepEnvironmentSources;
+}
+
+/** Parse `config.envBindings` into the core step layer shape, ignoring malformed entries. */
+function parseStepEnvBindings(
+  config: Record<string, unknown> | undefined,
+): Record<string, EnvironmentRefCandidate> {
+  const raw = config?.['envBindings'];
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const out: Record<string, EnvironmentRefCandidate> = {};
+  for (const [key, candidate] of Object.entries(raw as Record<string, unknown>)) {
+    if (key === '' || typeof candidate !== 'object' || candidate === null) continue;
+    const kind = (candidate as { kind?: unknown }).kind;
+    const ref = (candidate as { ref?: unknown }).ref;
+    if ((kind === 'plain' || kind === 'secret') && typeof ref === 'string') {
+      out[key] = { kind, ref };
+    }
+  }
+  return out;
+}
+
+/** Project the workflow's shared parameters (#33 blackboard) onto the middle layer. */
+function workflowEnvCandidates(
+  normalized: BlackboardSnapshotV2,
+): Record<string, EnvironmentRefCandidate> {
+  const secretKeys = secretParamKeys(normalized);
+  const out: Record<string, EnvironmentRefCandidate> = {};
+  for (const key of Object.keys(normalized.entries)) {
+    out[key] = { kind: 'plain', ref: key };
+  }
+  for (const key of secretKeys) {
+    out[key] = {
+      kind: 'secret',
+      ref: normalized.secretRefs[key]?.vaultId ?? key,
+    };
+  }
+  return out;
+}
+
+/**
+ * Collect the keys explicitly referenced via `{{env:KEY}}` in a piece of text.
+ *
+ * Mirrors core's `collectInterpolationReferences` token scanner (including the `\{{` escape)
+ * so an escaped token never authorises a secret decryption.
+ */
+export function collectEnvReferences(text: string | null | undefined): Set<string> {
+  const keys = new Set<string>();
+  if (text === undefined || text === null || text === '') return keys;
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === '\\' && text.startsWith('{{', index + 1)) {
+      index += 3;
+      continue;
+    }
+    if (text[index] === '{' && text[index + 1] === '{') {
+      const close = text.indexOf('}}', index + 2);
+      if (close !== -1) {
+        const inner = text.slice(index + 2, close).trim();
+        if (inner.startsWith('env:')) {
+          const key = inner.slice('env:'.length).trim();
+          if (key !== '') keys.add(key);
+          index = close + 2;
+          continue;
+        }
+      }
+    }
+    index += 1;
+  }
+  return keys;
+}
+
+function collectEnvReferencesFromTexts(
+  texts: readonly (string | null | undefined)[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (const text of texts) {
+    for (const key of collectEnvReferences(text)) keys.add(key);
+  }
+  return keys;
+}
+
+/**
+ * Replace `{{env:KEY}}` tokens with resolved values in a single non-recursive pass.
+ * Escaped `\{{env:…}}` tokens and unknown keys are left untouched. Used by the fast tier's
+ * prompt/config interpolation and the sandbox's config block.
+ */
+export function replaceEnvTokens(text: string, values: ReadonlyMap<string, string>): string {
+  if (text === '' || !text.includes('{{')) return text;
+  let out = '';
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] === '\\' && text.startsWith('{{', index + 1)) {
+      out += '{{';
+      index += 3;
+      continue;
+    }
+    if (text[index] === '{' && text[index + 1] === '{') {
+      const close = text.indexOf('}}', index + 2);
+      if (close !== -1) {
+        const inner = text.slice(index + 2, close).trim();
+        if (inner.startsWith('env:')) {
+          const key = inner.slice('env:'.length).trim();
+          if (key !== '' && values.has(key)) {
+            out += values.get(key) ?? '';
+            index = close + 2;
+            continue;
+          }
+        }
+      }
+    }
+    out += text[index] ?? '';
+    index += 1;
+  }
+  return out;
+}
+
+function plainEntryValue(entry: unknown): string | undefined {
+  if (entry === undefined) return undefined;
+  return renderValue(entry);
+}
+
+/**
+ * The single environment-resolution point for one step (Issue #47 §3).
+ *
+ * Merges `step envBindings > workflow shared parameters (#33) > global environment variables`
+ * through the core `resolveEnvironmentRef` rule. Plain values are always resolved (2A open);
+ * a secret is decrypted only when the step's trusted texts explicitly reference `{{env:KEY}}`
+ * or `config.envBindings` pins it. Every decrypted secret is registered in the run registry
+ * so the downstream scrub boundaries redact it everywhere.
+ */
+async function resolveStepEnvironment(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+  params: {
+    normalized: BlackboardSnapshotV2;
+    trustedTexts: readonly (string | null | undefined)[];
+  },
+): Promise<StepEnvironmentResolution> {
+  const step = context.planned.node;
+  const stepBindings: Record<string, EnvironmentRefCandidate> = {
+    ...parseStepEnvBindings(step.config),
+    ...parseStepEnvBindings(context.planned.effectiveConfig),
+  };
+  const stepConfig: EnvironmentStepConfig = { envBindings: stepBindings };
+  const workflowParams = workflowEnvCandidates(params.normalized);
+  const store = environmentStoreOf(deps);
+
+  const globalMeta: Record<string, EnvironmentRefCandidate> = {};
+  const globalPlainFallback = new Map<string, string>();
+  if (store !== undefined) {
+    const metas =
+      typeof store.list === 'function' ? await store.list().catch(() => []) : [];
+    for (const meta of Array.isArray(metas) ? metas : []) {
+      if (typeof meta?.key !== 'string' || meta.key === '') continue;
+      // A pending / unfilled placeholder has no usable value: keep it out of the candidate
+      // map so it is never injected and a referenced secret is not decrypted.
+      if (meta.filled === false) continue;
+      const kind: EnvKind = meta.kind === 'secret' ? 'secret' : 'plain';
+      globalMeta[meta.key] = { kind, ref: meta.key };
+      if (kind === 'plain' && typeof meta.plainValue === 'string') {
+        globalPlainFallback.set(meta.key, meta.plainValue);
+      }
+    }
+  }
+
+  const referencedKeys = collectEnvReferencesFromTexts(params.trustedTexts);
+  const keys = new Set<string>([
+    ...Object.keys(globalMeta),
+    ...Object.keys(workflowParams),
+    ...Object.keys(stepBindings),
+    ...referencedKeys,
+  ]);
+
+  const resolutions: Array<{
+    key: string;
+    source: EnvironmentResolutionSource;
+    kind: EnvKind;
+    ref: string;
+    authorized: boolean;
+  }> = [];
+  for (const key of [...keys].sort()) {
+    const resolved = resolveEnvironmentRef({ key, stepConfig, workflowParams, globalMeta });
+    if (resolved === null) continue;
+    const authorized =
+      referencedKeys.has(key) || Object.prototype.hasOwnProperty.call(stepBindings, key);
+    resolutions.push({ key, ...resolved, authorized });
+  }
+
+  // One batch call for every value that may be needed: all plain values plus only the
+  // secrets the step explicitly referenced or bound. Unreferenced secrets never enter
+  // `requested`, so the store is never asked to decrypt them. A `step` binding also requests
+  // its `ref` so the store can tell us the authoritative kind of the target variable.
+  const requested = new Set<string>();
+  for (const item of resolutions) {
+    if (item.source === 'workflow') continue;
+    if (item.kind === 'secret' && !item.authorized) continue;
+    requested.add(item.key);
+    if (item.source === 'step' && item.ref !== '' && item.ref !== item.key) {
+      requested.add(item.ref);
+    }
+  }
+  // `resolveForRun` is the authoritative source of truth for a variable's kind and value.
+  // Keeping `{ kind, value }` (not just the value) is what lets us refuse to let a `step`
+  // binding downgrade a stored secret into the plain channel below (P0-1).
+  const resolvedValues = new Map<string, { kind: EnvKind; value: string }>();
+  if (store !== undefined && requested.size > 0 && typeof store.resolveForRun === 'function') {
+    const rows = await store
+      .resolveForRun([...requested], {
+        runId: context.runId,
+        workspaceId: deps.config.workspaceId ?? '',
+        actorId: deps.config.actorId,
+        stepNodeId: step.id,
+      })
+      .catch(() => []);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (typeof row?.key === 'string' && typeof row.value === 'string') {
+        resolvedValues.set(row.key, {
+          kind: row.kind === 'secret' ? 'secret' : 'plain',
+          value: row.value,
+        });
+      }
+    }
+  }
+
+  // The current workflow's own secret pointers. A `step` binding may name one of these
+  // vaultIds (never an arbitrary one from another workflow) — that is the only non-global
+  // secret a step binding is allowed to dereference.
+  const workflowSecretVaultIds = new Set<string>();
+  for (const secretRef of Object.values(params.normalized.secretRefs)) {
+    if (typeof secretRef?.vaultId === 'string' && secretRef.vaultId !== '') {
+      workflowSecretVaultIds.add(secretRef.vaultId);
+    }
+  }
+
+  const vault = secretVaultOf(deps);
+  const plain: Record<string, string> = {};
+  const secrets: Record<string, string> = {};
+  const sources: StepEnvironmentSources = {};
+
+  const resolvedLookup = (name: string): string | undefined => resolvedValues.get(name)?.value;
+  /**
+   * A plain-channel read that refuses anything the store reports as a secret. The raw
+   * `resolvedLookup` returns a decrypted secret for the same key, so the plain branch must
+   * never use it (R2-P0-1): only an entry whose authoritative kind is `plain` may flow into
+   * `plain`, `env.json`, `SECONDLOOP_ENV_*` or a prompt.
+   */
+  const plainLookup = (name: string): string | undefined => {
+    const entry = resolvedValues.get(name);
+    return entry !== undefined && entry.kind === 'plain' ? entry.value : undefined;
+  };
+
+  for (const item of resolutions) {
+    const { key, source, kind, ref, authorized } = item;
+    // An unreferenced/unbound secret is not "resolved" at all: leave it out of the source
+    // map too, so its very key name never shows up in a prompt, event or annotation.
+    if (kind === 'secret' && !authorized) continue;
+
+    // Determine the authoritative kind. A stored secret must never be downgraded to plain by
+    // a step's declared `kind` (P0-1); the store's kind wins.
+    let effectiveKind: EnvKind = kind;
+    let stepSecretVaultId: string | undefined;
+    if (source === 'step') {
+      if (ref !== '' && workflowSecretVaultIds.has(ref)) {
+        // A step binding that points at a vaultId only ever resolves through the workflow's
+        // own declared secrets, never an arbitrary cross-workflow `vault.get(ref)`.
+        effectiveKind = 'secret';
+        stepSecretVaultId = ref;
+      } else if (resolvedValues.has(ref)) {
+        effectiveKind = resolvedValues.get(ref)?.kind ?? kind;
+      } else if (resolvedValues.has(key)) {
+        effectiveKind = resolvedValues.get(key)?.kind ?? kind;
+      }
+      // A binding that explicitly declares `secret` is never treated as plain, even if the
+      // store only has a plain value for it (over-classification is safe, downgrade is not).
+      if (kind === 'secret') effectiveKind = 'secret';
+    } else if (source === 'global') {
+      effectiveKind = resolvedValues.get(key)?.kind ?? kind;
+    }
+    sources[key] = { source, kind: effectiveKind };
+
+    if (effectiveKind === 'plain') {
+      let value: string | undefined;
+      if (source === 'workflow') {
+        value = plainEntryValue(params.normalized.entries[key]);
+      } else if (source === 'step') {
+        // A step binding pins the variable at the highest layer. Prefer the bound `ref` — the
+        // same key `effectiveKind` and the secret branch read — and only ever take values the
+        // store reports as plain, so a `ref` to a plain variable can never fall back to a
+        // same-named secret `key` (R2-P0-1).
+        value =
+          plainLookup(ref) ??
+          globalPlainFallback.get(ref) ??
+          plainLookup(key) ??
+          globalPlainFallback.get(key);
+        if (
+          value === undefined &&
+          ref !== '' &&
+          Object.prototype.hasOwnProperty.call(params.normalized.entries, ref)
+        ) {
+          value = plainEntryValue(params.normalized.entries[ref]);
+        }
+      } else {
+        value = plainLookup(key) ?? globalPlainFallback.get(key);
+        if (value === undefined && ref !== key) value = plainLookup(ref);
+      }
+      if (value !== undefined) plain[key] = value;
+      continue;
+    }
+
+    // Secret channel: always register for scrubbing and keep the value out of `plain`,
+    // `env.json`, the `SECONDLOOP_ENV_*` manifest and any LLM prompt.
+    let value: string | undefined;
+    if (source === 'workflow') {
+      const secretRef = params.normalized.secretRefs[key];
+      if (secretRef !== undefined && secretRef.filled !== false && vault !== undefined) {
+        const decrypted = await vault
+          .get(deps.config.workspaceId ?? '', secretRef.vaultId ?? ref)
+          .catch(() => null);
+        if (decrypted !== null) value = decrypted;
+      }
+    } else if (source === 'step') {
+      if (stepSecretVaultId !== undefined) {
+        if (vault !== undefined) {
+          const decrypted = await vault
+            .get(deps.config.workspaceId ?? '', stepSecretVaultId)
+            .catch(() => null);
+          if (decrypted !== null) value = decrypted;
+        }
+      } else {
+        value = resolvedLookup(ref) ?? resolvedLookup(key);
+      }
+    } else {
+      value = resolvedLookup(key) ?? (ref !== key ? resolvedLookup(ref) : undefined);
+    }
+    if (value === undefined || value === '') continue;
+    secrets[key] = value;
+    registerRunSecret(context.runId, value);
+  }
+
+  return { plain, secrets, sources };
+}
+
+/** Add the non-sensitive "available plain environment variables" block for a light prompt. */
+function buildEnvironmentSection(resolution: StepEnvironmentResolution): string[] {
+  const keys = Object.keys(resolution.plain).sort();
+  if (keys.length === 0) return [];
+  const lines = ['可用普通环境变量：'];
+  for (const key of keys) {
+    const source = resolution.sources[key]?.source ?? 'global';
+    const label =
+      source === 'step'
+        ? '步骤显式绑定'
+        : source === 'workflow'
+          ? '本工作流共享参数'
+          : '全局环境变量';
+    lines.push(`- ${key}: ${resolution.plain[key] ?? ''}（来源：${label}）`);
+  }
+  return lines;
+}
+
+/** Annotate the resolved layers on the run event stream without ever including a value. */
+async function emitEnvironmentSources(
+  context: NodeExecutionContext,
+  resolution: StepEnvironmentResolution,
+): Promise<void> {
+  const keys = Object.keys(resolution.sources).sort();
+  if (keys.length === 0) return;
+  const summary = keys
+    .map((key) => `${key}（${resolution.sources[key]?.source ?? 'global'}/${resolution.sources[key]?.kind ?? 'plain'}）`)
+    .join('、');
+  await context.emit('tool_update', {
+    toolName: 'environment',
+    status: 'ok',
+    message: `环境变量解析：${summary}`,
+    envSources: resolution.sources,
+  });
+}
+
 /** Render one blackboard/param value as prompt text (strings stay raw, everything else JSON). */
 function renderValue(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value);
@@ -144,6 +545,80 @@ function describeAsset(asset: SharedAssetMeta): string {
   if (asset.purpose !== undefined) meta.push(`用途：${asset.purpose}`);
   const suffix = meta.length > 0 ? `（${meta.join('，')}）` : '';
   return `${asset.name}${suffix}`;
+}
+
+/**
+ * Interpolate a fast-step template in a SINGLE pass (R2-P2-1).
+ *
+ * Recognises `{{env:KEY}}`, `{{param:key}}`, `{{asset:name}}` and the `\{{` escape in one
+ * scan of the ORIGINAL text; the value substituted for a token is never rescanned. That
+ * closes both directions of double expansion at once — a shared parameter containing
+ * `{{env:BOUND_SECRET}}` and a plain environment variable containing `{{param:SHARED_SECRET}}`
+ * now stay literal instead of being expanded into a second value. A missing/empty
+ * param/asset leaves the token literal and records a warning, matching `interpolate`.
+ */
+function interpolateFastTemplate(
+  text: string,
+  envValues: ReadonlyMap<string, string>,
+  params: ReadonlyMap<string, string>,
+  assetByName: ReadonlyMap<string, SharedAssetMeta>,
+  warnings: InterpolateWarning[],
+): string {
+  if (text === '') return text;
+  let out = '';
+  let index = 0;
+  while (index < text.length) {
+    // `\{{` escapes the brace pair so a literal `{{` survives and is not resolved.
+    if (text[index] === '\\' && text.startsWith('{{', index + 1)) {
+      out += '{{';
+      index += 3;
+      continue;
+    }
+    if (text[index] === '{' && text[index + 1] === '{') {
+      const close = text.indexOf('}}', index + 2);
+      if (close !== -1) {
+        const inner = text.slice(index + 2, close).trim();
+        const token = text.slice(index, close + 2);
+        if (inner.startsWith('env:')) {
+          const key = inner.slice('env:'.length).trim();
+          if (key !== '' && envValues.has(key)) {
+            out += envValues.get(key) ?? '';
+            index = close + 2;
+            continue;
+          }
+        } else if (inner.startsWith('param:')) {
+          const key = inner.slice('param:'.length).trim();
+          if (key !== '') {
+            const value = params.get(key);
+            if (value === undefined) {
+              warnings.push({ kind: 'param', key, reason: 'missing', token });
+            } else if (value === '') {
+              warnings.push({ kind: 'param', key, reason: 'empty', token });
+            } else {
+              out += value;
+              index = close + 2;
+              continue;
+            }
+          }
+        } else if (inner.startsWith('asset:')) {
+          const name = inner.slice('asset:'.length).trim();
+          if (name !== '') {
+            const asset = assetByName.get(name);
+            if (asset === undefined) {
+              warnings.push({ kind: 'asset', key: name, reason: 'missing', token });
+            } else {
+              out += describeAsset(asset);
+              index = close + 2;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    out += text[index] ?? '';
+    index += 1;
+  }
+  return out;
 }
 
 /**
@@ -305,13 +780,6 @@ async function buildMessages(
   // (`Shared parameters:`); a separate `Blackboard:` block duplicated every value (P2-6).
   lines.push(...(await buildSharedSections(deps, normalized)));
 
-  if (context.planned.upstreamArtifacts.length > 0) {
-    lines.push('Upstream artifacts:');
-    for (const artifact of context.planned.upstreamArtifacts) {
-      lines.push(`- ${artifact.nodeId} (${artifact.type}): ${artifact.summary}`);
-    }
-  }
-
   // Resolve every string that may carry a reference once, then interpolate each text so a
   // secret is decrypted at most once and the known-secret registry can scrub all output.
   const configEntries = Object.entries(context.planned.effectiveConfig).filter(
@@ -322,24 +790,37 @@ async function buildMessages(
   const configStrings = configEntries
     .map(([, value]) => (typeof value === 'string' ? value : ''))
     .filter((value) => value !== '');
-  const { values, knownSecrets, warnings } = await resolveExplicitParams(deps, context, normalized, [
+  const environment = await resolveStepEnvironment(deps, context, {
+    normalized,
+    trustedTexts: [promptText, ...configStrings, skillBody ?? ''],
+  });
+  await emitEnvironmentSources(context, environment);
+  lines.push(...buildEnvironmentSection(environment));
+
+  if (context.planned.upstreamArtifacts.length > 0) {
+    lines.push('Upstream artifacts:');
+    for (const artifact of context.planned.upstreamArtifacts) {
+      lines.push(`- ${artifact.nodeId} (${artifact.type}): ${artifact.summary}`);
+    }
+  }
+
+  const authored = await resolveExplicitParams(deps, context, normalized, [
     promptText,
     ...configStrings,
   ]);
+  const { values, warnings } = authored;
+  const knownSecrets = [...authored.knownSecrets, ...Object.values(environment.secrets)];
+  const envValues = new Map<string, string>([
+    ...Object.entries(environment.plain),
+    ...Object.entries(environment.secrets),
+  ]);
 
   const assetByName = new Map(normalized.assets.map((asset) => [asset.name, asset]));
-  const resolver: InterpolateResolver = {
-    resolveParam: (key) => values.get(key),
-    resolveAsset: (name) => {
-      const asset = assetByName.get(name);
-      return asset === undefined ? undefined : describeAsset(asset);
-    },
-  };
   const interpolateOne = (text: string): string => {
     if (text === '') return text;
-    const result = interpolate(text, resolver);
-    warnings.push(...result.warnings);
-    return result.text;
+    // One scan over the original text (R2-P2-1): the substituted value is never rescanned,
+    // so neither an `env -> param` nor a `param -> env` second expansion can occur.
+    return interpolateFastTemplate(text, envValues, values, assetByName, warnings);
   };
 
   for (const [key, value] of configEntries) {
@@ -534,6 +1015,13 @@ export async function executeBuiltinTransform(
         typeof input.value === 'string' ? input.value : JSON.stringify(input.value),
       )
       .filter((value) => value !== '');
+    const environment = await resolveStepEnvironment(deps, context, {
+      normalized,
+      // Only the step's own config/transformConfig may authorise decrypting a sensitive key,
+      // never an untrusted upstream artifact body (Issue #33 P1-4).
+      trustedTexts: configStrings,
+    });
+    await emitEnvironmentSources(context, environment);
     const resolved = await resolveExplicitParams(
       deps,
       context,
@@ -543,7 +1031,16 @@ export async function executeBuiltinTransform(
       configStrings,
     );
     const { values, warnings } = resolved;
-    knownSecrets = resolved.knownSecrets;
+    knownSecrets = [...resolved.knownSecrets, ...Object.values(environment.secrets)];
+    const envValues = new Map<string, string>([
+      ...Object.entries(environment.plain),
+      ...Object.entries(environment.secrets),
+    ]);
+    const resolvedConfig: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(config)) {
+      resolvedConfig[key] =
+        typeof value === 'string' ? replaceEnvTokens(value, envValues) : value;
+    }
     const assetByName = new Map(normalized.assets.map((asset) => [asset.name, asset]));
     const resolver: InterpolateResolver = {
       resolveParam: (key) => values.get(key),
@@ -554,7 +1051,7 @@ export async function executeBuiltinTransform(
     };
 
     const result = runBuiltinTransform(spec.transformOp, inputs, {
-      config,
+      config: resolvedConfig,
       blackboard: normalized.entries,
       sharedBlackboard: normalized,
       resolver,
@@ -672,9 +1169,6 @@ export async function startSandboxStep(
       : await deps.credentialResolver.resolve('agent').catch(() => null);
   const supportsVision = agentCredential?.supportsVision ?? 'unknown';
 
-  // Resolve the browser capability first; there is no browser-specific step ceiling any
-  // more (Issue #23 WP1, Issue #30).
-  const browserMcp = await maybeIssueBrowserMcp(deps, context, supportsVision);
   const budget = budgetFor(context);
 
   const llmProxyToken = await deps.llmGateway.issueSandboxProxyToken({
@@ -695,15 +1189,40 @@ export async function startSandboxStep(
   // the prompt text or `blackboard.json`; only referenced keys are decrypted.
   const normalizedBlackboard = normalizeBlackboard(context.blackboard);
   const scanBody = await resolveSkillBody(deps, step).catch(() => null);
-  const secretParams = await resolveExplicitSecretDelivery(deps, normalizedBlackboard, [
+  const trustedTexts = [
     JSON.stringify(context.planned.effectiveConfig),
     variant?.skillMarkdown ?? '',
     scanBody ?? '',
-  ]);
-  // Issue #33 WP5: register each plaintext delivered through the controlled channel so any
-  // event/result the container reports that echoes it is scrubbed at the write boundary. The
-  // plaintext is delivered to the container, not written into the prompt or `blackboard.json`.
+  ];
+  // Issue #47 §3: the single resolution point. Plain variables are open (2A); secrets are
+  // decrypted only when explicitly referenced by `{{env:KEY}}` or bound via `envBindings`.
+  const environment = await resolveStepEnvironment(deps, context, {
+    normalized: normalizedBlackboard,
+    trustedTexts,
+  });
+  await emitEnvironmentSources(context, environment);
+  const paramSecretParams = await resolveExplicitSecretDelivery(
+    deps,
+    normalizedBlackboard,
+    trustedTexts,
+  );
+  const secretParams: Record<string, string> = {
+    ...paramSecretParams,
+    ...environment.secrets,
+  };
+  // Issue #33 WP5 / Issue #47: register each plaintext delivered through the controlled channel
+  // so every write/read boundary scrubs it. The plaintext is delivered to the container, never
+  // written into the prompt or `blackboard.json`.
   for (const value of Object.values(secretParams)) registerRunSecret(context.runId, value);
+
+  // Resolve the browser capability after environment resolution so a browser step's MCP
+  // context carries the same plain variable manifest (Issue #47 2A).
+  const browserMcp = await maybeIssueBrowserMcp(
+    deps,
+    context,
+    supportsVision,
+    environment.plain,
+  );
 
   // Claim the active-job row before the container can issue its first model/browser call
   // (Issue #30 rework P1-4): the gateways check `isJobActive` unconditionally, so waiting
@@ -759,6 +1278,7 @@ export async function startSandboxStep(
       : { revisionInstructions: context.revisionInstructions }),
     ...(browserMcp === undefined ? {} : browserMcp),
     ...(Object.keys(secretParams).length === 0 ? {} : { secretParams }),
+    ...(Object.keys(environment.plain).length === 0 ? {} : { plainEnv: environment.plain }),
   };
 
   const dispatched = await deps.sandbox
@@ -840,6 +1360,7 @@ async function maybeIssueBrowserMcp(
   deps: Dependencies,
   context: NodeExecutionContext,
   supportsVision: 'true' | 'false' | 'unknown',
+  plainEnv: Readonly<Record<string, string>> = {},
 ): Promise<{ browserMcpUrl: string; browserMcpToken: string } | undefined> {
   const gateway = deps.browserGateway;
   if (gateway === undefined) return undefined;
@@ -885,6 +1406,8 @@ async function maybeIssueBrowserMcp(
     // Issue #26: the gateway gates SoM annotation / coordinate click on this per-step value.
     supportsVision,
     ttlSec: browserMcpTokenTtlSec(),
+    // Issue #47 2A: the Browser Agent sees the same resolved plain variable list as the step.
+    ...(Object.keys(plainEnv).length === 0 ? {} : { plainEnv }),
   });
   return {
     browserMcpUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/browser/mcp`,

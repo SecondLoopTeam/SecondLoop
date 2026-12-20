@@ -136,6 +136,33 @@ export {
 } from './credentials.js';
 
 export {
+  createSelfhostAuditStore,
+  type SelfhostAuditStore,
+  type SelfhostAuditStoreOptions,
+} from './audit-store.js';
+
+export {
+  createSelfhostEnvironmentStore,
+  EnvironmentVersionConflictError,
+  EnvironmentNotFoundError,
+  EnvironmentValidationError,
+  collectEnvironmentReferenceKeys,
+  collectAccountReferenceKeys,
+  findWorkflowsReferencingEnvironment,
+  findWorkflowsReferencingAccount,
+  type SelfhostEnvironmentStore,
+  type SelfhostEnvironmentStoreOptions,
+} from './environment-store.js';
+
+export {
+  createSelfhostBrowserAccountStore,
+  BrowserAccountNotFoundError,
+  BrowserAccountValidationError,
+  type SelfhostBrowserAccountStore,
+  type SelfhostBrowserAccountStoreOptions,
+} from './browser-account-store.js';
+
+export {
   APPROVAL_SUBMITTED_EVENT,
   RUN_REQUESTED_EVENT,
   RUN_ABORTED_EVENT,

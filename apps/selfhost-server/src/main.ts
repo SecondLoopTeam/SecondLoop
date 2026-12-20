@@ -72,7 +72,7 @@ async function main(): Promise<void> {
       origin: (origin) => origin ?? 'http://127.0.0.1:5173',
       credentials: true,
       allowHeaders: ['authorization', 'content-type'],
-      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     }),
   );
 

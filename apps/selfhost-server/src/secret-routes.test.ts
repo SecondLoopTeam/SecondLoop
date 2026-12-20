@@ -80,7 +80,11 @@ function blackboardWith(refs: Record<string, SecretRef>): BlackboardSnapshot {
   return { version: 1, contentHash: '', entries: {}, assetUris: {}, secretRefs: refs };
 }
 
-function harness(options?: { authenticated?: boolean; blackboard?: BlackboardSnapshot }) {
+function harness(options?: {
+  authenticated?: boolean;
+  blackboard?: BlackboardSnapshot;
+  identity?: { actorId: string; workspaceId: string; role: string };
+}) {
   const { vault, store } = createMemoryVault();
   const deps = {
     config: { workspaceId: 'ws-1' },
@@ -88,7 +92,7 @@ function harness(options?: { authenticated?: boolean; blackboard?: BlackboardSna
       verifyRequest: async () =>
         options?.authenticated === false
           ? null
-          : { actorId: 'operator', workspaceId: 'ws-1', role: 'operator' },
+          : (options?.identity ?? { actorId: 'operator', workspaceId: 'ws-1', role: 'operator' }),
     },
     workflows: { latest: async () => ({ graphId: 'g1' }) },
     workbench: {
@@ -210,6 +214,26 @@ describe('POST /workbench/secrets/reveal', () => {
     const { app } = harness({ authenticated: false });
     const response = await app.request(revealRequest({ graphId: 'g1', key: 'apiKey' }, false));
     expect(response.status).toBe(401);
+  });
+
+  it('rejects a caller from another workspace (R2-P1-1)', async () => {
+    const { app } = harness({
+      identity: { actorId: 'operator', workspaceId: 'ws-other', role: 'operator' },
+    });
+    const response = await app.request(revealRequest({ graphId: 'g1', key: 'apiKey' }));
+    expect(response.status).toBe(403);
+  });
+
+  it('refuses to reveal an env.* pointer through the shared-secret surface (R2-P1-1)', async () => {
+    const { app, vault } = harness({
+      blackboard: blackboardWith({
+        envKey: { vaultId: 'env.abc123', version: 1, filled: true },
+      }),
+    });
+    await vault.put({ workspaceId: 'ws-1', vaultId: 'env.abc123', value: 'env-secret-value' });
+    const response = await app.request(revealRequest({ graphId: 'g1', key: 'envKey' }));
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({ code: 'forbidden_namespace' });
   });
 });
 

@@ -3,24 +3,31 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BrowserProfileSummary } from '@secondloop/core';
+import type {
+  BrowserAccountEnvironment,
+  BrowserAccountVerifyResult,
+  LocalAccessGrant,
+} from '@secondloop/core';
 
 const apiMocks = vi.hoisted(() => ({
-  startBrowserLoginSession: vi.fn(),
-  issueBrowserLiveViewTicket: vi.fn(),
+  listBrowserAccounts: vi.fn(),
+  createPendingBrowserAccount: vi.fn(),
+  updateBrowserAccountMetadata: vi.fn(),
+  verifyBrowserAccount: vi.fn(),
+  requestBrowserAccountLogin: vi.fn(),
+  deleteBrowserAccount: vi.fn(),
+  revokeBrowserAccount: vi.fn(),
   completeBrowserLogin: vi.fn(),
+  issueBrowserLiveViewTicket: vi.fn(),
   releaseBrowserSession: vi.fn(),
-  createBrowserProfile: vi.fn(),
-  updateBrowserProfile: vi.fn(),
-  deleteBrowserProfile: vi.fn(),
-  revokeBrowserProfile: vi.fn(),
   listLocalAccessGrants: vi.fn(),
   deleteLocalAccessGrant: vi.fn(),
 }));
 
 vi.mock('../api.js', () => ({ ...apiMocks }));
 
-import { BrowserProfilesTab, suggestAllowedDomains } from './BrowserProfilesTab.js';
+import { BrowserProfilesTab, domainFromTargetUrl, suggestAllowedDomains } from './BrowserProfilesTab.js';
+import { formatVerifiedAt } from './BrowserAccountCard.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -36,9 +43,11 @@ async function flush(times = 14): Promise<void> {
 
 beforeEach(() => {
   for (const mock of Object.values(apiMocks)) mock.mockReset();
+  apiMocks.listBrowserAccounts.mockResolvedValue({ accounts: [] });
   apiMocks.releaseBrowserSession.mockResolvedValue(undefined);
-  apiMocks.deleteBrowserProfile.mockResolvedValue(undefined);
-  apiMocks.revokeBrowserProfile.mockResolvedValue({ ok: true });
+  apiMocks.deleteBrowserAccount.mockResolvedValue(undefined);
+  apiMocks.revokeBrowserAccount.mockResolvedValue({ ok: true });
+  apiMocks.completeBrowserLogin.mockResolvedValue({ status: 'active', resumed: false });
   apiMocks.listLocalAccessGrants.mockResolvedValue({ grants: [] });
   apiMocks.deleteLocalAccessGrant.mockResolvedValue(undefined);
 });
@@ -54,24 +63,41 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-function profile(over: Partial<BrowserProfileSummary> = {}): BrowserProfileSummary {
+function account(over: Partial<BrowserAccountEnvironment> = {}): BrowserAccountEnvironment {
   return {
-    id: 'p1',
+    profileKey: 'account.1',
+    alias: '抖音主号',
+    description: '日常内容发布与数据采集',
     workspaceId: 'ws',
     ownerActorId: 'owner',
-    profileKey: 'xhs',
-    displayName: '小红书账号',
-    startUrl: 'https://www.xiaohongshu.com/',
-    allowedDomains: ['xiaohongshu.com'],
-    status: 'pending_login',
+    domainBindings: ['douyin.com'],
+    status: 'active',
+    lastVerifiedAt: new Date(Date.now() - 2.5 * 3600_000).toISOString(),
+    loginMethod: 'interactive_local',
+    legacyAuto: false,
     stateVersion: 1,
-    updatedAt: '2024-01-01T00:00:00Z',
+    referencedWorkflows: [],
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
     ...over,
   };
 }
 
+function ticket(over: { sessionId?: string; embedUrl?: string } = {}) {
+  return {
+    ticket: 't1',
+    sessionId: over.sessionId ?? 'sess-1',
+    embedUrl: over.embedUrl ?? '/api/browser/sessions/sess-1/live-view?ticket=t1',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    interactive: true,
+  };
+}
+
 function setValue(element: HTMLInputElement | HTMLTextAreaElement, value: string): void {
-  const proto = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const proto =
+    element instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   setter?.call(element, value);
   element.dispatchEvent(new Event('input', { bubbles: true }));
@@ -85,86 +111,284 @@ function buttonByText(container: HTMLElement, text: string): HTMLButtonElement {
   return match;
 }
 
-function session(over: { sessionId?: string; embedUrl?: string; expiresAt?: string } = {}) {
-  return {
-    sessionId: over.sessionId ?? 'sess-1',
-    embedUrl: over.embedUrl ?? '/api/browser/sessions/sess-1/live-view?ticket=t1',
-    // A settings-page login session omits `expiresAt` (Issue #30 removed the human-login
-    // timeout); only a legacy backend supplies it, and tests opt in explicitly.
-    ...(over.expiresAt === undefined ? {} : { expiresAt: over.expiresAt }),
-  };
+function cardByKey(container: HTMLElement, profileKey: string): HTMLElement {
+  const card = container.querySelector<HTMLElement>(
+    `[data-browser-profile="${profileKey}"]`,
+  );
+  if (card === null) throw new Error(`card not found: ${profileKey}`);
+  return card;
 }
 
-function countdownSeconds(container: HTMLElement): number | null {
-  const match = container.textContent?.match(/剩余 (\d{2}):(\d{2})/u);
-  if (match === null || match === undefined) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
+interface MountOptions {
+  accounts?: BrowserAccountEnvironment[];
+  focusProfileKey?: string;
+  listError?: unknown;
 }
 
-async function mount(focusProfileKey?: string, profiles: BrowserProfileSummary[] = [profile()]) {
+async function mount(options: MountOptions = {}) {
+  const { accounts = [], focusProfileKey, listError } = options;
+  if (listError !== undefined) apiMocks.listBrowserAccounts.mockRejectedValueOnce(listError);
+  else apiMocks.listBrowserAccounts.mockResolvedValue({ accounts });
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   mountedRoots.push(root);
   const onReload = vi.fn().mockResolvedValue(undefined);
-  const render = (nextProfiles: BrowserProfileSummary[], focus?: string) => {
+  const render = (focus?: string) => {
     root.render(
       <BrowserProfilesTab
-        profiles={nextProfiles}
+        profiles={[]}
         onReload={onReload}
         {...(focus === undefined ? {} : { focusProfileKey: focus })}
       />,
     );
   };
   await act(async () => {
-    render(profiles, focusProfileKey);
+    render(focusProfileKey);
   });
   await flush();
   return { container, root, onReload, render };
 }
 
-describe('suggestAllowedDomains', () => {
-  it('derives the bare main domain and its wildcard, stripping www', () => {
+describe('domain helpers', () => {
+  it('derives the bare main domain and wildcard from a URL', () => {
     expect(suggestAllowedDomains('https://www.douyin.com/')).toEqual(['douyin.com', '*.douyin.com']);
     expect(suggestAllowedDomains('https://github.com/login')).toEqual(['github.com', '*.github.com']);
     expect(suggestAllowedDomains('douyin.com')).toEqual(['douyin.com', '*.douyin.com']);
-  });
-
-  it('returns nothing for an empty or unusable URL', () => {
     expect(suggestAllowedDomains('')).toEqual([]);
     expect(suggestAllowedDomains('not a url')).toEqual([]);
   });
-});
 
-describe('new-account form domain prefill', () => {
-  it('prefills the allowlist from the login URL until the operator edits it', async () => {
-    const { container } = await mount(undefined, []);
-    const url = container.querySelector<HTMLInputElement>('input[placeholder="https://github.com/login"]')!;
-    const domains = container.querySelector<HTMLTextAreaElement>('textarea')!;
+  it('parses a target URL into its registrable domain', () => {
+    expect(domainFromTargetUrl('https://www.douyin.com/')).toBe('douyin.com');
+    expect(domainFromTargetUrl('xiaohongshu.com')).toBe('xiaohongshu.com');
+    expect(domainFromTargetUrl('feishu.cn/docs')).toBe('feishu.cn');
+    expect(domainFromTargetUrl('http://localhost:3000')).toBeNull();
+    expect(domainFromTargetUrl('')).toBeNull();
+  });
 
-    await act(async () => {
-      setValue(url, 'https://www.douyin.com/');
-    });
-    expect(domains.value).toBe('douyin.com\n*.douyin.com');
-
-    // The operator takes over the allowlist; a later URL change must not overwrite it.
-    await act(async () => {
-      setValue(domains, 'foo.com');
-    });
-    await act(async () => {
-      setValue(url, 'https://www.example.com/');
-    });
-    expect(domains.value).toBe('foo.com');
+  it('formats relative verification time', () => {
+    const now = Date.parse('2026-06-15T12:00:00Z');
+    expect(formatVerifiedAt(undefined, now)).toBe('尚未验证');
+    expect(formatVerifiedAt(new Date(now - 30_000).toISOString(), now)).toBe('刚刚验证');
+    expect(formatVerifiedAt(new Date(now - 5 * 60_000).toISOString(), now)).toBe('5 分钟前验证');
+    expect(formatVerifiedAt(new Date(now - 2 * 3600_000).toISOString(), now)).toBe('2 小时前验证');
+    expect(formatVerifiedAt(new Date(now - 3 * 24 * 3600_000).toISOString(), now)).toBe('3 天前验证');
   });
 });
 
-describe('pre-login Live View (prelogin mode)', () => {
-  it('hides 放弃等待 and keeps refresh / close / save', async () => {
-    apiMocks.startBrowserLoginSession.mockResolvedValue(session());
-    const { container } = await mount();
+describe('account groups and status badges', () => {
+  it('groups by registrable domain and shows metadata, status and references', async () => {
+    const { container } = await mount({
+      accounts: [
+        account({ profileKey: 'account.1', alias: '抖音主号', referencedWorkflows: [{ id: 'w1', name: '采集' }, { id: 'w2', name: '发布' }] }),
+        account({
+          profileKey: 'account.2',
+          alias: '抖音测试号',
+          description: '新脚本灰度验证专用',
+          domainBindings: ['www.douyin.com'],
+          status: 'expired',
+          referencedWorkflows: [{ id: 'w3', name: '灰度' }],
+        }),
+        account({
+          profileKey: 'account.3',
+          alias: '小红书品牌号',
+          description: '品牌笔记评论监控',
+          domainBindings: ['xiaohongshu.com'],
+          referencedWorkflows: [{ id: 'w4', name: '监控' }, { id: 'w5', name: '笔记' }, { id: 'w6', name: '评论' }],
+        }),
+        account({
+          profileKey: 'account.4',
+          alias: '飞书运营号',
+          description: '由建流 Agent 自动创建，完成后即可运行',
+          domainBindings: ['feishu.cn'],
+          status: 'pending_login',
+          lastVerifiedAt: undefined,
+          referencedWorkflows: [{ id: 'w7', name: '飞书流程' }],
+        }),
+        account({
+          profileKey: 'auto.weibo.com',
+          alias: 'weibo.com',
+          description: undefined,
+          domainBindings: ['weibo.com'],
+          legacyAuto: true,
+          status: 'active',
+        }),
+      ],
+    });
+
+    const groups = container.querySelectorAll<HTMLElement>('section[data-domain]');
+    expect(Array.from(groups).map((group) => group.dataset['domain'])).toEqual([
+      'douyin.com',
+      'xiaohongshu.com',
+      'feishu.cn',
+      'weibo.com',
+    ]);
+    expect(container.textContent).toContain('2 个账号 · 工作流需指定账号');
+    expect(container.textContent).toContain('1 个账号 · 待完成登录');
+    expect(container.textContent).toContain('1 个账号 · 自动沿用');
+    expect(container.textContent).toContain('网站登录态经加密保护且不支持手动编辑');
+
+    const douyin = groups[0]!;
+    expect(douyin.textContent).toContain('抖音主号');
+    expect(douyin.textContent).toContain('备注：日常内容发布与数据采集');
+    expect(douyin.textContent).toContain('有效');
+    expect(douyin.textContent).toContain('2 个工作流使用');
+    expect(douyin.textContent).toContain('绑定域：douyin.com');
+    expect(douyin.textContent).toContain('抖音测试号');
+    expect(douyin.textContent).toContain('已过期');
+    expect(douyin.textContent).toContain('1 个工作流使用');
+
+    const feishu = groups[2]!;
+    expect(feishu.textContent).toContain('待登录');
+    expect(feishu.textContent).toContain('尚未验证');
+    expect(feishu.textContent).toContain('1 个工作流等待');
+    expect(feishu.textContent).toContain('去登录');
+
+    const legacyCard = cardByKey(container, 'auto.weibo.com');
+    expect(legacyCard.textContent).toContain('自动登录（历史）');
+    expect(legacyCard.textContent).toContain('备注：未填写');
+  });
+
+  it('filters by status and searches alias or domain', async () => {
+    const { container } = await mount({
+      accounts: [
+        account({ profileKey: 'account.1', alias: '抖音主号' }),
+        account({ profileKey: 'account.2', alias: '小红书品牌号', domainBindings: ['xiaohongshu.com'], status: 'expired' }),
+        account({ profileKey: 'account.3', alias: '飞书运营号', domainBindings: ['feishu.cn'], status: 'pending_login' }),
+      ],
+    });
+    const tab = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')).find(
+        (button) => button.textContent?.trim() === label,
+      )!;
 
     await act(async () => {
-      buttonByText(container, '重新登录').click();
+      tab('待登录').click();
+    });
+    expect(container.textContent).toContain('飞书运营号');
+    expect(container.textContent).not.toContain('抖音主号');
+
+    await act(async () => {
+      tab('全部').click();
+    });
+    const search = container.querySelector<HTMLInputElement>('input[aria-label="搜索网站账号"]')!;
+    await act(async () => {
+      setValue(search, '小红书');
+    });
+    expect(container.textContent).toContain('小红书品牌号');
+    expect(container.textContent).not.toContain('飞书运营号');
+
+    await act(async () => {
+      setValue(search, '不存在');
+    });
+    expect(container.textContent).toContain('没有符合当前筛选条件的网站账号');
+    await act(async () => {
+      buttonByText(container, '清除筛选').click();
+    });
+    expect(container.textContent).toContain('抖音主号');
+  });
+
+  it('shows an empty state with a primary add action', async () => {
+    const { container } = await mount({ accounts: [] });
+    expect(container.textContent).toContain('还没有网站账号');
+    const addButtons = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === '＋ 新增网站账号',
+    );
+    // One in the toolbar and one in the empty state itself.
+    expect(addButtons.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('shows a gentle retryable message when loading accounts fails', async () => {
+    const { container } = await mount({ listError: new Error('Failed to fetch') });
+    expect(container.textContent).toContain('网络连接异常，请检查网络后重试。');
+    apiMocks.listBrowserAccounts.mockResolvedValue({ accounts: [account()] });
+    await act(async () => {
+      buttonByText(container, '重试').click();
+    });
+    await flush();
+    expect(container.textContent).toContain('抖音主号');
+  });
+});
+
+describe('creating an account and interactive login', () => {
+  it('creates a pending account from alias / note / URL and launches interactive login', async () => {
+    const created = account({
+      profileKey: 'account.new',
+      alias: '抖音主号',
+      description: '日常内容发布与数据采集',
+      domainBindings: ['douyin.com'],
+      status: 'pending_login',
+      lastVerifiedAt: undefined,
+    });
+    apiMocks.createPendingBrowserAccount.mockResolvedValue({ account: created });
+    apiMocks.requestBrowserAccountLogin.mockResolvedValue(ticket({ sessionId: 'sess-new' }));
+    const { container, onReload } = await mount({ accounts: [] });
+
+    await act(async () => {
+      buttonByText(container, '＋ 新增网站账号').click();
+    });
+    expect(container.querySelector('form[aria-label="新增网站账号"]')).not.toBeNull();
+
+    await act(async () => {
+      setValue(container.querySelector<HTMLInputElement>('input[placeholder="如 抖音主号"]')!, '抖音主号');
+    });
+    await act(async () => {
+      setValue(
+        container.querySelector<HTMLInputElement>('input[placeholder="如：日常内容发布与数据采集"]')!,
+        '日常内容发布与数据采集',
+      );
+    });
+    await act(async () => {
+      setValue(
+        container.querySelector<HTMLInputElement>('input[placeholder="https://www.douyin.com/"]')!,
+        'https://www.douyin.com/',
+      );
+    });
+    apiMocks.listBrowserAccounts.mockResolvedValue({ accounts: [created] });
+    await act(async () => {
+      buttonByText(container, '创建并去登录').click();
+    });
+    await flush();
+
+    expect(apiMocks.createPendingBrowserAccount).toHaveBeenCalledWith({
+      alias: '抖音主号',
+      description: '日常内容发布与数据采集',
+      domainBindings: ['douyin.com'],
+      loginMethod: 'interactive_local',
+    });
+    expect(apiMocks.requestBrowserAccountLogin).toHaveBeenCalledWith('account.new');
+    expect(onReload).toHaveBeenCalled();
+    expect(container.querySelector('iframe')?.getAttribute('src')).toContain('ticket=t1');
+  });
+
+  it('validates the create form before calling the API', async () => {
+    const { container } = await mount({ accounts: [] });
+    await act(async () => {
+      buttonByText(container, '＋ 新增网站账号').click();
+    });
+    await act(async () => {
+      setValue(container.querySelector<HTMLInputElement>('input[placeholder="如 抖音主号"]')!, '账号');
+    });
+    await act(async () => {
+      setValue(
+        container.querySelector<HTMLInputElement>('input[placeholder="https://www.douyin.com/"]')!,
+        'http://localhost:3000',
+      );
+    });
+    await act(async () => {
+      buttonByText(container, '创建并去登录').click();
+    });
+    expect(container.textContent).toContain('请输入有效的目标网址');
+    expect(apiMocks.createPendingBrowserAccount).not.toHaveBeenCalled();
+  });
+
+  it('opens the prelogin Live View without a countdown or abandon action', async () => {
+    apiMocks.requestBrowserAccountLogin.mockResolvedValue(ticket());
+    const { container } = await mount({ accounts: [account()] });
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '重新登录').click();
     });
     await flush();
 
@@ -174,112 +398,256 @@ describe('pre-login Live View (prelogin mode)', () => {
     expect(labels).not.toContain('放弃等待');
     expect(labels).toContain('刷新重连');
     expect(labels).toContain('保存登录态');
-  });
-
-  it('enters the modal without expiresAt and never sticks on the preparing overlay', async () => {
-    // The real backend returns only { sessionId, embedUrl } for a settings-page login session.
-    apiMocks.startBrowserLoginSession.mockResolvedValue(session());
-    const { container } = await mount();
-
-    await act(async () => {
-      buttonByText(container, '重新登录').click();
-    });
-    await flush();
-
-    // No forever-loading overlay: the modal is rendered and the iframe is live.
-    expect(container.textContent).not.toContain('正在拉起登录窗口…');
     expect(container.querySelector('iframe')).not.toBeNull();
-    // No deadline means a steady wait: no countdown and no timeout overlay.
-    expect(countdownSeconds(container)).toBeNull();
+    expect(container.textContent).not.toContain('正在拉起登录窗口…');
     expect(container.textContent).not.toContain('等待已超时');
     expect(container.textContent).toContain('等待登录中');
   });
 
-  it('keeps a legacy expiresAt countdown across a ticket refresh', async () => {
-    apiMocks.startBrowserLoginSession.mockResolvedValue(
-      session({ expiresAt: new Date(Date.now() + 300_000).toISOString() }),
-    );
-    // The ticket re-issue reports the short 60s handshake expiry; it must not shorten the
-    // visible login countdown.
-    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue(
-      session({ embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t2', expiresAt: new Date(Date.now() + 60_000).toISOString() }),
-    );
-    const { container } = await mount();
+  it('refreshes the embed ticket and saves the login state through completion', async () => {
+    apiMocks.requestBrowserAccountLogin.mockResolvedValue(ticket());
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      sessionId: 'sess-1',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t2',
+    });
+    const { container, onReload } = await mount({ accounts: [account()] });
 
     await act(async () => {
-      buttonByText(container, '重新登录').click();
+      buttonByText(cardByKey(container, 'account.1'), '重新登录').click();
     });
     await flush();
-    const before = countdownSeconds(container);
-    expect(before).not.toBeNull();
-    expect(before!).toBeGreaterThan(250);
-
     await act(async () => {
       buttonByText(container, '刷新重连').click();
     });
     await flush();
-
-    // The iframe was re-pointed at the fresh ticket...
     expect(container.querySelector('iframe')?.getAttribute('src')).toContain('ticket=t2');
-    // ...but the countdown still reflects the five-minute session window, not the 60s ticket.
-    const after = countdownSeconds(container);
-    expect(after).not.toBeNull();
-    expect(after!).toBeGreaterThan(250);
-  });
-});
 
-describe('pre-run 去登录 focus', () => {
-  it('auto-opens the login modal once for the focused account and does not repeat on reload', async () => {
-    apiMocks.startBrowserLoginSession.mockResolvedValue(session());
-    const { root, render } = await mount('xhs', [profile()]);
-
-    expect(apiMocks.startBrowserLoginSession).toHaveBeenCalledTimes(1);
-    expect(apiMocks.startBrowserLoginSession).toHaveBeenCalledWith('xhs');
-
-    // A profiles reload (new array identity) must not pop a second login window.
     await act(async () => {
-      render([profile()], 'xhs');
+      buttonByText(container, '保存登录态').click();
     });
     await flush();
-    expect(apiMocks.startBrowserLoginSession).toHaveBeenCalledTimes(1);
+    expect(apiMocks.completeBrowserLogin).toHaveBeenCalledWith('sess-1', 'account.1');
+    expect(onReload).toHaveBeenCalled();
+  });
+
+  it('shows a retryable error when opening the login window fails', async () => {
+    apiMocks.requestBrowserAccountLogin.mockRejectedValueOnce(new Error('Failed to fetch'));
+    apiMocks.requestBrowserAccountLogin.mockResolvedValueOnce(ticket());
+    const { container } = await mount({ accounts: [account()] });
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '重新登录').click();
+    });
+    await flush();
+    expect(container.textContent).toContain('网络连接异常，请检查网络后重试。');
+    expect(container.textContent).toContain('重试');
+
+    await act(async () => {
+      buttonByText(container, '重试').click();
+    });
+    await flush();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('auto-opens login once for the focused account and does not repeat on rerender', async () => {
+    apiMocks.requestBrowserAccountLogin.mockResolvedValue(ticket());
+    const { container, render } = await mount({
+      accounts: [account({ profileKey: 'account.1' })],
+      focusProfileKey: 'account.1',
+    });
+    expect(cardByKey(container, 'account.1').getAttribute('data-focused-profile')).toBe('true');
+    expect(apiMocks.requestBrowserAccountLogin).toHaveBeenCalledTimes(1);
+    expect(apiMocks.requestBrowserAccountLogin).toHaveBeenCalledWith('account.1');
+
+    await act(async () => {
+      render('account.1');
+    });
+    await flush();
+    expect(apiMocks.requestBrowserAccountLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it('never renders an input for cookies, localStorage, tokens or ciphertext', async () => {
+    const { container } = await mount({ accounts: [account()] });
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '编辑').click();
+    });
+    const fields = Array.from(container.querySelectorAll('input, textarea, select'));
+    for (const field of fields) {
+      const label = [
+        field.getAttribute('aria-label') ?? '',
+        field.getAttribute('name') ?? '',
+        field.getAttribute('placeholder') ?? '',
+      ].join(' ');
+      expect(label).not.toMatch(/cookie|localstorage|token|密文|sessionstorage/iu);
+    }
   });
 });
 
-describe('delete uses the shared ConfirmDialog, not native dialogs', () => {
-  it('confirms in a custom layer and deletes on confirm', async () => {
+describe('status verification', () => {
+  it('shows lightweight per-card loading without blocking other cards', async () => {
+    let resolveVerify: (value: BrowserAccountVerifyResult) => void = () => undefined;
+    apiMocks.verifyBrowserAccount.mockImplementation(
+      () =>
+        new Promise<BrowserAccountVerifyResult>((resolve) => {
+          resolveVerify = resolve;
+        }),
+    );
+    const { container } = await mount({
+      accounts: [
+        account({ profileKey: 'account.1', alias: '抖音主号' }),
+        account({ profileKey: 'account.2', alias: '小红书品牌号', domainBindings: ['xiaohongshu.com'] }),
+      ],
+    });
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '检测状态').click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(cardByKey(container, 'account.1').textContent).toContain('检测中');
+    expect(cardByKey(container, 'account.1').textContent).toContain('检测中…');
+    // The other card stays interactive while the first probe runs.
+    const otherButton = buttonByText(cardByKey(container, 'account.2'), '检测状态');
+    expect(otherButton.disabled).toBe(false);
+
+    await act(async () => {
+      resolveVerify({ status: 'active', checkedAt: new Date().toISOString() });
+    });
+    await flush();
+    expect(cardByKey(container, 'account.1').textContent).toContain('检测完成：登录态有效');
+  });
+
+  it('gently reports busy:true and leaves the stored status untouched', async () => {
+    apiMocks.verifyBrowserAccount.mockResolvedValue({
+      status: 'active',
+      checkedAt: new Date().toISOString(),
+      busy: true,
+      reason: '浏览器忙，请稍后重试',
+    });
+    const { container } = await mount({ accounts: [account({ status: 'expired' })] });
+    expect(apiMocks.listBrowserAccounts).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '检测状态').click();
+    });
+    await flush();
+
+    const card = cardByKey(container, 'account.1');
+    expect(card.textContent).toContain('浏览器忙，请稍后重试');
+    expect(card.textContent).toContain('已过期');
+    // No reload on busy: the server status was not changed.
+    expect(apiMocks.listBrowserAccounts).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a gentle retryable failure when verification rejects', async () => {
+    apiMocks.verifyBrowserAccount.mockRejectedValue(new Error('Failed to fetch'));
+    const { container } = await mount({ accounts: [account()] });
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '检测状态').click();
+    });
+    await flush();
+    const card = cardByKey(container, 'account.1');
+    expect(card.textContent).toContain('网络连接异常，请检查网络后重试。');
+    expect(buttonByText(card, '检测状态').disabled).toBe(false);
+  });
+});
+
+describe('editing metadata and deletion', () => {
+  it('edits only alias, note and domain bindings', async () => {
+    apiMocks.updateBrowserAccountMetadata.mockResolvedValue(account({ alias: '抖音主号改' }));
+    const { container, onReload } = await mount({ accounts: [account()] });
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '编辑').click();
+    });
+    const alias = container.querySelector<HTMLInputElement>('input[aria-label="账号别名"]')!;
+    const description = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="用途备注"]')!;
+    const domains = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="绑定域"]')!;
+    await act(async () => {
+      setValue(alias, '抖音主号改');
+    });
+    await act(async () => {
+      setValue(description, '新备注');
+    });
+    await act(async () => {
+      setValue(domains, 'douyin.com\n*.douyin.com');
+    });
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '保存').click();
+    });
+    await flush();
+
+    expect(apiMocks.updateBrowserAccountMetadata).toHaveBeenCalledWith('account.1', {
+      alias: '抖音主号改',
+      description: '新备注',
+      domainBindings: ['douyin.com', '*.douyin.com'],
+    });
+    expect(onReload).toHaveBeenCalled();
+  });
+
+  it('rejects an empty alias before saving metadata', async () => {
+    const { container } = await mount({ accounts: [account()] });
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '编辑').click();
+    });
+    await act(async () => {
+      setValue(container.querySelector<HTMLInputElement>('input[aria-label="账号别名"]')!, '  ');
+    });
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '保存').click();
+    });
+    expect(cardByKey(container, 'account.1').textContent).toContain('请填写账号别名');
+    expect(apiMocks.updateBrowserAccountMetadata).not.toHaveBeenCalled();
+  });
+
+  it('confirms deletion with affected workflow names and deletes on confirm', async () => {
     const confirmSpy = vi.fn(() => true);
     const alertSpy = vi.fn(() => undefined);
     vi.stubGlobal('confirm', confirmSpy);
     vi.stubGlobal('alert', alertSpy);
-    const { container } = await mount(undefined, [profile()]);
+    const { container, onReload } = await mount({
+      accounts: [
+        account({
+          referencedWorkflows: [
+            { id: 'w1', name: '抖音采集流程' },
+            { id: 'w2', name: '抖音发布流程' },
+          ],
+        }),
+      ],
+    });
 
     await act(async () => {
-      buttonByText(container, '删除').click();
+      buttonByText(cardByKey(container, 'account.1'), '删除').click();
     });
     expect(confirmSpy).not.toHaveBeenCalled();
-
-    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站会话"]');
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站账号"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('确定要删除网站会话「小红书账号」吗？');
+    expect(dialog?.textContent).toContain('抖音主号');
+    expect(dialog?.textContent).toContain('抖音采集流程');
+    expect(dialog?.textContent).toContain('抖音发布流程');
+    expect(dialog?.textContent).toContain('立即作废已加密保存的登录态');
 
     await act(async () => {
       buttonByText(dialog as HTMLElement, '删除').click();
     });
     await flush();
-    expect(apiMocks.deleteBrowserProfile).toHaveBeenCalledWith('xhs');
+    expect(apiMocks.deleteBrowserAccount).toHaveBeenCalledWith('account.1');
+    expect(onReload).toHaveBeenCalled();
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it('shows a failure inside the layer instead of a native alert', async () => {
+  it('shows a deletion failure inside the confirmation layer', async () => {
     const alertSpy = vi.fn(() => undefined);
     vi.stubGlobal('alert', alertSpy);
-    apiMocks.deleteBrowserProfile.mockRejectedValue(new Error('网络开小差了，请稍后重试'));
-    const { container } = await mount(undefined, [profile()]);
+    apiMocks.deleteBrowserAccount.mockRejectedValue(new Error('网络开小差了，请稍后重试'));
+    const { container } = await mount({ accounts: [account()] });
 
     await act(async () => {
-      buttonByText(container, '删除').click();
+      buttonByText(cardByKey(container, 'account.1'), '删除').click();
     });
-    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站会话"]') as HTMLElement;
+    const dialog = container.querySelector('[role="alertdialog"][aria-label="删除网站账号"]') as HTMLElement;
     await act(async () => {
       buttonByText(dialog, '删除').click();
     });
@@ -288,84 +656,52 @@ describe('delete uses the shared ConfirmDialog, not native dialogs', () => {
     expect(alertSpy).not.toHaveBeenCalled();
     expect(dialog.textContent).toContain('网络开小差了，请稍后重试');
   });
-});
 
-describe('website sessions status, expiry and clearing', () => {
-  it('labels 已登录 / 需重新登录 / 已过期 and shows last verified and expiry times', async () => {
-    const { container } = await mount(undefined, [
-      profile({
-        id: 'p1',
-        profileKey: 'auto.douyin.com',
-        displayName: 'douyin.com',
-        status: 'active',
-        lastVerifiedAt: '2026-01-02T03:04:05Z',
-        expiresAt: '2026-02-01T03:04:05Z',
-      }),
-      profile({ id: 'p2', profileKey: 'auto.xhs.com', displayName: 'xhs.com', status: 'pending_login' }),
-      profile({ id: 'p3', profileKey: 'auto.weibo.com', displayName: 'weibo.com', status: 'expired' }),
-    ]);
-    expect(container.textContent).toContain('网站会话');
-    expect(container.textContent).toContain('已登录');
-    expect(container.textContent).toContain('需重新登录');
-    expect(container.textContent).toContain('已过期');
-    expect(container.textContent).toContain('自动记忆');
-    expect(container.textContent).toContain('最近验证：');
-    expect(container.textContent).toContain('有效期至：');
-  });
-
-  it('clears a session through the shared ConfirmDialog and calls revoke', async () => {
-    apiMocks.revokeBrowserProfile.mockResolvedValue({ ok: true });
-    const { container, onReload } = await mount(undefined, [profile({ status: 'active' })]);
-    await act(async () => {
-      buttonByText(container, '清除登录态').click();
+  it('clears the login state after a second confirmation that explains metadata is kept', async () => {
+    const { container, onReload } = await mount({
+      accounts: [account({ profileKey: 'account.1', alias: '抖音主号', status: 'active' })],
     });
-    const dialog = container.querySelector('[role="alertdialog"][aria-label="清除登录态"]');
+
+    await act(async () => {
+      buttonByText(cardByKey(container, 'account.1'), '清除登录态').click();
+    });
+    // Nothing cleared until the operator confirms in the dialog layer.
+    expect(apiMocks.revokeBrowserAccount).not.toHaveBeenCalled();
+    const dialog = container.querySelector<HTMLElement>(
+      '[role="alertdialog"][aria-label="清除登录态"]',
+    );
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('确定要清除网站会话「小红书账号」的登录态吗？');
+    expect(dialog?.textContent).toContain('抖音主号');
+    expect(dialog?.textContent).toContain('立即作废底层已加密保存的登录态');
+    expect(dialog?.textContent).toContain('元数据会保留');
+
     await act(async () => {
       buttonByText(dialog as HTMLElement, '清除登录态').click();
     });
     await flush();
-    expect(apiMocks.revokeBrowserProfile).toHaveBeenCalledWith('xhs');
+    expect(apiMocks.revokeBrowserAccount).toHaveBeenCalledWith('account.1');
     expect(onReload).toHaveBeenCalled();
   });
 
-  it('accepts dotted auto keys when adding a pre-login site', async () => {
-    const { container } = await mount(undefined, []);
-    const inputs = container.querySelectorAll<HTMLInputElement>('input');
-    const name = inputs[0]!;
-    const key = inputs[1]!;
-    const url = container.querySelector<HTMLInputElement>('input[placeholder="https://github.com/login"]')!;
-    await act(async () => {
-      setValue(name, '抖音');
+  it('has no clear-login action for an account that has never logged in', async () => {
+    const { container } = await mount({
+      accounts: [account({ profileKey: 'account.pending', alias: '待登录号', status: 'pending_login' })],
     });
-    await act(async () => {
-      setValue(key, 'auto.douyin.com');
-    });
-    await act(async () => {
-      setValue(url, 'https://www.douyin.com/');
-    });
-    await act(async () => {
-      buttonByText(container, '添加预登录站点').click();
-    });
-    await flush();
-    expect(apiMocks.createBrowserProfile).toHaveBeenCalledWith({
-      profileKey: 'auto.douyin.com',
-      displayName: '抖音',
-      startUrl: 'https://www.douyin.com/',
-      allowedDomains: ['douyin.com', '*.douyin.com'],
-    });
+    const card = cardByKey(container, 'account.pending');
+    expect(Array.from(card.querySelectorAll('button')).some((button) => button.textContent?.trim() === '清除登录态')).toBe(false);
   });
 });
 
 describe('allowed local addresses', () => {
   it('lists persisted grants and revokes one after confirmation', async () => {
-    apiMocks.listLocalAccessGrants.mockResolvedValue({
-      grants: [
-        { workspaceId: 'ws', ownerActorId: 'owner', origin: 'http://localhost:3000', createdAt: '2026-01-01T00:00:00Z' },
-      ],
-    });
-    const { container } = await mount(undefined, []);
+    const grant: LocalAccessGrant = {
+      workspaceId: 'ws',
+      ownerActorId: 'owner',
+      origin: 'http://localhost:3000',
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    apiMocks.listLocalAccessGrants.mockResolvedValue({ grants: [grant] });
+    const { container } = await mount({ accounts: [] });
     await flush();
     expect(container.textContent).toContain('已放行的本地地址');
     expect(container.textContent).toContain('http://localhost:3000');
@@ -384,7 +720,7 @@ describe('allowed local addresses', () => {
   });
 
   it('shows an empty state when no local address has been granted', async () => {
-    const { container } = await mount(undefined, []);
+    const { container } = await mount({ accounts: [] });
     await flush();
     expect(container.textContent).toContain('尚未放行任何本地地址');
   });

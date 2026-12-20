@@ -24,7 +24,11 @@ import {
   renderSystemMessage,
   type SkillManifest,
 } from './skill-manifest.js';
-import { toAgentTools, type McpServerConnection } from './mcp-tools.js';
+import {
+  isSkillForbiddenToolName,
+  toAgentTools,
+  type McpServerConnection,
+} from './mcp-tools.js';
 import { foldOldToolOutputs } from './context-fold.js';
 import {
   DEFAULT_PREFETCH_THRESHOLD_BYTES,
@@ -846,7 +850,8 @@ export class SkillHarness {
     // frontmatter that forgot to list the tool must not leave it unreachable. The original
     // empty-allow-list meaning ("no restriction") is preserved for every other tool, but
     // `run_skill_script` is gated separately so a script-less node never sees it even when
-    // `allowedTools` is omitted (Issue #42 P0-1).
+    // `allowedTools` is omitted (Issue #42 P0-1). Issue #47 additionally keeps the
+    // skill-forbidden tool names out of the resolved set regardless of the allow-list.
     const allowAllDeclaredTools = skillManifest.frontmatter.allowedTools.length === 0;
     const hasScripts = await containsRegularFile(join(skillDir, 'scripts'));
     const effectiveAllowed = new Set(skillManifest.frontmatter.allowedTools);
@@ -855,7 +860,10 @@ export class SkillHarness {
       if (tool.name === SKILL_EVOLVE_TOOL_NAME) {
         return hasScripts || effectiveAllowed.has(SKILL_EVOLVE_TOOL_NAME);
       }
-      return allowAllDeclaredTools || effectiveAllowed.has(tool.name);
+      return (
+        !isSkillForbiddenToolName(tool.name) &&
+        (allowAllDeclaredTools || effectiveAllowed.has(tool.name))
+      );
     });
 
     // Browser-first fail-fast (Issue #23 WP0). A Skill that declares the controlled browser

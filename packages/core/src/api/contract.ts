@@ -13,7 +13,7 @@ import type {
   StepNode,
   UsageReport,
 } from '../contracts/graph.js';
-import type { BrowserCheckpointKind } from '../contracts/browser.js';
+import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contracts/browser.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { GraphIssue } from '../graph/topology.js';
 
@@ -310,6 +310,18 @@ export interface StartRunRequest {
     string,
     { value?: unknown; assetUri?: string; attachments?: SourceAttachment[] }
   >;
+  /**
+   * Browser-account overrides for this run only, keyed by step node id.
+   *
+   * This is the pre-run 3A dialog's "do not save as default" path: the operator picked an
+   * account for this one run, so the choice must influence the run without touching the
+   * draft. Each entry overrides the step's `config.browserProfileKey` inside the run's frozen
+   * graph snapshot (and therefore resumes / reruns of the same run keep it), never in the
+   * saved workflow. The control plane validates every key before starting: it must belong to
+   * the current workspace and be a live, non-expired account, otherwise the run is refused
+   * with a readable 400 rather than failing later inside the browser step.
+   */
+  accountSelections?: Record<string, string>;
 }
 
 export interface StartRunResponse {
@@ -663,6 +675,8 @@ export interface PendingApproval {
   intent?: string;
   /** Element label / selector summary for a `sensitive_action` checkpoint. */
   elementSummary?: string;
+  /** Real account candidates for an `account_selection` checkpoint, metadata only. */
+  candidates?: AccountSelectionCandidate[];
   /** How long the backend will wait for a human login before releasing the container, in seconds. */
   waitTimeoutSec?: number;
   /** ISO timestamp of when that wait window closes, for a precise countdown. */

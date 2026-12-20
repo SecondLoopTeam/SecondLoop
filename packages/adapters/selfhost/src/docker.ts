@@ -113,6 +113,54 @@ export interface DockerEngine {
   logs(id: string): Promise<string>;
 }
 
+/**
+ * The fixed runtime variables a container may receive (Issue #47 §3 / §4).
+ *
+ * This is an explicit allowlist, not a prefix check on `SECONDLOOP_*`: spreading the host's
+ * `process.env` must never smuggle `SECONDLOOP_SECRET_KEY`, `AWS_*`, `PATH` or a custom host
+ * secret into a container. The only dynamic entries allowed are the two namespaced whitelists
+ * below — the resolved plain variables (`SECONDLOOP_ENV_<SANITIZED_KEY>`, Issue #47 2A) and the
+ * explicitly-referenced sensitive variables (`SECRET_PARAM_<KEY>`, Issue #33 controlled channel).
+ */
+const FIXED_CONTAINER_RUNTIME_ENV_KEYS: ReadonlySet<string> = new Set([
+  'SECONDLOOP_WORKSPACE_DIR',
+  'SECONDLOOP_SKILL_PROMPT',
+  'SECONDLOOP_LLM_PROXY_URL',
+  'SECONDLOOP_LLM_PROXY_TOKEN',
+  'SECONDLOOP_MODEL_REF',
+  'SECONDLOOP_SUPPORTS_VISION',
+  'SECONDLOOP_IMAGE_MODEL_REF',
+  'SECONDLOOP_CONTROL_URL',
+  'SECONDLOOP_BROWSER_MCP_URL',
+  'SECONDLOOP_BROWSER_MCP_TOKEN',
+  'SECONDLOOP_BROWSER_MCP_TIMEOUT_MS',
+  // Browser-session containers only: per-session CDP forwarder bearer token.
+  'BROWSER_CDP_TOKEN',
+]);
+
+/** Dynamic env namespaces the control plane is allowed to project into a container. */
+const CONTAINER_ENV_WHITELIST_PREFIXES: readonly string[] = [
+  'SECONDLOOP_ENV_',
+  'SECRET_PARAM_',
+];
+
+/** Whether an env key belongs to the fixed runtime set or the Issue #47 / #33 whitelist. */
+export function isAllowedContainerEnvKey(key: string): boolean {
+  if (FIXED_CONTAINER_RUNTIME_ENV_KEYS.has(key)) return true;
+  return CONTAINER_ENV_WHITELIST_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/**
+ * Build the exact `Env` entries sent to Docker: fixed runtime variables plus the two explicit
+ * variable whitelists. Everything else — including any host `process.env` key a caller might
+ * accidentally spread into `spec.env` — is dropped rather than forwarded.
+ */
+export function containerEnvEntries(env: Record<string, string>): Array<[string, string]> {
+  return Object.entries(env)
+    .filter(([key]) => isAllowedContainerEnvKey(key))
+    .map(([key, value]) => [key, value] as [string, string]);
+}
+
 export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
   const timeoutMs = options.requestTimeoutMs ?? 30_000;
 
@@ -210,7 +258,7 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
 
       const response = await call('POST', `/containers/create?name=${encodeURIComponent(name)}`, {
         Image: spec.image,
-        Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
+        Env: containerEnvEntries(spec.env).map(([key, value]) => `${key}=${value}`),
         WorkingDir: spec.workspaceDir,
         User: spec.user,
         ...(spec.cmd === undefined ? {} : { Cmd: spec.cmd }),

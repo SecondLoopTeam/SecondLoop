@@ -4,7 +4,9 @@ dist/
 *.log
 
 # Planning documents stay local; see docs/plans/main.md.
-docs/
+# The environment-management reference (Issue #47) is product documentation and is kept tracked.
+docs/*
+!docs/environment-management.md
 
 # Local secrets; see docker/.env.example.
 .env

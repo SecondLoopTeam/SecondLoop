@@ -33,6 +33,9 @@ const MIGRATIONS = [
   '0008_provider_vision.sql',
   '0009_shared_secret_vault.sql',
   '0011_skill_evolution.sql',
+  // 0012 extends `browser_profiles` with the Issue #47 named-account columns; the drizzle
+  // insert references them, so the harness must apply it alongside 0006.
+  '0012_environment_management.sql',
 ];
 
 export interface TestDatabase {
@@ -114,6 +117,10 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // tables with `IF NOT EXISTS`. Guarding on the column the file adds (as 0005/0008 do) keeps
   // a re-run of the whole file a no-op.
   '0011_skill_evolution.sql': { table: 'sandbox_results', column: 'process_summary' },
+  // 0012 creates the environment-management tables and alters `browser_profiles`. Guard on the
+  // new `environment_variable_history.workspace_id` column so a database that already has the
+  // earlier environment-management tables still gets the P1-2 tenant column and the P0-2 backfills applied.
+  '0012_environment_management.sql': { table: 'environment_variable_history', column: 'workspace_id' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

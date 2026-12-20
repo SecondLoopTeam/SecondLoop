@@ -31,6 +31,9 @@ import {
   type SelfhostSandbox,
   createSelfhostBuildJobStore,
   createSelfhostBuildEventBus,
+  createSelfhostAuditStore,
+  createSelfhostEnvironmentStore,
+  createSelfhostBrowserAccountStore,
   type SelfhostBuildJobStore,
   type SelfhostBuildEventBus,
 } from '@secondloop/adapters-selfhost';
@@ -42,10 +45,14 @@ import {
   type WorkflowStore,
 } from '@secondloop/db';
 import type {
+  AccessAuditPort,
   ArtifactEnvelope,
+  BrowserAccountEnvironmentPort,
   BrowserCheckpointKind,
   BrowserProfileStorePort,
   CanvasStreamEvent,
+  CredentialPort,
+  EnvironmentStorePort,
   EventBusPort,
   GraphIR,
   LlmGatewayPort,
@@ -107,6 +114,17 @@ export interface Dependencies {
    * Optional so hand-built test deps that never dispatch a sandbox stay valid.
    */
   credentialResolver?: CredentialResolver;
+  /** Issue #47 frozen model-credential port; same implementation as `credentialResolver`. */
+  credentials?: CredentialPort;
+  /**
+   * Issue #47 global environment-variable store (WP1 selfhost adapter). Optional only so
+   * hand-built test deps that never touch the settings centre stay valid.
+   */
+  environment?: EnvironmentStorePort;
+  /** Issue #47 value-free access audit for env variables and browser accounts. */
+  audit?: AccessAuditPort;
+  /** Issue #47 named browser-account environment metadata/lifecycle facade. */
+  browserAccount?: BrowserAccountEnvironmentPort;
   /** Encrypted browser login-state store. Absent only in unit tests that build deps by hand. */
   browserProfileStore?: SelfhostBrowserProfileStore;
   /**
@@ -509,6 +527,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   // Shared sensitive parameters (Issue #33): a purpose-scoped AES-256-GCM vault over
   // `shared_secret_vault`, independent of the provider-credential and browser-state keys.
   const secretVault = createSelfhostSecretVault({ db, rootSecret: config.signingSecret });
+  // Issue #47 WP1: env store, value-free audit and the named-account facade. The env store
+  // reuses the shared secret vault for `secret` values (rows keep only `vault_id`), while the
+  // account store wraps the existing encrypted profile store/provider (no parallel table).
+  const audit = createSelfhostAuditStore({ db });
+  const environment = createSelfhostEnvironmentStore({
+    db,
+    workspaceId: config.workspaceId,
+    ownerActorId: config.actorId,
+    vault: secretVault,
+    audit,
+  });
   const checkpointResolutionPublisher = createCheckpointResolutionPublisher(eventBus);
   const hostInterfaceIps = collectHostInterfaceIps();
   const blockedLocalPorts = deploymentBlockedLocalPorts(config);
@@ -567,6 +596,14 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
   await browserProvider.reapOrphans().catch(() => 0);
+  const browserAccount = createSelfhostBrowserAccountStore({
+    db,
+    workspaceId: config.workspaceId,
+    ownerActorId: config.actorId,
+    profileStore: browserProfileStore,
+    provider: browserProvider,
+    audit,
+  });
   // Issue #26: seed the gateway's vision fallback from the stored agent verdict. Per-step
   // tokens carry the freshly resolved value from `startSandboxStep`, and a settings save
   // refreshes this fallback through `setSupportsVision`.
@@ -580,6 +617,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     signingSecret: config.signingSecret,
     supportsVision: bootSupportsVision,
     profileStore: browserProfileStore,
+    // Issue #47 3A: hand the gateway the named-account facade so an unbound browser step on a
+    // multi-account site parks an `account_selection` checkpoint instead of silently picking
+    // the latest account. Without this the fail-closed runtime gate can never fire.
+    browserAccount,
     // Grace the browser MCP token expiry by the job's accumulated human-pause time, so a
     // long takeover does not turn the first post-resume tool call into a 401 storm.
     pausedGraceMs: (claims) => pausedMsByRun(claims.runId, claims.nodeId, claims.attempt),
@@ -722,6 +763,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           kindFields['host'] = checkpoint.host;
           kindFields['port'] = checkpoint.port;
           kindFields['protocol'] = checkpoint.protocol;
+        } else if (checkpoint.checkpointKind === 'account_selection') {
+          // The picker needs the real candidates (alias / profileKey / status) to let the
+          // operator choose which account this step should bind to (Issue #47 3A).
+          kindFields['candidates'] = checkpoint.candidates;
         } else {
           kindFields['action'] = checkpoint.action;
           if (checkpoint.targetSite !== undefined) kindFields['targetSite'] = checkpoint.targetSite;
@@ -1026,6 +1071,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     stepControl,
     llmGateway,
     credentialResolver,
+    credentials: credentialResolver,
+    environment,
+    audit,
+    browserAccount,
     browserProfileStore,
     browserLocalAccessGrantStore,
     secretVault,

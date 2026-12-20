@@ -4,8 +4,10 @@ import type {
   AgentScope,
   ArtifactNode,
   BlackboardSnapshot,
+  BrowserAccountEnvironment,
   BrowserProfileSummary,
   BuildDraftSnapshot,
+  EnvironmentVariableMeta,
   BuildPhase,
   DataTypeSpec,
   GraphIR,
@@ -38,12 +40,15 @@ import type { ServerConfig } from './config.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
+  findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
   renderGraphMutationExample,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
   validateSetBlackboardShape,
 } from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
@@ -74,6 +79,10 @@ export interface ProposeParams {
    * one instead of inventing a key. Absent in callers that build no browser context.
    */
   browserProfiles?: readonly BrowserProfileSummary[];
+  /** Redacted global environment-variable metadata (Issue #47); never carries secret values. */
+  environment?: readonly EnvironmentVariableSummary[];
+  /** Redacted named browser-account metadata (Issue #47 3A); never carries login state. */
+  accounts?: readonly BrowserAccountSummary[];
 }
 
 /** Number of consecutive failed validation rounds before a soft pause (Issue #35). */
@@ -95,6 +104,8 @@ export interface PromptInput {
   scope: AgentScope;
   instruction: string;
   browserProfiles?: readonly BrowserProfileSummary[];
+  environment?: readonly EnvironmentVariableSummary[];
+  accounts?: readonly BrowserAccountSummary[];
   /** A scrubbed summary of the last valid draft, so a `continue` can repair the actual graph. */
   previousDraftSummary?: string;
 }
@@ -123,6 +134,8 @@ export interface RunBuildAgentParams {
   instruction: string;
   scope?: AgentScope;
   browserProfiles?: readonly BrowserProfileSummary[];
+  environment?: readonly EnvironmentVariableSummary[];
+  accounts?: readonly BrowserAccountSummary[];
   /** Caller-owned cancellation threaded all the way to the upstream fetch. */
   signal?: AbortSignal;
   /** Continue: keep round numbering (1-based) and seed the first repair hint from the last pause. */
@@ -193,6 +206,8 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     scope,
     instruction: params.instruction,
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
+    ...(params.environment === undefined ? {} : { environment: params.environment }),
+    ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
     ...(params.previousDraftSummary === undefined
       ? {}
       : { previousDraftSummary: params.previousDraftSummary }),
@@ -276,7 +291,29 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
         ? undefined
         : { graph: draftGraph, positions: {}, blackboard: baseDraftBlackboard };
 
-    const check = checkProposal(params.graph, scope, mutations);
+    // P0-1 #3: reject a step binding whose declared kind disagrees with the real variable type.
+    const envKindError = validateEnvBindingKinds(mutations, params.environment);
+
+    const baseCheck = checkProposal(params.graph, scope, mutations);
+    let check = envKindError !== null ? { ok: false, reason: envKindError, conflicts: [envKindError] } : baseCheck;
+    if (check.ok) {
+      // 3A: a browser step left unbound on a multi-account site must be an explicit choice, not
+      // a silent pick. Turning it into a validation failure makes the repair loop ask the model
+      // to bind one of the real candidates. Skipped when no account metadata is supplied.
+      const accountViolations = validateProposalAccountBindings({
+        graph: params.graph,
+        mutations,
+        ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
+        skills: params.skills,
+      });
+      if (accountViolations.length > 0) {
+        check = {
+          ok: false,
+          reason: accountViolations.map((violation) => violation.error).join('；'),
+          conflicts: accountViolations.map((violation) => `node:${violation.nodeId}：${violation.error}`),
+        };
+      }
+    }
     // Success reports out-of-scope damage via `collectConflicts`; a failure reports the concrete
     // node/edge diagnostics (P0-1) so the canvas can highlight them (never an empty array when
     // the round failed).
@@ -373,6 +410,8 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     instruction: params.instruction,
     scope: params.scope,
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
+    ...(params.environment === undefined ? {} : { environment: params.environment }),
+    ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
   });
 
   if (result.status === 'failed') {
@@ -617,6 +656,141 @@ export function describeAccountConnections(
   ].join('\n');
 }
 
+/**
+ * Redacted metadata for one global environment variable (Issue #47).
+ *
+ * Deliberately has no `plainValue` / vault pointer: the builder prompt and inspect tools only
+ * see key, kind, filled state, description and reference count. A secret's value is unreachable
+ * here by construction, and a plain value is read only through the audited runtime tool.
+ */
+export interface EnvironmentVariableSummary {
+  key: string;
+  kind: 'plain' | 'secret';
+  status: 'ready' | 'pending';
+  filled: boolean;
+  description?: string;
+  referencedWorkflowCount: number;
+}
+
+/** Redacted metadata for one named browser account environment (Issue #47 3A). */
+export interface BrowserAccountSummary {
+  profileKey: string;
+  alias: string;
+  description?: string;
+  domainBindings: string[];
+  status: 'active' | 'expired' | 'pending_login';
+  lastVerifiedAt?: string;
+  legacyAuto: boolean;
+  referencedWorkflowCount: number;
+}
+
+/**
+ * Project store metadata into the metadata-only summary every prompt / tool sees.
+ *
+ * Builds a fresh object from an explicit allow-list; `plainValue` is never copied even if a
+ * buggy adapter populated it for a secret.
+ */
+export function summarizeEnvironmentVariables(
+  variables: readonly EnvironmentVariableMeta[],
+): EnvironmentVariableSummary[] {
+  return variables.map((variable) => ({
+    key: variable.key,
+    kind: variable.kind,
+    status: variable.status,
+    filled: variable.filled,
+    ...(variable.description === undefined ? {} : { description: variable.description }),
+    referencedWorkflowCount: variable.referencedWorkflows?.length ?? 0,
+  }));
+}
+
+/** Project account environments into the allow-listed metadata summary (never login state). */
+export function summarizeBrowserAccounts(
+  accounts: readonly BrowserAccountEnvironment[],
+): BrowserAccountSummary[] {
+  return accounts.map((account) => ({
+    profileKey: account.profileKey,
+    alias: account.alias,
+    ...(account.description === undefined ? {} : { description: account.description }),
+    domainBindings: [...account.domainBindings],
+    status: account.status,
+    ...(account.lastVerifiedAt === undefined ? {} : { lastVerifiedAt: account.lastVerifiedAt }),
+    legacyAuto: account.legacyAuto,
+    referencedWorkflowCount: account.referencedWorkflows?.length ?? 0,
+  }));
+}
+
+const ENVIRONMENT_VARIABLE_RULES: readonly string[] = [
+  '环境变量使用规则（代码层已强制）：',
+  '- 敏感环境变量的明文在此不可见，永远不得向用户索要、读取、打印、导出或尝试写入其值；需要新的敏感配置时只能创建「敏感 + 空值」的待填写占位（create_environment_variable），并引导用户前往 设置中心 → 环境变量 填写。',
+  '- 普通环境变量可按需用 create_environment_variable / update_environment_variable 自动创建或更新，写入自动落设置中心变更历史（可一键回退）；值不确定时先创建待填写占位。',
+  '- 在步骤中引用全局变量：用 bind_step_environment 绑定，或在步骤 config.envBindings 写 { "KEY": { "kind": "plain"|"secret", "ref": "KEY" } }（引用可写 {{env:KEY}}）。',
+  '- 绝不引用或透传宿主机进程环境变量（process.env / PATH / DATABASE_URL 等）。',
+];
+
+/** Render the “可用环境变量” block shown to both the builder and the chat agent. */
+export function describeEnvironmentVariables(
+  variables: readonly EnvironmentVariableSummary[],
+): string {
+  const header = '可用环境变量（全局，仅元数据；敏感变量明文与网站登录态在此不可见）：';
+  if (variables.length === 0) {
+    return [header, '- （暂无）', ...ENVIRONMENT_VARIABLE_RULES].join('\n');
+  }
+  const lines = variables.map((variable) => {
+    const kind = variable.kind === 'secret' ? '敏感' : '普通';
+    const state = variable.filled ? '已填写' : '待填写';
+    const description = variable.description?.trim() ? variable.description.trim() : '(未填写)';
+    return `- ${variable.key} | 类型=${kind} | 状态=${state} | 用途=${description} | 引用工作流=${variable.referencedWorkflowCount}`;
+  });
+  return [header, ...lines, ...ENVIRONMENT_VARIABLE_RULES].join('\n');
+}
+
+const BROWSER_ACCOUNT_RULES: readonly string[] = [
+  '网站账号环境规则（代码层已强制）：',
+  '- 仅能绑定上面真实存在的 profileKey（用 bind_step_environment 或步骤 config.browserProfileKey），绝不编造 profileKey。',
+  '- 同一网站只有 1 个账号时无需绑定，运行时会自动沿用该账号；同一网站有 2 个及以上账号时必须先让用户明确选择要绑定的账号，严禁自行猜测或静默选用最近/最新账号。',
+  '- 登录态（Cookie / localStorage / Token）永远不可见也不可编辑；绝不读取、写入、导出或伪造登录态，也不得伪造「已完成登录」。',
+  '- 账号为 pending_login / expired 时，引导用户前往 设置中心 → 网站账号环境 完成「一键登录 / 重新登录」；缺少账号时用 request_browser_account_login 创建「待登录」占位后再引导用户登录，Agent 不得删除账号或修改已有账号的 profileKey。',
+];
+
+function accountDisplayDomains(account: BrowserAccountSummary): string[] {
+  if (account.domainBindings.length > 0) return account.domainBindings;
+  if (account.legacyAuto && account.profileKey.startsWith('auto.')) {
+    return [account.profileKey.slice('auto.'.length)];
+  }
+  return [];
+}
+
+const BROWSER_ACCOUNT_STATUS_LABEL: Record<BrowserAccountSummary['status'], string> = {
+  active: '有效',
+  expired: '已过期',
+  pending_login: '待登录',
+};
+
+/** Render the “网站账号环境” block shown to both the builder and the chat agent. */
+export function describeBrowserAccountEnvironments(
+  accounts: readonly BrowserAccountSummary[],
+): string {
+  const header = '网站账号环境（具名多账号，仅元数据；登录态 / Cookie / Token 永远不可见）：';
+  if (accounts.length === 0) {
+    return [header, '- （暂无）', ...BROWSER_ACCOUNT_RULES].join('\n');
+  }
+  const lines = accounts.map((account) => {
+    const domains = accountDisplayDomains(account);
+    const parts = [
+      `profileKey=${account.profileKey}`,
+      `别名=${account.alias}`,
+      `域名=${domains.length > 0 ? domains.join(',') : '(未知)'}`,
+      `状态=${BROWSER_ACCOUNT_STATUS_LABEL[account.status]}`,
+      `最近验证=${account.lastVerifiedAt ?? '未验证'}`,
+    ];
+    if (account.description?.trim()) parts.push(`用途=${account.description.trim()}`);
+    if (account.legacyAuto) parts.push('遗留自动会话=是');
+    parts.push(`引用工作流=${account.referencedWorkflowCount}`);
+    return `- ${parts.join(' | ')}`;
+  });
+  return [header, ...lines, ...BROWSER_ACCOUNT_RULES].join('\n');
+}
+
 /** One config field as the prompt shows it: key, type, required/default and description. */
 export function describeConfigField(field: SkillSummary['configSchema'][number]): string {
   const parts = [`${field.key}:${field.type}`];
@@ -683,6 +857,10 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     ...SET_BLACKBOARD_USAGE,
     '',
     describeAccountConnections(summarizeBrowserProfiles(params.browserProfiles ?? [])),
+    '',
+    describeEnvironmentVariables(params.environment ?? []),
+    '',
+    describeBrowserAccountEnvironments(params.accounts ?? []),
     neighbours,
     '',
     'Available skills:',
@@ -797,6 +975,9 @@ export function sanitizeMutations(
 
   for (const mutation of mutations) {
     if (typeof mutation !== 'object' || mutation === null) continue;
+    // Never let a login-state / encrypted-blob / process.env field ride into a draft through
+    // the one-shot path: drop the whole mutation like any other malformed shape.
+    if (findForbiddenAgentPayload(mutation, { actionIntent: false }) !== null) continue;
     const kind = (mutation as { kind?: unknown }).kind;
     if (typeof kind !== 'string') continue;
 

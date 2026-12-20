@@ -14,7 +14,7 @@ import {
 import { clearRunSecrets, scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
 import { BUILD_JOB_TTL_MS } from '@secondloop/db';
 import { listSkills } from './skills.js';
-import { mergeBlackboard, readBrowserProfiles } from './workbench-routes.js';
+import { mergeBlackboard, readBrowserProfiles, loadEnvironmentAndAccountSummaries } from './workbench-routes.js';
 import { runBuildAgent } from './agent.js';
 import type { Dependencies } from './deps.js';
 
@@ -201,9 +201,10 @@ export async function runBuildJob(
       await publish({ kind: 'stage', phase: 'loading_capabilities', status: 'started' });
     }
     const capStart = Date.now();
-    const [skills, profiles] = await Promise.all([
+    const [skills, profiles, envAccount] = await Promise.all([
       listSkills(deps.config.skillsRoot),
       readBrowserProfiles(deps),
+      loadEnvironmentAndAccountSummaries(deps),
     ]);
     const capDuration = Date.now() - capStart;
     if (opts.isContinuation !== true) {
@@ -250,6 +251,8 @@ export async function runBuildJob(
       skills,
       instruction: job.instruction,
       browserProfiles: profiles,
+      ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
+      ...(envAccount.accounts === undefined ? {} : { accounts: envAccount.accounts }),
       signal: controller.signal,
       ...(opts.initialRound === undefined ? {} : { initialRound: opts.initialRound }),
       ...(opts.initialRepair === undefined ? {} : { initialRepair: opts.initialRepair }),

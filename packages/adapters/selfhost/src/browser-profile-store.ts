@@ -169,6 +169,10 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async upsertProfile(params: UpsertBrowserProfileParams): Promise<BrowserProfileSummary> {
+      // P0-2: keep the named-account columns in lockstep with the legacy profile columns so a
+      // `persistLoginState` write of `auto.<domain>` is still visible to the 3A gate.
+      const domainBindings = [...params.allowedDomains];
+      const accountKind = params.profileKey.startsWith('auto.') ? 'auto' : 'named';
       const rows = await db
         .insert(browserProfiles)
         .values({
@@ -179,6 +183,8 @@ export function createSelfhostBrowserProfileStore(
           displayName: params.displayName,
           startUrl: params.startUrl,
           allowedDomains: params.allowedDomains,
+          domainBindings,
+          accountKind,
           status: 'pending_login',
           stateVersion: 0,
         })
@@ -194,6 +200,8 @@ export function createSelfhostBrowserProfileStore(
             displayName: params.displayName,
             startUrl: params.startUrl,
             allowedDomains: params.allowedDomains,
+            domainBindings,
+            accountKind,
             updatedAt: new Date(),
           },
         })

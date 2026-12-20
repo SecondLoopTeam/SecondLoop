@@ -254,17 +254,19 @@ export interface LiveLogEntry {
 }
 
 /**
- * The three kinds of human intervention a browser step can park on.
+ * The kinds of human intervention a browser step can park on.
  *
  * `browser_login`: a login wall, 2FA prompt, QR scan or CAPTCHA needs the operator in the
  * Live View. `local_network_access`: a self-hosted run wants to reach a loopback/LAN origin
  * and needs an explicit allow/deny decision. `sensitive_action`: an irreversible write is
- * about to run and needs confirmation.
+ * about to run and needs confirmation. `account_selection`: an unbound browser step targets a
+ * site with two or more account environments and needs the operator to pick one (Issue #47 3A).
  */
 export type BrowserCheckpointKind =
   | 'browser_login'
   | 'local_network_access'
-  | 'sensitive_action';
+  | 'sensitive_action'
+  | 'account_selection';
 
 /**
  * Fields every browser checkpoint carries, regardless of why it paused.
@@ -341,6 +343,29 @@ export interface SensitiveActionCheckpoint extends BrowserCheckpointBase {
 }
 
 /**
+ * One account the operator can pick from when an unbound browser step pauses on a
+ * multi-account site (Issue #47 3A). Metadata only — never login state.
+ */
+export interface AccountSelectionCandidate {
+  profileKey: string;
+  alias: string;
+  status: 'active' | 'expired' | 'pending_login';
+  legacyAuto?: boolean;
+  description?: string;
+}
+
+/**
+ * An unbound browser step targets a site with >= 2 account environments and must not silently
+ * pick one. The operator chooses a candidate; the chosen `profileKey` is returned as
+ * `selectedProfileKey` on `resolveInterruption` (Issue #47 3A runtime fail-closed).
+ */
+export interface AccountSelectionCheckpoint extends BrowserCheckpointBase {
+  checkpointKind: 'account_selection';
+  /** The real accounts the operator can choose between, metadata only. */
+  candidates: AccountSelectionCandidate[];
+}
+
+/**
  * Unified in-run human pause protocol for every browser intervention.
  *
  * Discriminated on `checkpointKind`; each variant adds only the fields its UI needs while
@@ -349,7 +374,8 @@ export interface SensitiveActionCheckpoint extends BrowserCheckpointBase {
 export type BrowserCheckpoint =
   | BrowserLoginCheckpointVariant
   | LocalNetworkAccessCheckpoint
-  | SensitiveActionCheckpoint;
+  | SensitiveActionCheckpoint
+  | AccountSelectionCheckpoint;
 
 /** Backwards-compatible alias for the login variant of the unified checkpoint union. */
 export type BrowserLoginCheckpoint = Extract<

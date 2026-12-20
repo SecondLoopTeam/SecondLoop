@@ -34,6 +34,32 @@ export interface McpServerConnection {
   tools: readonly McpToolDefinition[];
 }
 
+/**
+ * Host environment / browser-account administration tools (Issue #47 WP3).
+ *
+ * These are builder / control-plane tools only. A sandboxed Skill must never be able to call
+ * them — not even by listing one in `SKILL.md`'s `allowedTools` or if a compromised MCP server
+ * advertises a tool with one of these names. Filtering happens on the bare tool name so both
+ * `mcp__server__tool` and the bare browser-server form are covered.
+ */
+export const SKILL_FORBIDDEN_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'list_environment_variables',
+  'list_browser_accounts',
+  'bind_step_environment',
+  'create_environment_variable',
+  'update_environment_variable',
+  'request_browser_account_login',
+  'read_environment_variable',
+  'delete_environment_variable',
+  'reveal_environment_variable',
+]);
+
+/** True when a tool name (bare or `mcp__<server>__<tool>`) may never reach a Skill. */
+export function isSkillForbiddenToolName(name: string): boolean {
+  const bare = name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+  return SKILL_FORBIDDEN_TOOL_NAMES.has(bare);
+}
+
 export interface McpToolAdapterOptions {
   /**
    * `SKILL.md` `allowedTools`. When present, only these names survive; a name may be the
@@ -117,6 +143,11 @@ export function toAgentTools(
       // `createMcpToolName` already separates them; if it still collides, drop the later one
       // rather than letting the model call whichever won.
       if (taken.has(registered)) continue;
+      // Never expose a control-plane environment/account admin tool to a sandboxed Skill,
+      // even if the server advertises it or `allowedTools` names it.
+      if (isSkillForbiddenToolName(definition.name) || isSkillForbiddenToolName(registered)) {
+        continue;
+      }
       if (allow !== null && !isAllowed(allow, connection.server, definition.name, registered)) {
         continue;
       }

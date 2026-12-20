@@ -54,6 +54,8 @@ export type {
 
 export type {
   AccessibleNameSource,
+  AccountSelectionCandidate,
+  AccountSelectionCheckpoint,
   AuthWallKind,
   BrowserCheckpoint,
   BrowserCheckpointBase,
@@ -159,6 +161,7 @@ export {
 
 export type {
   PreflightAction,
+  PreflightBrowserAccount,
   PreflightCategory,
   PreflightInput,
   PreflightItem,

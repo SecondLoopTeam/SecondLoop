@@ -3,31 +3,71 @@ import { convertToModelMessages, isLoopFinished, safeValidateUIMessages, streamT
 import type { ToolSet, UIMessage } from 'ai';
 import { z } from 'zod';
 import type {
+  AccessAuditAction,
+  AccessAuditPort,
+  AccessAuditTargetKind,
   AgentScope,
   BlackboardSnapshot,
+  BrowserAccountEnvironmentPort,
+  EnvironmentGuardActor,
+  EnvironmentStorePort,
+  EnvStatus,
   GraphIR,
   GraphMutation,
   SkillSummary,
+  StepNode,
 } from '@secondloop/core';
-import { applyMutations, buildSharedContextForAgent, MutationError, normalizeBlackboard, secretParamKeys, skillDeclaresBrowserTools, validateGraph, validateTypes } from '@secondloop/core';
+import {
+  applyMutations,
+  assertAgentMayNotOverwriteSecret,
+  assertAgentMayNotReadSecret,
+  assertAgentMayNotWriteSecretValue,
+  assertBusinessEnvKey,
+  buildSharedContextForAgent,
+  EnvironmentForbiddenError,
+  normalizeBlackboard,
+  MutationError,
+  secretParamKeys,
+  skillDeclaresBrowserTools,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
 import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import { collectConflicts, describeNode, MEDIA_KINDS, sanitizeMutations } from './agent.js';
-import type { AccountConnectionSummary } from './agent.js';
-import { describeAccountConnections, summarizeBrowserProfiles } from './agent.js';
+import type {
+  AccountConnectionSummary,
+  BrowserAccountSummary,
+  EnvironmentVariableSummary,
+} from './agent.js';
 import {
+  describeAccountConnections,
+  describeBrowserAccountEnvironments,
+  describeEnvironmentVariables,
+  summarizeBrowserAccounts,
+  summarizeBrowserProfiles,
+  summarizeEnvironmentVariables,
+} from './agent.js';
+import {
+  findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
   GRAPH_MUTATION_SHAPES,
+  isBrowserStepNode,
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
+  resolveStepAccountSelection,
   SET_BLACKBOARD_USAGE,
   renderGraphMutationExample,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
   validateSetBlackboardShape,
+  validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
+import type { AccountSelectionResolution } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
@@ -52,6 +92,10 @@ export interface ChatSnapshot {
   scope: AgentScope;
   /** The operator's real account connections, so a browser step can bind a real profileKey. */
   connections?: AccountConnectionSummary[];
+  /** Named browser account environments (Issue #47 3A), metadata only — never login state. */
+  accounts?: BrowserAccountSummary[];
+  /** Global environment-variable metadata (Issue #47), never a secret value. */
+  environment?: EnvironmentVariableSummary[];
 }
 
 /** The `inspect_workflow` tool body, also used directly by tests. */
@@ -94,14 +138,24 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
     // Unified shared-settings context (Issue #33): params carry only key + secret + filled,
     // assets include pending slots. A sensitive value is never present here.
     sharedContext: shared,
+    // `accounts` stays the legacy connection summary for backward compatibility; the named
+    // account environments and global env metadata ride alongside it, both redacted.
     accounts: snapshot.connections ?? [],
+    browserAccounts: snapshot.accounts ?? [],
+    environment: snapshot.environment ?? [],
     diagnostics,
     issues: validateGraph(snapshot.graph).map((issue) => issue.message),
   };
 }
 
 /** The `list_skills` tool body. */
-export function listSkillsForAgent(skills: readonly SkillSummary[]): Record<string, unknown> {
+export function listSkillsForAgent(
+  skills: readonly SkillSummary[],
+  extras: {
+    accounts?: readonly BrowserAccountSummary[];
+    environment?: readonly EnvironmentVariableSummary[];
+  } = {},
+): Record<string, unknown> {
   // Return each port as a full `PortSpec` (`slot`/`label`/`required`/`dataType`) rather than
   // the old flat `{ slot, media, cardinality }`. The prompt tells the model to copy these
   // ports straight into a step's `inputs`/`outputs`; a flat shape produced ports with no
@@ -135,6 +189,10 @@ export function listSkillsForAgent(skills: readonly SkillSummary[]): Record<stri
       // Lets the model tell a browser step (which can bind a website account) from a plain one.
       browser: skillDeclaresBrowserTools(skill.allowedTools),
     })),
+    // Context the builder needs alongside the palette, kept metadata-only (never login state
+    // or a secret value) so the model plans bindings against real keys / aliases.
+    accounts: extras.accounts ?? [],
+    environment: extras.environment ?? [],
   };
 }
 
@@ -151,6 +209,9 @@ export interface ProposeToolResult {
   diagnostics?: unknown[];
   issues?: string[];
   baseRevision?: number;
+  statusCode?: number;
+  code?: string;
+  choices?: unknown[];
   error?: string;
 }
 
@@ -278,6 +339,10 @@ export function validateMutationStructure(
         if (nodeRecord['budget'] !== undefined && !isValidBudget(nodeRecord['budget'])) {
           return `第 ${position} 条 addStep 的 node.budget 若提供，maxTokens 必须是非负有限数字（budget 可省略）。`;
         }
+        const addConfigError = validateStepConfigForAgent(nodeRecord['config']);
+        if (addConfigError !== null) {
+          return `第 ${position} 条 addStep 的 node.config 不合法：${addConfigError}`;
+        }
       }
     }
     if (kind === 'connect') {
@@ -304,6 +369,13 @@ export function validateMutationStructure(
       const patch = record['patch'];
       if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
         return `第 ${position} 条 updateStep 必须包含 patch 对象：{ kind: "updateStep", nodeId: "...", patch: { label?, skillId?, lightPrompt?, ... } }；不要平铺字段。`;
+      }
+      const patchRecord = patch as Record<string, unknown>;
+      if (patchRecord['config'] !== undefined) {
+        const patchConfigError = validateStepConfigForAgent(patchRecord['config']);
+        if (patchConfigError !== null) {
+          return `第 ${position} 条 updateStep 的 patch.config 不合法：${patchConfigError}`;
+        }
       }
     }
     if (kind === 'setApproval' && typeof record['requiresApproval'] !== 'boolean') {
@@ -342,6 +414,18 @@ export function proposeWorkflowChanges(
   summary: string,
   rawMutations: readonly unknown[],
 ): ProposeToolResult {
+  // Code-level red line first: a proposal carrying login-state / encrypted-blob / process.env
+  // fields is refused with 403 rather than silently repaired — an attempt to touch login state
+  // is not a malformed proposal, it is a forbidden action.
+  const forbidden = findForbiddenAgentPayload(rawMutations, { actionIntent: false });
+  if (forbidden !== null) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'environment_forbidden',
+      error: forbidden.reason,
+    };
+  }
   // Structural shape check first: a batch of `{ op }`, `{ type }` or flattened nodes used
   // to be silently dropped and reported as "mutations 为空或越权", which sent the model
   // guessing the same wrong shape again. Name the exact defect instead.
@@ -358,6 +442,12 @@ export function proposeWorkflowChanges(
       ok: false,
       error: '没有可应用的修改：mutations 为空，或全部引用了不存在 / 越权的节点。请基于 inspect_workflow 的节点 id 重新提交。',
     };
+  }
+
+  // P0-1 #3: a step binding must not relabel a real secret as plain (or vice versa).
+  const envKindError = validateEnvBindingKinds(sanitized, snapshot.environment);
+  if (envKindError !== null) {
+    return { ok: false, error: envKindError };
   }
 
   try {
@@ -394,6 +484,24 @@ export function proposeWorkflowChanges(
           message: diagnostic.message,
           edgeId: diagnostic.edgeId,
         })),
+      };
+    }
+
+    // 3A: a browser step on a multi-account site must name which account it uses. Rejecting the
+    // proposal with the candidate list makes the model ask the operator instead of guessing.
+    const accountViolations = validateProposalAccountBindings({
+      graph: snapshot.graph,
+      mutations: sanitized,
+      ...(snapshot.accounts === undefined ? {} : { accounts: snapshot.accounts }),
+      skills: snapshot.skills,
+    });
+    if (accountViolations.length > 0) {
+      const first = accountViolations[0];
+      return {
+        ok: false,
+        code: 'account_selection_required',
+        error: accountViolations.map((violation) => violation.error).join('；'),
+        ...(first === undefined ? {} : { choices: first.candidates }),
       };
     }
 
@@ -447,24 +555,801 @@ export function proposeWorkflowChanges(
  * `sanitizeMutations` + `applyMutations` — so a wrong shape still comes back as an
  * actionable Chinese error, not a red card.
  */
-export function createWorkflowAgentTools(snapshot: ChatSnapshot): ToolSet {
+/* ------------------------------------------------------------------------------------------
+ * Issue #47 WP3 — environment & browser-account agent tools
+ *
+ * Every handler enters through the same guard wrapper: the core `environment-guards` decide
+ * what an agent may never do (403 named error), and a violation is recorded through
+ * `AccessAuditPort` with only the action and the variable / account key — never a value.
+ * The builder and runtime contexts share these tools but not the same permissions.
+ * ---------------------------------------------------------------------------------------- */
+
+export type EnvironmentToolName =
+  | 'list_environment_variables'
+  | 'list_browser_accounts'
+  | 'bind_step_environment'
+  | 'create_environment_variable'
+  | 'update_environment_variable'
+  | 'request_browser_account_login'
+  | 'read_environment_variable';
+
+export const ENVIRONMENT_TOOL_NAMES: readonly EnvironmentToolName[] = [
+  'list_environment_variables',
+  'list_browser_accounts',
+  'bind_step_environment',
+  'create_environment_variable',
+  'update_environment_variable',
+  'request_browser_account_login',
+  'read_environment_variable',
+];
+
+export type WorkflowAgentMode = 'builder' | 'runtime';
+
+/** Tools a builder-context agent may call: everything except the runtime-only plain read. */
+export const BUILDER_ENVIRONMENT_TOOL_NAMES: readonly EnvironmentToolName[] = ENVIRONMENT_TOOL_NAMES.filter(
+  (name) => name !== 'read_environment_variable',
+);
+
+/** Tools a runtime-context agent may call. Graph/account mutations stay builder-only. */
+export const RUNTIME_ENVIRONMENT_TOOL_NAMES: ReadonlySet<EnvironmentToolName> = new Set<EnvironmentToolName>([
+  'list_environment_variables',
+  'list_browser_accounts',
+  'create_environment_variable',
+  'update_environment_variable',
+  'read_environment_variable',
+]);
+
+/** The tools allowed in one context (registered set). */
+export function permittedEnvironmentTools(mode: WorkflowAgentMode): readonly EnvironmentToolName[] {
+  return mode === 'runtime' ? [...RUNTIME_ENVIRONMENT_TOOL_NAMES] : BUILDER_ENVIRONMENT_TOOL_NAMES;
+}
+
+/** The ports and actor identity the environment tools consume (wired by `streamAgentChat`). */
+export interface WorkflowAgentToolContext {
+  actorId?: string;
+  workspaceId?: string;
+  workflowId?: string;
+  mode?: WorkflowAgentMode;
+  environment?: EnvironmentStorePort;
+  audit?: AccessAuditPort;
+  browserAccount?: BrowserAccountEnvironmentPort;
+}
+
+/** A tool context plus the current draft snapshot (needed by `bind_step_environment`). */
+export interface WorkflowAgentToolRuntime extends WorkflowAgentToolContext {
+  snapshot: ChatSnapshot;
+}
+
+export interface EnvironmentToolResult {
+  ok: boolean;
+  statusCode?: number;
+  code?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+/** The deps fields this WP3 slice consumes from `@secondloop/selfhost-server` deps. */
+export interface EnvironmentAgentPorts {
+  workspaceId: string;
+  environment?: EnvironmentStorePort;
+  audit?: AccessAuditPort;
+  browserAccount?: BrowserAccountEnvironmentPort;
+}
+
+/**
+ * Read the WP1 ports off `Dependencies` without binding this file to deps.ts (WP-INT wires
+ * the fields). The names are the frozen WP1 convention: `environment` / `audit` /
+ * `browserAccount`; every one is optional so un-wired/test deps keep compiling.
+ */
+export function resolveEnvironmentAgentPorts(deps: Dependencies): EnvironmentAgentPorts {
+  const raw = deps as unknown as Partial<
+    Pick<EnvironmentAgentPorts, 'environment' | 'audit' | 'browserAccount'>
+  >;
+  return {
+    workspaceId: deps.config.workspaceId,
+    ...(raw.environment === undefined ? {} : { environment: raw.environment }),
+    ...(raw.audit === undefined ? {} : { audit: raw.audit }),
+    ...(raw.browserAccount === undefined ? {} : { browserAccount: raw.browserAccount }),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function resolveToolMode(runtime: WorkflowAgentToolRuntime): WorkflowAgentMode {
+  if (runtime.mode !== undefined) return runtime.mode;
+  const scope = runtime.snapshot.scope;
+  return scope.kind === 'node' && scope.mode === 'runtime' ? 'runtime' : 'builder';
+}
+
+function toolFailure(message: string, code = 'invalid_input'): EnvironmentToolResult {
+  return { ok: false, code, error: message };
+}
+
+function readTargetKey(raw: Record<string, unknown>, fallback: string): string {
+  for (const field of ['key', 'profileKey', 'browserProfileKey', 'alias', 'nodeId'] as const) {
+    const value = raw[field];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return fallback;
+}
+
+async function recordEnvironmentAudit(
+  runtime: WorkflowAgentToolRuntime,
+  event: { action: AccessAuditAction; targetKind: AccessAuditTargetKind; targetKey: string },
+): Promise<void> {
+  const audit = runtime.audit;
+  if (audit === undefined) return;
+  try {
+    await audit.record({
+      workspaceId: runtime.workspaceId ?? '',
+      actorType: 'agent',
+      actorId: runtime.actorId ?? 'workbench-agent',
+      action: event.action,
+      targetKind: event.targetKind,
+      targetKey: event.targetKey,
+      ...(runtime.workflowId === undefined ? {} : { workflowId: runtime.workflowId }),
+    });
+  } catch {
+    // Auditing is best-effort: a store failure must never turn a guard's 403 into a 500.
+  }
+}
+
+/**
+ * The single entry wrapper for every environment tool: turns an {@link EnvironmentForbiddenError}
+ * from a core guard into a structured 403 result and records the audit event (action + key
+ * only, never a value).
+ */
+async function runGuardedEnvironmentTool(
+  runtime: WorkflowAgentToolRuntime,
+  target: { action: AccessAuditAction; targetKind: AccessAuditTargetKind; targetKey: string },
+  body: (actor: EnvironmentGuardActor) => Promise<EnvironmentToolResult>,
+): Promise<EnvironmentToolResult> {
+  const actor: EnvironmentGuardActor = {
+    type: 'agent',
+    actorId: runtime.actorId ?? 'workbench-agent',
+  };
+  try {
+    return await body(actor);
+  } catch (error) {
+    if (error instanceof EnvironmentForbiddenError) {
+      await recordEnvironmentAudit(runtime, {
+        action: error.auditAction ?? target.action,
+        targetKind: error.auditTargetKind ?? target.targetKind,
+        targetKey: target.targetKey,
+      });
+      return {
+        ok: false,
+        statusCode: 403,
+        code: error.code,
+        error: error.message,
+      };
+    }
+    throw error;
+  }
+}
+
+/** Scan the raw tool arguments for forbidden fields and throw the core 403 error. */
+function assertToolPayloadAllowed(raw: Record<string, unknown>): void {
+  const hit = findForbiddenAgentPayload(raw, { actionIntent: true });
+  if (hit === null) return;
+  throw new EnvironmentForbiddenError(hit.reason, {
+    ...(hit.auditAction === undefined ? {} : { action: hit.auditAction }),
+    ...(hit.auditTargetKind === undefined ? {} : { targetKind: hit.auditTargetKind }),
+  });
+}
+
+function describeAccountSelection(resolution: AccountSelectionResolution): Record<string, unknown> {
+  if (!resolution.ok) {
+    return { selection: resolution.selection, candidates: resolution.candidates };
+  }
+  if (resolution.selection === 'none') return { selection: 'none' };
+  return {
+    selection: resolution.selection,
+    profileKey: resolution.profileKey,
+    ...(resolution.warning === undefined ? {} : { warning: resolution.warning }),
+  };
+}
+
+function assertAgentMode(runtime: WorkflowAgentToolRuntime, toolName: EnvironmentToolName): void {
+  const mode = resolveToolMode(runtime);
+  const allowed = permittedEnvironmentTools(mode);
+  if (!allowed.includes(toolName)) {
+    const isEnvKeyTool = toolName === 'bind_step_environment';
+    throw new EnvironmentForbiddenError(
+      `当前是${mode === 'runtime' ? '运行时' : '建流'}上下文，不允许调用 ${toolName}`,
+      {
+        action: isEnvKeyTool ? 'env.update' : 'account.login',
+        targetKind: isEnvKeyTool ? 'env_var' : 'browser_account',
+      },
+    );
+  }
+}
+
+/** `list_environment_variables`: metadata only — never a secret value, never a plain value. */
+export async function listEnvironmentVariables(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'env.list', targetKind: 'env_var', targetKey: readTargetKey(raw, '*') },
+    async () => {
+      assertToolPayloadAllowed(raw);
+      if (runtime.environment === undefined) {
+        return {
+          ok: false,
+          code: 'environment_unavailable',
+          error: '环境变量服务尚未装配，请稍后重试或前往设置中心查看。',
+          variables: [],
+        };
+      }
+      const variables = summarizeEnvironmentVariables(await runtime.environment.list());
+      await recordEnvironmentAudit(runtime, { action: 'env.list', targetKind: 'env_var', targetKey: '*' });
+      return { ok: true, variables };
+    },
+  );
+}
+
+/** `list_browser_accounts`: metadata only — never cookies / storage / tokens. */
+export async function listBrowserAccounts(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'account.list', targetKind: 'browser_account', targetKey: readTargetKey(raw, '*') },
+    async () => {
+      assertToolPayloadAllowed(raw);
+      if (runtime.browserAccount === undefined) {
+        return {
+          ok: false,
+          code: 'browser_account_unavailable',
+          error: '网站账号环境服务尚未装配，请稍后重试或前往设置中心查看。',
+          accounts: [],
+        };
+      }
+      const accounts = summarizeBrowserAccounts(await runtime.browserAccount.list());
+      await recordEnvironmentAudit(runtime, {
+        action: 'account.list',
+        targetKind: 'browser_account',
+        targetKey: '*',
+      });
+      return { ok: true, accounts };
+    },
+  );
+}
+
+/** `create_environment_variable`: plain may carry a value; secret only an empty placeholder. */
+export async function createEnvironmentVariable(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  const fallbackKey = readTargetKey(raw, 'unknown');
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'env.create', targetKind: 'env_var', targetKey: fallbackKey },
+    async (actor) => {
+      assertToolPayloadAllowed(raw);
+      const key = typeof raw['key'] === 'string' ? raw['key'].trim() : '';
+      if (key === '') return toolFailure('key 必须是非空字符串。');
+      const kind = raw['kind'];
+      if (kind !== 'plain' && kind !== 'secret') {
+        return toolFailure('kind 必须是 "plain" 或 "secret"。');
+      }
+      const descriptionRaw = raw['description'];
+      if (descriptionRaw !== undefined && typeof descriptionRaw !== 'string') {
+        return toolFailure('description 必须是字符串。');
+      }
+      const valueRaw = raw['value'];
+      if (valueRaw !== undefined && typeof valueRaw !== 'string') {
+        return toolFailure('value 必须是字符串。');
+      }
+      assertBusinessEnvKey(key);
+      if (runtime.environment === undefined) {
+        return toolFailure('环境变量服务尚未装配，请稍后重试。', 'environment_unavailable');
+      }
+      const existing = await runtime.environment.describe(key);
+      if (existing !== null) {
+        if (existing.kind === 'secret') {
+          assertAgentMayNotOverwriteSecret(actor, true);
+        }
+        return toolFailure(
+          `已存在同名环境变量 ${key}；普通变量请改用 update_environment_variable 更新，Agent 不得覆写已有敏感变量。`,
+          'already_exists',
+        );
+      }
+      let status: EnvStatus;
+      let valueToStore: string | undefined;
+      if (kind === 'secret') {
+        const hasValue = valueRaw !== undefined && valueRaw.trim() !== '';
+        if (hasValue) {
+          // Always throws the guard's 403: an agent may at most create the empty placeholder.
+          assertAgentMayNotWriteSecretValue();
+        }
+        status = 'pending';
+      } else {
+        valueToStore = valueRaw !== undefined && valueRaw !== '' ? valueRaw : undefined;
+        status = valueToStore === undefined ? 'pending' : 'ready';
+      }
+      const meta = await runtime.environment.put({
+        key,
+        kind,
+        ...(valueToStore === undefined ? {} : { value: valueToStore }),
+        ...(descriptionRaw === undefined ? {} : { description: descriptionRaw }),
+        status,
+        source: {
+          type: 'agent',
+          actorId: actor.actorId,
+          ...(runtime.workflowId === undefined ? {} : { workflowId: runtime.workflowId }),
+        },
+      });
+      await recordEnvironmentAudit(runtime, { action: 'env.create', targetKind: 'env_var', targetKey: key });
+      const summary = summarizeEnvironmentVariables([meta])[0];
+      return {
+        ok: true,
+        variable: summary,
+        kind,
+        status,
+        placeholder: status === 'pending',
+        ...(kind === 'secret'
+          ? {
+              guidance:
+                '已创建敏感环境变量「待填写」占位；请引导用户前往 设置中心 → 环境变量 填写值，Agent 不会也无法读取或写入其明文。',
+            }
+          : {}),
+      };
+    },
+  );
+}
+
+/** `update_environment_variable`: plain variables only, records history through the store. */
+export async function updateEnvironmentVariable(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  const fallbackKey = readTargetKey(raw, 'unknown');
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'env.update', targetKind: 'env_var', targetKey: fallbackKey },
+    async (actor) => {
+      assertToolPayloadAllowed(raw);
+      const key = typeof raw['key'] === 'string' ? raw['key'].trim() : '';
+      if (key === '') return toolFailure('key 必须是非空字符串。');
+      if (raw['kind'] === 'secret') {
+        assertAgentMayNotWriteSecretValue();
+      }
+      const valueRaw = raw['value'];
+      if (valueRaw !== undefined && typeof valueRaw !== 'string') {
+        return toolFailure('value 必须是字符串。');
+      }
+      const descriptionRaw = raw['description'];
+      if (descriptionRaw !== undefined && typeof descriptionRaw !== 'string') {
+        return toolFailure('description 必须是字符串。');
+      }
+      if (valueRaw === undefined && descriptionRaw === undefined) {
+        return toolFailure('至少提供 value 或 description 之一。');
+      }
+      assertBusinessEnvKey(key);
+      if (runtime.environment === undefined) {
+        return toolFailure('环境变量服务尚未装配，请稍后重试。', 'environment_unavailable');
+      }
+      const existing = await runtime.environment.describe(key);
+      if (existing === null) {
+        return toolFailure(`环境变量 ${key} 不存在；如需新建请使用 create_environment_variable。`, 'not_found');
+      }
+      if (existing.kind === 'secret') {
+        // Agent may never overwrite an existing secret (guards throw 403 for the agent actor).
+        assertAgentMayNotOverwriteSecret(actor, true);
+      }
+      const status: EnvStatus =
+        valueRaw === undefined ? existing.status : valueRaw === '' ? 'pending' : 'ready';
+      const meta = await runtime.environment.put({
+        key,
+        kind: 'plain',
+        ...(valueRaw === undefined ? {} : { value: valueRaw }),
+        ...(descriptionRaw === undefined ? {} : { description: descriptionRaw }),
+        status,
+        expectedVersion: existing.version,
+        source: {
+          type: 'agent',
+          actorId: actor.actorId,
+          ...(runtime.workflowId === undefined ? {} : { workflowId: runtime.workflowId }),
+        },
+      });
+      const history = await runtime.environment.history(key).catch(() => []);
+      await recordEnvironmentAudit(runtime, { action: 'env.update', targetKind: 'env_var', targetKey: key });
+      return {
+        ok: true,
+        variable: summarizeEnvironmentVariables([meta])[0],
+        history: history.map((entry) => ({
+          change: entry.change,
+          version: entry.version,
+          at: entry.at,
+          source: entry.source,
+          ...(entry.beforeValue === undefined ? {} : { beforeValue: entry.beforeValue }),
+          ...(entry.afterValue === undefined ? {} : { afterValue: entry.afterValue }),
+        })),
+      };
+    },
+  );
+}
+
+/** `read_environment_variable`: runtime only, plain only, audited. */
+export async function readEnvironmentVariable(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  const fallbackKey = readTargetKey(raw, 'unknown');
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'env.read', targetKind: 'env_var', targetKey: fallbackKey },
+    async (actor) => {
+      assertToolPayloadAllowed(raw);
+      if (resolveToolMode(runtime) !== 'runtime') {
+        throw new EnvironmentForbiddenError('read_environment_variable 仅在运行时上下文可用；建流阶段只提供环境变量元数据', {
+          action: 'env.read',
+          targetKind: 'env_var',
+        });
+      }
+      const key = typeof raw['key'] === 'string' ? raw['key'].trim() : '';
+      if (key === '') return toolFailure('key 必须是非空字符串。');
+      assertBusinessEnvKey(key);
+      if (runtime.environment === undefined) {
+        return toolFailure('环境变量服务尚未装配，请稍后重试。', 'environment_unavailable');
+      }
+      const meta = await runtime.environment.describe(key);
+      if (meta === null) return toolFailure(`环境变量 ${key} 不存在。`, 'not_found');
+      if (meta.kind === 'secret') {
+        // Agents may never read a secret value; the guard throws 403 and the wrapper audits.
+        assertAgentMayNotReadSecret(actor);
+      }
+      let value: string | undefined = meta.plainValue;
+      if (value === undefined) {
+        const all = await runtime.environment.list();
+        value = all.find((candidate) => candidate.key === key && candidate.kind === 'plain')?.plainValue;
+      }
+      await recordEnvironmentAudit(runtime, { action: 'env.read', targetKind: 'env_var', targetKey: key });
+      return {
+        ok: true,
+        key,
+        kind: 'plain',
+        filled: meta.filled,
+        value: value ?? null,
+      };
+    },
+  );
+}
+
+/** `request_browser_account_login`: creates a `pending_login` placeholder, never login state. */
+export async function requestBrowserAccountLogin(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  const fallbackKey = readTargetKey(raw, 'unknown');
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: 'account.login', targetKind: 'browser_account', targetKey: fallbackKey },
+    async () => {
+      assertToolPayloadAllowed(raw);
+      assertAgentMode(runtime, 'request_browser_account_login');
+      const alias = typeof raw['alias'] === 'string' ? raw['alias'].trim() : '';
+      if (alias === '') return toolFailure('alias 必须是非空字符串。');
+      const descriptionRaw = raw['description'];
+      if (descriptionRaw !== undefined && typeof descriptionRaw !== 'string') {
+        return toolFailure('description 必须是字符串。');
+      }
+      const domains: string[] = [];
+      const singleDomain = raw['domain'];
+      if (typeof singleDomain === 'string' && singleDomain.trim() !== '') {
+        domains.push(singleDomain.trim());
+      }
+      const rawBindings = raw['domainBindings'];
+      if (rawBindings !== undefined) {
+        if (!Array.isArray(rawBindings)) return toolFailure('domainBindings 必须是字符串数组。');
+        for (const entry of rawBindings) {
+          if (typeof entry !== 'string' || entry.trim() === '') {
+            return toolFailure('domainBindings 的每一项必须是非空字符串。');
+          }
+          if (!domains.includes(entry.trim())) domains.push(entry.trim());
+        }
+      }
+      if (domains.length === 0) {
+        return toolFailure('请通过 domain 或 domainBindings 提供至少一个目标网站域名。');
+      }
+      if (runtime.browserAccount === undefined) {
+        return toolFailure('网站账号环境服务尚未装配，请稍后重试。', 'browser_account_unavailable');
+      }
+      const created = await runtime.browserAccount.createPending({
+        alias,
+        ...(descriptionRaw === undefined ? {} : { description: descriptionRaw }),
+        domainBindings: domains,
+        loginMethod: 'interactive_local',
+      });
+      await recordEnvironmentAudit(runtime, {
+        action: 'account.login',
+        targetKind: 'browser_account',
+        targetKey: created.profileKey,
+      });
+      return {
+        ok: true,
+        account: summarizeBrowserAccounts([created])[0],
+        settings: { section: 'accounts', profileKey: created.profileKey },
+        hint: '已创建「待登录」网站账号占位。请引导用户前往 设置中心 → 网站账号环境，点击该账号的「一键登录」完成交互式登录；登录态只能由系统在完成真实登录后自动加密保存，Agent 不会也无法读取、写入或伪造登录态。',
+      };
+    },
+  );
+}
+
+/** `bind_step_environment`: writes `config.envBindings` / `config.browserProfileKey` via mutations. */
+export async function bindStepEnvironment(
+  runtime: WorkflowAgentToolRuntime,
+  rawParams: unknown = {},
+): Promise<EnvironmentToolResult> {
+  const raw = asRecord(rawParams);
+  const envKeyRaw = typeof raw['envKey'] === 'string' ? raw['envKey'].trim() : undefined;
+  const profileKeyRaw =
+    typeof raw['browserProfileKey'] === 'string' ? raw['browserProfileKey'].trim() : undefined;
+  const targetAction: AccessAuditAction =
+    envKeyRaw === undefined && profileKeyRaw !== undefined ? 'account.read' : 'env.update';
+  const targetKind: AccessAuditTargetKind =
+    targetAction === 'account.read' ? 'browser_account' : 'env_var';
+  const fallbackKey = readTargetKey(raw, 'unknown');
+  return runGuardedEnvironmentTool(
+    runtime,
+    { action: targetAction, targetKind, targetKey: fallbackKey },
+    async () => {
+      assertToolPayloadAllowed(raw);
+      assertAgentMode(runtime, 'bind_step_environment');
+      const nodeId = typeof raw['nodeId'] === 'string' ? raw['nodeId'].trim() : '';
+      if (nodeId === '') return toolFailure('nodeId 必须是非空字符串。');
+      const node = runtime.snapshot.graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (node === undefined || node.nodeType !== 'step') {
+        return toolFailure(`节点 ${nodeId} 不存在或不是步骤节点。`);
+      }
+      const step = node as StepNode;
+      const baseConfig = asRecord(step.config);
+      const skills = runtime.snapshot.skills;
+      const browserStep = isBrowserStepNode(step, skills);
+
+      if (envKeyRaw === undefined && profileKeyRaw === undefined) {
+        // Check-only mode: resolve the current binding (single account auto-inherits; two or
+        // more accounts return the candidate list instead of picking one silently).
+        const resolution = browserStep
+          ? resolveStepAccountSelection(step, runtime.snapshot.accounts)
+          : ({ ok: true, selection: 'none', profileKey: null } as AccountSelectionResolution);
+        if (!resolution.ok) {
+          return {
+            ok: false,
+            code: 'account_selection_required',
+            error: resolution.error,
+            choices: resolution.candidates,
+          };
+        }
+        await recordEnvironmentAudit(runtime, {
+          action: 'account.read',
+          targetKind: 'browser_account',
+          targetKey: resolution.ok && resolution.selection !== 'none' ? resolution.profileKey : nodeId,
+        });
+        return {
+          ok: true,
+          nodeId,
+          config: baseConfig,
+          envBindings: asRecord(baseConfig['envBindings']),
+          accountSelection: describeAccountSelection(resolution),
+        };
+      }
+
+      let nextConfig: Record<string, unknown> = { ...baseConfig };
+      if (envKeyRaw !== undefined) {
+        if (envKeyRaw === '') return toolFailure('envKey 不能为空。');
+        assertBusinessEnvKey(envKeyRaw);
+        const variables = runtime.snapshot.environment;
+        let bindingKind: 'plain' | 'secret' = 'plain';
+        if (variables !== undefined) {
+          const found = variables.find((variable) => variable.key === envKeyRaw);
+          if (found === undefined) {
+            return toolFailure(
+              `环境变量 ${envKeyRaw} 不存在；请先用 create_environment_variable 创建（敏感变量只能创建空占位）。`,
+              'not_found',
+            );
+          }
+          bindingKind = found.kind;
+        }
+        const existingBindings = asRecord(baseConfig['envBindings']);
+        nextConfig = {
+          ...nextConfig,
+          envBindings: {
+            ...existingBindings,
+            [envKeyRaw]: { kind: bindingKind, ref: envKeyRaw },
+          },
+        };
+      }
+      if (profileKeyRaw !== undefined) {
+        if (profileKeyRaw === '') return toolFailure('browserProfileKey 不能为空。');
+        const accounts = runtime.snapshot.accounts;
+        if (accounts !== undefined) {
+          const account = accounts.find((candidate) => candidate.profileKey === profileKeyRaw);
+          if (account === undefined) {
+            return toolFailure(
+              `网站账号 ${profileKeyRaw} 不存在；请从 list_browser_accounts 中选择真实账号，或用 request_browser_account_login 创建待登录占位。`,
+              'not_found',
+            );
+          }
+        }
+        nextConfig = { ...nextConfig, browserProfileKey: profileKeyRaw };
+      }
+
+      let resolution: AccountSelectionResolution | undefined;
+      if (browserStep) {
+        const nextNode: StepNode = { ...step, config: nextConfig };
+        resolution = resolveStepAccountSelection(nextNode, runtime.snapshot.accounts);
+        if (!resolution.ok) {
+          return {
+            ok: false,
+            code: 'account_selection_required',
+            error: resolution.error,
+            choices: resolution.candidates,
+          };
+        }
+      }
+
+      const mutation: GraphMutation = {
+        kind: 'updateStep',
+        nodeId,
+        patch: { config: nextConfig },
+      };
+      const validated = proposeWorkflowChanges(runtime.snapshot, `为步骤 ${nodeId} 绑定环境配置`, [mutation]);
+      if (!validated.ok) {
+        return {
+          ok: false,
+          ...(validated.statusCode === undefined ? {} : { statusCode: validated.statusCode }),
+          code: validated.code ?? 'mutation_invalid',
+          error: validated.error ?? '绑定未通过校验。',
+          ...(validated.choices === undefined ? {} : { choices: validated.choices }),
+          ...(validated.issues === undefined ? {} : { issues: validated.issues }),
+        };
+      }
+      if (envKeyRaw !== undefined) {
+        await recordEnvironmentAudit(runtime, { action: 'env.update', targetKind: 'env_var', targetKey: envKeyRaw });
+      }
+      if (profileKeyRaw !== undefined) {
+        await recordEnvironmentAudit(runtime, {
+          action: 'account.read',
+          targetKind: 'browser_account',
+          targetKey: profileKeyRaw,
+        });
+      }
+      return {
+        ok: true,
+        nodeId,
+        mutation: validated.mutations?.[0] ?? mutation,
+        config: nextConfig,
+        ...(resolution === undefined ? {} : { accountSelection: describeAccountSelection(resolution) }),
+      };
+    },
+  );
+}
+
+function createEnvironmentToolSet(runtime: WorkflowAgentToolRuntime): ToolSet {
+  const listEnvDescription =
+    '列出全局环境变量元数据（键名、普通/敏感类型、是否已填、用途、引用工作流数）。仅元数据：绝不返回敏感值或普通变量明文。';
+  const listAccountsDescription =
+    '列出网站账号环境元数据（profileKey、别名、绑定域名、状态、最近验证）。仅元数据：绝不返回 Cookie / localStorage / Token 等登录态。';
+  const bindDescription =
+    '绑定步骤的环境变量或网站账号：为节点 config.envBindings 写入 { kind, ref } 或写入 config.browserProfileKey，并走既有 mutation 校验返回已验证的 updateStep 修改。同一网站有 2 个及以上账号时必须让用户明确选择，绝不自行猜测；仅 1 个账号时会自动沿用。不传 envKey / browserProfileKey 时只解析当前绑定并返回候选。';
+  const createDescription =
+    '创建环境变量。普通变量可带 value；敏感变量只允许不传 value（创建「待填写」空占位）并引导用户去设置中心填写——敏感变量带值会返回 403 并记审计。禁止覆写已存在的敏感变量。';
+  const updateDescription =
+    '更新普通环境变量（落变更历史与审计）。只能更新 plain 变量：禁止更新已存在的敏感变量，禁止删除变量，禁止写入敏感值。';
+  const loginRequestDescription =
+    '为缺少的网站创建「待登录」（pending_login）账号占位，返回设置中心「网站账号环境」定位与交互登录引导。Agent 不得写入、伪造或标记登录态完成。';
+  const readDescription =
+    '（仅运行时上下文）按需读取一个普通环境变量的值并记审计。敏感变量一律拒绝（403）；建流上下文不可调用。';
+  return {
+    list_environment_variables: tool({
+      description: listEnvDescription,
+      inputSchema: z.object({}).passthrough(),
+      execute: async (input: unknown) => listEnvironmentVariables(runtime, input),
+    }),
+    list_browser_accounts: tool({
+      description: listAccountsDescription,
+      inputSchema: z.object({}).passthrough(),
+      execute: async (input: unknown) => listBrowserAccounts(runtime, input),
+    }),
+    bind_step_environment: tool({
+      description: bindDescription,
+      inputSchema: z
+        .object({
+          nodeId: z.string().describe('要绑定环境的步骤节点 id。'),
+          envKey: z.string().optional().describe('要绑定的环境变量键名（须已存在）。'),
+          browserProfileKey: z.string().optional().describe('要绑定的网站账号 profileKey（须已存在）。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => bindStepEnvironment(runtime, input),
+    }),
+    create_environment_variable: tool({
+      description: createDescription,
+      inputSchema: z
+        .object({
+          key: z.string().describe('环境变量键名，如 FEISHU_GROUP_NAME。'),
+          kind: z.enum(['plain', 'secret']).describe('plain=普通；secret=敏感（只能创建空占位）。'),
+          value: z.string().optional().describe('仅普通变量可传值；敏感变量禁止传值。'),
+          description: z.string().optional().describe('用途说明。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => createEnvironmentVariable(runtime, input),
+    }),
+    update_environment_variable: tool({
+      description: updateDescription,
+      inputSchema: z
+        .object({
+          key: z.string().describe('要更新的普通环境变量键名。'),
+          value: z.string().optional().describe('新的普通变量值。'),
+          description: z.string().optional().describe('新的用途说明。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => updateEnvironmentVariable(runtime, input),
+    }),
+    request_browser_account_login: tool({
+      description: loginRequestDescription,
+      inputSchema: z
+        .object({
+          alias: z.string().describe('账号别名，如「抖音主号」。'),
+          description: z.string().optional().describe('用途备注。'),
+          domain: z.string().optional().describe('目标网站域名。'),
+          domainBindings: z.array(z.string()).optional().describe('目标网站域名列表。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => requestBrowserAccountLogin(runtime, input),
+    }),
+    read_environment_variable: tool({
+      description: readDescription,
+      inputSchema: z
+        .object({ key: z.string().describe('要读取的普通环境变量键名。') })
+        .passthrough(),
+      execute: async (input: unknown) => readEnvironmentVariable(runtime, input),
+    }),
+  };
+}
+
+export function createWorkflowAgentTools(
+  snapshot: ChatSnapshot,
+  context: WorkflowAgentToolContext = {},
+): ToolSet {
   const proposeDescription = [
     '提交一份工作流修改方案（GraphMutation 数组）。工具会立即校验，若不合格会返回具体的中文纠错，请据此修正后重提。',
     `每条 mutation 必须有字符串 kind，合法值：${GRAPH_MUTATION_KINDS.join(', ')}（勿用 op/type/action）。`,
     '字段结构、节点/端口规则与端到端最小示例见系统提示中的「GraphMutation 契约」，务必严格遵守；addArtifact 用 node.dataType，addStep 的节点字段放在 node 内并带 nodeType，connect 用 edge.source/target/slot。',
+    '浏览器步骤绑定网站账号或环境变量时，优先用 bind_step_environment 得到已验证的修改；同一网站有多个账号时必须让用户明确选择（3A），不可自行猜测。',
   ].join('\n');
 
-  return {
+  const runtime: WorkflowAgentToolRuntime = { snapshot, ...context };
+  const envTools = createEnvironmentToolSet(runtime);
+  const tools: ToolSet = {
     inspect_workflow: tool({
       description:
-        '读取当前工作流的节点、连线、黑板摘要、当前 revision，以及类型与结构诊断。修改前应先调用它了解现状。',
+        '读取当前工作流的节点、连线、黑板摘要、当前 revision，以及类型与结构诊断、脱敏后的账号与环境变量元数据。修改前应先调用它了解现状。',
       inputSchema: z.object({}),
       execute: async () => inspectWorkflow(snapshot),
     }),
     list_skills: tool({
-      description: '读取可用的公共技能列表及其端口契约（输入/输出槽位与类型）。',
+      description: '读取可用的公共技能列表及其端口契约（输入/输出槽位与类型），以及脱敏后的账号与环境变量元数据。',
       inputSchema: z.object({}),
-      execute: async () => listSkillsForAgent(snapshot.skills),
+      execute: async () =>
+        listSkillsForAgent(snapshot.skills, {
+          ...(snapshot.accounts === undefined ? {} : { accounts: snapshot.accounts }),
+          ...(snapshot.environment === undefined ? {} : { environment: snapshot.environment }),
+        }),
     }),
     propose_workflow_changes: tool({
       description: proposeDescription,
@@ -489,6 +1374,11 @@ export function createWorkflowAgentTools(snapshot: ChatSnapshot): ToolSet {
         proposeWorkflowChanges(snapshot, input.summary, input.mutations),
     }),
   };
+  for (const name of permittedEnvironmentTools(resolveToolMode(runtime))) {
+    const candidate = envTools[name];
+    if (candidate !== undefined) tools[name] = candidate;
+  }
+  return tools;
 }
 
 /**
@@ -636,6 +1526,8 @@ export function buildSystemPrompt(
   scope: AgentScope,
   connections: readonly AccountConnectionSummary[] = [],
   sharedContext?: ReturnType<typeof buildSharedContextForAgent>,
+  environment: readonly EnvironmentVariableSummary[] = [],
+  accounts: readonly BrowserAccountSummary[] = [],
 ): string {
   const scopeLine =
     scope.kind === 'node'
@@ -644,12 +1536,19 @@ export function buildSystemPrompt(
   return [
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
-    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
+    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
+    '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
     '修改流程：先 inspect_workflow 了解现状，需要技能时再 list_skills 查端口，然后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
     '',
     '## 网站账号连接（浏览器步骤专用）',
     describeAccountConnections(connections),
+    '',
+    '## 可用环境变量（全局，仅元数据；敏感明文与登录态不可见）',
+    describeEnvironmentVariables(environment),
+    '',
+    '## 网站账号环境（具名多账号，仅元数据；登录态 / Cookie / Token 不可见）',
+    describeBrowserAccountEnvironments(accounts),
     '',
     '## 共享设定感知与主动规划（setBlackboard）',
     ...(sharedContext === undefined
@@ -692,6 +1591,28 @@ export function buildSystemPrompt(
     '',
     SKILL_CREATOR_METHODOLOGY,
   ].join('\n');
+}
+
+async function loadEnvironmentVariableSummaries(
+  ports: EnvironmentAgentPorts,
+): Promise<EnvironmentVariableSummary[] | undefined> {
+  if (ports.environment === undefined) return undefined;
+  try {
+    return summarizeEnvironmentVariables(await ports.environment.list());
+  } catch {
+    return [];
+  }
+}
+
+async function loadBrowserAccountSummaries(
+  ports: EnvironmentAgentPorts,
+): Promise<BrowserAccountSummary[] | undefined> {
+  if (ports.browserAccount === undefined) return undefined;
+  try {
+    return summarizeBrowserAccounts(await ports.browserAccount.list());
+  } catch {
+    return [];
+  }
 }
 
 export interface AgentChatParams {
@@ -792,6 +1713,11 @@ export async function streamAgentChat(
 
   const skills = await listSkills(deps.config.skillsRoot);
   const connections = summarizeBrowserProfiles(await readBrowserProfiles(deps));
+  const environmentPorts = resolveEnvironmentAgentPorts(deps);
+  const [environmentSummaries, accountSummaries] = await Promise.all([
+    loadEnvironmentVariableSummaries(environmentPorts),
+    loadBrowserAccountSummaries(environmentPorts),
+  ]);
   const snapshot: ChatSnapshot = {
     graph: draft.graph,
     blackboard: draft.blackboard,
@@ -799,18 +1725,35 @@ export async function streamAgentChat(
     skills,
     scope: scope ?? { kind: 'graph' },
     connections,
+    ...(environmentSummaries === undefined ? {} : { environment: environmentSummaries }),
+    ...(accountSummaries === undefined ? {} : { accounts: accountSummaries }),
+  };
+  const toolMode: WorkflowAgentMode =
+    snapshot.scope.kind === 'node' && snapshot.scope.mode === 'runtime' ? 'runtime' : 'builder';
+  const toolContext: WorkflowAgentToolContext = {
+    actorId: deps.config.actorId,
+    workspaceId: deps.config.workspaceId,
+    workflowId: graphId,
+    mode: toolMode,
+    ...(environmentPorts.environment === undefined ? {} : { environment: environmentPorts.environment }),
+    ...(environmentPorts.audit === undefined ? {} : { audit: environmentPorts.audit }),
+    ...(environmentPorts.browserAccount === undefined
+      ? {}
+      : { browserAccount: environmentPorts.browserAccount }),
   };
 
   const systemPrompt = buildSystemPrompt(
     snapshot.scope,
     connections,
     buildSharedContextForAgent(snapshot.blackboard),
+    environmentSummaries ?? [],
+    accountSummaries ?? [],
   );
   const result = streamText({
     model: buildModel(resolved),
     system: systemPrompt,
     messages: modelMessages,
-    tools: createWorkflowAgentTools(snapshot),
+    tools: createWorkflowAgentTools(snapshot, toolContext),
     // No fixed step ceiling (Issue #30). The SDK's default is one step, so the explicit
     // `isLoopFinished()` condition lets the tool loop continue until the model naturally
     // ends its turn with a non-tool-call response.

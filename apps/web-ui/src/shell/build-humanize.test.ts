@@ -62,6 +62,17 @@ describe('humanizeValidationReason', () => {
     expect(out).not.toContain('ghost-step');
   });
 
+  it('keeps a 3A account-ambiguity reason actionable and operator-facing', () => {
+    const out = humanizeValidationReason(
+      '步骤「抓取抖音账号」未指定网站账号，站点 douyin.com 下有多个账号（抖音主号、抖音测试号），请让用户明确选择其中一个：抖音主号(acct-main)、抖音测试号(acct-test)',
+      labels,
+    );
+    expect(out).toContain('抖音主号');
+    expect(out).toContain('抖音测试号');
+    expect(out).toContain('请从下列账号中明确选择一个');
+    expect(out).not.toContain('请让用户');
+  });
+
   it('falls back to gentle Chinese for an unrecognised English error', () => {
     const out = humanizeValidationReason('some totally unknown english validator failure', labels);
     expect(out).toMatch(/[\u4e00-\u9fff]/u);

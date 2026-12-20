@@ -224,12 +224,13 @@ describe('browser login UI wiring after the rework', () => {
   });
 
   it('shows the full domain list in a tooltip', () => {
-    expect(profiles).toContain("title={profile.allowedDomains.join(', ')}");
+    const card = source('./BrowserAccountCard.tsx');
+    expect(card).toContain("title={account.domainBindings.join(', ')}");
   });
 
   it('opens the settings dialog on the accounts tab from the step inspector', () => {
     const app = source('../App.tsx');
-    expect(app).toContain("setSettingsInitialTab('accounts')");
+    expect(app).toContain("openSettings('accounts')");
     expect(settings).toContain('initialTab');
     // The login drawer prefers the run the operator is looking at.
     expect(app).toContain('entry.runId === selectedRunId');

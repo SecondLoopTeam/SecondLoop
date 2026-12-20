@@ -99,7 +99,7 @@ describe('pre-run check wiring (module D)', () => {
 
   it('refreshes skills before evaluating and blocks or warns before starting', () => {
     expect(app).toMatch(/handleStartRun[\s\S]*?await listSkills\(\)/u);
-    expect(app).toMatch(/handleStartRun[\s\S]*?report\.blocks\.length > 0/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?nonAccountBlocks\.length > 0/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?report\.suggestions\.length > 0 && !acknowledgeWarnings/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?setPreflight\(null\)/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?listRuns\(graphId === null \? undefined : \{ graphId \}\)/u);
@@ -133,7 +133,7 @@ describe('pre-run check wiring (module D)', () => {
 describe('settings focus wiring', () => {
   it('opens the dialog on a tab and locates the requested account', () => {
     expect(app).toMatch(/openSettings[\s\S]*?setSettingsFocusProfileKey\(focusProfileKey\)/u);
-    expect(app).toContain("if (tab === 'accounts') setSettingsInitialTab('accounts');");
+    expect(app).toMatch(/const openSettings = useCallback\([\s\S]*?setSettingsSection\(section \?\? 'models'\)/u);
     expect(settingsDialog).toContain('focusProfileKey?: string;');
     expect(settingsDialog).toContain('focusProfileKey: props.focusProfileKey');
     expect(profilesTab).toContain('focusProfileKey?: string;');

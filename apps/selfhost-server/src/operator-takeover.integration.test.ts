@@ -119,7 +119,7 @@ function build() {
       imageModel: 'gpt-image-2',
     },
     db: {},
-    auth: { verifyRequest: async () => ({ actorId: 'actor-1', workspaceId: WORKSPACE }) },
+    auth: { verifyRequest: async () => ({ actorId: 'actor-1', workspaceId: WORKSPACE, role: 'owner' }) },
     eventBus: {
       replayAfterSeq: async () => [],
       publish: async (_runId: string, event: CanvasStreamEvent) => {

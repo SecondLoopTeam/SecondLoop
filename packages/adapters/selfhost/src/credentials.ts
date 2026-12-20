@@ -1,6 +1,12 @@
 import { and, eq } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import type { ProviderProtocol, ProviderRole } from '@secondloop/core';
+import type {
+  CredentialPort,
+  ProviderProtocol,
+  ProviderRole,
+  SupportsVision,
+} from '@secondloop/core';
+export type { ResolvedModel, SupportsVision } from '@secondloop/core';
 import { providerCredentials } from '@secondloop/db/schema';
 import { decryptSecret, encryptSecret } from './credential-crypto.js';
 
@@ -17,22 +23,6 @@ import { decryptSecret, encryptSecret } from './credential-crypto.js';
  * `source: 'env'` reports in the dialog.
  */
 
-export interface ResolvedModel {
-  protocol: ProviderProtocol;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  advancedParams: Record<string, unknown>;
-  /**
-   * Whether this model can read images (Issue #25 Cap1). `unknown` when never probed, when
-   * the probe could not classify, or for a role that is never probed (only `agent` is).
-   */
-  supportsVision: SupportsVision;
-}
-
-/** The three-state vision verdict, shared by the credential, wire and UI layers. */
-export type SupportsVision = 'true' | 'false' | 'unknown';
-
 export interface CredentialEnvDefaults {
   baseUrl: string;
   apiKey: string;
@@ -40,46 +30,11 @@ export interface CredentialEnvDefaults {
   imageModel: string;
 }
 
-export interface CredentialResolver {
-  /** The effective configuration for a role, or null when the role has no usable key. */
-  resolve(role: ProviderRole): Promise<ResolvedModel | null>;
-  /**
-   * What the settings dialog renders: never the key itself, only whether one exists and
-   * where it came from.
-   */
-  describe(role: ProviderRole): Promise<{
-    protocol: ProviderProtocol;
-    baseUrl: string;
-    defaultModel: string;
-    hasApiKey: boolean;
-    source: 'env' | 'ui';
-    inheritAgent: boolean;
-    supportsVision: SupportsVision;
-    advancedParams: Record<string, unknown>;
-  }>;
-  /**
-   * Persist a configuration change.
-   *
-   * Returns whether the effective configuration (endpoint, protocol, model name, or the
-   * key itself) actually changed. The caller uses that to decide whether a stale vision
-   * verdict was invalidated and must be re-probed. An omitted `supportsVision` preserves
-   * the stored verdict when nothing changed and resets it to `unknown` when something did.
-   */
-  save(params: {
-    role: ProviderRole;
-    protocol: ProviderProtocol;
-    baseUrl: string;
-    defaultModel: string;
-    apiKey?: string;
-    inheritAgent?: boolean;
-    advancedParams?: Record<string, unknown>;
-    supportsVision?: SupportsVision;
-  }): Promise<{ configChanged: boolean }>;
-  /** Persist only a freshly probed vision verdict for a role. */
-  setSupportsVision(role: ProviderRole, supportsVision: SupportsVision): Promise<void>;
-  /** Whether every role the workbench needs is usable. `agent` is the only hard one. */
-  ready(): Promise<{ agent: boolean; fastText: boolean; image: boolean }>;
-}
+/**
+ * The self-hosted implementation of the frozen `CredentialPort` contract. Behaviour is
+ * unchanged from the earlier local interface; the port just names it for cross-adapter use.
+ */
+export interface CredentialResolver extends CredentialPort {}
 
 /** Narrow a stored/probed value to the three-state verdict, defaulting to `unknown`. */
 function asSupportsVision(value: unknown): SupportsVision {

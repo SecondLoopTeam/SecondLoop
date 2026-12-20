@@ -214,13 +214,109 @@ const TEXT_ARTIFACT_EXTENSIONS = new Set([
  * writes is the exact name the prompt and the tools resolve — including two equal-length
  * Chinese keys that used to collapse to one `____` file (Issue #33 P0-4).
  */
+type DispatchWithEnvironment = DispatchSkillJobParams & {
+  secretParams?: Record<string, string>;
+  plainEnv?: Record<string, string>;
+};
+
+/** The controlled secret channel map carried on the dispatch payload (WP3 structural field). */
+function secretParamsOf(params: DispatchSkillJobParams): Record<string, string> {
+  const raw = (params as DispatchWithEnvironment).secretParams;
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key !== '' && typeof value === 'string') out[key] = value;
+  }
+  return out;
+}
+
+/** The resolved plain environment variables carried on the dispatch payload (Issue #47 §3). */
+function plainEnvOf(params: DispatchSkillJobParams): Record<string, string> {
+  const raw = (params as DispatchWithEnvironment).plainEnv;
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key !== '' && typeof value === 'string') out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Sanitise one plain environment key into the container-env suffix.
+ *
+ * Issue #47 §3: every character outside `[A-Za-z0-9_]` becomes `_` and the key is upper-cased.
+ * Collisions (e.g. `A-B` vs `A_B`) are disambiguated with a numeric suffix by
+ * {@link plainEnvContainerEntries}.
+ */
+export function sanitizePlainEnvKey(key: string): string {
+  const sanitized = key.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_');
+  return sanitized === '' ? 'ENV' : sanitized;
+}
+
+/** The container env names (`SECONDLOOP_ENV_<SANITIZED_KEY>`) for resolved plain variables. */
+export function plainEnvContainerEntries(
+  plainEnv: Record<string, string>,
+): Record<string, string> {
+  const entries: Record<string, string> = {};
+  const used = new Set<string>();
+  for (const [key, value] of Object.entries(plainEnv)) {
+    const base = `SECONDLOOP_ENV_${sanitizePlainEnvKey(key)}`;
+    let name = base;
+    let suffix = 2;
+    while (used.has(name)) {
+      name = `${base}_${String(suffix)}`;
+      suffix += 1;
+    }
+    used.add(name);
+    entries[name] = value;
+  }
+  return entries;
+}
+
+/**
+ * Write `/workspace/input/env.json` with the resolved plain variables preserving their original
+ * key names (Issue #47 §3). Nothing is written for a job with no plain variables, so an
+ * ordinary workspace stays unchanged.
+ */
+async function writePlainEnvFile(
+  inputDir: string,
+  params: DispatchSkillJobParams,
+): Promise<void> {
+  const plainEnv = plainEnvOf(params);
+  if (Object.keys(plainEnv).length === 0) return;
+  const target = join(inputDir, 'env.json');
+  await writeFile(target, JSON.stringify(plainEnv), 'utf8');
+  await chmod(target, 0o644).catch(() => {});
+}
+
+/**
+ * Replace explicit `{{env:KEY}}` tokens in trusted config text with a plain value or a
+ * controlled-read hint for a sensitive variable. Never injects a secret plaintext into the
+ * prompt; the secret is read through its `SECRET_PARAM_<KEY>` env / `input/secrets` file.
+ */
+function replaceEnvTokensInText(
+  text: string,
+  plainEnv: Record<string, string>,
+  secretKeys: ReadonlySet<string>,
+): string {
+  if (!text.includes('{{')) return text;
+  return text.replace(/\{\{\s*env:([^{}]*?)\s*\}\}/gu, (match, rawKey: string, offset: number, whole: string) => {
+    if (offset > 0 && whole[offset - 1] === '\\') return match;
+    const key = rawKey.trim();
+    if (key === '') return match;
+    if (Object.prototype.hasOwnProperty.call(plainEnv, key)) return plainEnv[key] ?? '';
+    if (secretKeys.has(key)) {
+      return `（环境变量 ${key}：请通过环境变量 ${secretParamEnvName(key)} 或文件 /workspace/input/secrets/${secretFileName(key)} 受控读取）`;
+    }
+    return match;
+  });
+}
+
 async function writeSecretFiles(
   inputDir: string,
   params: DispatchSkillJobParams,
 ): Promise<Record<string, string>> {
-  const secretParams = (params as DispatchSkillJobParams & { secretParams?: Record<string, string> })
-    .secretParams;
-  if (secretParams === undefined) return {};
+  const secretParams = secretParamsOf(params);
   const keys = Object.keys(secretParams);
   if (keys.length === 0) return {};
   const secretsDir = join(inputDir, 'secrets');
@@ -324,6 +420,8 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const entries = Object.entries(config).filter(([, value]) => value !== undefined);
     if (entries.length === 0) return '';
     const normalized = normalizeBlackboard(params.blackboardSnapshot);
+    const plainEnv = plainEnvOf(params);
+    const envSecretKeys = new Set(Object.keys(secretParamsOf(params)));
     const secretKeys = new Set(
       normalized.params.filter((param) => param.secret).map((param) => param.key),
     );
@@ -335,7 +433,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     // sensitive parameter resolves only to a controlled-read hint, never its plaintext.
     const renderConfigValue = (value: unknown): string => {
       if (typeof value !== 'string') return JSON.stringify(value);
-      return interpolate(value, {
+      const interpolated = interpolate(value, {
         resolveParam: (key) => {
           if (secretKeys.has(key)) {
             return `（敏感参数 ${key}：请通过环境变量 ${secretParamEnvName(key)} 或文件 /workspace/input/secrets/${secretFileName(key)} 受控读取）`;
@@ -354,6 +452,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             ? `/workspace/input/shared/${sharedAssetFileName(name)}`
             : undefined,
       }).text;
+      return replaceEnvTokensInText(interpolated, plainEnv, envSecretKeys);
     };
     const renderedEntries = entries.map(([key, value]) => [key, renderConfigValue(value)] as const);
     const configText = renderedEntries.map(([key, value]) => `${key}: ${value}`).join('\n');
@@ -464,6 +563,9 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   ): Promise<void> {
     jobs.delete(record.jobId);
 
+    // P0-3: everything below runs under try/finally so the plaintext `input/secrets`
+    // directory is always erased, even when artifact collection / log reads throw.
+    try {
     const logs = await options.docker.logs(record.containerId).catch(() => '');
     const parsed = parseContainerOutput(logs);
     // The harness's own JSON line is tried first: it carries the real cause ("image generation
@@ -474,10 +576,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     // Issue #33: a controlled secret's plaintext must never reach the callback's error/logs
     // or a stored artifact. Scrub the known values (raw + encoded variants) and
     // credential-shaped patterns; the same scrub is used for text artifacts below.
-    const secretValues = Object.values(
-      (record.params as DispatchSkillJobParams & { secretParams?: Record<string, string> })
-        .secretParams ?? {},
-    );
+    const secretValues = Object.values(secretParamsOf(record.params));
     const scrub = (text: string): string => scrubPatterns(scrubKnownSecrets(text, secretValues));
     const artifacts =
       status === 'succeeded' ? await collectArtifacts(record, parsed, scrub) : [];
@@ -520,12 +619,6 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
     // Read the logs before removing: AutoRemove would race the read.
     await options.docker.removeContainer(record.containerId).catch(() => {});
-    // Issue #33: erase the controlled secret files now that the container is gone. The whole
-    // workspace is one-container-per-job and is removed on kill/cleanup; this drops the
-    // short-lived plaintext as early as possible.
-    await rm(join(record.workspaceDir, 'input', 'secrets'), { recursive: true, force: true }).catch(
-      () => {},
-    );
     await postCallback(record.params, body, signatureFor).catch((error: unknown) => {
       // Report, do not swallow. A rejected callback leaves the node `running` until the
       // node's whole wall-clock budget expires, which reads as "the step hangs" and hides
@@ -541,6 +634,14 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
         cause,
       );
     });
+    } finally {
+      // P0-3: always drop the container and the short-lived plaintext secrets, even on an
+      // exception above; `input/secrets` must never be left behind on the host disk.
+      await options.docker.removeContainer(record.containerId).catch(() => {});
+      await rm(join(record.workspaceDir, 'input', 'secrets'), { recursive: true, force: true }).catch(
+        () => {},
+      );
+    }
   }
 
   function findJobByRun(runId: string, nodeId: string, attempt?: number): JobRecord | undefined {
@@ -647,17 +748,24 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
       let containerId: string | null = null;
       try {
-        const { secretEnv } = await prepareWorkspace(workspaceDir, params, options, prompt);
+        const { secretEnv, plainEnvVars } = await prepareWorkspace(
+          workspaceDir,
+          params,
+          options,
+          prompt,
+        );
 
         containerId = await options.docker.createContainer(
           `${CONTAINER_NAME_PREFIX}-${jobId}`,
           {
             image: options.image,
             workspaceDir,
-            // Only what the harness reads, plus the job-scoped handle. No database URL, no
+            // Only what the harness reads, plus the job-scoped handles and the explicit
+            // plain/secret variable whitelist. No host `process.env`, no database URL, no
             // storage root, no provider key.
             env: {
               ...secretEnv,
+              ...plainEnvVars,
               SECONDLOOP_WORKSPACE_DIR: workspaceDir,
               SECONDLOOP_SKILL_PROMPT: prompt,
               SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
@@ -681,11 +789,6 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
               // Long enough to cover an attended takeover plus margin; the skill-runner reads
               // this instead of its old 6-minute default.
               SECONDLOOP_BROWSER_MCP_TIMEOUT_MS: String(browserMcpTimeoutMs),
-              // Debug-only tool trace (Issue #23 WP0). Default off — the key is absent unless the
-              // control plane process was started with it, so normal container env is unchanged.
-              ...(process.env.SECONDLOOP_DEBUG_TOOLTRACE === undefined
-                ? {}
-                : { SECONDLOOP_DEBUG_TOOLTRACE: process.env.SECONDLOOP_DEBUG_TOOLTRACE }),
             },
             user: containerUser,
             memoryMb: options.limits.memoryMb,
@@ -803,7 +906,13 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           await options.docker.stopContainer(job.containerId, ABORT_GRACE_SEC).catch(() => {});
           // SIGTERM makes the harness flush its measured metrics to stdout before exiting.
           const logs = await options.docker.logs(job.containerId).catch(() => '');
-          await writeFile(join(job.workspaceDir, 'container.log'), logs, 'utf8').catch(() => {});
+          // Issue #47: a controlled secret's plaintext must never persist in the log file
+          // either, even when the job is aborted rather than finished normally.
+          const secretValues = Object.values(secretParamsOf(job.params));
+          const scrubbedLogs = scrubPatterns(scrubKnownSecrets(logs, secretValues));
+          await writeFile(join(job.workspaceDir, 'container.log'), scrubbedLogs, 'utf8').catch(
+            () => {},
+          );
           const parsed = parseContainerOutput(logs);
           const usage = parsed.metrics === undefined ? undefined : usageFrom(parsed.metrics);
           await options.docker.removeContainer(job.containerId).catch(() => {});
@@ -811,6 +920,11 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           // `finish()`: removing it here would delete the only record of what was flushed.
           return usage;
         } finally {
+          // P0-3: an aborted job keeps its workspace for diagnosis, but the decrypted
+          // `input/secrets` plaintext must never stay on the host disk. Always erase it.
+          await rm(join(job.workspaceDir, 'input', 'secrets'), { recursive: true, force: true }).catch(
+            () => {},
+          );
           jobs.delete(jobId);
         }
       })();
@@ -1006,7 +1120,7 @@ async function prepareWorkspace(
   params: DispatchSkillJobParams,
   options: SelfhostSandboxOptions,
   prompt: string,
-): Promise<{ secretEnv: Record<string, string> }> {
+): Promise<{ secretEnv: Record<string, string>; plainEnvVars: Record<string, string> }> {
   await rm(workspaceDir, { recursive: true, force: true });
   const skillDir = join(workspaceDir, 'skill');
   const inputDir = join(workspaceDir, 'input');
@@ -1033,6 +1147,10 @@ async function prepareWorkspace(
   // `input/secrets/<key>` and hand back their `SECRET_PARAM_<KEY>` env vars. Nothing here
   // touches `prompt.txt` or `blackboard.json`.
   const secretEnv = await writeSecretFiles(inputDir, params);
+  // Issue #47 2A: resolved plain variables land in `input/env.json` under their original keys;
+  // their `SECONDLOOP_ENV_<SANITIZED_KEY>` names come back for the container env below.
+  await writePlainEnvFile(inputDir, params);
+  const plainEnvVars = plainEnvContainerEntries(plainEnvOf(params));
   // Issue #33 shared assets: a signed-URL index the harness pulls to `input/shared/<file>`.
   await writeSharedIndex(inputDir, params, options);
 
@@ -1048,7 +1166,7 @@ async function prepareWorkspace(
     await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
-    return { secretEnv };
+    return { secretEnv, plainEnvVars };
   }
 
   const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
@@ -1076,7 +1194,7 @@ async function prepareWorkspace(
   await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
-  return { secretEnv };
+  return { secretEnv, plainEnvVars };
 }
 
 /** Name of the directory holding oversized MCP output inside the job workspace. */

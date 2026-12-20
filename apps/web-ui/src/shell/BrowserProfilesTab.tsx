@@ -1,68 +1,76 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { BrowserProfileSummary, LocalAccessGrant } from '@secondloop/core';
+import { registrableDomain } from '@secondloop/core';
+import type {
+  BrowserAccountEnvironment,
+  BrowserProfileSummary,
+  LocalAccessGrant,
+  UpdateBrowserAccountMetadataParams,
+} from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import {
   completeBrowserLogin,
-  createBrowserProfile,
-  deleteBrowserProfile,
+  createPendingBrowserAccount,
+  deleteBrowserAccount,
   deleteLocalAccessGrant,
   issueBrowserLiveViewTicket,
+  listBrowserAccounts,
   listLocalAccessGrants,
   releaseBrowserSession,
-  revokeBrowserProfile,
-  startBrowserLoginSession,
-  updateBrowserProfile,
+  requestBrowserAccountLogin,
+  revokeBrowserAccount,
+  updateBrowserAccountMetadata,
+  verifyBrowserAccount,
   type BrowserLoginSession,
 } from '../api.js';
+import { BrowserAccountCard, describeAccountError } from './BrowserAccountCard.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
-import { describeBrowserError } from './browser-errors.js';
 
 /**
- * 设置 → 网站会话.
+ * 设置 → 网站账号环境 (Issue #47 §3A / WP6).
  *
- * Lists the workspace's remembered site sessions (auto-saved by main domain and optional
- * pre-login entries), lets the operator re-login through the interactive Live View, edit the
- * domain allowlist, clear saved state (revoke), or delete the row; and manages the persisted
- * 「已放行的本地地址」 grants. It never shows or requests a cookie: the login happens entirely
- * inside the remote page, and only the control plane ever decrypts the saved state.
+ * Lists named account environments grouped by registrable domain, with metadata-only cards
+ * (alias, purpose note, bound domains, status, last verification and referenced workflows).
+ * Login state is never shown, requested or editable here: 新建 / 重新登录 only opens the
+ * managed interactive Live View, and an active probe can only report a status. The section
+ * also keeps the 「已放行的本地地址」 grants manager.
  */
 export interface BrowserProfilesTabProps {
+  /**
+   * Legacy profile summaries forwarded by the shell. Kept for caller compatibility; named
+   * accounts from `listBrowserAccounts` are now the source of truth for this tab.
+   */
   profiles: BrowserProfileSummary[];
   onReload(): void | Promise<void>;
-  /** A profile to highlight and scroll into view, e.g. the one a pre-run check sent us to. */
+  /** An account to highlight and scroll into view, e.g. the one a pre-run check sent us to. */
   focusProfileKey?: string;
 }
 
-const STATUS_COPY: Record<
-  BrowserProfileSummary['status'],
-  { label: string; className: string; dot: string }
-> = {
-  active: { label: '已登录', className: 'bg-success/15 text-success', dot: 'bg-success' },
-  pending_login: {
-    label: '需重新登录',
-    className: 'bg-warning-soft/50 text-warning',
-    dot: 'bg-warning',
-  },
-  expired: { label: '已过期', className: 'bg-warning-soft/50 text-warning', dot: 'bg-warning' },
-  revoked: { label: '需重新登录', className: 'bg-danger-soft/50 text-danger', dot: 'bg-danger' },
-};
+type StatusFilter = 'all' | 'active' | 'expired' | 'pending';
+
+const FILTERS: Array<{ id: StatusFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'active', label: '有效' },
+  { id: 'expired', label: '已过期' },
+  { id: 'pending', label: '待登录' },
+];
 
 const FIELD_CLASS =
-  'h-7 rounded-lg border border-border bg-surface-raised px-space-sm font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none';
+  'h-8 w-full rounded-lg border border-border bg-surface-raised px-2.5 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
 
 function parseDomains(raw: string): string[] {
-  return raw
-    .split(/[\n,]/u)
-    .map((value) => value.trim())
-    .filter((value) => value !== '');
+  const out: string[] = [];
+  for (const value of raw.split(/[\n,]/u)) {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === '' || out.includes(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
 }
 
 /**
  * Derive the allowlist an operator most likely wants from the login entry URL: the bare main
- * domain plus its wildcard subdomain rule. `www.` is a presentation host, not the site's
- * identity, so it is dropped — `https://www.douyin.com/` suggests `douyin.com` and
- * `*.douyin.com`. Returns `[]` for an unusable URL so callers leave the field untouched.
+ * domain plus its wildcard subdomain rule. Kept exported for compatibility with older callers.
  */
 export function suggestAllowedDomains(url: string): string[] {
   const trimmed = url.trim();
@@ -80,6 +88,79 @@ export function suggestAllowedDomains(url: string): string[] {
   return [bare, `*.${bare}`];
 }
 
+/** Parse a target URL and return its registrable (main) domain, or null if unusable. */
+export function domainFromTargetUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const url = new URL(withScheme);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return registrableDomain(url.hostname);
+  } catch {
+    return null;
+  }
+}
+
+function bindingHost(binding: string): string {
+  let value = binding.trim().toLowerCase();
+  if (value === '') return '';
+  if (value.startsWith('*.')) value = value.slice(2);
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value)) {
+    try {
+      return new URL(value).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  return value.replace(/\/.*$/u, '');
+}
+
+function isLegacyAuto(account: BrowserAccountEnvironment): boolean {
+  return account.legacyAuto || account.profileKey.startsWith('auto.');
+}
+
+/** The main domain a card is grouped under. */
+export function primaryDomainForAccount(account: BrowserAccountEnvironment): string {
+  for (const binding of account.domainBindings) {
+    const host = bindingHost(binding);
+    const domain = host === '' ? null : registrableDomain(host);
+    if (domain !== null) return domain;
+  }
+  if (account.profileKey.startsWith('auto.')) {
+    const domain = registrableDomain(account.profileKey.slice('auto.'.length));
+    if (domain !== null) return domain;
+  }
+  for (const binding of account.domainBindings) {
+    const host = bindingHost(binding);
+    if (host !== '') return host;
+  }
+  return '其他站点';
+}
+
+interface AccountGroup {
+  domain: string;
+  accounts: BrowserAccountEnvironment[];
+}
+
+function groupAccounts(accounts: BrowserAccountEnvironment[]): AccountGroup[] {
+  const groups: AccountGroup[] = [];
+  for (const account of accounts) {
+    const domain = primaryDomainForAccount(account);
+    const existing = groups.find((group) => group.domain === domain);
+    if (existing === undefined) groups.push({ domain, accounts: [account] });
+    else existing.accounts.push(account);
+  }
+  return groups;
+}
+
+function groupHint(accounts: BrowserAccountEnvironment[]): string {
+  if (accounts.every(isLegacyAuto)) return '自动沿用';
+  if (accounts.every((account) => account.status === 'pending_login')) return '待完成登录';
+  if (accounts.length > 1) return '工作流需指定账号';
+  return '单独账号';
+}
+
 function formatTime(iso: string | undefined): string {
   if (iso === undefined) return '尚未验证';
   const at = Date.parse(iso);
@@ -87,63 +168,99 @@ function formatTime(iso: string | undefined): string {
   return new Date(at).toLocaleString('zh-CN', { hour12: false });
 }
 
-function formatExpiry(iso: string | undefined): string {
-  if (iso === undefined) return '未设置';
-  const at = Date.parse(iso);
-  if (Number.isNaN(at)) return '未设置';
-  return new Date(at).toLocaleString('zh-CN', { hour12: false });
+function matchesFilter(account: BrowserAccountEnvironment, filter: StatusFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'pending') return account.status === 'pending_login';
+  return account.status === filter;
+}
+
+function matchesQuery(account: BrowserAccountEnvironment, query: string): boolean {
+  if (query === '') return true;
+  const haystack = [
+    account.alias,
+    account.description ?? '',
+    account.domainBindings.join(' '),
+    account.profileKey,
+    primaryDomainForAccount(account),
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(query);
+}
+
+function deleteMessage(account: BrowserAccountEnvironment): string {
+  const workflows = account.referencedWorkflows ?? [];
+  const affected =
+    workflows.length === 0
+      ? '当前没有工作流引用这个账号。'
+      : `删除后以下工作流将失去该账号绑定：${workflows.map((entry) => `「${entry.name}」`).join('、')}。`;
+  return `确定要删除网站账号「${account.alias}」吗？删除后将立即作废已加密保存的登录态，无法恢复。${affected}`;
 }
 
 export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
-  const [form, setForm] = useState({
-    profileKey: '',
-    displayName: '',
-    startUrl: '',
-    allowedDomains: '',
+  const [accounts, setAccounts] = useState<BrowserAccountEnvironment[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(true);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<StatusFilter>('all');
+
+  const [verifyingKeys, setVerifyingKeys] = useState<Set<string>>(() => new Set());
+  const [notices, setNotices] = useState<
+    Record<string, { tone: 'success' | 'warning' | 'error'; text: string }>
+  >({});
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createForm, setCreateForm] = useState({
+    alias: '',
+    description: '',
+    targetUrl: '',
   });
-  // Once the operator edits the allowlist by hand, the URL must stop overwriting it.
-  const [domainsTouched, setDomainsTouched] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editDomains, setEditDomains] = useState('');
-  const [editError, setEditError] = useState<string | null>(null);
-  const [editBusy, setEditBusy] = useState(false);
-
-  /**
-   * The card the shell asked us to locate. Scrolled to once per request, so the highlight
-   * survives re-renders without yanking the list back every time the operator scrolls.
-   */
-  const focusedRef = useRef<HTMLLIElement | null>(null);
-  useEffect(() => {
-    const el = focusedRef.current;
-    if (el === null) return;
-    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' });
-  }, [props.focusProfileKey, props.profiles]);
-
-  const [login, setLogin] = useState<{ profileKey: string; displayName: string } | null>(null);
-  const [session, setSession] = useState<BrowserLoginSession | null>(null);
-  // The session-window expiry, kept apart from the short-lived Live View ticket: refreshing
-  // the ticket replaces `session` but must not shorten the visible login countdown.
-  const [deadlineAt, setDeadlineAt] = useState<string | null>(null);
+  const [login, setLogin] = useState<{
+    profileKey: string;
+    alias: string;
+    domain?: string;
+  } | null>(null);
+  const [session, setSession] = useState<Pick<BrowserLoginSession, 'sessionId' | 'embedUrl'> | null>(
+    null,
+  );
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  const [deleteTarget, setDeleteTarget] = useState<BrowserProfileSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BrowserAccountEnvironment | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const [revokeTarget, setRevokeTarget] = useState<BrowserProfileSummary | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<BrowserAccountEnvironment | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
   const [grants, setGrants] = useState<LocalAccessGrant[]>([]);
   const [grantsLoading, setGrantsLoading] = useState(true);
   const [grantsError, setGrantsError] = useState<string | null>(null);
+  const [grantsOpen, setGrantsOpen] = useState(true);
   const [grantTarget, setGrantTarget] = useState<LocalAccessGrant | null>(null);
   const [grantBusy, setGrantBusy] = useState(false);
   const [grantError, setGrantError] = useState<string | null>(null);
+
+  const refreshAccounts = useCallback(async (showLoading = false) => {
+    if (showLoading) setAccountsLoading(true);
+    try {
+      const result = await listBrowserAccounts();
+      setAccounts(result.accounts);
+      setAccountsError(null);
+    } catch (error) {
+      setAccountsError(describeAccountError(error));
+    } finally {
+      if (showLoading) setAccountsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAccounts(true);
+  }, [refreshAccounts]);
 
   const reloadGrants = useCallback(async () => {
     setGrantsLoading(true);
@@ -152,7 +269,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       setGrants(result.grants);
       setGrantsError(null);
     } catch (error) {
-      setGrantsError(describeBrowserError(error));
+      setGrantsError(describeAccountError(error));
     } finally {
       setGrantsLoading(false);
     }
@@ -163,12 +280,9 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
   }, [reloadGrants]);
 
   /**
-   * The session this tab opened and therefore owns.
-   *
-   * Closing the settings dialog unmounts this component without running `cancelLogin`, and a
-   * browser container that nobody released holds a concurrency slot for ten minutes — two of
-   * those and every later "重新登录" answers 429. The ref is read on unmount, including for a
-   * session whose creation was still in flight when the dialog closed.
+   * The login session this tab opened and therefore owns. Closing the settings surface
+   * unmounts this component without running `cancelLogin`, so an unreleased container would
+   * hold a concurrency slot; the ref is read on unmount, including in-flight launches.
    */
   const ownedSessionRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
@@ -182,95 +296,65 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     };
   }, []);
 
-  const patch = (next: Partial<typeof form>) => setForm((cur) => ({ ...cur, ...next }));
+  const focusedRef = useRef<HTMLLIElement | null>(null);
+  useEffect(() => {
+    const element = focusedRef.current;
+    if (element === null) return;
+    if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest' });
+  }, [props.focusProfileKey, accounts]);
 
-  // Typing into the login URL suggests the allowlist until the operator touches it directly.
-  const handleStartUrlChange = (value: string) => {
-    setForm((cur) => {
-      const next = { ...cur, startUrl: value };
-      if (!domainsTouched) {
-        const suggestion = suggestAllowedDomains(value);
-        if (suggestion.length > 0) next.allowedDomains = suggestion.join('\n');
+  const setNotice = (
+    key: string,
+    notice: { tone: 'success' | 'warning' | 'error'; text: string } | null,
+  ) => {
+    setNotices((previous) => {
+      if (notice === null) {
+        if (!(key in previous)) return previous;
+        const next = { ...previous };
+        delete next[key];
+        return next;
       }
-      return next;
+      return { ...previous, [key]: notice };
     });
   };
 
-  const handleAllowedDomainsChange = (value: string) => {
-    setDomainsTouched(true);
-    patch({ allowedDomains: value });
-  };
-
-  const submitCreate = async () => {
-    setCreateError(null);
-    const profileKey = form.profileKey.trim();
-    const displayName = form.displayName.trim();
-    const startUrl = form.startUrl.trim();
-    const allowedDomains = parseDomains(form.allowedDomains);
-    if (profileKey === '' || displayName === '' || startUrl === '') {
-      setCreateError('请填写名称、会话标识与登录入口地址');
-      return;
-    }
-    if (!/^[a-zA-Z0-9._-]{1,200}$/u.test(profileKey)) {
-      setCreateError('会话标识只能包含字母、数字、点、下划线与连字符（最长 200 个字符）');
-      return;
-    }
-    if (allowedDomains.length === 0) {
-      setCreateError('请至少填写一个允许域名（如 example.com 或 *.example.com）');
-      return;
-    }
-    setCreating(true);
-    try {
-      await createBrowserProfile({ profileKey, displayName, startUrl, allowedDomains });
-      setForm({ profileKey: '', displayName: '', startUrl: '', allowedDomains: '' });
-      setDomainsTouched(false);
-      await props.onReload();
-    } catch (error) {
-      setCreateError(describeBrowserError(error));
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const startLogin = async (profile: BrowserProfileSummary) => {
+  async function startLogin(target: { profileKey: string; alias: string; domain?: string }) {
     setLoginError(null);
-    setLogin({ profileKey: profile.profileKey, displayName: profile.displayName });
+    setLogin(target);
     setSession(null);
-    setDeadlineAt(null);
     setLoginBusy(true);
     try {
-      const opened = await startBrowserLoginSession(profile.profileKey);
+      const ticket = await requestBrowserAccountLogin(target.profileKey);
       if (unmountedRef.current) {
-        // The dialog closed while the container was starting; release it rather than leak.
-        void releaseBrowserSession(opened.sessionId).catch(() => undefined);
+        void releaseBrowserSession(ticket.sessionId).catch(() => undefined);
         return;
       }
-      ownedSessionRef.current = opened.sessionId;
-      setSession(opened);
-      // A settings-page login session no longer carries a wait deadline (Issue #30 removed
-      // the human-login timeout), so `expiresAt` is absent and the modal shows a steady wait.
-      // A legacy backend that still returns it supplies the countdown.
-      setDeadlineAt(opened.expiresAt ?? null);
+      ownedSessionRef.current = ticket.sessionId;
+      setSession({ sessionId: ticket.sessionId, embedUrl: ticket.embedUrl });
     } catch (error) {
-      setLoginError(describeBrowserError(error));
+      setLoginError(describeAccountError(error));
     } finally {
       setLoginBusy(false);
     }
-  };
+  }
 
-  // A pre-run 「去登录」 hands this tab one session to open. Launch it exactly once per request
-  // so a profiles reload (or any re-render) cannot pop a second login window.
+  // A pre-run 「去登录」 hands this tab one account to open. Launch it exactly once per request
+  // so an accounts reload (or any re-render) cannot pop a second login window.
   const autoLoginForRef = useRef<string | null>(null);
   useEffect(() => {
     const key = props.focusProfileKey;
     if (key === undefined) return;
     if (autoLoginForRef.current === key) return;
-    const profile = props.profiles.find((entry) => entry.profileKey === key);
-    if (profile === undefined) return;
+    const account = accounts.find((entry) => entry.profileKey === key);
+    if (account === undefined) return;
     autoLoginForRef.current = key;
-    void startLogin(profile);
+    void startLogin({
+      profileKey: account.profileKey,
+      alias: account.alias,
+      domain: primaryDomainForAccount(account),
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.focusProfileKey, props.profiles]);
+  }, [props.focusProfileKey, accounts]);
 
   const refreshTicket = async () => {
     if (session === null) return;
@@ -278,11 +362,9 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     setLoginError(null);
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
-      // Re-issue only the embed URL; keep the session-window deadline so refreshing does not
-      // silently reset the countdown to the ticket's 60s clock.
-      setSession(refreshed);
+      setSession({ sessionId: refreshed.sessionId, embedUrl: refreshed.embedUrl });
     } catch (error) {
-      setLoginError(describeBrowserError(error));
+      setLoginError(describeAccountError(error));
     } finally {
       setLoginBusy(false);
     }
@@ -294,14 +376,14 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     setLoginError(null);
     try {
       await completeBrowserLogin(session.sessionId, login.profileKey);
-      // The control plane released the container as part of saving; this tab no longer owns it.
       ownedSessionRef.current = null;
       setLogin(null);
       setSession(null);
-      setDeadlineAt(null);
+      setLoginError(null);
+      await refreshAccounts();
       await props.onReload();
     } catch (error) {
-      setLoginError(describeBrowserError(error));
+      setLoginError(describeAccountError(error));
     } finally {
       setLoginBusy(false);
     }
@@ -313,38 +395,113 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
     setLogin(null);
     setSession(null);
-    setDeadlineAt(null);
     setLoginError(null);
   };
 
-  const beginEdit = (profile: BrowserProfileSummary) => {
-    setEditingKey(profile.profileKey);
-    setEditDomains(profile.allowedDomains.join('\n'));
-    setEditError(null);
+  const openCreate = () => {
+    setCreateError(null);
+    setCreateOpen(true);
   };
 
-  const saveEdit = async () => {
-    if (editingKey === null) return;
-    const allowedDomains = parseDomains(editDomains);
-    if (allowedDomains.length === 0) {
-      setEditError('请至少保留一个允许域名');
+  const cancelCreate = () => {
+    if (creating) return;
+    setCreateOpen(false);
+    setCreateError(null);
+  };
+
+  const submitCreate = async () => {
+    setCreateError(null);
+    const alias = createForm.alias.trim();
+    const description = createForm.description.trim();
+    if (alias === '') {
+      setCreateError('请填写账号别名');
       return;
     }
-    setEditBusy(true);
-    setEditError(null);
+    if (alias.length > 100) {
+      setCreateError('账号别名不能超过 100 个字符');
+      return;
+    }
+    if (description.length > 500) {
+      setCreateError('用途备注不能超过 500 个字符');
+      return;
+    }
+    const domain = domainFromTargetUrl(createForm.targetUrl);
+    if (domain === null) {
+      setCreateError('请输入有效的目标网址，例如 https://www.douyin.com');
+      return;
+    }
+    setCreating(true);
     try {
-      await updateBrowserProfile(editingKey, { allowedDomains });
-      setEditingKey(null);
-      await props.onReload();
+      const { account } = await createPendingBrowserAccount({
+        alias,
+        ...(description === '' ? {} : { description }),
+        domainBindings: [domain],
+        loginMethod: 'interactive_local',
+      });
+      setCreateOpen(false);
+      setCreateForm({ alias: '', description: '', targetUrl: '' });
+      await refreshAccounts();
+      void props.onReload();
+      void startLogin({ profileKey: account.profileKey, alias: account.alias, domain });
     } catch (error) {
-      setEditError(describeBrowserError(error));
+      setCreateError(describeAccountError(error));
     } finally {
-      setEditBusy(false);
+      setCreating(false);
     }
   };
 
-  const openDelete = (profile: BrowserProfileSummary) => {
-    setDeleteTarget(profile);
+  const verifyAccount = async (account: BrowserAccountEnvironment) => {
+    const key = account.profileKey;
+    setVerifyingKeys((previous) => {
+      const next = new Set(previous);
+      next.add(key);
+      return next;
+    });
+    setNotice(key, null);
+    try {
+      const result = await verifyBrowserAccount(key);
+      if (result.busy === true) {
+        // Gentle retryable hint: the probe hit the concurrency cap and changed nothing.
+        setNotice(key, { tone: 'warning', text: '浏览器忙，请稍后重试' });
+        return;
+      }
+      await refreshAccounts();
+      void props.onReload();
+      if (result.status === 'active') {
+        setNotice(key, { tone: 'success', text: '检测完成：登录态有效' });
+      } else if (result.reason !== undefined && result.reason.includes('可重试')) {
+        setNotice(key, { tone: 'warning', text: result.reason });
+      } else {
+        setNotice(key, {
+          tone: 'warning',
+          text:
+            result.reason === undefined
+              ? '检测完成：登录态已过期，请重新登录'
+              : `检测完成：登录态已过期（${result.reason}）`,
+        });
+      }
+    } catch (error) {
+      setNotice(key, { tone: 'error', text: describeAccountError(error) });
+    } finally {
+      setVerifyingKeys((previous) => {
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
+  const saveAccountMetadata = async (
+    profileKey: string,
+    params: UpdateBrowserAccountMetadataParams,
+  ) => {
+    await updateBrowserAccountMetadata(profileKey, params);
+    await refreshAccounts();
+    await props.onReload();
+  };
+
+  const openDelete = (account: BrowserAccountEnvironment) => {
+    setDeleteTarget(account);
     setDeleteError(null);
   };
 
@@ -353,19 +510,17 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     setDeleteBusy(true);
     setDeleteError(null);
     try {
-      await deleteBrowserProfile(deleteTarget.profileKey);
+      const key = deleteTarget.profileKey;
+      await deleteBrowserAccount(key);
+      setAccounts((previous) => previous.filter((entry) => entry.profileKey !== key));
       setDeleteTarget(null);
+      await refreshAccounts();
       await props.onReload();
     } catch (error) {
-      setDeleteError(describeBrowserError(error));
+      setDeleteError(describeAccountError(error));
     } finally {
       setDeleteBusy(false);
     }
-  };
-
-  const openRevoke = (profile: BrowserProfileSummary) => {
-    setRevokeTarget(profile);
-    setRevokeError(null);
   };
 
   const confirmRevoke = async () => {
@@ -373,11 +528,14 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
     setRevokeBusy(true);
     setRevokeError(null);
     try {
-      await revokeBrowserProfile(revokeTarget.profileKey);
+      const key = revokeTarget.profileKey;
+      await revokeBrowserAccount(key);
       setRevokeTarget(null);
+      setNotice(key, { tone: 'success', text: '已清除登录态，下次使用需重新登录' });
+      await refreshAccounts();
       await props.onReload();
     } catch (error) {
-      setRevokeError(describeBrowserError(error));
+      setRevokeError(describeAccountError(error));
     } finally {
       setRevokeBusy(false);
     }
@@ -392,293 +550,431 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       setGrantTarget(null);
       await reloadGrants();
     } catch (error) {
-      setGrantError(describeBrowserError(error));
+      setGrantError(describeAccountError(error));
     } finally {
       setGrantBusy(false);
     }
   };
 
-  return (
-    <div className="flex flex-col gap-space-md">
-      <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
-        <div className="flex items-center gap-1.5">
-          <Icon name="verified_user" size={16} className="text-accent" />
-          <h2 className="font-title-md text-title-md text-text-primary">网站会话</h2>
-          <span className="font-body-sm text-body-sm text-text-secondary">
-            自动记住已登录的站点，工作流按网站自动复用登录态
-          </span>
-        </div>
-        <p className="font-body-sm text-body-sm text-text-muted">
-          登录态以加密方式保存在服务端，前端与技能沙盒都无法接触登录凭据与本地存储的明文。
-        </p>
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleAccounts = accounts.filter(
+    (account) => matchesFilter(account, filter) && matchesQuery(account, normalizedQuery),
+  );
+  const groups = groupAccounts(visibleAccounts);
+  const hasFilters = filter !== 'all' || normalizedQuery !== '';
 
-        {props.profiles.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-4 text-center font-body-sm text-body-sm text-text-muted">
-            还没有已记住的网站会话；运行遇到登录页时可在弹窗内完成登录，或在下方的「提前预登录站点」里手动添加。
+  return (
+    <div className="flex flex-col gap-6">
+      <section aria-labelledby="browser-accounts-title" className="flex flex-col gap-4">
+        <h2 id="browser-accounts-title" className="sr-only">
+          网站账号环境
+        </h2>
+        <div className="flex items-start gap-3 rounded-xl border border-border bg-surface-sunken/60 px-4 py-3">
+          <Icon name="verified_user" size={20} className="mt-0.5 shrink-0 text-accent" />
+          <p className="font-body-md text-body-md leading-relaxed text-text-primary">
+            网站登录态经加密保护且不支持手动编辑，仅通过真实交互登录获取与更新；同一网站配置多个账号时，工作流运行前将明确提醒选择。
           </p>
-        ) : (
-          <ul className="flex flex-col gap-space-xs">
-            {props.profiles.map((profile) => {
-              const status = STATUS_COPY[profile.status];
-              const focused = profile.profileKey === props.focusProfileKey;
-              const automatic = profile.profileKey.startsWith('auto.');
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="relative w-full sm:w-72">
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              width={16}
+              height={16}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-muted"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+            </svg>
+            <input
+              type="search"
+              aria-label="搜索网站账号"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="按网站域名或账号别名搜索…"
+              className="h-8 w-full rounded-lg border border-border bg-surface-raised pl-9 pr-3 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
+            />
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="账号状态筛选"
+            className="inline-flex items-center rounded-lg border border-border bg-surface-sunken p-0.5"
+          >
+            {FILTERS.map((entry) => {
+              const active = filter === entry.id;
               return (
-                <li
-                  key={profile.id}
-                  ref={focused ? focusedRef : undefined}
-                  data-browser-profile={profile.profileKey}
-                  {...(focused ? { 'data-focused-profile': 'true' } : {})}
-                  className={`flex flex-col gap-1.5 rounded-lg border bg-surface-sunken/50 p-space-sm ${
-                    focused ? 'border-accent ring-2 ring-accent' : 'border-border/60'
-                  }`}
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-filter={entry.id}
+                  onClick={() => setFilter(entry.id)}
+                  className={
+                    active
+                      ? 'rounded-md bg-surface px-3 py-1 font-label-md text-label-md text-text-primary shadow-sm transition-all'
+                      : 'rounded-md px-3 py-1 font-label-md text-label-md text-text-secondary transition-all hover:text-text-primary'
+                  }
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <span className="font-label-md text-label-md text-text-primary">
-                        {profile.displayName}
-                      </span>
-                      <span className="rounded bg-surface px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary">
-                        {profile.profileKey}
-                      </span>
-                      <span className="rounded bg-surface px-1.5 py-0.5 font-label-sm text-label-sm text-text-muted">
-                        {automatic ? '自动记忆' : '提前预登录'}
-                      </span>
-                      <span
-                        className={`inline-flex h-5 items-center gap-1.5 rounded-lg px-2 font-label-sm text-label-sm ${status.className}`}
-                      >
-                        <span className={`h-1.5 w-1.5 rounded-full ${status.dot}`} />
-                        {status.label}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void startLogin(profile)}
-                        className="h-6 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
-                      >
-                        重新登录
-                      </button>
-                      <button
-                        type="button"
-                        data-browser-action="revoke"
-                        onClick={() => openRevoke(profile)}
-                        className="h-6 rounded-lg border border-warning/40 bg-warning-soft/40 px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
-                      >
-                        清除登录态
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          editingKey === profile.profileKey ? setEditingKey(null) : beginEdit(profile)
-                        }
-                        className="h-6 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-                      >
-                        编辑域名
-                      </button>
-                      <button
-                        type="button"
-                        data-browser-action="delete"
-                        onClick={() => openDelete(profile)}
-                        className="h-6 rounded-lg border border-danger/40 bg-danger-soft/40 px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-body-sm text-body-sm text-text-secondary">
-                    <span className="truncate" title={profile.allowedDomains.join(', ')}>
-                      允许域名：{profile.allowedDomains.join('、') || '（无）'}
-                    </span>
-                    <span className="text-text-muted">最近验证：{formatTime(profile.lastVerifiedAt)}</span>
-                    <span className="text-text-muted">有效期至：{formatExpiry(profile.expiresAt)}</span>
-                  </div>
-                  {editingKey === profile.profileKey ? (
-                    <div className="flex flex-col gap-1 rounded-lg border border-border bg-surface p-2">
-                      <label className="font-label-sm text-label-sm text-text-primary">
-                        允许域名（逗号或换行分隔）
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={editDomains}
-                        onChange={(event) => setEditDomains(event.target.value)}
-                        className="w-full resize-none rounded-lg border border-border bg-surface-raised p-2 font-mono-sm text-mono-sm text-text-primary focus:border-accent focus:outline-none"
-                      />
-                      {editError === null ? null : (
-                        <span className="font-label-sm text-label-sm text-danger">{editError}</span>
-                      )}
-                      <div className="flex justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setEditingKey(null)}
-                          className="h-6 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={editBusy}
-                          onClick={() => void saveEdit()}
-                          className="h-6 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
-                        >
-                          {editBusy ? '保存中…' : '保存'}
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-                </li>
+                  {entry.label}
+                </button>
               );
             })}
-          </ul>
-        )}
-      </section>
+          </div>
 
-      <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
-        <div className="flex items-center gap-1.5">
-          <Icon name="network_check" size={16} className="text-accent" />
-          <h2 className="font-title-md text-title-md text-text-primary">已放行的本地地址</h2>
-          <span className="font-body-sm text-body-sm text-text-secondary">
-            允许浏览器访问的本机或局域网来源地址
-          </span>
-        </div>
-        <p className="font-body-sm text-body-sm text-text-muted">
-          仅对下列来源地址放行；撤销后再次访问会重新询问授权。
-        </p>
-        {grantsError === null ? null : (
-          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
-            {grantsError}
-          </p>
-        )}
-        {grantsLoading ? (
-          <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
-            正在读取已放行的本地地址…
-          </p>
-        ) : grants.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
-            尚未放行任何本地地址。
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-space-xs">
-            {grants.map((grant) => (
-              <li
-                key={grant.origin}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-surface-sunken/50 p-space-sm"
-              >
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="break-all font-mono-md text-mono-md text-text-primary">
-                    {grant.origin}
-                  </span>
-                  <span className="font-body-sm text-body-sm text-text-muted">
-                    放行时间：{formatTime(grant.createdAt)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGrantTarget(grant);
-                    setGrantError(null);
-                  }}
-                  className="h-6 rounded-lg border border-danger/40 bg-danger-soft/40 px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
-                >
-                  撤销放行
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="flex flex-col gap-space-xs rounded-xl border border-border bg-surface p-space-md">
-        <div className="flex items-center gap-1.5">
-          <Icon name="add" size={16} className="text-accent" />
-          <h2 className="font-title-md text-title-md text-text-primary">提前预登录站点</h2>
-          <span className="font-body-sm text-body-sm text-text-secondary">
-            可选：提前登录常用站点，运行时自动按网站复用
-          </span>
-        </div>
-        <div className="grid grid-cols-2 gap-x-space-md gap-y-space-xs">
-          <div className="flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">名称</label>
-            <input
-              className={FIELD_CLASS}
-              value={form.displayName}
-              placeholder="如 GitHub 调研"
-              onChange={(event) => patch({ displayName: event.target.value })}
-            />
-          </div>
-          <div className="flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">会话标识</label>
-            <input
-              className={`${FIELD_CLASS} font-mono-sm`}
-              value={form.profileKey}
-              placeholder="如 github-research"
-              onChange={(event) => patch({ profileKey: event.target.value })}
-            />
-          </div>
-          <div className="col-span-2 flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">登录入口地址</label>
-            <input
-              className={`${FIELD_CLASS} font-mono-sm`}
-              value={form.startUrl}
-              placeholder="https://github.com/login"
-              onChange={(event) => handleStartUrlChange(event.target.value)}
-            />
-          </div>
-          <div className="col-span-2 flex flex-col gap-0.5">
-            <label className="font-label-sm text-label-sm text-text-primary">
-              允许域名（逗号或换行分隔）
-            </label>
-            <textarea
-              rows={2}
-              value={form.allowedDomains}
-              placeholder={'github.com\n*.githubusercontent.com'}
-              onChange={(event) => handleAllowedDomainsChange(event.target.value)}
-              className="w-full resize-none rounded-lg border border-border bg-surface-raised p-2 font-mono-sm text-mono-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
-            />
-            <p className="font-body-sm text-body-sm text-text-muted">
-              允许域名限定登录窗口可以访问的站点范围；从登录入口自动推导后，你可按需增删。
-            </p>
-          </div>
-        </div>
-        {createError === null ? null : (
-          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
-            {createError}
-          </p>
-        )}
-        <div className="flex justify-end">
           <button
             type="button"
-            disabled={creating}
-            onClick={() => void submitCreate()}
-            className="h-7 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+            onClick={openCreate}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover"
           >
-            {creating ? '创建中…' : '添加预登录站点'}
+            ＋ 新增网站账号
           </button>
         </div>
+
+        {createOpen ? (
+          <form
+            aria-label="新增网站账号"
+            className="flex flex-col gap-3 rounded-xl border border-border bg-surface p-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitCreate();
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-title-md text-title-md text-text-primary">新增网站账号</h3>
+              <button
+                type="button"
+                onClick={cancelCreate}
+                disabled={creating}
+                className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
+              >
+                取消
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span className="font-label-sm text-label-sm text-text-primary">账号别名</span>
+                <input
+                  className={FIELD_CLASS}
+                  value={createForm.alias}
+                  maxLength={100}
+                  placeholder="如 抖音主号"
+                  onChange={(event) =>
+                    setCreateForm((current) => ({ ...current, alias: event.target.value }))
+                  }
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-label-sm text-label-sm text-text-primary">用途备注</span>
+                <input
+                  className={FIELD_CLASS}
+                  value={createForm.description}
+                  maxLength={500}
+                  placeholder="如：日常内容发布与数据采集"
+                  onChange={(event) =>
+                    setCreateForm((current) => ({ ...current, description: event.target.value }))
+                  }
+                />
+              </label>
+              <label className="flex flex-col gap-1 sm:col-span-2">
+                <span className="font-label-sm text-label-sm text-text-primary">目标网址</span>
+                <input
+                  className={`${FIELD_CLASS} font-mono-sm`}
+                  value={createForm.targetUrl}
+                  placeholder="https://www.douyin.com/"
+                  onChange={(event) =>
+                    setCreateForm((current) => ({ ...current, targetUrl: event.target.value }))
+                  }
+                />
+                <span className="font-body-sm text-body-sm text-text-muted">
+                  提交后将打开受管的交互式登录窗口完成登录；登录态由服务端加密保存，无法在此查看或手动编辑。
+                </span>
+              </label>
+            </div>
+            {createError === null ? null : (
+              <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+                {createError}
+              </p>
+            )}
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateForm({ alias: '', description: '', targetUrl: '' });
+                  setCreateError(null);
+                }}
+                disabled={creating}
+                className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
+              >
+                清空
+              </button>
+              <button
+                type="submit"
+                disabled={creating}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+              >
+                {creating ? '创建中…' : '创建并去登录'}
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        {accountsError !== null && accounts.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft/50 px-3 py-2 font-body-sm text-body-sm text-danger-ink">
+            <span>{accountsError}</span>
+            <button
+              type="button"
+              onClick={() => void refreshAccounts(true)}
+              className="h-6 rounded-lg border border-danger/40 bg-surface-raised px-2 font-label-sm text-label-sm text-danger transition-colors hover:bg-danger-soft/50"
+            >
+              重试
+            </button>
+          </div>
+        ) : null}
+
+        {accountsLoading && accounts.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-border bg-surface-sunken px-3 py-6 text-center font-body-sm text-body-sm text-text-muted">
+            正在读取网站账号…
+          </p>
+        ) : accountsError !== null && accounts.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-surface-sunken px-4 py-8 text-center">
+            <p className="font-body-sm text-body-sm text-danger-ink">{accountsError}</p>
+            <button
+              type="button"
+              onClick={() => void refreshAccounts(true)}
+              className="h-7 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken"
+            >
+              重试
+            </button>
+          </div>
+        ) : accounts.length === 0 ? (
+          <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface-sunken px-4 py-10 text-center">
+            <Icon name="verified_user" size={24} className="text-accent" />
+            <div className="flex flex-col gap-1">
+              <p className="font-title-md text-title-md text-text-primary">还没有网站账号</p>
+              <p className="font-body-sm text-body-sm text-text-secondary">
+                新增账号后通过受管的交互式登录保存登录态，工作流即可按网站与账号复用。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover"
+            >
+              ＋ 新增网站账号
+            </button>
+          </div>
+        ) : visibleAccounts.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-surface-sunken px-4 py-8 text-center">
+            <p className="font-body-sm text-body-sm text-text-secondary">
+              没有符合当前筛选条件的网站账号。
+            </p>
+            {hasFilters ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setQuery('');
+                }}
+                className="h-7 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken"
+              >
+                清除筛选
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-6" id="account-groups">
+            {groups.map((group) => (
+              <section
+                key={group.domain}
+                data-domain={group.domain}
+                className="flex flex-col gap-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-2">
+                    <div className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-surface-raised font-label-sm text-label-sm font-semibold text-text-primary">
+                      {group.domain.slice(0, 1).toUpperCase()}
+                    </div>
+                    <h3 className="font-title-md text-title-md text-text-primary">
+                      {group.domain}
+                    </h3>
+                  </div>
+                  <span className="font-label-sm text-label-sm text-text-secondary">
+                    {group.accounts.length} 个账号 · {groupHint(group.accounts)}
+                  </span>
+                </div>
+                <ul className="flex flex-col gap-2">
+                  {group.accounts.map((account) => {
+                    const focused = account.profileKey === props.focusProfileKey;
+                    return (
+                      <li
+                        key={account.profileKey}
+                        ref={focused ? focusedRef : undefined}
+                        data-browser-profile={account.profileKey}
+                        {...(focused ? { 'data-focused-profile': 'true' } : {})}
+                        className={focused ? 'rounded-xl ring-2 ring-accent' : undefined}
+                      >
+                        <BrowserAccountCard
+                          account={account}
+                          verifying={verifyingKeys.has(account.profileKey)}
+                          notice={notices[account.profileKey] ?? null}
+                          onVerify={() => void verifyAccount(account)}
+                          onLogin={() =>
+                            void startLogin({
+                              profileKey: account.profileKey,
+                              alias: account.alias,
+                              domain: primaryDomainForAccount(account),
+                            })
+                          }
+                          onDelete={() => openDelete(account)}
+                          onRevoke={() => {
+                            setRevokeTarget(account);
+                            setRevokeError(null);
+                          }}
+                          onSaveMetadata={(params) =>
+                            saveAccountMetadata(account.profileKey, params)
+                          }
+                        />
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="border-t border-border pt-3" aria-labelledby="local-grants-title">
+        <h2 id="local-grants-title" className="sr-only">
+          已放行的本地地址
+        </h2>
+        <button
+          type="button"
+          aria-expanded={grantsOpen}
+          onClick={() => setGrantsOpen((open) => !open)}
+          className="group flex w-full items-center justify-between py-2 text-left"
+        >
+          <span className="flex items-center gap-2">
+            <Icon
+              name="chevron_right"
+              size={18}
+              className={`text-text-secondary transition-transform duration-150 ${
+                grantsOpen ? 'rotate-90' : ''
+              }`}
+            />
+            <span className="font-label-md text-label-md text-text-secondary transition-colors group-hover:text-text-primary">
+              已放行的本地地址{grantsLoading ? '' : `（${grants.length}）`}
+            </span>
+          </span>
+        </button>
+        {grantsOpen ? (
+          <div className="mt-2 flex flex-col gap-2">
+            <p className="font-body-sm text-body-sm text-text-muted">
+              仅对下列来源地址放行；撤销后再次访问会重新询问授权。
+            </p>
+            {grantsError === null ? null : (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+                <span>{grantsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void reloadGrants()}
+                  className="h-6 rounded-lg border border-danger/40 bg-surface-raised px-2 font-label-sm text-label-sm text-danger transition-colors hover:bg-danger-soft/50"
+                >
+                  重试
+                </button>
+              </div>
+            )}
+            {grantsLoading ? (
+              <p className="rounded-xl border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
+                正在读取已放行的本地地址…
+              </p>
+            ) : grants.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border bg-surface-sunken px-3 py-3 text-center font-body-sm text-body-sm text-text-muted">
+                尚未放行任何本地地址。
+              </p>
+            ) : (
+              <ul className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border bg-surface">
+                {grants.map((grant) => (
+                  <li
+                    key={grant.origin}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 transition-colors hover:bg-surface-sunken/50"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="break-all font-mono-md text-mono-md text-text-primary">
+                        {grant.origin}
+                      </span>
+                      <span className="font-body-sm text-body-sm text-text-muted">
+                        放行时间：{formatTime(grant.createdAt)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGrantTarget(grant);
+                        setGrantError(null);
+                      }}
+                      className="h-6 rounded-lg px-2.5 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-danger-soft/40 hover:text-danger"
+                    >
+                      撤销放行
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
       </section>
 
       {login === null ? null : session === null ? (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg">
-          <div className="rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`登录「${login.alias}」`}
+            className="rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow"
+          >
             <p className="font-body-md text-body-md text-text-primary">正在拉起登录窗口…</p>
             {loginError === null ? null : (
-              <p className="mt-2 font-body-sm text-body-sm text-danger">{loginError}</p>
+              <p className="mt-2 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+                {loginError}
+              </p>
             )}
-            <button
-              type="button"
-              onClick={cancelLogin}
-              className="mt-3 h-7 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
-            >
-              取消
-            </button>
+            <div className="mt-3 flex justify-center gap-2">
+              {loginError === null ? null : (
+                <button
+                  type="button"
+                  disabled={loginBusy}
+                  onClick={() => void startLogin(login)}
+                  className="h-7 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+                >
+                  重试
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={cancelLogin}
+                className="h-7 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken"
+              >
+                取消
+              </button>
+            </div>
           </div>
         </div>
       ) : (
         <BrowserLiveViewModal
-          title={`登录「${login.displayName}」`}
-          accountLabel={login.displayName}
+          title={`登录「${login.alias}」`}
+          accountLabel={login.alias}
+          {...(login.domain === undefined ? {} : { domain: login.domain })}
           guidance="在此窗口内完成该站点的登录（账号密码 / 第三方授权 / 二次验证 / 人机验证），完成后点击「保存登录态」。"
           embedUrl={session.embedUrl}
-          deadlineAt={deadlineAt ?? undefined}
           mode="prelogin"
           busy={loginBusy}
           error={loginError}
@@ -692,8 +988,8 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
       {deleteTarget === null ? null : (
         <ConfirmDialog
-          title="删除网站会话"
-          message={`确定要删除网站会话「${deleteTarget.displayName}」吗？这会一并删除已加密保存的登录态，无法恢复。`}
+          title="删除网站账号"
+          message={deleteMessage(deleteTarget)}
           confirmLabel="删除"
           tone="danger"
           busy={deleteBusy}
@@ -708,7 +1004,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       {revokeTarget === null ? null : (
         <ConfirmDialog
           title="清除登录态"
-          message={`确定要清除网站会话「${revokeTarget.displayName}」的登录态吗？清除后下次运行需要重新登录，可再次登录恢复。`}
+          message={`确定要清除网站账号「${revokeTarget.alias}」的登录态吗？此操作会立即作废底层已加密保存的登录态，账号下次使用时需要重新登录；账号的别名、备注与绑定域等元数据会保留。`}
           confirmLabel="清除登录态"
           tone="danger"
           busy={revokeBusy}

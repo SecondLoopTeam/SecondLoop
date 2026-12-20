@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import type {
+  BrowserAccountEnvironment,
+  BrowserAccountEnvironmentPort,
   BrowserActionResult,
   BrowserCheckpoint,
   BrowserCheckpointKind,
@@ -21,6 +23,7 @@ import {
   registrableDomain,
 } from '@secondloop/core';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
+import { scrubRunText } from './secret-registry.js';
 import type {
   BrowserScrollOptions,
   BrowserScrollResult,
@@ -123,6 +126,8 @@ export interface IssueBrowserMcpTokenParams {
   profileKey?: string;
   /** See `BrowserMcpTokenClaims.profileBinding`. */
   profileBinding?: 'explicit' | 'implicit';
+  /** Resolved plain environment variables for this step (Issue #47 2A). */
+  plainEnv?: Record<string, string>;
   /** Model vision capability for this step; absent falls back to the gateway option. */
   supportsVision?: 'true' | 'false' | 'unknown';
   ttlSec?: number;
@@ -224,6 +229,14 @@ export interface BrowserMcpGatewayOptions {
   /** Optional profile store; when a token names a profileKey its state is injected. */
   profileStore?: BrowserProfileStorePort;
   /**
+   * Named browser account environments (Issue #47 3A). When present, an unbound navigation to
+   * a known registrable domain whose workspace has >= 2 non-deleted accounts (legacy auto rows
+   * included) fails closed by parking an `account_selection` checkpoint instead of silently
+   * picking the latest; a single active account still auto-continues. Absent keeps the legacy
+   * site-session matching behaviour.
+   */
+  browserAccount?: BrowserAccountEnvironmentPort;
+  /**
    * Called when a browser step pauses for a human, so the control plane can publish a
    * `checkpoint_waiting` event. All three checkpoint kinds share this one callback.
    */
@@ -318,8 +331,17 @@ export interface BrowserMcpGateway {
     sessionId: string,
     checkpointIdOrKind: string | undefined,
     outcome: BrowserInterruptionOutcome,
-    extra?: { currentUrl?: string; hint?: string },
+    extra?: { currentUrl?: string; hint?: string; selectedProfileKey?: string },
   ): boolean;
+  /**
+   * Candidate profile keys of a parked `account_selection` wait (P2-4), so the HTTP boundary can
+   * reject an out-of-list choice with 400 instead of letting the gateway fail later. Returns
+   * null when no `account_selection` wait matches.
+   */
+  pendingAccountSelectionCandidates(
+    sessionId: string,
+    checkpointIdOrKind: string | undefined,
+  ): string[] | null;
   /**
    * Release the browser container a job step owns, right now.
    *
@@ -370,12 +392,16 @@ interface PendingInterruption {
   sessionId: string;
   resolve: (result: InterruptionResult) => void;
   currentUrl?: string;
+  /** Candidate profile keys for an `account_selection` pause (Issue #47 3A). */
+  candidateProfileKeys?: readonly string[];
 }
 
 interface InterruptionResult {
   outcome: BrowserInterruptionOutcome;
   message: string;
   currentUrl?: string;
+  /** Chosen profile key for an `account_selection` checkpoint (Issue #47 3A). */
+  selectedProfileKey?: string;
 }
 
 /** Extra provider capabilities the selfhost runtime implements; optional for fakes. */
@@ -901,6 +927,27 @@ function redactResultValue(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Apply the run's registered secret scrub to a tool result (Issue #47 §3 full-chain scrub).
+ * Binary image payloads (`data` / `screenshotBase64`) are left untouched so a short secret
+ * can never corrupt a base64 image.
+ */
+function scrubToolResultValue(value: unknown, runId: string): unknown {
+  if (typeof value === 'string') return scrubRunText(runId, value);
+  if (Array.isArray(value)) return value.map((entry) => scrubToolResultValue(entry, runId));
+  if (typeof value === 'object' && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] =
+        OPAQUE_BINARY_KEYS.has(key) || key === 'data'
+          ? entry
+          : scrubToolResultValue(entry, runId);
+    }
+    return out;
+  }
+  return value;
+}
+
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
@@ -1150,6 +1197,48 @@ function domainFromUrl(url: string | undefined): string | undefined {
   }
 }
 
+/**
+ * Whether a named account environment belongs to a target registrable domain (Issue #47 3A).
+ * Legacy `auto.<domain>` rows are counted too (their profileKey names the site), matching the
+ * Preflight rule: 2+ non-deleted accounts for one site require an explicit choice.
+ */
+function accountCoversDomain(account: BrowserAccountEnvironment, domain: string): boolean {
+  const hosts: string[] = Array.isArray(account.domainBindings) ? [...account.domainBindings] : [];
+  if (account.legacyAuto && account.profileKey.startsWith('auto.')) {
+    hosts.push(account.profileKey.slice('auto.'.length));
+  }
+  for (const host of hosts) {
+    if (typeof host !== 'string' || host.trim() === '') continue;
+    if (registrableDomain(host) === domain) return true;
+    if (account.legacyAuto && account.profileKey === `auto.${domain}`) return true;
+  }
+  return false;
+}
+
+/** Cap on the plain-env block injected into `initialize.instructions` (P1-5). */
+const MAX_PLAIN_ENV_INSTRUCTIONS_CHARS = 4096;
+
+/** Append the step's resolved plain variable manifest to the MCP server instructions (Issue #47 2A). */
+function instructionsForClaims(plainEnv: Record<string, string> | undefined): string {
+  if (plainEnv === undefined) return MCP_SERVER_INSTRUCTIONS;
+  const keys = Object.keys(plainEnv).sort();
+  if (keys.length === 0) return MCP_SERVER_INSTRUCTIONS;
+  const lines: string[] = [];
+  let used = 0;
+  let truncated = false;
+  for (const key of keys) {
+    const line = `- ${key}=${plainEnv[key] ?? ''}`;
+    if (used + line.length + 1 > MAX_PLAIN_ENV_INSTRUCTIONS_CHARS) {
+      truncated = true;
+      break;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  const note = truncated ? '\n（普通环境变量过多，已按长度上限截断）' : '';
+  return `${MCP_SERVER_INSTRUCTIONS}\n\n可用普通环境变量（当前步骤解析结果）：\n${lines.join('\n')}${note}`;
+}
+
 function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
   switch (outcome) {
     case 'resumed':
@@ -1253,6 +1342,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
+  /**
+   * Step-scoped plain env vars kept in control-plane memory (P1-5), keyed by the same
+   * (workspace, run, node, attempt) identity as the session. Never serialized into the token
+   * header — that would risk a 16KB header overflow and widen the exposure surface.
+   */
+  const plainEnvByJob = new Map<string, Record<string, string>>();
   /** Claims of sessions still being created, so a local-access pause during creation finds them. */
   const creatingClaims = new Map<string, BrowserMcpTokenClaims>();
   const pendingInterruptions = new Map<string, PendingInterruption>();
@@ -1316,6 +1411,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       const handle = await provider.getSession(existing.sessionId);
       if (handle !== null) return existing;
       sessions.delete(identity);
+      plainEnvByJob.delete(identity);
     }
     const inFlight = creating.get(identity);
     if (inFlight !== undefined) return inFlight;
@@ -1493,6 +1589,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     abortOutcome: BrowserInterruptionOutcome;
     /** Aborted when the triggering navigation ended; cancels the wait without suspending. */
     signal?: AbortSignal;
+    /** Candidate profile keys when this pause is an `account_selection` (Issue #47 3A). */
+    candidateProfileKeys?: readonly string[];
   }): Promise<InterruptionResult> {
     const checkpointId = randomUUID();
     const checkpoint = params.build(checkpointId);
@@ -1539,6 +1637,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         sessionId,
         resolve: finish,
         ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
+        ...(params.candidateProfileKeys === undefined
+          ? {}
+          : { candidateProfileKeys: params.candidateProfileKeys }),
       });
       if (params.signal !== undefined) {
         if (params.signal.aborted) onAbort();
@@ -1554,7 +1655,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     sessionId: string,
     checkpointIdOrKind: string | undefined,
     outcome: BrowserInterruptionOutcome,
-    extra?: { currentUrl?: string; hint?: string },
+    extra?: { currentUrl?: string; hint?: string; selectedProfileKey?: string },
   ): boolean {
     let found: PendingInterruption | undefined;
     if (checkpointIdOrKind === undefined || checkpointIdOrKind === '') {
@@ -1585,9 +1686,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const resolvedUrl = extra?.currentUrl ?? found.currentUrl;
     const hint = extra?.hint;
     const baseMessage = outcomeMessage(outcome);
+    const candidateKeys = found.candidateProfileKeys ?? [];
+    const hintedKey = hint === undefined ? undefined : hint.trim();
+    const selectedProfileKey =
+      extra?.selectedProfileKey !== undefined &&
+      (candidateKeys.length === 0 || candidateKeys.includes(extra.selectedProfileKey))
+        ? extra.selectedProfileKey
+        : hintedKey !== undefined && candidateKeys.includes(hintedKey)
+          ? hintedKey
+          : undefined;
     found.resolve({
       outcome,
       ...(resolvedUrl === undefined ? {} : { currentUrl: resolvedUrl }),
+      ...(selectedProfileKey === undefined ? {} : { selectedProfileKey }),
       message:
         hint === undefined || hint.trim() === ''
           ? baseMessage
@@ -1846,30 +1957,209 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     };
   }
 
+  /** A domain's non-deleted account environments (the port's list already excludes deleted). */
+  async function accountsForDomain(domain: string): Promise<BrowserAccountEnvironment[]> {
+    if (options.browserAccount === undefined) return [];
+    // P1-3: do NOT swallow a list() failure into an empty array — that would fail-open the
+    // 3A gate and silently pick the newest account. A store/DB error must abort the step.
+    const accounts = await options.browserAccount.list();
+    return (Array.isArray(accounts) ? accounts : []).filter((account) =>
+      accountCoversDomain(account, domain),
+    );
+  }
+
+  /**
+   * Park an `account_selection` checkpoint when an unbound browser step targets a site with
+   * two or more account environments (Issue #47 3A runtime fail-closed). It never silently
+   * chooses the latest account; the operator picks one and the choice is returned as
+   * `selectedProfileKey` on `resolveInterruption`.
+   */
+  async function selectAccountForDomain(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    accounts: readonly BrowserAccountEnvironment[],
+    url: string,
+    domain: string,
+  ): Promise<string> {
+    const candidates = accounts.map((account) => ({
+      profileKey: account.profileKey,
+      alias: account.alias,
+      status: account.status,
+      legacyAuto: account.legacyAuto,
+      ...(account.description === undefined ? {} : { description: account.description }),
+    }));
+    const result = await awaitInterruption({
+      session,
+      abortOutcome: 'stopped',
+      candidateProfileKeys: accounts.map((account) => account.profileKey),
+      build: (checkpointId): BrowserCheckpoint => ({
+        checkpointKind: 'account_selection',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        reason: `站点 ${domain} 存在多个网站账号环境，请明确选择一个账号后继续`,
+        currentUrl: url,
+        siteDomain: domain,
+        candidates,
+      }),
+    });
+    const selectedKey = result.selectedProfileKey;
+    if (result.outcome !== 'resumed' || selectedKey === undefined) {
+      throw new Error(
+        `站点 ${domain} 存在多个网站账号环境，尚未选择要使用的账号，已中止本次导航；请在挂起的账号选择中明确指定其中一个。`,
+      );
+    }
+    const selected = accounts.find((account) => account.profileKey === selectedKey);
+    if (selected === undefined) {
+      throw new Error(`所选网站账号 ${selectedKey} 不属于站点 ${domain}，已中止本次导航。`);
+    }
+    if (selected.status === 'pending_login' || selected.status === 'expired') {
+      await parkAccountLoginGuidance(session, claims, selected, url, domain);
+    }
+    return selectedKey;
+  }
+
+  /** Guide an operator to complete an interactive login for a pending / expired account. */
+  async function parkAccountLoginGuidance(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    account: BrowserAccountEnvironment,
+    url: string,
+    domain: string,
+  ): Promise<void> {
+    const pending = account.status === 'pending_login';
+    const result = await awaitInterruption({
+      session,
+      abortOutcome: 'suspended_for_later',
+      build: (checkpointId): BrowserLoginCheckpoint => ({
+        checkpointKind: 'browser_login',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        profileKey: account.profileKey,
+        reason: pending
+          ? `网站账号「${account.alias}」尚未登录，请先完成登录`
+          : `网站账号「${account.alias}」登录态已过期，请重新登录`,
+        currentUrl: url,
+        siteDomain: domain,
+        hint: `请在实时画面或设置中心的「网站账号环境」中完成「${account.alias}」的交互登录，完成后点击“我已完成登录，继续运行”。`,
+      }),
+    });
+    if (result.outcome !== 'resumed') {
+      throw new Error(
+        `网站账号「${account.alias}」尚未完成登录，已中止本次导航；请先在设置中心完成交互登录。`,
+      );
+    }
+  }
+
+  /** Inject the state of the explicitly chosen account for a multi-account site. */
+  async function injectSelectedAccountState(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    profileKey: string,
+    url: string,
+  ): Promise<void> {
+    if (options.profileStore === undefined) {
+      throw new Error(
+        `已选择网站账号 ${profileKey}，但当前未配置浏览器登录态存储，无法注入登录态，已中止本次导航。`,
+      );
+    }
+    const loaded = await options.profileStore
+      .loadDecryptedState(claims.workspaceId, claims.actorId, profileKey)
+      .catch((error: unknown) => {
+        throw new Error(
+          `读取所选网站账号 ${profileKey} 的登录态失败：${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    if (loaded === null || loaded.state === null) {
+      throw new Error(
+        `所选网站账号 ${profileKey} 尚未登录或登录态已失效，请先在设置中心完成交互登录。`,
+      );
+    }
+    if (extras.injectState === undefined) {
+      throw new Error(
+        `当前浏览器提供方不支持注入所选网站账号 ${profileKey} 的登录态，已中止本次导航。`,
+      );
+    }
+    await extras.injectState(session.sessionId, loaded.state, { targetUrl: url });
+    bumpPageVersion(session);
+  }
+
   async function maybeInjectSiteSession(
     session: GatewaySession,
     claims: BrowserMcpTokenClaims,
     url: string,
   ): Promise<void> {
-    if (options.resolveSiteSession === undefined) return;
-    if (extras.injectState === undefined) return;
     // Only an *explicit* profile binding carries its own state; anonymous sessions and
     // implicit `auto.<domain>` hints are lazily hydrated per target domain (so site B gets
-    // site B's session and never site A's).
-    if (explicitProfileKey(claims) !== undefined) return;
+    // site B's session and never site A's). An explicit binding wins over account matching
+    // (Issue #47 3A); when the gateway knows named accounts it still guides a pending or
+    // expired binding to the interactive login instead of ignoring it silently.
+    const explicit = explicitProfileKey(claims);
     let domain: string | null = null;
     try {
       domain = registrableDomain(new URL(url).hostname);
     } catch {
       domain = null;
     }
+    if (explicit !== undefined) {
+      if (options.browserAccount !== undefined) {
+        // P1-3: fail closed when an explicitly-bound account was deleted or its lookup throws;
+        // never silently fall back to an anonymous session (a rerun reusing a stale pick must
+        // surface the missing account, not run unauthenticated).
+        let bound: BrowserAccountEnvironment | null;
+        try {
+          bound = await options.browserAccount.describe(explicit);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `读取绑定的网站账号 ${explicit} 失败，已中止本次导航：${detail}`,
+          );
+        }
+        if (bound === null) {
+          throw new Error(
+            `绑定的网站账号 ${explicit} 不存在或已被删除，请重新选择账号后再运行。`,
+          );
+        }
+        if (domain !== null && (bound.status === 'pending_login' || bound.status === 'expired')) {
+          await parkAccountLoginGuidance(session, claims, bound, url, domain);
+        }
+      }
+      return;
+    }
+    // Unknown / local targets never trigger account selection (no known registrable domain).
     if (domain === null) return;
+
     let injected = injectedDomains.get(session.sessionId);
     if (injected === undefined) {
       injected = new Set<string>();
       injectedDomains.set(session.sessionId, injected);
     }
     if (injected.has(domain)) return;
+
+    if (options.browserAccount !== undefined) {
+      const accounts = await accountsForDomain(domain);
+      if (accounts.length >= 2) {
+        // Fail closed: never silently pick the newest account when the site is ambiguous.
+        const selectedKey = await selectAccountForDomain(session, claims, accounts, url, domain);
+        await injectSelectedAccountState(session, claims, selectedKey, url);
+        injected.add(domain);
+        return;
+      }
+      if (accounts.length === 1) {
+        const only = accounts[0];
+        if (only !== undefined && (only.status === 'pending_login' || only.status === 'expired')) {
+          await parkAccountLoginGuidance(session, claims, only, url, domain);
+        }
+      }
+    }
+
+    if (options.resolveSiteSession === undefined) return;
+    if (extras.injectState === undefined) return;
     injected.add(domain);
     let resolved: BrowserResolvedSiteSession | null;
     try {
@@ -1960,7 +2250,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         endDetail = '人工接管已停止';
         return toolResult({ status: 'operator_takeover_stopped', message: '人工接管已结束并停止了该步骤。' });
       }
-      const result = await runTool(name, args, claims);
+      const rawResult = await runTool(name, args, claims);
+      const result = scrubToolResultValue(rawResult, claims.runId) as Record<string, unknown>;
       // Capture the landed page URL from a navigation result so the `end` event can carry
       // `currentUrl` and the Live Watch top bar tracks the real page (P1-3).
       if (tracked && NAV_URL_TOOLS.has(name) && result['isError'] !== true) {
@@ -1991,7 +2282,17 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       endDetail = summariseToolError(error);
       throw error;
     } finally {
-      if (tracked) await emitToolEvent('end', name, endDetail, claims, toolCallId, ok, landedUrl);
+      if (tracked) {
+        await emitToolEvent(
+          'end',
+          name,
+          scrubRunText(claims.runId, endDetail),
+          claims,
+          toolCallId,
+          ok,
+          landedUrl,
+        );
+      }
     }
   }
 
@@ -2651,7 +2952,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: { name: 'secondloop-browser-gateway', version: '1.0.0' },
-          instructions: MCP_SERVER_INSTRUCTIONS,
+          instructions: instructionsForClaims(plainEnvByJob.get(claimIdentity(claims))),
         },
       };
     }
@@ -2679,7 +2980,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         return {
           jsonrpc: '2.0',
           id,
-          result: { content: [{ type: 'text', text: redact(text) }], isError: true },
+          result: {
+            content: [{ type: 'text', text: scrubRunText(claims.runId, redact(text)) }],
+            isError: true,
+          },
         };
       }
     }
@@ -2764,6 +3068,14 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         supportsVision: normalizeVisionCapability(params.supportsVision ?? fallbackSupportsVision),
         expiresAtSec: Math.floor(Date.now() / 1000) + (params.ttlSec ?? tokenTtlSec),
       };
+      // P1-5: register the step's plain env vars in control-plane memory keyed by the job
+      // identity, instead of embedding them in the (header-carried) token.
+      const jobIdentity = claimIdentity(claims);
+      if (params.plainEnv !== undefined && Object.keys(params.plainEnv).length > 0) {
+        plainEnvByJob.set(jobIdentity, { ...params.plainEnv });
+      } else {
+        plainEnvByJob.delete(jobIdentity);
+      }
       const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
       return {
         token: `${TOKEN_PREFIX}.${encoded}.${signPayload(encoded)}`,
@@ -2781,6 +3093,25 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       return resolveInterruptionImpl(sessionId, checkpointIdOrKind, outcome, extra);
     },
 
+    pendingAccountSelectionCandidates(sessionId, checkpointIdOrKind) {
+      let found: PendingInterruption | undefined;
+      if (checkpointIdOrKind === undefined || checkpointIdOrKind === '') {
+        found = [...pendingInterruptions.values()].find(
+          (entry) => entry.sessionId === sessionId && entry.kind === 'account_selection',
+        );
+      } else {
+        const byKey = pendingInterruptions.get(`${sessionId}:${checkpointIdOrKind}`);
+        found =
+          byKey !== undefined && byKey.kind === 'account_selection'
+            ? byKey
+            : [...pendingInterruptions.values()].find(
+                (entry) => entry.sessionId === sessionId && entry.kind === 'account_selection',
+              );
+      }
+      if (found === undefined) return null;
+      return [...(found.candidateProfileKeys ?? [])];
+    },
+
     requestOperatorTakeover(sessionId: string) {
       return requestOperatorTakeoverImpl(sessionId);
     },
@@ -2791,6 +3122,17 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
     async releaseJobSession(workspaceId, runId, nodeId, attempt, reason) {
       let released = false;
+      // R2-P2-2: `issueToken` fills `plainEnvByJob` before any browser session exists, so a job
+      // that signs a token but fails/aborts before its first browser tool call has no entry in
+      // `sessions` to clean up through. Clear it directly by its own job-identity key so it does
+      // not linger in control-plane memory until process restart. `attempt === 0` means "any
+      // attempt" (matching the session loop below), so clear every attempt for this node.
+      const envKeyPrefix = `${workspaceId}\u0000${runId}\u0000${nodeId}\u0000`;
+      for (const identity of [...plainEnvByJob.keys()]) {
+        if (!identity.startsWith(envKeyPrefix)) continue;
+        if (attempt > 0 && identity.slice(envKeyPrefix.length) !== String(attempt)) continue;
+        plainEnvByJob.delete(identity);
+      }
       for (const [identity, session] of [...sessions.entries()]) {
         if (session.claims.workspaceId !== workspaceId) continue;
         if (session.claims.runId !== runId) continue;
@@ -2800,6 +3142,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         // session — leaking it is worse than a permissive match.
         if (attempt > 0 && session.claims.attempt !== attempt) continue;
         sessions.delete(identity);
+        plainEnvByJob.delete(identity);
         // A waiter would otherwise stay parked for the whole human-login window on a
         // container that is already gone. Resolve every pending interruption of the session.
         for (const [key, pending] of [...pendingInterruptions.entries()]) {
@@ -2850,6 +3193,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         await provider.releaseSession(session.sessionId, 'gateway_cleanup').catch(() => undefined);
       }
       sessions.clear();
+      plainEnvByJob.clear();
       sensitiveApprovals.clear();
       injectedDomains.clear();
     },

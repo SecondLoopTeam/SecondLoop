@@ -343,6 +343,19 @@ export const browserProfiles = pgTable(
     startUrl: text('start_url').notNull(),
     /** Domain allowlist enforced on every navigation and redirect. */
     allowedDomains: jsonb('allowed_domains').$type<string[]>().notNull().default([]),
+    /** Purpose note shown in the settings centre. Editable, never login material (Issue #47). */
+    description: text('description'),
+    /**
+     * The site domains this named account is logged into (Issue #47 3A).
+     *
+     * Drives the "same registrable domain has >= 2 accounts" ambiguity check. A legacy
+     * `auto.<domain>` row carries the bare domain here at migration time.
+     */
+    domainBindings: jsonb('domain_bindings').$type<string[]>().notNull().default([]),
+    /** interactive_local (selfhost) | cloud_handoff (M2 reserved). */
+    loginMethod: text('login_method').notNull().default('interactive_local'),
+    /** named | auto (a row migrated from a legacy `auto.<domain>` session). */
+    accountKind: text('account_kind').notNull().default('named'),
     /** pending_login | active | expired | revoked */
     status: text('status').notNull().default('pending_login'),
     /**
@@ -609,6 +622,128 @@ export const skillEvolutionProposals = pgTable(
       table.graphId,
       table.nodeId,
       table.status,
+    ),
+  ],
+);
+
+/**
+ * Global environment variables (Issue #47 §2).
+ *
+ * One row per (workspace, key). A `secret` row stores only a `vaultId` pointer into
+ * `shared_secret_vault` and leaves `plain_value` null; a `plain` row stores its value in
+ * `plain_value` and leaves `vault_id` null. `version` is the CAS token that bumps on every
+ * successful write and that a referencing step's hash can fold in. The unique `(workspace_id,
+ * key)` index is what rejects a duplicate name; the M2 multi-tenant edition widens it to a
+ * scope-aware index in #46.
+ */
+export const workspaceEnvironmentVariables = pgTable(
+  'workspace_environment_variables',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    ownerActorId: text('owner_actor_id'),
+    /** workspace | personal | team (local always 'workspace'). */
+    scope: text('scope').notNull().default('workspace'),
+    key: text('key').notNull(),
+    /** plain | secret */
+    kind: text('kind').notNull(),
+    /** ready | pending */
+    status: text('status').notNull().default('pending'),
+    description: text('description'),
+    /** sandbox_env | proxy_injection (local always 'sandbox_env'). */
+    deliveryMode: text('delivery_mode').notNull().default('sandbox_env'),
+    /** Pointer into `shared_secret_vault` (shaped `env.<uuid>`); null for a plain row. */
+    vaultId: text('vault_id'),
+    /** The plaintext value of a plain row; null for every secret row. */
+    plainValue: text('plain_value'),
+    /** Monotonic CAS token; starts at 1 and bumps on every successful write. */
+    version: integer('version').notNull().default(1),
+    /** user | agent */
+    updatedByType: text('updated_by_type').notNull(),
+    updatedByActorId: text('updated_by_actor_id').notNull(),
+    updatedByWorkflowId: text('updated_by_workflow_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('workspace_env_vars_workspace_key_idx').on(table.workspaceId, table.key),
+    index('workspace_env_vars_workspace_idx').on(table.workspaceId),
+  ],
+);
+
+/**
+ * Change history for {@link workspaceEnvironmentVariables} (Issue #47 §2).
+ *
+ * Records `before_value` / `after_value` **only for plain** variables; a `secret` history row
+ * keeps both null forever, so history can never become a plaintext backdoor around the vault.
+ * Rows are append-only and read newest-first by `env_id` (and by `key` for the settings view).
+ */
+export const environmentVariableHistory = pgTable(
+  'environment_variable_history',
+  {
+    id: text('id').primaryKey(),
+    /** Owning workspace; every history read is scoped by it (Issue #47 P1-2). */
+    workspaceId: text('workspace_id').notNull(),
+    /** The `workspace_environment_variables.id` this entry belongs to. */
+    envId: text('env_id').notNull(),
+    key: text('key').notNull(),
+    /** created | updated | rolled_back */
+    change: text('change').notNull(),
+    /** Previous plain value; null for a secret. */
+    beforeValue: text('before_value'),
+    /** New plain value; null for a secret. */
+    afterValue: text('after_value'),
+    /** user | agent */
+    sourceType: text('source_type').notNull(),
+    sourceActorId: text('source_actor_id').notNull(),
+    workflowId: text('workflow_id'),
+    version: integer('version').notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('environment_variable_history_workspace_key_idx').on(
+      table.workspaceId,
+      table.key,
+      table.at,
+    ),
+    index('environment_variable_history_env_idx').on(table.envId, table.at),
+    index('environment_variable_history_key_idx').on(table.key, table.at),
+  ],
+);
+
+/**
+ * Access audit for environment variables and browser accounts (Issue #47 §2).
+ *
+ * Append-only. Carries **no value**: `target_key` names the variable / account, `meta` holds
+ * only non-sensitive context (reason codes, counts). The composite index matches the settings
+ * view's "events for this target, newest first" query.
+ */
+export const accessAuditEvents = pgTable(
+  'access_audit_events',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    /** user | agent */
+    actorType: text('actor_type').notNull(),
+    actorId: text('actor_id').notNull(),
+    /** env.list | env.read | env.create | ... | account.delete */
+    action: text('action').notNull(),
+    /** env_var | browser_account */
+    targetKind: text('target_kind').notNull(),
+    /** The variable key or account profileKey. Never a value. */
+    targetKey: text('target_key').notNull(),
+    runId: text('run_id'),
+    workflowId: text('workflow_id'),
+    /** Non-sensitive context only. Never a plaintext / ciphertext / login material. */
+    meta: jsonb('meta').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('access_audit_events_target_idx').on(
+      table.workspaceId,
+      table.targetKind,
+      table.targetKey,
+      table.createdAt,
     ),
   ],
 );

@@ -193,6 +193,9 @@ function humanizeSegment(raw: string, labels: NodeLabelMap): string {
   // Chinese messages (some already translated by the core validator) still embed raw ids.
   if (/[\u4e00-\u9fff]/u.test(segment)) {
     let text = substituteKnownIds(segment, labels);
+    // The 3A account-ambiguity reason is written for the model ("请让用户明确选择其中一个");
+    // the operator reading the recovery card is the user, so address them directly.
+    text = text.replace('请让用户明确选择其中一个', '请从下列账号中明确选择一个');
     // Any still-quoted ascii id we couldn't map becomes a neutral word, never a raw id.
     text = text.replace(/"([A-Za-z0-9_.:-]{2,})"/g, '「相关步骤」');
     const labelValues = new Set(labels.values());

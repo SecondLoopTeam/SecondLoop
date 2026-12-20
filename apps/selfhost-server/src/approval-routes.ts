@@ -44,6 +44,7 @@ const BROWSER_CHECKPOINT_KINDS: ReadonlySet<string> = new Set([
   'browser_login',
   'local_network_access',
   'sensitive_action',
+  'account_selection',
 ]);
 
 /** Fields shared by every browser checkpoint, plus the per-kind whitelist. */
@@ -63,6 +64,8 @@ const BROWSER_KIND_FIELDS: Record<BrowserCheckpointKind, readonly string[]> = {
   browser_login: ['loginUrl', 'profileDisplayName', 'hint'],
   local_network_access: ['origin', 'host', 'port', 'protocol'],
   sensitive_action: ['action', 'targetSite', 'intent', 'elementSummary'],
+  // `candidates` is an array, projected separately below (not a string/number field).
+  account_selection: [],
 };
 
 /**
@@ -81,6 +84,10 @@ function browserPendingFields(
     if (typeof value === 'string' || typeof value === 'number') fields[key] = value;
   }
   if (payload['suspended'] === true) fields['suspended'] = true;
+  // The multi-account picker needs the real candidates; carry them through as-is (metadata only).
+  if (kind === 'account_selection' && Array.isArray(payload['candidates'])) {
+    fields['candidates'] = payload['candidates'];
+  }
   return fields as Partial<PendingApproval>;
 }
 

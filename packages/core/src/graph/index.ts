@@ -142,3 +142,26 @@ export {
 export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
+
+export { resolveEnvironmentRef } from './env-resolution.js';
+export type {
+  EnvironmentRefCandidate,
+  EnvironmentResolutionSource,
+  EnvironmentStepConfig,
+  ResolveEnvironmentRefParams,
+  ResolveEnvironmentRefResult,
+} from './env-resolution.js';
+
+export {
+  EnvironmentForbiddenError,
+  assertAgentMayNotDeleteExisting,
+  assertAgentMayNotOverwriteSecret,
+  assertAgentMayNotReadSecret,
+  assertAgentMayNotWriteLoginState,
+  assertAgentMayNotWriteSecretValue,
+  assertBusinessEnvKey,
+  assertNoProcessEnvPassthrough,
+  assertProfileKeyImmutable,
+  assertUserOnlyReveal,
+} from './environment-guards.js';
+export type { EnvironmentGuardActor } from './environment-guards.js';

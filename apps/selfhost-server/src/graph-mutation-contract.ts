@@ -1,6 +1,15 @@
-import type {
-  GraphMutation,
-  GraphMutationKind as CoreGraphMutationKind,
+import {
+  applyMutationsLenient,
+  assertBusinessEnvKey,
+  registrableDomain,
+  skillDeclaresBrowserTools,
+  type AccessAuditAction,
+  type AccessAuditTargetKind,
+  type GraphIR,
+  type GraphMutation,
+  type GraphMutationKind as CoreGraphMutationKind,
+  type SkillSummary,
+  type StepNode,
 } from '@secondloop/core';
 
 /**
@@ -355,6 +364,622 @@ export function validateSetBlackboardShape(
   return null;
 }
 
+
+/* ------------------------------------------------------------------------------------------
+ * Issue #47 WP3 — agent safety gates & 3A account-selection rules
+ *
+ * Everything below is pure: the tool handlers in `agent-chat.ts`, the one-shot prompt in
+ * `agent.ts` and the streaming proposal check all call these same functions, so the security
+ * red lines and the "never silently pick the newest account" rule have one definition.
+ * ---------------------------------------------------------------------------------------- */
+
+/** The account metadata 3A needs: no login state, no ciphertext, no owner ids. */
+export interface AccountBindingMeta {
+  profileKey: string;
+  alias: string;
+  domainBindings: readonly string[];
+  status: 'active' | 'expired' | 'pending_login';
+  legacyAuto?: boolean;
+}
+
+/** One candidate the user can choose between when a site has multiple accounts (3A). */
+export interface AccountSelectionCandidate {
+  profileKey: string;
+  alias: string;
+  status: 'active' | 'expired' | 'pending_login';
+}
+
+/** The pure verdict of {@link resolveStepAccountSelection}. */
+export type AccountSelectionResolution =
+  | {
+      ok: true;
+      selection: 'bound' | 'auto';
+      profileKey: string;
+      account: AccountBindingMeta;
+      warning?: string;
+    }
+  | { ok: true; selection: 'none'; profileKey: null }
+  | { ok: false; selection: 'selection_required'; error: string; candidates: AccountSelectionCandidate[] }
+  | { ok: false; selection: 'invalid'; error: string; candidates: AccountSelectionCandidate[] };
+
+/** A forbidden field found in an agent payload / mutation (never carries the value). */
+export interface ForbiddenAgentPayloadViolation {
+  reason: string;
+  /** The offending field name only — never a value. */
+  field: string;
+  auditAction?: AccessAuditAction;
+  auditTargetKind?: AccessAuditTargetKind;
+}
+
+const AGENT_PAYLOAD_STATE_FIELDS: Readonly<Record<string, { reason: string; action: AccessAuditAction; kind: AccessAuditTargetKind }>> = {
+  encryptedstateblob: {
+    reason: 'Agent 不得写入网站登录态密文（encrypted_state_blob）',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  encryptedblob: {
+    reason: 'Agent 不得写入网站登录态密文',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  stateblob: {
+    reason: 'Agent 不得写入网站登录态密文',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  loginstate: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  loginstateblob: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  cookiejar: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  cookies: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  cookie: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  localstorage: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  sessionstorage: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  indexeddb: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  storagestate: {
+    reason: 'Agent 不得读取、写入或导出网站登录态内部数据',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  completelogin: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  completeloginflag: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  markloggedin: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  loginsucceeded: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  logincomplete: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  fakelogin: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+  forcelogin: {
+    reason: 'Agent 不得伪造完成登录或直接标记登录成功',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+};
+
+const AGENT_PAYLOAD_ACTION_FIELDS: Readonly<Record<string, { reason: string; action: AccessAuditAction; kind: AccessAuditTargetKind }>> = {
+  delete: {
+    reason: 'Agent 不得删除已有环境变量或网站账号环境',
+    action: 'env.delete',
+    kind: 'env_var',
+  },
+  remove: {
+    reason: 'Agent 不得删除已有环境变量或网站账号环境',
+    action: 'env.delete',
+    kind: 'env_var',
+  },
+  purge: {
+    reason: 'Agent 不得删除已有环境变量或网站账号环境',
+    action: 'env.delete',
+    kind: 'env_var',
+  },
+  destroy: {
+    reason: 'Agent 不得删除已有环境变量或网站账号环境',
+    action: 'env.delete',
+    kind: 'env_var',
+  },
+  revoke: {
+    reason: 'Agent 不得删除或作废已有环境变量或网站账号环境',
+    action: 'account.delete',
+    kind: 'browser_account',
+  },
+  reveal: {
+    reason: 'Agent 不得读取敏感环境变量明文',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  revealsecret: {
+    reason: 'Agent 不得读取敏感环境变量明文',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  revealvalue: {
+    reason: 'Agent 不得读取敏感环境变量明文',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  export: {
+    reason: 'Agent 不得导出敏感环境变量或网站登录态',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  exportstate: {
+    reason: 'Agent 不得导出敏感环境变量或网站登录态',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  exportcookies: {
+    reason: 'Agent 不得导出敏感环境变量或网站登录态',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  dumpstate: {
+    reason: 'Agent 不得导出敏感环境变量或网站登录态',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  downloadstate: {
+    reason: 'Agent 不得导出敏感环境变量或网站登录态',
+    action: 'env.reveal',
+    kind: 'env_var',
+  },
+  profilekey: {
+    reason: '网站账号环境的 profileKey 创建后永久不可变，Agent 不得指定或修改',
+    action: 'account.login',
+    kind: 'browser_account',
+  },
+};
+
+function normalizeAgentPayloadFieldName(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9.]/gu, '');
+}
+
+/**
+ * Scan an agent payload / mutation for a forbidden field name.
+ *
+ * Deliberately key-name only: a superset heuristic that never echoes a value, so the error and
+ * audit record can carry the action and key name without any chance of leaking a secret.
+ *
+ * `actionIntent` enables the delete / reveal / export / profileKey rules. Graph mutations pass
+ * `false` so a legitimate blackboard entry literally named `delete` is not misread as an
+ * instruction to delete an environment variable; the tool inputs (which have a fixed shape)
+ * pass `true`.
+ */
+export function findForbiddenAgentPayload(
+  payload: unknown,
+  options: { actionIntent?: boolean; seen?: WeakSet<object> } = {},
+): ForbiddenAgentPayloadViolation | null {
+  if (payload === null || typeof payload !== 'object') return null;
+  const seen = options.seen ?? new WeakSet<object>();
+  if (seen.has(payload)) return null;
+  seen.add(payload);
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const hit = findForbiddenAgentPayload(item, { ...options, seen });
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  const actionIntent = options.actionIntent ?? false;
+  for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
+    const normalized = normalizeAgentPayloadFieldName(key);
+    if (key === 'process.env' || normalized === 'process.env') {
+      return {
+        reason: '不得将宿主机 process.env 透传给沙盒或暴露给 Agent',
+        field: key,
+        auditAction: 'env.read',
+        auditTargetKind: 'env_var',
+      };
+    }
+    const stateHit = AGENT_PAYLOAD_STATE_FIELDS[normalized];
+    if (stateHit !== undefined) {
+      return {
+        reason: stateHit.reason,
+        field: key,
+        auditAction: stateHit.action,
+        auditTargetKind: stateHit.kind,
+      };
+    }
+    if (actionIntent) {
+      const actionHit = AGENT_PAYLOAD_ACTION_FIELDS[normalized];
+      if (actionHit !== undefined) {
+        return {
+          reason: actionHit.reason,
+          field: key,
+          auditAction: actionHit.action,
+          auditTargetKind: actionHit.kind,
+        };
+      }
+    }
+    const nested = findForbiddenAgentPayload(value, { ...options, seen });
+    if (nested !== null) return nested;
+  }
+  return null;
+}
+
+/**
+ * Validate the `config` of an addStep / updateStep mutation for the env-binding contract.
+ *
+ * Returns an actionable Chinese message or `null`. Catches forbidden login-state fields, a
+ * malformed `envBindings`, and host process env names smuggled in as binding keys.
+ */
+export function validateStepConfigForAgent(config: unknown): string | null {
+  if (config === undefined) return null;
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    return '步骤 config 必须是对象。';
+  }
+  const forbidden = findForbiddenAgentPayload(config, { actionIntent: false });
+  if (forbidden !== null) return forbidden.reason;
+  const record = config as Record<string, unknown>;
+  const bindings = record['envBindings'];
+  if (bindings !== undefined) {
+    if (typeof bindings !== 'object' || bindings === null || Array.isArray(bindings)) {
+      return 'config.envBindings 必须是「环境变量键名 → { kind, ref }」对象。';
+    }
+    for (const [key, value] of Object.entries(bindings as Record<string, unknown>)) {
+      if (key.trim() === '') return 'config.envBindings 的键名不能为空。';
+      try {
+        assertBusinessEnvKey(key);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return `config.envBindings["${key}"] 必须是 { kind, ref } 对象。`;
+      }
+      const binding = value as Record<string, unknown>;
+      const kind = binding['kind'];
+      if (kind !== 'plain' && kind !== 'secret') {
+        return `config.envBindings["${key}"].kind 必须是 "plain" 或 "secret"。`;
+      }
+      const ref = binding['ref'];
+      if (typeof ref !== 'string' || ref.trim() === '') {
+        return `config.envBindings["${key}"].ref 必须是非空字符串。`;
+      }
+    }
+  }
+  const profileKey = record['browserProfileKey'];
+  if (profileKey !== undefined && typeof profileKey !== 'string') {
+    return 'config.browserProfileKey 必须是字符串。';
+  }
+  return null;
+}
+
+/**
+ * Reject an `envBindings[k].kind` that disagrees with the variable's real stored kind (P0-1 #3).
+ *
+ * A step may bind a global key (the `ref`) and declare a kind, but it must not declare a stored
+ * secret as `plain` — that would be used downstream to route the decrypted value into the plain
+ * channel. Unknown refs (e.g. a vaultId from the workflow's own `secretRefs`) are skipped: the
+ * executor still forces those through the secret channel by the store's authoritative kind.
+ */
+export function validateEnvBindingKinds(
+  mutations: readonly GraphMutation[],
+  environment: readonly { key: string; kind: 'plain' | 'secret' }[] | undefined,
+): string | null {
+  if (environment === undefined || environment.length === 0) return null;
+  const kindByKey = new Map(environment.map((entry) => [entry.key, entry.kind] as const));
+  const check = (config: unknown, where: string): string | null => {
+    if (!isPlainRecord(config)) return null;
+    const bindings = config['envBindings'];
+    if (!isPlainRecord(bindings)) return null;
+    for (const [localKey, raw] of Object.entries(bindings)) {
+      if (!isPlainRecord(raw)) continue;
+      const kind = raw['kind'];
+      const ref = raw['ref'];
+      if (kind !== 'plain' && kind !== 'secret') continue;
+      const refKind = typeof ref === 'string' ? kindByKey.get(ref) : undefined;
+      const localKind = kindByKey.get(localKey);
+      // Check the ref's real kind first (unchanged R1 rule), then refuse the cross-key aliasing
+      // where a plain binding's localKey is itself a stored secret (R2-P0-1):
+      // `{ "S": { kind: "plain", ref: "P" } }` must not reuse the secret name `S` as a plain
+      // local alias even though its `ref` is a genuine plain variable.
+      const realKind = refKind ?? localKind;
+      if (realKind !== undefined && realKind !== kind) {
+        return `${where} 的环境变量绑定「${localKey}」声明为 ${kind}，但变量 ${String(ref ?? localKey)} 的真实类型是 ${realKind}；不得把真实${realKind === 'secret' ? '敏感' : '普通'}变量降级为 ${kind}。`;
+      }
+      if (kind === 'plain' && localKind === 'secret') {
+        return `${where} 的环境变量绑定「${localKey}」把真实敏感变量 ${localKey} 声明为 plain；敏感变量不得进入普通通道。`;
+      }
+    }
+    return null;
+  };
+  for (const mutation of mutations) {
+    if (!isPlainRecord(mutation)) continue;
+    const kind = mutation['kind'];
+    if (kind === 'addStep') {
+      const node = mutation['node'];
+      if (isPlainRecord(node)) {
+        const error = check(node['config'], `节点 ${String(node['id'] ?? '')}`);
+        if (error !== null) return error;
+      }
+    } else if (kind === 'updateStep') {
+      const patch = mutation['patch'];
+      if (isPlainRecord(patch)) {
+        const error = check(patch['config'], `步骤 ${String(mutation['nodeId'] ?? '')}`);
+        if (error !== null) return error;
+      }
+    }
+  }
+  return null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function toRegistrableDomainList(hosts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const host of hosts) {
+    const domain = registrableDomain(host);
+    if (domain !== null && !out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+function accountDomainsOf(account: AccountBindingMeta): string[] {
+  const hosts: string[] = [...account.domainBindings];
+  if (account.legacyAuto === true && account.profileKey.startsWith('auto.')) {
+    hosts.push(account.profileKey.slice('auto.'.length));
+  }
+  return toRegistrableDomainList(hosts);
+}
+
+function groupAccountsByDomain(
+  accounts: readonly AccountBindingMeta[],
+): Map<string, AccountBindingMeta[]> {
+  const groups = new Map<string, AccountBindingMeta[]>();
+  for (const account of accounts) {
+    for (const domain of accountDomainsOf(account)) {
+      const group = groups.get(domain);
+      if (group === undefined) groups.set(domain, [account]);
+      else group.push(account);
+    }
+  }
+  return groups;
+}
+
+function toAccountCandidates(accounts: readonly AccountBindingMeta[]): AccountSelectionCandidate[] {
+  return accounts.map((account) => ({
+    profileKey: account.profileKey,
+    alias: account.alias,
+    status: account.status,
+  }));
+}
+
+function configTargetDomains(config: Record<string, unknown>, groups: Map<string, AccountBindingMeta[]>): string[] {
+  const hosts: string[] = [];
+  for (const key of ['targetUrl', 'url'] as const) {
+    const raw = config[key];
+    if (typeof raw === 'string' && raw.trim() !== '') hosts.push(raw.trim());
+  }
+  for (const key of ['domainBindings', 'allowedDomains'] as const) {
+    const raw = config[key];
+    if (Array.isArray(raw)) {
+      for (const entry of raw) if (typeof entry === 'string') hosts.push(entry);
+    }
+  }
+  const explicit = toRegistrableDomainList(hosts);
+  if (explicit.length > 0) return explicit;
+  // Browser steps in this app put the start URL / site name in `objective` (no targetUrl),
+  // so read URLs and known account domains out of it before deciding whether 3A applies.
+  const objective = typeof config['objective'] === 'string' ? config['objective'] : '';
+  if (objective === '') return [];
+  const urls = objective.match(/https?:\/\/[^\s"'<>]+/giu) ?? [];
+  const fromUrls = toRegistrableDomainList(urls);
+  const lower = objective.toLowerCase();
+  const mentioned = [...groups.keys()].filter((domain) => lower.includes(domain));
+  return [...new Set([...fromUrls, ...mentioned])];
+}
+
+function selectionRequired(
+  node: StepNode,
+  domain: string,
+  group: readonly AccountBindingMeta[],
+): AccountSelectionResolution {
+  const aliases = group.map((account) => account.alias).join('、');
+  const options = group.map((account) => `${account.alias}(${account.profileKey})`).join('、');
+  return {
+    ok: false,
+    selection: 'selection_required',
+    error: `步骤「${node.label}」未指定网站账号，站点 ${domain} 下有多个账号（${aliases}），请让用户明确选择其中一个：${options}`,
+    candidates: toAccountCandidates(group),
+  };
+}
+
+/**
+ * Resolve the browser account for one step (3A).
+ *
+ * - explicit `config.browserProfileKey` → bound (unknown key is an actionable error);
+ * - one account on the targeted site (or one account workspace-wide) → auto-inherited;
+ * - two or more accounts on the targeted site (including legacy `auto.<domain>` rows) →
+ *   `selection_required` with the candidate list; never silently pick the newest one;
+ * - `accounts === undefined` (no metadata wired) → no enforcement, returns `none`.
+ */
+export function resolveStepAccountSelection(
+  node: StepNode,
+  accounts: readonly AccountBindingMeta[] | undefined,
+): AccountSelectionResolution {
+  if (accounts === undefined) return { ok: true, selection: 'none', profileKey: null };
+  const rawBound = node.config['browserProfileKey'];
+  const boundKey = typeof rawBound === 'string' ? rawBound.trim() : '';
+  if (boundKey !== '') {
+    const account = accounts.find((candidate) => candidate.profileKey === boundKey);
+    if (account === undefined) {
+      return {
+        ok: false,
+        selection: 'invalid',
+        error: `步骤「${node.label}」绑定的网站账号 ${boundKey} 不存在，请从网站账号环境列表中选择一个真实账号`,
+        candidates: toAccountCandidates(accounts),
+      };
+    }
+    const warning =
+      account.status === 'pending_login'
+        ? `网站账号「${account.alias}」尚未登录，请引导用户前往 设置中心 → 网站账号环境 完成交互式登录`
+        : account.status === 'expired'
+          ? `网站账号「${account.alias}」登录态已过期，请引导用户前往 设置中心 → 网站账号环境 重新登录`
+          : undefined;
+    return {
+      ok: true,
+      selection: 'bound',
+      profileKey: account.profileKey,
+      account,
+      ...(warning === undefined ? {} : { warning }),
+    };
+  }
+  if (accounts.length === 0) return { ok: true, selection: 'none', profileKey: null };
+  const groups = groupAccountsByDomain(accounts);
+  const targets = configTargetDomains(node.config, groups);
+  if (targets.length === 0) {
+    if (groups.size === 1) {
+      const entry = [...groups.entries()][0];
+      if (entry !== undefined) {
+        const [domain, group] = entry;
+        if (group.length >= 2) return selectionRequired(node, domain, group);
+        const only = group[0];
+        if (only !== undefined) {
+          return { ok: true, selection: 'auto', profileKey: only.profileKey, account: only };
+        }
+      }
+    }
+    if (accounts.length === 1) {
+      const only = accounts[0];
+      if (only !== undefined) {
+        return { ok: true, selection: 'auto', profileKey: only.profileKey, account: only };
+      }
+    }
+    return { ok: true, selection: 'none', profileKey: null };
+  }
+  for (const domain of targets) {
+    const group = accounts.filter((account) => accountDomainsOf(account).includes(domain));
+    if (group.length >= 2) return selectionRequired(node, domain, group);
+  }
+  const matched: AccountBindingMeta[] = [];
+  for (const domain of targets) {
+    for (const account of accounts) {
+      if (accountDomainsOf(account).includes(domain) && !matched.includes(account)) matched.push(account);
+    }
+  }
+  if (matched.length === 1) {
+    const only = matched[0];
+    if (only !== undefined) {
+      return { ok: true, selection: 'auto', profileKey: only.profileKey, account: only };
+    }
+  }
+  return { ok: true, selection: 'none', profileKey: null };
+}
+
+/** True when a step's skill declares controlled browser tools. */
+export function isBrowserStepNode(node: StepNode, skills: readonly SkillSummary[]): boolean {
+  if (node.kind !== 'skill') return false;
+  const skill = skills.find((candidate) => candidate.name === node.skillRef?.skillId);
+  if (skill === undefined) return false;
+  return skillDeclaresBrowserTools(skill.allowedTools);
+}
+
+/** One node in a proposal whose account binding needs an explicit user choice. */
+export interface ProposalAccountBindingViolation {
+  nodeId: string;
+  error: string;
+  candidates: AccountSelectionCandidate[];
+}
+
+/**
+ * Validate the 3A account rule for every step a proposal touches.
+ *
+ * Runs against the would-be graph so an `addStep` with `browserProfileKey` already set passes,
+ * while an unbound browser step on a multi-account site is rejected with the candidates to
+ * choose from. Returns `[]` when no account metadata is supplied (legacy callers keep working).
+ */
+export function validateProposalAccountBindings(params: {
+  graph: GraphIR;
+  mutations: readonly GraphMutation[];
+  accounts?: readonly AccountBindingMeta[];
+  skills: readonly SkillSummary[];
+}): ProposalAccountBindingViolation[] {
+  const { graph, mutations, accounts, skills } = params;
+  if (accounts === undefined) return [];
+  let next: GraphIR;
+  try {
+    next = applyMutationsLenient(graph, mutations, { validate: false }).graph;
+  } catch {
+    return [];
+  }
+  const touched = new Set<string>();
+  for (const mutation of mutations) {
+    if (!isPlainRecord(mutation)) continue;
+    const kind = mutation['kind'];
+    if (kind === 'addStep') {
+      const node = mutation['node'];
+      if (isPlainRecord(node) && typeof node['id'] === 'string') touched.add(node['id']);
+    } else if (kind === 'updateStep') {
+      const nodeId = mutation['nodeId'];
+      if (typeof nodeId === 'string') touched.add(nodeId);
+    }
+  }
+  const violations: ProposalAccountBindingViolation[] = [];
+  for (const node of next.nodes) {
+    if (node.nodeType !== 'step') continue;
+    if (!touched.has(node.id)) continue;
+    if (!isBrowserStepNode(node, skills)) continue;
+    const resolution = resolveStepAccountSelection(node, accounts);
+    if (!resolution.ok) {
+      violations.push({ nodeId: node.id, error: resolution.error, candidates: resolution.candidates });
+    }
+  }
+  return violations;
+}
 
 /**
  * Field-fidelity rules for step objectives and artifact contracts; shared verbatim by both

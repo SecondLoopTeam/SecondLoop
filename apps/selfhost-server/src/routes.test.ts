@@ -1,4 +1,7 @@
 import { createHmac } from 'node:crypto';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
 import type {
@@ -544,7 +547,7 @@ describe('PUT /workbench pushUndo passthrough', () => {
         imageModel: 'gpt-image-2',
       },
       db: emptyDb(),
-      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      auth: { verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }) },
       workbench: {
         save,
         load: async () => ({ graph: {}, blackboard: {}, positions: {}, revision: 1 }),
@@ -641,7 +644,7 @@ describe('PUT /workbench sensitive rename persistence (P1-1)', () => {
         imageModel: 'gpt-image-2',
       },
       db: emptyDb(),
-      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      auth: { verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }) },
       workbench: {
         load: async () => stored,
         save,
@@ -3218,7 +3221,7 @@ describe('PUT /workbench blackboard validation + normalisation (Issue #33)', () 
         imageModel: 'gpt-image-2',
       },
       db: emptyDb(),
-      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      auth: { verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }) },
       workbench: {
         save,
         // A stored draft at version 5: the next save must move past it.
@@ -3430,5 +3433,160 @@ describe('POST /internal/sandbox-callback processSummary (Issue #42)', () => {
     };
     expect(forwarded.idempotencyKey).toBe('sandbox-result:job-summary');
     expect(forwarded.processSummary).toEqual(processSummary);
+  });
+});
+
+describe('PUT /workbench only gates browser steps whose config changed (R2-P1-2)', () => {
+  async function makeSkillsRoot(): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), 'sl-skills-'));
+    const dir = join(root, 'browser-agent');
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      ['---', 'name: browser-agent', 'description: test skill', 'allowedTools:', '  - browser_goto', '---', ''].join('\n'),
+      'utf8',
+    );
+    return root;
+  }
+
+  function browserStep(config: Record<string, unknown>): Record<string, unknown> {
+    return {
+      id: 'step-browser',
+      nodeType: 'step',
+      label: '抓取',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
+      inputs: [],
+      outputs: [
+        {
+          slot: 'out',
+          label: 'Out',
+          required: true,
+          dataType: { media: 'markdown', cardinality: 'single' },
+        },
+      ],
+      config,
+      budget: { maxTokens: 8192 },
+    };
+  }
+
+  function harnessFor(skillsRoot: string, storedGraph: unknown) {
+    const save = vi.fn(async () => ({
+      ok: true as const,
+      revision: 2,
+      canUndo: true,
+      canRedo: false,
+    }));
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        actorId: 'operator',
+        signingSecret: 'secret',
+        skillsRoot,
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: {
+        verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }),
+      },
+      workbench: {
+        save,
+        load: async () => ({
+          graph: storedGraph,
+          blackboard: { version: 1, entries: {}, assetUris: {} },
+          positions: {},
+          revision: 1,
+        }),
+        canUndo: async () => false,
+        canRedo: async () => false,
+      },
+      browserAccount: {
+        list: async () => [
+          {
+            profileKey: 'douyin-main',
+            alias: '抖音主号',
+            workspaceId: 'ws-test',
+            ownerActorId: 'operator',
+            domainBindings: ['douyin.com'],
+            status: 'active',
+            loginMethod: 'managed',
+          },
+          {
+            profileKey: 'douyin-backup',
+            alias: '抖音备用',
+            workspaceId: 'ws-test',
+            ownerActorId: 'operator',
+            domainBindings: ['douyin.com'],
+            status: 'active',
+            loginMethod: 'managed',
+          },
+        ],
+      },
+      durableRunner: { runner: { sendHumanSignal: vi.fn() } },
+      sandbox: { abortJob: vi.fn(), killJob: vi.fn() },
+      repository: { getActiveJobId: async () => null },
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), save };
+  }
+
+  function putRequest(graph: unknown): Request {
+    return new Request('http://127.0.0.1/workbench', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        graph,
+        blackboard: { entries: {}, assetUris: {} },
+        positions: {},
+        baseRevision: 1,
+        graphId: 'graph-a',
+        pushUndo: false,
+      }),
+    });
+  }
+
+  it('allows a layout-only save when an unbound browser step is unchanged', async () => {
+    const root = await makeSkillsRoot();
+    try {
+      const graph = {
+        graphId: 'graph-a',
+        version: 1,
+        nodes: [browserStep({ targetUrl: 'https://www.douyin.com', objective: '抓取' })],
+        edges: [],
+        blackboardSchemaVersion: 1,
+      };
+      const { app, save } = harnessFor(root, graph);
+      const response = await app.request(putRequest(graph));
+      expect(response.status).toBe(200);
+      expect(save).toHaveBeenCalled();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('still blocks a newly added unbound browser step on a multi-account site', async () => {
+    const root = await makeSkillsRoot();
+    try {
+      const graph = {
+        graphId: 'graph-a',
+        version: 1,
+        nodes: [browserStep({ targetUrl: 'https://www.douyin.com', objective: '抓取' })],
+        edges: [],
+        blackboardSchemaVersion: 1,
+      };
+      // The stored draft has no such step, so this PUT adds it and the 3A gate still applies.
+      const { app } = harnessFor(root, {
+        graphId: 'graph-a',
+        version: 1,
+        nodes: [],
+        edges: [],
+        blackboardSchemaVersion: 1,
+      });
+      const response = await app.request(putRequest(graph));
+      expect(response.status).toBe(400);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -87,11 +87,14 @@ describe('skill evolution schema (Issue #42)', () => {
     );
   });
 
-  it('registers the migration in the drizzle journal as idx 10', () => {
+  it('registers the migration in the drizzle journal as idx 11', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string }> };
-    expect(journal.entries.at(-1)).toMatchObject({ idx: 11, tag: '0011_skill_evolution' });
+    expect(journal.entries.find((entry) => entry.tag === '0011_skill_evolution')).toMatchObject({
+      idx: 11,
+      tag: '0011_skill_evolution',
+    });
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );

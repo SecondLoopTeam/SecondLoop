@@ -346,6 +346,63 @@ describe('browser MCP gateway failure handling', () => {
     // A different workspace must never reach it.
     await expect(gateway.releaseJobSession('ws-2', 'run-1', 'node-1', 1, 'step_finished')).resolves.toBe(false);
   });
+
+  function initializeInstructions(
+    gateway: ReturnType<typeof createBrowserMcpGateway>,
+    token: string,
+  ): Promise<string> {
+    return gateway
+      .handleHttpRequest(
+        new Request('http://gateway.local/mcp', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+        }),
+      )
+      .then((response) => response.json())
+      .then((body) => {
+        const parsed = body as { result?: { instructions?: string } };
+        return parsed.result?.instructions ?? '';
+      });
+  }
+
+  it('clears plainEnvByJob when a token was issued but no browser session was ever created (R2-P2-2)', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      plainEnv: { PLAIN_VAR: 'visible-value' },
+    });
+    expect(await initializeInstructions(gateway, token)).toContain('PLAIN_VAR=visible-value');
+    // No browser tool call happens, so `sessions` stays empty; the release must still drop the
+    // control-plane memory entry by its own job identity rather than relying on a session.
+    await expect(gateway.releaseJobSession('ws-1', 'run-1', 'node-1', 1, 'step_failed')).resolves.toBe(false);
+    expect(await initializeInstructions(gateway, token)).not.toContain('visible-value');
+  });
+
+  it('clears plainEnvByJob for every attempt of the node when attempt is 0 (R2-P2-2)', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    const base = {
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      allowedDomains: ['example.com'],
+    };
+    const t1 = gateway.issueToken({ ...base, attempt: 1, plainEnv: { A: 'attempt-one' } }).token;
+    const t2 = gateway.issueToken({ ...base, attempt: 2, plainEnv: { B: 'attempt-two' } }).token;
+    expect(await initializeInstructions(gateway, t1)).toContain('attempt-one');
+    expect(await initializeInstructions(gateway, t2)).toContain('attempt-two');
+    await expect(gateway.releaseJobSession('ws-1', 'run-1', 'node-1', 0, 'aborted')).resolves.toBe(false);
+    expect(await initializeInstructions(gateway, t1)).not.toContain('attempt-one');
+    expect(await initializeInstructions(gateway, t2)).not.toContain('attempt-two');
+  });
 });
 
 describe('abandoning a human login does not resurrect a suspended checkpoint (F-02)', () => {
@@ -2070,5 +2127,116 @@ describe('browser MCP gateway Issue #32 same-page capture dedup', () => {
     const third = (await (await callTool(gateway, token, 'browser_snapshot', { includeScreenshot: true })).json()) as ToolResponse;
     expect(third.result?.content?.some((block) => (block.text ?? '').includes('[页面未变化]'))).toBe(false);
     expect(third.result?.content?.find((block) => block.type === 'image')?.data).toBe('BBBB');
+  });
+});
+
+describe('browser MCP gateway — plain env stays out of the token (P1-5)', () => {
+  it('never embeds plainEnv in the bearer token but still serves a small manifest via initialize', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-plain',
+      nodeId: 'node-plain',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      plainEnv: { FEISHU_GROUP_NAME: '运营群' },
+    });
+
+    const payload = JSON.parse(
+      Buffer.from(String(token.split('.')[1]), 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    expect(payload['plainEnv']).toBeUndefined();
+
+    const initialize = await gateway.handleHttpRequest(
+      new Request('http://gateway.local/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      }),
+    );
+    const body = (await initialize.json()) as { result?: { instructions?: string } };
+    expect(body.result?.instructions ?? '').toContain('FEISHU_GROUP_NAME');
+  });
+
+  it('keeps an oversized plain env value out of the header and truncates instructions', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-huge',
+      nodeId: 'node-huge',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      plainEnv: { BIG_VALUE: 'x'.repeat(20_000) },
+    });
+    expect(token.length).toBeLessThan(12 * 1024);
+    const initialize = await gateway.handleHttpRequest(
+      new Request('http://gateway.local/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      }),
+    );
+    const body = (await initialize.json()) as { result?: { instructions?: string } };
+    expect((body.result?.instructions ?? '').length).toBeLessThan(8_000);
+  });
+});
+
+describe('browser MCP gateway — explicit account fail-closed (P1-3)', () => {
+  it('aborts a navigation when the explicitly-bound account has been deleted', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      browserAccount: {
+        list: async () => [],
+        describe: async () => null,
+      } as unknown as Parameters<typeof createBrowserMcpGateway>[0]['browserAccount'],
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-gone',
+      nodeId: 'node-gone',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      profileKey: 'account.deleted',
+    });
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/x' }),
+    );
+    expect(isError).toBe(true);
+    expect(text).toContain('不存在');
+  });
+
+  it('aborts a navigation when the account lookup throws (no silent anonymous fallback)', async () => {
+    const calls = newCalls();
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(calls),
+      signingSecret: SECRET,
+      browserAccount: {
+        list: async () => [],
+        describe: async () => {
+          throw new Error('db down');
+        },
+      } as unknown as Parameters<typeof createBrowserMcpGateway>[0]['browserAccount'],
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-throw',
+      nodeId: 'node-throw',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+      profileKey: 'account.boom',
+    });
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/x' }),
+    );
+    expect(isError).toBe(true);
+    expect(text).toContain('失败');
   });
 });

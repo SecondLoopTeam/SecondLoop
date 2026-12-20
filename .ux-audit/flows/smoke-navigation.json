@@ -39,7 +39,7 @@
       "name": "settings-title",
       "action": "assert",
       "expect": {
-        "text": "模型与生图凭据设置"
+        "text": "设置中心"
       }
     },
     {

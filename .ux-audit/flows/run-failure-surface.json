@@ -7,6 +7,8 @@
     { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p0-run-path" },
     { "name": "settle", "action": "wait", "ms": 3000 },
     { "name": "failed-error", "action": "assert", "expect": { "text": "生图服务返回 500，请稍后重试或检查设置里的生图通道" } },
+    { "name": "zoom-in", "action": "click", "target": "放大" },
+    { "name": "zoom-settle", "action": "wait", "ms": 500 },
     { "name": "retry", "action": "assert", "expect": { "text": "仅重试此步" } },
     { "name": "downstream", "action": "assert", "expect": { "text": "重跑下游" } },
     { "name": "open-drawer", "action": "click", "target": "[data-node-id=\"p0rp-fail-out\"] h3" },

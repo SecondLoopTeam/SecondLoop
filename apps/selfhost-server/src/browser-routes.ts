@@ -26,6 +26,10 @@ import { createLiveViewBridge, renderLiveViewResponse } from '@secondloop/adapte
 import type { LiveViewBridge } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import { collectHostInterfaceIps, deploymentBlockedLocalPorts } from './deps.js';
+import {
+  hasForbiddenLoginStateField,
+  registerBrowserAccountRoutes,
+} from './browser-account-routes.js';
 
 /**
  * Authenticated browser routes plus the Live View WebSocket bridge.
@@ -48,6 +52,8 @@ export interface BrowserRoutes {
 interface Identity {
   actorId: string;
   workspaceId: string;
+  /** Real role from the verified token (P1-1); used for fail-closed human-only gates. */
+  role: string;
 }
 
 /**
@@ -59,11 +65,12 @@ type BrowserErrorStatus = 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503;
 /** The profile key shape the store's AAD (`:`-joined) can safely carry. */
 const PROFILE_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,200}$/u;
 
-/** The three unified browser-checkpoint kinds. */
+/** The unified browser-checkpoint kinds. */
 const BROWSER_CHECKPOINT_KINDS: readonly BrowserCheckpointKind[] = [
   'browser_login',
   'local_network_access',
   'sensitive_action',
+  'account_selection',
 ];
 
 function isBrowserCheckpointKind(value: unknown): value is BrowserCheckpointKind {
@@ -186,6 +193,20 @@ function fail(c: JsonContext, error: unknown): Response {
   return c.json({ error: describe(error), code: 'browser_error' }, browserErrorStatus(error));
 }
 
+/** Login state is never editable from the profile facade either. */
+function rejectLoginStateBody(c: JsonContext, body: unknown): Response | null {
+  if (body !== null && hasForbiddenLoginStateField(body)) {
+    return c.json(
+      {
+        error: '网站登录态不可查看或手动编辑，只能通过交互式登录产生',
+        code: 'login_state_forbidden',
+      },
+      400,
+    );
+  }
+  return null;
+}
+
 /**
  * Validation shared by create and update. Returns an error message, or null when the input is
  * usable.
@@ -241,11 +262,46 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (identity === null) {
       return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
     }
-    return { identity: { actorId: identity.actorId, workspaceId: identity.workspaceId }, response: null };
+    return { identity: { actorId: identity.actorId, workspaceId: identity.workspaceId, role: identity.role }, response: null };
   }
+
+  const HUMAN_ROLES = new Set(['owner', 'user', 'admin', 'operator']);
+  const isHuman = (identity: Identity): boolean => HUMAN_ROLES.has(identity.role);
+
+  /** Human-only gate for profile / login-state / account mutations (P1-1). */
+  const requireHuman = (c: JsonContext, identity: Identity, targetKey: string): Response | null => {
+    if (isHuman(identity)) return null;
+    void deps.audit
+      ?.record({
+        workspaceId: identity.workspaceId,
+        actorType: identity.role === 'agent' ? 'agent' : 'user',
+        actorId: identity.actorId,
+        action: 'account.login',
+        targetKind: 'browser_account',
+        targetKey,
+        meta: { reason: 'non_human' },
+      })
+      .catch(() => undefined);
+    return c.json({ error: '仅用户可操作网站登录态与账号环境' }, 403);
+  };
 
   const notConfigured = (c: JsonContext): Response =>
     c.json({ error: 'browser capability is not configured' }, 503);
+
+  /**
+   * Tenant + actor isolation for routes that drive the singleton account port bound to
+   * `deps.config` (R2-P1-1). Unlike the per-row CRUD routes, `deps.browserAccount` has no
+   * workspace argument, so a token from another workspace/owner must be rejected outright.
+   */
+  const requireBoundIdentity = (c: JsonContext, identity: Identity): Response | null => {
+    if (
+      identity.workspaceId !== deps.config.workspaceId ||
+      identity.actorId !== deps.config.actorId
+    ) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    return null;
+  };
 
   // Host NIC addresses + infrastructure ports for the grant route's target validation (same
   // rules the browser runtime enforces on navigation).
@@ -613,6 +669,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       startUrl?: unknown;
       allowedDomains?: unknown;
     } | null;
+    const loginStateRejected = rejectLoginStateBody(c, body);
+    if (loginStateRejected !== null) return loginStateRejected;
     if (
       body === null ||
       typeof body.profileKey !== 'string' ||
@@ -630,6 +688,11 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       allowedDomains,
     });
     if (invalid !== null) return c.json({ error: invalid }, 400);
+    // P1-1 / R2-P1-1: `upsertProfile` updates an existing (workspace, owner, key) row, so a
+    // non-human token could otherwise rewrite an account's domains/bindings through this
+    // create-looking route. Gate it with the same human check as DELETE/PUT.
+    const denied = requireHuman(c, identity, body.profileKey);
+    if (denied !== null) return denied;
     try {
       const profile = await store.upsertProfile({
         workspaceId: identity.workspaceId,
@@ -659,6 +722,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const denied = requireHuman(c, identity, c.req.param('key'));
+    if (denied !== null) return denied;
     await store.deleteProfile(identity.workspaceId, identity.actorId, c.req.param('key'));
     return c.json({ ok: true });
   });
@@ -671,6 +736,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const key = c.req.param('key');
+    const denied = requireHuman(c, identity, key);
+    if (denied !== null) return denied;
     const existing = await store.getProfile(identity.workspaceId, identity.actorId, key);
     if (existing === null) return c.json({ error: 'profile not found' }, 404);
     try {
@@ -710,6 +777,10 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (origin === null) {
       return c.json({ error: 'origin 必须是合法的 http/https 来源地址' }, 400);
     }
+    // R2-P1-1: writing the persisted local-network allow-list is a human action; an agent
+    // must not be able to broaden (or delete from) the operator's grants.
+    const denied = requireHuman(c, identity, origin);
+    if (denied !== null) return denied;
     // Only local/private targets are grantable. Public origins need no grant and hard-blocked
     // targets (cloud metadata, infrastructure ports, host NIC infrastructure ports) can never
     // be granted, so neither may enter the persisted allow-list.
@@ -754,6 +825,9 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (origin === null) {
       return c.json({ error: 'origin 必须是合法的 http/https 来源地址' }, 400);
     }
+    // R2-P1-1: removing a previously granted local address is likewise human-only.
+    const denied = requireHuman(c, identity, origin);
+    if (denied !== null) return denied;
     try {
       await grants.removeGrant(identity.workspaceId, identity.actorId, origin);
       return c.json({ ok: true });
@@ -770,6 +844,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const key = c.req.param('key');
+    const denied = requireHuman(c, identity, key);
+    if (denied !== null) return denied;
     const existing = await store.getProfile(identity.workspaceId, identity.actorId, key);
     if (existing === null) return c.json({ error: 'profile not found' }, 404);
     const body = (await c.req.json().catch(() => ({}))) as {
@@ -777,6 +853,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       startUrl?: unknown;
       allowedDomains?: unknown;
     };
+    const loginStateRejected = rejectLoginStateBody(c, body);
+    if (loginStateRejected !== null) return loginStateRejected;
     const allowedDomains = Array.isArray(body.allowedDomains)
       ? body.allowedDomains.filter((value): value is string => typeof value === 'string')
       : existing.allowedDomains;
@@ -799,6 +877,128 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     }
   });
 
+  // Account-facade metadata edit (alias / description / domainBindings). Kept as a PATCH
+  // sibling of the legacy PUT so existing displayName/startUrl/allowedDomains callers keep
+  // working while the settings centre edits the named-account fields.
+  api.patch('/profiles/:key', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (store === undefined) return notConfigured(c);
+    const port = deps.browserAccount;
+    if (port === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const key = c.req.param('key');
+    const bound = requireBoundIdentity(c, identity);
+    if (bound !== null) return bound;
+    const denied = requireHuman(c, identity, key);
+    if (denied !== null) return denied;
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    const rejected = rejectLoginStateBody(c, body);
+    if (rejected !== null) return rejected;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: '请求体必须是 JSON 对象' }, 400);
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'profileKey') && body['profileKey'] !== key) {
+      return c.json({ error: 'profileKey 创建后永久不可变' }, 403);
+    }
+    const rawAlias = body['alias'] ?? body['displayName'];
+    if (rawAlias !== undefined && (typeof rawAlias !== 'string' || rawAlias.trim() === '')) {
+      return c.json({ error: 'alias 不能为空' }, 400);
+    }
+    if (
+      body['description'] !== undefined &&
+      (typeof body['description'] !== 'string' || body['description'].length > 500)
+    ) {
+      return c.json({ error: 'description 必须是不超过 500 个字符的字符串' }, 400);
+    }
+    let domainBindings: string[] | undefined;
+    const rawBindings = body['domainBindings'] ?? body['allowedDomains'];
+    if (rawBindings !== undefined) {
+      if (!Array.isArray(rawBindings) || rawBindings.length === 0) {
+        return c.json({ error: 'domainBindings 至少需要一个域名' }, 400);
+      }
+      const parsed: string[] = [];
+      for (const entry of rawBindings) {
+        if (typeof entry !== 'string' || normalizeHostname(entry) === '') {
+          return c.json({ error: 'domainBindings 含有空域名' }, 400);
+        }
+        const normalized = entry.trim().toLowerCase();
+        if (!parsed.includes(normalized)) parsed.push(normalized);
+      }
+      domainBindings = parsed;
+    }
+    try {
+      const account = await port.updateMetadata(key, {
+        ...(typeof rawAlias === 'string' ? { alias: rawAlias.trim() } : {}),
+        ...(body['description'] === undefined
+          ? {}
+          : { description: body['description'] as string }),
+        ...(domainBindings === undefined ? {} : { domainBindings }),
+      });
+      const profile = await store.getProfile(identity.workspaceId, identity.actorId, key);
+      return c.json({ account, profile });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  api.post('/profiles/:key/verify', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const port = deps.browserAccount;
+    if (port === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const bound = requireBoundIdentity(c, identity);
+    if (bound !== null) return bound;
+    const denied = requireHuman(c, identity, c.req.param('key'));
+    if (denied !== null) return denied;
+    const body = await c.req.json().catch(() => null);
+    const rejected = rejectLoginStateBody(c, body);
+    if (rejected !== null) return rejected;
+    try {
+      return c.json(
+        await port.verify(c.req.param('key'), {
+          actorType: isHuman(identity) ? 'user' : 'agent',
+          actorId: identity.actorId,
+        }),
+      );
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  // Account-facade login ticket. Uses the same managed human_login session + Live View
+  // ticket issuance as `/profiles/:key/login-session`, without accepting any login state.
+  api.post('/profiles/:key/login', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const port = deps.browserAccount;
+    if (port === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const bound = requireBoundIdentity(c, identity);
+    if (bound !== null) return bound;
+    const denied = requireHuman(c, identity, c.req.param('key'));
+    if (denied !== null) return denied;
+    const body = await c.req.json().catch(() => null);
+    const rejected = rejectLoginStateBody(c, body);
+    if (rejected !== null) return rejected;
+    try {
+      const { ticket } = await port.requestLogin(c.req.param('key'), {
+        actorType: isHuman(identity) ? 'user' : 'agent',
+        actorId: identity.actorId,
+      });
+      return c.json({
+        ticket,
+        sessionId: ticket.sessionId,
+        embedUrl: ticket.embedUrl,
+        expiresAt: ticket.expiresAt,
+        interactive: ticket.interactive,
+      });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
   // --- Settings-page pre-login session ---
   api.post('/profiles/:key/login-session', async (c) => {
     const guard = await requireIdentity(c);
@@ -806,6 +1006,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (store === undefined || provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const key = c.req.param('key');
+    const denied = requireHuman(c, identity, key);
+    if (denied !== null) return denied;
     // Issue #30: settings-page login sessions have no wall-clock or idle hard stop. The
     // container lives until the operator finishes or releases it, matching the provider's
     // no-auto-reclaim behaviour (same neutral horizon the browser gateway passes). No
@@ -1174,6 +1376,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined || provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const denied = requireHuman(c, identity, c.req.param('id'));
+    if (denied !== null) return denied;
     const sessionId = c.req.param('id');
     const handle = await provider.getSession(sessionId);
     if (handle === null) return c.json({ error: 'session not found' }, 404);
@@ -1230,6 +1434,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const denied = requireHuman(c, identity, c.req.param('id'));
+    if (denied !== null) return denied;
     const sessionId = c.req.param('id');
     const handle = await provider.getSession(sessionId);
     if (handle === null) return c.json({ error: 'session not found' }, 404);
@@ -1243,6 +1449,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       remember?: unknown;
       profileKey?: unknown;
       hint?: unknown;
+      selectedProfileKey?: unknown;
     } | null;
     if (
       body === null ||
@@ -1398,6 +1605,58 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         });
       }
 
+      if (kind === 'account_selection') {
+        // An account-selection pause is answered in place: the operator picks one candidate and
+        // the gateway resumes the parked navigation bound to that profileKey (Issue #47 3A).
+        if (body.decision !== 'resumed' && body.decision !== 'select' && body.decision !== 'selected') {
+          return c.json({ error: 'decision must be resumed with a selectedProfileKey' }, 400);
+        }
+        const selectedProfileKey =
+          typeof body.selectedProfileKey === 'string' && body.selectedProfileKey !== ''
+            ? body.selectedProfileKey
+            : typeof body.hint === 'string' && body.hint.trim() !== ''
+              ? body.hint.trim()
+              : undefined;
+        if (selectedProfileKey === undefined) {
+          return c.json(
+            { error: 'selectedProfileKey is required to choose an account', code: 'missing_selection' },
+            400,
+          );
+        }
+        // P2-4: an out-of-list choice is a client error — reject it with 400 here rather than
+        // accepting it (200) and only failing later inside the gateway's navigation.
+        const candidates = gateway?.pendingAccountSelectionCandidates(sessionId, selector);
+        if (candidates !== null && candidates !== undefined && !candidates.includes(selectedProfileKey)) {
+          return c.json(
+            {
+              error: '所选网站账号不在候选列表中，请重新选择',
+              code: 'invalid_selection',
+              candidates,
+            },
+            400,
+          );
+        }
+        const resolved =
+          gateway?.resolveInterruption(sessionId, selector, 'resumed', { selectedProfileKey }) ??
+          false;
+        if (!resolved) {
+          return c.json(
+            {
+              error: 'no pending account-selection checkpoint for this session',
+              code: 'no_pending_interruption',
+            },
+            409,
+          );
+        }
+        await publishCheckpointResolved(sessionId, {
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          checkpointKind: 'account_selection',
+          decision: 'resumed',
+        });
+        resumeStepClockForSession(sessionId);
+        return c.json({ ok: true, resolved: true, decision: 'resumed', profileKey: selectedProfileKey });
+      }
+
       if (kind === 'local_network_access') {
         if (
           body.decision !== 'allow_once' &&
@@ -1487,6 +1746,9 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       ticket,
     });
   });
+
+  // Named-account façade under `/accounts` (metadata only; no login-state fields).
+  registerBrowserAccountRoutes(api, deps);
 
   return {
     api,

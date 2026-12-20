@@ -27,6 +27,26 @@ export interface PreflightItem {
   title: string;
   message: string;
   action?: PreflightAction;
+  /**
+   * For an `account_ambiguous` block (3A): the candidate account aliases the operator must
+   * choose between. Absent on every other item. Machine-readable so the dialog can offer an
+   * in-place choice without re-parsing the message.
+   */
+  candidates?: readonly string[];
+}
+
+/**
+ * The subset of a browser account environment the pre-run check reasons about (3A).
+ *
+ * Structurally satisfied by `BrowserAccountEnvironment`, so callers pass that value directly
+ * without this contract importing the port (which would invert the contracts → ports layering).
+ */
+export interface PreflightBrowserAccount {
+  profileKey: string;
+  alias: string;
+  domainBindings: string[];
+  status: 'active' | 'expired' | 'pending_login';
+  legacyAuto: boolean;
 }
 
 export interface PreflightReport {
@@ -48,4 +68,12 @@ export interface PreflightInput {
    * implemented in WP4) read this and emit `suggest`-level items rather than hard blocks.
    */
   blackboard?: BlackboardSnapshot;
+  /**
+   * The workspace's named browser account environments (Issue #47 3A), when available.
+   *
+   * Optional and additive: absent means the pre-run check keeps its legacy behaviour (only the
+   * `browserProfiles` hints). When present it adds the `account_ambiguous` / `account_missing` /
+   * `account_expired` / `account_pending_login` findings.
+   */
+  accounts?: readonly PreflightBrowserAccount[];
 }

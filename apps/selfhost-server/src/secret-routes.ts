@@ -35,11 +35,21 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
     if (identity === null) {
       return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
     }
+    // Tenant isolation (R2-P1-1): these routes act on this deployment's single workspace.
+    if (identity.workspaceId !== deps.config.workspaceId) {
+      return { identity: null, response: context.json({ error: 'forbidden' }, 403) };
+    }
     return { identity, response: null };
   };
 
   /** The deployment's single self-hosted vault; absent only in hand-built test deps. */
   const vaultOf = (): SecretVaultPort | undefined => deps.secretVault;
+
+  const HUMAN_ROLES = new Set(['owner', 'user', 'admin', 'operator']);
+  const isHuman = (role: string | undefined): boolean =>
+    role !== undefined && role !== '' && HUMAN_ROLES.has(role);
+  /** P2-3: the workbench-secret surface must not touch environment-variable vault entries. */
+  const isEnvVaultId = (vaultId: string): boolean => vaultId.startsWith('env.');
 
   /**
    * Which workflow a reveal is about. An explicit `graphId` wins; without one, the
@@ -61,6 +71,10 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
 
     const vault = vaultOf();
     if (vault === undefined) return c.json({ error: 'secret vault unavailable' }, 503);
+
+    if (!isHuman(guard.identity.role)) {
+      return c.json({ error: '仅用户可查看共享敏感参数' }, 403);
+    }
 
     const body = (await c.req.json().catch(() => null)) as
       | { graphId?: unknown; key?: unknown }
@@ -89,6 +103,13 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
     const blackboard = normalizeBlackboard(draft.blackboard);
     const ref = blackboard.secretRefs[key];
     if (ref === undefined) return c.json({ value: null });
+    // R2-P1-1: an `env.*` pointer must never be readable through the shared-secret surface.
+    if (isEnvVaultId(ref.vaultId)) {
+      return c.json(
+        { error: '不得通过共享参数接口读取环境变量', code: 'forbidden_namespace' },
+        403,
+      );
+    }
 
     const value = await vault.get(deps.config.workspaceId, ref.vaultId);
     // An empty stored string reads back as "not filled"; the wire shape stays `{ value }`.
@@ -106,6 +127,13 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
     const vaultId = c.req.param('vaultId');
     if (typeof vaultId !== 'string' || vaultId === '') {
       return c.json({ error: 'vaultId is required' }, 400);
+    }
+    // P2-3: never let this shared-secret surface read or mutate an environment vault entry.
+    if (!isHuman(guard.identity.role)) {
+      return c.json({ error: '仅用户可写入共享敏感参数' }, 403);
+    }
+    if (isEnvVaultId(vaultId)) {
+      return c.json({ error: '不得通过共享参数接口操作环境变量', code: 'forbidden_namespace' }, 403);
     }
 
     const body = (await c.req.json().catch(() => null)) as
@@ -166,6 +194,13 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
     const vaultId = c.req.param('vaultId');
     if (typeof vaultId !== 'string' || vaultId === '') {
       return c.json({ error: 'vaultId is required' }, 400);
+    }
+    // P2-3: same namespace isolation for delete.
+    if (!isHuman(guard.identity.role)) {
+      return c.json({ error: '仅用户可删除共享敏感参数' }, 403);
+    }
+    if (isEnvVaultId(vaultId)) {
+      return c.json({ error: '不得通过共享参数接口操作环境变量', code: 'forbidden_namespace' }, 403);
     }
 
     // Idempotent: deleting an absent secret is a no-op. A later reveal of an undo-restored

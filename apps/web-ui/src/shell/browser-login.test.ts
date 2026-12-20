@@ -70,11 +70,14 @@ describe('browser login UI wiring', () => {
     expect(api).toContain('/revoke');
   });
 
-  it('renders status badges and a guarded create form on the accounts tab', () => {
-    expect(profiles).toContain('已登录');
-    expect(profiles).toContain('需重新登录');
-    expect(profiles).toContain('已过期');
-    expect(profiles).toContain('请至少填写一个允许域名');
+  it('renders metadata-only account cards and a guarded create form on the accounts tab', () => {
+    const card = source('./BrowserAccountCard.tsx');
+    expect(card).toContain('有效');
+    expect(card).toContain('已过期');
+    expect(card).toContain('待登录');
+    expect(card).toContain('检测中');
+    expect(profiles).toContain('新增网站账号');
+    expect(profiles).toContain('请输入有效的目标网址');
   });
 
   it('offers an anonymous option and a create shortcut in the step profile picker', () => {

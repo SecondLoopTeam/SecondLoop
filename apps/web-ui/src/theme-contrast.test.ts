@@ -61,6 +61,20 @@ describe('role badge contrast', () => {
       contrast(token(dark, '--sl-accent-ink'), token(dark, '--sl-accent-soft')),
     ).toBeGreaterThanOrEqual(MIN_RATIO);
   });
+
+  it('paints the 生效来源 badge on the accessible ink token', () => {
+    // Issue #47 P1-2: the dark audit measured 3.99:1 on `text-accent`; the fix must land on
+    // `text-accent-ink`, not merely leave the token defined. This pins the actual badge.
+    const settings = readFileSync(new URL('./shell/SettingsDialog.tsx', import.meta.url), 'utf8');
+    const badgeLines = settings
+      .split('\n')
+      .filter((line) => line.includes('bg-accent-soft/50'));
+    expect(badgeLines.length).toBeGreaterThanOrEqual(1);
+    for (const line of badgeLines) {
+      expect(line).toContain('text-accent-ink');
+      expect(line).not.toMatch(/text-accent(?!-ink)/);
+    }
+  });
 });
 
 describe('pending approval badge contrast', () => {

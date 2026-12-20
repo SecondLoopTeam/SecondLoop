@@ -5,11 +5,13 @@ import type {
   ApprovalDecision,
   ArtifactPreviewResponse,
   BlackboardSnapshot,
+  BrowserAccountEnvironment,
   BrowserProfileSummary,
   CanvasPositions,
   CanvasStreamEvent,
   DataTypeSpec,
   DeliverableEntry,
+  EnvironmentVariableMeta,
   GraphDiff,
   GraphIR,
   GraphMutation,
@@ -109,7 +111,9 @@ import {
   getWorkbench,
   listActiveBuildJobs,
   listDeliverables,
+  listBrowserAccounts,
   listBrowserProfiles,
+  listEnvironmentVariables,
   listPendingApprovals,
   listRuns,
   listSkills,
@@ -157,7 +161,8 @@ import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
-import { SettingsDialog } from './shell/SettingsDialog.js';
+import { SettingsCenter } from './shell/SettingsCenter.js';
+import type { SettingsSection } from './shell/SettingsCenter.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
 import { latestPointerHighlight, liveWatchStepEnded, liveWatchSuppressed } from './shell/live-watch-helpers.js';
@@ -168,6 +173,15 @@ import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
+import { PreflightAccountDialog } from './shell/PreflightAccountDialog.js';
+import type { AccountSelection, PreflightSettingsTarget } from './shell/PreflightAccountDialog.js';
+import {
+  buildAccountPreflight,
+  isAccountAmbiguousBlock,
+  planAccountSelections,
+  toPreflightAccount,
+} from './shell/preflight-account-issues.js';
+import type { AccountPreflightModel } from './shell/preflight-account-issues.js';
 import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
 import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
@@ -597,6 +611,12 @@ export function App() {
    */
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   /**
+   * The 3A environment confirmation (Issue #47): ambiguous accounts, missing env vars and
+   * accounts still pending login. When set, it takes the place of the generic pre-run dialog
+   * so the operator can pick an account in place instead of being told to run without one.
+   */
+  const [accountPreflight, setAccountPreflight] = useState<AccountPreflightModel | null>(null);
+  /**
    * A one-shot request to bring a node or a set of edges into view. `nonce` makes the same
    * target focus again when the operator clicks twice.
    */
@@ -698,29 +718,30 @@ export function App() {
   const resolvedCheckpointsRef = useRef<Set<string>>(new Set());
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  /** Which settings tab a caller asked for; cleared when the dialog closes. */
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'models' | 'accounts' | undefined>(
-    undefined,
-  );
-  /** A browser account for the settings dialog to locate on the 「账号连接」 tab. */
+  /** Which top-level surface is showing. The workbench stays mounted behind `settings`. */
+  const [view, setView] = useState<'workbench' | 'settings'>('workbench');
+  /** Which section of the settings centre is open. */
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('models');
+  /** A browser account for the settings centre to locate on the 网站账号 section. */
   const [settingsFocusProfileKey, setSettingsFocusProfileKey] = useState<string | undefined>(
     undefined,
   );
 
+  /** The settings surface is open — kept as a name for the modal-open guards and source locks. */
+  const settingsOpen = view === 'settings';
+
   /**
-   * Open the settings dialog, optionally on a given tab and account.
+   * Open the settings centre, optionally on a given section and account.
    *
    * One entry point for every caller — the top bar, the empty workbench, the node drawer's
-   * 「去检查模型设置」 and the pre-run check's 「去配模型 / 去登录」 — so a tab request can
-   * never be left behind by whichever button opened the dialog last.
+   * 「去检查模型设置」 and the pre-run check's 「去配模型 / 去登录 / 去补环境变量」 — so a section
+   * request can never be left behind by whichever button opened the surface last.
    */
   const openSettings = useCallback(
-    (tab?: 'models' | 'accounts', focusProfileKey?: string) => {
-      if (tab === 'accounts') setSettingsInitialTab('accounts');
-      else setSettingsInitialTab(tab);
+    (section?: SettingsSection, focusProfileKey?: string) => {
+      setSettingsSection(section ?? 'models');
       setSettingsFocusProfileKey(focusProfileKey);
-      setSettingsOpen(true);
+      setView('settings');
     },
     [],
   );
@@ -966,7 +987,7 @@ export function App() {
       .then((next) => {
         if (!active) return;
         setSettings(next);
-        if (!next.ready.agent) setSettingsOpen(true);
+        if (!next.ready.agent) openSettings('models');
       })
       .catch((cause: unknown) => {
         if (active) setSettingsError(messageOf(cause));
@@ -1891,6 +1912,22 @@ export function App() {
           skillsUnavailable = true;
           setSkillsError(messageOf(cause));
         }
+        // Named accounts + env rows drive the 3A environment confirmation (Issue #47). A
+        // failed read must not block a run that would otherwise pass: on error we fall back
+        // to "no extra metadata" and the legacy browser-profile hints stay in force.
+        let accounts: BrowserAccountEnvironment[] = [];
+        let variables: EnvironmentVariableMeta[] = [];
+        try {
+          const [accountPage, envPage] = await Promise.all([
+            listBrowserAccounts(),
+            listEnvironmentVariables(),
+          ]);
+          accounts = accountPage.accounts;
+          variables = envPage.variables;
+        } catch {
+          accounts = [];
+          variables = [];
+        }
         const report = evaluatePreflight({
           graph,
           settings,
@@ -1898,9 +1935,25 @@ export function App() {
           skillsUnavailable,
           browserProfiles,
           ...(blackboard === null ? {} : { blackboard }),
+          ...(accounts.length === 0 ? {} : { accounts: accounts.map(toPreflightAccount) }),
         });
-        if (report.blocks.length > 0) {
+        const envModel = buildAccountPreflight({ report, graph, accounts, variables });
+        const hasAccountFindings =
+          envModel.groups.length > 0 ||
+          envModel.envIssues.length > 0 ||
+          envModel.loginIssues.length > 0;
+        const nonAccountBlocks = report.blocks.filter((item) => !isAccountAmbiguousBlock(item));
+        // A hard, non-account block (structure / type / model / skill) still belongs in the
+        // generic dialog: choosing an account cannot resolve it, so let the operator fix it
+        // first and meet the account question on the next run.
+        if (nonAccountBlocks.length > 0) {
+          setAccountPreflight(null);
           setPreflight(report);
+          return;
+        }
+        if (hasAccountFindings) {
+          setPreflight(null);
+          setAccountPreflight(envModel);
           return;
         }
         if (report.suggestions.length > 0 && !acknowledgeWarnings) {
@@ -1917,6 +1970,7 @@ export function App() {
             ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
           });
           setPreflight(null);
+          setAccountPreflight(null);
           setSelectedRunId(started.runId);
           const graphId = activeGraphIdRef.current;
           setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
@@ -1930,6 +1984,74 @@ export function App() {
       }
     },
     [blackboard, browserProfiles, graph, reportError, settings, skills],
+  );
+
+  /** Close the 3A environment dialog without starting. */
+  const handleAccountPreflightCancel = useCallback(() => {
+    setAccountPreflight(null);
+  }, []);
+
+  /** Jump from the environment dialog to the matching settings-centre row. */
+  const handleAccountPreflightSettings = useCallback(
+    (target: PreflightSettingsTarget) => {
+      setAccountPreflight(null);
+      openSettings(target.section, target.profileKey);
+    },
+    [openSettings],
+  );
+
+  /**
+   * Confirm the 3A environment choices and start the run.
+   *
+   * Choices marked 「同时保存为本工作流的默认账号」 are written back to the draft as the step's
+   * `config.browserProfileKey` (the durable default). Unchecked choices apply to this run only:
+   * they ride on `StartRunRequest.accountSelections` and are folded into the run's frozen
+   * snapshot, so the draft is never touched. `planAccountSelections` splits the two.
+   */
+  const handleAccountPreflightConfirm = useCallback(
+    async (selections: AccountSelection[]) => {
+      if (startingRef.current) return;
+      const currentGraph = workbenchRef.current.graph;
+      if (currentGraph === null) return;
+      if (Date.now() - lastStartAtRef.current < 1500) return;
+      startingRef.current = true;
+      try {
+        const { mutations, overrides } = planAccountSelections(currentGraph, selections);
+        if (mutations.length > 0) {
+          const result = await mutateWorkbench({
+            mutations,
+            baseRevision: previewRevisionRef.current,
+            label: '确认运行的网站账号',
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          await commitAppliedBatchRef.current(result);
+        }
+        setAccountPreflight(null);
+        lastStartAtRef.current = Date.now();
+        setStarting(true);
+        setShellError(null);
+        try {
+          const started = await startRun({
+            acknowledgeWarnings: true,
+            ...(Object.keys(overrides).length === 0 ? {} : { accountSelections: overrides }),
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          setPreflight(null);
+          setSelectedRunId(started.runId);
+          const graphId = activeGraphIdRef.current;
+          setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+        } catch (cause) {
+          reportError(cause);
+        } finally {
+          setStarting(false);
+        }
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        startingRef.current = false;
+      }
+    },
+    [reportError],
   );
 
   /**
@@ -3110,7 +3232,7 @@ export function App() {
             return next;
           });
         }
-        setSettingsOpen(false);
+        setView('workbench');
       } catch (cause) {
         setSettingsError(messageOf(cause));
       } finally {
@@ -3441,8 +3563,8 @@ export function App() {
    * dialogs also pin their effect to mount-only, so either fix alone would be enough.
    */
   const closeSettings = useCallback(() => {
-    setSettingsOpen(false);
-    setSettingsInitialTab(undefined);
+    setView('workbench');
+    setSettingsSection('models');
     setSettingsFocusProfileKey(undefined);
     // Best-effort refresh: the pre-run check reads these two, and a credential or account
     // saved in the dialog must be visible to the next click on 运行 without a page reload.
@@ -5001,8 +5123,10 @@ export function App() {
         </div>
       ) : null}
 
-      {settingsOpen && settings !== null ? (
-        <SettingsDialog
+      {view === 'settings' ? (
+        <SettingsCenter
+          section={settingsSection}
+          onSectionChange={setSettingsSection}
           settings={settings}
           theme={theme.preference}
           onThemeChange={theme.choose}
@@ -5011,12 +5135,11 @@ export function App() {
           onTest={(role, draft) => void handleTestSettings(role, draft)}
           testState={testState}
           onClose={closeSettings}
-          firstRun={!settings.ready.agent}
+          firstRun={settings !== null && !settings.ready.agent}
           busy={settingsBusy}
           error={settingsError}
           browserProfiles={browserProfiles}
           onReloadBrowserProfiles={reloadBrowserProfiles}
-          {...(settingsInitialTab === undefined ? {} : { initialTab: settingsInitialTab })}
           {...(settingsFocusProfileKey === undefined
             ? {}
             : { focusProfileKey: settingsFocusProfileKey })}
@@ -5363,6 +5486,16 @@ export function App() {
           onRunAnyway={() => void handleStartRun(true)}
           onAction={handlePreflightAction}
           onGoFill={handlePreflightGoFill}
+        />
+      )}
+
+      {accountPreflight === null ? null : (
+        <PreflightAccountDialog
+          model={accountPreflight}
+          starting={starting}
+          onCancel={handleAccountPreflightCancel}
+          onConfirm={(selections) => void handleAccountPreflightConfirm(selections)}
+          onOpenSettings={handleAccountPreflightSettings}
         />
       )}
 

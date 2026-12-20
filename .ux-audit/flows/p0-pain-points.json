@@ -23,6 +23,8 @@
     { "name": "run-path-settle", "action": "wait", "ms": 3000 },
     { "name": "run-path-cache", "action": "assert", "expect": { "text": "小红书文案 · 1 份 · 缓存" } },
     { "name": "run-path-images", "action": "assert", "expect": { "text": "配图 · 3 张" } },
+    { "name": "run-path-zoom-in", "action": "click", "target": "放大" },
+    { "name": "run-path-zoom-settle", "action": "wait", "ms": 500 },
     { "name": "run-path-retry", "action": "assert", "expect": { "text": "仅重试此步" } },
     { "name": "run-path-pending", "action": "assert", "expect": { "text": "2 处待拍板" } },
     { "name": "probe-run-path", "action": "assert", "probe": ["overlap"] },

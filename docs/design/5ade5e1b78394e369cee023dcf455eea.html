@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>设置中心 · 网站账号环境 - SecondLoop</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-container": "#2563eb",
+            "on-error": "#ffffff",
+            "on-surface": "#131b2e",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "surface-tint": "#0053db",
+            "surface-container-high": "#e2e7ff",
+            "outline": "#737686",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "error": "#ba1a1a",
+            "inverse-on-surface": "#eef0ff",
+            "on-surface-variant": "#434655",
+            "outline-variant": "#c3c6d7",
+            "inverse-primary": "#b4c5ff",
+            "surface-container-highest": "#dae2fd",
+            "primary": "#004ac6",
+            "on-tertiary": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "surface-container": "#eaedff",
+            "background": "#faf8ff",
+            "on-primary-fixed": "#00174b",
+            "on-tertiary-container": "#ffede1",
+            "on-secondary-container": "#007230",
+            "primary-fixed": "#dbe1ff",
+            "secondary-fixed": "#7ffc97",
+            "tertiary-fixed": "#ffdcc3",
+            "on-secondary": "#ffffff",
+            "surface": "#faf8ff",
+            "surface-bright": "#faf8ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "secondary": "#006e2d",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "on-secondary-fixed-variant": "#005320",
+            "secondary-container": "#7cf994",
+            "on-tertiary-fixed": "#2f1500",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-primary-container": "#eeefff",
+            "error-container": "#ffdad6",
+            "on-background": "#131b2e",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary": "#ffffff",
+            "on-error-container": "#93000a",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-container-low": "#f2f3ff",
+            "tertiary-container": "#a65900",
+            "surface-dim": "#d2d9f4"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      line-height: 1;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col selection:bg-primary-fixed selection:text-on-primary-fixed">
+<!-- 1. 顶部轻量页头 -->
+<header class="h-14 bg-surface-container-lowest border-b border-outline-variant/60 px-6 flex items-center justify-between sticky top-0 z-30 shrink-0">
+<div class="flex items-center gap-4">
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors font-label-md text-label-md" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<div class="h-4 w-px bg-outline-variant/70"></div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface">设置中心</h1>
+</div>
+<div class="flex items-center gap-1.5 text-on-surface-variant font-body-sm text-body-sm">
+<span>按</span>
+<kbd class="px-1.5 py-0.5 rounded bg-surface-container-low border border-outline-variant/80 font-mono-sm text-mono-sm text-on-surface shadow-sm">Esc</kbd>
+<span>返回工作台，画布状态自动保留</span>
+</div>
+</header>
+<!-- 主体布局：左侧固定分组导航 + 右侧主内容区 -->
+<div class="flex flex-1 min-h-0">
+<!-- 2. 左侧固定分组导航 (220px) -->
+<aside class="w-[220px] shrink-0 bg-surface-container-lowest/70 border-r border-outline-variant/50 py-6 px-3 flex flex-col gap-1">
+<div class="px-3 pb-2 font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant">
+        工作台配置
+      </div>
+<nav aria-label="设置分组" class="flex flex-col gap-1">
+<a class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors font-label-md text-label-md" href="#env-vars">
+<span class="material-symbols-outlined text-[18px]">data_object</span>
+<span>环境变量</span>
+</a>
+<a aria-current="page" class="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-primary-fixed/80 text-primary font-semibold transition-colors font-label-md text-label-md" href="#website-accounts">
+<span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">passkey</span>
+<span>网站账号环境</span>
+</a>
+<a class="flex items-center gap-2.5 px-3 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors font-label-md text-label-md" href="#models-appearance">
+<span class="material-symbols-outlined text-[18px]">tune</span>
+<span>模型与外观</span>
+</a>
+</nav>
+</aside>
+<!-- 3. 右侧主内容区 -->
+<main class="flex-1 overflow-y-auto px-8 py-8">
+<div class="max-w-[960px] mx-auto flex flex-col gap-6">
+<!-- 顶部温和安全提示条 -->
+<div class="bg-surface-container-low border border-outline-variant/80 rounded-xl px-4 py-3 flex items-start gap-3">
+<span class="material-symbols-outlined text-[20px] text-primary mt-0.5 shrink-0">verified_user</span>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">
+            网站登录态经加密保护且不支持手动编辑，仅通过真实交互登录获取与更新；同一网站配置多个账号时，工作流运行前将明确提醒选择。
+          </p>
+</div>
+<!-- 工具栏：搜索框 + 状态筛选胶囊组 + 新增主按钮 -->
+<div class="flex flex-wrap items-center justify-between gap-3">
+<!-- 左侧搜索框 -->
+<div class="relative w-72">
+<span class="material-symbols-outlined text-[16px] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none text-on-surface-variant">search</span>
+<input class="w-full h-8 pl-9 pr-3 rounded-lg bg-surface-container-lowest border border-outline-variant/80 font-body-sm text-body-sm text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 transition-all placeholder:text-on-surface-variant" id="account-search" placeholder="按网站域名或账号别名搜索…" type="text"/>
+</div>
+<!-- 中间状态筛选胶囊组 -->
+<div aria-label="账号状态筛选" class="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60" role="tablist">
+<button class="filter-pill px-3 py-1 rounded-md font-label-md text-label-md bg-surface-container-lowest text-on-surface shadow-sm transition-all" data-filter="all" type="button">
+              全部
+            </button>
+<button class="filter-pill px-3 py-1 rounded-md font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all" data-filter="valid" type="button">
+              有效
+            </button>
+<button class="filter-pill px-3 py-1 rounded-md font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all" data-filter="expired" type="button">
+              已过期
+            </button>
+<button class="filter-pill px-3 py-1 rounded-md font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all" data-filter="pending" type="button">
+              待登录
+            </button>
+</div>
+<!-- 右侧主按钮 -->
+<button class="h-8 px-3.5 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md inline-flex items-center gap-1.5 transition-colors active:scale-95" type="button">
+<span>＋ 新增网站账号</span>
+</button>
+</div>
+<!-- 按网站分组的多账号卡片区 -->
+<div class="flex flex-col gap-6" id="account-groups">
+<!-- 分组 1：抖音 -->
+<section class="site-group flex flex-col gap-2.5" data-domain="douyin.com 抖音">
+<div class="flex items-center justify-between px-1">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-md bg-surface-container-lowest border border-outline-variant/70 flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-[15px]">music_note</span>
+</div>
+<h2 class="font-title-md text-title-md text-on-surface">抖音 · <span class="font-mono-md text-mono-md text-on-surface-variant font-normal">douyin.com</span></h2>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant">2 个账号 · 工作流需指定账号</span>
+</div>
+<div class="flex flex-col gap-2">
+<!-- 卡片 1：抖音主号 -->
+<div class="account-card bg-surface-container-lowest border border-outline-variant/80 rounded-xl px-4 py-3.5 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-search="抖音主号 日常内容发布与数据采集 douyin.com" data-status="valid">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5">
+<span class="font-title-md text-title-md text-on-surface">抖音主号</span>
+<span class="inline-flex items-center gap-1.5 h-5 px-2 rounded bg-secondary-container/45 text-secondary font-mono-sm text-mono-sm font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                      有效
+                    </span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">备注：日常内容发布与数据采集</p>
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm mt-0.5 text-on-surface-variant">
+<span>2 小时前验证</span>
+<span>·</span>
+<span>2 个工作流使用</span>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    检测状态
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    重新登录
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    编辑备注
+                  </button>
+<button class="h-7 px-2.5 rounded-lg hover:bg-error-container/50 text-error font-label-md text-label-md transition-colors" type="button">
+                    清除登录态
+                  </button>
+</div>
+</div>
+<!-- 卡片 2：抖音测试号 -->
+<div class="account-card bg-surface-container-lowest border border-outline-variant/80 rounded-xl px-4 py-3.5 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-search="抖音测试号 新脚本灰度验证专用 douyin.com" data-status="expired">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5">
+<span class="font-title-md text-title-md text-on-surface">抖音测试号</span>
+<span class="inline-flex items-center gap-1.5 h-5 px-2 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-mono-sm text-mono-sm font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      已过期
+                    </span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">备注：新脚本灰度验证专用</p>
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm mt-0.5 text-on-surface-variant">
+<span>12 天前验证</span>
+<span>·</span>
+<span>1 个工作流使用</span>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-3 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md transition-colors" type="button">
+                    重新登录
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    检测状态
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    编辑备注
+                  </button>
+<button class="h-7 px-2.5 rounded-lg hover:bg-error-container/50 text-error font-label-md text-label-md transition-colors" type="button">
+                    清除登录态
+                  </button>
+</div>
+</div>
+</div>
+</section>
+<!-- 分组 2：小红书 -->
+<section class="site-group flex flex-col gap-2.5" data-domain="xiaohongshu.com 小红书">
+<div class="flex items-center justify-between px-1">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-md bg-surface-container-lowest border border-outline-variant/70 flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-[15px]">auto_stories</span>
+</div>
+<h2 class="font-title-md text-title-md text-on-surface">小红书 · <span class="font-mono-md text-mono-md text-on-surface-variant font-normal">xiaohongshu.com</span></h2>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant">1 个账号 · 自动沿用</span>
+</div>
+<div class="flex flex-col gap-2">
+<!-- 卡片 3：小红书品牌号 -->
+<div class="account-card bg-surface-container-lowest border border-outline-variant/80 rounded-xl px-4 py-3.5 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-search="小红书品牌号 品牌笔记评论监控 xiaohongshu.com" data-status="valid">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5">
+<span class="font-title-md text-title-md text-on-surface">小红书品牌号</span>
+<span class="inline-flex items-center gap-1.5 h-5 px-2 rounded bg-secondary-container/45 text-secondary font-mono-sm text-mono-sm font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                      有效
+                    </span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">备注：品牌笔记评论监控</p>
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm mt-0.5 text-on-surface-variant">
+<span>今天 09:15 验证</span>
+<span>·</span>
+<span>3 个工作流使用</span>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    检测状态
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    重新登录
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    编辑备注
+                  </button>
+<button class="h-7 px-2.5 rounded-lg hover:bg-error-container/50 text-error font-label-md text-label-md transition-colors" type="button">
+                    清除登录态
+                  </button>
+</div>
+</div>
+</div>
+</section>
+<!-- 分组 3：飞书文档 -->
+<section class="site-group flex flex-col gap-2.5" data-domain="feishu.cn 飞书文档">
+<div class="flex items-center justify-between px-1">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-md bg-surface-container-lowest border border-outline-variant/70 flex items-center justify-center text-on-surface">
+<span class="material-symbols-outlined text-[15px]">description</span>
+</div>
+<h2 class="font-title-md text-title-md text-on-surface">飞书文档 · <span class="font-mono-md text-mono-md text-on-surface-variant font-normal">feishu.cn</span></h2>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant">1 个账号 · 待完成登录</span>
+</div>
+<div class="flex flex-col gap-2">
+<!-- 卡片 4：飞书运营号 -->
+<div class="account-card bg-surface-container-lowest border border-outline-variant/80 rounded-xl px-4 py-3.5 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-search="飞书运营号 由建流 Agent 自动创建，完成后即可运行 feishu.cn" data-status="pending">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5">
+<span class="font-title-md text-title-md text-on-surface">飞书运营号</span>
+<span class="inline-flex items-center gap-1.5 h-5 px-2 rounded bg-primary-fixed text-primary font-mono-sm text-mono-sm font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+                      待登录
+                    </span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">备注：由建流 Agent 自动创建，完成后即可运行</p>
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm mt-0.5 text-on-surface-variant">
+<span>尚未验证</span>
+<span>·</span>
+<span>1 个工作流等待</span>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-3 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md transition-colors" type="button">
+                    去登录
+                  </button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container-low text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    编辑备注
+                  </button>
+<button class="h-7 px-2.5 rounded-lg hover:bg-surface-container-low text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-colors" type="button">
+                    删除
+                  </button>
+</div>
+</div>
+</div>
+</section>
+</div>
+<!-- 次级折叠分区：已放行的本地地址（2） -->
+<section class="pt-4 border-t border-outline-variant/50">
+<button aria-expanded="true" class="w-full flex items-center justify-between py-2 text-left group" id="local-whitelist-toggle" type="button">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant transition-transform duration-150 rotate-90" id="local-whitelist-chevron">chevron_right</span>
+<span class="font-label-md text-label-md text-on-surface-variant group-hover:text-on-surface transition-colors">已放行的本地地址（2）</span>
+</div>
+</button>
+<div class="mt-2 bg-surface-container-lowest border border-outline-variant/70 rounded-xl divide-y divide-outline-variant/40" id="local-whitelist-body">
+<div class="px-4 py-2.5 flex items-center justify-between hover:bg-surface-container-low/50 transition-colors">
+<span class="font-mono-md text-mono-md text-on-surface">http://localhost:3000</span>
+<button class="h-6 px-2.5 rounded text-on-surface-variant hover:text-error hover:bg-error-container/40 font-label-sm text-label-sm transition-colors" type="button">
+                撤销
+              </button>
+</div>
+<div class="px-4 py-2.5 flex items-center justify-between hover:bg-surface-container-low/50 transition-colors">
+<span class="font-mono-md text-mono-md text-on-surface">http://127.0.0.1:8080</span>
+<button class="h-6 px-2.5 rounded text-on-surface-variant hover:text-error hover:bg-error-container/40 font-label-sm text-label-sm transition-colors" type="button">
+                撤销
+              </button>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+<script>
+    (function () {
+      const searchInput = document.getElementById('account-search');
+      const filterPills = document.querySelectorAll('.filter-pill');
+      const siteGroups = document.querySelectorAll('.site-group');
+      let currentFilter = 'all';
+
+      function applyFilters() {
+        const query = (searchInput.value || '').trim().toLowerCase();
+        siteGroups.forEach(group => {
+          const cards = group.querySelectorAll('.account-card');
+          let visibleCount = 0;
+
+          cards.forEach(card => {
+            const status = card.getAttribute('data-status');
+            const searchText = (card.getAttribute('data-search') || '').toLowerCase();
+            const matchesFilter = currentFilter === 'all' || status === currentFilter;
+            const matchesQuery = !query || searchText.includes(query);
+
+            if (matchesFilter && matchesQuery) {
+              card.classList.remove('hidden');
+              visibleCount++;
+            } else {
+              card.classList.add('hidden');
+            }
+          });
+
+          if (visibleCount > 0) {
+            group.classList.remove('hidden');
+          } else {
+            group.classList.add('hidden');
+          }
+        });
+      }
+
+      filterPills.forEach(pill => {
+        pill.addEventListener('click', () => {
+          currentFilter = pill.getAttribute('data-filter');
+          filterPills.forEach(p => {
+            p.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+            p.classList.add('text-on-surface-variant');
+          });
+          pill.classList.add('bg-surface-container-lowest', 'text-on-surface', 'shadow-sm');
+          pill.classList.remove('text-on-surface-variant');
+          applyFilters();
+        });
+      });
+
+      searchInput.addEventListener('input', applyFilters);
+
+      const whitelistToggle = document.getElementById('local-whitelist-toggle');
+      const whitelistBody = document.getElementById('local-whitelist-body');
+      const whitelistChevron = document.getElementById('local-whitelist-chevron');
+
+      whitelistToggle.addEventListener('click', () => {
+        const expanded = whitelistToggle.getAttribute('aria-expanded') === 'true';
+        whitelistToggle.setAttribute('aria-expanded', String(!expanded));
+        whitelistBody.classList.toggle('hidden', expanded);
+        whitelistChevron.classList.toggle('rotate-90', !expanded);
+      });
+    })();
+  </script>
+</body></html>

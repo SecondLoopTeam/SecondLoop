@@ -43,35 +43,35 @@
       "name": "gate-title",
       "action": "assert",
       "expect": {
-        "text": "运行前检查"
+        "text": "运行前请确认运行环境"
       }
     },
     {
       "name": "gate-suggest-group",
       "action": "assert",
       "expect": {
-        "text": "建议检查（不阻断）"
+        "text": "网站账号待登录"
       }
     },
     {
       "name": "gate-session",
       "action": "assert",
       "expect": {
-        "text": "网站会话需重新登录"
+        "text": "需先完成网站账号登录后才可运行"
       }
     },
     {
       "name": "gate-soft",
       "action": "assert",
       "expect": {
-        "text": "仍可直接运行"
+        "text": "去设置中心补齐"
       }
     },
     {
       "name": "gate-run-anyway",
       "action": "assert",
       "expect": {
-        "text": "忽略提醒，仍然运行"
+        "text": "测试抖音会话"
       }
     },
     {
@@ -226,7 +226,7 @@
       "name": "dark-gate",
       "action": "assert",
       "expect": {
-        "text": "建议检查（不阻断）"
+        "text": "网站账号待登录"
       }
     },
     {
@@ -271,7 +271,7 @@
       "name": "wide-dark-gate",
       "action": "assert",
       "expect": {
-        "text": "网站会话需重新登录"
+        "text": "网站账号待登录"
       }
     },
     {

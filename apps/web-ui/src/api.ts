@@ -50,6 +50,16 @@ import type {
   BrowserProfileSummary,
   BrowserCheckpointKind,
   LocalAccessGrant,
+  EnvironmentVariableMeta,
+  EnvironmentVariableHistoryEntry,
+  EnvKind,
+  EnvScope,
+  EnvStatus,
+  BrowserAccountEnvironment,
+  BrowserAccountVerifyResult,
+  CreatePendingBrowserAccountParams,
+  UpdateBrowserAccountMetadataParams,
+  BrowserLiveViewTicket,
 } from '@secondloop/core';
 import { SKILL_EVOLUTION_ROUTES } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
@@ -860,4 +870,195 @@ export function revealSharedSecret(
     key,
     ...(graphId === undefined ? {} : { graphId }),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Environment variables (Issue #47 §1 / WP4 data layer)
+// ---------------------------------------------------------------------------
+
+/**
+ * Request to create a variable. `kind` is fixed at creation (the routes reject a later
+ * change), so the create body carries it and the update body does not.
+ */
+export interface CreateEnvironmentVariableRequest {
+  key: string;
+  kind: EnvKind;
+  value?: string;
+  description?: string;
+  status?: EnvStatus;
+  expectedVersion?: number;
+  workflowId?: string;
+}
+
+/** Request to update an existing variable. Values are optional; an absent value keeps the
+ * stored one (for a secret, an absent value keeps the vault entry). */
+export interface UpdateEnvironmentVariableRequest {
+  value?: string;
+  description?: string;
+  status?: EnvStatus;
+  expectedVersion?: number;
+  workflowId?: string;
+}
+
+/** All variables in the workspace (optionally one scope). Never carries a secret value. */
+export function listEnvironmentVariables(
+  scope?: EnvScope,
+): Promise<{ variables: EnvironmentVariableMeta[] }> {
+  const suffix = scope === undefined ? '' : `?scope=${encodeURIComponent(scope)}`;
+  return sendJson<{ variables: EnvironmentVariableMeta[] }>(
+    `/environment-variables${suffix}`,
+    'GET',
+  );
+}
+
+/** Metadata for a single variable. Never carries a secret value. */
+export function getEnvironmentVariable(
+  key: string,
+): Promise<{ variable: EnvironmentVariableMeta }> {
+  return sendJson<{ variable: EnvironmentVariableMeta }>(
+    `/environment-variables/${encodeURIComponent(key)}`,
+    'GET',
+  );
+}
+
+/** Create a new variable (409 when the key already exists). */
+export function createEnvironmentVariable(
+  request: CreateEnvironmentVariableRequest,
+): Promise<{ variable: EnvironmentVariableMeta }> {
+  return sendJson<{ variable: EnvironmentVariableMeta }>(
+    '/environment-variables',
+    'POST',
+    request,
+  );
+}
+
+/** Update an existing variable in place. */
+export function updateEnvironmentVariable(
+  key: string,
+  request: UpdateEnvironmentVariableRequest,
+): Promise<{ variable: EnvironmentVariableMeta }> {
+  return sendJson<{ variable: EnvironmentVariableMeta }>(
+    `/environment-variables/${encodeURIComponent(key)}`,
+    'PUT',
+    request,
+  );
+}
+
+/** Delete a variable (and, for a secret, its vault entry). */
+export function deleteEnvironmentVariable(
+  key: string,
+  expectedVersion?: number,
+): Promise<void> {
+  return send(
+    `/environment-variables/${encodeURIComponent(key)}`,
+    'DELETE',
+    expectedVersion === undefined ? undefined : { expectedVersion },
+  );
+}
+
+/** Roll a plain variable back to a previous version; secrets are not value-rollback-able. */
+export function rollbackEnvironmentVariable(
+  key: string,
+  version: number,
+): Promise<{ variable: EnvironmentVariableMeta }> {
+  return sendJson<{ variable: EnvironmentVariableMeta }>(
+    `/environment-variables/${encodeURIComponent(key)}/rollback`,
+    'POST',
+    { version },
+  );
+}
+
+/** Change history for a key, newest first. Secret values are never recorded. */
+export function getEnvironmentVariableHistory(
+  key: string,
+): Promise<{ history: EnvironmentVariableHistoryEntry[] }> {
+  return sendJson<{ history: EnvironmentVariableHistoryEntry[] }>(
+    `/environment-variables/${encodeURIComponent(key)}/history`,
+    'GET',
+  );
+}
+
+/** Reveal one secret's plaintext for the transient eye toggle (user-initiated, audited). */
+export function revealEnvironmentVariable(
+  key: string,
+): Promise<{ key: string; value: string }> {
+  return sendJson<{ key: string; value: string }>(
+    `/environment-variables/${encodeURIComponent(key)}/reveal`,
+    'POST',
+    {},
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Named browser account environments (Issue #47 §1 / WP4 data layer)
+// ---------------------------------------------------------------------------
+//
+// Metadata only: no request or response here can read, write or export login state. Login
+// state is produced only by the interactive login flow.
+
+/** All named account environments in the workspace. */
+export function listBrowserAccounts(): Promise<{ accounts: BrowserAccountEnvironment[] }> {
+  return sendJson<{ accounts: BrowserAccountEnvironment[] }>('/browser/accounts', 'GET');
+}
+
+/** Create a `pending_login` placeholder the operator later completes via interactive login. */
+export function createPendingBrowserAccount(
+  request: CreatePendingBrowserAccountParams,
+): Promise<{ account: BrowserAccountEnvironment }> {
+  return sendJson<{ account: BrowserAccountEnvironment }>('/browser/accounts', 'POST', request);
+}
+
+/** Edit alias / description / domain bindings. `profileKey` is immutable. */
+export function updateBrowserAccountMetadata(
+  profileKey: string,
+  request: UpdateBrowserAccountMetadataParams,
+): Promise<{ account: BrowserAccountEnvironment }> {
+  return sendJson<{ account: BrowserAccountEnvironment }>(
+    `/browser/accounts/${encodeURIComponent(profileKey)}`,
+    'PATCH',
+    request,
+  );
+}
+
+/** Actively probe whether the stored login state still works (read-only navigation). */
+export function verifyBrowserAccount(
+  profileKey: string,
+): Promise<BrowserAccountVerifyResult> {
+  return sendJson<BrowserAccountVerifyResult>(
+    `/browser/accounts/${encodeURIComponent(profileKey)}/verify`,
+    'POST',
+    {},
+  );
+}
+
+/** Issue an interactive Live View / login-wall takeover ticket for a re-login. */
+export function requestBrowserAccountLogin(
+  profileKey: string,
+): Promise<BrowserLiveViewTicket> {
+  return sendJson<BrowserLiveViewTicket>(
+    `/browser/accounts/${encodeURIComponent(profileKey)}/login`,
+    'POST',
+    {},
+  );
+}
+
+/**
+ * Clear an account's saved login state without deleting the account row.
+ *
+ * The server erases the underlying encrypted login blob and marks the account expired, so the
+ * metadata (alias / note / domain bindings) survives and the next use requires a fresh login.
+ */
+export function revokeBrowserAccount(
+  profileKey: string,
+): Promise<{ ok: boolean; account?: BrowserAccountEnvironment }> {
+  return sendJson<{ ok: boolean; account?: BrowserAccountEnvironment }>(
+    `/browser/accounts/${encodeURIComponent(profileKey)}/revoke`,
+    'POST',
+    {},
+  );
+}
+
+/** Delete the account environment and, immediately, its underlying encrypted login state. */
+export function deleteBrowserAccount(profileKey: string): Promise<void> {
+  return send(`/browser/accounts/${encodeURIComponent(profileKey)}`, 'DELETE');
 }

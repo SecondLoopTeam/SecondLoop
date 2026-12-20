@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 设置中心 · 环境变量</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary-container": "#7cf994",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-low": "#f2f3ff",
+            "surface": "#faf8ff",
+            "inverse-on-surface": "#eef0ff",
+            "surface-container-high": "#e2e7ff",
+            "on-surface-variant": "#434655",
+            "on-surface": "#131b2e",
+            "on-tertiary-container": "#ffede1",
+            "on-primary-container": "#eeefff",
+            "surface-container-lowest": "#ffffff",
+            "on-tertiary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "error-container": "#ffdad6",
+            "on-secondary-fixed": "#002109",
+            "error": "#ba1a1a",
+            "outline-variant": "#c3c6d7",
+            "on-secondary": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary": "#824500",
+            "surface-bright": "#faf8ff",
+            "surface-variant": "#dae2fd",
+            "outline": "#737686",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary-fixed-variant": "#005320",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-background": "#131b2e",
+            "primary": "#004ac6",
+            "secondary": "#006e2d",
+            "on-error-container": "#93000a",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-highest": "#dae2fd",
+            "surface-container": "#eaedff",
+            "surface-dim": "#d2d9f4",
+            "tertiary-container": "#a65900",
+            "inverse-surface": "#283044",
+            "on-primary": "#ffffff",
+            "on-primary-fixed": "#00174b",
+            "on-error": "#ffffff",
+            "secondary-fixed-dim": "#62df7d",
+            "primary-container": "#2563eb",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-tint": "#0053db",
+            "tertiary-fixed": "#ffdcc3",
+            "background": "#faf8ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "headline-md": [
+              "Inter"
+            ],
+            "label-md": [
+              "Inter"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "mono-md": [
+              "JetBrains Mono"
+            ],
+            "body-sm": [
+              "Inter"
+            ],
+            "headline-lg": [
+              "Inter"
+            ],
+            "label-sm": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Inter"
+            ],
+            "mono-sm": [
+              "JetBrains Mono"
+            ],
+            "title-md": [
+              "Inter"
+            ]
+          },
+          "fontSize": {
+            "headline-md": [
+              "18px",
+              {
+                "lineHeight": "26px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.01em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "mono-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg": [
+              "24px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "500"
+              }
+            ],
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "22px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "mono-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "title-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "-0.005em",
+                "fontWeight": "600"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #c3c6d7;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #737686;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased h-screen flex flex-col overflow-hidden select-none">
+<!-- 1. 顶部轻量页头 (48px) -->
+<header class="h-12 shrink-0 bg-surface-container-lowest border-b border-outline-variant/60 px-4 flex items-center justify-between z-30">
+<div class="flex items-center gap-3">
+<button class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<div class="h-4 w-px bg-outline-variant/70"></div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface font-semibold">设置中心</h1>
+</div>
+<div class="flex items-center gap-2 text-body-sm font-body-sm text-on-surface-variant">
+<span>按</span>
+<kbd class="inline-flex items-center justify-center px-1.5 h-5 rounded-lg bg-surface-container-low border border-outline-variant font-mono-sm text-mono-sm text-on-surface">Esc</kbd>
+<span>返回工作台，画布状态自动保留</span>
+</div>
+</header>
+<!-- 2. 主体三栏布局 -->
+<div class="flex-1 flex min-h-0 overflow-hidden">
+<!-- 左侧固定分组导航 (220px) -->
+<aside class="w-[220px] shrink-0 bg-surface-container-lowest border-r border-outline-variant/60 p-3 flex flex-col gap-1">
+<div class="px-2.5 py-1.5 text-label-sm font-label-sm text-on-surface-variant">工作台配置</div>
+<nav aria-label="设置分组" class="flex flex-col gap-1">
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg bg-surface-container-low text-primary-container font-label-md text-label-md font-semibold relative" href="#env">
+<span class="absolute left-0 top-1.5 bottom-1.5 w-0.5 bg-primary-container rounded-r"></span>
+<span class="material-symbols-outlined text-[18px]">data_object</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-md text-label-md transition-colors" href="#accounts">
+<span class="material-symbols-outlined text-[18px]">language</span>
+<span>网站账号环境</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-md text-label-md transition-colors" href="#models">
+<span class="material-symbols-outlined text-[18px]">tune</span>
+<span>模型与外观</span>
+</a>
+</nav>
+</aside>
+<!-- 中间主内容区 -->
+<main class="flex-1 bg-surface p-6 overflow-y-auto min-w-0">
+<div class="max-w-5xl mx-auto flex flex-col gap-4">
+<!-- 顶部轻量可收起提示条 -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3" id="info-banner">
+<div class="flex items-center gap-2.5 text-body-sm font-body-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-[18px] text-primary-container shrink-0">info</span>
+<span>
+              全局环境变量对全部工作流生效，优先级为：<strong class="font-semibold text-on-surface">步骤单独指定 &gt; 工作流共享参数 &gt; 全局环境变量</strong>。
+            </span>
+</div>
+<button aria-label="收起提示" class="p-1 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors shrink-0" onclick="document.getElementById('info-banner').classList.add('hidden')" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<!-- 工具栏（单行对齐） -->
+<div class="flex flex-wrap items-center justify-between gap-3">
+<!-- 左侧：搜索框 + 类型筛选胶囊组 -->
+<div class="flex items-center gap-2.5 flex-wrap">
+<div class="relative w-64">
+<span class="material-symbols-outlined text-[16px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-on-surface-variant">search</span>
+<input class="w-full h-8 pl-8 pr-3 rounded-lg bg-surface-container-lowest border border-outline-variant text-body-sm font-body-sm text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 transition-all placeholder:text-on-surface-variant" id="env-search" placeholder="按变量名或用途搜索…" type="text"/>
+</div>
+<div aria-label="类型筛选" class="inline-flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5 gap-0.5" role="group">
+<button class="filter-pill px-2.5 h-6 rounded-lg text-label-md font-label-md bg-surface-container-low text-primary-container font-semibold transition-colors" data-filter="all" type="button">全部</button>
+<button class="filter-pill px-2.5 h-6 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-filter="normal" type="button">普通</button>
+<button class="filter-pill px-2.5 h-6 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-filter="sensitive" type="button">敏感</button>
+<button class="filter-pill px-2.5 h-6 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-filter="pending" type="button">待填写</button>
+</div>
+</div>
+<!-- 右侧：变更历史（激活） + 新增环境变量 -->
+<div class="flex items-center gap-2">
+<button class="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg bg-surface-container-low border border-primary-container/40 text-primary-container font-label-md text-label-md font-semibold transition-all active:scale-95" id="toggle-history-btn" type="button">
+<span class="material-symbols-outlined text-[16px]">history</span>
+<span>变更历史</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-3 h-8 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md transition-all active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">add</span>
+<span>新增环境变量</span>
+</button>
+</div>
+</div>
+<!-- 高密度环境变量列表 -->
+<div class="flex flex-col gap-2" id="env-list">
+<!-- 1. FEISHU_GROUP_NAME -->
+<div class="env-row bg-surface-container-lowest border border-outline-variant/60 hover:border-outline-variant rounded-lg px-4 py-3 flex items-center justify-between gap-4 transition-colors" data-search="FEISHU_GROUP_NAME 飞书通知默认目标群" data-type="normal">
+<div class="flex-1 min-w-0 flex flex-col gap-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">FEISHU_GROUP_NAME</span>
+<span class="inline-flex items-center px-1.5 h-5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">普通</span>
+<span class="text-outline-variant">·</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">飞书通知默认目标群</span>
+</div>
+<div class="flex items-center gap-3 flex-wrap">
+<div class="inline-flex items-center gap-1.5 px-2 h-6 rounded-lg bg-surface border border-outline-variant/50 text-body-sm font-body-sm text-on-surface">
+<span class="text-label-sm font-label-sm text-on-surface-variant">值</span>
+<span>运营周报同步群</span>
+</div>
+<span class="text-body-sm font-body-sm text-on-surface-variant">3 个工作流使用 · 用户更新于 昨天</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">历史</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+<!-- 2. FEISHU_WEBHOOK_SECRET -->
+<div class="env-row bg-surface-container-lowest border border-outline-variant/60 hover:border-outline-variant rounded-lg px-4 py-3 flex items-center justify-between gap-4 transition-colors" data-search="FEISHU_WEBHOOK_SECRET 飞书机器人签名密钥" data-type="sensitive">
+<div class="flex-1 min-w-0 flex flex-col gap-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">FEISHU_WEBHOOK_SECRET</span>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-surface-container text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[12px]">lock</span>
+<span>敏感</span>
+</span>
+<span class="text-outline-variant">·</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">飞书机器人签名密钥</span>
+</div>
+<div class="flex items-center gap-3 flex-wrap">
+<div class="inline-flex items-center gap-1.5 px-2 h-6 rounded-lg bg-surface border border-outline-variant/50 text-mono-sm font-mono-sm text-on-surface">
+<span class="text-label-sm font-label-sm text-on-surface-variant">值</span>
+<span data-masked="true" id="secret-val">••••••••••••</span>
+<button aria-label="临时显示密钥" class="ml-1 text-on-surface-variant hover:text-on-surface flex items-center" id="toggle-secret-btn" type="button">
+<span class="material-symbols-outlined text-[15px]" id="secret-eye-icon">visibility</span>
+</button>
+</div>
+<span class="text-body-sm font-body-sm text-on-surface-variant">2 个工作流使用 · 已加密保存</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">历史</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+<!-- 3. LAST_SYNC_CURSOR -->
+<div class="env-row bg-surface-container-lowest border border-outline-variant/60 hover:border-outline-variant rounded-lg px-4 py-3 flex items-center justify-between gap-4 transition-colors" data-search="LAST_SYNC_CURSOR 定时采集增量同步游标" data-type="normal">
+<div class="flex-1 min-w-0 flex flex-col gap-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">LAST_SYNC_CURSOR</span>
+<span class="inline-flex items-center px-1.5 h-5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">普通</span>
+<span class="text-outline-variant">·</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">定时采集增量同步游标</span>
+</div>
+<div class="flex items-center gap-3 flex-wrap">
+<div class="inline-flex items-center gap-1.5 px-2 h-6 rounded-lg bg-surface border border-outline-variant/50 font-mono-sm text-mono-sm text-on-surface">
+<span class="text-label-sm font-label-sm font-sans text-on-surface-variant">值</span>
+<span>2026-12-20T18:30:00Z</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-primary-fixed/60 text-primary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>Agent 自动更新 · 2 分钟前</span>
+</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">历史</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+<!-- 4. XHS_API_TOKEN (待填写) -->
+<div class="env-row bg-surface-container-lowest border border-outline-variant/60 hover:border-outline-variant rounded-lg px-4 py-3 flex items-center justify-between gap-4 transition-colors" data-search="XHS_API_TOKEN 小红书数据回传凭证" data-type="pending">
+<div class="flex-1 min-w-0 flex flex-col gap-1.5">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">XHS_API_TOKEN</span>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-surface-container text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[12px]">lock</span>
+<span>敏感</span>
+</span>
+<span class="text-outline-variant">·</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">小红书数据回传凭证（建流 Agent 自动生成）</span>
+</div>
+<div class="flex items-center gap-3 flex-wrap">
+<div class="inline-flex items-center gap-2 px-2 h-6 rounded-lg bg-tertiary-fixed/50 border border-tertiary-fixed-dim text-on-tertiary-fixed-variant font-label-sm text-label-sm">
+<span>待填写</span>
+<button class="underline font-semibold hover:text-tertiary transition-colors" type="button">立即补填</button>
+</div>
+<span class="text-body-sm font-body-sm text-on-surface-variant">1 个工作流等待补齐</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-primary-container hover:bg-surface-container-low font-semibold transition-colors" type="button">补填</button>
+<button class="px-2.5 h-7 rounded-lg text-label-md font-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- 3. 右侧滑出抽屉（当前打开状态，390px） -->
+<aside class="w-[390px] shrink-0 bg-surface-container-lowest border-l border-outline-variant/60 flex flex-col" id="history-drawer">
+<!-- 抽屉头部 -->
+<div class="h-12 px-4 border-b border-outline-variant/60 flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-primary-container">history</span>
+<h2 class="font-title-md text-title-md text-on-surface">变更历史与一键回退</h2>
+</div>
+<button aria-label="关闭抽屉" class="p-1 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" id="close-drawer-btn" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 最近 3 条变更记录 -->
+<div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
+<!-- 记录 1 -->
+<div class="border border-outline-variant/60 rounded-lg p-3 flex flex-col gap-2.5 bg-surface-container-lowest">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface truncate">LAST_SYNC_CURSOR</span>
+<span class="text-label-sm font-label-sm shrink-0 text-on-surface-variant">2 分钟前</span>
+</div>
+<div>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-primary-fixed/60 text-primary font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[12px]">smart_toy</span>
+<span>Agent · 每日抖音采集</span>
+</span>
+</div>
+<div class="bg-surface rounded-lg p-2 border border-outline-variant/40 flex flex-col gap-1 font-mono-sm text-mono-sm">
+<div class="flex items-center gap-1.5 text-on-surface-variant">
+<span class="w-6 shrink-0 text-on-surface-variant">旧值</span>
+<span class="line-through truncate">2026-12-19T18:30:00Z</span>
+</div>
+<div class="flex items-center gap-1.5 text-on-surface">
+<span class="text-primary-container w-6 shrink-0 font-sans font-medium">新值</span>
+<span class="truncate">2026-12-20T18:30:00Z</span>
+</div>
+</div>
+<div class="flex justify-end">
+<button class="inline-flex items-center gap-1 px-2.5 h-7 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low text-label-md font-label-md text-on-surface transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-[14px]">undo</span>
+<span>一键回退</span>
+</button>
+</div>
+</div>
+<!-- 记录 2 -->
+<div class="border border-outline-variant/60 rounded-lg p-3 flex flex-col gap-2.5 bg-surface-container-lowest">
+<div class="flex items-center justify-between gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface truncate">FEISHU_GROUP_NAME</span>
+<span class="text-label-sm font-label-sm shrink-0 text-on-surface-variant">昨天 14:20</span>
+</div>
+<div>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[12px]">person</span>
+<span>用户</span>
+</span>
+</div>
+<div class="bg-surface rounded-lg p-2 border border-outline-variant/40 flex flex-col gap-1 font-body-sm text-body-sm">
+<div class="flex items-center gap-1.5 text-on-surface-variant">
+<span class="w-6 shrink-0 text-on-surface-variant">旧值</span>
+<span class="line-through truncate">测试群</span>
+</div>
+<div class="flex items-center gap-1.5 text-on-surface">
+<span class="text-primary-container w-6 shrink-0 font-medium">新值</span>
+<span class="truncate">运营周报同步群</span>
+</div>
+</div>
+<div class="flex justify-end">
+<button class="inline-flex items-center gap-1 px-2.5 h-7 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low text-label-md font-label-md text-on-surface transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-[14px]">undo</span>
+<span>一键回退</span>
+</button>
+</div>
+</div>
+<!-- 记录 3 (敏感变量) -->
+<div class="border border-outline-variant/60 rounded-lg p-3 flex flex-col gap-2.5 bg-surface-container-lowest">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[14px] text-on-surface-variant shrink-0">lock</span>
+<span class="font-mono-md text-mono-md font-semibold text-on-surface truncate">FEISHU_WEBHOOK_SECRET</span>
+</div>
+<span class="text-label-sm font-label-sm shrink-0 text-on-surface-variant">3 天前</span>
+</div>
+<div>
+<span class="inline-flex items-center gap-1 px-1.5 h-5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[12px]">person</span>
+<span>用户</span>
+</span>
+</div>
+<div class="bg-surface rounded-lg p-2.5 border border-outline-variant/40 text-body-sm font-body-sm text-on-surface-variant">已更新加密值（敏感变量不记录历史明文，不支持回退明文）</div>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    // 筛选与搜索交互
+    const searchInput = document.getElementById('env-search');
+    const filterPills = document.querySelectorAll('.filter-pill');
+    const envRows = document.querySelectorAll('.env-row');
+    let currentFilter = 'all';
+
+    function applyFilters() {
+      const q = searchInput.value.trim().toLowerCase();
+      envRows.forEach(row => {
+        const type = row.getAttribute('data-type');
+        const text = row.getAttribute('data-search').toLowerCase();
+        const matchType = currentFilter === 'all' || type === currentFilter;
+        const matchSearch = !q || text.includes(q);
+        row.classList.toggle('hidden', !(matchType && matchSearch));
+      });
+    }
+
+    searchInput.addEventListener('input', applyFilters);
+
+    filterPills.forEach(pill => {
+      pill.addEventListener('click', () => {
+        currentFilter = pill.getAttribute('data-filter');
+        filterPills.forEach(p => {
+          p.classList.remove('bg-surface-container-low', 'text-primary-container', 'font-semibold');
+          p.classList.add('text-on-surface-variant');
+        });
+        pill.classList.add('bg-surface-container-low', 'text-primary-container', 'font-semibold');
+        pill.classList.remove('text-on-surface-variant');
+        applyFilters();
+      });
+    });
+
+    // 敏感变量临时显隐
+    const toggleSecretBtn = document.getElementById('toggle-secret-btn');
+    const secretVal = document.getElementById('secret-val');
+    const secretEyeIcon = document.getElementById('secret-eye-icon');
+
+    toggleSecretBtn.addEventListener('click', () => {
+      const isMasked = secretVal.getAttribute('data-masked') === 'true';
+      if (isMasked) {
+        secretVal.textContent = 'sec_9f8a7b6c5d4e';
+        secretVal.setAttribute('data-masked', 'false');
+        secretEyeIcon.textContent = 'visibility_off';
+      } else {
+        secretVal.textContent = '••••••••••••';
+        secretVal.setAttribute('data-masked', 'true');
+        secretEyeIcon.textContent = 'visibility';
+      }
+    });
+
+    // 右侧抽屉开关
+    const historyDrawer = document.getElementById('history-drawer');
+    const toggleHistoryBtn = document.getElementById('toggle-history-btn');
+    const closeDrawerBtn = document.getElementById('close-drawer-btn');
+
+    function setDrawerOpen(open) {
+      historyDrawer.classList.toggle('hidden', !open);
+      if (open) {
+        toggleHistoryBtn.classList.add('bg-surface-container-low', 'border-primary-container/40', 'text-primary-container', 'font-semibold');
+        toggleHistoryBtn.classList.remove('bg-surface-container-lowest', 'border-outline-variant', 'text-on-surface');
+      } else {
+        toggleHistoryBtn.classList.remove('bg-surface-container-low', 'border-primary-container/40', 'text-primary-container', 'font-semibold');
+        toggleHistoryBtn.classList.add('bg-surface-container-lowest', 'border-outline-variant', 'text-on-surface');
+      }
+    }
+
+    toggleHistoryBtn.addEventListener('click', () => {
+      const isHidden = historyDrawer.classList.contains('hidden');
+      setDrawerOpen(isHidden);
+    });
+
+    closeDrawerBtn.addEventListener('click', () => setDrawerOpen(false));
+  </script>
+</body></html>

@@ -375,3 +375,47 @@ describe('abortAndReadUsage', () => {
     }
   });
 });
+
+describe('abortAndReadUsage — secret file cleanup (P0-3)', () => {
+  it('removes input/secrets on the abort path instead of leaving plaintext on disk', async () => {
+    const workdirRoot = await mkdtemp(join(tmpdir(), 'secondloop-abort-secret-'));
+    const { docker, state } = abortDocker('');
+    const owner = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 128, cpus: 0.5, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'fixture/model',
+      pollIntervalMs: 60_000,
+    });
+    try {
+      const params = makeDispatchSkillJobParams({
+        runId: `run-abort-secret-${Date.now().toString(36)}`,
+        nodeId: 'node-abort-secret',
+        attempt: 1,
+        skillUri: 'skill://nonexistent-skill-for-abort-test',
+        callbackUrl: 'http://127.0.0.1:9/callback',
+        callbackSecret: CALLBACK_SECRET,
+        budget: { maxTokens: 1 },
+      });
+      (params as unknown as { secretParams?: Record<string, string> }).secretParams = {
+        apiKey: 'plaintext-secret-value',
+      };
+      const { jobId } = await owner.dispatchSkillJob(params);
+      const workspaceDir = state.specs[0]?.workspaceDir ?? '';
+      const secretsDir = join(workspaceDir, 'input', 'secrets');
+      // The controlled secret file exists before the abort.
+      await expect(stat(secretsDir)).resolves.toBeTruthy();
+
+      await owner.abortAndReadUsage(jobId);
+
+      // ...and is gone afterwards, even though the workspace itself is kept for diagnosis.
+      await expect(stat(secretsDir)).rejects.toThrow();
+      await expect(stat(workspaceDir)).resolves.toBeTruthy();
+    } finally {
+      await owner.cleanup().catch(() => {});
+      await rm(workdirRoot, { recursive: true, force: true });
+    }
+  });
+});

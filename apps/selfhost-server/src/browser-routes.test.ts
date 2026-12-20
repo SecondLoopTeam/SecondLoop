@@ -204,9 +204,9 @@ function harness(options: {
   };
 
   const deps = {
-    config: { workspaceId: WORKSPACE, signingSecret: 'secret' },
+    config: { workspaceId: WORKSPACE, actorId: 'actor-1', signingSecret: 'secret' },
     db,
-    auth: { verifyRequest: async () => ({ actorId: 'actor-1', workspaceId: WORKSPACE }) },
+    auth: { verifyRequest: async () => ({ actorId: 'actor-1', workspaceId: WORKSPACE, role: 'owner' }) },
     eventBus: {
       replayAfterSeq: async () => options.events ?? [],
       publish: async (_runId: string, event: CanvasStreamEvent) => {
@@ -1358,10 +1358,10 @@ describe('local-access-grants API', () => {
     );
 
     const auth = state.deps.auth as unknown as {
-      verifyRequest: () => Promise<{ actorId: string; workspaceId: string }>;
+      verifyRequest: () => Promise<{ actorId: string; workspaceId: string; role?: string }>;
     };
     const original = auth.verifyRequest;
-    auth.verifyRequest = async () => ({ actorId: 'actor-2', workspaceId: 'ws-2' });
+    auth.verifyRequest = async () => ({ actorId: 'actor-2', workspaceId: 'ws-2', role: 'owner' });
 
     const otherListed = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
     expect(((await otherListed.json()) as { grants: unknown[] }).grants).toEqual([]);
@@ -1387,6 +1387,96 @@ describe('local-access-grants API', () => {
     const routes = createBrowserRoutes(state.deps);
     const response = await routes.api.request(new Request('http://127.0.0.1/local-access-grants'));
     expect(response.status).toBe(401);
+  });
+});
+
+describe('browser route human + tenant gates (R2-P1-1)', () => {
+  function asRole(state: RouteHarness, identity: { actorId?: string; workspaceId?: string; role: string }): void {
+    const auth = state.deps.auth as unknown as {
+      verifyRequest: () => Promise<{ actorId: string; workspaceId: string; role: string }>;
+    };
+    auth.verifyRequest = async () => ({
+      actorId: identity.actorId ?? 'actor-1',
+      workspaceId: identity.workspaceId ?? WORKSPACE,
+      role: identity.role,
+    });
+  }
+  function stubAccount(state: RouteHarness): void {
+    (state.deps as unknown as Record<string, unknown>).browserAccount = {
+      updateMetadata: async () => ({}),
+      verify: async () => ({}),
+      requestLogin: async () => ({
+        ticket: { sessionId: 's', embedUrl: '/e', expiresAt: '', interactive: true },
+      }),
+    };
+  }
+
+  it('rejects an agent POST /profiles, whose upsert could overwrite an existing account', async () => {
+    const state = harness({});
+    asRole(state, { role: 'agent' });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/profiles', 'POST', {
+        profileKey: 'github',
+        displayName: 'GitHub',
+        startUrl: 'https://github.com/login',
+        allowedDomains: ['github.com'],
+      }),
+    );
+    expect(response.status).toBe(403);
+    expect(state.upsertedProfiles).toHaveLength(0);
+  });
+
+  it('rejects an agent POST/DELETE of local-access-grants', async () => {
+    const state = harness({});
+    asRole(state, { role: 'agent' });
+    const routes = createBrowserRoutes(state.deps);
+    const created = await routes.api.request(
+      jsonRequest('/local-access-grants', 'POST', { origin: 'http://localhost:8080' }),
+    );
+    expect(created.status).toBe(403);
+    const deleted = await routes.api.request(
+      jsonRequest('/local-access-grants', 'DELETE', { origin: 'http://localhost:8080' }),
+    );
+    expect(deleted.status).toBe(403);
+  });
+
+  it('rejects PATCH/verify/login from another workspace', async () => {
+    const state = harness({});
+    stubAccount(state);
+    asRole(state, { role: 'owner', workspaceId: 'ws-2' });
+    const routes = createBrowserRoutes(state.deps);
+    const patch = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ alias: 'x' }),
+      }),
+    );
+    expect(patch.status).toBe(403);
+    const verify = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github/verify', { method: 'POST', body: '{}' }),
+    );
+    expect(verify.status).toBe(403);
+    const login = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github/login', { method: 'POST', body: '{}' }),
+    );
+    expect(login.status).toBe(403);
+  });
+
+  it('rejects PATCH/verify/login from another actor', async () => {
+    const state = harness({});
+    stubAccount(state);
+    asRole(state, { role: 'owner', actorId: 'actor-2' });
+    const routes = createBrowserRoutes(state.deps);
+    const patch = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ alias: 'x' }),
+      }),
+    );
+    expect(patch.status).toBe(403);
   });
 });
 
@@ -2014,5 +2104,26 @@ describe('gateway onCheckpointResolved bridge (deps)', () => {
     const publisher = createCheckpointResolutionPublisher(bus as never);
     await publisher.publish(undefined, 'sensitive_action', 'cancel');
     expect(bus.published).toHaveLength(0);
+  });
+});
+
+describe('profile mutations — agent is refused (P1-1)', () => {
+  it('rejects an agent on delete / revoke / put / complete-login', async () => {
+    const state = harness({});
+    (state.deps.auth as unknown as { verifyRequest: () => Promise<unknown> }).verifyRequest =
+      async () => ({ actorId: 'agent-1', workspaceId: WORKSPACE, role: 'agent' });
+    const routes = createBrowserRoutes(state.deps);
+    const del = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/abc', { method: 'DELETE' }),
+    );
+    expect(del.status).toBe(403);
+    const revoke = await routes.api.request(jsonRequest('/profiles/abc/revoke', 'POST', {}));
+    expect(revoke.status).toBe(403);
+    const put = await routes.api.request(jsonRequest('/profiles/abc', 'PUT', {}));
+    expect(put.status).toBe(403);
+    const complete = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(complete.status).toBe(403);
   });
 });

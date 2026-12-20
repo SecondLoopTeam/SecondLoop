@@ -14,6 +14,10 @@ import type {
 import type { SkillProcessSummary } from '../contracts/skill-evolution.js';
 import type { BrowserProfileStorePort, BrowserProviderPort } from './browser.js';
 import type { BuildEventPort, BuildJobPort } from './build-job.js';
+import type { EnvironmentStorePort } from './environment.js';
+import type { BrowserAccountEnvironmentPort } from './browser-account.js';
+import type { CredentialPort } from './credentials.js';
+import type { AccessAuditPort } from './audit.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -329,8 +333,22 @@ export interface PlatformAdapters {
   /** Optional build-job persistence/event ports (Issue #35); absent until implemented. */
   buildJobs?: BuildJobPort;
   buildEvents?: BuildEventPort;
+  /**
+   * Issue #47 environment-management ports (selfhost adapter landed in WP1).
+   *
+   * All optional so existing construction sites keep compiling; a deployment opts in as each
+   * adapter is wired. The frozen contracts live in the corresponding port modules.
+   */
+  environment?: EnvironmentStorePort;
+  browserAccount?: BrowserAccountEnvironmentPort;
+  credentials?: CredentialPort;
+  audit?: AccessAuditPort;
 }
 
 export * from './browser.js';
 export * from './secret-vault.js';
 export * from './build-job.js';
+export * from './environment.js';
+export * from './browser-account.js';
+export * from './credentials.js';
+export * from './audit.js';

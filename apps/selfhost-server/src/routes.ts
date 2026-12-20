@@ -27,6 +27,7 @@ import type {
   CanvasStreamEvent,
   MediaKind,
   GraphIR,
+  GraphMutation,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   ListRunsResponse,
@@ -57,6 +58,7 @@ import {
   mergeSourceInput,
   normalizeBlackboard,
   pickArtifactRow,
+  registrableDomain,
   relayInputHash,
   sourceInputAttachments,
 } from '@secondloop/core';
@@ -69,12 +71,20 @@ import {
   agentMutate,
   artifactPreview,
   loadDraft,
+  loadEnvironmentAndAccountSummaries,
   mutateDraft,
   registerSkillEvolutionRoutes,
   undoDraft,
   validateBlackboardForStore,
 } from './workbench-routes.js';
+import {
+  findForbiddenAgentPayload,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
+  validateStepConfigForAgent,
+} from './graph-mutation-contract.js';
 import { registerSecretRoutes } from './secret-routes.js';
+import { registerEnvironmentRoutes } from './environment-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
@@ -283,6 +293,25 @@ function parseAgentEvent(raw: unknown): ParsedAgentEvent | null {
  * other instead of surfacing as a blank panel at runtime.
  */
 
+/**
+ * Order-insensitive deep equality for step configs, used by `PUT /workbench` to tell whether a
+ * browser step's config was actually changed by this save (R2-P1-2). A layout flush resends
+ * the same config object; key order must not make it look modified.
+ */
+function configsEqual(a: unknown, b: unknown): boolean {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical);
+    if (value !== null && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(record).sort()) out[key] = canonical(record[key]);
+      return out;
+    }
+    return value;
+  };
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+}
+
 export function createApiRoutes(deps: Dependencies): Hono {
   const api = new Hono();
 
@@ -461,6 +490,85 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // another's key.
     const graphId = body.graphId ?? body.graph.graphId;
 
+    // R2-P1-1: the draft is bound to this deployment's single workspace.
+    if (guard.identity.workspaceId !== deps.config.workspaceId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+
+    // Loaded once here because both the version bump and the 3A "did this PUT change the
+    // step's config?" check below need the previously stored draft.
+    const existing = await deps.workbench.load(deps.config.workspaceId, graphId).catch(() => null);
+
+    // P1-1: a whole-draft PUT must enforce the same hard payload + step-config + 3A gates as
+    // `/workbench/mutations`, or it becomes a bypass that can write `encrypted_state_blob` /
+    // `process.env` into a node config or leave a browser step unbound on a multi-account site.
+    if (body.graph !== null && typeof body.graph === 'object' && Array.isArray(body.graph.nodes)) {
+      const forbidden = findForbiddenAgentPayload(body.graph, { actionIntent: false });
+      if (forbidden !== null) return c.json({ error: forbidden.reason }, 403);
+      const stepNodes = body.graph.nodes.filter((node) => node.nodeType === 'step');
+      for (const node of stepNodes) {
+        const configError = validateStepConfigForAgent((node as { config?: unknown }).config);
+        if (configError !== null) return c.json({ error: configError }, 400);
+      }
+      const stepMutations = stepNodes.map((node) => ({
+        kind: 'updateStep' as const,
+        nodeId: node.id,
+        patch: { config: (node as { config?: unknown }).config ?? {} },
+      })) as unknown as GraphMutation[];
+      const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
+      const envKindError = validateEnvBindingKinds(stepMutations, environment);
+      if (envKindError !== null) return c.json({ error: envKindError }, 400);
+      if (accounts !== undefined && accounts.length > 0) {
+        // R2-P1-2: only gate the browser steps whose `config` this PUT newly added or changed.
+        // The 3A selection rule protects the *draft*, so a layout flush (`pushUndo:false`) or an
+        // edit elsewhere must not be blocked by a pre-existing unbound step. Those are caught by
+        // Preflight and the runtime gateway instead.
+        const storedStepConfigs = new Map<string, unknown>();
+        if (existing !== null && existing.graph !== null && typeof existing.graph === 'object') {
+          const storedNodes = (existing.graph as { nodes?: unknown }).nodes;
+          if (Array.isArray(storedNodes)) {
+            for (const node of storedNodes) {
+              if (
+                node !== null &&
+                typeof node === 'object' &&
+                (node as { nodeType?: unknown }).nodeType === 'step'
+              ) {
+                const id = (node as { id?: unknown }).id;
+                if (typeof id === 'string') {
+                  storedStepConfigs.set(id, (node as { config?: unknown }).config);
+                }
+              }
+            }
+          }
+        }
+        const touchedStepMutations = stepMutations.filter((mutation) => {
+          const nodeId = (mutation as { nodeId: string }).nodeId;
+          const nextConfig = (mutation as { patch: { config: unknown } }).patch.config;
+          if (!storedStepConfigs.has(nodeId)) return true;
+          return !configsEqual(nextConfig, storedStepConfigs.get(nodeId));
+        });
+        if (touchedStepMutations.length > 0) {
+          const skills = await listSkills(deps.config.skillsRoot);
+          const violations = validateProposalAccountBindings({
+            graph: body.graph,
+            mutations: touchedStepMutations,
+            accounts,
+            skills,
+          });
+          if (violations.length > 0) {
+            return c.json(
+              {
+                error: `浏览器步骤需要先指定要使用的网站账号：${violations
+                  .map((violation) => violation.error)
+                  .join('；')}`,
+              },
+              400,
+            );
+          }
+        }
+      }
+    }
+
     // Validate and normalise the client's snapshot before it touches the draft (Issue #33):
     // an illegal shape is a 400 and is never stored; a valid one becomes the canonical V2
     // snapshot (a v1 `{entries, assetUris}` body is upgraded on the way in). This is the save
@@ -476,7 +584,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // `contentSha256`/`uploaded` — so a changed secret or swapped asset invalidates exactly the
     // steps the hash rules select. The version never enters the hash, so an unchanged payload
     // keeps its contentHash even as the version advances.
-    const existing = await deps.workbench.load(deps.config.workspaceId, graphId).catch(() => null);
     const storedVersion = existing === null ? 0 : normalizeBlackboard(existing.blackboard).version;
     const blackboard = {
       ...normalizedBlackboard,
@@ -525,10 +632,40 @@ export function createApiRoutes(deps: Dependencies): Hono {
   api.post('/runs', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    // Tenant isolation (P1-2): a token from another workspace must not start a run here.
+    const runIdentity = guard.identity as NonNullable<typeof guard.identity>;
+    if (runIdentity.workspaceId !== deps.config.workspaceId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
 
     const body = (await c.req.json().catch(() => ({}))) as StartRunRequest;
 
     const draft = await loadDraft(deps, body.graphId);
+
+    // Validate this run's browser-account overrides before anything is frozen or triggered.
+    // A per-run pick must name a real account in this workspace whose login state is usable;
+    // rejecting here is a readable 400 the pre-run dialog can show, instead of a browser step
+    // that silently falls back to the implicit site session halfway through the run.
+    if (body.accountSelections !== undefined) {
+      if (
+        body.accountSelections === null ||
+        typeof body.accountSelections !== 'object' ||
+        Array.isArray(body.accountSelections)
+      ) {
+        return c.json({ error: 'accountSelections 必须是 { 步骤ID: 账号 } 形式的对象' }, 400);
+      }
+      const accountPort = deps.browserAccount;
+      if (accountPort !== undefined) {
+        const accounts = await accountPort.list();
+        const selectionError = validateAccountSelections(
+          draft.graph,
+          accounts,
+          body.accountSelections,
+          Date.now(),
+        );
+        if (selectionError !== null) return c.json({ error: selectionError }, 400);
+      }
+    }
 
     // The gate the canvas mirrors: a red connection blocks. Warnings are `suggest`-level
     // (Issue #33 2A) and never reach here — `canRun` only lists hard structural and
@@ -556,7 +693,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // value into the draft would churn its undo history and make every run overwrite the
     // last run's input. Only nodes that exist in the graph and are actually entries (no
     // producing step) accept a value, so a stray key is ignored rather than creating a node.
-    const graphSnapshot = applyEntryInputs(draft.graph, body.entryInputs);
+    const graphSnapshot = applyAccountSelections(
+      applyEntryInputs(draft.graph, body.entryInputs),
+      body.accountSelections,
+    );
 
     // Write the entry artifacts *before* the durable function starts.
     //
@@ -1626,6 +1766,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   registerWorkflowRoutes(api, deps);
   registerSettingsRoutes(api, deps);
   registerSecretRoutes(api, deps);
+  registerEnvironmentRoutes(api, deps);
   registerApprovalRoutes(api, deps);
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);
@@ -2474,6 +2615,133 @@ async function claimRunAborted(deps: Dependencies, runId: string): Promise<boole
   // Older test doubles return a bare promise from `.where`; treat the write as claimed.
   await (query as unknown as PromiseLike<unknown>);
   return true;
+}
+
+/**
+ * Validate this run's browser-account overrides before anything is frozen or triggered.
+ *
+ * Each per-run pick must name a real account in the current workspace whose login state is
+ * usable. Returning a readable Chinese reason (instead of letting the browser step silently
+ * fall back to the implicit site session) is what makes the 400 actionable for the operator.
+ */
+/** The registrable domains a browser step declares it targets (P1-3), mirroring preflight. */
+function stepTargetDomains(node: GraphIR['nodes'][number]): string[] {
+  if (node.nodeType !== 'step') return [];
+  const config = (node as { config?: Record<string, unknown> }).config ?? {};
+  const hosts: string[] = [];
+  for (const key of ['targetUrl', 'url'] as const) {
+    const raw = config[key];
+    if (typeof raw === 'string' && raw.trim() !== '') hosts.push(raw.trim());
+  }
+  for (const key of ['domainBindings', 'allowedDomains'] as const) {
+    const raw = config[key];
+    if (Array.isArray(raw)) for (const entry of raw) if (typeof entry === 'string') hosts.push(entry);
+  }
+  const out: string[] = [];
+  for (const host of hosts) {
+    const domain = registrableDomain(host);
+    if (domain !== null && !out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+/** Whether an account is bound to a registrable domain (P1-3). */
+function accountCoversDomain(
+  account: { profileKey: string; domainBindings?: readonly string[]; legacyAuto?: boolean },
+  domain: string,
+): boolean {
+  const hosts: string[] = [...(account.domainBindings ?? [])];
+  if (account.legacyAuto === true && account.profileKey.startsWith('auto.')) {
+    hosts.push(account.profileKey.slice('auto.'.length));
+  }
+  for (const host of hosts) {
+    const d = registrableDomain(host.trim());
+    if (d === domain) return true;
+  }
+  return false;
+}
+
+export function validateAccountSelections(
+  graph: GraphIR,
+  accounts: readonly {
+    profileKey: string;
+    alias: string;
+    status: 'active' | 'expired' | 'pending_login';
+    expiresAt?: string;
+    /** Bound site domains (P1-3 domain-coverage check). */
+    domainBindings?: readonly string[];
+    /** Legacy `auto.<domain>` rows carry their site in the profileKey. */
+    legacyAuto?: boolean;
+  }[],
+  selections: Record<string, unknown> | undefined,
+  now: number,
+): string | null {
+  if (selections === undefined) return null;
+  const byKey = new Map(accounts.map((account) => [account.profileKey, account]));
+  for (const [nodeId, rawKey] of Object.entries(selections)) {
+    if (typeof rawKey !== 'string' || rawKey.trim() === '') {
+      return `步骤 ${nodeId} 的网站账号选择无效`;
+    }
+    const profileKey = rawKey.trim();
+    const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+    if (node === undefined || node.nodeType !== 'step') {
+      return `步骤 ${nodeId} 不存在，无法为其指定网站账号`;
+    }
+    const account = byKey.get(profileKey);
+    if (account === undefined) {
+      return `为步骤「${node.label}」指定的网站账号 ${profileKey} 不存在或已被删除，请重新选择`;
+    }
+    if (account.status === 'pending_login') {
+      return `网站账号「${account.alias}」尚未登录，请先完成交互式登录后再运行`;
+    }
+    if (account.status !== 'active') {
+      return `网站账号「${account.alias}」登录态已过期，请重新登录后再运行`;
+    }
+    // P1-3: when the node declares a target site, the chosen account must belong to it, so a
+    // cross-site same-named account can never be handed to the wrong step.
+    const targetDomains = stepTargetDomains(node);
+    if (targetDomains.length > 0) {
+      const covers = targetDomains.some((domain) => accountCoversDomain(account, domain));
+      if (!covers) {
+        return `为步骤「${node.label}」选择的网站账号「${account.alias}」不属于该步骤的目标站点，请重新选择`;
+      }
+    }
+    if (account.expiresAt !== undefined && account.expiresAt !== '') {
+      const ms = Date.parse(account.expiresAt);
+      if (Number.isFinite(ms) && ms <= now) {
+        return `网站账号「${account.alias}」登录态已过期，请重新登录后再运行`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Fold this run's browser-account overrides into the graph snapshot.
+ *
+ * Returns a new graph; the draft is left untouched (the same contract as
+ * {@link applyEntryInputs}). The override lands on the step's `config.browserProfileKey`, which
+ * is exactly what the executor resolves, so it wins over the step's unbound / default binding
+ * for this run only. Keeping it in the frozen snapshot is also what preserves the choice when
+ * the same run is rerun or a node is retried.
+ */
+export function applyAccountSelections(
+  graph: GraphIR,
+  selections: Record<string, unknown> | undefined,
+): GraphIR {
+  if (selections === undefined) return graph;
+  const overrides = new Map<string, string>();
+  for (const [nodeId, rawKey] of Object.entries(selections)) {
+    if (typeof rawKey === 'string' && rawKey.trim() !== '') overrides.set(nodeId, rawKey.trim());
+  }
+  if (overrides.size === 0) return graph;
+  const nodes = graph.nodes.map((node) => {
+    if (node.nodeType !== 'step') return node;
+    const key = overrides.get(node.id);
+    if (key === undefined) return node;
+    return { ...node, config: { ...(node.config ?? {}), browserProfileKey: key } };
+  });
+  return { ...graph, nodes };
 }
 
 /**

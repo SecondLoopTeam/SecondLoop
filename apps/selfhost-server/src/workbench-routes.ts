@@ -49,8 +49,15 @@ import {
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
 import { listSkills } from './skills.js';
-import { proposeMutations } from './agent.js';
-import { validateSetBlackboardShape } from './graph-mutation-contract.js';
+import { proposeMutations, summarizeBrowserAccounts, summarizeEnvironmentVariables } from './agent.js';
+import {
+  findForbiddenAgentPayload,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
+  validateSetBlackboardShape,
+  validateStepConfigForAgent,
+} from './graph-mutation-contract.js';
+import type { BrowserAccountSummary, EnvironmentVariableSummary } from './agent.js';
 
 /**
  * The draft-editing half of the control plane.
@@ -127,6 +134,33 @@ export async function readBrowserProfiles(deps: Dependencies): Promise<BrowserPr
   } catch {
     return [];
   }
+}
+
+/**
+ * Redacted env-var / named-account metadata for the builder prompt (Issue #47 WP-INT).
+ *
+ * Shared by the drawer's one-shot mutate and the direct `/workbench/mutations` 3A gate so both
+ * see the same metadata. A missing port (hand-built test deps) leaves the field absent, which
+ * keeps `validateProposalAccountBindings` and the prompt builder on their legacy path.
+ */
+export async function loadEnvironmentAndAccountSummaries(deps: Dependencies): Promise<{
+  environment?: EnvironmentVariableSummary[];
+  accounts?: BrowserAccountSummary[];
+}> {
+  const environmentPort = deps.environment;
+  const accountPort = deps.browserAccount;
+  const [environment, accounts] = await Promise.all([
+    environmentPort === undefined
+      ? Promise.resolve<EnvironmentVariableSummary[] | undefined>(undefined)
+      : environmentPort.list().then((rows) => summarizeEnvironmentVariables(rows)),
+    accountPort === undefined
+      ? Promise.resolve<BrowserAccountSummary[] | undefined>(undefined)
+      : accountPort.list().then((rows) => summarizeBrowserAccounts(rows)),
+  ]);
+  return {
+    ...(environment === undefined ? {} : { environment }),
+    ...(accounts === undefined ? {} : { accounts }),
+  };
 }
 
 export async function loadDraft(
@@ -206,6 +240,23 @@ export async function mutateDraft(
   if (draft === null) throw new DraftMissing();
   if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
 
+  // P1-1: a client posting mutations straight to `/workbench/mutations` bypasses the agent
+  // proposal path, so enforce the same hard payload + step-config gates here.
+  const forbidden = findForbiddenAgentPayload(params.mutations, { actionIntent: false });
+  if (forbidden !== null) throw new Error(forbidden.reason);
+  for (const mutation of params.mutations) {
+    const config =
+      mutation.kind === 'addStep'
+        ? (mutation as { node?: { config?: unknown } }).node?.config
+        : mutation.kind === 'updateStep'
+          ? (mutation as { patch?: { config?: unknown } }).patch?.config
+          : undefined;
+    if (config !== undefined) {
+      const configError = validateStepConfigForAgent(config);
+      if (configError !== null) throw new Error(configError);
+    }
+  }
+
   const applied = applyMutations(draft.graph, params.mutations);
 
   // `setBlackboard` is the one mutation whose payload lives outside the graph, so
@@ -229,6 +280,36 @@ export async function mutateDraft(
   const run = canRun(applied.graph);
   const graphIssues = validateGraph(applied.graph);
   const issues = graphIssues.map((issue) => issue.message);
+
+  // 3A direct-submit gate (Issue #47 WP-INT): a client that posts mutations straight to
+  // `/workbench/mutations` bypasses the agent's own proposal check, so enforce the same
+  // "never leave a browser step unbound on a multi-account site" rule here. Only step-touching
+  // batches need the account metadata, so an edge/artifact-only edit skips the extra reads.
+  const touchesStep = params.mutations.some(
+    (mutation) => mutation.kind === 'addStep' || mutation.kind === 'updateStep',
+  );
+  if (touchesStep) {
+    const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
+    // P0-1 #3: a step binding may not relabel a real secret as plain.
+    const envKindError = validateEnvBindingKinds(params.mutations, environment);
+    if (envKindError !== null) throw new Error(envKindError);
+    if (accounts !== undefined && accounts.length > 0) {
+      const skills = await listSkills(deps.config.skillsRoot);
+      const violations = validateProposalAccountBindings({
+        graph: draft.graph,
+        mutations: params.mutations,
+        accounts,
+        skills,
+      });
+      if (violations.length > 0) {
+        throw new Error(
+          `浏览器步骤需要先指定要使用的网站账号：${violations
+            .map((violation) => violation.error)
+            .join('；')}。请在步骤详情中选择网站账号，或前往「设置中心 → 网站账号环境」完成选择后重试。`,
+        );
+      }
+    }
+  }
 
   if (params.dryRun === true) {
     return {
@@ -342,6 +423,7 @@ export async function agentMutate(
   if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
 
   const skills = await listSkills(deps.config.skillsRoot);
+  const { environment, accounts } = await loadEnvironmentAndAccountSummaries(deps);
   return await proposeMutations({
     llmGateway: deps.llmGateway,
     config: deps.config,
@@ -353,6 +435,8 @@ export async function agentMutate(
     // Without this the drawer's "bind the douyin test account" instruction ran against an
     // empty account context and the model could never pick a real profileKey.
     browserProfiles: await readBrowserProfiles(deps),
+    ...(environment === undefined ? {} : { environment }),
+    ...(accounts === undefined ? {} : { accounts }),
   });
 }
 

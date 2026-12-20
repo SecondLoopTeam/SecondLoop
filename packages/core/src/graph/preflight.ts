@@ -8,11 +8,13 @@ import { skillDeclaresBrowserTools } from '../contracts/browser.js';
 import type { GraphIR, StepNode } from '../contracts/graph.js';
 import type {
   PreflightAction,
+  PreflightBrowserAccount,
   PreflightInput,
   PreflightItem,
   PreflightReport,
 } from '../contracts/preflight.js';
 import type { TypeDiagnostic } from '../contracts/mutation.js';
+import { registrableDomain } from '../contracts/site-domain.js';
 import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 import { describeGraphIssue, describeTypeDiagnostic, graphIssueCategoryLabel } from './humanize.js';
 import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topology.js';
@@ -204,8 +206,117 @@ function sharedSettingsSuggestions(blackboard: unknown): PreflightItem[] {
   return suggestions;
 }
 
+/**
+ * Reduce a list of hostnames / URLs to their distinct registrable domains.
+ *
+ * Reuses the single public-suffix implementation every other browser path uses, so `www.douyin.com`
+ * and `m.douyin.com` collapse to `douyin.com` here exactly as they do for session matching.
+ * Unparseable / local / IP inputs yield no domain and are dropped.
+ */
+function toRegistrableDomains(hosts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const host of hosts) {
+    const domain = registrableDomain(host);
+    if (domain !== null && !out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+/** The registrable domains a browser step declares it is targeting, from its config. */
+function nodeTargetDomains(node: StepNode): string[] {
+  const config = node.config;
+  const hosts: string[] = [];
+  for (const key of ['targetUrl', 'url'] as const) {
+    const raw = config[key];
+    if (typeof raw === 'string' && raw.trim() !== '') hosts.push(raw.trim());
+  }
+  for (const key of ['domainBindings', 'allowedDomains'] as const) {
+    const raw = config[key];
+    if (Array.isArray(raw)) {
+      for (const entry of raw) if (typeof entry === 'string') hosts.push(entry);
+    }
+  }
+  return toRegistrableDomains(hosts);
+}
+
+/** The registrable domains an account environment is logged into (incl. legacy `auto.` rows). */
+function accountDomains(account: PreflightBrowserAccount): string[] {
+  const hosts: string[] = [...account.domainBindings];
+  if (account.legacyAuto && account.profileKey.startsWith('auto.')) {
+    hosts.push(account.profileKey.slice('auto.'.length));
+  }
+  return toRegistrableDomains(hosts);
+}
+
+/** Group accounts by each registrable domain they belong to (an account may span domains). */
+function groupAccountsByDomain(
+  accounts: readonly PreflightBrowserAccount[],
+): Map<string, PreflightBrowserAccount[]> {
+  const groups = new Map<string, PreflightBrowserAccount[]>();
+  for (const account of accounts) {
+    for (const domain of accountDomains(account)) {
+      const group = groups.get(domain);
+      if (group === undefined) groups.set(domain, [account]);
+      else group.push(account);
+    }
+  }
+  return groups;
+}
+
+/** The blocking 3A item: a browser step must name which account to use for a multi-account site. */
+function ambiguousAccountBlock(
+  node: StepNode,
+  domain: string,
+  group: readonly PreflightBrowserAccount[],
+): PreflightItem {
+  const aliases = group.map((account) => account.alias);
+  return {
+    id: `block:browser:${node.id}:account-ambiguous:${domain}`,
+    severity: 'block',
+    category: 'browser',
+    title: '网站账号需明确选择',
+    message: `步骤「${node.label}」未指定网站账号，站点 ${domain} 下有多个可用账号（${aliases.join('、')}），请明确选择其中一个`,
+    action: { kind: 'open-accounts' },
+    candidates: aliases,
+  };
+}
+
+/**
+ * The 3A multi-account findings for one unbound browser step.
+ *
+ * When the step declares a target site, only that site is checked. When it declares none, the
+ * step's site is unknown; the only case that is unambiguous enough to block is a workspace whose
+ * accounts all live on a single site with >= 2 of them.
+ */
+function unboundAccountFindings(
+  node: StepNode,
+  accounts: readonly PreflightBrowserAccount[],
+): PreflightItem[] {
+  const blocks: PreflightItem[] = [];
+  const targets = nodeTargetDomains(node);
+
+  if (targets.length === 0) {
+    const groups = groupAccountsByDomain(accounts);
+    if (groups.size === 1) {
+      const onlyGroup = [...groups.entries()][0];
+      if (onlyGroup !== undefined && onlyGroup[1].length >= 2) {
+        blocks.push(ambiguousAccountBlock(node, onlyGroup[0], onlyGroup[1]));
+      }
+    }
+    return blocks;
+  }
+
+  for (const domain of targets) {
+    const group = accounts.filter((account) => accountDomains(account).includes(domain));
+    if (group.length >= 2) {
+      blocks.push(ambiguousAccountBlock(node, domain, group));
+    }
+  }
+  return blocks;
+}
+
 export function evaluatePreflight(input: PreflightInput): PreflightReport {
-  const { graph, settings, skills, skillsUnavailable, browserProfiles } = input;
+  const { graph, settings, skills, skillsUnavailable, browserProfiles, accounts } = input;
 
   const structureBlocks: PreflightItem[] = [];
   const typeBlocks: PreflightItem[] = [];
@@ -213,6 +324,8 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
   const modelBlocks: PreflightItem[] = [];
   const typeSuggestions: PreflightItem[] = [];
   const browserSuggestions: PreflightItem[] = [];
+  const accountBlocks: PreflightItem[] = [];
+  const accountSuggestions: PreflightItem[] = [];
 
   if (graph.nodes.length === 0) {
     structureBlocks.push({
@@ -328,44 +441,104 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
     });
   }
 
-  for (const node of graph.nodes) {
-    if (!isStepNode(node) || node.kind !== 'skill') continue;
-    const skill = skillForStep(node, skills);
-    if (skill === undefined) continue;
-    if (!skillDeclaresBrowserTools(skill.allowedTools)) continue;
+  // Named-account findings (3A). When the caller supplies `accounts`, the richer account
+  // metadata replaces the legacy `browserProfiles` hints so an item is never reported twice.
+  if (accounts !== undefined) {
+    for (const node of graph.nodes) {
+      if (!isStepNode(node) || node.kind !== 'skill') continue;
+      const skill = skillForStep(node, skills);
+      if (skill === undefined) continue;
+      if (!skillDeclaresBrowserTools(skill.allowedTools)) continue;
 
-    const rawKey = node.config.browserProfileKey;
-    const profileKey = typeof rawKey === 'string' ? rawKey.trim() : '';
-    // Browser steps run without any pre-bound account: login state is matched and reused by
-    // site domain at run time, and a login wall pauses for the operator in place. An explicit
-    // binding that is missing or inactive is therefore only a gentle suggestion, never a block.
-    if (profileKey === '') continue;
-    const profile = browserProfiles.find((entry) => entry.profileKey === profileKey);
-    if (profile === undefined) {
-      browserSuggestions.push({
-        id: `suggest:browser:${node.id}:missing-account`,
-        severity: 'suggest',
-        category: 'browser',
-        title: '绑定的网站会话不存在',
-        message: `步骤「${node.label}」绑定的网站会话不存在，仍可直接运行，运行时将忽略该绑定并按网站自动匹配`,
-        action: { kind: 'open-accounts', profileKey },
-      });
-    } else if (profile.status !== 'active') {
-      browserSuggestions.push({
-        id: `suggest:browser:${node.id}:inactive-account`,
-        severity: 'suggest',
-        category: 'browser',
-        title: '网站会话需重新登录',
-        message: `步骤「${node.label}」绑定的网站会话「${profile.displayName}」尚未登录或已失效，仍可直接运行，遇到登录页时会提示你人工登录`,
-        action: { kind: 'open-accounts', profileKey },
-      });
+      const rawKey = node.config.browserProfileKey;
+      const boundKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+
+      if (boundKey !== '') {
+        const bound = accounts.find((candidate) => candidate.profileKey === boundKey);
+        if (bound === undefined) {
+          accountSuggestions.push({
+            id: `suggest:browser:${node.id}:account-missing`,
+            severity: 'suggest',
+            category: 'browser',
+            title: '绑定的网站账号不存在',
+            message: `步骤「${node.label}」绑定的网站账号不存在，请重新选择`,
+            action: { kind: 'open-accounts' },
+          });
+        } else if (bound.status === 'pending_login') {
+          accountSuggestions.push({
+            id: `suggest:browser:${node.id}:account-pending-login`,
+            severity: 'suggest',
+            category: 'browser',
+            title: '网站账号待登录',
+            message: `步骤「${node.label}」绑定的网站账号「${bound.alias}」尚未登录，请先完成登录`,
+            action: { kind: 'open-accounts', profileKey: bound.profileKey },
+          });
+        } else if (bound.status === 'expired') {
+          accountSuggestions.push({
+            id: `suggest:browser:${node.id}:account-expired`,
+            severity: 'suggest',
+            category: 'browser',
+            title: '网站账号已过期',
+            message: `步骤「${node.label}」绑定的网站账号「${bound.alias}」登录态已过期，请重新登录`,
+            action: { kind: 'open-accounts', profileKey: bound.profileKey },
+          });
+        }
+        continue;
+      }
+
+      accountBlocks.push(...unboundAccountFindings(node, accounts));
+    }
+  } else {
+    for (const node of graph.nodes) {
+      if (!isStepNode(node) || node.kind !== 'skill') continue;
+      const skill = skillForStep(node, skills);
+      if (skill === undefined) continue;
+      if (!skillDeclaresBrowserTools(skill.allowedTools)) continue;
+
+      const rawKey = node.config.browserProfileKey;
+      const profileKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+      // Browser steps run without any pre-bound account: login state is matched and reused by
+      // site domain at run time, and a login wall pauses for the operator in place. An explicit
+      // binding that is missing or inactive is therefore only a gentle suggestion, never a block.
+      if (profileKey === '') continue;
+      const profile = browserProfiles.find((entry) => entry.profileKey === profileKey);
+      if (profile === undefined) {
+        browserSuggestions.push({
+          id: `suggest:browser:${node.id}:missing-account`,
+          severity: 'suggest',
+          category: 'browser',
+          title: '绑定的网站会话不存在',
+          message: `步骤「${node.label}」绑定的网站会话不存在，仍可直接运行，运行时将忽略该绑定并按网站自动匹配`,
+          action: { kind: 'open-accounts', profileKey },
+        });
+      } else if (profile.status !== 'active') {
+        browserSuggestions.push({
+          id: `suggest:browser:${node.id}:inactive-account`,
+          severity: 'suggest',
+          category: 'browser',
+          title: '网站会话需重新登录',
+          message: `步骤「${node.label}」绑定的网站会话「${profile.displayName}」尚未登录或已失效，仍可直接运行，遇到登录页时会提示你人工登录`,
+          action: { kind: 'open-accounts', profileKey },
+        });
+      }
     }
   }
 
-  const blocks = [...structureBlocks, ...typeBlocks, ...skillBlocks, ...modelBlocks];
+  const blocks = [
+    ...structureBlocks,
+    ...typeBlocks,
+    ...skillBlocks,
+    ...modelBlocks,
+    ...accountBlocks,
+  ];
   const sharedSuggestions =
     input.blackboard === undefined ? [] : sharedSettingsSuggestions(input.blackboard);
-  const suggestions = [...typeSuggestions, ...sharedSuggestions, ...browserSuggestions];
+  const suggestions = [
+    ...typeSuggestions,
+    ...sharedSuggestions,
+    ...browserSuggestions,
+    ...accountSuggestions,
+  ];
 
   const blockedEdgeIds: string[] = [];
   const seenEdges = new Set<string>();

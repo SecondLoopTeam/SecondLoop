@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop Workbench — 运行前环境检查</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#007230",
+            "on-surface-variant": "#434655",
+            "primary-fixed": "#dbe1ff",
+            "inverse-primary": "#b4c5ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-fixed": "#002109",
+            "secondary-container": "#7cf994",
+            "secondary-fixed": "#7ffc97",
+            "primary": "#004ac6",
+            "on-surface": "#131b2e",
+            "inverse-on-surface": "#eef0ff",
+            "tertiary-container": "#a65900",
+            "surface-container": "#eaedff",
+            "surface-container-low": "#f2f3ff",
+            "error-container": "#ffdad6",
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed-dim": "#62df7d",
+            "outline": "#737686",
+            "on-error": "#ffffff",
+            "on-tertiary-container": "#ffede1",
+            "surface-tint": "#0053db",
+            "primary-container": "#2563eb",
+            "surface-variant": "#dae2fd",
+            "background": "#faf8ff",
+            "on-primary-container": "#eeefff",
+            "inverse-surface": "#283044",
+            "surface": "#faf8ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary": "#ffffff",
+            "on-error-container": "#93000a",
+            "surface-bright": "#faf8ff",
+            "secondary": "#006e2d",
+            "tertiary": "#824500",
+            "on-tertiary-fixed": "#2f1500",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-high": "#e2e7ff",
+            "outline-variant": "#c3c6d7",
+            "surface-container-highest": "#dae2fd",
+            "surface-container-lowest": "#ffffff",
+            "on-primary": "#ffffff",
+            "error": "#ba1a1a",
+            "tertiary-fixed": "#ffdcc3",
+            "on-background": "#131b2e",
+            "on-secondary": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "title-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] font-body-md antialiased overflow-hidden h-screen w-screen flex flex-col select-none">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-[#111827] border-b border-[#263147] flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- Left: Brand + Workflow Name + Nav Links -->
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[16px]" data-icon="hub">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-[1px] bg-[#263147]"></div>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-medium text-[#f1f5f9]">每日抖音竞品数据采集</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#1e293b] text-[#aebccd] font-mono-sm text-mono-sm border border-[#263147]">v2.4</span>
+</div>
+<nav class="hidden md:flex items-center gap-1 ml-2">
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-[#60a5fa] font-semibold hover:bg-[#1e293b] transition-all duration-150" href="#">工作流</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-all duration-150" href="#">运行历史</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-all duration-150" href="#">校验</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-all duration-150" href="#">审批</a>
+</nav>
+</div>
+<!-- Right: Actions -->
+<div class="flex items-center gap-2">
+<button class="w-8 h-8 rounded-lg flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] active:scale-95 transition-all duration-150" title="设置" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+<button class="h-8 px-3 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md flex items-center gap-1.5 hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow" data-weight="fill" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- Main Workbench Canvas -->
+<main class="relative flex-1 w-full dot-grid-canvas overflow-hidden flex items-center">
+<!-- Horizontal Workflow Node Graph (Background Layer, Muted) -->
+<div class="w-full px-12 flex items-center justify-start gap-6 opacity-55">
+<!-- Node 1: Trigger -->
+<div class="w-56 bg-[#111827] border border-[#263147] rounded-xl shrink-0">
+<div class="h-8 px-3 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#60a5fa]" data-icon="schedule">schedule</span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">定时触发器</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm">READY</span>
+</div>
+<div class="p-3 space-y-1.5">
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>CRON</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">0 9 * * *</span>
+</div>
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>OUT</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">trigger_ctx</span>
+</div>
+</div>
+</div>
+<!-- Connector 1 -> 2 -->
+<div class="w-10 h-[1.5px] bg-[#263147] shrink-0 relative">
+<div class="w-1.5 h-1.5 rounded-full bg-[#263147] absolute -right-0.5 -top-[2.25px]"></div>
+</div>
+<!-- Node 2: Highlighted Amber Node (Pending Confirmation) -->
+<div class="w-64 bg-[#111827] border border-[#fbbf24]/50 rounded-xl shrink-0 shadow-[0_0_0_3px_rgba(251,191,36,0.06)]">
+<div class="h-8 px-3 border-b border-[#fbbf24]/20 bg-[#2a1f10]/50 flex items-center justify-between rounded-t-[6px]">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#fbbf24]" data-icon="language">language</span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">打开抖音创作者后台</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#2a1f10] text-[#fbbf24] font-mono-sm text-mono-sm font-medium">待确认</span>
+</div>
+<div class="p-3 space-y-1.5">
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>SITE</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">douyin.com</span>
+</div>
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>AUTH</span>
+<span class="font-mono-sm text-mono-sm text-[#fbbf24]">需指定账号</span>
+</div>
+</div>
+</div>
+<!-- Connector 2 -> 3 -->
+<div class="w-10 h-[1.5px] bg-[#263147] shrink-0 relative">
+<div class="w-1.5 h-1.5 rounded-full bg-[#263147] absolute -right-0.5 -top-[2.25px]"></div>
+</div>
+<!-- Node 3: Data Extraction -->
+<div class="w-56 bg-[#111827] border border-[#263147] rounded-xl shrink-0">
+<div class="h-8 px-3 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#60a5fa]" data-icon="database">database</span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">提取竞品数据</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#1e293b] text-[#aebccd] font-mono-sm text-mono-sm">IDLE</span>
+</div>
+<div class="p-3 space-y-1.5">
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>IN</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">dom_snapshot</span>
+</div>
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>OUT</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">metrics_json</span>
+</div>
+</div>
+</div>
+<!-- Connector 3 -> 4 -->
+<div class="w-10 h-[1.5px] bg-[#263147] shrink-0 relative">
+<div class="w-1.5 h-1.5 rounded-full bg-[#263147] absolute -right-0.5 -top-[2.25px]"></div>
+</div>
+<!-- Node 4: Output -->
+<div class="w-56 bg-[#111827] border border-[#263147] rounded-xl shrink-0">
+<div class="h-8 px-3 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#4ade80]" data-icon="table_chart">table_chart</span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">写入飞书多维表格</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#1e293b] text-[#aebccd] font-mono-sm text-mono-sm">IDLE</span>
+</div>
+<div class="p-3 space-y-1.5">
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>IN</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">metrics_json</span>
+</div>
+<div class="flex justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>ENV</span>
+<span class="font-mono-sm text-mono-sm text-[#fbbf24]">XHS_API_TOKEN</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Restrained Dark Frosted Overlay -->
+<div class="absolute inset-0 bg-[#0b0f17]/75 backdrop-blur-[2px] z-20 flex items-center justify-center">
+<!-- Focused Modal Card: 运行前环境检查 -->
+<div class="w-[540px] bg-[#111827] border border-[#263147] rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.55)] overflow-hidden z-30">
+<!-- Modal Header -->
+<div class="px-5 py-4 border-b border-[#263147] flex items-start justify-between">
+<div>
+<h2 class="text-headline-md font-headline-md text-[#f1f5f9]">运行前请确认运行环境</h2>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-0.5">检测到 2 项需要确认后才能开始本次运行</p>
+</div>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Modal Body -->
+<div class="p-5 space-y-5">
+<!-- Check Item 1: Douyin Account Selection -->
+<section class="space-y-2.5">
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded-full bg-[#132038] border border-[#3b82f6]/40 text-[#60a5fa] font-mono-sm text-mono-sm font-medium flex items-center justify-center">1</span>
+<h3 class="text-title-md font-title-md text-[#f1f5f9]">请选择要使用的抖音账号（douyin.com）</h3>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd]">该网站已配置 2 个账号，为防止误操作，请明确指定本次使用的账号：</p>
+<!-- Radio Account Cards -->
+<div class="space-y-2" id="account-options">
+<!-- Option A (Selected) -->
+<label class="account-card flex items-start gap-3 p-3 rounded-xl border border-[#3b82f6] bg-[#132038] cursor-pointer transition-all" data-selected="true">
+<input checked="" class="sr-only" name="douyin_account" type="radio" value="main"/>
+<span class="radio-dot mt-0.5 w-4 h-4 rounded-full border-[5px] border-[#3b82f6] bg-[#111827] shrink-0"></span>
+<div class="flex-1 min-w-0">
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-semibold text-[#f1f5f9]">抖音主号</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+                      有效
+                    </span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-0.5">2 小时前验证 · 日常内容发布与数据采集</p>
+</div>
+</label>
+<!-- Option B (Unselected) -->
+<label class="account-card flex items-start gap-3 p-3 rounded-xl border border-[#263147] bg-[#1e293b] transition-all cursor-not-allowed" data-selected="false">
+<input class="sr-only" disabled="" name="douyin_account" type="radio" value="test"/>
+<span class="radio-dot mt-0.5 w-4 h-4 rounded-full border bg-[#111827] shrink-0 border-[#263147] opacity-45"></span>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-semibold text-[#f1f5f9]">抖音测试号</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#2a1f10] text-[#fbbf24] font-mono-sm text-mono-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24]"></span>
+                        已过期
+                      </span>
+</div>
+<a class="text-label-md font-label-md text-[#60a5fa] hover:underline shrink-0" href="#" onclick="event.stopPropagation()">去重新登录</a>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-0.5">12 天前验证 · 已过期，需重新登录后可选</p>
+</div>
+</label>
+</div>
+<!-- Below Options: Checkbox + Manage Link -->
+<div class="flex items-center justify-between pt-1">
+<label class="flex items-center gap-2 cursor-pointer">
+<input class="w-3.5 h-3.5 rounded border-[#263147] bg-[#1e293b] text-[#2563eb] focus:ring-[#3b82f6]/30 focus:ring-offset-0" type="checkbox"/>
+<span class="text-body-sm font-body-sm text-[#aebccd]">同时保存为本工作流的默认抖音账号</span>
+</label>
+<a class="text-label-md font-label-md text-[#60a5fa] hover:underline" href="#">前往设置中心管理账号 →</a>
+</div>
+</section>
+<div class="h-[1px] bg-[#263147]"></div>
+<!-- Check Item 2: Missing Sensitive Env Var -->
+<section class="space-y-2.5">
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded-full bg-[#2a1f10] border border-[#fbbf24]/30 text-[#fbbf24] font-mono-sm text-mono-sm font-medium flex items-center justify-center">2</span>
+<h3 class="text-title-md font-title-md text-[#f1f5f9]">待补填敏感环境变量</h3>
+</div>
+<div class="flex items-center justify-between p-3 rounded-xl bg-[#1e293b] border border-[#263147]">
+<div class="flex items-center gap-2">
+<code class="font-mono-md text-mono-md text-[#f1f5f9] font-medium">XHS_API_TOKEN</code>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#111827] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="lock">lock</span>
+                  敏感
+                </span>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#2a1f10] text-[#fbbf24] font-label-sm text-label-sm">待填写</span>
+</div>
+<a class="h-7 px-2.5 rounded-lg bg-[#111827] border border-[#263147] text-label-md font-label-md text-[#f1f5f9] hover:border-[#3b82f6]/50 hover:text-[#60a5fa] flex items-center transition-colors" href="#">
+                去设置中心填写 →
+              </a>
+</div>
+</section>
+</div>
+<!-- Modal Footer -->
+<div class="px-5 py-3.5 bg-[#0b0f17]/40 border-t border-[#263147] flex items-center justify-between">
+<button class="h-8 px-3.5 rounded-lg bg-[#1e293b] border border-[#263147] text-label-md font-label-md text-[#f1f5f9] hover:bg-[#263147] transition-colors" type="button">
+            取消
+          </button>
+<div class="flex items-center gap-3">
+<span class="text-body-sm font-body-sm text-[#aebccd]">需先补填环境变量后才可运行</span>
+<button class="h-8 px-4 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md opacity-45 cursor-not-allowed" disabled="" type="button">
+              确认并开始运行
+            </button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<script>
+    document.querySelectorAll('.account-card').forEach(card => {
+      card.addEventListener('click', () => {
+        document.querySelectorAll('.account-card').forEach(c => {
+          c.classList.remove('border-[#3b82f6]', 'bg-[#132038]');
+          c.classList.add('border-[#263147]', 'bg-[#1e293b]');
+          const dot = c.querySelector('.radio-dot');
+          dot.classList.remove('border-[5px]', 'border-[#3b82f6]');
+          dot.classList.add('border', 'border-[#aebccd]/50');
+        });
+        card.classList.remove('border-[#263147]', 'bg-[#1e293b]');
+        card.classList.add('border-[#3b82f6]', 'bg-[#132038]');
+        const dot = card.querySelector('.radio-dot');
+        dot.classList.remove('border', 'border-[#aebccd]/50');
+        dot.classList.add('border-[5px]', 'border-[#3b82f6]');
+      });
+    });
+  </script>
+</body></html>
