@@ -5,9 +5,11 @@
   "url": "{{baseUrl}}/",
   "steps": [
     { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
-    { "name": "open-empty-workbench", "action": "goto", "url": "{{baseUrl}}/" },
+    { "name": "open-missing-graph", "action": "goto", "url": "{{baseUrl}}/?graph=issue35-missing" },
     { "name": "settle", "action": "wait", "ms": 2600 },
-    { "name": "type-requirement", "action": "fill", "target": "例如：根据新品卖点生成小红书种草文案和 3 张封面配图…", "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" },
+    { "name": "create-blank-workflow", "action": "click", "target": "新建工作流" },
+    { "name": "blank-settle", "action": "wait", "ms": 1500 },
+    { "name": "type-requirement", "action": "fill", "target": "textarea[placeholder^=\"例如：\"]", "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格" },
     { "name": "submit-build", "action": "click", "target": "生成工作流" },
     { "name": "drafting-visible", "action": "wait", "ms": 1600 },
     { "name": "topbar-building-badge", "action": "assert", "expect": { "text": "新建工作流 · 生成中" } },
