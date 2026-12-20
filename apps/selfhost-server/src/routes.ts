@@ -16,7 +16,6 @@ import {
   equalText,
   hmacSha256Hex,
   parseContainerOutput,
-  scrubRunText,
   scrubRunValue,
 } from '@secondloop/adapters-selfhost';
 import type {

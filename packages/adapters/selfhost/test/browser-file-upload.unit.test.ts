@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   BrowserProviderPort,
@@ -8,7 +11,10 @@ import {
   createBrowserMcpGateway,
   type ResolveSharedAssetPaths,
 } from '../src/browser-mcp-gateway.js';
-import { isAllowedUploadHostPath } from '../src/browser-provider.js';
+import {
+  isAllowedUploadHostPath,
+  resolveAllowedUploadPaths,
+} from '../src/browser-provider.js';
 
 /**
  * Issue #33 `browser_file_upload`: the tool is registered, rejects a host path / traversal /
@@ -299,5 +305,30 @@ describe('isAllowedUploadHostPath', () => {
 
   it('accepts nothing when no roots are configured', () => {
     expect(isAllowedUploadHostPath(`${root}/a.png`, [])).toBe(false);
+  });
+});
+
+describe('resolveAllowedUploadPaths symlinked roots (P1-3)', () => {
+  it('accepts a legitimate file under a symlinked root and rejects a symlink escaping it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-upload-'));
+    try {
+      const realDir = join(root, 'real-storage');
+      await mkdir(realDir, { recursive: true });
+      const linkDir = join(root, 'linked-storage');
+      await symlink(realDir, linkDir);
+      const file = join(linkDir, 'Logo.png');
+      await writeFile(file, 'png');
+
+      // `mkdtemp(join(tmpdir(), ...))` sits behind /var -> /private/var on macOS, so the file's
+      // realpath differs from the configured root string: the asymmetry this pins.
+      const accepted = await resolveAllowedUploadPaths([file], [linkDir]);
+      expect(accepted).toEqual([await realpath(file)]);
+
+      const escape = join(linkDir, 'escape.png');
+      await symlink('/etc/hosts', escape);
+      await expect(resolveAllowedUploadPaths([escape], [linkDir])).rejects.toThrow(/拒绝读取/u);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

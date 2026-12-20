@@ -69,4 +69,14 @@ describe('withSavedSecretMeta (P1-8)', () => {
   it('adds a bare secret param when none exists yet', () => {
     expect(withSavedSecretMeta([], 'newKey')).toEqual([{ key: 'newKey', secret: true }]);
   });
+
+  it('carries the old metadata when a secret is renamed with a new value (P2-3)', () => {
+    const params = [
+      { key: 'apiKey', secret: true, label: '后台密码', type: 'string' as const, description: '登录用' },
+    ];
+    const next = withSavedSecretMeta(params, 'dbKey', 'apiKey');
+    expect(next).toEqual([
+      { key: 'dbKey', secret: true, label: '后台密码', type: 'string', description: '登录用' },
+    ]);
+  });
 });

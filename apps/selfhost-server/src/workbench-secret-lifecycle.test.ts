@@ -7,6 +7,7 @@ import type {
 } from '@secondloop/core';
 import { evaluatePreflight, normalizeBlackboard } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { redoDraft } from './redo-routes.js';
 import { loadDraft, mergeBlackboard, undoDraft } from './workbench-routes.js';
 import { sanitizeMutations } from './agent.js';
 import { validateSetBlackboardShape } from './graph-mutation-contract.js';
@@ -117,6 +118,7 @@ describe('validateSetBlackboardShape assetUris (P2-1)', () => {
 interface ReconcileOptions {
   blackboard: BlackboardSnapshot;
   restored?: BlackboardSnapshot;
+  redoRestored?: BlackboardSnapshot;
   /** vaultIds that still have a live row; anything else describes as missing. */
   presentVaultIds?: string[];
 }
@@ -152,6 +154,20 @@ function reconcileDeps(options: ReconcileOptions): Dependencies {
             blackboard: options.restored ?? options.blackboard,
             positions: {},
             revision: 2,
+          },
+        };
+      },
+      async redo() {
+        return {
+          ok: true,
+          revision: 3,
+          canUndo: true,
+          canRedo: false,
+          restored: {
+            graph: EMPTY_GRAPH,
+            blackboard: options.redoRestored ?? options.blackboard,
+            positions: {},
+            revision: 3,
           },
         };
       },
@@ -217,5 +233,24 @@ describe('loadDraft / undoDraft vault reconciliation (P1-2)', () => {
     expect(report.suggestions.some((item) => item.id === 'suggest:shared:param:apiKey')).toBe(true);
     // It is a gentle suggestion, not a block: the missing value never appears in `blocks`.
     expect(report.blocks.some((item) => item.message.includes('apiKey'))).toBe(false);
+  });
+
+  it('reconciles a Redo-resurrected pointer to a deleted vault (P2-1)', async () => {
+    const current = normalizeBlackboard({
+      version: 2,
+      entries: {},
+      assetUris: {},
+      params: [],
+      secretRefs: {},
+      assets: [],
+    });
+    const deps = reconcileDeps({
+      blackboard: current,
+      redoRestored: boardRef('gone', true),
+    });
+
+    const result = await redoDraft(deps, 1, 'g1');
+    expect(result.blackboard.secretRefs!.apiKey?.filled).toBe(false);
+    expect(result.blackboard.params!.some((param) => param.key === 'apiKey')).toBe(true);
   });
 });

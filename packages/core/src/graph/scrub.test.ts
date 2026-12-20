@@ -56,10 +56,21 @@ describe('scrubPatterns', () => {
     expect(scrubPatterns('passwd: hunter2')).toBe('passwd=***');
   });
 
-  it('scrubs the JSON object form of a credential', () => {
-    const out = scrubPatterns('{"token":"supersecret"}');
-    expect(out).toContain('***');
+  it('scrubs the JSON object form of a credential while keeping valid JSON', () => {
+    const out = scrubPatterns('{"token":"supersecret","ok":1}');
+    expect(JSON.parse(out)).toEqual({ token: '***', ok: 1 });
     expect(out).not.toContain('supersecret');
+  });
+
+  it('keeps nested JSON valid and preserves an empty credential string', () => {
+    const nested = scrubPatterns('{"auth":{"apiKey":"s3cr3t"},"items":[1,2]}');
+    expect(JSON.parse(nested)).toEqual({ auth: { apiKey: '***' }, items: [1, 2] });
+    expect(scrubPatterns('{"token":""}')).toBe('{"token":""}');
+  });
+
+  it('still scrubs non-JSON credential assignments compactly', () => {
+    expect(scrubPatterns('token: abc123')).toBe('token=***');
+    expect(scrubPatterns('token=abc123')).toBe('token=***');
   });
 
   it('does not mistake booleans, nulls or max_token for credentials', () => {

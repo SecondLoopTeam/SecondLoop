@@ -309,6 +309,9 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const secretKeys = new Set(
       normalized.params.filter((param) => param.secret).map((param) => param.key),
     );
+    const uploadedAssetNames = new Set(
+      normalized.assets.filter((asset) => asset.uploaded === true).map((asset) => asset.name),
+    );
     // Issue #33 P1-3: resolve `{{param:key}}` / `{{asset:name}}` inside the step config. A
     // non-sensitive parameter and a shared asset resolve to their value / real local path; a
     // sensitive parameter resolves only to a controlled-read hint, never its plaintext.
@@ -325,7 +328,13 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           }
           return undefined;
         },
-        resolveAsset: (name) => `/workspace/input/shared/${sharedAssetFileName(name)}`,
+        // Only an uploaded asset is actually prefetched into `/workspace/input/shared`; a
+        // pending or unknown slot keeps its `{{asset:name}}` placeholder instead of resolving
+        // to a path that will not exist in the container.
+        resolveAsset: (name) =>
+          uploadedAssetNames.has(name)
+            ? `/workspace/input/shared/${sharedAssetFileName(name)}`
+            : undefined,
       }).text;
     };
     const renderedEntries = entries.map(([key, value]) => [key, renderConfigValue(value)] as const);
@@ -597,98 +606,102 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       const prompt = composePrompt(params);
       const base = options.publicBaseUrl.replace(/\/+$/u, '');
 
-      const { secretEnv } = await prepareWorkspace(workspaceDir, params, options, prompt);
-
-      const containerId = await options.docker.createContainer(
-        `${CONTAINER_NAME_PREFIX}-${jobId}`,
-        {
-          image: options.image,
-          workspaceDir,
-          // Only what the harness reads, plus the job-scoped handle. No database URL, no
-          // storage root, no provider key.
-          env: {
-            ...secretEnv,
-            SECONDLOOP_WORKSPACE_DIR: workspaceDir,
-            SECONDLOOP_SKILL_PROMPT: prompt,
-            SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
-            SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
-            SECONDLOOP_MODEL_REF: options.modelRef ?? '',
-            SECONDLOOP_SUPPORTS_VISION:
-              params.supportsVision === 'true' ||
-              params.supportsVision === 'false' ||
-              params.supportsVision === 'unknown'
-                ? params.supportsVision
-                : '',
-            // The two optional tools. Empty values mean "do not offer the tool", which is
-            // how a deployment without an image model avoids advertising one.
-            SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
-            SECONDLOOP_CONTROL_URL: `${base}/api/internal/control`,
-            // Browser tools, when the step declared them. These carry no Cookie, storage or
-            // CDP endpoint — only the authenticated semantic tool surface. A plain node gets
-            // empty strings and is therefore byte-for-byte the same container env as before.
-            SECONDLOOP_BROWSER_MCP_URL: params.browserMcpUrl ?? '',
-            SECONDLOOP_BROWSER_MCP_TOKEN: params.browserMcpToken ?? '',
-            // Long enough to cover an attended takeover plus margin; the skill-runner reads
-            // this instead of its old 6-minute default.
-            SECONDLOOP_BROWSER_MCP_TIMEOUT_MS: String(browserMcpTimeoutMs),
-            // Debug-only tool trace (Issue #23 WP0). Default off — the key is absent unless the
-            // control plane process was started with it, so normal container env is unchanged.
-            ...(process.env.SECONDLOOP_DEBUG_TOOLTRACE === undefined
-              ? {}
-              : { SECONDLOOP_DEBUG_TOOLTRACE: process.env.SECONDLOOP_DEBUG_TOOLTRACE }),
-          },
-          user: containerUser,
-          memoryMb: options.limits.memoryMb,
-          cpus: options.limits.cpus,
-          pidsLimit: options.limits.pidsLimit,
-          ...(options.network === undefined ? {} : { network: options.network }),
-          // Source equals target on every entry: the identical-path contract. The nested
-          // skill mount wins over the parent one by path depth, which is how the Skill stays
-          // read-only while the rest of the workspace is writable.
-          //
-          // input/ is deliberately writable: the harness prefetches upstream artifacts into
-          // input/upstream/<slot>/ before the Skill reads them, so a read-only input mount
-          // makes every downstream node fail with EROFS during preparation.
-          mounts: [
-            { source: workspaceDir, target: workspaceDir },
-            { source: join(workspaceDir, 'skill'), target: join(workspaceDir, 'skill'), readOnly: true },
-          ],
-        },
-      );
-
-      const record: JobRecord = {
-        jobId,
-        containerId,
-        workspaceDir,
-        params,
-        abortRequested: false,
-        killed: false,
-        clockPausedMs: 0,
-        ...(params.sandboxSessionId === undefined
-          ? {}
-          : { sandboxSessionId: params.sandboxSessionId }),
-      };
-      jobs.set(jobId, record);
-
+      let containerId: string | null = null;
       try {
+        const { secretEnv } = await prepareWorkspace(workspaceDir, params, options, prompt);
+
+        containerId = await options.docker.createContainer(
+          `${CONTAINER_NAME_PREFIX}-${jobId}`,
+          {
+            image: options.image,
+            workspaceDir,
+            // Only what the harness reads, plus the job-scoped handle. No database URL, no
+            // storage root, no provider key.
+            env: {
+              ...secretEnv,
+              SECONDLOOP_WORKSPACE_DIR: workspaceDir,
+              SECONDLOOP_SKILL_PROMPT: prompt,
+              SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
+              SECONDLOOP_LLM_PROXY_TOKEN: params.llmProxyToken,
+              SECONDLOOP_MODEL_REF: options.modelRef ?? '',
+              SECONDLOOP_SUPPORTS_VISION:
+                params.supportsVision === 'true' ||
+                params.supportsVision === 'false' ||
+                params.supportsVision === 'unknown'
+                  ? params.supportsVision
+                  : '',
+              // The two optional tools. Empty values mean "do not offer the tool", which is
+              // how a deployment without an image model avoids advertising one.
+              SECONDLOOP_IMAGE_MODEL_REF: options.imageModelRef ?? '',
+              SECONDLOOP_CONTROL_URL: `${base}/api/internal/control`,
+              // Browser tools, when the step declared them. These carry no Cookie, storage or
+              // CDP endpoint — only the authenticated semantic tool surface. A plain node gets
+              // empty strings and is therefore byte-for-byte the same container env as before.
+              SECONDLOOP_BROWSER_MCP_URL: params.browserMcpUrl ?? '',
+              SECONDLOOP_BROWSER_MCP_TOKEN: params.browserMcpToken ?? '',
+              // Long enough to cover an attended takeover plus margin; the skill-runner reads
+              // this instead of its old 6-minute default.
+              SECONDLOOP_BROWSER_MCP_TIMEOUT_MS: String(browserMcpTimeoutMs),
+              // Debug-only tool trace (Issue #23 WP0). Default off — the key is absent unless the
+              // control plane process was started with it, so normal container env is unchanged.
+              ...(process.env.SECONDLOOP_DEBUG_TOOLTRACE === undefined
+                ? {}
+                : { SECONDLOOP_DEBUG_TOOLTRACE: process.env.SECONDLOOP_DEBUG_TOOLTRACE }),
+            },
+            user: containerUser,
+            memoryMb: options.limits.memoryMb,
+            cpus: options.limits.cpus,
+            pidsLimit: options.limits.pidsLimit,
+            ...(options.network === undefined ? {} : { network: options.network }),
+            // Source equals target on every entry: the identical-path contract. The nested
+            // skill mount wins over the parent one by path depth, which is how the Skill stays
+            // read-only while the rest of the workspace is writable.
+            //
+            // input/ is deliberately writable: the harness prefetches upstream artifacts into
+            // input/upstream/<slot>/ before the Skill reads them, so a read-only input mount
+            // makes every downstream node fail with EROFS during preparation.
+            mounts: [
+              { source: workspaceDir, target: workspaceDir },
+              { source: join(workspaceDir, 'skill'), target: join(workspaceDir, 'skill'), readOnly: true },
+            ],
+          },
+        );
+
+        const record: JobRecord = {
+          jobId,
+          containerId,
+          workspaceDir,
+          params,
+          abortRequested: false,
+          killed: false,
+          clockPausedMs: 0,
+          ...(params.sandboxSessionId === undefined
+            ? {}
+            : { sandboxSessionId: params.sandboxSessionId }),
+        };
+        jobs.set(jobId, record);
+
         await options.docker.startContainer(containerId);
+        watch(record);
+
+        return {
+          jobId,
+          ...(record.sandboxSessionId === undefined
+            ? {}
+            : { sandboxSessionId: record.sandboxSessionId }),
+        };
       } catch (error) {
         jobs.delete(jobId);
-        await options.docker.removeContainer(containerId).catch(() => {});
-        // Issue #33 P0-1: a container that never started still has the controlled secret files
-        // on disk. Delete them (and the now-orphaned workspace) before rethrowing so a failed
-        // start cannot leave plaintext behind — this path never reaches finish().
+        if (containerId !== null) {
+          await options.docker.removeContainer(containerId).catch(() => {});
+        }
+        // Issue #33 P0-1/P1-4: prepareWorkspace writes the controlled secret files to
+        // `input/secrets` before any container exists. Whichever step fails — workspace
+        // preparation, container creation, or start — delete the whole workspace so the
+        // plaintext cannot be left behind; this path never reaches finish().
         await rm(workspaceDir, { recursive: true, force: true }).catch(() => {});
         throw error;
       }
-      watch(record);
-
-      return {
-        jobId,
-        ...(record.sandboxSessionId === undefined
-          ? {}
-          : { sandboxSessionId: record.sandboxSessionId }),
-      };
     },
 
     async steerRunningJob(jobId, instruction): Promise<void> {

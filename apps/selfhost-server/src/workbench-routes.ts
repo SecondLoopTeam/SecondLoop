@@ -138,7 +138,7 @@ export async function loadDraft(
  * re-described and downgraded to `filled:false` when the vault has no live row. Hand-built
  * deps with no vault skip this, leaving the snapshot unchanged.
  */
-async function reconcileSecretFilled(
+export async function reconcileSecretFilled(
   deps: Dependencies,
   blackboard: BlackboardSnapshotV2,
 ): Promise<BlackboardSnapshotV2> {

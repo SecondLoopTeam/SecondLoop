@@ -23,12 +23,14 @@ function fakeDocker(opts: {
   logs?: string;
   artifact?: { path: string; content: string };
   failStart?: boolean;
+  failCreate?: boolean;
 }): FakeDocker {
   const specs: ContainerSpec[] = [];
   return {
     specs,
     async createContainer(_name: string, spec: ContainerSpec) {
       specs.push(spec);
+      if (opts.failCreate === true) throw new Error('docker daemon unavailable');
       await mkdir(join(spec.workspaceDir, 'output'), { recursive: true });
       if (opts.artifact !== undefined) {
         await writeFile(join(spec.workspaceDir, 'output', opts.artifact.path), opts.artifact.content);
@@ -204,6 +206,27 @@ describe('sandbox secret persistence guards (Issue #33 P0/P1)', () => {
 
     const workspaceDir = docker.specs[0]!.workspaceDir;
     // The whole workspace is gone, so the plaintext secret file cannot survive.
+    await expect(stat(workspaceDir)).rejects.toThrow();
+  });
+
+  it('removes the secret files when container creation fails', async () => {
+    const docker = fakeDocker({ failCreate: true });
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 128, cpus: 0.5, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      pollIntervalMs: 10,
+    });
+
+    await expect(
+      sandbox.dispatchSkillJob(dispatchParams({ secretParams: { apiKey: SECRET } }) as never),
+    ).rejects.toThrow('docker daemon unavailable');
+
+    // prepareWorkspace already wrote `input/secrets`, so a failed create must clean it too.
+    const workspaceDir = docker.specs[0]!.workspaceDir;
     await expect(stat(workspaceDir)).rejects.toThrow();
   });
 });

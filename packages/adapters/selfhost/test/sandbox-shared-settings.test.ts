@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sharedAssetFileName } from '@secondloop/core';
 import type { ContainerSpec, DockerEngine } from '../src/docker.js';
 import { createSelfhostSandbox, type SelfhostSandbox } from '../src/sandbox.js';
 
@@ -174,6 +175,74 @@ describe('dispatchSkillJob shared settings + secret channel', () => {
     const spec = docker.specs[0];
     expect(spec?.env['SECRET_PARAM_APIKEY']).toBe('MY_API_KEY_VALUE');
     expect(await readFile(join(dir, 'input', 'secrets', 'apiKey'), 'utf8')).toBe('MY_API_KEY_VALUE');
+  });
+
+  it('interpolates config refs: non-secret value, secret hint, uploaded asset path, pending placeholder', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+      storage: storageStub() as never,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      upstream: [],
+      effectiveConfig: {
+        topic: '{{param:brand}}',
+        credential: '{{param:apiKey}}',
+        logo: '{{asset:品牌 Logo.png}}',
+        pending: '{{asset:待上传.png}}',
+      },
+      blackboardSnapshot: {
+        version: 2,
+        contentHash: 'hash',
+        entries: { brand: '科技极客' },
+        assetUris: {},
+        params: [
+          { key: 'brand', secret: false },
+          { key: 'apiKey', secret: true },
+        ],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+        assets: [
+          {
+            slotId: 'logo',
+            name: '品牌 Logo.png',
+            uploaded: true,
+            uri: 'sl://local/shared/logo.png',
+            mimeType: 'image/png',
+          },
+          { slotId: 'pending', name: '待上传.png', uploaded: false },
+        ],
+      },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+      secretParams: { apiKey: 'MY_API_KEY_VALUE' },
+    } as never);
+
+    const dir = workspaceDir(docker);
+    const prompt = await readFile(join(dir, 'prompt.txt'), 'utf8');
+    expect(prompt).toContain('topic: 科技极客');
+    expect(prompt).not.toContain('{{param:apiKey}}');
+    expect(prompt).toContain('敏感参数 apiKey');
+    expect(prompt).toContain('SECRET_PARAM_APIKEY');
+    expect(prompt).not.toContain('MY_API_KEY_VALUE');
+    expect(prompt).toContain(`/workspace/input/shared/${sharedAssetFileName('品牌 Logo.png')}`);
+    expect(prompt).not.toContain('{{asset:品牌 Logo.png}}');
+    // A pending slot was never uploaded, so the placeholder stays literal.
+    expect(prompt).toContain('{{asset:待上传.png}}');
+    expect(prompt).not.toContain(sharedAssetFileName('待上传.png'));
   });
 
   it('writes no secret channel at all when nothing is explicitly referenced', async () => {

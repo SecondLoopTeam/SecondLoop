@@ -7,6 +7,7 @@ import {
   formatBytes,
   withParam,
   withPendingAsset,
+  withRenamedSecret,
   withSecretPlaceholder,
   withoutAsset,
   withoutParam,
@@ -136,11 +137,16 @@ describe('shared-settings pure helpers', () => {
     expect(next.secretRefs).toEqual({});
   });
 
-  it('withParam renames a key, dropping the old entry', () => {
-    const start = board({ entries: { old: 'v' }, params: [{ key: 'old', secret: false }] });
+  it('withParam renames a key, dropping the old entry and keeping its metadata', () => {
+    const start = board({
+      entries: { old: 'v' },
+      params: [{ key: 'old', secret: false, label: '品牌', description: '旧说明' }],
+    });
     const next = withParam(start, { key: 'new', value: 'v', previousKey: 'old' });
     expect(next.entries).toEqual({ new: 'v' });
-    expect(next.params).toEqual([{ key: 'new', secret: false }]);
+    expect(next.params).toEqual([
+      { key: 'new', secret: false, label: '品牌', description: '旧说明' },
+    ]);
   });
 
   it('withSecretPlaceholder never lets a plaintext reach entries and starts unfilled', () => {
@@ -173,15 +179,30 @@ describe('shared-settings pure helpers', () => {
     expect(next.params).toEqual([{ key: 'apiKey', secret: false }]);
   });
 
-  it('withSecretPlaceholder renames a sensitive key, dropping the old pointer', () => {
+  it('withSecretPlaceholder migrates the vault pointer when renaming a filled sensitive key', () => {
     const start = board({
-      params: [{ key: 'old', secret: true }],
+      params: [
+        { key: 'old', secret: true, label: '后台密码', type: 'string', description: '登录用' },
+      ],
       secretRefs: { old: { vaultId: 'v-old', version: 1, filled: true } },
     });
     const next = withSecretPlaceholder(start, 'dbKey', 'v-new', 'old');
     expect(next.secretRefs.old).toBeUndefined();
-    expect(next.secretRefs.dbKey).toEqual({ vaultId: 'v-new', version: 0, filled: false });
-    expect(next.params).toEqual([{ key: 'dbKey', secret: true }]);
+    expect(next.secretRefs.dbKey).toEqual({ vaultId: 'v-old', version: 1, filled: true });
+    expect(next.params).toEqual([
+      { key: 'dbKey', secret: true, label: '后台密码', type: 'string', description: '登录用' },
+    ]);
+  });
+
+  it('withRenamedSecret mints an unfilled pointer only when the old key had none', () => {
+    const next = withRenamedSecret(board({ params: [{ key: 'old', secret: true }] }), {
+      oldKey: 'old',
+      newKey: 'newKey',
+      vaultId: 'v-new',
+    });
+    expect(next.secretRefs.old).toBeUndefined();
+    expect(next.secretRefs.newKey).toEqual({ vaultId: 'v-new', version: 0, filled: false });
+    expect(next.params).toEqual([{ key: 'newKey', secret: true }]);
   });
 
   it('withPendingAsset adds an uploaded:false slot; withoutAsset drops it and cleans assetUris', () => {

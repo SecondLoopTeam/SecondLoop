@@ -705,10 +705,12 @@ export function abortBrowserCheckpoint(
  * carries the bumped `version`, which the caller folds back into the reference so the step's
  * referenced hash invalidates on the next run.
  *
- * Paths/body match WP1's `secret-routes`: `PUT /workbench/secrets/:vaultId` writes a value,
- * `POST /workbench/secrets/reveal` decrypts one by **key** (never by vaultId), and
- * `DELETE /workbench/secrets/:vaultId` deletes. A control plane without them fails the call,
- * never the blackboard edit itself.
+ * Paths/body match WP1's `secret-routes`: `PUT /workbench/secrets/:vaultId` writes a value and
+ * `POST /workbench/secrets/reveal` decrypts one by **key** (never by vaultId). Deleting a
+ * shared parameter removes its `secretRefs` pointer only and deliberately leaves the vault row
+ * in place, so Undo can restore a still-filled pointer; the client therefore has no vault
+ * delete call. A control plane without these endpoints fails the call, never the blackboard
+ * edit itself.
  */
 export interface SaveSharedSecretResponse {
   vaultId: string;
@@ -744,8 +746,4 @@ export function revealSharedSecret(
     key,
     ...(graphId === undefined ? {} : { graphId }),
   });
-}
-
-export function deleteSharedSecret(vaultId: string): Promise<void> {
-  return send(`/workbench/secrets/${encodeURIComponent(vaultId)}`, 'DELETE');
 }

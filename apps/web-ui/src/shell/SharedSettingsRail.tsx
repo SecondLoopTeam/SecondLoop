@@ -52,6 +52,8 @@ export interface SharedSettingsRailProps {
   onRevealSecret(key: string): Promise<string>;
   /** Persist a sensitive value to the vault, then point `secretRefs` at it. */
   onSaveSecret(key: string, value: string, previousKey?: string): Promise<void>;
+  /** Rename a sensitive parameter without re-entering its value (migrates the vault pointer). */
+  onRenameSecret?(oldKey: string, newKey: string): Promise<void>;
   /** The parameter key or asset slot id the "前往补齐" jump wants pulsed into view. */
   highlightKey?: string;
   /** Bumped on each jump so re-clicking the same target re-triggers the pulse. */
@@ -101,14 +103,59 @@ export function withParam(
   let params = [...snapshot.params];
   const { key, value, previousKey } = options;
 
+  let inheritedMeta: SharedParamMeta | undefined;
   if (previousKey !== undefined && previousKey !== key) {
+    inheritedMeta = params.find((param) => param.key === previousKey);
     delete entries[previousKey];
     delete secretRefs[previousKey];
     params = params.filter((param) => param.key !== previousKey);
   }
   entries[key] = value;
   delete secretRefs[key];
-  params = upsertParamMeta(params, { key, secret: false });
+  params = upsertParamMeta(params, { ...(inheritedMeta ?? {}), key, secret: false });
+  return { ...snapshot, entries, params, secretRefs };
+}
+
+/**
+ * Rename a sensitive parameter in place, migrating its vault pointer and metadata (P1-1).
+ *
+ * The original `{vaultId, version, filled}` moves to the new key and the old key is dropped,
+ * so a filled secret keeps its value when only the key changes (the placeholder promises
+ * "输入新值（留空则保留）"). A brand-new pointer is minted only when the old key had none.
+ * Callers persist the result through `PUT /workbench`, the path that carries `secretRefs`.
+ */
+export function withRenamedSecret(
+  base: BlackboardSnapshot,
+  options: { oldKey: string; newKey: string; vaultId: string },
+): BlackboardSnapshotV2 {
+  const snapshot = normalizeBlackboard(base);
+  const { oldKey, newKey, vaultId } = options;
+  if (oldKey === newKey) return snapshot;
+  const entries = { ...snapshot.entries };
+  const secretRefs = { ...snapshot.secretRefs };
+  const previousRef = secretRefs[oldKey];
+  const oldParam = snapshot.params.find((param) => param.key === oldKey);
+  delete entries[oldKey];
+  delete entries[newKey];
+  delete secretRefs[oldKey];
+  delete secretRefs[newKey];
+  secretRefs[newKey] =
+    previousRef !== undefined ? { ...previousRef } : { vaultId, version: 0, filled: false };
+  const renamed: SharedParamMeta = { ...(oldParam ?? {}), key: newKey, secret: true };
+  const params: SharedParamMeta[] = [];
+  let placed = false;
+  for (const param of snapshot.params) {
+    if (param.key === oldKey) {
+      if (!placed) {
+        params.push(renamed);
+        placed = true;
+      }
+      continue;
+    }
+    if (param.key === newKey) continue;
+    params.push(param);
+  }
+  if (!placed) params.push(renamed);
   return { ...snapshot, entries, params, secretRefs };
 }
 
@@ -116,7 +163,8 @@ export function withParam(
  * Register a sensitive parameter with only its metadata + an (unfilled) vault pointer.
  *
  * An existing pointer keeps its version; a brand-new one starts `filled:false` so the runtime
- * and pre-flight read it as "待填写" until {@link onSaveSecret} bumps it.
+ * and pre-flight read it as "待填写" until {@link onSaveSecret} bumps it. Renaming an existing
+ * sensitive parameter migrates its pointer and metadata instead of minting an empty one.
  */
 export function withSecretPlaceholder(
   base: BlackboardSnapshot,
@@ -124,16 +172,14 @@ export function withSecretPlaceholder(
   vaultId: string,
   previousKey?: string,
 ): BlackboardSnapshotV2 {
+  if (previousKey !== undefined && previousKey !== key) {
+    return withRenamedSecret(base, { oldKey: previousKey, newKey: key, vaultId });
+  }
   const snapshot = normalizeBlackboard(base);
   const entries = { ...snapshot.entries };
   const secretRefs = { ...snapshot.secretRefs };
   let params = [...snapshot.params];
 
-  if (previousKey !== undefined && previousKey !== key) {
-    delete entries[previousKey];
-    delete secretRefs[previousKey];
-    params = params.filter((param) => param.key !== previousKey);
-  }
   // A secret's plaintext never rides in `entries`, even if a value was there before.
   delete entries[key];
   params = upsertParamMeta(params, { key, secret: true });
@@ -278,7 +324,22 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
       const existingPlain = typeof entries[originalKey] === 'string' ? (entries[originalKey] as string) : '';
       const valueToSave = editValue.trim() === '' ? existingPlain : editValue;
       if (valueToSave === '') {
-        props.onChange(withSecretPlaceholder(snapshot, targetKey, randomVaultId(), originalKey));
+        if (existingSecret && targetKey !== originalKey) {
+          // Rename only: migrate the vault pointer instead of dropping the filled secret.
+          if (props.onRenameSecret !== undefined) {
+            void props.onRenameSecret(originalKey, targetKey);
+          } else {
+            props.onChange(
+              withRenamedSecret(snapshot, {
+                oldKey: originalKey,
+                newKey: targetKey,
+                vaultId: randomVaultId(),
+              }),
+            );
+          }
+        } else {
+          props.onChange(withSecretPlaceholder(snapshot, targetKey, randomVaultId(), originalKey));
+        }
       } else {
         void props.onSaveSecret(targetKey, valueToSave, originalKey);
       }
@@ -312,7 +373,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
     setNewSecret(false);
   };
 
-  const toggleReveal = (key: string) => {
+  const toggleReveal = (key: string, trigger?: HTMLElement | null) => {
     if (revealed[key] !== undefined) {
       setRevealed((current) => {
         const next = { ...current };
@@ -323,6 +384,9 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
     }
     void props.onRevealSecret(key).then((value) => {
       setRevealed((current) => ({ ...current, [key]: value }));
+      // macOS Safari does not focus a clicked button, so clicking outside would never fire
+      // the card's onBlur. Focus the card (tabIndex=-1) so blur re-hiding works everywhere.
+      trigger?.closest<HTMLElement>('[data-rail-key]')?.focus();
     });
   };
 
@@ -394,6 +458,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                 <div
                   key={key}
                   data-rail-key={`param:${key}`}
+                  tabIndex={-1}
                   ref={(el) => {
                     if (props.highlightKey === key) pulseElRef.current = el;
                   }}
@@ -489,7 +554,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                               type="button"
                               disabled={!secretFilled}
                               aria-label={`${revealed[key] === undefined ? '显示' : '隐藏'} ${key}`}
-                              onClick={() => toggleReveal(key)}
+                              onClick={(event) => toggleReveal(key, event.currentTarget)}
                               className={`flex h-5 items-center justify-center rounded px-1 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken ${secretFilled ? '' : 'cursor-not-allowed opacity-40 hover:bg-transparent'}`}
                             >
                               {revealed[key] === undefined ? '显示' : '隐藏'}

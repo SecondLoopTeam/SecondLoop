@@ -299,14 +299,8 @@ async function buildMessages(
   const lines: string[] = [`Step: ${step.id} (${step.label})`];
   if (skillBody === null) lines.unshift(`Skill: ${step.skillRef?.skillId ?? 'light'}`);
 
-  const blackboardEntries = Object.entries(normalized.entries);
-  if (blackboardEntries.length > 0) {
-    lines.push('Blackboard:');
-    for (const [key, value] of blackboardEntries) {
-      lines.push(`- ${key}: ${renderValue(value)}`);
-    }
-  }
-
+  // Non-sensitive entries and their metadata are rendered once by `buildSharedSections`
+  // (`Shared parameters:`); a separate `Blackboard:` block duplicated every value (P2-6).
   lines.push(...(await buildSharedSections(deps, normalized)));
 
   if (context.planned.upstreamArtifacts.length > 0) {

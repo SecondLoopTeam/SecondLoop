@@ -1424,6 +1424,69 @@ export function isAllowedUploadHostPath(
   });
 }
 
+/**
+ * Resolve each allowed upload root through symlinks so real-path containment checks compare
+ * like with like.
+ *
+ * A configured root can itself be a symlink (macOS `/tmp` -> `/private/tmp`, or a symlinked
+ * `SECONDLOOP_STORAGE_ROOT`). Comparing a `realpath`'d file against the unresolved root string
+ * rejects every legitimate upload; roots that do not exist fall back to their lexical path.
+ */
+export async function resolveAllowedUploadDirs(dirs: readonly string[]): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const dir of dirs) {
+    if (typeof dir !== 'string' || dir === '') continue;
+    const lexical = resolvePath(dir);
+    resolved.push(await realpath(lexical).catch(() => lexical));
+  }
+  return resolved;
+}
+
+/**
+ * Validate and resolve the host files `browser_file_upload` is allowed to read.
+ *
+ * Both the lexical path and its `realpath` must stay inside the (real-path-normalised) allowed
+ * roots: a symlink sitting inside an allowed directory must not be able to point at
+ * `/etc/hosts` and slip past a prefix-only check.
+ */
+export async function resolveAllowedUploadPaths(
+  paths: readonly string[],
+  allowedDirs: readonly string[],
+  realAllowedDirs?: readonly string[],
+): Promise<string[]> {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    throw new Error('上传文件需要至少一个宿主文件路径');
+  }
+  if (allowedDirs.length === 0) {
+    throw new Error('当前浏览器未配置可上传的素材目录，无法上传文件');
+  }
+  const realDirs = realAllowedDirs ?? (await resolveAllowedUploadDirs(allowedDirs));
+  const hostPaths: string[] = [];
+  for (const path of paths) {
+    if (!isAllowedUploadHostPath(path, allowedDirs)) {
+      const name = typeof path === 'string' ? basename(path) : String(path);
+      throw new Error(`拒绝读取 ${name}：文件不在本运行共享素材或受控临时目录内`);
+    }
+    // Resolve symlinks and re-check containment: a symlink sitting inside an allowed root
+    // could otherwise point at `/etc/passwd` and slip past a prefix-only string check.
+    const real = await realpath(resolvePath(path)).catch(() => null);
+    if (real === null) {
+      throw new Error(`待上传的素材文件不存在或不可读：${basename(path)}`);
+    }
+    if (!isAllowedUploadHostPath(real, realDirs)) {
+      throw new Error(`拒绝读取 ${basename(path)}：文件不在本运行共享素材或受控临时目录内`);
+    }
+    hostPaths.push(real);
+  }
+  for (const hostPath of hostPaths) {
+    const info = await stat(hostPath).catch(() => null);
+    if (info === null || !info.isFile()) {
+      throw new Error(`待上传的素材文件不存在或不可读：${basename(hostPath)}`);
+    }
+  }
+  return hostPaths;
+}
+
 export function createSelfhostBrowserProvider(
   options: SelfhostBrowserProviderOptions,
 ): SelfhostBrowserProvider {
@@ -1443,6 +1506,12 @@ export function createSelfhostBrowserProvider(
   const allowedUploadDirs = (options.allowedUploadDirs ?? [])
     .filter((dir): dir is string => typeof dir === 'string' && dir !== '')
     .map((dir) => resolvePath(dir));
+  /** Symlink-resolved roots, computed once on first upload and reused for containment. */
+  let realAllowedUploadDirs: Promise<string[]> | null = null;
+  const getRealAllowedUploadDirs = (): Promise<string[]> => {
+    realAllowedUploadDirs ??= resolveAllowedUploadDirs(allowedUploadDirs);
+    return realAllowedUploadDirs;
+  };
   /** Listeners notified when a session is torn down, so an open Live View WS can close. */
   const releaseListeners = new Set<(sessionId: string, reason: string) => void>();
   /**
@@ -3947,37 +4016,13 @@ export function createSelfhostBrowserProvider(
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
-      if (!Array.isArray(paths) || paths.length === 0) {
-        throw new Error('上传文件需要至少一个宿主文件路径');
-      }
-      if (allowedUploadDirs.length === 0) {
-        throw new Error('当前浏览器未配置可上传的素材目录，无法上传文件');
-      }
       // Map + whitelist before Playwright reads anything: a path outside the shared-asset /
       // controlled-temp roots, or a relative path, is refused here rather than after a read.
-      const hostPaths: string[] = [];
-      for (const path of paths) {
-        if (!isAllowedUploadHostPath(path, allowedUploadDirs)) {
-          const name = typeof path === 'string' ? basename(path) : String(path);
-          throw new Error(`拒绝读取 ${name}：文件不在本运行共享素材或受控临时目录内`);
-        }
-        // Resolve symlinks and re-check containment: a symlink sitting inside an allowed root
-        // could otherwise point at `/etc/passwd` and slip past a prefix-only string check.
-        const real = await realpath(resolvePath(path)).catch(() => null);
-        if (real === null) {
-          throw new Error(`待上传的素材文件不存在或不可读：${basename(path)}`);
-        }
-        if (!isAllowedUploadHostPath(real, allowedUploadDirs)) {
-          throw new Error(`拒绝读取 ${basename(path)}：文件不在本运行共享素材或受控临时目录内`);
-        }
-        hostPaths.push(real);
-      }
-      for (const hostPath of hostPaths) {
-        const info = await stat(hostPath).catch(() => null);
-        if (info === null || !info.isFile()) {
-          throw new Error(`待上传的素材文件不存在或不可读：${basename(hostPath)}`);
-        }
-      }
+      const hostPaths = await resolveAllowedUploadPaths(
+        paths,
+        allowedUploadDirs,
+        await getRealAllowedUploadDirs(),
+      );
       const { locator } = locateTarget(record, target);
       try {
         await locator.setInputFiles(hostPaths, { timeout: 5_000 });

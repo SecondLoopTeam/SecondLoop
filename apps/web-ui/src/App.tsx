@@ -131,7 +131,7 @@ import {
   PreviewPendingBanner,
   PreviewingNotice,
 } from './shell/DiffAndDraft.js';
-import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
+import { SharedSettingsRail, withRenamedSecret } from './shell/SharedSettingsRail.js';
 import type { SharedAssetUploadOptions } from './shell/SharedSettingsRail.js';
 import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
@@ -354,11 +354,17 @@ function stableBlackboard(
 export function withSavedSecretMeta(
   params: readonly SharedParamMeta[],
   key: string,
+  previousKey?: string,
 ): SharedParamMeta[] {
-  const next = [...params];
-  const index = next.findIndex((param) => param.key === key);
-  if (index >= 0) next[index] = { ...next[index], key, secret: true };
-  else next.push({ key, secret: true });
+  const existing = params.find((param) => param.key === key);
+  const previous =
+    previousKey !== undefined && previousKey !== key
+      ? params.find((param) => param.key === previousKey)
+      : undefined;
+  const next = params.filter(
+    (param) => param.key !== key && (previousKey === undefined || param.key !== previousKey),
+  );
+  next.push({ ...(previous ?? {}), ...(existing ?? {}), key, secret: true });
   return next;
 }
 
@@ -2248,6 +2254,12 @@ export function App() {
   const handleUploadSharedAssets = useCallback(
     async (files: File[], options: SharedAssetUploadOptions = {}) => {
       if (files.length === 0) return;
+      // An upload is its own proposal; cancel a pending debounced blackboard edit so the two
+      // snapshots cannot race and overwrite each other (Issue #33 P2-3).
+      if (blackboardTimer.current !== null) {
+        clearTimeout(blackboardTimer.current);
+        blackboardTimer.current = null;
+      }
       try {
         let next = normalizeBlackboard(
           blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
@@ -2336,10 +2348,9 @@ export function App() {
         if (prev !== key) {
           delete entries[prev];
           delete secretRefs[prev];
-          params = params.filter((param) => param.key !== prev);
         }
         delete entries[key];
-        params = withSavedSecretMeta(params, key);
+        params = withSavedSecretMeta(params, key, prev);
         secretRefs[key] = {
           vaultId: saved.vaultId,
           version: saved.version,
@@ -2351,6 +2362,54 @@ export function App() {
         // The `secretRefs` pointer rides the whole-draft save, not a `setBlackboard` mutation:
         // the mutation fold preserves existing refs but cannot introduce a new/renamed one, so
         // `PUT /workbench` is the path that persists the vault pointer alongside the metadata.
+        await saveWorkbench({
+          graph,
+          blackboard: next,
+          positions: workbench.positions,
+          baseRevision: preview.revision,
+          ...(graphId === null ? {} : { graphId }),
+        });
+        const state = await workbench.reload();
+        dispatch({
+          type: 'reset',
+          revision: state.revision,
+          canUndo: state.canUndo,
+          canRedo: state.canRedo,
+        });
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        reportError(cause);
+      }
+    },
+    [blackboard, graph, preview.revision, reloadAfterConflict, reportError, workbench],
+  );
+
+  /**
+   * Rename a sensitive parameter without re-entering its value (Issue #33 P1-1).
+   *
+   * `withRenamedSecret` migrates the original `{vaultId, version, filled}` pointer and the
+   * parameter metadata to the new key. No vault write happens; the pointer move is persisted
+   * through `PUT /workbench`, the whole-draft save that carries `secretRefs`.
+   */
+  const handleRenameSecret = useCallback(
+    async (oldKey: string, newKey: string): Promise<void> => {
+      if (graph === null || oldKey === newKey) return;
+      const base = normalizeBlackboard(
+        blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
+      );
+      const vaultId =
+        base.secretRefs[oldKey]?.vaultId ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `vault-${String(Date.now())}`);
+      try {
+        const current = normalizeBlackboard(workbench.blackboard ?? base);
+        const next = withRenamedSecret(current, { oldKey, newKey, vaultId });
+        workbench.setBlackboard(next);
+        const graphId = activeGraphIdRef.current;
         await saveWorkbench({
           graph,
           blackboard: next,
@@ -3864,6 +3923,7 @@ export function App() {
           onUploadAssets={(files, options) => void handleUploadSharedAssets(files, options)}
           onRevealSecret={handleRevealSecret}
           onSaveSecret={handleSaveSecret}
+          onRenameSecret={handleRenameSecret}
           highlightKey={railHighlight?.key}
           highlightNonce={railHighlight?.nonce}
         />

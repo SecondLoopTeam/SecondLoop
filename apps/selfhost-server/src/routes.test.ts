@@ -580,6 +580,148 @@ describe('PUT /workbench pushUndo passthrough', () => {
 });
 
 /**
+ * Renaming a filled sensitive parameter with an empty value must migrate its vault pointer
+ * through `PUT /workbench` and persist it, so the secret does not degrade to 待填写 (P1-1);
+ * deleting it must leave no pointer for a reload to resurrect.
+ */
+describe('PUT /workbench sensitive rename persistence (P1-1)', () => {
+  function harness() {
+    let stored: {
+      graph: unknown;
+      blackboard: unknown;
+      positions: Record<string, unknown>;
+      revision: number;
+    } = {
+      graph: { graphId: 'graph-a', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 2 },
+      blackboard: {
+        version: 2,
+        contentHash: '',
+        entries: {},
+        assetUris: {},
+        params: [{ key: 'apiKey', secret: true, label: '后台密码' }],
+        secretRefs: { apiKey: { vaultId: 'v-old', version: 3, filled: true } },
+        assets: [],
+      },
+      positions: {},
+      revision: 1,
+    };
+    const save = vi.fn(async (params: {
+      graph: unknown;
+      blackboard: unknown;
+      positions: Record<string, unknown>;
+      baseRevision?: number;
+    }) => {
+      if (params.baseRevision !== undefined && params.baseRevision !== stored.revision) {
+        return { ok: false as const, revision: stored.revision };
+      }
+      stored = {
+        graph: params.graph,
+        blackboard: params.blackboard,
+        positions: params.positions,
+        revision: stored.revision + 1,
+      };
+      return { ok: true as const, revision: stored.revision, canUndo: true, canRedo: false };
+    });
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      workbench: {
+        load: async () => stored,
+        save,
+        canUndo: async () => true,
+        canRedo: async () => false,
+      },
+      secretVault: {
+        describe: async (_workspaceId: string, vaultId: string) =>
+          vaultId === 'v-old' ? { vaultId, version: 3, filled: true } : null,
+      },
+      durableRunner: { runner: { sendHumanSignal: vi.fn() } },
+      sandbox: { abortJob: vi.fn(), killJob: vi.fn() },
+      repository: { getActiveJobId: async () => null },
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), stored: () => stored };
+  }
+
+  function putRequest(blackboard: unknown): Request {
+    return new Request('http://127.0.0.1/workbench', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        graph: { graphId: 'graph-a', version: 1, nodes: [], edges: [] },
+        blackboard,
+        positions: {},
+        baseRevision: 1,
+        graphId: 'graph-a',
+      }),
+    });
+  }
+
+  it('persists the migrated pointer under the new key and drops the old one', async () => {
+    const { app, stored } = harness();
+    const renamed = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'dbKey', secret: true, label: '后台密码' }],
+      secretRefs: { dbKey: { vaultId: 'v-old', version: 3, filled: true } },
+      assets: [],
+    };
+
+    const response = await app.request(putRequest(renamed));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      blackboard: { params: Array<{ key: string }>; secretRefs: Record<string, unknown> };
+    };
+    expect(body.blackboard.secretRefs).toEqual({
+      dbKey: { vaultId: 'v-old', version: 3, filled: true },
+    });
+    expect(body.blackboard.params.map((param) => param.key)).toEqual(['dbKey']);
+    expect(
+      (stored().blackboard as { secretRefs: Record<string, unknown> }).secretRefs,
+    ).toEqual({ dbKey: { vaultId: 'v-old', version: 3, filled: true } });
+
+    const loaded = await app.request('http://127.0.0.1/workbench?graphId=graph-a');
+    const state = (await loaded.json()) as {
+      blackboard: { secretRefs: Record<string, unknown>; params: Array<{ key: string }> };
+    };
+    expect(state.blackboard.secretRefs).toEqual({
+      dbKey: { vaultId: 'v-old', version: 3, filled: true },
+    });
+    expect(state.blackboard.params.map((param) => param.key)).toEqual(['dbKey']);
+  });
+
+  it('drops a deleted secret pointer so it does not resurrect on reload', async () => {
+    const { app } = harness();
+    const deleted = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [],
+      secretRefs: {},
+      assets: [],
+    };
+
+    const response = await app.request(putRequest(deleted));
+    expect(response.status).toBe(200);
+
+    const loaded = await app.request('http://127.0.0.1/workbench?graphId=graph-a');
+    const state = (await loaded.json()) as {
+      blackboard: { params: unknown[]; secretRefs: Record<string, unknown> };
+    };
+    expect(state.blackboard.params).toEqual([]);
+    expect(state.blackboard.secretRefs).toEqual({});
+  });
+});
+
+/**
  * `buildRunView` has to expose the few extra facts the run-data panel reads: per-node timing,
  * a step's upstream artifact ids, an artifact's producing step, and an entry artifact's
  * source input. They are additive — every existing field keeps its meaning — but a reader

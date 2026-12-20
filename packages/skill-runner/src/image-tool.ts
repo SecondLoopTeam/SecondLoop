@@ -61,7 +61,7 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
           type: 'array',
           items: { type: 'string' },
           description:
-            'Optional names of uploaded shared assets (in /workspace/input/shared) to use as visual references for this image.',
+            'Optional names of uploaded shared assets (in /workspace/input/shared) to use as visual references. Note: the current gateway does not yet support reference images (it returns an explicit 501), so omit this unless the gateway has been upgraded.',
         },
       },
       required: ['prompt'],

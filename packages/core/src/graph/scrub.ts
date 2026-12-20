@@ -90,13 +90,13 @@ export function scrubKnownSecrets(text: string, values: readonly string[]): stri
  * `key = value` for anything that looks like a credential key, preserving the key name.
  *
  * The leading `\b` stops `max_token`, `access_token`-style compounds that are not in the list,
- * and identifier suffixes from being read as a bare `token`. The `"?` after the key lets the
- * JSON form `{"token":"xyz"}` match (the quote sits between the key and the colon), which the
- * old regex missed entirely. `true`/`false`/`null` values are left untouched by the replacer
- * below, so `secret: true` is not corrupted.
+ * and identifier suffixes from being read as a bare `token`. The optional opening quote is
+ * captured and required to close after the key so the JSON form `{"token":"xyz"}` matches
+ * without swallowing the key's closing quote (which used to turn valid JSON into broken text).
+ * `true`/`false`/`null` and empty values are left untouched by the replacer below.
  */
 const CREDENTIAL_ASSIGNMENT =
-  /\b(passphrase|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|auth[_-]?token)"?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}]+)/gi;
+  /("?)\b(passphrase|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|auth[_-]?token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}]+)/gi;
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/g;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
@@ -108,12 +108,20 @@ const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/gi;
 export function scrubPatterns(text: string): string {
   if (text === '') return text;
   let out = text;
-  out = out.replace(CREDENTIAL_ASSIGNMENT, (match, key: string, rawValue: string) => {
-    // A boolean/null marker is configuration, not a credential.
-    const bare = rawValue.replace(/^["']|["']$/g, '').trim();
-    if (/^(true|false|null)$/iu.test(bare)) return match;
-    return `${key}=${SCRUB_PLACEHOLDER}`;
-  });
+  out = out.replace(
+    CREDENTIAL_ASSIGNMENT,
+    (match, quote: string, key: string, separator: string, rawValue: string) => {
+      // A boolean/null marker or an empty value is configuration, not a credential.
+      const bare = rawValue.replace(/^["']|["']$/g, '').trim();
+      if (bare === '' || /^(true|false|null)$/iu.test(bare)) return match;
+      // A quoted key followed by `:` is JSON: keep the quotes and separator so the scrubbed
+      // document still parses. Non-JSON `key: value` / `key=value` keeps the compact form.
+      if (quote === '"' && separator.trim() === ':') {
+        return `"${key}": "${SCRUB_PLACEHOLDER}"`;
+      }
+      return `${key}=${SCRUB_PLACEHOLDER}`;
+    },
+  );
   out = out.replace(BEARER_TOKEN, `Bearer ${SCRUB_PLACEHOLDER}`);
   out = out.replace(AWS_ACCESS_KEY, SCRUB_PLACEHOLDER);
   out = out.replace(OPENAI_KEY, SCRUB_PLACEHOLDER);
