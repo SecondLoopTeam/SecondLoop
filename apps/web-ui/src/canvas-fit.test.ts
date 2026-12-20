@@ -26,6 +26,9 @@ describe('canvas auto-fit', () => {
   });
 
   it('fits with a comfortable padding so nodes do not touch the panel edge', () => {
-    expect(canvas()).toContain('padding: 0.2');
+    // @xyflow/react 13's parsePadding floors a bare number (0.2 → 0px), so fitView padding
+    // needs a unit-bearing string to take effect.
+    expect(canvas()).toContain("padding: '15%'");
+    expect(canvas()).toContain("fitViewOptions={{ padding: '15%' }}");
   });
 });

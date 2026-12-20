@@ -270,4 +270,34 @@ describe('projectBuildEvent', () => {
     expect(failed.status).toBe('failed');
     expect(failed.failed).toEqual({ message: '上游模型鉴权失败', code: '401' });
   });
+
+  it('does not revert drafting to active when reasoning arrives after the first draft', () => {
+    const afterDraft = fold([
+      ev({ kind: 'ability_loaded', skillCount: 2, accountCount: 1, durationMs: 200 }),
+      ev({ kind: 'reasoning_delta', text: '先识别平台，' }),
+      ev({
+        kind: 'draft_ready',
+        round: 1,
+        mutations: [entryNode(), fetchStep(), connectEdge],
+      }),
+    ]);
+    expect(afterDraft.stages.find((stage) => stage.key === 'drafting')?.status).toBe('done');
+    expect(afterDraft.stages.find((stage) => stage.key === 'validating')?.status).toBe('active');
+
+    // Round 2 repair streams fresh reasoning; step 2 must stay done and step 3 stay active.
+    const round2 = projectBuildEvent(afterDraft, ev({ kind: 'round_started', round: 2 }));
+    const withRepairReasoning = projectBuildEvent(
+      round2,
+      ev({ kind: 'reasoning_delta', text: '修复字段映射。' }),
+    );
+    expect(withRepairReasoning.reasoning).toBe('先识别平台，修复字段映射。');
+    expect(withRepairReasoning.reasoningChars).toBe('先识别平台，修复字段映射。'.length);
+    expect(withRepairReasoning.stages.find((stage) => stage.key === 'drafting')?.status).toBe(
+      'done',
+    );
+    expect(withRepairReasoning.stages.find((stage) => stage.key === 'validating')?.status).toBe(
+      'active',
+    );
+    expect(withRepairReasoning.status).toBe('repairing');
+  });
 });

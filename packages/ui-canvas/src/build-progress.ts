@@ -332,7 +332,22 @@ export function projectBuildEvent(
     case 'reasoning_delta': {
       next.reasoning = state.reasoning + event.text;
       next.reasoningChars = state.reasoningChars + event.text.length;
-      if (state.status !== 'paused' && state.status !== 'stopped' && state.status !== 'failed') {
+      // Only the initial drafting phase lights step 2. Once the first draft exists (stage
+      // done, a graph, or round 2+), later reasoning streams are appended without pulling
+      // the timeline back from validating/repairing to drafting.
+      const draftingDone = state.stages.some(
+        (stage) => stage.key === 'drafting' && stage.status === 'done',
+      );
+      const isInitialDrafting =
+        !draftingDone &&
+        state.round < 2 &&
+        state.draftGraph === null &&
+        state.draftRound === null &&
+        state.status !== 'paused' &&
+        state.status !== 'stopped' &&
+        state.status !== 'failed' &&
+        state.status !== 'settled';
+      if (isInitialDrafting) {
         next.stages = setStage(state.stages, 'drafting', 'active');
       }
       return next;
