@@ -292,3 +292,143 @@ describe('multi-candidate branch comparison', () => {
     expect(html).toContain('并排比稿 (2 方案)');
   });
 });
+
+/**
+ * An entry card is the run's input, not a generated product. It must never paint the busy
+ * banner or its spinner, even if the backend hands it a `queued`/`running` state — the card
+ * stays quiet and shows only the 入口 label plus the input/material (Route A hardening).
+ */
+describe('entry card never renders the busy banner', () => {
+  const withState = (state: 'queued' | 'running'): CanvasRuntimeValue =>
+    runtime('detail', {
+      runtimes: {
+        n1: { state, attempt: 1, awaitingApproval: false, branchCandidates: [] },
+      },
+    });
+
+  it('never spins for an entry card, whatever state it receives', () => {
+    for (const state of ['queued', 'running'] as const) {
+      const html = render(
+        React.createElement(ArtifactCard, props(artifactData({ entry: true }))),
+        withState(state),
+      );
+      expect(html).not.toContain('data-busy="true"');
+      expect(html).not.toContain('等待生成…');
+      expect(html).not.toContain('生成中…');
+      expect(html).not.toContain('animate-spin');
+    }
+  });
+
+  it('keeps the 入口 label and input field on the quiet entry card', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ entry: true }))),
+      withState('queued'),
+    );
+    expect(html).toContain('入口');
+    expect(html).toContain('data-source-input="true"');
+  });
+
+  it('still shows the busy banner on a non-entry product card', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ entry: false }))),
+      withState('queued'),
+    );
+    expect(html).toContain('data-busy="true"');
+    expect(html).toContain('等待生成…');
+  });
+});
+
+/**
+ * Aborted is not failed. An operator stop must read as a gentle amber state — the same
+ * vocabulary the StepCard uses — never the red failure box or its red solid rerun button.
+ */
+describe('aborted product card uses the gentle amber stop', () => {
+  const aborted = (): string =>
+    render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        runtimes: {
+          n1: { state: 'aborted', attempt: 1, awaitingApproval: false, branchCandidates: [] },
+        },
+      }),
+    );
+
+  it('renders an amber aborted block, not the red failure state', () => {
+    const html = aborted();
+    expect(html).toContain('data-artifact-aborted="true"');
+    expect(html).toContain('已中止');
+    expect(html).toContain('bg-warning-soft');
+    // Never the failure vocabulary or the red solid rerun button.
+    expect(html).not.toContain('这个产物没有生成成功');
+    expect(html).not.toContain('bg-danger-solid');
+    expect(html).not.toContain('bg-danger-soft');
+  });
+
+  it('offers the same soft retry scopes as the step card', () => {
+    const html = aborted();
+    expect(labels(html, '仅重试此步')).toBe(1);
+    expect(labels(html, '重跑下游')).toBe(1);
+  });
+});
+
+/**
+ * A failed/aborted/skipped product has no artifact, so the prose placeholder would render as
+ * an empty grey strip between the title and the status box. It must be suppressed there, while
+ * a real preview still renders.
+ */
+describe('empty preview strip is suppressed on terminal products', () => {
+  const withState = (over: {
+    state: 'failed' | 'aborted' | 'skipped' | 'succeeded';
+    error?: string;
+    skipReason?: string;
+    artifact?: ReturnType<typeof envelope>;
+    previews?: CanvasRuntimeValue['previews'];
+  }): string =>
+    render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        runtimes: {
+          n1: {
+            state: over.state,
+            attempt: 1,
+            awaitingApproval: false,
+            branchCandidates: [],
+            ...(over.error === undefined ? {} : { error: over.error }),
+            ...(over.skipReason === undefined ? {} : { skipReason: over.skipReason }),
+            ...(over.artifact === undefined ? {} : { artifact: over.artifact }),
+          },
+        },
+        ...(over.previews === undefined ? {} : { previews: over.previews }),
+      }),
+    );
+
+  it('does not render the empty prose container on a failed product with no content', () => {
+    const html = withState({ state: 'failed', error: 'fetch failed' });
+    expect(html).not.toContain('data-artifact-prose');
+    // The failure box still shows.
+    expect(html).toContain('bg-danger-soft');
+  });
+
+  it('does not render the empty prose container on an aborted product', () => {
+    expect(withState({ state: 'aborted' })).not.toContain('data-artifact-prose');
+  });
+
+  it('does not render the empty prose container on a skipped product, and stays neutral', () => {
+    const html = withState({ state: 'skipped', skipReason: 'stale' });
+    expect(html).not.toContain('data-artifact-prose');
+    expect(html).toContain('已跳过');
+    expect(html).not.toContain('bg-danger-soft');
+  });
+
+  it('still renders prose for a succeeded product with real content', () => {
+    const html = withState({
+      state: 'succeeded',
+      artifact: envelope(),
+      previews: {
+        n1: { artifactId: 'art-1', media: 'markdown', text: '第一行\n第二行', url: 'http://x', sizeBytes: 128 },
+      },
+    });
+    expect(html).toContain('data-artifact-prose');
+    expect(html).toContain('第一行');
+  });
+});

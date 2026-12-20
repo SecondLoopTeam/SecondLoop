@@ -69,6 +69,7 @@ import {
   projectBuildEvent,
   useWorkbench,
   toolActionSummary,
+  zoomReadout,
 } from '@secondloop/ui-canvas';
 import type {
   AgentMode,
@@ -76,6 +77,7 @@ import type {
   BranchCompareCandidate,
   BrokenLink,
   BuildSettledSummary,
+  CanvasHandle,
   DecisionOptions,
   FlowHighlight,
   LinkingAction,
@@ -495,6 +497,14 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   /** Whether the bottom run-data panel is expanded. */
   const [dataPanelExpanded, setDataPanelExpanded] = useState(false);
+  /**
+   * The canvas bottom dock element the collapsed "修改工作流" capsule is portaled into, so it
+   * shares one centred row with the run-data capsule and both are measured against the
+   * visible canvas `<section>` rather than the whole row (which also holds the settings rail
+   * and the right-hand drawers). Held in state, not a ref, because the portaling panel lives
+   * outside the section and only learns the target once the dock has mounted.
+   */
+  const [agentTriggerTarget, setAgentTriggerTarget] = useState<HTMLDivElement | null>(null);
   /** Whether the ⌘K command palette is open. */
   const [paletteOpen, setPaletteOpen] = useState(false);
   /**
@@ -727,7 +737,11 @@ export function App() {
     panelOpenRef.current = agentPanelOpen;
     setFitViewKey((value) => value + 1);
   }, [agentPanelOpen]);
-  const [zoom, setZoom] = useState(1);
+  // The real canvas viewport zoom, reported up by the canvas. It is the single source of
+  // truth for the percentage shown in the zoom cluster and for the ± buttons' disabled
+  // state; the local copy only mirrors it for rendering.
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const canvasRef = useRef<CanvasHandle>(null);
   const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
   /** 从画布直接打开「对比 AI 原稿」时定位到的审校弹窗页签。 */
@@ -3826,7 +3840,7 @@ export function App() {
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
 
-  const zoomPercent = Math.round(zoom * 100);
+  const { zoomPercent, canZoomIn, canZoomOut } = zoomReadout(canvasZoom);
 
   /** Open the in-place rename editor on the selected node (F2 / the palette's rename). */
   const requestRename = useCallback(() => {
@@ -4440,7 +4454,9 @@ export function App() {
           ) : (
             <>
               <Canvas
+                ref={canvasRef}
                 fitViewKey={fitViewKey}
+                onViewportChange={setCanvasZoom}
                 graph={graph}
                 positions={workbench.positions}
                 run={run}
@@ -4548,24 +4564,44 @@ export function App() {
               {buildJob === null ? (
               <ZoomCluster
                 zoomPercent={zoomPercent}
-                onZoomIn={() => setZoom((value) => Math.min(2.5, value + 0.1))}
-                onZoomOut={() => setZoom((value) => Math.max(0.1, value - 0.1))}
+                zoomOutDisabled={!canZoomOut}
+                zoomInDisabled={!canZoomIn}
+                onZoomIn={() => canvasRef.current?.zoomIn()}
+                onZoomOut={() => canvasRef.current?.zoomOut()}
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
               ) : null}
 
-              {/* Collapsed, the run-data panel is a capsule on the canvas floor just left
-                  of the "修改工作流" trigger (both anchor to the canvas centre, so they sit
-                  shoulder-to-shoulder). Expanded, it is *not* drawn here at all: the shell
-                  renders it as the flex-none block below this row (see the dock after the
-                  row), so the canvas — and the zoom cluster, the minimap and the trigger
-                  capsule with it — gives up the panel's height instead of being covered
-                  by it. */}
-              {dataPanelExpanded || buildJob !== null ? null : (
-                <div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]">
-                  <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
+              {/* The collapsed run-data capsule and the "修改工作流" trigger share one bottom
+                  dock inside the canvas. It is centred on the visible canvas `<section>` —
+                  not on the whole row — so it stays centred whether the settings rail is
+                  open, a node drawer or the agent panel is docked on the right, or either is
+                  closed. A container query widens it to a single centred row once the visible
+                  canvas is wide enough, and otherwise stacks the two capsules centred and
+                  lifted above the bottom-left zoom cluster so nothing overlaps. The outer
+                  layer is `pointer-events-none` so it never eats canvas drags; only the two
+                  capsules opt back in. Expanded, the panel is not drawn here at all — the
+                  shell renders it as the flex-none block below the row (see the dock after
+                  the row), so the canvas gives up its height instead of being covered.
+                  While a build foreground owns the canvas, the whole dock (run data and the
+                  agent trigger) is hidden with the rest of the floor chrome. */}
+              {buildJob !== null ? null : (
+              <div
+                data-canvas-bottom-dock=""
+                className="pointer-events-none absolute inset-0 z-30 @container flex items-end justify-center"
+              >
+                <div className="flex flex-col items-center gap-2 px-3 pb-16 @min-[48rem]:flex-row @min-[48rem]:justify-center @min-[48rem]:pb-3">
+                  {dataPanelExpanded ? null : (
+                    <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
+                  )}
+                  <div
+                    ref={setAgentTriggerTarget}
+                    data-canvas-dock-trigger=""
+                    className="pointer-events-auto empty:hidden"
+                  />
                 </div>
+              </div>
               )}
             </>
           )}
@@ -4619,6 +4655,7 @@ export function App() {
           busyCanvas={preview.status !== 'idle'}
           hasOpenPreview={preview.preview !== null}
           suppressed={dataPanelExpanded}
+          triggerPortalTarget={agentTriggerTarget}
           onPreviewProposal={(mutations, summary, conflicts) =>
             void propose(mutations, '调整工作流', {
               mutations,

@@ -385,19 +385,96 @@ describe('run data panel docking (P1-4)', () => {
     expect(app.indexOf('<WorkflowAgentPanel')).toBeLessThan(dock);
   });
 
-  it('draws only the collapsed capsule inside the canvas, and only while collapsed', () => {
+  it('draws the collapsed capsule inside the canvas, within the unified bottom dock', () => {
     expect(app).not.toContain('expanded={dataPanelExpanded}');
-    // Also hidden while a build foreground owns the canvas (buildJob !== null).
-    expect(app).toContain('{dataPanelExpanded || buildJob !== null ? null : (');
+    // Exactly one collapsed-capsule placement: a pointer-events-auto wrapper inside the dock.
     expect(app).toMatch(
-      /dataPanelExpanded \|\| buildJob !== null \? null : \(\s*<div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-\[calc\(50%\+8px\)\]">\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}/u,
+      /dataPanelExpanded \? null : \(\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}<\/div>/u,
     );
+    // The whole dock (run data + agent trigger) is hidden while a build foreground owns the
+    // canvas, with the rest of the floor chrome.
+    expect(app).toMatch(
+      /buildJob !== null \? null : \(\s*<div\s+data-canvas-bottom-dock=""/u,
+    );
+    // It lives inside the canvas `<section>`, so it is measured against the visible canvas.
+    const capsule = app.indexOf('{renderRunDataPanel(false)}');
+    expect(capsule).toBeGreaterThan(0);
+    expect(capsule).toBeLessThan(app.indexOf('</section>'));
   });
 
   it('mounts both placements from one helper so their wiring cannot drift', () => {
     expect(app).toContain('const renderRunDataPanel = (expanded: boolean) => (');
     expect(app).toContain('expanded={expanded}');
     expect(app).toContain('onToggleExpanded={() => setDataPanelExpanded((value) => !value)}');
+  });
+});
+
+describe('canvas bottom dock (unified centring)', () => {
+  const dockAnchor = '@container flex items-end justify-center';
+
+  it('puts the run-data capsule and the agent trigger in one centred bottom dock', () => {
+    // One container that is absolutely positioned and horizontally centred.
+    expect(app).toContain(`pointer-events-none absolute inset-0 z-30 ${dockAnchor}`);
+    // The run-data capsule and the trigger portal target are siblings inside that dock.
+    expect(app).toMatch(
+      /dataPanelExpanded \? null : \(\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}<\/div>\s*\)\}\s*<div\s+ref=\{setAgentTriggerTarget\}/u,
+    );
+    // The dock is inside the canvas `<section>`, not a sibling of it.
+    const dock = app.indexOf(dockAnchor);
+    expect(dock).toBeGreaterThan(app.indexOf('<section className="relative min-w-0 flex-1'));
+    expect(dock).toBeLessThan(app.indexOf('</section>'));
+  });
+
+  it('never puts a container-query variant on the @container element itself', () => {
+    // A container query matches an ANCESTOR container, never the element declaring
+    // `@container`, so a self-query (e.g. `@container ... @min-[48rem]:pb-3`) is a permanently
+    // dead rule. The width switch must live on a CHILD of the container (P1).
+    const match = app.match(/className="([^"]*@container[^"]*)"/u);
+    expect(match).not.toBeNull();
+    const containerClass = match?.[1] ?? '';
+    expect(containerClass).not.toMatch(/@min-\[/u);
+    expect(containerClass).not.toMatch(/@max-\[/u);
+    // The width-dependent padding/row switch lives on the child, querying the ancestor.
+    expect(app).toContain('@min-[48rem]:flex-row');
+    expect(app).toContain('@min-[48rem]:pb-3');
+  });
+
+  it('removes the hard-coded offset hacks that broke centring', () => {
+    // Split so Tailwind's source scan never sees a real class token and emits dead CSS (P2-3).
+    const oldRight = 'md:right-' + '[calc(50%' + '+8px)]';
+    const oldTranslate = 'md:translate-x-' + '[8px]';
+    expect(app).not.toContain(oldRight);
+    expect(read('./CanvasFloating.tsx')).not.toContain(oldTranslate);
+  });
+
+  it('keeps the dock pointer-transparent, with only the capsules interactive', () => {
+    const dock = app.match(/data-canvas-bottom-dock[\s\S]*?data-canvas-dock-trigger[\s\S]*?\/>/u);
+    expect(dock).not.toBeNull();
+    const block = dock?.[0] ?? '';
+    // Outer layer is pointer-transparent...
+    expect(block).toContain('pointer-events-none absolute inset-0 z-30 @container');
+    // ...both the run-data wrapper AND the trigger slot opt back in...
+    expect((block.match(/pointer-events-auto/gu) ?? []).length).toBeGreaterThanOrEqual(2);
+    // ...and the empty trigger slot collapses so a lone capsule centres exactly.
+    expect(block).toContain('empty:hidden');
+  });
+
+  it('stacks on a narrow canvas and rows up when wide, never forcing one line', () => {
+    expect(app).toMatch(/flex flex-col items-center gap-2[^"]*@min-\[48rem\]:flex-row/u);
+  });
+
+  it('portals the trigger into the dock while keeping its state in the body', () => {
+    // The target is threaded from App through the panel props, never hard-coded to a DOM node.
+    expect(app).toContain('triggerPortalTarget={agentTriggerTarget}');
+    expect(app).toContain(
+      'const [agentTriggerTarget, setAgentTriggerTarget] = useState<HTMLDivElement | null>(null)',
+    );
+    const surface = read('./WorkflowAgentTriggerSurface.tsx');
+    expect(surface).toContain('createPortal');
+    // The trigger keeps its own state ownership: the surface forwards running/onOpen verbatim.
+    expect(surface).toContain('running={props.running}');
+    // The body still owns `useChat`; the dock never re-derives the running flag.
+    expect(read('./WorkflowAgentPanelBody.tsx')).toContain('useChat(');
   });
 });
 

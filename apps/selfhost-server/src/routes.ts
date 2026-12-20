@@ -78,7 +78,9 @@ import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
 import {
   checkpointStatus,
+  deriveArtifactNodeState,
   deriveRunStatus,
+  entryArtifactIdSet,
   hasOwnTerminalEvent,
   stateFromEvents,
   stateFromProducedArtifacts,
@@ -1664,6 +1666,18 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   const artifactNodeIds = new Set(
     graph.nodes.filter((node) => isArtifactNode(node)).map((node) => node.id),
   );
+  // Entry artifacts never run, so they must never be derived as busy — see run-status.ts.
+  const entryIds = entryArtifactIdSet(graph);
+  // Only `data` step_to_artifact edges name a real producer: a loop edge points from the
+  // checking step back at the artifact to redo, and branch/prune edges are structural
+  // markers, so filtering on direction alone lets a loop step shadow the true producer.
+  const producersByArtifact = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    if (edge.direction !== 'step_to_artifact' || edge.kind !== 'data') continue;
+    const list = producersByArtifact.get(edge.target);
+    if (list === undefined) producersByArtifact.set(edge.target, [edge.source]);
+    else list.push(edge.source);
+  }
   const artifactStateById = new Map<string, string>();
   for (const node of graph.nodes) {
     if (!isArtifactNode(node)) continue;
@@ -1673,9 +1687,19 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ) ?? (await resolveCachedArtifact(deps, events, node.id));
     const execution = executions.find((entry) => entry.nodeId === node.id);
     const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
+    const producerNodeIds = producersByArtifact.get(node.id);
     artifactStateById.set(
       node.id,
-      execution?.state ?? stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined),
+      deriveArtifactNodeState({
+        events,
+        nodeId: node.id,
+        awaiting,
+        answered,
+        hasRecordedArtifact: recorded !== undefined,
+        isEntry: entryIds.has(node.id),
+        ...(execution?.state === undefined ? {} : { executionState: execution.state }),
+        ...(producerNodeIds === undefined ? {} : { producerNodeIds }),
+      }),
     );
   }
 
@@ -1709,7 +1733,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // in the switcher while its detail said `succeeded`.
     const ownEvents = events.filter((event) => event.nodeId === node.id);
     const producedIds = graph.edges
-      .filter((edge) => edge.source === node.id && edge.direction === 'step_to_artifact')
+      .filter(
+        (edge) =>
+          edge.source === node.id && edge.direction === 'step_to_artifact' && edge.kind === 'data',
+      )
       .map((edge) => edge.target);
     const producedStates = producedIds
       .map((id) => artifactStateById.get(id))
@@ -1719,10 +1746,15 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         ? stateFromProducedArtifacts(producedStates, ownEvents)
         : undefined;
 
-    const state =
-      derivedState ??
-      execution?.state ??
-      stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined);
+    const state = isArtifactNode(node)
+      ? // Artifact nodes use the entry/producer-aware derivation computed above, which already
+        // folds in any (possibly stale) `node_executions.state`.
+        (artifactStateById.get(node.id) ??
+        execution?.state ??
+        stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined, entryIds.has(node.id)))
+      : (derivedState ??
+        execution?.state ??
+        stateFromEvents(events, node.id, awaiting, answered, recorded !== undefined));
     const attemptForNode =
       execution?.attempt ??
       events.filter((event) => event.nodeId === node.id).reduce((max, event) => Math.max(max, event.attempt ?? 0), 0);
@@ -1894,7 +1926,8 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // is what a replay samples.
     const producerStepId = isArtifactNode(node)
       ? graph.edges.find(
-          (edge) => edge.direction === 'step_to_artifact' && edge.target === node.id,
+          (edge) =>
+            edge.direction === 'step_to_artifact' && edge.kind === 'data' && edge.target === node.id,
         )?.source
       : undefined;
     const stepToArtifactTargets = new Set(
@@ -1951,6 +1984,31 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   // timestamptz excluded the row itself, so a freshly replayed run reported one short.
   // `runNumberFor` is the same computation the history list uses, so the two agree.
   const runNumber = await runNumberFor(deps, row.id);
+
+  // Global terminal invariant: once the run has reached a terminal state, no card may keep
+  // spinning or ask for a decision that can no longer matter.
+  //
+  //  - A node whose own log never produced a terminal event — a step the abort caught mid-wave,
+  //    or one downstream of the failing step that never started — would derive `queued`/
+  //    `running` and pulse forever. Closing it as `skipped` is the honest read (“it did not
+  //    produce”); this is not forced onto pruned cards, only busy ones.
+  //  - A `waiting_approval` node on an already-terminal run is a dead wait: the run ended
+  //    before its checkpoint was answered (an operator abort, typically). It is not a prune,
+  //    so it is not `skipped`; it takes the run's own outcome and its stale decision prompt is
+  //    dropped, so a finished run cannot show a live “待拍板” bar.
+  //
+  // Read-only: the stored rows are untouched, so reopening a historical run recovers when the
+  // view is rebuilt.
+  if (row.status === 'succeeded' || row.status === 'failed' || row.status === 'aborted') {
+    for (const node of nodes) {
+      if (node.state === 'queued' || node.state === 'running') {
+        node.state = 'skipped';
+      } else if (node.state === 'waiting_approval') {
+        node.state = row.status;
+        delete node.awaitingApproval;
+      }
+    }
+  }
 
   return {
     runId: row.id,

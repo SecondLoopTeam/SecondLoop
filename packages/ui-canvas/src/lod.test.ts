@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DETAIL_MIN_ZOOM, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom, safeZoom } from './lod.js';
+import { DETAIL_MIN_ZOOM, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom, safeZoom, zoomReadout } from './lod.js';
 
 describe('lodForZoom', () => {
   it('treats anything below the overview ceiling as overview', () => {
@@ -47,5 +47,28 @@ describe('safeZoom', () => {
   it('clamps finite values to the canvas range', () => {
     expect(safeZoom(-3)).toBe(MIN_CANVAS_ZOOM);
     expect(safeZoom(100)).toBe(MAX_CANVAS_ZOOM);
+  });
+});
+
+describe('zoomReadout', () => {
+  it('rounds the real zoom to the displayed percentage', () => {
+    expect(zoomReadout(0.834).zoomPercent).toBe(83);
+    expect(zoomReadout(1).zoomPercent).toBe(100);
+  });
+
+  it('enables both buttons in the middle of the range', () => {
+    expect(zoomReadout(1)).toEqual({ zoomPercent: 100, canZoomIn: true, canZoomOut: true });
+  });
+
+  it('disables zoom-out exactly at the minimum and zoom-in at the maximum', () => {
+    expect(zoomReadout(MIN_CANVAS_ZOOM).canZoomOut).toBe(false);
+    expect(zoomReadout(MIN_CANVAS_ZOOM).canZoomIn).toBe(true);
+    expect(zoomReadout(MAX_CANVAS_ZOOM).canZoomIn).toBe(false);
+    expect(zoomReadout(MAX_CANVAS_ZOOM).canZoomOut).toBe(true);
+  });
+
+  it('absorbs the float residue left after React Flow clamps a step', () => {
+    // 0.12 / 1.2 is 0.09999999999999999, which must still read as "at the floor".
+    expect(zoomReadout(0.09999999999999999).canZoomOut).toBe(false);
   });
 });

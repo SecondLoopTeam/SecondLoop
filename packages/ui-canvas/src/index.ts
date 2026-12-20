@@ -130,8 +130,8 @@ export type { RelaxOverlapOptions } from './physics.js';
 export { CardIcon, CARD_GLYPHS } from './icons.js';
 export type { CardGlyph, CardIconName, CardIconProps } from './icons.js';
 
-export { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom } from './lod.js';
-export type { LodTier } from './lod.js';
+export { DETAIL_MIN_ZOOM, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, OVERVIEW_MAX_ZOOM, lodForZoom, safeZoom, zoomReadout } from './lod.js';
+export type { LodTier, ZoomReadout } from './lod.js';
 
 export { checkpointScope, useDecisionKeys } from './approval-key.js';
 export type { DecisionKeyFor } from './approval-key.js';
@@ -201,7 +201,7 @@ export type {
 } from './ArtifactDiffView.js';
 export { StepCard } from './StepCard.js';
 export { Canvas } from './Canvas.js';
-export type { CanvasProps } from './Canvas.js';
+export type { CanvasHandle, CanvasProps } from './Canvas.js';
 
 
 
