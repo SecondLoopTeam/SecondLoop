@@ -25,7 +25,7 @@ export function dockTitle(progress: BuildProgressState): string {
   if (progress.status === 'paused') return '已暂停 · 待恢复';
   if (progress.status === 'stopped') return '已手动停止';
   if (progress.status === 'failed') return '生成失败';
-  if (progress.status === 'repairing') return '自动修复中';
+  if (progress.status === 'repairing') return `自动修复中 · 第 ${String(Math.max(progress.round, 1))} 轮`;
   return '正在生成';
 }
 
@@ -34,7 +34,7 @@ export function dockStageLabel(progress: BuildProgressState): string {
   if (progress.status === 'paused') return '待恢复';
   if (progress.status === 'stopped') return '已停止';
   if (progress.status === 'failed') return '生成失败';
-  if (progress.status === 'repairing') return `第 ${String(progress.round)} 轮修复中`;
+  if (progress.status === 'repairing') return `第 ${String(Math.max(progress.round, 1))} 轮修复中`;
   switch (activeStageKey(progress)) {
     case 'ability':
       return '读取可用能力';

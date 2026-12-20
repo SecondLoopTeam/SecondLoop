@@ -33,7 +33,7 @@ export function BuildMiniCapsule(props: {
       data-build-capsule="true"
     >
       <span className={`h-2 w-2 shrink-0 animate-pulse-dot rounded-full ${tone.dot}`} />
-      <span className={`min-w-0 truncate font-label-md text-label-md ${tone.text}`}>
+      <span className={`min-w-0 flex-1 truncate font-label-md text-label-md ${tone.text}`}>
         {props.stageLabel}
       </span>
       <span className="shrink-0 font-mono-md text-mono-md tabular-nums text-text-secondary">
@@ -57,9 +57,10 @@ export function BuildMiniCapsule(props: {
         }}
         title="停止生成"
         aria-label="停止生成"
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-danger-soft hover:text-danger-ink"
+        className="flex h-6 shrink-0 items-center gap-1 rounded-lg px-1 text-text-secondary transition-colors hover:bg-danger-soft hover:text-danger-ink"
       >
         <Icon name="stop" size={14} filled />
+        <span className="font-label-sm text-label-sm">停止生成</span>
       </button>
     </div>
   );

@@ -20,13 +20,13 @@
     { "name": "probe-overlap-dark-1280", "action": "assert", "probe": ["overlap"] },
     { "name": "collapse-to-capsule", "action": "click", "target": "[title=\"折叠为迷你胶囊\"]" },
     { "name": "collapse-settle", "action": "wait", "ms": 700 },
-    { "name": "capsule-stage", "action": "assert", "expect": { "text": "自动修复中" } },
+    { "name": "capsule-stage", "action": "assert", "expect": { "text": "轮修复中" } },
     { "name": "capsule-stop-still", "action": "assert", "expect": { "text": "停止生成" }, "screenshot": "viewport" },
     { "name": "probe-overlap-dark-1280-capsule", "action": "assert", "probe": ["overlap"] },
     { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
     { "name": "wide-settle", "action": "wait", "ms": 600 },
     { "name": "wide-draft-hint", "action": "assert", "expect": { "text": "草稿预览 · 校验与自动修复中（通过后自动定型）" } },
-    { "name": "wide-capsule-stage", "action": "assert", "expect": { "text": "自动修复中" } },
+    { "name": "wide-capsule-stage", "action": "assert", "expect": { "text": "轮修复中" } },
     { "name": "probe-overlap-dark-1440", "action": "assert", "probe": ["overlap"] }
   ]
 }

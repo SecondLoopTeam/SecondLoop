@@ -2194,6 +2194,9 @@ export function App() {
   /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
   const switchWorkflow = useCallback(
     async (graphId: string) => {
+      // Close the build overlay but let the background job keep running: switching away is how
+      // the operator inspects another workflow while the 2B badge tracks the build.
+      setBuildJob(null);
       chooseGraphId(graphId);
       setSelectedRunId(null);
       setSelectedNodeId(null);
@@ -2240,6 +2243,9 @@ export function App() {
   }, []);
 
   const handleCreateWorkflow = useCallback(async () => {
+    // A brand-new blank workflow replaces the build view; the build keeps running in the
+    // background and reappears through the 2B badge.
+    setBuildJob(null);
     setBootstrapping(true);
     try {
       const created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
@@ -2381,8 +2387,8 @@ export function App() {
     setBuildJob({
       creationId: target.creationId,
       graphId: target.graphId,
-      name: '后台建流任务',
-      instruction: '',
+      name: deriveWorkflowName(target.instruction),
+      instruction: target.instruction,
     });
   }, [activeBuilds, buildJob?.creationId]);
 
@@ -2502,6 +2508,7 @@ export function App() {
   /** Instantiate a ready-made pipeline, then land on it. */
   const handleCreateFromTemplate = useCallback(
     async (templateId: string, name: string) => {
+      setBuildJob(null);
       setBootstrapping(true);
       try {
         const created = await createWorkflow({ name, seed: 'template', templateId });
@@ -3756,15 +3763,12 @@ export function App() {
       ? 0
       : Math.max(0, (buildClock === 0 ? Date.now() : buildClock) - (buildProgress.startedAt ?? buildStartedAt));
 
-  /** Background jobs to resume, excluding the one already on screen and any terminal leftover. */
-  const resumeBuildCount = activeBuilds.filter(
-    (entry) =>
-      entry.creationId !== buildJob?.creationId &&
-      entry.status !== 'completed' &&
-      entry.status !== 'abandoned' &&
-      entry.status !== 'stopped' &&
-      entry.status !== 'failed',
-  ).length;
+  /**
+   * Background/recoverable jobs for the 2B badge. Protocol #4: the list endpoint already
+   * returns every recoverable job (running, paused, failed, stopped), so the badge counts the
+   * returned entries directly and lets each status read as 进行中 or 待恢复.
+   */
+  const resumableBuilds = activeBuilds;
 
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
@@ -3917,7 +3921,8 @@ export function App() {
         deliverablesOpen ||
         loginDrawer !== null ||
         localAccessDialog !== null ||
-        sensitiveActionDialog !== null,
+        sensitiveActionDialog !== null ||
+        buildJob !== null,
     },
   );
 
@@ -4160,7 +4165,7 @@ export function App() {
             {buildJob !== null && buildProgress.status !== 'settled' ? (
               <BuildStatusPill status={buildProgress.status} />
             ) : null}
-            <BuildResumeBadge count={resumeBuildCount} onResume={handleResumeBuild} />
+            <BuildResumeBadge jobs={resumableBuilds} onResume={handleResumeBuild} />
           </div>
         }
         onOpenWorkflowMenu={() => {
@@ -4234,6 +4239,7 @@ export function App() {
           {buildJob !== null ? (
             <div className="absolute inset-0 z-30">
               <BuildWorkspace
+                key={`${buildJob.creationId}:${buildJob.instruction}`}
                 progress={buildProgress}
                 instruction={buildJob.instruction}
                 elapsedMs={buildElapsedMs}

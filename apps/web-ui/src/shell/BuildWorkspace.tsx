@@ -31,7 +31,8 @@ export function BuildWorkspace(props: {
 }) {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const { progress } = props;
-  const conflicts = progress.validation?.conflicts ?? [];
+  const conflicts =
+    progress.validation !== null && !progress.validation.ok ? progress.validation.conflicts : [];
   const hasDraft = (progress.draftGraph?.nodes.length ?? 0) > 0;
   const isRecovery = RECOVERY_STATUSES.has(progress.status);
 

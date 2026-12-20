@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { BuildJobUiStatus, BuildProgressState } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { BuildStageTimeline } from './BuildStageTimeline.js';
@@ -63,6 +63,12 @@ export function BuildRecoveryCard(props: {
 }) {
   const [edited, setEdited] = useState(props.instruction);
   const [roundLogOpen, setRoundLogOpen] = useState(false);
+  // Resuming another job (or regenerating with a new request) changes `instruction` while the
+  // card stays mounted if the key did not change; keep the editable box in step so the operator
+  // never gets a stale prefilled request.
+  useEffect(() => {
+    setEdited(props.instruction);
+  }, [props.instruction]);
   const showContinue = props.status === 'paused' && props.onContinue !== undefined;
 
   return (

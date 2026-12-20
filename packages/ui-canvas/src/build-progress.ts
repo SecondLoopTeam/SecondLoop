@@ -65,11 +65,12 @@ export interface BuildProgressState {
   reasoningChars: number;
   heartbeat: { elapsedMs: number; contentChars: number; reasoningChars: number; idleMs: number } | null;
   /**
-   * The graph drawn from every `draft_ready` batch so far. Accumulated with
-   * {@link applyMutationsLenient} so a progressive draft (nodes appear batch by batch) grows
-   * instead of flickering, and so a replayed batch is a no-op rather than a duplicate.
+   * The graph drawn from every `draft_ready` batch so far. A new round replaces it wholesale
+   * (the agent re-emits the complete graph each round); same-round batches append by id.
    */
   draftGraph: GraphIR | null;
+  /** Which 1-based round `draftGraph` currently reflects; `null` before the first draft. */
+  draftRound: number | null;
   applied: { graphId: string; stepCount: number; edgeCount: number } | null;
   validation: { round: number; ok: boolean; conflicts: string[]; reason?: string } | null;
   /** The latest human-readable repair reason from `repair_round`. */
@@ -115,6 +116,7 @@ export function initBuildProgress(graphId: string): BuildProgressState {
     reasoningChars: 0,
     heartbeat: null,
     draftGraph: null,
+    draftRound: null,
     applied: null,
     validation: null,
     repairReason: null,
@@ -172,34 +174,46 @@ function emptyGraph(graphId: string): GraphIR {
 }
 
 /**
- * Fold one `draft_ready` batch onto the running draft.
+ * Fold one `draft_ready` batch into the draft graph.
  *
- * The batch is filtered so a replayed or retried batch (same node/edge ids) is a no-op
- * instead of throwing "node already exists" out of the reducer. If the filtered batch still
- * cannot apply on the running graph, it is treated as a fresh full draft against an empty
- * graph; if even that fails the previous draft is kept rather than blanking the canvas.
+ * The backend emits a *complete replacement* of the graph for each round, so a round change
+ * rebuilds from an empty base. That is what lets a repair round update a same-id node's ports
+ * or label and drop nodes the round removed — filtering same-id adds against the previous
+ * round (the old behaviour) silently kept the stale bad draft. Only batches *within* one round
+ * (progressive preview) append by id, so a replayed batch is a no-op instead of a duplicate.
  */
 function applyDraftBatch(
   graphId: string,
   current: GraphIR | null,
+  currentDraftRound: number | null,
+  eventRound: number,
   mutations: readonly GraphMutation[],
 ): GraphIR | null {
-  const base = current ?? emptyGraph(graphId);
-  const nodeIds = new Set(base.nodes.map((node) => node.id));
-  const edgeIds = new Set(base.edges.map((edge) => edge.id));
+  const isNewRound = current === null || currentDraftRound !== eventRound;
+  if (isNewRound) {
+    try {
+      return applyMutationsLenient(emptyGraph(graphId), mutations, { validate: false }).graph;
+    } catch {
+      return current;
+    }
+  }
+
+  const existingNodeIds = new Set(current.nodes.map((node) => node.id));
+  const existingEdgeIds = new Set(current.edges.map((edge) => edge.id));
   const filtered = mutations.filter((mutation) => {
     if (mutation.kind === 'addArtifact' || mutation.kind === 'addStep') {
-      return !nodeIds.has(mutation.node.id);
+      return !existingNodeIds.has(mutation.node.id);
     }
     if (mutation.kind === 'connect') {
       const id = mutation.edge.id;
-      return id === undefined ? true : !edgeIds.has(id);
+      return id === undefined ? true : !existingEdgeIds.has(id);
     }
     return true;
   });
   try {
-    return applyMutationsLenient(base, filtered, { validate: false }).graph;
+    return applyMutationsLenient(current, filtered, { validate: false }).graph;
   } catch {
+    // A same-round batch that will not apply cleanly is safest treated as a full rebuild.
     try {
       return applyMutationsLenient(emptyGraph(graphId), mutations, { validate: false }).graph;
     } catch {
@@ -208,15 +222,25 @@ function applyDraftBatch(
   }
 }
 
-function appendRoundLog(
+/**
+ * Upsert a failed round into the round log, keyed by round number.
+ *
+ * `validation(ok:false)` and `repair_round` describe the same round; keeping one entry per
+ * round (rather than appending both) is what makes the recovery card's "展开 N 轮修复记录"
+ * show exactly the failed rounds — including the third — with the human reason when it arrives.
+ */
+function upsertRoundLog(
   log: Array<{ round: number; reason: string }>,
   round: number,
   reason: string,
+  mode: 'addIfMissing' | 'prefer',
 ): Array<{ round: number; reason: string }> {
-  if (reason.trim() === '') return log;
-  const last = log[log.length - 1];
-  if (last !== undefined && last.round === round && last.reason === reason) return log;
-  return [...log, { round, reason }];
+  const trimmed = reason.trim();
+  if (trimmed === '') return log;
+  const index = log.findIndex((entry) => entry.round === round);
+  if (index < 0) return [...log, { round, reason: trimmed }];
+  if (mode === 'addIfMissing') return log;
+  return log.map((entry, i) => (i === index ? { round, reason: trimmed } : entry));
 }
 
 /**
@@ -231,6 +255,20 @@ export function projectBuildEvent(
   state: BuildProgressState,
   event: BuildStreamEvent,
 ): BuildProgressState {
+  // A fresh generation — the initial create and every `retry` — restarts the whole projection
+  // with `stage(loading_capabilities, started)`. `continue` deliberately does not re-emit that
+  // stage, so its accumulated reasoning, draft and round log survive by falling through.
+  if (
+    event.kind === 'stage' &&
+    event.phase === 'loading_capabilities' &&
+    event.status === 'started'
+  ) {
+    const fresh = initBuildProgress(state.graphId);
+    fresh.startedAt = event.ts;
+    fresh.lastTs = event.ts;
+    return fresh;
+  }
+
   const next: BuildProgressState = { ...state, lastTs: event.ts };
   if (next.startedAt === null) next.startedAt = event.ts;
 
@@ -319,7 +357,14 @@ export function projectBuildEvent(
 
     case 'draft_ready': {
       next.round = event.round;
-      next.draftGraph = applyDraftBatch(next.graphId, state.draftGraph, event.mutations);
+      next.draftGraph = applyDraftBatch(
+        next.graphId,
+        state.draftGraph,
+        state.draftRound,
+        event.round,
+        event.mutations,
+      );
+      next.draftRound = event.round;
       next.phase = 'validating';
       next.stages = setStage(state.stages, 'drafting', 'done');
       next.stages = setStage(next.stages, 'validating', 'active');
@@ -343,6 +388,9 @@ export function projectBuildEvent(
       } else {
         next.stages = setStage(state.stages, 'validating', 'active');
         next.status = 'repairing';
+        const reason = event.reason ?? '校验未通过，正在自动修复';
+        next.roundLog = upsertRoundLog(state.roundLog, event.round, reason, 'addIfMissing');
+        if (state.repairReason === null) next.repairReason = reason;
       }
       return next;
     }
@@ -351,7 +399,7 @@ export function projectBuildEvent(
       next.round = event.round;
       next.phase = 'repairing';
       next.repairReason = event.reason;
-      next.roundLog = appendRoundLog(state.roundLog, event.round, event.reason);
+      next.roundLog = upsertRoundLog(state.roundLog, event.round, event.reason, 'prefer');
       next.stages = setStage(state.stages, 'validating', 'active');
       next.status = 'repairing';
       return next;
@@ -389,6 +437,8 @@ export function projectBuildEvent(
       next.pauseType = event.reasonType;
       next.round = event.round;
       next.repairReason = event.reason;
+      // Guarantee the paused round is visible even if its `repair_round` was not emitted.
+      next.roundLog = upsertRoundLog(state.roundLog, event.round, event.reason, 'addIfMissing');
       return next;
     }
 

@@ -89,10 +89,20 @@ describe('DraftGraphOverlay', () => {
     expect(html).toContain('data-draft-node="extract"');
     expect(html).toContain('data-conflicted="true"');
     expect(html).toContain('第 2 轮修复中');
+    // WCAG AA: the conflicted subtitle uses the -ink token, never bare text-warning (4.02:1).
+    expect(html).toContain('text-warning-ink');
     // A non-conflicted node keeps the plain draft badge.
     expect(html).toContain('data-draft-node="entry"');
     expect(html).toContain('草稿');
     expect(html).toContain('草稿预览 · 校验与自动修复中');
+  });
+
+  it('never shows round 0 in the repair badge (1-based, floor 1)', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DraftGraphOverlay, { graph, conflicts: ['extract'], round: 0 }),
+    );
+    expect(html).toContain('第 1 轮修复中');
+    expect(html).not.toContain('第 0 轮');
   });
 
   it('switches the hint bar to the paused copy when paused', () => {
@@ -117,6 +127,8 @@ describe('BuildMiniCapsule', () => {
     expect(html).toContain('第 2 轮修复中');
     expect(html).toContain('00:19');
     expect(html).toContain('aria-label="展开进度浮窗"');
+    // The stop control keeps a visible "停止生成" label (scene2 flow asserts page text).
+    expect(html).toContain('>停止生成<');
     expect(html).toContain('aria-label="停止生成"');
   });
 });

@@ -265,6 +265,8 @@ export interface ActiveBuildJobSummary {
   status: BuildJobStatus;
   round: number;
   updatedAt: number;
+  /** The original (already scrubbed) request, so resuming can restore it into the card/card box. */
+  instruction: string;
 }
 
 /** Start a build job. 202 with the ids the stream and canvas key off. */

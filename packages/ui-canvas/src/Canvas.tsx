@@ -845,6 +845,7 @@ function CanvasSurface(props: CanvasProps) {
         minZoom={MIN_CANVAS_ZOOM}
         maxZoom={MAX_CANVAS_ZOOM}
         fitView
+        proOptions={{ hideAttribution: true }}
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >
         <Background gap={16} size={1} color="var(--sl-canvas-dot)" />

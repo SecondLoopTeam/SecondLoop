@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import type { GraphIR, GraphNode } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 
@@ -130,6 +131,31 @@ export function DraftGraphOverlay(props: {
   const resolved = props.graph === null ? null : resolveDraftConflicts(props.graph, props.conflicts);
   const showHint = props.showHint !== false;
 
+  // Fit the whole draft into the viewport. A 4-step bipartite graph is wide; without scaling
+  // the outer `overflow-hidden` clipped the left/right nodes at 1280/1440. We scale down to fit
+  // (never up), measured against the container so any viewport works.
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [scale, setScale] = useState(1);
+  const layoutWidth = layout?.width ?? 0;
+  const layoutHeight = layout?.height ?? 0;
+  useEffect(() => {
+    const node = containerRef.current;
+    if (node === null || layoutWidth <= 0 || layoutHeight <= 0) return;
+    const compute = (): void => {
+      const width = node.clientWidth;
+      const height = node.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      const padding = 48;
+      const next = Math.min(1, (width - padding) / layoutWidth, (height - padding) / layoutHeight);
+      setScale(next > 0 ? next : 1);
+    };
+    compute();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(compute);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [layoutWidth, layoutHeight]);
+
   return (
     <div className="pointer-events-none absolute inset-0 overflow-hidden" data-draft-overlay="true">
       {showHint ? (
@@ -157,10 +183,15 @@ export function DraftGraphOverlay(props: {
       ) : null}
 
       {props.graph === null || layout === null ? null : (
-        <div className="absolute inset-0 flex items-center justify-center">
+        <div ref={containerRef} className="absolute inset-0 flex items-center justify-center overflow-hidden">
           <div
             className="relative"
-            style={{ width: layout.width, height: layout.height }}
+            style={{
+              width: layout.width,
+              height: layout.height,
+              transform: `scale(${String(scale)})`,
+              transformOrigin: 'center center',
+            }}
           >
             <svg
               className="pointer-events-none absolute inset-0 z-0"
@@ -214,7 +245,7 @@ export function DraftGraphOverlay(props: {
                     {conflicted ? (
                       <span className="flex items-center gap-1 rounded bg-warning-soft px-1.5 py-0.5 font-label-sm text-label-sm text-warning-ink">
                         <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-warning" />
-                        <span>{`第 ${String(props.round)} 轮修复中`}</span>
+                        <span>{`第 ${String(Math.max(props.round, 1))} 轮修复中`}</span>
                       </span>
                     ) : (
                       <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
@@ -224,14 +255,14 @@ export function DraftGraphOverlay(props: {
                     <Icon
                       name={nodeIcon(node)}
                       size={15}
-                      className={conflicted ? 'text-warning' : 'text-accent'}
+                      className={conflicted ? 'text-warning-ink' : 'text-accent'}
                     />
                   </div>
                   <div className="mb-1 font-title-md text-title-md leading-snug text-text-primary">
                     {node.label}
                   </div>
                   <div
-                    className={`font-body-sm text-body-sm ${conflicted ? 'text-warning' : 'text-text-secondary'}`}
+                    className={`font-body-sm text-body-sm ${conflicted ? 'text-warning-ink' : 'text-text-secondary'}`}
                   >
                     {nodeSubtitle(node)}
                   </div>

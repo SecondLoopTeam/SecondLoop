@@ -31,7 +31,6 @@ export function stagesToTimelineEntries(stages: readonly BuildStage[]): Timeline
 
 function formatStageDuration(durationMs: number | undefined): string | null {
   if (durationMs === undefined) return null;
-  if (durationMs < 1000) return `${(durationMs / 1000).toFixed(1)}s`;
   return `${(durationMs / 1000).toFixed(1)}s`;
 }
 
