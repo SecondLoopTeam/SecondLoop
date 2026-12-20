@@ -1,5 +1,5 @@
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { writeFile, stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 
 /**
@@ -21,6 +21,13 @@ export interface ImageToolOptions {
   modelRef: string;
   /** Directory the tool may write into; the harness's `/workspace/output`. */
   outputDir: string;
+  /**
+   * Directory holding the prefetched shared assets (`/workspace/input/shared`). A
+   * `referenceAssetNames` entry is resolved to a real file here, and only a path inside this
+   * directory is accepted (mirrors the file-tool confinement). Omitted means references
+   * cannot be resolved and are reported as missing rather than fabricated.
+   */
+  sharedDir?: string;
   /** Injected for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
   /** Overrides the file name; defaults to `generated.png`. */
@@ -49,6 +56,12 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
           type: 'string',
           description: 'Visual description of the single image to render. No text overlays.',
         },
+        referenceAssetNames: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional names of uploaded shared assets (in /workspace/input/shared) to use as visual references for this image.',
+        },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -72,6 +85,31 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
         };
       }
 
+      // Resolve any requested shared-asset references to real files inside the shared dir.
+      // A name that escapes the directory or does not exist is reported, never fabricated.
+      const referencePaths: string[] = [];
+      const missingReferences: string[] = [];
+      const requestedReferences =
+        typeof params === 'object' && params !== null
+          ? (params as { referenceAssetNames?: unknown }).referenceAssetNames
+          : undefined;
+      if (Array.isArray(requestedReferences)) {
+        for (const raw of requestedReferences) {
+          if (typeof raw !== 'string' || raw === '') continue;
+          const resolved = resolveSharedReference(options.sharedDir, raw);
+          if (resolved === null) {
+            missingReferences.push(raw);
+            continue;
+          }
+          const info = await stat(resolved).catch(() => null);
+          if (info === null || !info.isFile()) {
+            missingReferences.push(raw);
+            continue;
+          }
+          referencePaths.push(resolved);
+        }
+      }
+
       const response = await fetchImpl(`${options.proxyUrl}/images`, {
         method: 'POST',
         headers: {
@@ -79,7 +117,12 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
           // The proxy, not this process, holds the upstream credential.
           authorization: `Bearer ${options.token}`,
         },
-        body: JSON.stringify({ model: options.modelRef, prompt, n: 1 }),
+        body: JSON.stringify({
+          model: options.modelRef,
+          prompt,
+          n: 1,
+          ...(referencePaths.length === 0 ? {} : { referencePaths }),
+        }),
         ...(signal === undefined ? {} : { signal }),
       });
 
@@ -115,10 +158,34 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
       const target = join(options.outputDir, fileName);
       await writeFile(target, Buffer.from(encoded, 'base64'));
 
+      const referenceNote =
+        referencePaths.length > 0 ? ` (references: ${referencePaths.join(', ')})` : '';
       return {
-        content: [{ type: 'text', text: `Wrote ${target}` }],
-        details: { path: target },
+        content: [{ type: 'text', text: `Wrote ${target}${referenceNote}` }],
+        details: {
+          path: target,
+          ...(referencePaths.length === 0 ? {} : { referencePaths }),
+          ...(missingReferences.length === 0 ? {} : { missingReferences }),
+        },
       };
     },
   };
+}
+
+/**
+ * Resolve a shared-asset reference name to a real file inside `sharedDir`.
+ *
+ * Only a flat file name is accepted (no separators), and the resolved path must stay inside
+ * `sharedDir` — the same containment rule the file tools enforce. Returns null when the name
+ * is unsafe, the directory is unset, or the resolved path escapes it (existence is checked
+ * by the async caller).
+ */
+function resolveSharedReference(sharedDir: string | undefined, name: string): string | null {
+  if (sharedDir === undefined) return null;
+  if (name.includes('/') || name.includes('\\') || name.includes('\0')) return null;
+  const root = resolve(sharedDir);
+  const candidate = resolve(root, name);
+  const rel = relative(root, candidate);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
+  return candidate;
 }

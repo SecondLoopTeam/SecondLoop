@@ -7,6 +7,7 @@ import {
   type UsageReport,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
+import { scrubAnyRunText, scrubRunText } from './secret-registry.js';
 import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
 
 /**
@@ -370,8 +371,11 @@ export function createSelfhostLlmGateway(
 
       if (!response.ok || response.body === null) {
         const detail = await response.text().catch(() => '');
+        // Issue #33 WP5: an upstream error body can echo a credential or a referenced secret.
+        // Scrub before it is thrown back to the executor (which scrubs known values again on
+        // its own catch), so patterns never reach a caller error surface in the clear.
         throw new Error(
-          `llm upstream responded ${response.status}${detail === '' ? '' : `: ${detail.slice(0, 512)}`}`,
+          `llm upstream responded ${response.status}${detail === '' ? '' : `: ${scrubAnyRunText(detail.slice(0, 512))}`}`,
         );
       }
 
@@ -459,14 +463,14 @@ export function createSelfhostLlmGateway(
         // receiving a bare HTTP 500 it cannot decode.
         const detail = error instanceof Error ? error.message : String(error);
         return sseResponse(async function* networkFailure() {
-          yield { error: `upstream request failed: ${detail.slice(0, 512)}` };
+          yield { error: scrubRunText(claims.runId, `upstream request failed: ${detail.slice(0, 512)}`) };
         });
       }
 
       if (!upstream.ok || upstream.body === null) {
         const detail = await upstream.text().catch(() => '');
         return sseResponse(async function* relayError() {
-          yield { error: `upstream ${upstream.status}: ${detail.slice(0, 512)}` };
+          yield { error: scrubRunText(claims.runId, `upstream ${upstream.status}: ${detail.slice(0, 512)}`) };
         });
       }
 
@@ -544,7 +548,12 @@ export function createSelfhostLlmGateway(
 
       if (!upstream.ok) {
         const detail = await upstream.text().catch(() => '');
-        return imageFailure(`image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`);
+        return imageFailure(
+          scrubRunText(
+            claims.runId,
+            `image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`,
+          ),
+        );
       }
 
       const payload = (await upstream.json().catch(() => null)) as {

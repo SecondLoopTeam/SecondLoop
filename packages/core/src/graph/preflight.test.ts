@@ -782,3 +782,105 @@ describe('evaluatePreflight ordering and stable ids', () => {
     expect(report.suggestions.map((item) => item.category)).toEqual(['fields', 'browser']);
   });
 });
+
+describe('evaluatePreflight shared settings (2A)', () => {
+  function validGraph(): GraphIR {
+    return stepGraph(step({ id: 'step-write', label: '写作步骤' }));
+  }
+
+  function board(overrides: Partial<import('../index.js').BlackboardSnapshot> = {}) {
+    return {
+      version: 1,
+      contentHash: 'hash',
+      entries: {} as Record<string, unknown>,
+      assetUris: {} as Record<string, string>,
+      ...overrides,
+    };
+  }
+
+  it('is silent when every shared parameter has a value and no slot is pending', () => {
+    const report = evaluatePreflight(
+      input({
+        graph: validGraph(),
+        blackboard: board({ entries: { brand: '科技极客' } }),
+      }),
+    );
+    expect(report.blocks).toEqual([]);
+    expect(report.suggestions).toEqual([]);
+  });
+
+  it('suggests a non-secret shared parameter whose value is empty', () => {
+    const report = evaluatePreflight(
+      input({
+        graph: validGraph(),
+        blackboard: board({ entries: { target: '', brand: '科技极客' } }),
+      }),
+    );
+    expect(report.suggestions).toHaveLength(1);
+    expect(report.suggestions[0]).toMatchObject({
+      id: 'suggest:shared:param:target',
+      severity: 'suggest',
+      category: 'fields',
+      title: '共享参数待填写',
+    });
+    expect(report.suggestions[0]?.message).toContain('target');
+  });
+
+  it('suggests a secret parameter that was never filled', () => {
+    const report = evaluatePreflight(
+      input({
+        graph: validGraph(),
+        blackboard: board({
+          params: [{ key: 'accessToken', secret: true }],
+          secretRefs: { accessToken: { vaultId: 'v1', version: 1, filled: false } },
+        }),
+      }),
+    );
+    expect(report.suggestions.map((item) => item.id)).toEqual([
+      'suggest:shared:param:accessToken',
+    ]);
+  });
+
+  it('stays quiet for a secret parameter once filled', () => {
+    const report = evaluatePreflight(
+      input({
+        graph: validGraph(),
+        blackboard: board({
+          params: [{ key: 'accessToken', secret: true }],
+          secretRefs: { accessToken: { vaultId: 'v1', version: 2, filled: true } },
+        }),
+      }),
+    );
+    expect(report.suggestions).toEqual([]);
+  });
+
+  it('suggests a pending asset slot by slot id', () => {
+    const report = evaluatePreflight(
+      input({
+        graph: validGraph(),
+        blackboard: board({
+          assets: [
+            {
+              slotId: 'slot-logo',
+              name: '品牌 Logo',
+              purpose: '角标',
+              uploaded: false,
+            },
+          ],
+        }),
+      }),
+    );
+    expect(report.suggestions).toHaveLength(1);
+    expect(report.suggestions[0]).toMatchObject({
+      id: 'suggest:shared:asset:slot-logo',
+      severity: 'suggest',
+      title: '共享素材待上传',
+    });
+    expect(report.suggestions[0]?.message).toContain('品牌 Logo');
+  });
+
+  it('does not add shared suggestions when no blackboard was passed', () => {
+    const report = evaluatePreflight(input({ graph: validGraph() }));
+    expect(report.suggestions).toEqual([]);
+  });
+});

@@ -15,6 +15,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import {
+  collectInterpolationReferences,
   skillDeclaresBrowserTools,
   sourceInputAttachments,
 } from '@secondloop/core';
@@ -126,6 +127,12 @@ export interface NodeDetailDrawerProps {
   onReplaceArtifact(nodeId: string, file: File): void;
   onRestoreArtifact(nodeId: string): void;
   onUploadSourceAsset(nodeId: string, files: File[]): Promise<void>;
+  /**
+   * Keys of the current blackboard's sensitive parameters. When a step's prompt/config
+   * explicitly references one (`{{param:key}}`), the drawer shows a gentle risk hint. Optional
+   * so older callers keep working.
+   */
+  secretParamKeys?: readonly string[];
 }
 
 export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
@@ -275,6 +282,36 @@ const PRIMARY_BTN =
 
 const SECONDARY_BTN =
   'flex h-8 items-center justify-center gap-1 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40';
+
+/**
+ * A gentle, non-blocking hint when a step explicitly references a sensitive shared parameter.
+ *
+ * It never forbids the reference; it only tells the operator that the value will be resolved
+ * through the controlled channel and scrubbed everywhere, so a needless reference is a risk
+ * worth reconsidering. Renders nothing when no secret key is referenced.
+ */
+function SecretReferenceHint(props: {
+  texts: ReadonlyArray<string | undefined>;
+  secretKeys: readonly string[];
+}) {
+  if (props.secretKeys.length === 0) return null;
+  const hits = new Set<string>();
+  for (const text of props.texts) {
+    if (text === undefined || text === '') continue;
+    for (const key of collectInterpolationReferences(text).params) {
+      if (props.secretKeys.includes(key)) hits.add(key);
+    }
+  }
+  if (hits.size === 0) return null;
+  return (
+    <p className="mt-1 flex items-start gap-1.5 rounded-lg bg-warning-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-warning-ink">
+      <Icon name="warning" size={13} className="mt-0.5 shrink-0" />
+      <span>
+        此步骤引用了敏感共享参数（{[...hits].join('、')}）。运行时将以受控方式解析并全程脱敏；请确认确有必要引用，避免把密钥暴露给无关步骤。
+      </span>
+    </p>
+  );
+}
 
 /* ------------------------------------------------------------------ *
  * Step drawer
@@ -823,6 +860,7 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
             placeholder="这一步要做什么…"
             className={TEXTAREA_CLASS}
           />
+          <SecretReferenceHint texts={[prompt]} secretKeys={props.secretParamKeys ?? []} />
         </section>
       )}
 
@@ -933,6 +971,10 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           onChange={(event) => setBody(event.target.value)}
           placeholder="这一步的指令 / 提示词…"
           className={TEXTAREA_CLASS}
+        />
+        <SecretReferenceHint
+          texts={[body, JSON.stringify(node.config)]}
+          secretKeys={props.secretParamKeys ?? []}
         />
         <div className="flex flex-wrap gap-1.5">
           <button

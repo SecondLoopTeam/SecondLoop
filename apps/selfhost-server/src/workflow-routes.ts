@@ -7,14 +7,20 @@ import type {
   GraphIR,
   ListWorkflowsResponse,
   ListWorkflowTemplatesResponse,
+  SharedAssetMeta,
   WorkflowSummary,
 } from '@secondloop/core';
-import { applyMutationsLenient, computeBlackboardContentHash, MutationError } from '@secondloop/core';
+import {
+  applyMutationsLenient,
+  computeBlackboardContentHash,
+  mergeSharedSettings,
+  MutationError,
+} from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { proposeMutations } from './agent.js';
 import { listSkills } from './skills.js';
-import { readBrowserProfiles } from './workbench-routes.js';
+import { mergeBlackboard, readBrowserProfiles } from './workbench-routes.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
 
 /**
@@ -46,22 +52,6 @@ function emptyBlackboard(): BlackboardSnapshot {
   };
 }
 
-/** A copy of a blackboard with the given reference assets merged in. */
-function withAssetUris(
-  blackboard: BlackboardSnapshot,
-  assetUris: Record<string, string>,
-): BlackboardSnapshot {
-  if (Object.keys(assetUris).length === 0) return blackboard;
-  return {
-    ...blackboard,
-    assetUris: { ...blackboard.assetUris, ...assetUris },
-    contentHash: computeBlackboardContentHash(blackboard.entries, {
-      ...blackboard.assetUris,
-      ...assetUris,
-    }),
-  };
-}
-
 function tailOfAssetUri(assetUri: string): string {
   const withoutQuery = assetUri.split(/[?#]/u)[0] ?? assetUri;
   const segments = withoutQuery.split('/');
@@ -70,26 +60,44 @@ function tailOfAssetUri(assetUri: string): string {
 }
 
 /**
- * Fold the reference attachments of a one-sentence creation into blackboard `assetUris`.
+ * Turn a one-sentence build's reference attachments into shared asset metadata + the compat
+ * `assetUris` view (Issue #33).
  *
- * The key is the display file name when present, otherwise the URI's last segment, so the
- * model can refer to a reference by a name the operator recognises. Same-name entries keep
- * the last one: the operator attached the newer file later, and the blackboard holds one
- * reference per name. Non-array or malformed entries are ignored rather than failing the
- * whole creation.
+ * The display file name (when present, else the URI's last segment) is both the `slotId` and
+ * the `assetUris` key, so downstream steps can refer to the file by a name the operator
+ * recognises. Same-name entries keep the last one, but the key keeps its original position
+ * (the newer file replaces the bytes, not the slot). Crucially the attachment's
+ * `mimeType` / `sizeBytes` travel into `assets` instead of being dropped, so the model and the
+ * UI can show readable metadata and future upload flows have the content hash hook. Non-array
+ * or malformed entries are ignored rather than failing the whole creation.
  */
-function attachmentAssetUris(raw: unknown): Record<string, string> {
-  if (!Array.isArray(raw)) return {};
+function attachmentAssets(raw: unknown): {
+  assets: SharedAssetMeta[];
+  assetUris: Record<string, string>;
+} {
+  if (!Array.isArray(raw)) return { assets: [], assetUris: {} };
+  const byName = new Map<string, SharedAssetMeta>();
   const assetUris: Record<string, string> = {};
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue;
     const entry = item as Record<string, unknown>;
     const assetUri = typeof entry.assetUri === 'string' ? entry.assetUri.trim() : '';
     if (assetUri === '') continue;
-    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
-    assetUris[name === '' ? tailOfAssetUri(assetUri) : name] = assetUri;
+    const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+    const name = rawName === '' ? tailOfAssetUri(assetUri) : rawName;
+    const asset: SharedAssetMeta = { slotId: name, name, uploaded: true, uri: assetUri };
+    if (typeof entry.mimeType === 'string' && entry.mimeType !== '') {
+      asset.mimeType = entry.mimeType;
+    }
+    if (typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes)) {
+      asset.sizeBytes = entry.sizeBytes;
+    }
+    // `Map.set` keeps the first insertion position on overwrite, so the name stays where it
+    // first appeared while the latest attachment wins the bytes.
+    byName.set(name, asset);
+    assetUris[name] = assetUri;
   }
-  return assetUris;
+  return { assets: [...byName.values()], assetUris };
 }
 
 /**
@@ -181,14 +189,21 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
     const graphId = randomUUID();
 
     let graph = emptyGraph(graphId);
-    let agentAssetUris: Record<string, string> = {};
+    // Shared settings a one-sentence build starts from: attachment files become uploaded
+    // shared assets, then the model's own `setBlackboard` payload is merged on top. Persisting
+    // this (instead of rebuilding an empty blackboard) is what stops the build dropping the
+    // shared params/assets the model produced.
+    let agentBlackboard: BlackboardSnapshot = emptyBlackboard();
     if (body.seed === 'agent') {
-      agentAssetUris = attachmentAssetUris(body.attachments);
+      const attachment = attachmentAssets(body.attachments);
+      agentBlackboard = mergeBlackboard(emptyBlackboard(), [
+        { kind: 'setBlackboard', assets: attachment.assets, assetUris: attachment.assetUris },
+      ]);
       const baseInstruction =
         typeof body.instruction === 'string' && body.instruction !== ''
           ? body.instruction
           : name;
-      const referenceNames = Object.keys(agentAssetUris);
+      const referenceNames = attachment.assets.map((asset) => asset.name);
       // The agent prompt reads blackboard entries, not `assetUris`, so name the references
       // in the instruction too. Without this the model cannot tell that files were attached.
       const instruction =
@@ -205,7 +220,7 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
           llmGateway: deps.llmGateway,
           config: deps.config,
           graph,
-          blackboard: withAssetUris(emptyBlackboard(), agentAssetUris),
+          blackboard: agentBlackboard,
           skills: await listSkills(deps.config.skillsRoot),
           scope: { kind: 'graph' },
           instruction,
@@ -255,6 +270,18 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
         throw cause;
       }
       graph = applied.graph;
+      // Preserve the shared settings the model emitted (params/entries/assets/slots) instead of
+      // overwriting them with an empty blackboard. `mergeBlackboard` normalises to V2, rejects
+      // any secret written into `entries`, and recomputes the content hash + version.
+      try {
+        agentBlackboard = mergeBlackboard(agentBlackboard, proposed.mutations);
+      } catch (cause: unknown) {
+        if (cause instanceof MutationError) {
+          console.error('[workflow] setBlackboard rejected', { graphId, message: cause.message });
+          return c.json({ error: '模型返回的共享设定无法应用，请调整需求后重试。' }, 400);
+        }
+        throw cause;
+      }
       if (applied.skipped.length > 0) {
         // Record what the lenient apply dropped so a support engineer can see why a node the
         // model named never appeared, without changing the operator-facing response.
@@ -290,12 +317,12 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       }
     }
 
-    const blackboard =
+    const blackboard: BlackboardSnapshot =
       body.seed === 'template'
-        ? templateBlackboard()
+        ? mergeSharedSettings(templateBlackboard(), {})
         : body.seed === 'agent'
-          ? withAssetUris(emptyBlackboard(), agentAssetUris)
-          : emptyBlackboard();
+          ? agentBlackboard
+          : mergeSharedSettings(emptyBlackboard(), {});
     // Index first: the draft row is unreachable without it, and `save` writes the draft and
     // its undo baseline in two statements that assume the workflow exists.
     await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId, name });

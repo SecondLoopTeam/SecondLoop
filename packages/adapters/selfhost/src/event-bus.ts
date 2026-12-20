@@ -3,6 +3,7 @@ import type { CanvasStreamEvent, EventBusPort } from '@secondloop/core';
 import { and, asc, desc, eq, gt } from 'drizzle-orm';
 import { canvasEvents } from '@secondloop/db/schema';
 import type { RepositoryDb } from '@secondloop/db';
+import { scrubRunValue } from './secret-registry.js';
 
 /**
  * Canvas event bus: `canvas_events` is the durable log, an in-process EventEmitter is the
@@ -93,9 +94,17 @@ export function createSelfhostEventBus(options: SelfhostEventBusOptions): Selfho
 
   /** Allocate the next seq for `runId` and commit the event. Runs inside the per-run chain. */
   async function publishSerialized(runId: string, event: CanvasStreamEvent): Promise<void> {
+    // Issue #33 WP5: `canvas_events` is the single durable convergence point for every backend
+    // event (node lifecycle, tool events, output previews, error/detail). Scrub the payload's
+    // string fields against the run's known secrets + credential patterns *before* it is
+    // written or fanned out, so no plaintext ever reaches the log or a live subscriber.
+    const safeEvent: CanvasStreamEvent = {
+      ...event,
+      payload: scrubRunValue(runId, event.payload),
+    };
     const base = await initLastSeq(runId);
     let seq = base + 1;
-    let written = await tryInsert(runId, event, seq);
+    let written = await tryInsert(runId, safeEvent, seq);
     lastSeqByRun.set(runId, seq);
     if (!written) {
       // The cached counter lagged a row another writer already committed (a restarted
@@ -103,7 +112,7 @@ export function createSelfhostEventBus(options: SelfhostEventBusOptions): Selfho
       // and retry once; a second collision would require another writer bypassing this bus.
       const resynced = Math.max(await readMaxSeq(runId), lastSeqByRun.get(runId) ?? 0);
       seq = resynced + 1;
-      written = await tryInsert(runId, event, seq);
+      written = await tryInsert(runId, safeEvent, seq);
       lastSeqByRun.set(runId, seq);
     }
     // Still colliding means the durable log already holds this event under every seq we
@@ -112,7 +121,7 @@ export function createSelfhostEventBus(options: SelfhostEventBusOptions): Selfho
 
     // Emit after the row is durable, with the seq this bus actually assigned — the caller's
     // `event.seq` is ignored on purpose, because allocation is centralized here.
-    emitter.emit(channel(runId), { ...event, seq });
+    emitter.emit(channel(runId), { ...safeEvent, seq });
   }
 
   return {

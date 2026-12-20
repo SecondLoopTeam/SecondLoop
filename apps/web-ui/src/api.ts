@@ -695,3 +695,57 @@ export function abortBrowserCheckpoint(
     attempt === undefined ? {} : { attempt },
   );
 }
+
+/**
+ * The shared-secret vault (Issue #33, 1B).
+ *
+ * A sensitive shared parameter's plaintext never travels through the draft JSON: the client
+ * writes it to the vault here and only a `{vaultId, version, filled}` pointer ever lands in
+ * the blackboard's `secretRefs` (persisted separately through `saveWorkbench`). The response
+ * carries the bumped `version`, which the caller folds back into the reference so the step's
+ * referenced hash invalidates on the next run.
+ *
+ * Paths/body match WP1's `secret-routes`: `PUT /workbench/secrets/:vaultId` writes a value,
+ * `POST /workbench/secrets/reveal` decrypts one by **key** (never by vaultId), and
+ * `DELETE /workbench/secrets/:vaultId` deletes. A control plane without them fails the call,
+ * never the blackboard edit itself.
+ */
+export interface SaveSharedSecretResponse {
+  vaultId: string;
+  version: number;
+  filled: boolean;
+}
+
+export interface RevealSharedSecretResponse {
+  value: string | null;
+}
+
+export function saveSharedSecret(
+  vaultId: string,
+  value: string,
+): Promise<SaveSharedSecretResponse> {
+  return sendJson<SaveSharedSecretResponse>(
+    `/workbench/secrets/${encodeURIComponent(vaultId)}`,
+    'PUT',
+    { value },
+  );
+}
+
+/**
+ * Reveal one secret's plaintext for the transient eye-toggle. Never cached (`no-store`).
+ * Addressed by parameter *key* — the vaultId-to-key mapping is the draft's to know, not the
+ * caller's, so a deleted/undo-resurrected pointer simply resolves to `{ value: null }`.
+ */
+export function revealSharedSecret(
+  key: string,
+  graphId?: string,
+): Promise<RevealSharedSecretResponse> {
+  return sendJson<RevealSharedSecretResponse>('/workbench/secrets/reveal', 'POST', {
+    key,
+    ...(graphId === undefined ? {} : { graphId }),
+  });
+}
+
+export function deleteSharedSecret(vaultId: string): Promise<void> {
+  return send(`/workbench/secrets/${encodeURIComponent(vaultId)}`, 'DELETE');
+}

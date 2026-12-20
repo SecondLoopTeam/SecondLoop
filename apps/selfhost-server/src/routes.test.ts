@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
 import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { approvals, artifacts as artifactsTable, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
@@ -552,7 +553,7 @@ describe('PUT /workbench pushUndo passthrough', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         graph: { graphId: 'graph-a', version: 1, nodes: [], edges: [] },
-        blackboard: { entries: [], assetUris: [] },
+        blackboard: { entries: {}, assetUris: {} },
         positions: {},
         baseRevision: 1,
         ...body,
@@ -2570,5 +2571,178 @@ describe('POST /internal/agent-event vision_downgraded', () => {
     expect(downgraded[0]!.payload['reason']).toContain('模型拒绝图片输入');
     expect(downgraded[0]!.runId).toBe('run-1');
     expect(downgraded[0]!.nodeId).toBe('n1');
+  });
+});
+
+/**
+ * `PUT /workbench` validates and normalises before storing (Issue #33).
+ *
+ * A malformed snapshot (an array where `entries` should be an object) must be rejected with a
+ * 400 and never written; a valid one is upgraded to the canonical V2 snapshot, its `version` is
+ * bumped past what is stored (monotonic), its `contentHash` is recomputed over the V2 fields, and
+ * `secretRefs` — the whole point of WP4's whole-draft sensitive save — are persisted intact.
+ */
+describe('PUT /workbench blackboard validation + normalisation (Issue #33)', () => {
+  function harness() {
+    const save = vi.fn(async (_params: { blackboard: Record<string, unknown> }) => ({
+      ok: true as const,
+      revision: 2,
+      canUndo: true,
+      canRedo: false,
+    }));
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      workbench: {
+        save,
+        // A stored draft at version 5: the next save must move past it.
+        load: async () => ({
+          graph: {},
+          blackboard: { version: 5, contentHash: 'old', entries: {}, assetUris: {} },
+          positions: {},
+          revision: 1,
+        }),
+        canUndo: async () => false,
+        canRedo: async () => false,
+      },
+      durableRunner: { runner: { sendHumanSignal: vi.fn() } },
+      sandbox: { abortJob: vi.fn(), killJob: vi.fn() },
+      repository: { getActiveJobId: async () => 'job-1' },
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), save };
+  }
+
+  function putRequest(blackboard: unknown): Request {
+    return new Request('http://127.0.0.1/workbench', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        graph: { graphId: 'graph-a', version: 1, nodes: [], edges: [] },
+        blackboard,
+        positions: {},
+        baseRevision: 1,
+      }),
+    });
+  }
+
+  it('rejects a malformed blackboard with 400 and never stores it', async () => {
+    const { app, save } = harness();
+    const response = await app.request(putRequest({ entries: [], assetUris: {} }));
+    expect(response.status).toBe(400);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('persists secretRefs and bumps version + recomputes contentHash for a valid save', async () => {
+    const { app, save } = harness();
+    const secretRefs = { apiKey: { vaultId: 'v-api', version: 2, filled: true } };
+    const response = await app.request(
+      putRequest({
+        version: 3,
+        contentHash: 'stale',
+        entries: { brand: 'ACME' },
+        assetUris: {},
+        params: [
+          { key: 'brand', secret: false },
+          { key: 'apiKey', secret: true },
+        ],
+        secretRefs,
+        assets: [
+          {
+            slotId: 'logo',
+            name: 'logo.png',
+            mimeType: 'image/png',
+            sizeBytes: 100,
+            uploaded: true,
+            uri: 'sl://local/shared/logo.png',
+            contentSha256: 'abc123',
+          },
+        ],
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(save).toHaveBeenCalledTimes(1);
+    const stored = save.mock.calls[0]![0].blackboard as Record<string, unknown>;
+    // Version is monotonic past the stored 5 (not the client's 3).
+    expect(stored['version']).toBe(6);
+    // contentHash was recomputed: a 64-hex digest, not the client's stale marker.
+    expect(typeof stored['contentHash']).toBe('string');
+    expect((stored['contentHash'] as string).length).toBe(64);
+    expect(stored['contentHash']).not.toBe('stale');
+    // secretRefs survive the save path verbatim.
+    expect(stored['secretRefs']).toEqual(secretRefs);
+
+    const body = (await response.json()) as { blackboard: Record<string, unknown> };
+    expect(body.blackboard['version']).toBe(6);
+    expect(body.blackboard['secretRefs']).toEqual(secretRefs);
+    expect(body.blackboard['contentHash']).toBe(stored['contentHash']);
+  });
+});
+
+/**
+ * `GET /runs/:runId/nodes/:nodeId/trace` is a read-side redaction boundary (Issue #33 WP5).
+ *
+ * Even if a row predates write-side scrubbing, the trace must not hand back a registered secret
+ * or a credential-shaped string; ordinary text in the same payload must survive untouched.
+ */
+describe('GET trace read-side scrubbing (Issue #33 WP5)', () => {
+  const SECRET = '{{SECRET_7rtxbq3d}}';
+
+  function harness(events: CanvasStreamEvent[]) {
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => events },
+      durableRunner: { runner: { sendHumanSignal: vi.fn() } },
+      sandbox: { abortJob: vi.fn(), killJob: vi.fn() },
+      repository: { getActiveJobId: async () => 'job-1' },
+    } as unknown as Dependencies;
+    return createApiRoutes(deps);
+  }
+
+  it('scrubs a registered secret and credential patterns in the trace payload', async () => {
+    const runId = 'run-trace-scrub';
+    registerRunSecret(runId, SECRET);
+    try {
+      const events: CanvasStreamEvent[] = [
+        {
+          runId,
+          nodeId: 'node-a',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'tool_update',
+          payload: {
+            message: `step leaked ${SECRET}`,
+            error: 'api_key=abcdef123456',
+            ordinary: '普通文案保持不变',
+          },
+        },
+      ];
+      const app = harness(events);
+      const response = await app.request(
+        `http://127.0.0.1/runs/${runId}/nodes/node-a/trace`,
+      );
+      expect(response.status).toBe(200);
+      const body = JSON.stringify(await response.json());
+      expect(body).not.toContain(SECRET);
+      expect(body).not.toContain('abcdef123456');
+      expect(body).toContain('***');
+      expect(body).toContain('普通文案保持不变');
+    } finally {
+      clearRunSecrets(runId);
+    }
   });
 });

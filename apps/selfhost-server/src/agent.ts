@@ -16,6 +16,7 @@ import {
   applyMutations,
   applyMutationsLenient,
   artifactNodes,
+  buildSharedContextForAgent,
   consumersOf,
   isArtifactNode,
   isStepNode,
@@ -32,7 +33,9 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
+  SET_BLACKBOARD_USAGE,
   renderGraphMutationExample,
+  validateSetBlackboardShape,
 } from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
 
@@ -390,9 +393,7 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
   const edges = params.graph.edges
     .map((edge) => `- ${edge.id}: ${edge.source} -> ${edge.target} slot=${edge.slot} kind=${edge.kind}`)
     .join('\n');
-  const blackboard = Object.entries(params.blackboard.entries)
-    .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
-    .join('\n');
+  const shared = buildSharedContextForAgent(params.blackboard);
 
   const neighbours =
     context.neighbours.length === 0
@@ -412,8 +413,16 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
     'Edges:',
     edges === '' ? '(none)' : edges,
     '',
-    'Blackboard (shared context, not a node):',
-    blackboard === '' ? '(empty)' : blackboard,
+    'Shared settings (cross-step params & assets; sensitive params show only key + filled state, never plaintext):',
+    shared.summary,
+    '',
+    shared.usageGuide,
+    'Proactively plan shared settings:',
+    '- If the request carries a value reused across steps (brand name, tone, banned words, target account/URL, unified language/output rules), extract it into a setBlackboard param: put a value the user actually gave into `entries`; otherwise register it in `params` only and leave `entries` empty (secret:false). For passwords/keys/tokens mark `secret:true` and DO NOT write a value — leave it for the operator to fill in the shared-settings rail.',
+    '- If the request needs a reusable reference file (reference image, brand logo, style guide, template doc), reuse an existing shared asset, or create a pending slot via setBlackboard `assetSlots` (uploaded:false, with a clear name/purpose).',
+    '- In the relevant steps\' prompt/config, reference shared settings with {{param:key}} / {{asset:name}} instead of hardcoding them.',
+    '- Never ask the user for a password, key or token in plaintext and never write a sensitive value into `entries`.',
+    ...SET_BLACKBOARD_USAGE,
     '',
     describeAccountConnections(summarizeBrowserProfiles(params.browserProfiles ?? [])),
     neighbours,
@@ -552,6 +561,12 @@ export function sanitizeMutations(
       ) {
         continue;
       }
+    }
+    // `setBlackboard` carries shared-settings state that lives outside the graph, so it has
+    // its own field-level contract. A malformed payload is dropped here rather than persisted;
+    // this is the one-shot analogue of the streaming `validateMutationStructure` check.
+    if (kind === 'setBlackboard') {
+      if (validateSetBlackboardShape(mutation as Record<string, unknown>) !== null) continue;
     }
     result.push(mutation);
   }

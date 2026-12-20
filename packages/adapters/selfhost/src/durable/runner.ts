@@ -16,6 +16,7 @@ import {
   SANDBOX_RESULT_EVENT,
   toApprovalEventData,
 } from './inngest.js';
+import { scrubRunText } from '../secret-registry.js';
 
 /**
  * `DurableRunnerPort` on top of self-hosted Inngest.
@@ -180,6 +181,19 @@ export function createSelfhostDurableRunner(
     async sendSandboxResult(params: SendSandboxResultParams): Promise<void> {
       const { runId, nodeId, attempt, idempotencyKey, status } = params;
 
+      // Issue #33 WP5: the container's reported error and each artifact's summary are output
+      // text that may echo a sensitive value. Scrub them against the run's known secrets here,
+      // before the row and the durable event are written — `sandbox_results` is a read surface
+      // for the run view, so it must never hold a plaintext.
+      const error = params.error === undefined ? undefined : scrubRunText(runId, params.error);
+      const artifacts =
+        params.artifacts === undefined
+          ? []
+          : params.artifacts.map((artifact) => ({
+              ...artifact,
+              summary: scrubRunText(runId, artifact.summary),
+            }));
+
       const inserted = await insertOnce(() =>
         db
           .insert(sandboxResults)
@@ -189,9 +203,9 @@ export function createSelfhostDurableRunner(
             attempt,
             idempotencyKey,
             status,
-            artifacts: params.artifacts ?? [],
+            artifacts,
             usage: params.usage ?? null,
-            error: params.error ?? null,
+            error: error ?? null,
           })
           .onConflictDoNothing()
           .returning({ idempotencyKey: sandboxResults.idempotencyKey }),
@@ -208,7 +222,7 @@ export function createSelfhostDurableRunner(
           attempt,
           idempotencyKey,
           status,
-          ...(params.error === undefined ? {} : { error: params.error }),
+          ...(error === undefined ? {} : { error }),
         },
       });
     },

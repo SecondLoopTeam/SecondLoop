@@ -10,6 +10,7 @@ import type {
   StoragePort,
   UsageReport,
 } from '@secondloop/core';
+import { normalizeBlackboard, scrubKnownSecrets, scrubPatterns } from '@secondloop/core';
 import type { SandboxLimits } from './config.js';
 import type { ContainerState, DockerEngine } from './docker.js';
 import { hmacSha256Hex } from './signing.js';
@@ -156,6 +157,92 @@ const DEFAULT_POLL_INTERVAL_MS = 500;
 /** Grace period between SIGTERM and SIGKILL when the control plane aborts a job. */
 const ABORT_GRACE_SEC = 5;
 
+/** The `input/shared-index.json` file name (mirrors `packages/skill-runner/src/workspace-input.ts`). */
+const SHARED_INDEX_FILE_NAME = 'shared-index.json';
+
+/**
+ * The env var name a controlled sensitive parameter is delivered under: `SECRET_PARAM_<KEY>`.
+ * Key characters that are illegal in an env name collapse to `_`, and it is upper-cased.
+ */
+export function secretParamEnvName(key: string): string {
+  return `SECRET_PARAM_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+/** A path-safe file name for a secret or shared asset, mirroring the harness sanitiser. */
+export function safeSharedFileName(name: string): string {
+  const sanitized = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+  return sanitized === '' ? 'asset' : sanitized;
+}
+
+/**
+ * Write the explicitly referenced sensitive parameters into `input/secrets/<key>` and return
+ * the matching `SECRET_PARAM_<KEY>` environment variables for the container.
+ *
+ * This is the controlled delivery channel: only keys the executor resolved from an explicit
+ * `{{param:key}}` reference are present, and the files are removed when the job finishes.
+ * The plaintext never enters `prompt.txt` or `blackboard.json`.
+ */
+async function writeSecretFiles(
+  inputDir: string,
+  params: DispatchSkillJobParams,
+): Promise<Record<string, string>> {
+  const secretParams = (params as DispatchSkillJobParams & { secretParams?: Record<string, string> })
+    .secretParams;
+  if (secretParams === undefined) return {};
+  const keys = Object.keys(secretParams);
+  if (keys.length === 0) return {};
+  const secretsDir = join(inputDir, 'secrets');
+  await mkdir(secretsDir, { recursive: true });
+  await chmod(secretsDir, 0o755).catch(() => {});
+  const env: Record<string, string> = {};
+  for (const key of keys) {
+    const value = secretParams[key] ?? '';
+    const target = join(secretsDir, safeSharedFileName(key));
+    await writeFile(target, value, 'utf8');
+    await chmod(target, 0o644).catch(() => {});
+    env[secretParamEnvName(key)] = value;
+  }
+  return env;
+}
+
+/**
+ * Write `input/shared-index.json` describing every uploaded shared asset with a fresh signed
+ * download URL, so the harness can pull each one to `input/shared/<file>` (Issue #33).
+ *
+ * Nothing is written when there is no uploaded shared asset, so an ordinary job's workspace
+ * is byte-for-byte unchanged.
+ */
+async function writeSharedIndex(
+  inputDir: string,
+  params: DispatchSkillJobParams,
+  options: SelfhostSandboxOptions,
+): Promise<void> {
+  const normalized = normalizeBlackboard(params.blackboardSnapshot);
+  const uploaded = normalized.assets.filter(
+    (asset) => asset.uploaded && typeof asset.uri === 'string' && asset.uri !== '',
+  );
+  if (uploaded.length === 0) return;
+  const index: Record<string, unknown> = {};
+  for (const asset of uploaded) {
+    const uri = asset.uri as string;
+    const key = uri.startsWith('sl://local/') ? uri.slice('sl://local/'.length) : uri;
+    const downloadUrl =
+      options.storage === undefined
+        ? ''
+        : await options.storage.getDownloadUrl(key).catch(() => '');
+    index[asset.slotId] = {
+      slotId: asset.slotId,
+      name: asset.name,
+      ...(asset.mimeType === undefined ? {} : { mimeType: asset.mimeType }),
+      ...(asset.sizeBytes === undefined ? {} : { sizeBytes: asset.sizeBytes }),
+      ...(asset.purpose === undefined ? {} : { purpose: asset.purpose }),
+      storageUri: uri,
+      downloadUrl,
+    };
+  }
+  await writeFile(join(inputDir, SHARED_INDEX_FILE_NAME), JSON.stringify(index), 'utf8');
+}
+
 export function createSelfhostSandbox(options: SelfhostSandboxOptions): SelfhostSandbox {
   const jobs = new Map<string, JobRecord>();
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -172,7 +259,64 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             `attempt ${params.attempt}.`,
             'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
           ].join(' ');
-    return `${base}${configBlock(params)}${correctionsBlock(params)}`;
+    return `${base}${configBlock(params)}${sharedSettingsBlock(params)}${correctionsBlock(params)}`;
+  }
+
+  /**
+   * Surface the workflow's shared settings in the opening prompt (Issue #33).
+   *
+   * Non-sensitive parameters get their value; a sensitive parameter is only ever named, never
+   * inlined — the model is told the controlled channel (env `SECRET_PARAM_<KEY>` / file
+   * `/workspace/input/secrets/<key>`). Shared assets are listed with their mounted path so the
+   * model can read/upload/generate from a real file instead of a dead `sl://` URI.
+   */
+  function sharedSettingsBlock(params: DispatchSkillJobParams): string {
+    const normalized = normalizeBlackboard(params.blackboardSnapshot);
+    const lines: string[] = [];
+    const nonSecret = normalized.params.filter((param) => !param.secret);
+    const secrets = normalized.params.filter((param) => param.secret);
+    if (nonSecret.length > 0) {
+      lines.push('', '## 共享参数');
+      for (const param of nonSecret) {
+        const value = normalized.entries[param.key];
+        const rendered =
+          value === undefined
+            ? '（待填写）'
+            : typeof value === 'string'
+              ? value
+              : JSON.stringify(value);
+        lines.push(`- ${param.key}: ${rendered}`);
+      }
+    }
+    if (secrets.length > 0) {
+      lines.push('', '## 敏感参数（值受控，切勿在输出或日志中回显）');
+      for (const param of secrets) {
+        const filled = normalized.secretRefs[param.key]?.filled === true;
+        const envName = secretParamEnvName(param.key);
+        const filePath = `/workspace/input/secrets/${safeSharedFileName(param.key)}`;
+        lines.push(
+          `- ${param.key}: ${filled ? '已填值' : '待填写'}；如需使用请读取环境变量 ${envName} 或文件 ${filePath}（仅当本步骤显式引用 {{param:${param.key}}} 时才会投递）`,
+        );
+      }
+    }
+    if (normalized.assets.length > 0) {
+      lines.push('', '## 共享素材');
+      for (const asset of normalized.assets) {
+        const meta: string[] = [];
+        if (asset.mimeType !== undefined) meta.push(asset.mimeType);
+        if (asset.sizeBytes !== undefined) meta.push(`${String(asset.sizeBytes)} bytes`);
+        if (asset.purpose !== undefined) meta.push(`用途：${asset.purpose}`);
+        const descriptor = meta.length > 0 ? ` [${meta.join('，')}]` : '';
+        if (asset.uploaded) {
+          lines.push(
+            `- ${asset.name}（已上传）${descriptor}；本地路径：/workspace/input/shared/${safeSharedFileName(asset.name)}`,
+          );
+        } else {
+          lines.push(`- ${asset.name}（待上传）${descriptor}`);
+        }
+      }
+    }
+    return lines.length === 0 ? '' : `\n${lines.join('\n')}`;
   }
 
   /**
@@ -296,6 +440,16 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     // it failed. Preferring the exit code hid every useful diagnostic behind `exit code 1`.
     const failureMessage = parsed.error ?? error;
 
+    // Issue #33: a controlled secret's plaintext must never reach the callback's error/logs.
+    // Scrub the known values (raw + encoded variants) and credential-shaped patterns.
+    const secretValues = Object.values(
+      (record.params as DispatchSkillJobParams & { secretParams?: Record<string, string> })
+        .secretParams ?? {},
+    );
+    const scrub = (text: string): string => scrubPatterns(scrubKnownSecrets(text, secretValues));
+    const scrubbedError = failureMessage === undefined ? undefined : scrub(failureMessage);
+    const scrubbedLogs = scrub(logs);
+
     const body: SandboxJobCallbackBody = {
       runId: record.params.runId,
       nodeId: record.params.nodeId,
@@ -305,10 +459,10 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       status,
       artifacts,
       usage: usageFrom(parsed.metrics),
-      ...(failureMessage === undefined ? {} : { error: failureMessage }),
+      ...(scrubbedError === undefined ? {} : { error: scrubbedError }),
       // Kept on failure too: without the container's own output a user debugging the node sees
       // only the harness's one-line summary, never the tool errors that led to it.
-      logs,
+      logs: scrubbedLogs,
     };
 
     // Kept next to the workspace, not inside output/: output/ is what the manifest describes,
@@ -319,6 +473,12 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
     // Read the logs before removing: AutoRemove would race the read.
     await options.docker.removeContainer(record.containerId).catch(() => {});
+    // Issue #33: erase the controlled secret files now that the container is gone. The whole
+    // workspace is one-container-per-job and is removed on kill/cleanup; this drops the
+    // short-lived plaintext as early as possible.
+    await rm(join(record.workspaceDir, 'input', 'secrets'), { recursive: true, force: true }).catch(
+      () => {},
+    );
     await postCallback(record.params, body, signatureFor).catch((error: unknown) => {
       // Report, do not swallow. A rejected callback leaves the node `running` until the
       // node's whole wall-clock budget expires, which reads as "the step hangs" and hides
@@ -429,7 +589,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       const prompt = composePrompt(params);
       const base = options.publicBaseUrl.replace(/\/+$/u, '');
 
-      await prepareWorkspace(workspaceDir, params, options, prompt);
+      const { secretEnv } = await prepareWorkspace(workspaceDir, params, options, prompt);
 
       const containerId = await options.docker.createContainer(
         `${CONTAINER_NAME_PREFIX}-${jobId}`,
@@ -439,6 +599,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           // Only what the harness reads, plus the job-scoped handle. No database URL, no
           // storage root, no provider key.
           env: {
+            ...secretEnv,
             SECONDLOOP_WORKSPACE_DIR: workspaceDir,
             SECONDLOOP_SKILL_PROMPT: prompt,
             SECONDLOOP_LLM_PROXY_URL: `${base}/api/llm/proxy`,
@@ -640,7 +801,7 @@ async function prepareWorkspace(
   params: DispatchSkillJobParams,
   options: SelfhostSandboxOptions,
   prompt: string,
-): Promise<void> {
+): Promise<{ secretEnv: Record<string, string> }> {
   await rm(workspaceDir, { recursive: true, force: true });
   const skillDir = join(workspaceDir, 'skill');
   const inputDir = join(workspaceDir, 'input');
@@ -659,8 +820,16 @@ async function prepareWorkspace(
   await chmod(mcpOutputDir, 0o777).catch(() => {});
 
   // The blackboard carries the step's real inputs only; `objective` lives in the prompt's
-  // `## 任务目标` section, never duplicated into blackboard entries.
-  const blackboard = params.blackboardSnapshot;
+  // `## 任务目标` section, never duplicated into blackboard entries. Normalising here keeps
+  // the V2 params/assets metadata the shared-settings sections read.
+  const blackboard = normalizeBlackboard(params.blackboardSnapshot);
+
+  // Issue #33 controlled secret channel: write only the explicitly referenced secrets to
+  // `input/secrets/<key>` and hand back their `SECRET_PARAM_<KEY>` env vars. Nothing here
+  // touches `prompt.txt` or `blackboard.json`.
+  const secretEnv = await writeSecretFiles(inputDir, params);
+  // Issue #33 shared assets: a signed-URL index the harness pulls to `input/shared/<file>`.
+  await writeSharedIndex(inputDir, params, options);
 
   // A draft-private variant has no directory: its body is the skill. Writing it over the
   // copy is what makes copy-on-write reach the container while `skills/` stays untouched.
@@ -673,7 +842,7 @@ async function prepareWorkspace(
     await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
-    return;
+    return { secretEnv };
   }
 
   const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
@@ -701,6 +870,7 @@ async function prepareWorkspace(
   await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
+  return { secretEnv };
 }
 
 /** Name of the directory holding oversized MCP output inside the job workspace. */

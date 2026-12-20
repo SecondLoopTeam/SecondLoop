@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
 import { encryptSecret } from '@secondloop/adapters-selfhost';
+import { buildSharedContextForAgent } from '@secondloop/core';
 import type { GraphIR, GraphMutation, SkillSummary } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
@@ -114,6 +115,62 @@ describe('inspect_workflow', () => {
     expect(result.nodes).toEqual([]);
     expect(result.edges).toEqual([]);
     expect(Array.isArray(result.diagnostics)).toBe(true);
+  });
+});
+
+describe('inspect_workflow shared settings', () => {
+  const SHARED_BLACKBOARD = {
+    version: 2,
+    contentHash: 'x',
+    entries: { brandTone: '科技极客', dbPassword: 'hunter2' },
+    assetUris: {},
+    params: [
+      { key: 'brandTone', secret: false },
+      { key: 'dbPassword', secret: true },
+    ],
+    secretRefs: { dbPassword: { vaultId: 'v1', version: 2, filled: true } },
+    assets: [{ slotId: 'logo', name: '品牌 Logo', purpose: '配图', uploaded: false }],
+  };
+
+  it('returns a unified shared context that never leaks a secret plaintext', () => {
+    const result = inspectWorkflow(
+      snapshot({ blackboard: SHARED_BLACKBOARD as never }),
+    ) as {
+      sharedContext: {
+        params: Array<Record<string, unknown>>;
+        assets: Array<Record<string, unknown>>;
+        summary: string;
+        usageGuide: string;
+      };
+      blackboard: { entries: Record<string, unknown> };
+    };
+
+    const pwd = result.sharedContext.params.find((param) => param.key === 'dbPassword');
+    // Secret surfaces only as key + secret + filled — never the value.
+    expect(pwd).toMatchObject({ key: 'dbPassword', secret: true, filled: true });
+    expect(pwd).not.toHaveProperty('value');
+    const tone = result.sharedContext.params.find((param) => param.key === 'brandTone');
+    expect(tone).toMatchObject({ key: 'brandTone', secret: false, value: '科技极客' });
+    // A pending asset slot is surfaced so the model knows to use it.
+    expect(result.sharedContext.assets.find((asset) => asset.name === '品牌 Logo')).toMatchObject({
+      uploaded: false,
+    });
+    // The literal secret value is nowhere in the tool payload, including the backward-compat
+    // `blackboard.entries` view (normalisation drops a secret key from entries).
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+    expect(result.blackboard.entries).not.toHaveProperty('dbPassword');
+    // The unified view carries the reference syntax the model must use.
+    expect(result.sharedContext.usageGuide).toContain('{{param:key}}');
+  });
+
+  it('buildSystemPrompt embeds the draft shared-settings summary without plaintext', () => {
+    const shared = buildSharedContextForAgent(SHARED_BLACKBOARD as never);
+    const prompt = buildSystemPrompt({ kind: 'graph' }, [], shared);
+    expect(prompt).toContain('brandTone');
+    expect(prompt).toContain('科技极客');
+    expect(prompt).toContain('dbPassword');
+    expect(prompt).not.toContain('hunter2');
+    expect(prompt).toContain('{{param:key}}');
   });
 });
 
@@ -441,6 +498,39 @@ describe('structural validation names the exact defect', () => {
       'exportLightToSkill missing targetSkillId',
       [{ kind: 'exportLightToSkill', nodeId: 's1' }],
       /exportLightToSkill 必须包含非空字符串 targetSkillId/u,
+    ],
+    [
+      'setBlackboard entries not an object',
+      [{ kind: 'setBlackboard', entries: 'x' }],
+      /setBlackboard 的 entries 必须是键值对对象/u,
+    ],
+    [
+      'setBlackboard params not an array',
+      [{ kind: 'setBlackboard', params: {} }],
+      /setBlackboard 的 params 必须是数组/u,
+    ],
+    [
+      'setBlackboard duplicate param keys',
+      [{ kind: 'setBlackboard', params: [
+        { key: 'a', secret: false },
+        { key: 'a', secret: false },
+      ] }],
+      /参数键名重复/u,
+    ],
+    [
+      'setBlackboard secret value in entries',
+      [{ kind: 'setBlackboard', params: [{ key: 'pwd', secret: true }], entries: { pwd: 'hunter2' } }],
+      /敏感参数 "pwd" 的值不能写入 entries/u,
+    ],
+    [
+      'setBlackboard removeKeys not an array',
+      [{ kind: 'setBlackboard', removeKeys: 'x' }],
+      /removeKeys 必须是字符串数组/u,
+    ],
+    [
+      'setBlackboard assetSlots cannot be uploaded',
+      [{ kind: 'setBlackboard', assetSlots: [{ slotId: 's', name: 'n', uploaded: true }] }],
+      /assetSlots 只能创建待上传槽位/u,
     ],
   ];
 

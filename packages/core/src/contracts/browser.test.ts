@@ -316,11 +316,13 @@ describe('browser tool capability predicate', () => {
       'browser_screenshot',
       'request_sensitive_action',
       'browser_click_at',
+      'browser_file_upload',
     ]);
-    expect(BROWSER_TOOL_NAMES).toHaveLength(18);
+    expect(BROWSER_TOOL_NAMES).toHaveLength(19);
     expect(skillDeclaresBrowserTools(['browser_goto'])).toBe(true);
     expect(skillDeclaresBrowserTools(['browser_screenshot'])).toBe(true);
     expect(skillDeclaresBrowserTools(['browser_click_at'])).toBe(true);
+    expect(skillDeclaresBrowserTools(['browser_file_upload'])).toBe(true);
     expect(skillDeclaresBrowserTools(['mcp__browser__goto'])).toBe(true);
     expect(skillDeclaresBrowserTools(['read_file', 'write_file'])).toBe(false);
   });

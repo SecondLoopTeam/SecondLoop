@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BrowserProfileSummary, GraphIR } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { agentMutate } from './workbench-routes.js';
+import { agentMutate, validateBlackboardForStore } from './workbench-routes.js';
 
 /**
  * The drawer's one-shot "让 AI 改" endpoint.
@@ -56,6 +56,54 @@ function makeDeps(captured: string[], profiles?: BrowserProfileSummary[]): Depen
       : { browserProfileStore: { listProfiles: async () => profiles } }),
   } as unknown as Dependencies;
 }
+
+describe('validateBlackboardForStore', () => {
+  it('accepts a v1 snapshot and normalises it to V2', () => {
+    const result = validateBlackboardForStore({
+      version: 1,
+      entries: { topic: '冷萃咖啡' },
+      assetUris: { 'logo.png': 'sl://local/uploads/logo.png' },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // v1 entries become non-secret params; the legacy assetUris fold into uploaded assets.
+    expect(result.blackboard.params).toEqual([{ key: 'topic', secret: false }]);
+    expect(result.blackboard.assets).toHaveLength(1);
+    expect(result.blackboard.assets[0]).toMatchObject({ name: 'logo.png', uploaded: true });
+  });
+
+  it('rejects a non-object payload', () => {
+    expect(validateBlackboardForStore(null).ok).toBe(false);
+    expect(validateBlackboardForStore('x').ok).toBe(false);
+  });
+
+  it('rejects entries that are not key-value objects', () => {
+    const result = validateBlackboardForStore({ entries: ['a'] });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/entries/u);
+  });
+
+  it('rejects a secret plaintext stored in entries', () => {
+    const result = validateBlackboardForStore({
+      entries: { dbPassword: 'hunter2' },
+      params: [{ key: 'dbPassword', secret: true }],
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/敏感参数/u);
+  });
+
+  it('rejects a malformed secretRef', () => {
+    const result = validateBlackboardForStore({
+      entries: {},
+      secretRefs: { dbPassword: { vaultId: 'v1', version: 'x', filled: true } },
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/secretRefs/u);
+  });
+});
 
 describe('agentMutate', () => {
   it('passes real account connections into the one-shot agent prompt (M-3)', async () => {

@@ -788,3 +788,33 @@ describe('human-relay artifact', () => {
     expect(html).toContain('展开审校 / 编辑');
   });
 });
+
+describe('secret reference hint (Issue #33)', () => {
+  const secretStep = (): StepNode => ({
+    id: 'step-secret',
+    nodeType: 'step',
+    label: '受控调用',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: { mode: 'inline_prompt', prompt: '用 {{param:accessToken}} 调用受控接口' },
+    inputs: [],
+    outputs: [],
+    config: {},
+    budget: { maxTokens: 1024 },
+  });
+
+  it('warns gently when a prompt references a sensitive shared parameter', () => {
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(secretStep(), 'settings')} secretParamKeys={['accessToken']} />,
+    );
+    expect(html).toContain('引用了敏感共享参数');
+    expect(html).toContain('accessToken');
+  });
+
+  it('stays quiet when the referenced key is not sensitive', () => {
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer {...baseProps(secretStep(), 'settings')} secretParamKeys={['otherKey']} />,
+    );
+    expect(html).not.toContain('引用了敏感共享参数');
+  });
+});

@@ -13,6 +13,7 @@ import type {
   PreflightReport,
 } from '../contracts/preflight.js';
 import type { TypeDiagnostic } from '../contracts/mutation.js';
+import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 import { describeGraphIssue, describeTypeDiagnostic, graphIssueCategoryLabel } from './humanize.js';
 import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topology.js';
 
@@ -145,6 +146,62 @@ function focusAction(diagnostic: TypeDiagnostic): PreflightAction {
     ...(diagnostic.nodeId === undefined ? {} : { nodeId: diagnostic.nodeId }),
     edgeIds: diagnostic.edgeId === null ? [] : [diagnostic.edgeId],
   };
+}
+
+/**
+ * The gentle (2A) reminders about the shared blackboard (Issue #33).
+ *
+ * These never block: an empty shared parameter or a pending asset slot is the operator's call
+ * to fill now or run without. The target identity the UI needs to jump to the row rides in the
+ * item id — `suggest:shared:param:<key>` / `suggest:shared:asset:<slotId>` — because the
+ * structured `PreflightAction` union only knows canvas nodes, edges and settings panes.
+ *
+ * A v1 snapshot with only non-empty `entries` yields nothing, so existing drafts stay quiet.
+ */
+function sharedSettingsSuggestions(blackboard: unknown): PreflightItem[] {
+  const snapshot = normalizeBlackboard(blackboard);
+  const suggestions: PreflightItem[] = [];
+  const secretKeys = secretParamKeys(snapshot);
+
+  for (const param of snapshot.params) {
+    if (secretKeys.has(param.key) || param.secret) {
+      const ref = snapshot.secretRefs[param.key];
+      if (ref === undefined || ref.filled !== true) {
+        suggestions.push({
+          id: `suggest:shared:param:${param.key}`,
+          severity: 'suggest',
+          category: 'fields',
+          title: '共享参数待填写',
+          message: `共享参数「${param.key}」是敏感项，尚未填写，运行前建议补齐`,
+        });
+      }
+      continue;
+    }
+    const value = snapshot.entries[param.key];
+    if (value === undefined || value === '') {
+      suggestions.push({
+        id: `suggest:shared:param:${param.key}`,
+        severity: 'suggest',
+        category: 'fields',
+        title: '共享参数待填写',
+        message: `共享参数「${param.key}」还没有填写值，运行前建议补齐`,
+      });
+    }
+  }
+
+  for (const asset of snapshot.assets) {
+    if (asset.uploaded === false) {
+      suggestions.push({
+        id: `suggest:shared:asset:${asset.slotId}`,
+        severity: 'suggest',
+        category: 'fields',
+        title: '共享素材待上传',
+        message: `待上传素材位「${asset.name}」还没有选择文件，运行前建议补齐`,
+      });
+    }
+  }
+
+  return suggestions;
 }
 
 export function evaluatePreflight(input: PreflightInput): PreflightReport {
@@ -306,7 +363,9 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
   }
 
   const blocks = [...structureBlocks, ...typeBlocks, ...skillBlocks, ...modelBlocks];
-  const suggestions = [...typeSuggestions, ...browserSuggestions];
+  const sharedSuggestions =
+    input.blackboard === undefined ? [] : sharedSettingsSuggestions(input.blackboard);
+  const suggestions = [...typeSuggestions, ...sharedSuggestions, ...browserSuggestions];
 
   const blockedEdgeIds: string[] = [];
   const seenEdges = new Set<string>();

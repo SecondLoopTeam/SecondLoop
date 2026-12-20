@@ -6,6 +6,8 @@ import {
   RUN_REQUESTED_EVENT,
   SANDBOX_RESULT_EVENT,
   awaitApproval,
+  clearRunSecrets,
+  scrubRunText,
   type ApprovalSubmittedData,
   type RunRequestedData,
   type SandboxResultData,
@@ -33,6 +35,19 @@ import { loadApprovalDecision } from './approvals.js';
 import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 import type { RecordedSandboxResult } from './sandbox-results.js';
+
+/**
+ * Scrub an artifact's `summary` (its only free-text field) against the run's known secrets,
+ * then record it. The stored bytes are scrubbed by the executor that produced them; the
+ * summary is what the run view, history and downstream prompts read, so it must be clean too.
+ */
+async function recordScrubbedArtifact(
+  deps: Dependencies,
+  runId: string,
+  artifact: ArtifactEnvelope,
+): Promise<void> {
+  await deps.recordArtifact({ ...artifact, summary: scrubRunText(runId, artifact.summary) });
+}
 
 /**
  * Wait for a sandbox step's result (Issue #30: no active wall-clock or pause ceiling).
@@ -114,6 +129,7 @@ export function createRunFunction(deps: Dependencies) {
       // correction. It is not written to the draft template, matching the API contract.
       const revisionInstruction = data.revisionInstruction;
 
+      try {
       const row = await step.run('load-run', async () => {
         const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
         const run = found[0];
@@ -194,7 +210,7 @@ export function createRunFunction(deps: Dependencies) {
           const outcome = await executeBuiltinTransform(deps, context);
           if (outcome.status === 'succeeded') {
             await step.run(`record:${context.outputArtifact.id}`, async () => {
-              await deps.recordArtifact(outcome.artifact);
+              await recordScrubbedArtifact(deps, context.runId, outcome.artifact);
             });
           }
           return outcome;
@@ -207,7 +223,7 @@ export function createRunFunction(deps: Dependencies) {
           // hold no matter how correct the input hash is.
           if (outcome.status === 'succeeded') {
             await step.run(`record:${context.outputArtifact.id}`, async () => {
-              await deps.recordArtifact(outcome.artifact);
+              await recordScrubbedArtifact(deps, context.runId, outcome.artifact);
             });
           }
           return outcome;
@@ -309,7 +325,7 @@ export function createRunFunction(deps: Dependencies) {
           inputHash: context.planned.inputHash,
         };
         await step.run(`record:${context.outputArtifact.id}:${context.attempt}`, async () => {
-          await deps.recordArtifact(stamped);
+          await recordScrubbedArtifact(deps, runId, stamped);
           // Terminal marker cleanup belongs after the artifact row is durable, in the same
           // memoized step: a replay that executes this step recreates the success path
           // without ever re-probing the (now cleared) active job.
@@ -416,6 +432,11 @@ export function createRunFunction(deps: Dependencies) {
       });
 
       return { runId, status: result.status, executed: result.executed.length };
+      } finally {
+        // Issue #33 WP5: the run is over (succeeded, failed or threw) — drop every decrypted
+        // plaintext it registered so nothing lingers in memory beyond the run.
+        clearRunSecrets(runId);
+      }
     },
   );
 }

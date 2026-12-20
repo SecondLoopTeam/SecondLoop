@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
+import { scrubPatterns } from '@secondloop/core';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
 import { connectMcpServer, type McpServerConnection } from './mcp-tools.js';
 import { createProxyStreamFn } from './proxy-stream.js';
@@ -100,6 +101,9 @@ async function main(): Promise<void> {
         token: LLM_PROXY_TOKEN,
         modelRef: IMAGE_MODEL_REF,
         outputDir: join(WORKSPACE_DIR, 'output'),
+        // Issue #33: resolve `referenceAssetNames` against the prefetched shared assets so a
+        // generation can reference an uploaded brand logo / style board instead of guessing.
+        sharedDir: join(WORKSPACE_DIR, 'input', 'shared'),
       }),
     );
   }
@@ -255,14 +259,28 @@ export function buildFailurePayload(
   const clean = Object.fromEntries(
     Object.entries(diagnosis).filter(([, value]) => value !== undefined),
   );
+  // Issue #33: scrub credential-shaped strings from the failure self-report before it prints
+  // (the control plane also scrubs known secret values on the callback). Pattern-based only:
+  // the container never holds the known-secret registry.
   return {
     ok: false,
-    error: message,
+    error: scrubPatterns(message),
     metrics: harness.measureMetrics(),
     ...(Object.keys(clean).length === 0
       ? {}
-      : { diagnosis: clean as ReturnType<typeof diagnoseRunFailure> }),
+      : { diagnosis: scrubDiagnosis(clean) as ReturnType<typeof diagnoseRunFailure> }),
   };
+}
+
+/** Scrub every string field of a transcript diagnosis before it is printed. */
+function scrubDiagnosis(
+  diagnosis: Partial<ReturnType<typeof diagnoseRunFailure>>,
+): Partial<ReturnType<typeof diagnoseRunFailure>> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(diagnosis)) {
+    out[key] = typeof value === 'string' ? scrubPatterns(value) : value;
+  }
+  return out as Partial<ReturnType<typeof diagnoseRunFailure>>;
 }
 
 // Only run when executed as the container entrypoint. Guarding this lets the error-path

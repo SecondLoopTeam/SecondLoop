@@ -36,6 +36,8 @@ export interface TextReviewModalProps {
   /** Two-hop upstream artifacts, flattened to a label plus a short body. */
   upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
+  /** Read-only shared material list (Issue #33); optional so older callers keep working. */
+  sharedAssets?: ReadonlyArray<import('./ReviewReferenceSidebar.js').SharedAssetView>;
   /** The "由「…」生成" hairline in the header. */
   sourceLabel?: string;
   onChange(text: string): void;
@@ -335,7 +337,11 @@ export function TextReviewModal(props: TextReviewModalProps) {
         )}
       </main>
 
-      <ReviewReferenceSidebar upstream={props.upstream} sharedSettings={props.sharedSettings} />
+      <ReviewReferenceSidebar
+        upstream={props.upstream}
+        sharedSettings={props.sharedSettings}
+        {...(props.sharedAssets === undefined ? {} : { sharedAssets: props.sharedAssets })}
+      />
     </ReviewModalShell>
   );
 }

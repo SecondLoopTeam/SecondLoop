@@ -181,3 +181,65 @@ describe('browser account reminder is never a hard block', () => {
     expect(markup).not.toContain('我知道了，先去处理');
   });
 });
+
+describe('RunPreflightDialog shared-settings fill (Issue #33)', () => {
+  const sharedReport: PreflightReport = {
+    blocks: [],
+    suggestions: [
+      item(
+        'suggest:shared:param:target',
+        'suggest',
+        'fields',
+        '共享参数待填写',
+        '共享参数「target」还没有填写值，运行前建议补齐',
+      ),
+      item(
+        'suggest:shared:asset:slot-logo',
+        'suggest',
+        'fields',
+        '共享素材待上传',
+        '待上传素材位「品牌 Logo」还没有选择文件，运行前建议补齐',
+      ),
+    ],
+    blockedEdgeIds: [],
+  };
+
+  it('offers 前往补齐 alongside run-anyway when shared items are missing', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={sharedReport}
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onGoFill={noop}
+      />,
+    );
+    expect(markup).toContain('前往补齐');
+    expect(markup).toContain('忽略提醒，仍然运行');
+    expect(markup).toContain('共享参数待填写');
+    expect(markup).toContain('共享素材待上传');
+  });
+
+  it('does not offer 前往补齐 for reminders that are not shared-settings items', () => {
+    const other: PreflightReport = {
+      blocks: [],
+      suggestions: [
+        item('suggest:fields:1', 'suggest', 'fields', '产物规格建议检查', 'x', {
+          kind: 'focus',
+          edgeIds: [],
+        }),
+      ],
+      blockedEdgeIds: [],
+    };
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={other}
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onGoFill={noop}
+      />,
+    );
+    expect(markup).not.toContain('前往补齐');
+  });
+});

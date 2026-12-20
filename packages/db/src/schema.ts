@@ -424,3 +424,39 @@ export const browserLocalAccessGrants = pgTable(
     ),
   ],
 );
+
+/**
+ * Encrypted storage for shared sensitive parameters (Issue #33 V2).
+ *
+ * A shared parameter marked `secret` never lands in the draft / run / undo JSON — the
+ * snapshot carries only a `SecretRef` pointer (vault id + version + filled). This table is
+ * that vault: one row per (workspace, vaultId), the value stored as AES-256-GCM ciphertext by
+ * the self-hosted adapter. `version` is the CAS token folded into a referencing step's hash,
+ * so bumping a secret invalidates exactly the steps that explicitly reference it.
+ *
+ * The column shape mirrors `provider_credentials`: opaque `ciphertext` that this layer never
+ * decrypts (the encoding is the credential layer's business, so a cipher-format change needs
+ * no migration), plus `created_at` / `updated_at`.
+ */
+export const sharedSecretVault = pgTable(
+  'shared_secret_vault',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    vaultId: text('vault_id').notNull(),
+    /**
+     * Human-readable reference for the stored secret.
+     *
+     * `SecretVaultPort.put` keys solely on `(workspaceId, vaultId)` and does not carry the
+     * parameter name, so this mirrors `vault_id`. Kept as its own column to match the
+     * reviewed table shape and to leave room for a future param-name binding.
+     */
+    key: text('key').notNull(),
+    /** AES-256-GCM ciphertext; never plaintext. */
+    ciphertext: text('ciphertext').notNull(),
+    /** Monotonic CAS token; starts at 1 and bumps on every successful `put`. */
+    version: integer('version').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.vaultId] })],
+);

@@ -1,4 +1,6 @@
-import type { LightTransformOp } from '../contracts/graph.js';
+import type { BlackboardSnapshotV2, LightTransformOp } from '../contracts/graph.js';
+import type { InterpolateResolver, InterpolateWarning } from './interpolate.js';
+import { interpolate } from './interpolate.js';
 
 /**
  * The three deterministic data actions a light step may perform.
@@ -25,12 +27,43 @@ export interface TransformContext {
   config: Record<string, unknown>;
   /** Global blackboard entries, so a format action can interpolate an operator value. */
   blackboard: Record<string, unknown>;
+  /**
+   * The normalised V2 blackboard (Issue #33). Optional so existing callers that only pass
+   * `entries` keep compiling; when present, `merge_inputs` / `format_transform` interpolate
+   * `{{param:key}}` / `{{asset:name}}` against it via {@link TransformContext.resolver}.
+   */
+  sharedBlackboard?: BlackboardSnapshotV2;
+  /**
+   * Resolves `{{param:key}}` / `{{asset:name}}` for the text branches. Injected by the
+   * executor so only explicitly referenced (and permitted) values resolve; omitted means the
+   * transforms leave every token untouched.
+   */
+  resolver?: InterpolateResolver;
 }
 
 export interface TransformResult {
   value: unknown;
   /** Media kind the result should be stored as, so the port contract can be honoured. */
   media: 'markdown' | 'text' | 'json';
+  /** Interpolation warnings (missing/empty tokens left literal) for the caller to surface. */
+  warnings?: InterpolateWarning[];
+}
+
+/**
+ * Interpolate a string through the injected resolver, collecting any warnings.
+ *
+ * Returns the original text unchanged when no resolver is wired, so a context built the old
+ * way (only `config` + `blackboard`) behaves exactly as before.
+ */
+function interpolateText(
+  text: string,
+  context: TransformContext,
+  warnings: InterpolateWarning[],
+): string {
+  if (context.resolver === undefined || text === '') return text;
+  const result = interpolate(text, context.resolver);
+  warnings.push(...result.warnings);
+  return result.text;
 }
 
 export class TransformError extends Error {
@@ -132,15 +165,18 @@ function mergeInputs(
 ): TransformResult {
   if (inputs.length === 0) throw new TransformError('merge_inputs needs at least one input');
 
-  const separator = readSeparator(context.config['separator']);
+  const warnings: InterpolateWarning[] = [];
+  const separator = interpolateText(readSeparator(context.config['separator']), context, warnings);
   const sorted = [...inputs].sort((left, right) => left.slot.localeCompare(right.slot));
 
   const parts = sorted.map((input) => renderForMerge(input.value));
   const header = context.config['header'];
   const body = parts.join(separator);
-  const text = typeof header === 'string' && header !== '' ? `${header}${separator}${body}` : body;
+  const rawText =
+    typeof header === 'string' && header !== '' ? `${header}${separator}${body}` : body;
+  const text = interpolateText(rawText, context, warnings);
 
-  return { value: text, media: 'markdown' };
+  return { value: text, media: 'markdown', ...(warnings.length === 0 ? {} : { warnings }) };
 }
 
 /**
@@ -177,13 +213,17 @@ function formatTransform(
     return { value: source.value, media: 'json' };
   }
 
-  const text =
+  const warnings: InterpolateWarning[] = [];
+  const rawText =
     typeof source.value === 'string'
       ? source.value
       : typeof source.value === 'object' && source.value !== null
         ? JSON.stringify(source.value, null, 2)
         : String(source.value);
-  return { value: text, media: target };
+  // Only the text branches interpolate; a `json` target keeps its structured shape so a
+  // `{{...}}` inside data is never silently rewritten.
+  const text = interpolateText(rawText, context, warnings);
+  return { value: text, media: target, ...(warnings.length === 0 ? {} : { warnings }) };
 }
 
 function readSeparator(raw: unknown): string {

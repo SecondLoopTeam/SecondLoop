@@ -57,6 +57,23 @@ export {
 } from './browser-profile-store.js';
 
 export {
+  SecretVersionConflictError,
+  createSelfhostSecretVault,
+  type SelfhostSecretVault,
+  type SelfhostSecretVaultOptions,
+} from './secret-vault.js';
+
+export {
+  clearRunSecrets,
+  knownRunSecrets,
+  registerRunSecret,
+  registerRunSecrets,
+  scrubAnyRunText,
+  scrubRunText,
+  scrubRunValue,
+} from './secret-registry.js';
+
+export {
   createSelfhostLocalAccessGrantStore,
   type SelfhostLocalAccessGrantStore,
   type SelfhostLocalAccessGrantStoreOptions,

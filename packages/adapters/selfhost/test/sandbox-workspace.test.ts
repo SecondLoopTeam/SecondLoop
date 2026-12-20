@@ -98,12 +98,17 @@ describe('dispatchSkillJob workspace layout', () => {
     const workspaceDir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
 
     // The harness reads this unconditionally, so its absence fails every published skill.
+    // Issue #33: the snapshot is written normalised to V2, so the V1 `{entries, assetUris}`
+    // input reads back with the empty V2 metadata fields as well.
     const blackboard = await readFile(join(workspaceDir, 'input', 'blackboard.json'), 'utf8');
     expect(JSON.parse(blackboard)).toEqual({
       version: 1,
       contentHash: 'hash',
       entries: { tone: 'warm' },
       assetUris: {},
+      params: [{ key: 'tone', secret: false }],
+      secretRefs: {},
+      assets: [],
     });
 
     const index = await readFile(join(workspaceDir, 'input', 'index.json'), 'utf8');

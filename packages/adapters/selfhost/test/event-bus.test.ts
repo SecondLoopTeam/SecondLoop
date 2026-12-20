@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { makeCanvasStreamEvent } from '@secondloop/adapter-tests';
+import type { CanvasStreamEvent } from '@secondloop/core';
 import { createSelfhostEventBus, type SelfhostEventBus } from '../src/event-bus.js';
+import { clearRunSecrets, registerRunSecret } from '../src/secret-registry.js';
 import { createTestDatabase, type TestDatabase } from './support/db.js';
 
 /**
@@ -106,5 +108,72 @@ describe('SelfhostEventBus seq allocation', () => {
     } finally {
       restarted.closeAll();
     }
+  });
+});
+
+/**
+ * `canvas_events` is the single durable convergence point for backend events (Issue #33 WP5).
+ * A step that prints or throws a decrypted shared-parameter secret must not leave a plaintext in
+ * the log or on the live fan-out, while ordinary text must pass through untouched.
+ */
+describe('SelfhostEventBus secret scrubbing (Issue #33 WP5)', () => {
+  const SECRET = 'tok_live_ABC123secretVALUE';
+
+  it('scrubs a registered secret from the persisted row and the live fan-out', async () => {
+    const runId = uniqueRunId('run-scrub');
+    registerRunSecret(runId, SECRET);
+    const received: CanvasStreamEvent[] = [];
+    const unsubscribe = await bus.subscribe(runId, (event) => received.push(event));
+    try {
+      await bus.publish(
+        runId,
+        makeCanvasStreamEvent({
+          runId,
+          nodeId: 'node-a',
+          kind: 'tool_update',
+          payload: {
+            message: `step printed ${SECRET}`,
+            detail: { error: `boom: ${SECRET}` },
+          },
+        }),
+      );
+      const [stored] = await bus.replayAfterSeq(runId, 0);
+      expect(JSON.stringify(stored?.payload)).not.toContain(SECRET);
+      expect(JSON.stringify(stored?.payload)).toContain('***');
+      // The live subscriber sees the same redacted payload as the durable log.
+      expect(JSON.stringify(received[0]?.payload)).not.toContain(SECRET);
+    } finally {
+      unsubscribe();
+      clearRunSecrets(runId);
+    }
+  });
+
+  it('scrubs credential-shaped text even with no registered secret', async () => {
+    const runId = uniqueRunId('run-scrub-pattern');
+    await bus.publish(
+      runId,
+      makeCanvasStreamEvent({
+        runId,
+        kind: 'tool_update',
+        payload: { message: 'api_key=abcdef123456' },
+      }),
+    );
+    const [stored] = await bus.replayAfterSeq(runId, 0);
+    expect(JSON.stringify(stored?.payload)).toContain('***');
+    expect(JSON.stringify(stored?.payload)).not.toContain('abcdef123456');
+  });
+
+  it('does not touch ordinary payload text', async () => {
+    const runId = uniqueRunId('run-scrub-plain');
+    await bus.publish(
+      runId,
+      makeCanvasStreamEvent({
+        runId,
+        kind: 'artifact_ready',
+        payload: { artifactId: 'artifact-1', summary: '普通文案，无需打码' },
+      }),
+    );
+    const [stored] = await bus.replayAfterSeq(runId, 0);
+    expect(stored?.payload).toEqual({ artifactId: 'artifact-1', summary: '普通文案，无需打码' });
   });
 });

@@ -373,7 +373,7 @@ describe('workbench draft store', () => {
       expect(deepest).toBe(edits - UNDO_DEPTH);
       expect(await store.canUndo(workspaceId, graphId)).toBe(false);
     });
-  });
+  }, 30_000);
 });
 
 /**

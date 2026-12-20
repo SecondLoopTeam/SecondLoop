@@ -5,6 +5,7 @@ import type {
   NodeExecutionContext,
   StepNode,
 } from '@secondloop/core';
+import { clearRunSecrets, knownRunSecrets } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import {
   DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC,
@@ -716,5 +717,120 @@ describe('startSandboxStep — vision backfill (Issue #25 Cap1)', () => {
 
     const payload = dispatchSkillJob.mock.calls[0]?.[0] as unknown as { supportsVision?: string };
     expect(payload.supportsVision).toBe('unknown');
+  });
+});
+
+/**
+ * Issue #33 WP5: a decrypted shared-parameter plaintext must be registered for the run so every
+ * later write boundary (event bus, artifacts, sandbox results, trace) can scrub it. The fast
+ * tier decrypts an explicitly referenced secret into its prompt; the agentic tier decrypts an
+ * explicitly referenced secret into the controlled delivery channel. Both register it.
+ */
+describe('executor secret registry hook (Issue #33 WP5)', () => {
+  const SECRET = '{{SECRET_mzrpqk2w}}';
+
+  function secretBlackboard(): NodeExecutionContext['blackboard'] {
+    return {
+      version: 2,
+      contentHash: 'hash',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'v-api', version: 1, filled: true } },
+      assets: [],
+    };
+  }
+
+  it('executeFastStep registers the plaintext it decrypts for an explicit secret reference', async () => {
+    const runId = 'run-registry-fast';
+    const light: StepNode = {
+      id: 's-write',
+      nodeType: 'step',
+      label: 'Write',
+      kind: 'light',
+      executionTier: 'fast',
+      lightSpec: { mode: 'inline_prompt', prompt: '请用密钥 {{param:apiKey}} 写文案。' },
+      inputs: [],
+      outputs: [
+        { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      config: {},
+      budget: { maxTokens: 100 },
+    };
+    const ctx: NodeExecutionContext = {
+      runId,
+      graph: { graphId: 'g', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 2 },
+      blackboard: secretBlackboard(),
+      attempt: 1,
+      revisionInstructions: [],
+      emit: async () => {},
+      outputArtifact: {
+        id: 'a-out',
+        nodeType: 'artifact',
+        label: 'Out',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+      planned: {
+        node: light,
+        disposition: 'run',
+        inputHash: 'hash-step',
+        upstreamBySlot: new Map(),
+        upstreamArtifacts: [],
+        loopIteration: 0,
+        effectiveConfig: {},
+      },
+    };
+    const deps = {
+      config: { actorId: 'operator', workspaceId: 'ws-1', signingSecret: 'secret', skillsRoot: '/none' },
+      llmGateway: {
+        invokeFastNode: async () => ({ outputText: 'ok', usage: { promptTokens: 1, completionTokens: 1 } }),
+      },
+      storage: {
+        readObject: async () => new Uint8Array(),
+        putObject: async () => 'sl://local/artifact',
+      },
+      secretVault: { get: async () => SECRET },
+    } as unknown as Dependencies;
+
+    try {
+      const outcome = await executeFastStep(deps, ctx);
+      expect(outcome.status).toBe('succeeded');
+      expect(knownRunSecrets(runId)).toContain(SECRET);
+    } finally {
+      clearRunSecrets(runId);
+    }
+  });
+
+  it('startSandboxStep registers each explicitly referenced secret delivered to the sandbox', async () => {
+    const runId = 'run-registry-agentic';
+    const base = context();
+    const deps = {
+      config: {
+        actorId: 'operator',
+        workspaceId: 'ws-1',
+        publicBaseUrl: 'http://127.0.0.1:3099',
+        signingSecret: 'secret',
+        skillsRoot: '/none',
+      },
+      sandbox: { dispatchSkillJob: async () => ({ jobId: 'job-1' }) },
+      repository: { recordActiveJob: async () => {}, clearActiveJob: async () => {} },
+      llmGateway: { issueSandboxProxyToken: async () => 'token' },
+      secretVault: { get: async () => SECRET },
+    } as unknown as Dependencies;
+
+    try {
+      await startSandboxStep(deps, {
+        ...base,
+        runId,
+        blackboard: secretBlackboard(),
+        planned: {
+          ...base.planned,
+          effectiveConfig: { objective: '使用 {{param:apiKey}} 调用接口' },
+        },
+      });
+      expect(knownRunSecrets(runId)).toContain(SECRET);
+    } finally {
+      clearRunSecrets(runId);
+    }
   });
 });
