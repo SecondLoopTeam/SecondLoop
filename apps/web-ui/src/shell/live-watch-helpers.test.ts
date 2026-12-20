@@ -5,6 +5,7 @@ import {
   filterNoiseLog,
   latestPointerHighlight,
   liveWatchPhasePill,
+  liveWatchStepEnded,
   liveWatchSuppressed,
   pointerToFrame,
   stalledDeadlineText,
@@ -199,5 +200,21 @@ describe('pointerToFrame (normalized → decoded frame pixels)', () => {
   it('clamps to the frame so a stray value never plots off-canvas', () => {
     expect(pointerToFrame(-1, 2, 100, 100)).toEqual({ x: 0, y: 100 });
     expect(pointerToFrame(Number.NaN, 0.5, 100, 100)).toEqual({ x: 0, y: 50 });
+  });
+});
+
+describe('liveWatchStepEnded (App terminal-state wiring, Layer 3)', () => {
+  it('treats succeeded / failed / aborted as ended', () => {
+    expect(liveWatchStepEnded('succeeded')).toBe(true);
+    expect(liveWatchStepEnded('failed')).toBe(true);
+    expect(liveWatchStepEnded('aborted')).toBe(true);
+  });
+
+  it('does not treat a live or not-yet-started step as ended', () => {
+    expect(liveWatchStepEnded('running')).toBe(false);
+    expect(liveWatchStepEnded('queued')).toBe(false);
+    expect(liveWatchStepEnded('waiting_approval')).toBe(false);
+    expect(liveWatchStepEnded('skipped')).toBe(false);
+    expect(liveWatchStepEnded(undefined)).toBe(false);
   });
 });

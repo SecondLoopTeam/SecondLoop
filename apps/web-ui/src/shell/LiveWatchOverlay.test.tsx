@@ -376,3 +376,177 @@ describe('LiveWatchOverlay pointer highlight (Issue #26)', () => {
     }
   });
 });
+
+describe('LiveWatchOverlay step-ended takeover (Layer 2/3 + review rework)', () => {
+  const endedData = { type: 'secondloop-live-view', status: 'ended' } as const;
+
+  /** happy-dom does not load real frames; give the iframe a stable `contentWindow` object so the
+   * strict `event.source === iframe.contentWindow` check has something to compare against. */
+  function mockContentWindow(iframe: HTMLIFrameElement): object {
+    const win = { postMessage: vi.fn() };
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => win });
+    return win;
+  }
+
+  function dispatchMessage(data: unknown, source: unknown): void {
+    const event = new MessageEvent('message', { data, origin: window.location.origin });
+    Object.defineProperty(event, 'source', { configurable: true, value: source });
+    window.dispatchEvent(event);
+  }
+
+  it('renders the gentle ended panel, drops the iframe and never shows the ticket error when stepEnded', async () => {
+    const { container } = await mount({ stepEnded: true });
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('步骤已结束，实时画面已关闭');
+    expect(container.textContent).not.toContain('一次性票据');
+    // The dead iframe is gone so it can never reload/reuse the released session.
+    expect(container.querySelector('iframe')).toBeNull();
+    // No read-only capsule and no pause-and-takeover action in the ended state.
+    expect(container.textContent).not.toContain('只读观看中');
+    expect(container.querySelector('[data-live-watch-takeover="true"]')).toBeNull();
+    // The state capsule switches to a sensible 已结束.
+    expect(container.querySelector('[data-live-watch-state="ended"]')?.textContent).toContain('已结束');
+    // A close button still routes to onClose.
+    expect(container.querySelector('[data-live-watch-ended-close="true"]')).not.toBeNull();
+  });
+
+  it('P1-1: hides the takeover bar in the ended state even with repeated failures or a login wall', async () => {
+    const failEntry = {
+      ts: 1,
+      phase: '执行操作',
+      tool: 'browser_click',
+      status: 'fail' as const,
+      summaryZh: '点击页面元素',
+      detailZh: 'page.click: Timeout',
+    };
+    const byFailure = await mount({ stepEnded: true, log: [failEntry, { ...failEntry, ts: 2 }] });
+    expect(byFailure.container.querySelector('[data-live-watch-takeover-bar="true"]')).toBeNull();
+    const byLogin = await mount({ stepEnded: true, checkpointKind: 'browser_login' });
+    expect(byLogin.container.querySelector('[data-live-watch-takeover-bar="true"]')).toBeNull();
+  });
+
+  it('ends the view when the embed page posts a same-origin ended message from the frame', async () => {
+    const { container } = await mount();
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe).not.toBeNull();
+    const source = mockContentWindow(iframe);
+    await act(async () => {
+      dispatchMessage(endedData, source);
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('步骤已结束，实时画面已关闭');
+    expect(container.querySelector('iframe')).toBeNull();
+  });
+
+  it('P2-3: a same-origin disconnected message does NOT end the view', async () => {
+    const { container } = await mount();
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    const source = mockContentWindow(iframe);
+    await act(async () => {
+      dispatchMessage({ type: 'secondloop-live-view', status: 'disconnected' }, source);
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).toBeNull();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('ignores an ended message from a foreign origin', async () => {
+    const { container } = await mount();
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    const source = mockContentWindow(iframe);
+    const event = new MessageEvent('message', { data: endedData, origin: 'https://evil.example' });
+    Object.defineProperty(event, 'source', { configurable: true, value: source });
+    await act(async () => {
+      window.dispatchEvent(event);
+    });
+    await flush();
+    // Still streaming: the foreign post must not end the view.
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).toBeNull();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('P1-2: ignores a same-origin ended message whose event.source is a different window', async () => {
+    const { container } = await mount();
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    mockContentWindow(iframe);
+    await act(async () => {
+      dispatchMessage(endedData, { otherWindow: true });
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).toBeNull();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('P1-2: ignores a same-origin ended message when the source/frame window is null', async () => {
+    const { container } = await mount();
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => null });
+    await act(async () => {
+      dispatchMessage(endedData, null);
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).toBeNull();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('P2-3: both ended close buttons route to onClose', async () => {
+    const panel = await mount({ stepEnded: true });
+    await act(async () => {
+      panel.container.querySelector<HTMLElement>('[data-live-watch-ended-close="true"]')?.click();
+    });
+    expect(panel.onClose).toHaveBeenCalledTimes(1);
+
+    const footer = await mount({ stepEnded: true });
+    await act(async () => {
+      footer.container
+        .querySelector<HTMLElement>('[data-live-watch-ended-footer-close="true"]')
+        ?.click();
+    });
+    expect(footer.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('P2-3: flips from a running frame to the ended panel when stepEnded becomes true', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const renderOverlay = (stepEnded: boolean) =>
+      root.render(
+        <LiveWatchOverlay
+          sessionId="sess-1"
+          stepLabel="抓取抖音竞品"
+          client={fakeClient()}
+          onClose={vi.fn()}
+          stepEnded={stepEnded}
+        />,
+      );
+    await act(async () => {
+      renderOverlay(false);
+    });
+    await flush();
+    expect(container.querySelector('iframe')).not.toBeNull();
+    await act(async () => {
+      renderOverlay(true);
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).not.toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+  });
+
+  it('keeps the live execution log available in the ended panel in full screen', async () => {
+    const { container } = await mount({
+      stepEnded: true,
+      log: [
+        { ts: 1, phase: '执行操作', tool: 'browser_goto', status: 'ok' as const, summaryZh: '打开网页' },
+      ],
+    });
+    await act(async () => {
+      container.querySelector<HTMLElement>('[aria-label="放大全屏"]')?.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-live-watch-ended-panel="true"]')).not.toBeNull();
+    // The operator can still review the last actions even after the frame closed.
+    expect(container.querySelector('[data-live-watch-log="true"]')).not.toBeNull();
+  });
+});

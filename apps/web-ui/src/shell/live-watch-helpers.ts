@@ -7,7 +7,7 @@
  * - a stall decision deadline reads as a plain Chinese countdown, and past zero it says the
  *   system will auto-stop rather than showing a negative number.
  */
-import type { CanvasStreamEvent, LiveLogEntry } from '@secondloop/core';
+import type { CanvasStreamEvent, LiveLogEntry, RunNodeState } from '@secondloop/core';
 
 /** The four states the Live Watch top bar can be in. */
 export type LiveWatchPhase = 'connecting' | 'readonly' | 'pausing' | 'interactive';
@@ -46,6 +46,17 @@ const PHASE_PILL: Record<LiveWatchPhase, PhasePill> = {
 /** The top-bar state pill for a Live Watch phase. */
 export function liveWatchPhasePill(phase: LiveWatchPhase): PhasePill {
   return PHASE_PILL[phase];
+}
+
+/**
+ * Whether a step's runtime state means it will produce no more frames.
+ *
+ * `succeeded` / `failed` / `aborted` are terminal: the backend releases the browser session and
+ * closes the cast socket, so the overlay must switch to the gentle ended panel instead of
+ * leaving a dead iframe attached. `skipped` never had a browser session of its own.
+ */
+export function liveWatchStepEnded(state: RunNodeState | undefined): boolean {
+  return state === 'succeeded' || state === 'failed' || state === 'aborted';
 }
 
 /**
