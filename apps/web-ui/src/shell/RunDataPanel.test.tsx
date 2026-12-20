@@ -30,7 +30,7 @@ function graph(): GraphIR {
     blackboardSchemaVersion: 1,
     nodes: [
       { id: 'a-entry', nodeType: 'artifact', label: '需求入口', dataType: { media: 'text', cardinality: 'single' } },
-      { id: 's-1', nodeType: 'step', label: '改写步骤', kind: 'skill', executionTier: 'fast', skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 1 } },
+      { id: 's-1', nodeType: 'step', label: '改写步骤', kind: 'skill', executionTier: 'fast', skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
       { id: 'a-out', nodeType: 'artifact', label: '首图文案', dataType: { media: 'markdown', cardinality: 'single' } },
     ],
     edges: [],

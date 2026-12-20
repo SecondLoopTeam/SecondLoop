@@ -53,6 +53,11 @@ export interface McpToolBundle {
   tools: AgentTool[];
   /** Server name to the tool names it contributed, for diagnostics and the system prompt. */
   contributed: Record<string, string[]>;
+  /**
+   * Server name to the `initialize.instructions` text the server advertised (Issue #30
+   * §1.3-L2). Empty when no server sent instructions.
+   */
+  instructions: Record<string, string>;
   close: () => Promise<void>;
 }
 
@@ -83,6 +88,7 @@ export function toAgentTools(
   const taken = new Set<string>();
   const tools: AgentTool[] = [];
   const contributed: Record<string, string[]> = {};
+  const instructions: Record<string, string> = {};
   const allow = options.allowedTools === undefined ? null : new Set(options.allowedTools);
   // There is normally exactly one controlled-browser server. When there is, its tools are
   // registered under their bare names (`browser_goto`) instead of the qualified
@@ -119,11 +125,15 @@ export function toAgentTools(
       tools.push(buildTool(connection, definition, registered, options));
     }
     if (names.length > 0) contributed[connection.server] = names;
+    // `pi-mcp` exposes the server's `initialize.instructions` on the connected client.
+    const serverInstructions = connection.client.instructions?.trim() ?? '';
+    if (serverInstructions !== '') instructions[connection.server] = serverInstructions;
   }
 
   return {
     tools,
     contributed,
+    instructions,
     close: async () => {
       await Promise.allSettled(connections.map((connection) => connection.client.close()));
     },

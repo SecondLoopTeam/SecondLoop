@@ -197,7 +197,8 @@ export interface StepNode {
   outputs: PortSpec[];
   /** Overrides of the skill's declared config defaults. */
   config: Record<string, unknown>;
-  budget: NodeBudget;
+  /** Optional; legacy graphs may omit it and the runtime falls back to defaults. */
+  budget?: NodeBudget;
 }
 
 export type GraphNode = ArtifactNode | StepNode;
@@ -216,7 +217,10 @@ export interface BipartiteEdge {
   kind: EdgeKind;
   /** Restricted expression key for quality loops and conditional routing. */
   condition?: string;
-  /** Required when kind === 'loop'; the hard ceiling is 20. */
+  /**
+   * Optional explicit iteration cap for a `loop` edge. When omitted the loop runs until its
+   * condition stops holding (Issue #30 removed the hard ceiling and default injection).
+   */
   maxIterations?: number;
 }
 
@@ -250,13 +254,6 @@ export type CanvasStreamEventKind =
    * `browserSessionId?` and `deadlineAtMs` (now + the unattended timeout).
    */
   | 'checkpoint_waiting'
-  /**
-   * A cumulative token soft limit was crossed for one step (Issue #23 WP1).
-   *
-   * Payload convention: `{ runId, nodeId, attempt, tokens, softLimit, hardLimit }`. WP2
-   * turns this into the 2A soft-pause prompt; WP1 only publishes the signal.
-   */
-  | 'budget_soft_exceeded'
   /**
    * A browser click is about to land at a normalized viewport coordinate (Issue #26).
    *
@@ -314,43 +311,17 @@ export type LifecycleMode = 'ephemeral' | 'session_reuse';
 
 export type ReservationReleaseReason = 'failed' | 'aborted' | 'timed_out' | 'cache_hit';
 
+/**
+ * Per-step execution budget (Issue #30).
+ *
+ * Only the single-request output cap remains: step count, cumulative token totals and the
+ * active wall-clock are deliberately unbounded. Legacy graphs may still carry `maxSteps`,
+ * `maxTotalTokens` or `timeoutSec` in jsonb; the runtime tolerates and ignores them.
+ */
 export interface NodeBudget {
-  /**
-   * @deprecated The execution layer ignores this field since Issue #23 WP1.
-   *
-   * Retained only so old graphs (and the graph-mutation contract) keep validating. A step
-   * has no fixed step ceiling; runaway cost is bounded by cumulative token limits and the
-   * active wall-clock, not by a count of tool calls.
-   */
-  maxSteps: number;
   /** Single-request output cap passed to the provider's `max_tokens`. */
-  maxTokens: number;
-  /**
-   * Cumulative prompt+completion token soft limit for the whole step (all requests).
-   *
-   * Crossing it raises the `budget_soft_exceeded` signal; the hard stop is
-   * {@link STEP_TOKEN_HARD_LIMIT_FACTOR} times this value. Absent falls back to
-   * `SECONDLOOP_STEP_MAX_TOTAL_TOKENS` and then {@link DEFAULT_STEP_MAX_TOTAL_TOKENS}.
-   */
-  maxTotalTokens?: number;
-  /** Active execution wall-clock, excluding time paused for human intervention. */
-  timeoutSec: number;
+  maxTokens?: number;
 }
-
-/** Default cumulative token soft limit for one step (1.5M tokens). */
-export const DEFAULT_STEP_MAX_TOTAL_TOKENS = 1_500_000;
-
-/** The hard stop is this multiple of the soft limit (2.25M tokens by default). */
-export const STEP_TOKEN_HARD_LIMIT_FACTOR = 1.5;
-
-/** Default active execution wall-clock for one step, excluding human-wait pauses. */
-export const DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC = 900;
-
-/** Env override for {@link DEFAULT_STEP_MAX_TOTAL_TOKENS}. */
-export const STEP_MAX_TOTAL_TOKENS_ENV = 'SECONDLOOP_STEP_MAX_TOTAL_TOKENS';
-
-/** Env override for {@link DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC}. */
-export const STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV = 'SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC';
 
 export interface BlackboardSnapshot {
   version: number;

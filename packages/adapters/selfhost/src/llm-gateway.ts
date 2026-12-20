@@ -1,7 +1,4 @@
 import {
-  DEFAULT_STEP_MAX_TOTAL_TOKENS,
-  STEP_MAX_TOTAL_TOKENS_ENV,
-  STEP_TOKEN_HARD_LIMIT_FACTOR,
   type InvokeFastNodeParams,
   type InvokeFastNodeResult,
   type IssueSandboxProxyTokenParams,
@@ -10,7 +7,7 @@ import {
   type UsageReport,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
-import { deriveSecret, hmacSha256Base64Url } from './signing.js';
+import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
 
 /**
  * Control-plane LLM gateway: the only place an upstream credential exists.
@@ -19,8 +16,47 @@ import { deriveSecret, hmacSha256Base64Url } from './signing.js';
  * the control plane itself calls the provider and streams deltas to the canvas.
  * `issueSandboxProxyToken` is the untrusted path — the sandbox gets a short-lived,
  * job-scoped, HMAC-signed handle instead of a key, and the proxy endpoint below exchanges
- * it for real upstream traffic while enforcing the node's token budget.
+ * it for real upstream traffic. There is deliberately no cumulative token budget (Issue
+ * #30): a long step is bounded only by per-request timeouts and the operator's stop.
  */
+
+/** Default timeout for a single model request (ms), overridable via env. */
+export const DEFAULT_MODEL_REQUEST_TIMEOUT_MS = 300_000;
+export const MODEL_REQUEST_TIMEOUT_ENV = 'SECONDLOOP_MODEL_REQUEST_TIMEOUT_MS';
+
+/** Default timeout for a single image-generation request (ms), overridable via env. */
+export const DEFAULT_IMAGE_REQUEST_TIMEOUT_MS = 600_000;
+export const IMAGE_REQUEST_TIMEOUT_ENV = 'SECONDLOOP_IMAGE_REQUEST_TIMEOUT_MS';
+
+export function resolveModelRequestTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env[MODEL_REQUEST_TIMEOUT_ENV];
+  if (raw === undefined || raw.trim() === '') return DEFAULT_MODEL_REQUEST_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MODEL_REQUEST_TIMEOUT_MS;
+}
+
+export function resolveImageRequestTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env[IMAGE_REQUEST_TIMEOUT_ENV];
+  if (raw === undefined || raw.trim() === '') return DEFAULT_IMAGE_REQUEST_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_IMAGE_REQUEST_TIMEOUT_MS;
+}
+
+/**
+ * Whether the job a token was minted for is still active.
+ *
+ * Cross-package contract (Issue #30): the browser gateway declares the same option name and
+ * signature, and the server injects one implementation backed by the `active_jobs` table.
+ */
+export type IsJobActive = (claims: {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+}) => Promise<boolean>;
 
 /** What a sandbox proxy token asserts. Deliberately contains no credential material. */
 export interface SandboxProxyTokenClaims {
@@ -64,56 +100,6 @@ export interface LlmCredentialSnapshot {
   imageApiKey?: string;
 }
 
-/** Resolved cumulative token limits for one step. */
-export interface StepTokenLimits {
-  /** Soft limit: crossing it raises the `budget_soft_exceeded` signal (default 1.5M). */
-  softLimit: number;
-  /** Hard stop: requests are refused once the accumulated total reaches this (1.5x soft). */
-  hardLimit: number;
-}
-
-/** Payload of the soft-limit seam WP2 will turn into the 2A soft pause. */
-export interface BudgetSoftLimitEvent {
-  runId: string;
-  nodeId: string;
-  attempt: number;
-  tokens: number;
-  softLimit: number;
-  hardLimit: number;
-}
-
-function positiveInt(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-/**
- * Resolve a step's cumulative token limits.
- *
- * The budget's own `maxTotalTokens` is the soft limit; when absent the env override wins and
- * then the hard-coded default. The hard stop is always {@link STEP_TOKEN_HARD_LIMIT_FACTOR}
- * times the soft limit, so configuring one number configures both.
- */
-export function resolveStepTokenLimits(
-  budget: Pick<NodeBudget, 'maxTotalTokens'> | undefined,
-  env: Record<string, string | undefined> = process.env,
-): StepTokenLimits {
-  const configured = budget?.maxTotalTokens;
-  const softLimit =
-    typeof configured === 'number' && Number.isFinite(configured) && configured > 0
-      ? configured
-      : (positiveInt(env[STEP_MAX_TOTAL_TOKENS_ENV]) ?? DEFAULT_STEP_MAX_TOTAL_TOKENS);
-  return {
-    softLimit,
-    hardLimit: Math.ceil(softLimit * STEP_TOKEN_HARD_LIMIT_FACTOR),
-  };
-}
-
-/** The Chinese hard-stop error the operator sees when a step burns through its token cap. */
-export function tokenBudgetHardStopMessage(tokens: number): string {
-  return `为保护费用，本步骤累计消耗已达上限（约 ${tokens.toLocaleString('en-US')} tokens），已自动停止以防止费用失控`;
-}
 
 export interface SelfhostLlmGatewayOptions {
   /**
@@ -125,7 +111,11 @@ export interface SelfhostLlmGatewayOptions {
   llm: LlmConfig & { imageModel: string };
   /** Root secret; the proxy-token subkey is derived from it. */
   signingSecret: string;
-  /** Lifetime of a proxy token. A sandbox job outliving it simply fails its next call. */
+  /**
+   * Fallback lifetime of a proxy token used only when no `isJobActive` authority is wired
+   * (pure unit tests). With `isJobActive`, that authority decides every request regardless
+   * of expiry, so the TTL never extends a finished job's token.
+   */
   proxyTokenTtlSec: number;
   /**
    * Where the effective endpoint and key come from at call time.
@@ -147,13 +137,13 @@ export interface SelfhostLlmGatewayOptions {
    */
   retryDelayMs?: number;
   /**
-   * Soft cumulative-token-limit seam (Issue #23 WP1).
-   *
-   * Fired once per (run,node,attempt) when the accumulated prompt+completion usage crosses
-   * `softLimit`. WP2 uses it to open the 2A soft-pause prompt; WP1 only exposes the signal
-   * and never pauses by itself.
+   * Whether the job a token was minted for is still active (Issue #30). When supplied this
+   * is authoritative on every request — including inside the initial TTL window — so a job
+   * that finished, failed or was aborted loses its token immediately, while an active job
+   * keeps its token valid past `proxyTokenTtlSec`. Without it (pure unit tests), expiry plus
+   * `pausedGraceMs` is the only fallback.
    */
-  onBudgetSoftLimit?: (event: BudgetSoftLimitEvent) => void | Promise<void>;
+  isJobActive?: IsJobActive;
   /**
    * Extra token lifetime (ms) granted for the job's accumulated human-pause time, so a long
    * login or operator takeover cannot expire a job token under the resumed step (Issue #23 P0-3).
@@ -162,24 +152,21 @@ export interface SelfhostLlmGatewayOptions {
 }
 
 export interface SelfhostLlmGateway extends LlmGatewayPort {
-  /** Verify a token presented to the proxy endpoint. Returns null on any defect. */
-  verifySandboxProxyToken(token: string): SandboxProxyTokenClaims | null;
+  /**
+   * Verify a token presented to a control-plane endpoint. Returns null on any defect, or
+   * when the token has expired and its job is no longer active.
+   */
+  verifySandboxProxyToken(token: string): Promise<SandboxProxyTokenClaims | null>;
   /**
    * Control-plane HTTP entry for the sandbox's model egress. Speaks the frame format
    * `packages/skill-runner/src/proxy-stream.ts` parses: `data: {delta|done|usage|error}`.
    */
   handleProxyRequest(request: Request): Promise<Response>;
   /**
-   * Control-plane entry for image generation. Same token check and budget as the text
-   * proxy: a Skill reaches images through this process, never with a provider key.
+   * Control-plane entry for image generation. Same token check as the text proxy: a Skill
+   * reaches images through this process, never with a provider key.
    */
   handleImageRequest(request: Request): Promise<Response>;
-  /**
-   * Exact cumulative usage for one step attempt, read from the in-process counters the
-   * proxy has already been maintaining. Used when an abort has to close the books after
-   * the container is gone; `undefined` means no model call was observed for this key.
-   */
-  getStepUsage(runId: string, nodeId: string, attempt: number): UsageReport | undefined;
 }
 
 const TOKEN_PREFIX = 'slpx';
@@ -191,29 +178,8 @@ export function createSelfhostLlmGateway(
   const tokenSecret = deriveSecret(options.signingSecret, 'sandbox-proxy-token');
   const retryBaseDelayMs = options.retryDelayMs ?? 250;
   const MAX_UPSTREAM_RETRIES = 2;
-  // Cumulative prompt+completion tokens per (run, node, attempt). A step's cost is bounded
-  // by this total, not by a count of tool calls: a long browsing step may legitimately make
-  // hundreds of model calls, so a fixed step ceiling is the wrong instrument (Issue #23
-  // WP1 removed it). The same map also remembers whether the soft-limit signal already
-  // fired, so one crossing produces exactly one prompt.
-  /**
-   * Token totals keyed by `(run,node,attempt)`, with the token's expiry so a finished run's
-   * counter can be reclaimed instead of leaking for the life of the process.
-   * `MAX_COUNTER_ENTRIES` is a hard safety ceiling: an attacker who can mint tokens still
-   * cannot grow this map unbounded.
-   */
-  const tokenUsageTotals = new Map<
-    string,
-    {
-      tokens: number;
-      promptTokens: number;
-      completionTokens: number;
-      modelCalls: number;
-      expiresAtSec: number;
-      softNotified: boolean;
-    }
-  >();
-  const MAX_COUNTER_ENTRIES = 10_000;
+  const modelRequestTimeoutMs = resolveModelRequestTimeoutMs();
+  const imageRequestTimeoutMs = resolveImageRequestTimeoutMs();
 
   /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
   function isTransientStatus(status: number): boolean {
@@ -321,13 +287,16 @@ export function createSelfhostLlmGateway(
     };
   }
 
-  function verifyToken(token: string): SandboxProxyTokenClaims | null {
+  function verifyToken(
+    token: string,
+  ): { claims: SandboxProxyTokenClaims; expired: boolean } | null {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [prefix, encoded, signature] = parts;
     if (prefix !== TOKEN_PREFIX || encoded === undefined || signature === undefined) return null;
-    // Compare the HMAC before parsing: a forged payload must not reach the JSON parser.
-    if (signPayload(encoded) !== signature) return null;
+    // Compare the HMAC before parsing (constant time): a forged payload must not reach the
+    // JSON parser or leak timing information about the signature.
+    if (!equalText(signPayload(encoded), signature)) return null;
 
     let claims: SandboxProxyTokenClaims;
     try {
@@ -336,9 +305,33 @@ export function createSelfhostLlmGateway(
       return null;
     }
     if (claims.version !== 1) return null;
+    if (typeof claims.expiresAtSec !== 'number' || !Number.isFinite(claims.expiresAtSec)) {
+      return null;
+    }
     const graceMs = Math.max(0, options.pausedGraceMs?.(claims) ?? 0);
-    if (claims.expiresAtSec * 1000 + graceMs < Date.now()) return null;
-    return claims;
+    const expired = claims.expiresAtSec * 1000 + graceMs < Date.now();
+    return { claims, expired };
+  }
+
+  /**
+   * Verify and authorise a token (Issue #30). With `isJobActive` wired, the active-job
+   * authority is checked unconditionally on every request: an unexpired token whose job is
+   * gone is rejected immediately, and an active job's token survives past its TTL. When no
+   * authority is injected (pure unit tests), expiry plus `pausedGraceMs` is the fallback.
+   */
+  async function authorizeToken(token: string): Promise<SandboxProxyTokenClaims | null> {
+    const verified = verifyToken(token);
+    if (verified === null) return null;
+    if (options.isJobActive !== undefined) {
+      let active = false;
+      try {
+        active = await options.isJobActive(verified.claims);
+      } catch {
+        active = false;
+      }
+      return active ? verified.claims : null;
+    }
+    return verified.expired ? null : verified.claims;
   }
 
   return {
@@ -372,7 +365,7 @@ export function createSelfhostLlmGateway(
           max_tokens: params.budget.maxTokens,
           ...advancedBody(advanced),
         }),
-        signal: AbortSignal.timeout(params.budget.timeoutSec * 1000),
+        signal: AbortSignal.timeout(modelRequestTimeoutMs),
       });
 
       if (!response.ok || response.body === null) {
@@ -414,20 +407,8 @@ export function createSelfhostLlmGateway(
       return `${TOKEN_PREFIX}.${encoded}.${signPayload(encoded)}`;
     },
 
-    verifySandboxProxyToken(token: string): SandboxProxyTokenClaims | null {
-      return verifyToken(token);
-    },
-
-    getStepUsage(runId: string, nodeId: string, attempt: number): UsageReport | undefined {
-      const key = `${runId}#${nodeId}#${String(attempt)}`;
-      const entry = tokenUsageTotals.get(key);
-      if (entry === undefined) return undefined;
-      return {
-        promptTokens: entry.promptTokens,
-        completionTokens: entry.completionTokens,
-        sandboxSeconds: 0,
-        modelCalls: entry.modelCalls,
-      };
+    async verifySandboxProxyToken(token: string): Promise<SandboxProxyTokenClaims | null> {
+      return authorizeToken(token);
     },
 
     async handleProxyRequest(request: Request): Promise<Response> {
@@ -436,7 +417,7 @@ export function createSelfhostLlmGateway(
       }
       const header = request.headers.get('authorization') ?? '';
       const token = /^Bearer\s+(.+)$/iu.exec(header.trim())?.[1]?.trim() ?? '';
-      const claims = verifyToken(token);
+      const claims = await authorizeToken(token);
       if (claims === null) {
         return new Response('unauthorized', { status: 401 });
       }
@@ -451,44 +432,6 @@ export function createSelfhostLlmGateway(
       }
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
       const creds = await effective();
-
-      // Cumulative token budget for this step. A long step is allowed to make as many model
-      // calls as it needs; what it may not do is spend without bound. The soft limit raises
-      // a signal (WP2's 2A soft pause), the hard limit refuses the next request with a clear
-      // Chinese error. Counts are per logical request, accumulated from the upstream's own
-      // `usage`, never from a guessed per-request cap.
-      const requestKey = `${claims.runId}#${claims.nodeId}#${String(claims.attempt)}`;
-      const limits = resolveStepTokenLimits(claims.budget);
-      const nowSec = Math.floor(Date.now() / 1000);
-      // Reclaim expired counters before using them, and keep the map bounded even under a
-      // burst of fresh tokens.
-      for (const [key, entry] of tokenUsageTotals) {
-        if (entry.expiresAtSec <= nowSec) tokenUsageTotals.delete(key);
-      }
-      let usageEntry = tokenUsageTotals.get(requestKey);
-      if (usageEntry === undefined) {
-        if (tokenUsageTotals.size >= MAX_COUNTER_ENTRIES) {
-          const oldest = tokenUsageTotals.keys().next().value;
-          if (oldest !== undefined) tokenUsageTotals.delete(oldest);
-        }
-        usageEntry = {
-          tokens: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          modelCalls: 0,
-          expiresAtSec: claims.expiresAtSec,
-          softNotified: false,
-        };
-        tokenUsageTotals.set(requestKey, usageEntry);
-      } else {
-        // A refreshed token extends the counter's lifetime without resetting the spend.
-        usageEntry.expiresAtSec = claims.expiresAtSec;
-      }
-      if (usageEntry.tokens >= limits.hardLimit) {
-        return sseResponse(async function* overTokenBudget() {
-          yield { error: tokenBudgetHardStopMessage(usageEntry.tokens) };
-        });
-      }
 
       let upstream: Response;
       try {
@@ -508,7 +451,7 @@ export function createSelfhostLlmGateway(
             max_tokens: claims.budget.maxTokens,
             ...advancedBody(creds.advancedParams),
           }),
-          signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
+          signal: AbortSignal.timeout(modelRequestTimeoutMs),
         });
       } catch (error) {
         // A persistent network failure is reported as an SSE `{ error }` frame, the same shape
@@ -550,41 +493,9 @@ export function createSelfhostLlmGateway(
           }
         }
         if (sawUsage) {
-          const totalThisRequest = promptTokens + completionTokens;
-          const current = tokenUsageTotals.get(requestKey);
-          if (current !== undefined) {
-            current.tokens += totalThisRequest;
-            current.promptTokens += promptTokens;
-            current.completionTokens += completionTokens;
-            current.modelCalls += 1;
-            current.expiresAtSec = claims.expiresAtSec;
-            if (!current.softNotified && current.tokens >= limits.softLimit) {
-              current.softNotified = true;
-              const event: BudgetSoftLimitEvent = {
-                runId: claims.runId,
-                nodeId: claims.nodeId,
-                attempt: claims.attempt,
-                tokens: current.tokens,
-                softLimit: limits.softLimit,
-                hardLimit: limits.hardLimit,
-              };
-              try {
-                await options.onBudgetSoftLimit?.(event);
-              } catch {
-                // The soft signal is advisory; its failure must not break the model call.
-              }
-              // A stream-level mirror of the same seam, so a caller that only reads the SSE
-              // frames can observe it too. `proxy-stream.ts` ignores unknown frames.
-              yield { budgetSoftExceeded: event };
-            }
-          }
+          // Kept: `proxy-stream.ts` fills `message.usage` from this frame, which the cost
+          // readout and `measureMetrics` depend on.
           yield { usage: { promptTokens, completionTokens } };
-          if (current !== undefined && current.tokens >= limits.hardLimit) {
-            // The request that crossed the hard cap is the last one: fail the step now with
-            // the friendly Chinese ceiling message instead of waiting for the next turn.
-            yield { error: tokenBudgetHardStopMessage(current.tokens) };
-            return;
-          }
         }
         yield { done: true, ...(sawToolCalls ? { finishReason: 'tool_calls' } : {}) };
       });
@@ -596,7 +507,7 @@ export function createSelfhostLlmGateway(
       }
       const header = request.headers.get('authorization') ?? '';
       const token = /^Bearer\s+(.+)$/iu.exec(header.trim())?.[1]?.trim() ?? '';
-      const claims = verifyToken(token);
+      const claims = await authorizeToken(token);
       if (claims === null) {
         return new Response('unauthorized', { status: 401 });
       }
@@ -628,7 +539,7 @@ export function createSelfhostLlmGateway(
           ...(size === undefined ? {} : { size }),
           response_format: 'b64_json',
         }),
-        signal: AbortSignal.timeout(claims.budget.timeoutSec * 1000),
+        signal: AbortSignal.timeout(imageRequestTimeoutMs),
       });
 
       if (!upstream.ok) {

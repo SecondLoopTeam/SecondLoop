@@ -45,7 +45,7 @@ const CLAIMS: SandboxProxyTokenClaims = {
   runId: 'run-real',
   nodeId: 'node-real',
   attempt: 2,
-  budget: { maxSteps: 0, maxTokens: 1000, maxTotalTokens: 1_000_000, timeoutSec: 600 },
+  budget: { maxTokens: 1000 },
   expiresAtSec: Math.floor(Date.now() / 1000) + 3600,
 };
 
@@ -64,7 +64,7 @@ function harness(options?: {
     db: {} as unknown,
     auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
     eventBus: bus,
-    verifyProxyToken: (token: string): SandboxProxyTokenClaims | null =>
+    verifyProxyToken: async (token: string): Promise<SandboxProxyTokenClaims | null> =>
       token === 'good-token'
         ? CLAIMS
         : token === 'good-token-2' && options?.secondClaims !== undefined

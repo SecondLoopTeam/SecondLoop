@@ -31,7 +31,7 @@ function chain(): GraphIR {
     inputs: [markdown],
     outputs: [markdown],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+    budget: { maxTokens: 100_000 },
   };
   const edge: BipartiteEdge = {
     id: 'e',
@@ -93,7 +93,7 @@ describe('layoutGraph', () => {
       inputs: [markdown],
       outputs: [markdown],
       config: {},
-      budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+      budget: { maxTokens: 100_000 },
     };
     const g: GraphIR = {
       graphId: 'g',

@@ -196,10 +196,8 @@ function douyinGraph(graphId) {
       [port('user-id', '抖音用户ID', 'markdown', 'single')],
       [port('report', '视频点赞数报告', 'json', 'single')],
       {
-        targetUrl: 'https://www.douyin.com/user/',
-        maxPages: 5,
         objective:
-          '根据输入中的抖音用户ID拼出用户主页地址，在浏览器中打开该用户首页，按发布时间倒序取最近 20 个视频，逐个记录标题/描述、发布时间、链接和点赞数。',
+          '起始网址参考：https://www.douyin.com/user/ 。根据输入中的抖音用户ID拼出用户主页地址，在浏览器中打开该用户首页，按发布时间倒序取最近 20 个视频，逐个记录标题/描述、发布时间、链接和点赞数。',
         browserProfileKey: BROWSER_PROFILE_KEY,
       },
     ),
@@ -246,7 +244,7 @@ function browserRunGraph(graphId, stepId, stepLabel, targetUrl, withProfileKey) 
       [port('target', '任务对象', 'markdown', 'single')],
       [port('report', '抓取结果', 'json', 'single')],
       {
-        targetUrl,
+        objective: `打开 ${targetUrl} 并按任务说明抓取网页内容`,
         ...(withProfileKey ? { browserProfileKey: BROWSER_PROFILE_KEY } : {}),
       },
     ),

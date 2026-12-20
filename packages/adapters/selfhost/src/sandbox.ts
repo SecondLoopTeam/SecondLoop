@@ -1,5 +1,5 @@
-import { chmod, cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { chmod, cp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import type {
   ArtifactEnvelope,
   ArtifactType,
@@ -108,12 +108,11 @@ export interface SelfhostSandbox extends SandboxPort {
   /** Verify a callback POST body against the signature the sandbox sent. */
   verifyCallback(secret: string, rawBody: string, signatureHeader: string | null): boolean;
   /**
-   * Pause this job's active wall-clock. Idempotent; returns false when the job is unknown.
+   * Pause this job's human-wait clock. Idempotent; returns false when the job is unknown.
    *
-   * While paused, no time is charged against `budget.timeoutSec`. The control plane calls
-   * this when a human intervention starts (browser login / local-access grant / sensitive
-   * confirmation) and resumes when it ends, so a person thinking or typing never consumes
-   * the step's execution budget.
+   * There is no active wall-clock ceiling any more (Issue #30); the paused interval is still
+   * tracked so token grace and the outer wait can tell an attended pause apart from a step
+   * that is genuinely running.
    */
   pauseJobClock(jobId: string): boolean;
   /** Resume a paused job clock, banking the paused interval. Idempotent. */
@@ -146,8 +145,6 @@ interface JobRecord {
   /** Set when the job was force-killed; such a job posts no callback. */
   killed: boolean;
   sandboxSessionId?: string;
-  /** Wall-clock instant the job started; the base for active elapsed time. */
-  clockStartedAtMs: number;
   /** Set while the active clock is paused; resume banks `now - this` into pausedMs. */
   clockPausedAtMs?: number;
   /** Total paused milliseconds already banked across pauses. */
@@ -190,29 +187,44 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
    * fast path so the two tiers read identically.
    */
   /**
-   * Surface the step's effectiveConfig (targetUrl / objective / maxPages / scope / ...) in
-   * the job prompt so an agentic skill can act on it even when no targetUrl was supplied and
-   * the skill has no other way to learn the operator's objective. Absent config adds nothing,
-   * keeping older jobs byte-for-byte unchanged.
+   * Surface the step's task goal in the job prompt as a single `## 任务目标` section.
+   *
+   * Browser steps carry only `objective` (legacy keys are projected away before planning);
+   * non-browser skills without an objective keep their configured values under the same
+   * heading so nothing they relied on is lost. Absent config adds nothing.
    */
   function configBlock(params: DispatchSkillJobParams): string {
     const config = effectiveConfigOf(params);
     const entries = Object.entries(config).filter(([, value]) => value !== undefined);
     if (entries.length === 0) return '';
-    const lines = entries
-      .map(([key, value]) => `- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    const configText = entries
+      .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
       .join('\n');
-    // Issue #25 Cap2: a `scope` that forbids logging in used to be injected verbatim, which
+    const objective = typeof config['objective'] === 'string' ? config['objective'].trim() : '';
+    const extraBody = entries
+      .filter(([key]) => key !== 'objective' && key !== 'browserProfileKey')
+      .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+      .join('\n');
+    // An explicit objective is not a reason to silently drop the skill's other parameters:
+    // keep them below the objective so custom/variant skills still see their inputs.
+    const body =
+      objective !== ''
+        ? extraBody === ''
+          ? objective
+          : `${objective}\n\n${extraBody}`
+        : extraBody;
+    if (body === '') return '';
+    // Issue #25 Cap2: a prohibition against logging in used to be injected verbatim, which
     // told the agent it may never ask a human to log in — directly at odds with the runtime's
-    // login-wall takeover. Keep the operator's wording (never delete it) but append a
-    // softening note so the original intent does not block a human-assisted login.
-    const scope = config['scope'];
-    const scopeText =
-      typeof scope === 'string' ? scope : scope === undefined ? '' : JSON.stringify(scope);
-    const softening = /不登录|禁止登录/u.test(scopeText)
-      ? "\n- scope 补充说明: （如遇登录墙，可请用户人工登录后继续；'不登录'不阻止申请人工登录）"
+    // login-wall takeover. Scan the whole effectiveConfig text (not a single key) and keep
+    // the operator's wording while appending a softening note so the original intent does not
+    // block a human-assisted login.
+    const softening = /不登录|禁止登录|无需登录|不要登录|免登录|no\s*login|do\s*not\s*log\s*in|without\s+log(?:ging)?\s*in/iu.test(
+      configText,
+    )
+      ? '\n\n补充说明：如遇登录墙，可请用户人工登录后继续；上述“不登录”类要求不阻止申请人工登录。'
       : '';
-    return `\n\nOperator config (effectiveConfig):\n${lines}${softening}`;
+    return `\n\n## 任务目标\n${body}${softening}`;
   }
 
   function correctionsBlock(params: DispatchSkillJobParams): string {
@@ -324,12 +336,6 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     });
   }
 
-  /** Active milliseconds this job has run, excluding human-wait pauses. */
-  function activeElapsedMs(record: JobRecord, now: number): number {
-    const pausedNow = record.clockPausedAtMs === undefined ? 0 : now - record.clockPausedAtMs;
-    return now - record.clockStartedAtMs - record.clockPausedMs - pausedNow;
-  }
-
   function findJobByRun(runId: string, nodeId: string, attempt?: number): JobRecord | undefined {
     for (const job of jobs.values()) {
       if (job.params.runId !== runId || job.params.nodeId !== nodeId) continue;
@@ -362,11 +368,11 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
    *
    * Docker's HTTP API has no "wait" call that does not hijack the connection, and a
    * hijacked socket is a far bigger surface than a poll loop for a job that runs for
-   * minutes. The poll also gives a natural place to enforce the node's *active* wall-clock
-   * budget: time spent paused for a human intervention is not charged.
+   * minutes. There is deliberately no active wall-clock ceiling (Issue #30): a job runs
+   * until its container exits, the operator aborts/stops it, or the control plane is torn
+   * down.
    */
   function watch(record: JobRecord): void {
-    const timeoutMs = record.params.budget.timeoutSec * 1000;
     const timer = setInterval(() => {
       void (async () => {
         if (record.killed) {
@@ -384,18 +390,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           await finish(record, 'failed', 'container disappeared before reporting');
           return;
         }
-        if (state.running) {
-          if (activeElapsedMs(record, Date.now()) > timeoutMs) {
-            clearInterval(timer);
-            await options.docker.killContainer(record.containerId).catch(() => {});
-            await finish(
-              record,
-              'timed_out',
-              `exceeded ${String(record.params.budget.timeoutSec)}s active wall-clock budget`,
-            );
-          }
-          return;
-        }
+        if (state.running) return;
         clearInterval(timer);
         const status: SandboxResultStatus = record.abortRequested
           ? 'aborted'
@@ -499,7 +494,6 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
         params,
         abortRequested: false,
         killed: false,
-        clockStartedAtMs: Date.now(),
         clockPausedMs: 0,
         ...(params.sandboxSessionId === undefined
           ? {}
@@ -664,15 +658,19 @@ async function prepareWorkspace(
   await chmod(inputDir, 0o777).catch(() => {});
   await chmod(mcpOutputDir, 0o777).catch(() => {});
 
-  const effectiveConfig = effectiveConfigOf(params);
-  const blackboard = blackboardWithConfig(params.blackboardSnapshot, effectiveConfig);
+  // The blackboard carries the step's real inputs only; `objective` lives in the prompt's
+  // `## 任务目标` section, never duplicated into blackboard entries.
+  const blackboard = params.blackboardSnapshot;
 
   // A draft-private variant has no directory: its body is the skill. Writing it over the
   // copy is what makes copy-on-write reach the container while `skills/` stays untouched.
   if (params.skillMarkdown !== undefined) {
     await writeFile(join(skillDir, 'SKILL.md'), params.skillMarkdown, 'utf8');
+    // A variant is derived from a public skill, whose `references/` files are part of the
+    // progressive-disclosure contract; copy them too or a variant cannot read its own
+    // on-demand references.
+    await copySkillReferences(params.skillUri, skillDir, options.skillsRoot);
     await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
-    await writeFile(join(inputDir, 'config.json'), JSON.stringify(effectiveConfig), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
     return;
@@ -701,7 +699,6 @@ async function prepareWorkspace(
   // missing it, which made every skill materialised from `skills/<id>` fail on startup with
   // ENOENT — a public skill could never run, only a draft variant could.
   await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
-  await writeFile(join(inputDir, 'config.json'), JSON.stringify(effectiveConfig), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
 }
@@ -724,20 +721,63 @@ function effectiveConfigOf(params: DispatchSkillJobParams): Record<string, unkno
 }
 
 /**
- * Fold effectiveConfig into the blackboard entries the skill reads, without mutating the
- * frozen snapshot: a skill that only knows `/workspace/input/blackboard.json` still sees
- * `targetUrl` / `objective` / `maxPages` / `scope`.
+ * Copy the public skill's `references/` directory beside a draft variant's SKILL.md.
+ *
+ * The directory-materialised path gets this for free through `cp(..., { recursive: true })`;
+ * the variant path writes only SKILL.md, so it has to copy references explicitly.
  */
-function blackboardWithConfig(
-  snapshot: DispatchSkillJobParams['blackboardSnapshot'],
-  effectiveConfig: Record<string, unknown>,
-): DispatchSkillJobParams['blackboardSnapshot'] {
-  const keys = Object.keys(effectiveConfig);
-  if (keys.length === 0) return snapshot;
-  return {
-    ...snapshot,
-    entries: { ...snapshot.entries, ...effectiveConfig },
-  };
+/** True when `target` is a strict descendant of `root` (never the root itself). */
+function isWithinRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+async function copySkillReferences(
+  skillUri: string,
+  skillDir: string,
+  skillsRoot: string | undefined,
+): Promise<void> {
+  const source = resolveSkillSource(skillUri, skillsRoot);
+  if (source === null) return;
+  const realSource = await realpath(source).catch(() => null);
+  if (realSource === null) return;
+  // Follow symlinks once and verify the resolved source is still inside `skillsRoot` for a
+  // `skill://` URI; a symlinked skill directory must not expose arbitrary host files.
+  if (skillUri.startsWith('skill://')) {
+    if (skillsRoot === undefined) return;
+    const realRoot = await realpath(resolve(skillsRoot)).catch(() => null);
+    if (realRoot === null || !isWithinRoot(realRoot, realSource)) return;
+  }
+  const references = resolve(realSource, 'references');
+  if (!isWithinRoot(realSource, references)) return;
+  const realReferences = await realpath(references).catch(() => null);
+  if (realReferences === null || !isWithinRoot(realSource, realReferences)) return;
+  const referencesInfo = await stat(realReferences).catch(() => null);
+  if (referencesInfo === null || !referencesInfo.isDirectory()) return;
+  // `dereference: false` copies any symlink inside references/ as a link instead of
+  // following it out of the skill directory.
+  await cp(realReferences, join(skillDir, 'references'), {
+    recursive: true,
+    dereference: false,
+  }).catch(() => {});
+}
+
+/** Resolve a skill URI to a filesystem path, or null when it names no local source. */
+function resolveSkillSource(skillUri: string, skillsRoot: string | undefined): string | null {
+  if (skillUri.startsWith('file://')) return skillUri.slice('file://'.length);
+  if (skillUri.startsWith('skill://')) {
+    if (skillsRoot === undefined) return null;
+    const raw = skillUri.slice('skill://'.length);
+    if (raw === '') return null;
+    const root = resolve(skillsRoot);
+    const target = resolve(root, raw);
+    // Reject path traversal / absolute skill ids: `skill://../outside` must never escape
+    // the configured skills root.
+    if (!isWithinRoot(root, target)) return null;
+    return target;
+  }
+  if (skillUri.startsWith('/')) return skillUri;
+  return null;
 }
 
 /**
@@ -774,14 +814,7 @@ async function materializeSkill(
   skillDir: string,
   skillsRoot: string | undefined,
 ): Promise<boolean> {
-  let source: string | null = null;
-  if (skillUri.startsWith('file://')) {
-    source = skillUri.slice('file://'.length);
-  } else if (skillUri.startsWith('skill://') && skillsRoot !== undefined) {
-    source = join(skillsRoot, skillUri.slice('skill://'.length));
-  } else if (skillUri.startsWith('/')) {
-    source = skillUri;
-  }
+  const source = resolveSkillSource(skillUri, skillsRoot);
   if (source === null) return false;
 
   const info = await stat(source).catch(() => null);

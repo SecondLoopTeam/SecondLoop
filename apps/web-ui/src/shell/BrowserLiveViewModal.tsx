@@ -15,8 +15,10 @@ import { LIVE_VIEW_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './mod
  *
  * The countdown is the human login wait (`deadlineAt` from the checkpoint), not the ticket
  * clock — the ticket only authorises the handshake, and the session outlives it. When the
- * socket reports a disconnect or the wait elapses, a re-connect overlay offers 重新连接 / 放弃
- * 等待 without ever framing a dead 404 as a hard error.
+ * control plane supplies no deadline (Issue #30: human login waits indefinitely), no
+ * countdown is rendered and the wait can never time out; only a real socket disconnect
+ * offers the re-connect overlay (重新连接 / 放弃等待) without ever framing a dead 404 as a hard
+ * error.
  */
 export interface BrowserLiveViewModalProps {
   title: string;
@@ -29,8 +31,11 @@ export interface BrowserLiveViewModalProps {
   addressUrl?: string;
   guidance: string;
   embedUrl: string;
-  /** ISO absolute deadline for the human login wait. */
-  deadlineAt: string;
+  /**
+   * ISO absolute deadline for the human login wait, when the control plane supplies one.
+   * Omitted/null means an unbounded steady wait: no countdown, never timed out.
+   */
+  deadlineAt?: string | null;
   /**
    * `runtime` (default) is the canvas drawer answering a `browser_login` checkpoint: the wait
    * can be abandoned, which really aborts the checkpoint. `prelogin` is the settings-page
@@ -117,8 +122,9 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
     };
   }, []);
 
-  const countdown = loginCountdown(props.deadlineAt, now);
-  const timedOut = countdown.timedOut;
+  const hasDeadline = typeof props.deadlineAt === 'string' && props.deadlineAt.trim() !== '';
+  const countdown = hasDeadline ? loginCountdown(props.deadlineAt as string, now) : null;
+  const timedOut = countdown?.timedOut === true;
   // Only a runtime checkpoint has something to abandon; a settings pre-login does not.
   const allowAbort = (props.mode ?? 'runtime') === 'runtime';
   const state: ConnectionState = timedOut
@@ -180,14 +186,27 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <div
-              className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-mono-md text-mono-md ${
-                timedOut ? 'bg-danger-soft text-danger-ink' : 'bg-warning-soft text-warning-ink'
-              }`}
-            >
-              <Icon name="history" size={14} />
-              <span>{timedOut ? '等待已超时' : `剩余 ${countdown.text}`}</span>
-            </div>
+            {countdown === null ? (
+              <div
+                data-live-view-wait="true"
+                data-live-view-wait-mode="steady"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-warning-soft px-2.5 font-label-md text-label-md text-warning-ink"
+              >
+                <Icon name="history" size={14} />
+                <span>等待登录中</span>
+              </div>
+            ) : (
+              <div
+                data-live-view-wait="true"
+                data-live-view-wait-mode={timedOut ? 'timeout' : 'countdown'}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-mono-md text-mono-md ${
+                  timedOut ? 'bg-danger-soft text-danger-ink' : 'bg-warning-soft text-warning-ink'
+                }`}
+              >
+                <Icon name="history" size={14} />
+                <span>{timedOut ? '等待已超时' : `剩余 ${countdown.text}`}</span>
+              </div>
+            )}
             <div
               className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-label-md text-label-md ${statePill.cls}`}
             >

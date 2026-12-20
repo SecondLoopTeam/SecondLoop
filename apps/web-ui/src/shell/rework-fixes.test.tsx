@@ -28,11 +28,14 @@ describe('P0 preview loop guard', () => {
   });
 });
 
-describe('F-03 / UX P1-3 browser login deadline is reactive', () => {
-  it('uses reactive deadline state, refreshes it on reconnect, and checks unmount after start', () => {
-    expect(login).toContain('const [deadlineAt, setDeadlineAt] = useState<string>');
-    expect(login).toContain('setDeadlineAt(renewedDeadline())');
-    expect(login).not.toContain('deadlineRef');
+describe('F-03 / UX P1-3 browser login wait only follows a backend deadline', () => {
+  it('never fabricates a 300s countdown and checks unmount after start', () => {
+    // Issue #30: human login waits indefinitely; only an explicit backend deadline renders
+    // a countdown (and the timeout overlay). waitTimeoutSec is legacy and ignored.
+    expect(login).not.toContain('?? 300');
+    expect(login).not.toContain('renewedDeadline');
+    expect(login).toContain('props.deadlineAt === undefined');
+    expect(live).toContain("typeof props.deadlineAt === 'string'");
     // The reconnect Path B fallback checks unmountedRef after starting a fresh session.
     const reconnect = login.slice(login.indexOf('const reconnect = useCallback'));
     expect(reconnect).toContain('unmountedRef.current');

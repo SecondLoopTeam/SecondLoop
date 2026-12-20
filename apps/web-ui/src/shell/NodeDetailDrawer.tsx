@@ -1017,6 +1017,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
                     if (event.key === 'Enter') commitField(field.key, field.type);
                   }}
                 />
+                {field.description === undefined ? null : (
+                  <p className="font-body-sm text-body-sm text-text-muted">{field.description}</p>
+                )}
               </div>
             ))}
           </div>

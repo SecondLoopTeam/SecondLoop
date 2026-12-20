@@ -17,6 +17,7 @@ import {
   type SkillManifest,
 } from './skill-manifest.js';
 import { toAgentTools, type McpServerConnection } from './mcp-tools.js';
+import { foldOldToolOutputs } from './context-fold.js';
 import {
   DEFAULT_PREFETCH_THRESHOLD_BYTES,
   prepareWorkspaceInput,
@@ -26,7 +27,6 @@ import type { ControlPoller } from './control-poll.js';
 import {
   ProgressTracker,
   resolveProgressLimits,
-  resolveStallUnattendedTimeoutMs,
   type ProgressLimits,
   type StepObservation,
 } from './step-progress.js';
@@ -90,8 +90,6 @@ export interface CreateHarnessOptions {
   progressLimits?: ProgressLimits;
   /** How long to wait between control polls while blocked on a decision. */
   controlPollIntervalMs?: number;
-  /** Unattended decision timeout (ms) after which the harness stops itself locally. */
-  decisionTimeoutMs?: number;
   /** Injectable sleep, for tests that must not wait real time. */
   sleep?: (ms: number) => Promise<void>;
   /**
@@ -221,13 +219,51 @@ function isHumanResumeResult(result: unknown): boolean {
 }
 
 /**
+ * A stable digest of a list's cards, keyed on what changes as the list grows: each card's
+ * title, href and metric values (Issue #30 §1.4-6). Without this a snapshot whose structured
+ * `cards[]` grew while the element/text summary stayed put looked like a no-progress stall.
+ */
+function cardsFingerprint(cards: unknown): string {
+  if (!Array.isArray(cards)) return '';
+  return cards
+    .map((entry) => {
+      if (entry === null || typeof entry !== 'object') return String(entry ?? '');
+      const card = entry as Record<string, unknown>;
+      const metrics = Array.isArray(card['metrics'])
+        ? card['metrics']
+            .map((metric) => {
+              if (metric === null || typeof metric !== 'object') return String(metric ?? '');
+              const record = metric as Record<string, unknown>;
+              return `${String(record['label'] ?? '')}:${String(record['value'] ?? '')}`;
+            })
+            .join(',')
+        : '';
+      return `${String(card['title'] ?? '')}|${String(card['href'] ?? '')}|${metrics}`;
+    })
+    .join('\n');
+}
+
+/** Parse a `browser_extract` `content` JSON string into a card list when it is an array. */
+function extractCardsFingerprint(content: unknown): string {
+  if (typeof content !== 'string') return '';
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('[')) return '';
+  try {
+    return cardsFingerprint(JSON.parse(trimmed));
+  } catch {
+    return '';
+  }
+}
+
+/**
  * The progress fingerprint of one browser tool result.
  *
  * Deliberately keyed on what the operator would call "the page changed": the final URL for a
- * goto, the visible text + interactive refs for a snapshot, the extracted content for an
- * extract, and the real scroll position/size (plus the provider's `contentChanged` and visible
- * summary) for a scroll. A scroll that keeps moving — or an infinite list that keeps growing —
- * changes these, so a legitimate 20/50-item scroll never looks like a stall.
+ * goto, the visible text + interactive refs + cards for a snapshot, the extracted content
+ * (and cards) for an extract, and the real scroll position/size (plus the provider's
+ * `contentChanged` and visible summary) for a scroll. A scroll that keeps moving — or an
+ * infinite list that keeps growing — changes these, so a legitimate 20/50-item scroll never
+ * looks like a stall.
  */
 function browserResultFingerprint(bareName: string, text: string): string | undefined {
   let parsed: unknown;
@@ -262,11 +298,21 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
           elementSig,
           visible: visible.slice(0, 4000),
           axSummary: typeof r.axSummary === 'string' ? r.axSummary : '',
+          cards: cardsFingerprint(r.cards),
         }),
       );
     }
     case 'browser_extract':
-      return digest(JSON.stringify({ url: r.url, content: String(r.content ?? '').slice(0, 4000) }));
+      return digest(
+        JSON.stringify({
+          url: r.url,
+          content: String(r.content ?? '').slice(0, 4000),
+          cards:
+            r.cards === undefined
+              ? extractCardsFingerprint(r.content)
+              : cardsFingerprint(r.cards),
+        }),
+      );
     case 'browser_scroll':
       return digest(
         JSON.stringify({
@@ -547,6 +593,24 @@ function attachToolTrace(agent: Agent): void {
   });
 }
 
+/**
+ * Assemble the leading system message: the SKILL.md body first, then each MCP server's
+ * `initialize.instructions` (Issue #30 §1.3-L2). When no server has instructions the
+ * result is byte-for-byte the skill body, so existing prompts and tests are unchanged.
+ */
+function composeSystemMessage(
+  skillBody: string,
+  instructions: Record<string, string>,
+): string {
+  const blocks = [skillBody];
+  for (const [server, text] of Object.entries(instructions)) {
+    const trimmed = text.trim();
+    if (trimmed === '') continue;
+    blocks.push(`# MCP 服务说明（${server}）\n${trimmed}`);
+  }
+  return blocks.join('\n\n');
+}
+
 export class SkillHarness {
   readonly skillManifest: SkillManifest;
   readonly systemMessage: string;
@@ -568,7 +632,6 @@ export class SkillHarness {
   private readonly agentEvents?: AgentEventReporter;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly pollIntervalMs: number;
-  private readonly decisionTimeoutMs: number;
 
   private constructor(params: {
     workspaceDir: string;
@@ -583,7 +646,6 @@ export class SkillHarness {
     control?: ControlPoller;
     sleep: (ms: number) => Promise<void>;
     pollIntervalMs: number;
-    decisionTimeoutMs: number;
     agentEvents?: AgentEventReporter;
   }) {
     this.workspaceDir = params.workspaceDir;
@@ -599,7 +661,6 @@ export class SkillHarness {
     if (params.agentEvents !== undefined) this.agentEvents = params.agentEvents;
     this.sleep = params.sleep;
     this.pollIntervalMs = params.pollIntervalMs;
-    this.decisionTimeoutMs = params.decisionTimeoutMs;
   }
 
   /**
@@ -612,7 +673,7 @@ export class SkillHarness {
     const skillDir = options.skillDir ?? join(workspaceDir, SKILL_DIR_NAME);
 
     const skillManifest = await loadSkillManifest(skillDir);
-    const systemMessage = renderSystemMessage(skillManifest);
+    const skillSystemMessage = renderSystemMessage(skillManifest);
 
     const input = await prepareWorkspaceInput({
       inputDir: join(workspaceDir, INPUT_DIR_NAME),
@@ -626,6 +687,10 @@ export class SkillHarness {
       allowedTools: skillManifest.frontmatter.allowedTools,
       saveOutput,
     });
+    // L2 (Issue #30 §1.3): each MCP server's `initialize.instructions` rides in the leading
+    // system message's *content*. Not a `sections` entry: `proxy-stream.ts` only renders
+    // `content`, so sections would be silently dropped before the model ever saw them.
+    const systemMessage = composeSystemMessage(skillSystemMessage, mcp.instructions);
 
     const allowed = new Set(skillManifest.frontmatter.allowedTools);
     const extras = (options.extraTools ?? []).filter(
@@ -662,12 +727,20 @@ export class SkillHarness {
     // captured reference is enough to reach the instance helpers from the closures.
     let self: SkillHarness | undefined;
 
+    // Context folding (Issue #30 §1.1.4): a request-time projection that shrinks old tool
+    // outputs without touching `agent.state.messages`, so metrics/diagnosis/guard keep the
+    // full history. The cache makes the projection idempotent across requests.
+    const foldCache = new Map<string, string>();
+    const foldSaver = createWorkspaceOutputSaver(workspaceDir, { prefix: 'folded' });
+
     const agent = new Agent({
       streamFn,
       initialState: {
         systemPrompt: systemMessage,
         tools: [...mcp.tools, ...extras],
       },
+      transformContext: async (messages) =>
+        foldOldToolOutputs(messages, { saveOutput: foldSaver, cache: foldCache }),
       // `beforeToolCall` runs before a tool executes. It drives the browser-first nudge and
       // is the *step-internal control boundary* (Issue #23 WP2): a `stop` blocks the call and
       // terminates, a `pause` parks here until `resume`/`stop`. There is deliberately no fixed
@@ -815,7 +888,6 @@ export class SkillHarness {
       ...(options.control === undefined ? {} : { control: options.control }),
       sleep: options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
       pollIntervalMs: options.controlPollIntervalMs ?? 1000,
-      decisionTimeoutMs: options.decisionTimeoutMs ?? resolveStallUnattendedTimeoutMs(),
       ...(options.agentEvents === undefined ? {} : { agentEvents: options.agentEvents }),
     });
     self = harness;
@@ -859,22 +931,18 @@ export class SkillHarness {
     if (!pause) return { block: false };
     // Freeze receipt (Issue #23 P0-1): if the harness-side gate won the race (the gateway has
     // not reached a tool boundary yet), the control plane must still learn the step is parked
-    // so it can publish `operator_takeover`, pause the clock, mark the browser session
-    // `awaiting_human_login` and arm the 30-minute zero-input timer. The reply tells the
-    // harness whether it is an attended takeover (no 10-minute local kill) or a stalled park.
-    let takeover = false;
+    // so it can publish `operator_takeover`, pause the clock and mark the browser session
+    // `awaiting_human_login`. The wait below is unbounded (Issue #30 §1.1.1-F).
     if (this.control.reportPaused !== undefined) {
       try {
-        const result = await this.control.reportPaused(
+        await this.control.reportPaused(
           this.guard.currentUrl === undefined ? undefined : { currentUrl: this.guard.currentUrl },
         );
-        takeover = result?.mode === 'operator_takeover';
       } catch {
-        // A failed receipt falls back to the bounded wait below; it must not block the tool.
-        takeover = false;
+        // A failed receipt must not block the tool; the wait below still polls for commands.
       }
     }
-    const decision = await this.awaitDecision({ takeover });
+    const decision = await this.awaitDecision();
     if (!decision.stop) {
       // A human pause (login/takeover) resumed: restart the stall window so the wall-clock
       // time the operator spent is not counted against it.
@@ -886,9 +954,9 @@ export class SkillHarness {
   /**
    * Report a suspected stall and block for the operator's decision.
    *
-   * Returns `{ stop: true }` for a `stop` (or an unattended timeout) and `{ stop: false }` for
-   * a `resume`/`hint`, with the hint already injected into the agent. A failed report falls
-   * back to a local stop: the operator cannot answer a checkpoint that never opened.
+   * Returns `{ stop: true }` for a `stop` and `{ stop: false }` for a `resume`/`hint`, with
+   * the hint already injected into the agent. A failed report falls back to a local stop:
+   * the operator cannot answer a checkpoint that never opened.
    */
   private async onStall(reason: string): Promise<{ stop: boolean; reason?: string }> {
     if (this.control === undefined) return { stop: true, reason };
@@ -906,21 +974,16 @@ export class SkillHarness {
   }
 
   /**
-   * The blocking half of the control channel: poll until `resume`/`hint`/`stop`, or the
-   * unattended timeout. `pause` and `steer` are non-terminal and keep the loop parked.
+   * The blocking half of the control channel: poll until `resume`/`hint`/`stop`.
+   * `pause` and `steer` are non-terminal and keep the loop parked.
    *
-   * An attended `operator_takeover` has no 10-minute local kill: the control plane owns its
-   * 30-minute zero-input idle timer (`recordUserInput` refreshes it). Seeing a `pause`
-   * while already parked means a stall checkpoint was just transitioned to takeover, which
-   * switches this wait to the unbounded mode as well.
+   * There is deliberately no local timeout (Issue #30 §1.1.1-F): a human login, takeover
+   * or stall decision waits in steady state until the operator continues or aborts. The
+   * loop only ends on `resume`/`hint`/`stop`; `pause` re-arms the wait.
    */
-  private async awaitDecision(
-    options: { takeover?: boolean } = {},
-  ): Promise<{ stop: boolean; reason?: string }> {
+  private async awaitDecision(): Promise<{ stop: boolean; reason?: string }> {
     if (this.control === undefined) return { stop: true, reason: '没有可用的控制通道' };
-    const maxPolls = Math.max(1, Math.ceil(this.decisionTimeoutMs / this.pollIntervalMs));
-    let takeover = options.takeover === true;
-    for (let poll = 0; takeover || poll < maxPolls; poll += 1) {
+    for (;;) {
       const commands = await this.control.pollCommands().catch(() => []);
       for (const command of commands) {
         switch (command.kind) {
@@ -935,18 +998,12 @@ export class SkillHarness {
             this.steer(command.instruction);
             break;
           case 'pause':
-            // A re-pause during an open stall decision is the `takeover` decision: the
-            // operator is now attending, so stop counting the unattended window locally.
-            takeover = true;
+            // Still parked: a re-pause during an open decision just keeps waiting.
             break;
         }
       }
       await this.sleep(this.pollIntervalMs);
     }
-    return {
-      stop: true,
-      reason: '疑似卡死且等待人工确认超时（10 分钟），已自动停止',
-    };
   }
 
   /** Run one prompt to completion and return the final assistant text. */
@@ -955,7 +1012,7 @@ export class SkillHarness {
     // surviving streak from the previous turn would mis-count a repeat against this one.
     if (!this.guard.stalled) this.progress.reset();
     await this.agent.prompt(prompt);
-    // The guard tripped: a stop (operator or unattended timeout) ended the run.
+    // The guard tripped: an operator stop ended the run.
     if (this.guard.stalled) {
       throw new Error(this.guard.stallReason ?? '检测到连续重复且没有进展的工具调用，已自动停止以防止空转');
     }
@@ -1070,8 +1127,12 @@ export function summarizeCollectedOutput(validated: ValidatedOutput): CollectedO
  * The filename carries a timestamp and a per-harness counter: two long tool results in the
  * same millisecond must not overwrite each other, and the extension stays inert on disk.
  */
-function createWorkspaceOutputSaver(workspaceDir: string): McpOutputSaver {
+export function createWorkspaceOutputSaver(
+  workspaceDir: string,
+  options: { prefix?: string } = {},
+): McpOutputSaver {
   const dir = join(workspaceDir, MCP_OUTPUT_DIR_NAME);
+  const prefix = options.prefix ?? 'mcp-output';
   let sequence = 0;
   return async (data, extension) => {
     await mkdir(dir, { recursive: true });
@@ -1079,7 +1140,7 @@ function createWorkspaceOutputSaver(workspaceDir: string): McpOutputSaver {
     const safeExtension = /^\.[A-Za-z0-9]{1,8}$/u.test(extension) ? extension : '.txt';
     const filePath = join(
       dir,
-      `mcp-output-${String(Date.now())}-${String(sequence)}${safeExtension}`,
+      `${prefix}-${String(Date.now())}-${String(sequence)}${safeExtension}`,
     );
     await writeFile(filePath, data);
     return filePath;

@@ -38,13 +38,6 @@
  *                 so the failure is visible on the card, in 「执行记录」 and in the run-data
  *                 panel's total duration.
  *
- *   p23-budget    graph `p23-budget`, run `p23-budget-run` (running)
- *                 P1-1 cumulative-token soft limit: `budget_soft_exceeded` (1,500,000 /
- *                 1,500,000, hard 2,250,000) followed by the associated
- *                 `checkpoint_waiting(kind=stalled)` naming the soft limit and asking
- *                 continue / takeover / stop, so 「执行记录」 and the 2A decision window both
- *                 show the Chinese budget prompt.
- *
  *   p23-resumed   graph `p23-resumed`, run `p23-resumed-run` (succeeded)
  *                 P2-6 normal hand-back: an `operator_takeover` checkpoint resolved with
  *                 `decision=resumed`, then a successful `tool_end(ok=true)` and
@@ -88,7 +81,6 @@ const STALLED_GRAPH = 'p23-stalled';
 const TIMEOUT_GRAPH = 'p23-timeout';
 const LOG_GRAPH = 'p23-log';
 const FAIL_GRAPH = 'p23-fail';
-const BUDGET_GRAPH = 'p23-budget';
 const RESUMED_GRAPH = 'p23-resumed';
 const GRAPHS = [
   LIVE_GRAPH,
@@ -97,7 +89,6 @@ const GRAPHS = [
   TIMEOUT_GRAPH,
   LOG_GRAPH,
   FAIL_GRAPH,
-  BUDGET_GRAPH,
   RESUMED_GRAPH,
 ];
 
@@ -107,7 +98,6 @@ const STALLED_RUN = 'p23-stalled-run';
 const TIMEOUT_RUN = 'p23-timeout-run';
 const LOG_RUN = 'p23-log-run';
 const FAIL_RUN = 'p23-fail-run';
-const BUDGET_RUN = 'p23-budget-run';
 const RESUMED_RUN = 'p23-resumed-run';
 const RUNS = [
   LIVE_RUN,
@@ -116,7 +106,6 @@ const RUNS = [
   TIMEOUT_RUN,
   LOG_RUN,
   FAIL_RUN,
-  BUDGET_RUN,
   RESUMED_RUN,
 ];
 
@@ -132,10 +121,6 @@ const STALL_REASON = '连续 6 次操作后页面没有实质变化，可能被�
 const STALL_ACTIONS = ['向下滚动页面 3 次', '点击「我知道了」', '等待页面加载'];
 const TIMEOUT_ERROR = '疑似卡死且等待人工确认超时（10 分钟），已自动停止并已释放资源';
 const FAIL_ERROR = 'llm upstream responded 500: stub upstream failure';
-const BUDGET_STALL_REASON =
-  '本步骤累计用量已达保护软上限（1,500,000 / 1,500,000 tokens），请确认是否继续、人工接管或停止';
-const BUDGET_RECENT_ACTION =
-  '累计使用 1,500,000 tokens（软上限 1,500,000，硬停止 2,250,000）';
 const BRIEF_TEXT = 'P23 验收输入：抖音用户 example 的主页链接\n';
 const LOG_OUT_TEXT = 'P23 执行记录产出：最近 20 条视频点赞清单\n';
 
@@ -146,7 +131,6 @@ const GRAPH_NAMES = {
   [TIMEOUT_GRAPH]: 'P23 验收 · 卡住超时留痕',
   [LOG_GRAPH]: 'P23 验收 · 全动作执行记录',
   [FAIL_GRAPH]: 'P23 验收 · 失败留痕自证',
-  [BUDGET_GRAPH]: 'P23 验收 · 累计用量软上限',
   [RESUMED_GRAPH]: 'P23 验收 · 正常交回继续',
 };
 
@@ -235,7 +219,7 @@ function browserFlowGraph(graphId, prefix, stepLabel, sourceUrl, outLabel = '抓
       'web-researcher',
       [port('target', '任务对象', 'markdown', 'single')],
       [port('report', outLabel, outType, 'single')],
-      { targetUrl: sourceUrl },
+      { objective: `打开 ${sourceUrl} 并按任务说明抓取网页内容` },
     ),
     artifactNode(outId, outLabel, outType, 'single'),
   ];
@@ -298,15 +282,6 @@ function graphSpec(graphId) {
         FAIL_GRAPH,
         'p23f',
         '打开抖音主页并提取点赞清单',
-        'https://www.douyin.com/user/example',
-        '点赞清单',
-        'markdown',
-      );
-    case BUDGET_GRAPH:
-      return browserFlowGraph(
-        BUDGET_GRAPH,
-        'p23bg',
-        '读取抖音主页并生成点赞清单',
         'https://www.douyin.com/user/example',
         '点赞清单',
         'markdown',
@@ -622,38 +597,6 @@ function failEvents(ids) {
   ];
 }
 
-function budgetEvents(ids, deadlineAtMs) {
-  return [
-    event(BUDGET_RUN, 1, ids.briefId, 'artifact_ready', {}),
-    event(BUDGET_RUN, 2, ids.stepId, 'node_started', {}),
-    event(BUDGET_RUN, 3, ids.stepId, 'tool_start', {
-      toolName: 'read_file',
-      toolCallId: 'p23bg-t-read',
-      path: 'input/brief.json',
-    }),
-    event(BUDGET_RUN, 4, ids.stepId, 'tool_end', {
-      toolName: 'read_file',
-      toolCallId: 'p23bg-t-read',
-      ok: true,
-    }),
-    event(BUDGET_RUN, 5, ids.stepId, 'budget_soft_exceeded', {
-      runId: BUDGET_RUN,
-      nodeId: ids.stepId,
-      attempt: 1,
-      tokens: 1500000,
-      softLimit: 1500000,
-      hardLimit: 2250000,
-    }),
-    checkpointEvent(BUDGET_RUN, 6, ids.stepId, 'stalled', {
-      checkpointId: `${ids.stepId}-cp-budget-stalled`,
-      stallReason: BUDGET_STALL_REASON,
-      recentActions: [BUDGET_RECENT_ACTION],
-      stepLabel: '读取抖音主页并生成点赞清单',
-      deadlineAtMs,
-    }),
-  ];
-}
-
 function resumedEvents(ids, deadlineAtMs) {
   const stepLabel = '人工接管后继续抓取点赞清单';
   const takeoverCheckpointId = `${ids.stepId}-cp-operator-takeover`;
@@ -897,7 +840,6 @@ export async function seed(sql) {
     [TIMEOUT_GRAPH]: new Date(now - 5 * 60 * 1000),
     [LOG_GRAPH]: new Date(now - 4 * 60 * 1000),
     [FAIL_GRAPH]: new Date(now - 3 * 60 * 1000),
-    [BUDGET_GRAPH]: new Date(now - 2 * 60 * 1000),
     [RESUMED_GRAPH]: new Date(now - 1 * 60 * 1000),
   };
   for (const graphId of GRAPHS) {
@@ -943,13 +885,6 @@ export async function seed(sql) {
   await insertRun(sql, FAIL_RUN, specs[FAIL_GRAPH].graph, times[FAIL_GRAPH], 'failed');
   await insertEvents(sql, failEvents(specs[FAIL_GRAPH].ids), times[FAIL_GRAPH].getTime());
 
-  await insertRun(sql, BUDGET_RUN, specs[BUDGET_GRAPH].graph, times[BUDGET_GRAPH], 'running');
-  await insertEvents(
-    sql,
-    budgetEvents(specs[BUDGET_GRAPH].ids, deadlineIn),
-    times[BUDGET_GRAPH].getTime(),
-  );
-
   await insertRun(sql, RESUMED_RUN, specs[RESUMED_GRAPH].graph, times[RESUMED_GRAPH], 'succeeded');
   await insertEvents(
     sql,
@@ -972,7 +907,7 @@ export async function clean(sql) {
   console.log(`  workspace: ${WORKSPACE_ID}`);
   console.log(`  storage:   ${FIXTURE_STORAGE} (removed)`);
   console.log(
-    '  removed:   p23-* graphs/drafts/undo, eight runs (+events/artifacts); provider_credentials untouched',
+    '  removed:   p23-* graphs/drafts/undo, seven runs (+events/artifacts); provider_credentials untouched',
   );
 }
 
@@ -1019,13 +954,6 @@ export const cases = {
     flow: ['.ux-audit/flows/p23-failure-log.json'],
     note: '失败 run usage/metrics + 中文错误 → 卡/抽屉/执行记录/运行数据总耗时',
   },
-  'p23-budget': {
-    graphId: BUDGET_GRAPH,
-    runId: BUDGET_RUN,
-    checkpoint: 'stalled',
-    flow: ['.ux-audit/flows/p23-budget-limit.json'],
-    note: 'budget_soft_exceeded 1,500,000 + stalled 断点 → 执行记录中文提示 + 2A 决策窗',
-  },
   'p23-resumed': {
     graphId: RESUMED_GRAPH,
     runId: RESUMED_RUN,
@@ -1054,7 +982,6 @@ function printSeedSummary({ graphs, runs }) {
   console.log('  p23-timeout-run   failed    · stalled → stalled_timeout → node_failed 中文超时');
   console.log('  p23-log-run       succeeded · 浏览器/沙箱工具 + 4 阶段 + usage');
   console.log('  p23-fail-run      failed    · usage/metrics + 上游 500 中文错误');
-  console.log('  p23-budget-run    running   · budget_soft_exceeded 1,500,000 + stalled 软上限断点');
   console.log('  p23-resumed-run   succeeded · operator_takeover resumed + tool_end ok=true');
   console.log(`  runs: ${runs.join(', ')}`);
   console.log('');
@@ -1073,7 +1000,7 @@ function usage() {
   console.log(`Usage: node .ux-audit/p23-fixtures.mjs <command>
 
 Commands:
-  seed        Create the eight p23-* workflows and runs (20 canvas_events max), the two
+  seed        Create the seven p23-* workflows and runs (20 canvas_events max), the two
               p23-fixtures storage files and four artifacts. Does not touch provider_credentials.
   clean       Remove every p23 fixture row (graphs/drafts/undo, runs, events, artifacts) and
               the p23-fixtures storage namespace.

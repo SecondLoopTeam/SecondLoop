@@ -45,7 +45,7 @@ function graph(): GraphIR {
         inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'text', cardinality: 'single' } }],
         outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       {
         id: 'step-2',
@@ -57,7 +57,7 @@ function graph(): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       {
         id: 'art-1',
@@ -355,6 +355,43 @@ describe('skill step settings', () => {
       '选择网站账号',
     );
     expect(onPropose).not.toHaveBeenCalled();
+  });
+
+  it('renders the objective description and hides legacy browser config keys', () => {
+    const legacyStep: StepNode = {
+      ...step(),
+      config: {
+        objective: '抓取最近 20 个视频点赞数',
+        targetUrl: 'https://www.douyin.com/user/example',
+        maxPages: 25,
+        scope: '仅抓取公开视频，不登录',
+      },
+    };
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(legacyStep, 'settings')}
+        skills={[
+          {
+            ...skill,
+            configSchema: [
+              {
+                key: 'objective',
+                label: 'Objective',
+                type: 'string',
+                required: false,
+                description: 'What the operator wants to accomplish on the web.',
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('Objective');
+    expect(html).toContain('What the operator wants to accomplish on the web.');
+    expect(html).not.toContain('targetUrl');
+    expect(html).not.toContain('maxPages');
+    expect(html).not.toContain('仅抓取公开视频，不登录');
+    expect(html).not.toContain('格式不正确');
   });
 
   it('commits a 技能参数 edit straight through onApplyDirect, never a preview', async () => {

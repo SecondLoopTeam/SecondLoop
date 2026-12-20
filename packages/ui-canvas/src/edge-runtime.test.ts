@@ -30,7 +30,7 @@ function step(id: string, label: string, media: DataTypeSpec['media']): GraphNod
     inputs: [port('in', media)],
     outputs: [port('out', media)],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
   };
 }
 

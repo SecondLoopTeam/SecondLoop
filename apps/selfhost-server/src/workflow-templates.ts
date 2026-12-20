@@ -1,6 +1,5 @@
 import type { GraphIR, SkillSummary, WorkflowTemplate } from '@secondloop/core';
 import {
-  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
   isStepNode,
   requiredRolesForGraph,
   skillDeclaresBrowserTools,
@@ -45,9 +44,7 @@ const SPECS: readonly TemplateSpec[] = [
 ];
 
 const STEP_BUDGET = {
-  maxSteps: 15,
   maxTokens: 8192,
-  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
 };
 
 function entryArtifact(id: string): GraphIR['nodes'][number] {

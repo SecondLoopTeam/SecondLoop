@@ -60,7 +60,7 @@ function stepNode(
     inputs: params.inputs ?? [],
     outputs: params.outputs ?? [],
     config: params.config ?? {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 180 },
+    budget: { maxTokens: 8192 },
   };
 }
 
@@ -156,7 +156,7 @@ function fanOutGraph(leftConfig: Record<string, unknown> = {}): GraphIR {
  * The loop edge is declared last because the interpreter reads a step's *first*
  * step->artifact edge as the artifact it fills, and a loop edge is control flow.
  */
-function loopGraph(condition = 'always=true'): GraphIR {
+function loopGraph(condition = 'always=true', maxIterations: number | null = 3): GraphIR {
   return graphOf(
     [
       artifactNode('a-topic'),
@@ -179,7 +179,7 @@ function loopGraph(condition = 'always=true'): GraphIR {
       produced('e-polished', 's-polish', 'a-polished', 'polished'),
       produced('e-loop', 's-qa', 'a-draft', 'regenerate', {
         kind: 'loop',
-        maxIterations: 3,
+        ...(maxIterations === null ? {} : { maxIterations }),
         condition,
       }),
     ],
@@ -499,6 +499,51 @@ describe('GraphInterpreter bounded loops', () => {
     expect(counts.get('s-polish')).toBe(4);
     // Every iteration is a distinct attempt, so the durable rows cannot collide.
     expect(result.attemptsByNode.get('a-verdict')).toBe(4);
+    expect(result.status).toBe('succeeded');
+  });
+
+  it('runs past the old 20-iteration ceiling when the edge explicitly asks for more', async () => {
+    const { interpreter } = harness();
+    const counts = new Map<string, number>();
+
+    const result = await interpreter.run({
+      runId: 'run-loop-over-20',
+      graph: loopGraph('always=true', 25),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+        return { status: 'succeeded', artifact: envelope(id, context.planned.inputHash) };
+      },
+    });
+
+    expect(counts.get('s-qa')).toBe(26);
+    expect(counts.get('s-polish')).toBe(26);
+    expect(result.status).toBe('succeeded');
+  });
+
+  it('accepts a loop edge with no maxIterations and lets its condition decide', async () => {
+    const { interpreter } = harness();
+    const counts = new Map<string, number>();
+
+    const result = await interpreter.run({
+      runId: 'run-loop-condition-only',
+      graph: loopGraph('artifact.media=image', null),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+        return { status: 'succeeded', artifact: envelope(id, context.planned.inputHash) };
+      },
+    });
+
+    // The condition does not hold, so the body runs only its initial pass; no implicit
+    // default ceiling is injected when maxIterations is omitted.
+    expect(counts.get('s-draft')).toBe(1);
+    expect(counts.get('s-qa')).toBe(1);
+    expect(counts.get('s-polish')).toBe(1);
     expect(result.status).toBe('succeeded');
   });
 

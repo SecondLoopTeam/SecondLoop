@@ -34,6 +34,7 @@ ux_close()
 | `flows/p1-cmdk.json` | P1 命令面板：`Cmd/Ctrl+K` 三组标题、搜索过滤/空结果、Esc 关闭、输入框聚焦按 Backspace 不误删节点；1280/1440 × 明暗双主题 | 需先 `p1-fixtures.mjs seed`；不触发真实运行 |
 | `flows/p1-run-data-panel.json` | P1 运行数据面板：底部胶囊、顶栏「整理画布」中文化、展开后输入/产出/「用这次的输入再跑一遍」/总耗时/缓存命中与左栏节点、入口内容与产出归属预览；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不点重放 |
 | `flows/p1-topbar-history.json` | P1 顶栏运行历史：「第 N 次 · 今天/昨天」序号、中文状态徽标与待拍板计数、切换历史 Run 后面板/画布同步；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不触发真实运行 |
+| `flows/legacy-config-compat.json` | Issue #30 旧版浏览器参数兼容：旧工作流（含 `targetUrl`/`maxPages`/自然语言 `scope`）打开与运行不报错，抽屉只显示单一 objective（含说明）；明暗双主题 + overlap | 需先 `legacy-config-fixtures.mjs seed`；不触发真实运行 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 
@@ -115,11 +116,11 @@ node .ux-audit/p15-fixtures.mjs clean   # 删除夹具并恢复 provider_credent
 ## Issue #23 验收夹具与剧本（WP6 · 实时观看 / 2A 卡住决策 / 全动作执行记录）
 
 ```
-node .ux-audit/p23-fixtures.mjs seed    # 写入 8 张 p23-* 固定图、8 条 Run 与事件/产物/存储文件
+node .ux-audit/p23-fixtures.mjs seed    # 写入 7 张 p23-* 固定图、7 条 Run 与事件/产物/存储文件
 node .ux-audit/p23-fixtures.mjs clean   # 删除全部 p23 夹具行与 .secondloop/storage/p23-fixtures
 ```
 
-数据库与存储路径约定同 P0/P1/P1.5（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p23-fixtures`）。`seed` 只写 `p23-*` 固定 graphId/runId（`p23-live`、`p23-takeover`、`p23-stalled`、`p23-timeout`、`p23-log`、`p23-fail`、`p23-budget`、`p23-resumed`），**不触碰**生产会话 `douyin-test`、工作流 `8d6f8b04-221a-4535-b642-27b63c3b8cd5`、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录（凭据未改动即保持原样）。
+数据库与存储路径约定同 P0/P1/P1.5（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p23-fixtures`）。`seed` 只写 `p23-*` 固定 graphId/runId（`p23-live`、`p23-takeover`、`p23-stalled`、`p23-timeout`、`p23-log`、`p23-fail`、`p23-resumed`），**不触碰**生产会话 `douyin-test`、工作流 `8d6f8b04-221a-4535-b642-27b63c3b8cd5`、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录（凭据未改动即保持原样）。
 
 前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。全部剧本只读断言，不点运行/重试/重放/交回/停止，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
 
@@ -131,12 +132,11 @@ node .ux-audit/p23-fixtures.mjs clean   # 删除全部 p23 夹具行与 .secondl
 | `p23-timeout` | `flows/p23-stalled-decision.json` | 场景 D 关闭/超时留痕：`checkpoint_resolved`（`decision=stalled_timeout`）+ `node_failed` 中文超时错误 → 卡片失败原因与「执行记录」中「疑似卡住，等待人工介入 → 人工处理已完成 → 执行失败」完整留痕；1280/1440 × 明暗双主题 + overlap |
 | `p23-log` | `flows/p23-execution-log.json` | 场景 E 全动作中文执行记录：同一 run 含浏览器 `browser_goto` / `browser_snapshot`、沙箱 `read_file` / `write_file` / `copy_file`（失败）/ `check_control`（带 `path`/`ok`/`error`）与四阶段 `assistant_delta`（analyzing / generating / tool_call / waiting_human）；断言「打开网页 / 读取输入内容 / 保存中间结果 / 整理输出文件失败 / 检查人工指令 / 检查页面 / 正在分析下一步 / 模型正在生成内容… / 正在调用工具 / 等待人工介入 / 保存产出」等中文留痕与 usage（耗时 4.2 秒 · 480 Token · 费用 $0.0012）；1280/1440 × 明暗双主题 + overlap |
 | `p23-fail` | `flows/p23-failure-log.json` | 场景 E 失败自证：失败 run（`node_failed` 带完整 `usage`/metrics 与上游 500 原始错误）→ 卡片/抽屉中文错误「模型服务返回 500，请稍后重试或检查设置里的模型地址」、「仅重试此步 / 重跑下游 / 去检查模型设置」、执行记录留痕到「执行失败」、运行数据面板「总耗时 12.0 秒」；1280/1440 × 明暗双主题 + overlap |
-| `p23-budget` | `flows/p23-budget-limit.json` | 返工补充 P1-1 累计 Token 软上限 2A：`budget_soft_exceeded`（`tokens=1,500,000` / `softLimit=1,500,000` / `hardLimit=2,250,000`）+ 关联 `checkpoint_waiting(kind=stalled)`（中文原因「本步骤累计用量已达保护软上限…请确认是否继续、人工接管或停止」+ 最近动作用量行）→ 自动弹出 2A 决策窗（原因 / 最近动作 / 人工接管 / 给一句提示继续 / 停止运行 / deadline）；关闭后「执行记录」出现「累计用量已达保护软上限」「累计用量约 1,500,000 tokens（保护软上限 1,500,000），已暂停并询问是否继续」与「疑似卡住，等待人工介入」；1280/1440 × 明暗双主题 + overlap |
 | `p23-resumed` | `flows/p23-resumed.json` | 返工补充 P2-6 正常交回：`operator_takeover` `checkpoint_waiting` → `checkpoint_resolved(decision=resumed)` → `tool_end(ok=true)` → `artifact_ready`；断言的「执行记录」为「人工接管中」→「人工处理已完成」→「打开网页完成 / 模型正在生成内容… / 检查页面完成 / 保存产出」，无失败条目（`checkpoint_resolved` 为 success tone，正常 hand-back 的 `tool_end` 保持 `ok=true`），概览显示 usage「耗时 5.2 秒 · 580 Token · 费用 $0.0015」 |
 
-场景映射：A=`p23-live-entry`，B=`p23-live-watch`，C=`p23-takeover`，D=`p23-stalled`+`p23-timeout`（同一个 `p23-stalled-decision` 剧本），E=`p23-log`+`p23-fail`；返工补充：P1-1=`p23-budget-limit`，P2-6=`p23-resumed`。
+场景映射：A=`p23-live-entry`，B=`p23-live-watch`，C=`p23-takeover`，D=`p23-stalled`+`p23-timeout`（同一个 `p23-stalled-decision` 剧本），E=`p23-log`+`p23-fail`；返工补充：P2-6=`p23-resumed`。（Issue #30 已删除累计 Token 软上限，原 `p23-budget` 夹具与 `flows/p23-budget-limit.json` 剧本一并移除。）
 
-终态复验（Issue #23 返工 R1）：`pixi run dev-local` 可正常启动（3099/5174 均可用），已用固定夹具页面在无头浏览器核对只读胶囊「只读观看中」/「暂停并接管」、接管胶囊「人工接管中」/「交回 AI 继续」/「停止运行」、2A 决策窗与 P1-1 预算软上限原因/最近动作/执行记录中文条目、执行记录全中文无原始工具标识、P2-6 正常交回（`人工处理已完成` 为绿点，执行记录无失败行）。真实 Live View iframe 取票仍依赖活浏览器会话，留交 UX 动态验收（见下方已知限制 1/2）。
+终态复验（Issue #23 返工 R1）：`pixi run dev-local` 可正常启动（3099/5174 均可用），已用固定夹具页面在无头浏览器核对只读胶囊「只读观看中」/「暂停并接管」、接管胶囊「人工接管中」/「交回 AI 继续」/「停止运行」、2A 决策窗原因/最近动作/执行记录中文条目、执行记录全中文无原始工具标识、P2-6 正常交回（`人工处理已完成` 为绿点，执行记录无失败行）。真实 Live View iframe 取票仍依赖活浏览器会话，留交 UX 动态验收（见下方已知限制 1/2）。
 
 已知限制（供 UX 动态验收对照）：
 
@@ -187,6 +187,23 @@ Issue #26 的服务端能力（结构化快照扩容/Shadow/iframe/世代快失�
   return { alpha: d[3] };   // 高亮环经过时 alpha > 0
 })()
 ```
+
+## Issue #30 验收夹具与剧本（旧版浏览器参数兼容）
+
+```
+node .ux-audit/legacy-config-fixtures.mjs seed    # 写入 legacy-config 固定图与一条已完成 Run
+node .ux-audit/legacy-config-fixtures.mjs clean   # 删除 legacy-config 夹具行
+```
+
+数据库与存储路径约定同前（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`）。`seed` 只写固定 `legacy-config` graph/run，不触碰真实 `provider_credentials`，不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零。
+
+| graphId | 剧本 | 覆盖 |
+| --- | --- | --- |
+| `legacy-config` | `flows/legacy-config-compat.json` | 旧工作流步骤 config 仍带 `targetUrl`/`maxPages`/自然语言 `scope` 与 `objective`：打开工作流与已完成 Run 不报错；步骤抽屉「设置与指令」只显示单一 Objective 输入框及其 description，旧三键不作为 JSON 字段渲染、不触发「格式不正确」；1280×800 / 1440×900 × 明暗双主题 + overlap |
+
+说明：Issue #30 把浏览器技能参数收敛为单一 `objective`（运行时由 `packages/core/src/graph/config-compat.ts` 将旧键投影进 `objective`，`maxPages` 丢弃，`scope` 不转域名白名单）。UI 过滤由 `packages/ui-canvas/src/skill-variant.ts` 的 `LEGACY_CONFIG_KEYS` 负责，字段计数与「旧键不出现」由 `packages/ui-canvas/src/skill-variant.test.ts` 与 `apps/web-ui/src/shell/node-drawer.test.tsx` 单测锁定（DSL 只能断言出现文本）；`flows/legacy-config-compat.json` 在真实栈上断言 objective 说明可见与无布局重叠。
+
+前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。剧本只读断言，不点运行/重试，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
 
 ## 不花真实额度地跑 Run
 

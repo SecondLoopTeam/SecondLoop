@@ -539,25 +539,6 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         });
         break;
       }
-      case 'budget_soft_exceeded': {
-        const tokens = payload['tokens'];
-        const softLimit = payload['softLimit'];
-        const detail =
-          typeof tokens === 'number' && Number.isFinite(tokens)
-            ? `累计用量约 ${tokens.toLocaleString('en-US')} tokens${
-                typeof softLimit === 'number' && Number.isFinite(softLimit)
-                  ? `（保护软上限 ${softLimit.toLocaleString('en-US')}）`
-                  : ''
-              }，已暂停并询问是否继续`
-            : '累计用量已达保护软上限，已暂停并询问是否继续';
-        entries.push({
-          seq: event.seq,
-          title: '累计用量已达保护软上限',
-          detail,
-          tone: 'wait',
-        });
-        break;
-      }
       case 'node_aborted':
         // An abort is an operator action, not an error; a red dot here would read as a crash.
         entries.push({ seq: event.seq, title: '已中止', tone: 'wait' });

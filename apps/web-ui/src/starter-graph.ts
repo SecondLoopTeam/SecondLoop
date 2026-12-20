@@ -1,8 +1,5 @@
 import type { BlackboardSnapshot, GraphIR } from '@secondloop/core';
-import {
-  computeBlackboardContentHash,
-  DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
-} from '@secondloop/core';
+import { computeBlackboardContentHash } from '@secondloop/core';
 
 /**
  * The draft a brand-new workspace starts from.
@@ -26,9 +23,7 @@ import {
 export const STARTER_GRAPH_ID = 'xhs-card-pipeline';
 
 const CARD_STEP_BUDGET = {
-  maxSteps: 15,
   maxTokens: 8192,
-  timeoutSec: DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC,
 };
 
 export function starterGraph(): GraphIR {

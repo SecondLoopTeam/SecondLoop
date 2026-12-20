@@ -74,7 +74,7 @@ function variantNode(overrides: Partial<StepNode> = {}): StepNode {
       },
     ],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
     ...overrides,
   };
 }
@@ -101,6 +101,27 @@ describe('writeSkillPackageFromNode', () => {
     expect(await readFile(publicSkillPath, 'utf8')).toBe(PUBLIC_BODY);
     // Nothing was created next to the public package either.
     expect((await readdir(join(root, PUBLIC_SKILL_ID))).sort()).toEqual(['SKILL.md']);
+  });
+
+  it('filters legacy browser config keys out of the published configSchema (Issue #30)', async () => {
+    await writeSkillPackageFromNode({
+      skillsRoot: root,
+      targetSkillId: 'browser-local',
+      node: variantNode({
+        config: {
+          objective: '抓取公开视频',
+          targetUrl: 'https://www.douyin.com/',
+          maxPages: 8,
+          scope: ['douyin.com'],
+        },
+      }),
+    });
+
+    const written = await readFile(join(root, 'browser-local', 'SKILL.md'), 'utf8');
+    expect(written).toContain('key: objective');
+    expect(written).not.toContain('key: targetUrl');
+    expect(written).not.toContain('key: maxPages');
+    expect(written).not.toContain('key: scope');
   });
 
   it('writes the variant body and its own ports, not the public ones', async () => {

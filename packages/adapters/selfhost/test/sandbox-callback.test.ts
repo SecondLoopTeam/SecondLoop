@@ -139,7 +139,7 @@ describe.skipIf(!probe.available)(`sandbox callback over real HTTP (${skipReason
         skillUri: 'skill://nonexistent-skill-for-callback-test',
         callbackUrl: receiverUrl,
         callbackSecret: CALLBACK_SECRET,
-        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 30 },
+        budget: { maxTokens: 1 },
       }),
     );
     expect(jobId.length).toBeGreaterThan(0);
@@ -179,7 +179,7 @@ describe.skipIf(!probe.available)(`sandbox callback over real HTTP (${skipReason
         skillUri: 'skill://nonexistent-skill-for-callback-test',
         callbackUrl: receiverUrl,
         callbackSecret: CALLBACK_SECRET,
-        budget: { maxSteps: 1, maxTokens: 1, timeoutSec: 30 },
+        budget: { maxTokens: 1 },
       }),
     );
 

@@ -148,6 +148,13 @@ async function toolText(response: Response): Promise<{ text: string; isError: bo
   return { text: first?.text ?? '', isError: body.result?.isError === true };
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitForCheckpoints(checkpoints: BrowserCheckpoint[], count: number): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (checkpoints.length < count && Date.now() < deadline) await sleep(10);
+}
+
 function token(gateway: ReturnType<typeof createBrowserMcpGateway>): string {
   return gateway.issueToken({
     actorId: 'actor-1',
@@ -193,21 +200,25 @@ describe('gateway auth-wall flow — closable modal', () => {
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(state),
       signingSecret: SECRET,
-      humanLoginWaitMs: 25,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
     });
 
-    const { text } = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
-
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
     // Exactly one deterministic close attempt, never a loop.
     expect(state.dismissCalls).toBe(1);
-    // Still blocked → a browser_login checkpoint was published.
+    // Still blocked → a browser_login checkpoint was published and the tool stays parked
+    // (Issue #30: no human-login timeout).
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
     expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
-    // The wait elapsed (20ms) so the tool reports suspended_for_later, not a success.
-    expect(text).toContain('suspended_for_later');
+    await sleep(40);
+    expect(state.released).toEqual([]);
+    const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
+    expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
+    const { text } = await toolText(await pending);
+    expect(text).toContain('resumed');
     expect(text).toContain('login_modal');
     expect(text).toContain('browser_snapshot');
   });
@@ -224,7 +235,6 @@ describe('gateway auth-wall flow — closable modal', () => {
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(state),
       signingSecret: SECRET,
-      humanLoginWaitMs: 25,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -249,18 +259,20 @@ describe('gateway auth-wall flow — forced wall', () => {
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(state),
       signingSecret: SECRET,
-      humanLoginWaitMs: 25,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
     });
 
-    const { text } = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
-
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
     expect(state.dismissCalls).toBe(0);
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
     expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
-    expect(text).toContain('suspended_for_later');
+    const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
+    expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
+    const { text } = await toolText(await pending);
+    expect(text).toContain('resumed');
     expect(text).toContain('captcha');
   });
 
@@ -273,18 +285,18 @@ describe('gateway auth-wall flow — forced wall', () => {
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(state),
       signingSecret: SECRET,
-      humanLoginWaitMs: 25,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
       },
     });
 
-    const { text } = await toolText(
-      await callTool(gateway, token(gateway), 'browser_goto', { url: 'https://example.com/feed' }),
-    );
-
+    const pending = callTool(gateway, token(gateway), 'browser_goto', { url: 'https://example.com/feed' });
+    await waitForCheckpoints(checkpoints, 1);
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
     expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
-    expect(text).toContain('suspended_for_later');
+    const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
+    expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
+    const { text } = await toolText(await pending);
+    expect(text).toContain('resumed');
   });
 });

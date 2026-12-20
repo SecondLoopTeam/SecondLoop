@@ -234,7 +234,7 @@ function forkGraph(): GraphIR {
     inputs: [port('draft')],
     outputs: [port('a'), port('b'), port('c')],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+    budget: { maxTokens: 100_000 },
   };
   const artifact = (id: string): ArtifactNode => ({
     id,

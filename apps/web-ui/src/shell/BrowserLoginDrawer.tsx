@@ -59,9 +59,12 @@ export interface BrowserLoginDrawerProps {
   stepLabel?: string;
   /** The profile's display name, so the operator knows which account to log into. */
   profileDisplayName?: string;
-  /** How long the backend waits for a human login, in seconds. */
+  /**
+   * Legacy wait window from older control planes. Kept for wire compatibility, but Issue #30
+   * removed the human-login timeout: the UI never synthesizes a countdown from this value.
+   */
   waitTimeoutSec?: number;
-  /** ISO timestamp of when that wait window closes. */
+  /** Explicit ISO deadline supplied by the backend; absent means an unbounded steady wait. */
   deadlineAt?: string;
   suspended?: boolean;
   onClose(): void;
@@ -131,17 +134,6 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     };
   }, []);
 
-  // The countdown deadline is reactive, not frozen at mount: a timed-out session that is
-  // reconnected (path A) or degraded to a fresh login session (path B) gets a brand-new wait
-  // window, so the timeout overlay must clear instead of staying pinned to the old deadline.
-  const renewedDeadline = useCallback(
-    () => new Date(Date.now() + (props.waitTimeoutSec ?? 300) * 1000).toISOString(),
-    [props.waitTimeoutSec],
-  );
-  const [deadlineAt, setDeadlineAt] = useState<string>(() =>
-    props.deadlineAt !== undefined ? props.deadlineAt : renewedDeadline(),
-  );
-
   /**
    * Open a fresh interactive login session (path B / reconnect fallback).
    *
@@ -198,14 +190,13 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         return;
       }
       sessionIdRef.current = opened.sessionId;
-      setDeadlineAt(renewedDeadline());
       setSession(opened);
     } catch (cause) {
       setError(describeBrowserError(cause));
     } finally {
       setBusy(false);
     }
-  }, [props.browserSessionId, props.suspended, openFreshSession, renewedDeadline]);
+  }, [props.browserSessionId, props.suspended, openFreshSession]);
 
   useEffect(() => {
     if (started.current) return;
@@ -228,7 +219,6 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
       sessionIdRef.current = refreshed.sessionId;
-      setDeadlineAt(renewedDeadline());
       setSession(refreshed);
     } catch {
       try {
@@ -241,7 +231,6 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
           return;
         }
         sessionIdRef.current = opened.sessionId;
-        setDeadlineAt(renewedDeadline());
         setSession(opened);
       } catch (cause) {
         setError(describeBrowserError(cause));
@@ -249,7 +238,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     } finally {
       setBusy(false);
     }
-  }, [session, openFreshSession, resolveSession, renewedDeadline]);
+  }, [session, openFreshSession, resolveSession]);
 
   const save = useCallback(async () => {
     if (session === null) {
@@ -422,7 +411,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
           : { addressUrl: props.currentUrl ?? props.loginUrl })}
         guidance={guidance}
         embedUrl={session.embedUrl}
-        deadlineAt={deadlineAt}
+        {...(props.deadlineAt === undefined ? {} : { deadlineAt: props.deadlineAt })}
         busy={busy}
         error={error}
         savingLabel="我已完成登录，继续运行"

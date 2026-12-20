@@ -160,14 +160,6 @@ function graphIssueTitleAndMessage(
             ? `${edgeText}的循环次数上限不合法`
             : '循环连线的次数上限不合法',
       };
-    case 'loop_iteration_ceiling_exceeded':
-      return {
-        title: '循环次数超限',
-        message:
-          edge !== undefined
-            ? `${edgeText}的循环次数超过了上限`
-            : '循环连线的次数超过了上限',
-      };
     case 'unbounded_cycle':
       return {
         title: '存在无法终止的循环',

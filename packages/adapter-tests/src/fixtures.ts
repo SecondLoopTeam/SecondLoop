@@ -49,7 +49,7 @@ export function contentDigest(seed: string): string {
 }
 
 export function makeNodeBudget(overrides: Partial<NodeBudget> = {}): NodeBudget {
-  return { maxSteps: 15, maxTokens: 8192, timeoutSec: 180, ...overrides };
+  return { maxTokens: 8192, ...overrides };
 }
 
 export function makeStepNode(id: string, overrides: Partial<StepNode> = {}): StepNode {

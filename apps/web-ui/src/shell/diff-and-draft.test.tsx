@@ -69,7 +69,7 @@ function step(id: string, label: string): StepNode {
     inputs: [],
     outputs: [],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
   };
 }
 

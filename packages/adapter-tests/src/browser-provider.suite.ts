@@ -52,7 +52,7 @@ export interface BrowserProviderContractFixture {
 export interface BrowserProviderContractOptions {
   /** Concurrency ceiling the adapter under test is configured with. */
   maxConcurrency: number;
-  /** How long to wait for a timed-out session to be reclaimed. Defaults to 15s. */
+  /** Upper bound for the no-auto-reclaim wait in the lifetime contract. Defaults to 15s. */
   reclaimTimeoutMs?: number;
   /** Tears down anything a test left running. Called after every test. */
   cleanup?: () => Promise<void>;
@@ -307,25 +307,23 @@ export function describeBrowserProviderContract(
       }
     });
 
-    it('reclaims a session once its max duration elapses', async () => {
+    it('keeps a live session open past maxDurationSec/idleTimeoutSec (no in-run forced kill)', async () => {
       const fixture = await factory();
       try {
         const handle = await fixture.provider.createSession(
           makeCreateParams(fixture, { maxDurationSec: 1, idleTimeoutSec: 1 }),
         );
 
-        // The provider's reaper runs out of band; poll until the session is gone or terminal.
-        const deadline = Date.now() + reclaimTimeoutMs;
-        let reclaimed = false;
-        while (Date.now() < deadline) {
-          const current = await fixture.provider.getSession(handle.sessionId);
-          if (current === null || current.status === 'closed' || current.status === 'failed') {
-            reclaimed = true;
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-        expect(reclaimed, 'session should be reclaimed after maxDurationSec').toBe(true);
+        // Issue #30: maxDurationSec/idleTimeoutSec are no longer in-run kill timers; the
+        // container lives until the job ends/aborts (explicit release). Wait past both windows
+        // and assert the session is still alive and reusable.
+        const waitMs = Math.min(reclaimTimeoutMs, 1_500);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        const current = await fixture.provider.getSession(handle.sessionId);
+        expect(current, 'session must not be auto-reclaimed by maxDurationSec/idleTimeoutSec').not.toBeNull();
+        expect(current?.status).not.toBe('closed');
+        expect(current?.status).not.toBe('failed');
+        await expect(fixture.provider.releaseSession(handle.sessionId, 'test-done')).resolves.toBeUndefined();
       } finally {
         await cleanup?.();
       }

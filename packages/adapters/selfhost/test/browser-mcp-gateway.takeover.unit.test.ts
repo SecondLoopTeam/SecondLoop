@@ -9,11 +9,12 @@ import type {
 import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
 
 /**
- * Operator takeover at the gateway boundary (Issue #23 WP4).
+ * Operator takeover at the gateway boundary (Issue #23 WP4; Issue #30 removed the 30-minute
+ * idle auto-stop).
  *
- * Two of the four locks live here: the gateway-side half of the double gate (a browser tool
- * boundary parks on `operator_takeover`) and the 30-minute zero-input auto-stop (裁定 4). The
- * harness-side `pause` and the login persistence live in the server routes.
+ * The gateway-side half of the double gate: a browser tool boundary parks on
+ * `operator_takeover` until an operator hand-back/stop or job release. The harness-side
+ * `pause` and the login persistence live in the server routes.
  */
 
 const SECRET = 'gateway-takeover-test-secret';
@@ -130,40 +131,7 @@ async function toolText(response: Response): Promise<{ text: string; isError: bo
   return { text, isError: body.result?.isError === true };
 }
 
-/** A fake node clock so the 30-minute idle window is deterministic. */
-function makeClock() {
-  let now = 1_000_000;
-  let seq = 0;
-  const timers = new Map<number, { due: number; fn: () => void; cleared: boolean }>();
-  return {
-    now: () => now,
-    setTimer: (fn: () => void, ms: number) => {
-      seq += 1;
-      const id = seq;
-      timers.set(id, { due: now + ms, fn, cleared: false });
-      return { id, unref() {} } as unknown as ReturnType<typeof setTimeout>;
-    },
-    clearTimer: (timer: ReturnType<typeof setTimeout>) => {
-      const id = (timer as unknown as { id: number }).id;
-      const entry = timers.get(id);
-      if (entry !== undefined) entry.cleared = true;
-    },
-    async advance(ms: number) {
-      now += ms;
-      for (const [id, entry] of [...timers.entries()]) {
-        if (!entry.cleared && entry.due <= now) {
-          entry.cleared = true;
-          entry.fn();
-          await flush();
-          void id;
-        }
-      }
-    },
-    pending: () => [...timers.values()].filter((entry) => !entry.cleared).length,
-  };
-}
-
-/** Drain microtasks and pending immediates so an async park/idle chain settles. */
+/** Drain microtasks and pending immediates so an async park chain settles. */
 async function flush(): Promise<void> {
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
   await new Promise((resolve) => setImmediate(resolve));
@@ -203,15 +171,10 @@ describe('browser MCP gateway — operator takeover (WP4)', () => {
 
   it('parks the next browser tool on an operator_takeover wait and resumes with a re-snapshot notice', async () => {
     const calls = newCalls();
-    const clock = makeClock();
     const checkpoints: OperatorTakeoverCheckpoint[] = [];
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(calls),
       signingSecret: SECRET,
-      operatorTakeoverIdleMs: 30 * 60 * 1000,
-      now: clock.now,
-      setTimer: clock.setTimer,
-      clearTimer: clock.clearTimer,
       onOperatorTakeoverWaiting: (checkpoint) => {
         checkpoints.push(checkpoint);
       },
@@ -267,42 +230,26 @@ describe('browser MCP gateway — operator takeover (WP4)', () => {
     expect(isError).toBe(false);
   });
 
-  it('auto-stops and releases after the idle window elapses with no input', async () => {
+  it('keeps a parked takeover waiting indefinitely until an operator decision (no 30-minute auto-stop)', async () => {
     const calls = newCalls();
-    const clock = makeClock();
-    const idleStops: Array<{ browserSessionId: string; message: string }> = [];
-    const gateway = createBrowserMcpGateway({
-      provider: fakeProvider(calls),
-      signingSecret: SECRET,
-      operatorTakeoverIdleMs: 30 * 60 * 1000,
-      now: clock.now,
-      setTimer: clock.setTimer,
-      clearTimer: clock.clearTimer,
-      onOperatorIdleStop: (info) => {
-        idleStops.push(info);
-      },
-    });
+    const gateway = createBrowserMcpGateway({ provider: fakeProvider(calls), signingSecret: SECRET });
     const token = issueToken(gateway);
     await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/account' });
     const sessionId = gateway.listSessions()[0]?.sessionId ?? '';
     gateway.requestOperatorTakeover(sessionId);
-
-    const parked = callTool(gateway, token, 'browser_click', { ref: 'e1' });
+    let settled = false;
+    const parked = callTool(gateway, token, 'browser_click', { ref: 'e1' }).then((response) => {
+      settled = true;
+      return response;
+    });
     await flush();
-
-    // Just short of the window: nothing happens.
-    await clock.advance(30 * 60 * 1000 - 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(settled).toBe(false);
     expect(calls.released).toHaveLength(0);
-
-    // Cross the window: the container is released and the idle-stop recorded.
-    await clock.advance(1);
+    expect(gateway.resolveInterruption(sessionId, 'operator_takeover', 'resumed')).toBe(true);
     const { text } = await toolText(await parked);
-    expect(text).toContain('operator_takeover_stopped');
-    expect(calls.released).toEqual([
-      { sessionId: 'sess-takeover', reason: 'operator_takeover_idle_timeout' },
-    ]);
-    expect(idleStops).toHaveLength(1);
-    expect(idleStops[0]?.message).toContain('人工接管 30 分钟无操作');
+    expect(text).toContain('operator_takeover_resumed');
+    expect(calls.released).toHaveLength(0);
   });
 
   it('graces an expired browser MCP token by accumulated human-pause time (P0-3)', async () => {
@@ -335,35 +282,5 @@ describe('browser MCP gateway — operator takeover (WP4)', () => {
     expect(accepted.status).toBe(200);
   });
 
-  it('resets the idle window on user input so a driven takeover is not reaped', async () => {
-    const calls = newCalls();
-    const clock = makeClock();
-    const gateway = createBrowserMcpGateway({
-      provider: fakeProvider(calls),
-      signingSecret: SECRET,
-      operatorTakeoverIdleMs: 30 * 60 * 1000,
-      now: clock.now,
-      setTimer: clock.setTimer,
-      clearTimer: clock.clearTimer,
-    });
-    const token = issueToken(gateway);
-    await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/account' });
-    const sessionId = gateway.listSessions()[0]?.sessionId ?? '';
-    gateway.requestOperatorTakeover(sessionId);
-    const parked = callTool(gateway, token, 'browser_click', { ref: 'e1' });
-    await flush();
 
-    // Drive the idle window right to its edge, then a live input arrives and re-arms it.
-    await clock.advance(30 * 60 * 1000 - 1);
-    gateway.recordUserInput(sessionId);
-    expect(calls.released).toHaveLength(0);
-
-    // A further full window must pass before the re-armed timer stops it.
-    await clock.advance(30 * 60 * 1000 - 1);
-    expect(calls.released).toHaveLength(0);
-    await clock.advance(1);
-    const { text } = await toolText(await parked);
-    expect(text).toContain('operator_takeover_stopped');
-    expect(calls.userActivity).toBe(1);
-  });
 });

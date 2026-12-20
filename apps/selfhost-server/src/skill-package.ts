@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { MediaKind, PortSpec, StepNode } from '@secondloop/core';
+import { LEGACY_BROWSER_CONFIG_KEYS } from '@secondloop/core';
 
 /**
  * Writing a public skill package from a draft-private edit.
@@ -177,13 +178,17 @@ function renderPorts(label: 'inputs' | 'outputs', ports: readonly PortSpec[]): s
  * overrides declares none rather than inventing a form the operator never filled in.
  */
 function configSchemaOf(node: StepNode): FrontmatterInput['configSchema'] {
-  return Object.entries(node.config).map(([key, value]) => ({
-    key,
-    label: key,
-    type: inferFieldKind(value),
-    required: false,
-    default: value,
-  }));
+  // Never resurrect the pre-Issue-#30 browser keys as a published skill's declared schema.
+  const legacy = new Set<string>(LEGACY_BROWSER_CONFIG_KEYS);
+  return Object.entries(node.config)
+    .filter(([key]) => !legacy.has(key))
+    .map(([key, value]) => ({
+      key,
+      label: key,
+      type: inferFieldKind(value),
+      required: false,
+      default: value,
+    }));
 }
 
 function inferFieldKind(value: unknown): string {

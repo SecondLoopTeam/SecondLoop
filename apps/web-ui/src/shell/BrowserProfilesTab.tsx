@@ -247,9 +247,10 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       }
       ownedSessionRef.current = opened.sessionId;
       setSession(opened);
-      // The backend's `expiresAt` on a login session is the human login-window deadline (not
-      // the 60s Live View ticket), so it is what the countdown shows.
-      setDeadlineAt(opened.expiresAt);
+      // A settings-page login session no longer carries a wait deadline (Issue #30 removed
+      // the human-login timeout), so `expiresAt` is absent and the modal shows a steady wait.
+      // A legacy backend that still returns it supplies the countdown.
+      setDeadlineAt(opened.expiresAt ?? null);
     } catch (error) {
       setLoginError(describeBrowserError(error));
     } finally {
@@ -655,7 +656,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
         </div>
       </section>
 
-      {login === null ? null : session === null || deadlineAt === null ? (
+      {login === null ? null : session === null ? (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg">
           <div className="rounded-xl border border-border bg-surface p-space-lg text-center modal-shadow">
             <p className="font-body-md text-body-md text-text-primary">正在拉起登录窗口…</p>
@@ -677,7 +678,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           accountLabel={login.displayName}
           guidance="在此窗口内完成该站点的登录（账号密码 / 第三方授权 / 二次验证 / 人机验证），完成后点击「保存登录态」。"
           embedUrl={session.embedUrl}
-          deadlineAt={deadlineAt}
+          deadlineAt={deadlineAt ?? undefined}
           mode="prelogin"
           busy={loginBusy}
           error={loginError}

@@ -89,7 +89,9 @@ function session(over: { sessionId?: string; embedUrl?: string; expiresAt?: stri
   return {
     sessionId: over.sessionId ?? 'sess-1',
     embedUrl: over.embedUrl ?? '/api/browser/sessions/sess-1/live-view?ticket=t1',
-    expiresAt: over.expiresAt ?? new Date(Date.now() + 300_000).toISOString(),
+    // A settings-page login session omits `expiresAt` (Issue #30 removed the human-login
+    // timeout); only a legacy backend supplies it, and tests opt in explicitly.
+    ...(over.expiresAt === undefined ? {} : { expiresAt: over.expiresAt }),
   };
 }
 
@@ -174,8 +176,29 @@ describe('pre-login Live View (prelogin mode)', () => {
     expect(labels).toContain('保存登录态');
   });
 
-  it('counts down the session window, not the refreshed Live View ticket', async () => {
+  it('enters the modal without expiresAt and never sticks on the preparing overlay', async () => {
+    // The real backend returns only { sessionId, embedUrl } for a settings-page login session.
     apiMocks.startBrowserLoginSession.mockResolvedValue(session());
+    const { container } = await mount();
+
+    await act(async () => {
+      buttonByText(container, '重新登录').click();
+    });
+    await flush();
+
+    // No forever-loading overlay: the modal is rendered and the iframe is live.
+    expect(container.textContent).not.toContain('正在拉起登录窗口…');
+    expect(container.querySelector('iframe')).not.toBeNull();
+    // No deadline means a steady wait: no countdown and no timeout overlay.
+    expect(countdownSeconds(container)).toBeNull();
+    expect(container.textContent).not.toContain('等待已超时');
+    expect(container.textContent).toContain('等待登录中');
+  });
+
+  it('keeps a legacy expiresAt countdown across a ticket refresh', async () => {
+    apiMocks.startBrowserLoginSession.mockResolvedValue(
+      session({ expiresAt: new Date(Date.now() + 300_000).toISOString() }),
+    );
     // The ticket re-issue reports the short 60s handshake expiry; it must not shorten the
     // visible login countdown.
     apiMocks.issueBrowserLiveViewTicket.mockResolvedValue(

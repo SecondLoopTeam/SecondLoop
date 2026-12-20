@@ -36,7 +36,7 @@ function fixtureGraph(): GraphIR {
     inputs: [port('in', 'markdown')],
     outputs: [port('out', 'image')],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
   };
   const cover: GraphNode = {
     id: COVER_ID,
@@ -83,7 +83,6 @@ const ALL_CODES: GraphIssueCode[] = [
   'duplicate_port_slot',
   'invalid_port_slot',
   'loop_edge_without_iteration_ceiling',
-  'loop_iteration_ceiling_exceeded',
   'unbounded_cycle',
   'invalid_budget',
   'light_step_without_spec',
@@ -100,7 +99,6 @@ function issueFor(code: GraphIssueCode): GraphIssue {
     'unknown_slot',
     'direction_mismatch',
     'loop_edge_without_iteration_ceiling',
-    'loop_iteration_ceiling_exceeded',
   ];
   const nodeCodes: GraphIssueCode[] = [
     'duplicate_node_id',

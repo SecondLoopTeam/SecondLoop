@@ -20,12 +20,12 @@ import {
   createBrowserMcpGateway,
   storageUriFor,
   type BrowserMcpGateway,
+  type BrowserMcpGatewayOptions,
   type LocalStorage,
   type SandboxProxyTokenClaims,
   type SelfhostBrowserProfileStore,
   type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
-  type SelfhostLlmGateway,
   type SelfhostSandbox,
 } from '@secondloop/adapters-selfhost';
 import {
@@ -48,12 +48,12 @@ import type {
   StallReport,
 } from '@secondloop/core';
 import { registrableDomain } from '@secondloop/core';
-import { eq } from 'drizzle-orm';
-import { artifacts, runs } from '@secondloop/db/schema';
+import { and, eq } from 'drizzle-orm';
+import { activeJobs, artifacts, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
 import { listSkills } from './skills.js';
 import { writeSkillPackageFromNode } from './skill-package.js';
-import { StepControlHub, openBudgetSoftLimitStall, type StepLocation } from './step-control.js';
+import { StepControlHub, type StepLocation } from './step-control.js';
 import type { AgentEventRateLimits } from './routes.js';
 
 /**
@@ -87,8 +87,7 @@ export interface Dependencies {
    * that never touch it stay valid.
    */
   stepControl?: StepControlHub;
-  /** The in-process usage reader is optional on the port so hand-built test doubles stay valid. */
-  llmGateway: LlmGatewayPort & Partial<Pick<SelfhostLlmGateway, 'getStepUsage'>>;
+  llmGateway: LlmGatewayPort;
   /**
    * The one credential resolver (Issue #25 Cap1).
    *
@@ -108,8 +107,8 @@ export interface Dependencies {
   inngest: ReturnType<typeof createInngestClient>;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
-  /** Verify the job token a sandbox presents; null on any defect. */
-  verifyProxyToken: (token: string) => SandboxProxyTokenClaims | null;
+  /** Verify the job token a sandbox presents; null on any defect or revoked job. */
+  verifyProxyToken: (token: string) => Promise<SandboxProxyTokenClaims | null>;
   /**
    * Rate/volume caps for the container's agent-event ingest endpoint (Issue #23 WP5).
    *
@@ -385,15 +384,26 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     },
   });
 
-  // Attended operator takeover is exempt from the short unattended timeout, but a
-  // takeover left unattended (no keyboard/mouse input) auto-stops after this window (裁定 4).
-  const operatorTakeoverIdleMs = (() => {
-    const parsed = Number.parseInt(process.env.SECONDLOOP_OPERATOR_TAKEOVER_IDLE_MS ?? '', 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 30 * 60 * 1000;
-  })();
   // Job tokens are extended by the seconds a job spent paused for a human, so a long login
   // or operator takeover cannot make the token expire under the resumed step (Issue #23 P0-3).
   let pausedMsByRun: (runId: string, nodeId: string, attempt: number) => number = () => 0;
+  // Issue #30 token renewal (rework P1-4): the active-job row in the database is the
+  // authoritative check on every gateway request, even inside the initial TTL window. An
+  // active job keeps its token valid past `proxyTokenTtlSec`; a finished, failed or aborted
+  // job (row cleared) loses it immediately. Only the unit-test fallback relies on TTL.
+  const isJobActive = async (claims: {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+  }): Promise<boolean> => {
+    const rows = await db
+      .select({ attempt: activeJobs.attempt })
+      .from(activeJobs)
+      .where(and(eq(activeJobs.runId, claims.runId), eq(activeJobs.nodeId, claims.nodeId)))
+      .limit(1);
+    const row = rows[0];
+    return row !== undefined && row.attempt === claims.attempt;
+  };
   // The step-control hub and browser gateway reference each other; these closures are only
   // invoked at request/tool time, after wiring completes.
   let stepControlRef: StepControlHub | undefined;
@@ -440,47 +450,12 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       };
     },
     signingSecret: config.signingSecret,
-    // Long enough to outlive one sandbox job; the sandbox is torn down at that point
-    // anyway, so a shorter TTL would only fail a job that is still legitimately working.
+    // Fallback ceiling only used when no active-job authority is wired in unit tests; in
+    // production `isJobActive` decides every request (Issue #30).
     proxyTokenTtlSec: config.proxyTokenTtlSec,
     // Grace the token expiry by the job's accumulated human-pause time.
     pausedGraceMs: resolvePausedGraceMs,
-    // The 1.5M cumulative-token soft limit (Issue #23 P1-1). Publish the signal and open
-    // the 2A stalled checkpoint so the operator is asked whether to continue / take over /
-    // stop; the harness pauses at its next tool boundary. The 2.25M hard stop stays in the
-    // gateway itself.
-    onBudgetSoftLimit: (event) => {
-      void eventBus
-        .publish(event.runId, {
-          runId: event.runId,
-          nodeId: event.nodeId,
-          attempt: event.attempt,
-          seq: 0,
-          ts: Date.now(),
-          kind: 'budget_soft_exceeded',
-          payload: { ...event },
-        })
-        .catch((error: unknown) => {
-          // Observability must never break the model call it observes.
-          console.error(
-            '[sandbox] failed to publish budget_soft_exceeded',
-            error instanceof Error ? error.message : String(error),
-          );
-        });
-      const hub = stepControlRef;
-      if (hub !== undefined) {
-        void openBudgetSoftLimitStall(
-          hub,
-          { runId: event.runId, nodeId: event.nodeId, attempt: event.attempt },
-          { tokens: event.tokens, softLimit: event.softLimit, hardLimit: event.hardLimit },
-        ).catch((error: unknown) => {
-          console.error(
-            '[sandbox] failed to open budget soft pause',
-            error instanceof Error ? error.message : String(error),
-          );
-        });
-      }
-    },
+    isJobActive,
   });
 
   const sandbox = createSelfhostSandbox({
@@ -490,9 +465,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     limits: config.sandboxLimits,
     ...(config.sandboxNetwork === '' ? {} : { network: config.sandboxNetwork }),
     publicBaseUrl: config.publicBaseUrl,
-    // Keep the container's MCP client timeout above the longest attended takeover + margin
-    // instead of the old 6-minute default, which cut a 30-minute takeover off mid-wait.
-    browserMcpTimeoutMs: Math.max(2_400_000, operatorTakeoverIdleMs + 600_000),
+    // Keep the container's MCP client timeout above a long attended takeover instead of the
+    // old 6-minute default (there is no server-side auto-stop timer any more; Issue #30).
+    browserMcpTimeoutMs: 2_400_000,
     // Left empty on purpose: the sandbox names no model, so the proxy resolves the agent
     // role at call time. Pinning `config.llm.defaultModel` here is what made a model saved
     // in the settings dialog invisible to every agentic step until the process restarted.
@@ -503,54 +478,6 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       storage.getDownloadUrl(artifact.storageUri.slice('sl://local/'.length)),
   });
   pausedMsByRun = (runId, nodeId, attempt) => sandbox.pausedMsByRun(runId, nodeId, attempt);
-  const handleOperatorIdleStop = async (info: {
-    runId: string;
-    nodeId: string;
-    attempt: number;
-    browserSessionId: string;
-    message: string;
-  }): Promise<void> => {
-    const location: StepLocation = {
-      runId: info.runId,
-      nodeId: info.nodeId,
-      attempt: info.attempt,
-    };
-    // Whichever gate opened the takeover (gateway-owned timer or hub-owned timer), clear
-    // the hub record and any pending pause before releasing resources.
-    await stepControlRef?.finishOperatorTakeover(location).catch(() => undefined);
-    const jobId = await repository.getActiveJobId(info.runId, info.nodeId).catch(() => null);
-    if (jobId !== null) await sandbox.abortJob(jobId).catch(() => undefined);
-    // The takeover is over and the job is being stopped, so its active marker must not
-    // survive to point a later abort at a container that is gone.
-    await repository.clearActiveJob?.(info.runId, info.nodeId).catch(() => undefined);
-    // A gateway-owned idle timeout already released the session before calling back; a
-    // harness-first (hub-owned) timeout reaches here with the container still alive, so
-    // release it explicitly or the browser concurrency slot leaks.
-    await browserGatewayRef
-      ?.releaseJobSession(
-        config.workspaceId,
-        info.runId,
-        info.nodeId,
-        info.attempt,
-        'operator_takeover_idle_timeout',
-      )
-      .catch(() => undefined);
-    sandbox.resumeJobClockByRun(info.runId, info.nodeId, info.attempt);
-    try {
-      await eventBus.publish(info.runId, {
-        runId: info.runId,
-        nodeId: info.nodeId,
-        attempt: info.attempt,
-        seq: 0,
-        ts: Date.now(),
-        kind: 'node_aborted',
-        payload: { reason: 'operator_takeover_idle_timeout', message: info.message },
-      });
-    } catch (error) {
-      console.error('[browser] failed to publish operator_takeover node_aborted', error);
-    }
-  };
-
   // --- Browser Use: encrypted login-state store, session runtime and the zero-key gateway ---
   const ttlDaysRaw = Number(process.env.SECONDLOOP_BROWSER_PROFILE_TTL_DAYS);
   const browserProfileTtlDays =
@@ -623,17 +550,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     .resolve('agent')
     .then((agent) => agent?.supportsVision ?? 'unknown')
     .catch(() => 'unknown' as const);
-  const browserGateway = createBrowserMcpGateway({
+  // `isJobActive` is the cross-package renewal option (Issue #30) declared by the gateway.
+  const browserGatewayOptions: BrowserMcpGatewayOptions = {
     provider: browserProvider,
     signingSecret: config.signingSecret,
     supportsVision: bootSupportsVision,
     profileStore: browserProfileStore,
-    // Keep the gateway's wait window in step with the value the canvas is told about, so the
-    // drawer's countdown reaches zero exactly when the container is released.
-    humanLoginWaitMs: config.browserHumanLoginWaitSec * 1000,
     // Grace the browser MCP token expiry by the job's accumulated human-pause time, so a
     // long takeover does not turn the first post-resume tool call into a 401 storm.
     pausedGraceMs: (claims) => pausedMsByRun(claims.runId, claims.nodeId, claims.attempt),
+    // Issue #30 token renewal: an expired token is accepted while its job is active.
+    isJobActive,
     // Host NIC addresses for the same hard-block rule on the gateway side (when it
     // classifies navigation targets itself).
     ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
@@ -740,12 +667,6 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           }
         }
 
-        // The wait window and its deadline. A suspended re-publish happens *after* the window
-        // elapsed, so its deadline is not meaningful; only the initial (path A) publish
-        // carries a live countdown.
-        const waitTimeoutSec = config.browserHumanLoginWaitSec;
-        const deadlineAt = new Date(Date.now() + waitTimeoutSec * 1000).toISOString();
-
         // The interpreter owns its own in-run seq counter and is suspended inside the sandbox
         // wait while this fires, so publish at max+1 the same way the abort routes do; the
         // resumed run-function replay reads a fresh max before it emits again.
@@ -770,9 +691,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
             ...(siteDomain === undefined ? {} : { siteDomain }),
             ...(stepLabel === undefined ? {} : { stepLabel }),
             ...kindFields,
-            ...(checkpoint.suspended === true
-              ? { suspended: true }
-              : { waitTimeoutSec, deadlineAt }),
+            ...(checkpoint.suspended === true ? { suspended: true } : {}),
           },
         });
       } catch (error) {
@@ -835,8 +754,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     },
     // Operator takeover (Issue #23 WP4): the gateway-side gate reached a browser tool
     // boundary. The hub is the single publisher/deduper for the takeover checkpoint (a
-    // harness-first freeze already reported through `/internal/control/paused`). The gateway
-    // owns its own zero-input idle timer, so the hub does not arm a second one.
+    // harness-first freeze already reported through `/internal/control/paused`).
     onOperatorTakeoverWaiting: async (checkpoint) => {
       try {
         await stepControlRef?.beginOperatorTakeover(
@@ -862,27 +780,15 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         console.error('[browser] failed to publish operator_takeover checkpoint', error);
       }
     },
-    // 裁定 4: a takeover left unattended for the idle window stops the step and releases
-    // resources. The gateway already released the browser container; stop the job and record it.
-    onOperatorIdleStop: handleOperatorIdleStop,
-    operatorTakeoverIdleMs,
-  });
+  };
+  const browserGateway = createBrowserMcpGateway(browserGatewayOptions);
   browserGatewayRef = browserGateway;
 
   // --- Step-internal control hub (Issue #23 WP2) ---
   // Publishes the `stalled` checkpoint lifecycle and drives pause/resume/stop of the live
   // job. Kept in memory for the same reason steering is: a command aimed at a container that
   // no longer exists has nobody to reach.
-  const stallTimeoutMs = (() => {
-    const parsed = Number.parseInt(process.env.SECONDLOOP_STALL_UNATTENDED_TIMEOUT_MS ?? '', 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 600_000;
-  })();
   stepControlRef = new StepControlHub({
-    unattendedTimeoutMs: stallTimeoutMs,
-    operatorIdleTimeoutMs: operatorTakeoverIdleMs,
-    now: () => Date.now(),
-    setTimer: (fn, ms) => setTimeout(fn, ms),
-    clearTimer: (timer) => clearTimeout(timer),
     pauseClock: (location) => {
       sandbox.pauseJobClockByRun(location.runId, location.nodeId, location.attempt);
     },
@@ -905,7 +811,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           reason: params.stallReason,
           stallReason: params.stallReason,
           recentActions: params.recentActions,
-          deadlineAtMs: params.deadlineAtMs,
+          ...(params.deadlineAtMs === undefined ? {} : { deadlineAtMs: params.deadlineAtMs }),
           ...(params.currentUrl === undefined ? {} : { currentUrl: params.currentUrl }),
           ...(params.browserSessionId === undefined
             ? {}
@@ -953,15 +859,6 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     listBrowserSessions: () => browserGateway.listSessions(),
     setBrowserSessionStatus: async (sessionId, status) => {
       await browserProvider.setSessionStatus(sessionId, status).catch(() => undefined);
-    },
-    onOperatorIdleStop: async ({ location, browserSessionId, message }) => {
-      await handleOperatorIdleStop({
-        runId: location.runId,
-        nodeId: location.nodeId,
-        attempt: location.attempt,
-        browserSessionId: browserSessionId ?? '',
-        message,
-      });
     },
   });
   const stepControl = stepControlRef;

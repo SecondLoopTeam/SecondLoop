@@ -428,22 +428,46 @@ describe('vision gating & controlled coordinate click (gateway)', () => {
 
   it('feeds describePoint into the same sensitive-action checkpoint for coordinate clicks', async () => {
     const calls: GatewayCalls = { screenshotOptions: [], clickAt: [], describePoint: [] };
-    const checkpoints: Array<{ checkpointKind: string; action?: string }> = [];
+    const checkpoints: Array<{
+      checkpointKind: string;
+      action?: string;
+      browserSessionId?: string;
+      checkpointId?: string;
+    }> = [];
     const gateway = createBrowserMcpGateway({
       provider: gatewayProvider(calls, '立即支付'),
       signingSecret: 'secret',
-      humanLoginWaitMs: 10,
       onCheckpointWaiting: async (checkpoint) => {
-        checkpoints.push(checkpoint as unknown as { checkpointKind: string; action?: string });
+        checkpoints.push(
+          checkpoint as unknown as {
+            checkpointKind: string;
+            action?: string;
+            browserSessionId?: string;
+            checkpointId?: string;
+          },
+        );
       },
     });
     const token = gatewayToken(gateway, 'true');
-    const response = await gatewayCall(gateway, token, 'browser_click_at', { x: 0.5, y: 0.5 });
+    const pending = gatewayCall(gateway, token, 'browser_click_at', { x: 0.5, y: 0.5 });
+    const deadline = Date.now() + 2_000;
+    while (checkpoints.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const checkpoint = checkpoints.find((c) => c.checkpointKind === 'sensitive_action');
+    expect(checkpoint).toBeTruthy();
+    expect(checkpoint?.action).toContain('支付');
+    expect(
+      gateway.resolveInterruption(
+        checkpoint?.browserSessionId ?? '',
+        checkpoint?.checkpointId,
+        'cancel',
+      ),
+    ).toBe(true);
+    const response = await pending;
     const body = (await response.json()) as {
       result: { isError?: boolean; content: Array<{ text: string }> };
     };
-    expect(checkpoints.some((c) => c.checkpointKind === 'sensitive_action')).toBe(true);
-    expect(checkpoints.find((c) => c.checkpointKind === 'sensitive_action')?.action).toContain('支付');
     expect(calls.clickAt).toHaveLength(0);
     expect(body.result.isError ?? false).toBe(false);
   });

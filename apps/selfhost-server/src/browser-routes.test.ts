@@ -42,7 +42,7 @@ function graphWith(options: { nodeType: 'step' | 'artifact'; nodeId: string }): 
             config: {},
             inputs: [],
             outputs: [],
-            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+            budget: { maxTokens: 8192 },
           }
         : {
             id: options.nodeId,
@@ -72,7 +72,7 @@ function graphWithProducedArtifact(): GraphIR {
         config: {},
         inputs: [],
         outputs: [],
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       {
         id: 'art-1',
@@ -799,23 +799,25 @@ describe('POST /checkpoints/:runId/:nodeId/abort — atomic gate and stale-seq g
   });
 });
 
-describe('POST /profiles/:key/login-session countdown semantics (P1-3 / m-2)', () => {
-  it('returns the container idle-reclaim window as expiresAt, not the 60s ticket expiry', async () => {
-    // The settings page shows a countdown for "how long can I still complete this login".
-    // It must match when the container is actually reclaimed: the idle timeout (600s), not
-    // the 60s ticket nor the larger 900s hard cap.
+describe('POST /profiles/:key/login-session has no fake deadline (Issue #30 rework P1-1)', () => {
+  it('does not hard-cap the settings login session or return a 600s countdown expiresAt', async () => {
+    // The old 900s max-duration / 600s idle timeout made the UI show a countdown that
+    // eventually blocked a human login the backend had already stopped reclaiming.
     const state = harness({});
     const routes = createBrowserRoutes(state.deps);
     const response = await routes.api.request(
       new Request('http://127.0.0.1/profiles/github/login-session', { method: 'POST', body: '{}' }),
     );
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { sessionId: string; embedUrl: string; expiresAt: string };
+    const body = (await response.json()) as Record<string, unknown>;
     expect(body.sessionId).toBe('sess-new');
-    const remainingMs = new Date(body.expiresAt).getTime() - Date.now();
-    // ~600s, matching `idleTimeoutSec`; comfortably above the 60s ticket and below 900s.
-    expect(remainingMs).toBeGreaterThan(9.5 * 60 * 1000);
-    expect(remainingMs).toBeLessThanOrEqual(10.5 * 60 * 1000);
+    expect(body.expiresAt).toBeUndefined();
+    expect('expiresAt' in body).toBe(false);
+    // Provider still receives a horizon, but it is the provider-neutral no-cap value rather
+    // than the old 900s / 600s hard stop.
+    expect(state.createdSessions).toHaveLength(1);
+    expect(state.createdSessions[0]?.maxDurationSec).toBeGreaterThanOrEqual(31_536_000);
+    expect(state.createdSessions[0]?.idleTimeoutSec).toBeGreaterThanOrEqual(31_536_000);
   });
 });
 

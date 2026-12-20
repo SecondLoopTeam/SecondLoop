@@ -27,7 +27,7 @@ function graph(): GraphIR {
         inputs: [{ slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
         outputs: [{ slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } }],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       { id: 'a-note', nodeType: 'artifact', label: 'Note', dataType: { media: 'json', cardinality: 'single' } },
     ],

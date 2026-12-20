@@ -50,7 +50,7 @@ function graph(): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
       { id: 'art-1', nodeType: 'artifact', label: '首图文案', dataType: { media: 'markdown', cardinality: 'single' } },
       {
@@ -63,7 +63,7 @@ function graph(): GraphIR {
         inputs: [],
         outputs: [],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     ],
     edges: [
@@ -462,28 +462,6 @@ describe('pure Chinese execution log (P1-5)', () => {
     expect(timeline[0]?.title).toBe('人工处理已完成');
     expect(timeline[0]?.tone).toBe('success');
     expect(JSON.stringify(timeline)).not.toContain('local_network_access');
-  });
-});
-
-describe('buildTraceTimeline — budget soft limit (Issue #23 P1-1)', () => {
-  it('renders budget_soft_exceeded as a Chinese timeline entry naming the limit', () => {
-    const timeline = buildTraceTimeline([
-      event(1, 'budget_soft_exceeded', {
-        runId: 'run-1',
-        nodeId: 'art-1',
-        attempt: 1,
-        tokens: 1_500_000,
-        softLimit: 1_500_000,
-        hardLimit: 2_250_000,
-      }),
-    ]);
-    expect(timeline[0]?.title).toBe('累计用量已达保护软上限');
-    expect(timeline[0]?.detail).toContain('1,500,000');
-    expect(timeline[0]?.detail).toContain('已暂停');
-    expect(timeline[0]?.tone).toBe('wait');
-    const joined = JSON.stringify(timeline);
-    expect(joined).not.toContain('budget_soft_exceeded');
-    expect(joined).not.toContain('softLimit');
   });
 });
 

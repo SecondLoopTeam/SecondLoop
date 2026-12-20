@@ -58,6 +58,7 @@ import {
   validateTypes,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
 import { listSkills } from './skills.js';
 import {
   DraftMissing,
@@ -564,9 +565,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
 
     // A run whose trigger never reached the executor stays `queued` forever: nothing in the
-    // run itself is running, so no node-level timeout ever fires. Close those out with the
-    // same per-node timeout, so "排队中" cannot be a terminal state.
-    const stalledBefore = new Date(Date.now() - deps.config.nodeTimeoutSec * 1000);
+    // run itself is running. Close those out with an independent constant so "排队中" cannot
+    // be a terminal state (Issue #30 removed the step wall-clock it used to borrow).
+    const stalledBefore = new Date(Date.now() - STALLED_QUEUED_RUN_TIMEOUT_SEC * 1000);
     const stalled = await deps.db
       .select({ id: runs.id })
       .from(runs)
@@ -1310,7 +1311,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   api.get('/internal/control', async (c) => {
     const authorization = c.req.header('authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-    const claims = deps.verifyProxyToken(token);
+    const claims = await deps.verifyProxyToken(token);
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
 
     const instructions = deps.drainSteering(claims.runId, claims.nodeId);
@@ -1326,13 +1327,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
    * A running step reports a suspected stall (Issue #23 WP2).
    *
    * The run location is taken from the job token, never the body: the container is not
-   * trusted to name its own run. The hub pauses the step clock, publishes a `checkpoint_waiting`
-   * (kind `stalled`) with a `deadlineAtMs`, and starts the 10-minute unattended timer.
+   * trusted to name its own run. The hub pauses the step clock and publishes a
+   * `checkpoint_waiting` (kind `stalled`); it waits indefinitely for the operator (Issue #30).
    */
   api.post('/internal/stall', async (c) => {
     const authorization = c.req.header('authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-    const claims = deps.verifyProxyToken(token);
+    const claims = await deps.verifyProxyToken(token);
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
     if (deps.stepControl === undefined) return c.json({ error: 'stall detection unavailable' }, 503);
 
@@ -1362,14 +1363,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
    *
    * When the container drains a `pause` command at its own tool boundary before the browser
    * gateway reaches a browser tool boundary, it POSTs here so the control plane can still
-   * open the `operator_takeover` checkpoint, pause the sandbox clock, mark the browser session
-   * `awaiting_human_login` and arm the 30-minute zero-input timer. The reply tells the harness
-   * which wait mode it is in (`operator_takeover` has no 10-minute local kill).
+   * open the `operator_takeover` checkpoint, pause the sandbox clock and mark the browser
+   * session `awaiting_human_login`. The reply tells the harness which wait mode it is in.
    */
   api.post('/internal/control/paused', async (c) => {
     const authorization = c.req.header('authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-    const claims = deps.verifyProxyToken(token);
+    const claims = await deps.verifyProxyToken(token);
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
     if (deps.stepControl === undefined) {
       return c.json({ error: 'stall detection unavailable' }, 503);
@@ -1402,7 +1402,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   api.post('/internal/agent-event', async (c) => {
     const authorization = c.req.header('authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-    const claims = deps.verifyProxyToken(token);
+    const claims = await deps.verifyProxyToken(token);
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
 
     const body = (await c.req.json().catch(() => null)) as { events?: unknown } | null;
@@ -2140,50 +2140,27 @@ function inFlightNodesFromEvents(
  * The best server-side usage figure available at abort time.
  *
  * The container cannot be asked after it is killed, so this reads what the control plane
- * already knows: the exact in-process counters the LLM gateway maintained for this step
- * attempt (Issue #25 P1 #1) first, then a usage report an earlier terminal event carried,
- * and — failing that — the last cumulative token total published for this step. `durationMs`
- * (already net of paused-for-human time) is always passed through when known so the card
- * still shows real elapsed time. Undefined only when there is nothing at all to say.
+ * already knows: the usage report an earlier terminal event carried (Issue #30 removed the
+ * in-process gateway counters and the dead `budget_soft_exceeded` cumulative total).
+ * `durationMs` (already net of paused-for-human time) is always passed through when known so
+ * the card still shows real elapsed time. Undefined only when there is nothing to say.
  */
 function usageAtAbort(
-  deps: Dependencies,
+  _deps: Dependencies,
   events: readonly CanvasStreamEvent[],
-  runId: string,
+  _runId: string,
   nodeId: string,
-  attempt: number,
+  _attempt: number,
   producedIds: readonly string[],
   durationMs: number | undefined,
 ): UsageReport | undefined {
   const reported = usageFromEvents(events, nodeId, producedIds);
-  const gatewayUsage = deps.llmGateway?.getStepUsage?.(runId, nodeId, attempt);
-  const cumulative = latestCumulativeTokens(events, nodeId);
-  if (
-    reported === undefined &&
-    gatewayUsage === undefined &&
-    cumulative === undefined &&
-    durationMs === undefined
-  ) {
-    return undefined;
-  }
-  const gatewayHasCounts =
-    gatewayUsage !== undefined &&
-    (gatewayUsage.promptTokens > 0 ||
-      gatewayUsage.completionTokens > 0 ||
-      gatewayUsage.modelCalls > 0);
-  const promptTokens = gatewayHasCounts
-    ? gatewayUsage.promptTokens
-    : (reported?.promptTokens ?? gatewayUsage?.promptTokens ?? cumulative ?? 0);
-  const completionTokens = gatewayHasCounts
-    ? gatewayUsage.completionTokens
-    : (reported?.completionTokens ?? gatewayUsage?.completionTokens ?? 0);
-  const modelCalls = Math.max(gatewayUsage?.modelCalls ?? 0, reported?.modelCalls ?? 0);
-  const sandboxSeconds = reported?.sandboxSeconds ?? 0;
+  if (reported === undefined && durationMs === undefined) return undefined;
   return {
-    promptTokens,
-    completionTokens,
-    sandboxSeconds,
-    modelCalls,
+    promptTokens: reported?.promptTokens ?? 0,
+    completionTokens: reported?.completionTokens ?? 0,
+    sandboxSeconds: reported?.sandboxSeconds ?? 0,
+    modelCalls: reported?.modelCalls ?? 0,
     ...(durationMs === undefined ? {} : { durationMs }),
     ...(reported?.estimatedCostUsdMicros === undefined
       ? {}
@@ -2316,21 +2293,6 @@ async function claimRunAborted(deps: Dependencies, runId: string): Promise<boole
   // Older test doubles return a bare promise from `.where`; treat the write as claimed.
   await (query as unknown as PromiseLike<unknown>);
   return true;
-}
-
-/** The most recent cumulative prompt+completion total the gateway reported for one node. */
-function latestCumulativeTokens(
-  events: readonly CanvasStreamEvent[],
-  nodeId: string,
-): number | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event === undefined || event.nodeId !== nodeId) continue;
-    if (event.kind !== 'budget_soft_exceeded') continue;
-    const tokens = event.payload['tokens'];
-    if (typeof tokens === 'number' && Number.isFinite(tokens)) return tokens;
-  }
-  return undefined;
 }
 
 /**

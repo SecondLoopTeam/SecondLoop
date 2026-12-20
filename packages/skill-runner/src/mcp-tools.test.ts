@@ -188,6 +188,32 @@ describe('toAgentTools', () => {
     ]);
   });
 
+  it('surfaces each server instructions and omits servers without any', () => {
+    const withInstructions: McpServerConnection = {
+      server: 'browser',
+      client: {
+        callTool: async () => ({ content: [] }),
+        close: async () => {},
+        instructions: '  Always snapshot before clicking.  ',
+      } as unknown as McpClient,
+      tools: [{ name: 'browser_goto', inputSchema: {} }] as McpToolDefinition[],
+    };
+    const withoutInstructions = stubConnection('files', [{ name: 'read_file' }], []);
+    const blankInstructions: McpServerConnection = {
+      server: 'empty',
+      client: {
+        callTool: async () => ({ content: [] }),
+        close: async () => {},
+        instructions: '   ',
+      } as unknown as McpClient,
+      tools: [{ name: 'read_file', inputSchema: {} }] as McpToolDefinition[],
+    };
+
+    const bundle = toAgentTools([withInstructions, withoutInstructions, blankInstructions]);
+
+    expect(bundle.instructions).toEqual({ browser: 'Always snapshot before clicking.' });
+  });
+
   it('closes every server transport it was given', async () => {
     const closed: string[] = [];
     const make = (server: string): McpServerConnection => ({

@@ -122,6 +122,61 @@ export interface BrowserLiveViewTicket {
  */
 export type AuthWallKind = 'login_wall' | 'login_modal' | 'captcha' | 'qr' | 'slider';
 
+/**
+ * Where an element's accessible name came from (Issue #30), following the accname order.
+ *
+ * `text` means the name is just the element's own text — an unlabeled icon keeps its raw
+ * text and never pretends to carry a semantic label.
+ */
+export type AccessibleNameSource =
+  | 'aria-labelledby'
+  | 'aria-label'
+  | 'label'
+  | 'alt'
+  | 'title'
+  | 'svg-title'
+  | 'placeholder'
+  | 'testid'
+  | 'value'
+  | 'text';
+
+/**
+ * One metric/label pair extracted from a card (Issue #30).
+ *
+ * Labels come only from page-provided semantics; when none exist the metric is reported
+ * honestly with `label: null` / `labelSource: 'none'` / `paired: false` rather than guessed.
+ */
+export interface BrowserSnapshotMetric {
+  label: string | null;
+  labelSource:
+    | 'aria-label'
+    | 'aria-labelledby'
+    | 'title'
+    | 'alt'
+    | 'svg-title'
+    | 'label'
+    | 'sibling-text'
+    | 'none';
+  /** Raw value text, e.g. "5883" or "12.4万". */
+  value: string;
+  /** True when label and value come from the same minimal container. */
+  paired: boolean;
+}
+
+/** One card/list item in a structured snapshot (Issue #30, site-agnostic grouping). */
+export interface BrowserSnapshotCard {
+  title: string;
+  text: string;
+  href?: string;
+  metrics?: BrowserSnapshotMetric[];
+  /** Accessible names of icon-like elements inside the card (no visible text of their own). */
+  labels?: string[];
+  /** How the group was identified: semantic markup, repeated structure, or class hint. */
+  groupBy?: 'semantic' | 'repeated' | 'class-hint';
+  /** Temporary element ref of the card root, when it is an interactive element. */
+  ref?: string;
+}
+
 /** Structured page snapshot returned by the `browser_snapshot` tool. */
 export interface BrowserPageSnapshot {
   url: string;
@@ -135,6 +190,12 @@ export interface BrowserPageSnapshot {
     name: string;
     tag: string;
     inputType?: string;
+    /** Where `name` came from; absent on older providers and treated as `'text'`. */
+    nameSource?: AccessibleNameSource;
+    /** Raw aria-label when it differs from `name`. */
+    ariaLabel?: string;
+    /** Raw title attribute when non-empty and different from `name`. */
+    title?: string;
     /**
      * Bounding box in CSS viewport pixels (Issue #26). Relative to the top-left of the
      * current viewport; when the snapshot is taken as a full-page capture the provider adds

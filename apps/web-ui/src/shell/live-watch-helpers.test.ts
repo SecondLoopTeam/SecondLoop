@@ -83,10 +83,11 @@ describe('live-watch helpers', () => {
     expect(expired.text).toContain('超时');
   });
 
-  it('falls back to a neutral sentence when there is no deadline', () => {
+  it('falls back to a steady-wait sentence when there is no deadline', () => {
     const text = stalledDeadlineText(undefined, 0);
     expect(text.expired).toBe(false);
-    expect(text.text).toContain('自动安全停止');
+    expect(text.text).toContain('持续等待');
+    expect(text.text).not.toContain('自动安全停止');
   });
 
   it('trims only a trailing slash for display, keeping the URL otherwise whole', () => {
@@ -109,16 +110,15 @@ describe('liveWatchSuppressed (dual-stream dedup)', () => {
   });
 });
 
-describe('stalledDecisionTitle (budget vs real stall)', () => {
-  it('titles a soft-limit pause as an usage-protection reminder, not a stall', () => {
+describe('stalledDecisionTitle (2A stall only)', () => {
+  it('titles every stalled checkpoint as 疑似卡住, including legacy soft-limit reasons', () => {
+    // Issue #30 removed the cumulative-token soft limit; only the anti-idle stall remains.
+    // An old persisted reason mentioning the retired soft limit must not resurrect its title.
     expect(
       stalledDecisionTitle(
         '本步骤累计用量已达保护软上限（1,500,000 / 1,500,000 tokens），请确认是否继续、人工接管或停止',
       ),
-    ).toBe('用量已达保护提醒，需要确认');
-  });
-
-  it('titles a genuine no-progress stall as 疑似卡住', () => {
+    ).toBe('疑似卡住，需要人工介入');
     expect(stalledDecisionTitle('连续 6 次操作后页面没有实质变化，可能被登录弹窗挡住了。')).toBe(
       '疑似卡住，需要人工介入',
     );

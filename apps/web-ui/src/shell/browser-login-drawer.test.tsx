@@ -117,9 +117,6 @@ async function mount(
         currentUrl="https://example.com/login"
         stepLabel="登录后抓取"
         profileDisplayName="GitHub 账号"
-        waitTimeoutSec={300}
-        // Already past the wait window: the drawer opens on the timeout overlay.
-        deadlineAt={new Date(Date.now() - 1000).toISOString()}
         onClose={onClose}
         onInPlaceResumed={onInPlaceResumed}
         onResumed={onResumed}
@@ -150,11 +147,14 @@ describe('BrowserLoginDrawer reconnect after timeout (R2-01)', () => {
 
     const { container } = await mount();
 
-    // The timeout overlay is showing with the 重新连接 action.
-    expect(container.textContent).toContain('等待登录已超时');
+    // No backend deadline: the drawer is in the steady wait state, never a fake countdown
+    // or timeout overlay (Issue #30 removed the 300s human-login timeout).
+    expect(container.textContent).toContain('等待登录中');
+    expect(container.textContent).not.toContain('等待登录已超时');
+    expect(container.textContent).not.toContain('剩余');
     expect(container.querySelector('iframe')?.getAttribute('src')).toContain('sess-1');
 
-    const reconnectButton = buttonByText(container, '重新连接');
+    const reconnectButton = buttonByText(container, '刷新重连');
     await act(async () => {
       reconnectButton.click();
     });
@@ -164,10 +164,37 @@ describe('BrowserLoginDrawer reconnect after timeout (R2-01)', () => {
     expect(apiMocks.issueBrowserLiveViewTicket).toHaveBeenCalledTimes(2);
     expect(apiMocks.startBrowserLoginSession).toHaveBeenCalledWith('github');
     expect(container.querySelector('iframe')?.getAttribute('src')).toBe(fresh.embedUrl);
-    // The timeout overlay cleared and the deadline was renewed to a live countdown.
     expect(container.textContent).not.toContain('等待登录已超时');
-    expect(container.textContent).toContain('剩余');
+    expect(container.textContent).toContain('等待登录中');
     expect(consoleErrors.join(' ')).not.toContain('Invalid hook call');
+  });
+
+  it('ignores legacy waitTimeoutSec and fabricates no countdown without a deadline', async () => {
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      sessionId: 'sess-1',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t1',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const { container } = await mount({ waitTimeoutSec: 300, deadlineAt: undefined });
+    expect(container.textContent).toContain('等待登录中');
+    expect(container.textContent).not.toContain('剩余');
+    expect(container.textContent).not.toContain('等待已超时');
+    expect(container.textContent).not.toContain('等待登录已超时');
+  });
+
+  it('keeps the timeout overlay when the backend supplies an explicit past deadline', async () => {
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      sessionId: 'sess-1',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t1',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const { container } = await mount({
+      deadlineAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    expect(container.textContent).toContain('等待已超时');
+    expect(container.textContent).toContain('等待登录已超时');
   });
 
   it('Escape on the abort confirmation closes only the confirmation, not the login modal', async () => {

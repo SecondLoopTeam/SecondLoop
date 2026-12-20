@@ -170,7 +170,7 @@ const MINIMAL_AGENT_REPLY = {
           { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
         ],
         config: {},
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     {
@@ -204,7 +204,7 @@ const REAL_FAILURE_AGENT_REPLY = {
           { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
         ],
         config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     {
@@ -245,7 +245,7 @@ const CORRECTED_AGENT_REPLY = {
           { slot: 'report', label: '报告', required: true, dataType: { media: 'json', cardinality: 'single' } },
         ],
         config: { targetUrl: 'https://www.douyin.com', browserProfileKey: 'douyin-test' },
-        budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+        budget: { maxTokens: 8192 },
       },
     },
     {
@@ -447,7 +447,7 @@ describe('POST /workflows', () => {
               { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
             ],
             config: {},
-            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+            budget: { maxTokens: 8192 },
           },
         },
         {
@@ -555,7 +555,7 @@ describe('POST /workflows', () => {
               { slot: 'data', label: 'Data', required: true, dataType: { media: 'json', cardinality: 'single' } },
             ],
             config: { browserProfileKey: 'douyin-test' },
-            budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+            budget: { maxTokens: 8192 },
           },
         },
         {
@@ -593,7 +593,8 @@ describe('POST /workflows', () => {
     // The prompt no longer forces binding: it defaults to no account and recommends browser-agent.
     expect(prompts[0]).toContain('默认不绑账号');
     expect(prompts[0]).toContain('pending_login');
-    expect(prompts[0]).toContain('Target URL 可选');
+    expect(prompts[0]).toContain('config.objective');
+    expect(prompts[0]).not.toContain('Target URL 可选');
     expect(prompts[0]).toContain('browser-agent');
     expect(prompts[0]).toContain('web-researcher');
     expect(prompts[0]).not.toContain('命中上述某个站点');

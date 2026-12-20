@@ -44,7 +44,7 @@ function skillStep(
     inputs: [port('in')],
     outputs: [port('out')],
     config: { tone: 'warm' },
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
     ...overrides,
   };
 }
@@ -60,7 +60,7 @@ function lightStep(id: string, label: string, prompt: string): StepNode {
     inputs: [port('in')],
     outputs: [port('out')],
     config: {},
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
   };
 }
 
@@ -128,7 +128,7 @@ function fixtureDiff(): GraphDiff {
           config: { tone: 'cool' },
           inputs: [port('in2')],
           outputs: [port('out2')],
-          budget: { maxSteps: 20, maxTokens: 4096, timeoutSec: 300 },
+          budget: { maxTokens: 4096 },
         },
       },
       {

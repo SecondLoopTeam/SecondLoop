@@ -109,7 +109,6 @@ beforeAll(async () => {
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
     extraAllowedInternalHosts: [testHost],
-    reaperIntervalMs: 500,
     db: database.db,
   });
   await provider.reapOrphans();

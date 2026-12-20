@@ -19,7 +19,7 @@ function step(overrides: Partial<StepNode> = {}): StepNode {
     inputs: [{ slot: 'upstream', label: '上游', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
     outputs: [{ slot: 'card', label: '成图', required: true, dataType: { media: 'image', cardinality: 'single' } }],
     config: { tone: 'warm' },
-    budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+    budget: { maxTokens: 8192 },
     ...overrides,
   };
 }
@@ -68,7 +68,7 @@ describe('buildCopyMutations', () => {
       executionTier: 'agentic',
       skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.2.0' },
       config: { tone: 'warm' },
-      budget: { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 },
+      budget: { maxTokens: 8192 },
     });
     // Copy is a node add, not a node-plus-edge: no `connect` sneaks in.
     expect(mutations.every((entry) => entry.kind === 'addStep')).toBe(true);

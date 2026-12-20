@@ -36,7 +36,7 @@ function step(overrides: Partial<StepNode> = {}): StepNode {
       },
     ],
     config: { tone: 'friendly' },
-    budget: { maxSteps: 15, maxTokens: 100_000, timeoutSec: 180 },
+    budget: { maxTokens: 100_000 },
     ...overrides,
   };
 }
@@ -248,6 +248,46 @@ describe('configFields', () => {
       { key: 'browserProfileKey', label: '账号', type: 'string', required: false },
     ]);
     expect(fields).toHaveLength(0);
+  });
+
+  it('hides legacy browser config keys so old workflows show only objective', () => {
+    // Pre-Issue-#30 graphs still carry targetUrl/maxPages/natural-language scope in jsonb.
+    // The runtime projects them into objective; the drawer must not render them as JSON
+    // fields (which also triggered array parse errors on a natural-language scope).
+    const fields = configFields(
+      step({
+        config: {
+          objective: '抓取最近 20 个视频点赞数',
+          targetUrl: 'https://www.douyin.com/user/example',
+          maxPages: 25,
+          scope: '仅抓取公开视频，不登录',
+        },
+      }),
+      [
+        {
+          key: 'objective',
+          label: 'Objective',
+          type: 'string',
+          required: false,
+          description: 'What the operator wants to accomplish on the web.',
+        },
+      ],
+    );
+    expect(fields.map((field) => field.key)).toEqual(['objective']);
+    expect(fields[0]?.description).toBe('What the operator wants to accomplish on the web.');
+  });
+
+  it('hides legacy browser config keys even when an old skill schema declares them', () => {
+    const fields = configFields(
+      step({ config: { objective: 'x', targetUrl: 'https://example.com', maxPages: 3 } }),
+      [
+        { key: 'targetUrl', label: 'Target URL', type: 'string', required: false },
+        { key: 'maxPages', label: 'Max pages', type: 'number', required: false },
+        { key: 'scope', label: 'Scope', type: 'array', required: false },
+        { key: 'objective', label: 'Objective', type: 'string', required: false },
+      ],
+    );
+    expect(fields.map((field) => field.key)).toEqual(['objective']);
   });
 });
 

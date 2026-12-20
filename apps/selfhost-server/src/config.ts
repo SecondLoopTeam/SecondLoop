@@ -11,7 +11,15 @@ import { fileURLToPath } from 'node:url';
 const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(APP_DIR, '../..');
 import type { SelfhostConfig } from '@secondloop/adapters-selfhost';
-import { DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC, STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV } from '@secondloop/core';
+
+/**
+ * How long a run may sit `queued` before the history endpoint closes it out as failed.
+ *
+ * Independent of any step execution ceiling (Issue #30 removed the active wall-clock): this
+ * only cleans up a trigger that never reached the executor, so a run cannot stay "queued"
+ * forever.
+ */
+export const STALLED_QUEUED_RUN_TIMEOUT_SEC = 3600;
 
 /**
  * Environment resolution, done once at startup.
@@ -27,15 +35,6 @@ function required(name: string): string {
     throw new Error(`missing required environment variable ${name}`);
   }
   return value;
-}
-
-function defaultActiveWallclockSec(): number {
-  const raw = process.env[STEP_MAX_ACTIVE_WALLCLOCK_SEC_ENV];
-  if (raw !== undefined && raw !== '') {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC;
 }
 
 function optionalNumber(name: string, fallback: number): number {
@@ -69,12 +68,8 @@ export interface ServerConfig extends SelfhostConfig {
   browserMaxConcurrency: number;
   /** Dedicated Docker network the browser container lives on (isolates it from Skill sandboxes). */
   browserNetwork: string;
-  /** How long a `browser_login` checkpoint waits for a human before releasing the container. */
-  browserHumanLoginWaitSec: number;
-  /** Lifetime of one sandbox job's model-proxy token. */
+  /** Lifetime of one sandbox job's model-proxy token (fallback when no active job is found). */
   proxyTokenTtlSec: number;
-  /** Fallback per-node timeout; a step's own budget wins when it declares one. */
-  nodeTimeoutSec: number;
 }
 
 export function loadConfig(): ServerConfig {
@@ -141,14 +136,6 @@ export function loadConfig(): ServerConfig {
     // to the engine default (bridge), which is fine for a single-operator dev box but shared
     // with sandbox containers — production should leave this set so the two never touch.
     browserNetwork: process.env.SECONDLOOP_BROWSER_NETWORK ?? 'secondloop-browser-net',
-    // The window a `browser_login` checkpoint waits for a person. Used as the gateway's wait
-    // and echoed to the canvas as `waitTimeoutSec`/`deadlineAt` so the drawer's countdown
-    // matches the backend's real deadline instead of a hard-coded guess.
-    browserHumanLoginWaitSec: optionalNumber('SECONDLOOP_BROWSER_HUMAN_LOGIN_WAIT_SEC', 300),
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
-    // How long one node may run before it is treated as timed out. A step can override it
-    // with its own budget; this is the fallback for steps that declare none (default 900s
-    // active wall-clock, aligned with `DEFAULT_STEP_ACTIVE_WALLCLOCK_SEC`).
-    nodeTimeoutSec: optionalNumber('SECONDLOOP_NODE_TIMEOUT_SEC', defaultActiveWallclockSec()),
   };
 }

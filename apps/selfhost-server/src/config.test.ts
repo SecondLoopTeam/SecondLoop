@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { STALLED_QUEUED_RUN_TIMEOUT_SEC, loadConfig } from '../src/config.js';
 
 /**
  * Startup configuration is the one place where a mistake must fail loudly and by name.
@@ -103,21 +103,14 @@ describe('loadConfig', () => {
   });
 });
 
-describe('node timeout budget', () => {
-  // The per-node ceiling is what stops a wedged step from holding the whole run; a silent
-  // change to the fallback would only show up as a run that never ends.
-  it('falls back to the 900s active wall-clock default when nothing is configured', () => {
-    delete process.env.SECONDLOOP_NODE_TIMEOUT_SEC;
-    delete process.env.SECONDLOOP_STEP_MAX_ACTIVE_WALLCLOCK_SEC;
-    expect(loadConfig().nodeTimeoutSec).toBe(900);
+describe('no step-level wall-clock or human-login wait config (Issue #30)', () => {
+  it('keeps the queued-run cleanup as an independent constant', () => {
+    expect(STALLED_QUEUED_RUN_TIMEOUT_SEC).toBe(3600);
   });
 
-  it('honours an explicit override', () => {
-    process.env.SECONDLOOP_NODE_TIMEOUT_SEC = '45';
-    try {
-      expect(loadConfig().nodeTimeoutSec).toBe(45);
-    } finally {
-      delete process.env.SECONDLOOP_NODE_TIMEOUT_SEC;
-    }
+  it('does not expose a per-node timeout or browser human-login wait on the config', () => {
+    const config = loadConfig() as unknown as Record<string, unknown>;
+    expect(config['nodeTimeoutSec']).toBeUndefined();
+    expect(config['browserHumanLoginWaitSec']).toBeUndefined();
   });
 });

@@ -443,11 +443,17 @@ export interface CreateBrowserProfileRequest {
   allowedDomains: string[];
 }
 
-/** A short-lived Live View session: the iframe URL and its expiry. */
+/**
+ * A Live View session: the iframe URL and, for a short-lived ticket, its expiry.
+ *
+ * `issueBrowserLiveViewTicket` still returns `expiresAt` (the handshake ticket clock), but a
+ * settings-page pre-login session (`startBrowserLoginSession`) no longer does — human login
+ * waits indefinitely (Issue #30), so that route omits the field.
+ */
 export interface BrowserLoginSession {
   sessionId: string;
   embedUrl: string;
-  expiresAt: string;
+  expiresAt?: string;
   /** Whether the minted ticket blocks keyboard/mouse input (Issue #23 WP3 read-only watch). */
   readOnly?: boolean;
 }
