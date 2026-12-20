@@ -132,7 +132,7 @@ function imageCandidateIdsFor(
   return [...ids];
 }
 
-type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad';
+type Status = 'idle' | 'busy' | 'waiting' | 'ok' | 'bad' | 'aborted';
 
 function statusOf(state: string): Status {
   switch (state) {
@@ -144,8 +144,12 @@ function statusOf(state: string): Status {
     case 'succeeded':
       return 'ok';
     case 'failed':
-    case 'aborted':
       return 'bad';
+    case 'aborted':
+      // An operator stop is not a failure. Mirrors StepCard (Issue #25 UX R1): the card takes
+      // a gentle amber state, never the red "failed" box, so a deliberate abort does not
+      // read as a crash.
+      return 'aborted';
     default:
       return 'idle';
   }
@@ -395,13 +399,15 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     ? 'border-2 border-accent ring-4 ring-accent/15'
     : isWaiting
       ? 'border border-warning ring-4 ring-warning/15'
-      : status === 'bad'
-        ? 'border border-danger/50'
-        : data.typeState === 'incompatible'
-          ? 'border border-danger/60'
-          : data.typeState === 'warning'
-            ? 'border border-warning/60'
-            : 'border border-border';
+      : status === 'aborted'
+        ? 'border border-warning/50'
+        : status === 'bad'
+          ? 'border border-danger/50'
+          : data.typeState === 'incompatible'
+            ? 'border border-danger/60'
+            : data.typeState === 'warning'
+              ? 'border border-warning/60'
+              : 'border border-border';
 
   /*
    * The 2px top edge names the card's role at a glance, the way a folder tab does. It sits
@@ -413,15 +419,17 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     ? ''
     : isWaiting || role === '待拍板' || data.typeState === 'warning'
       ? 'border-t-2 border-t-warning'
-      : status === 'bad'
-        ? 'border-t-2 border-t-danger'
-        : data.typeState === 'incompatible'
+      : status === 'aborted'
+        ? 'border-t-2 border-t-warning'
+        : status === 'bad'
           ? 'border-t-2 border-t-danger'
-          : role === '入口'
-            ? 'border-t-2 border-t-accent'
-            : role === '交付物'
-              ? 'border-t-2 border-t-success'
-              : 'border-t-2 border-t-border';
+          : data.typeState === 'incompatible'
+            ? 'border-t-2 border-t-danger'
+            : role === '入口'
+              ? 'border-t-2 border-t-accent'
+              : role === '交付物'
+                ? 'border-t-2 border-t-success'
+                : 'border-t-2 border-t-border';
 
   if (foldedReason && !expandedPruned) {
     return (
@@ -694,6 +702,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               label={data.label}
               badge={mediaBadge}
               lines={previewLines(lod)}
+              hideWhenEmpty={!data.entry && (status === 'bad' || status === 'aborted' || pruned)}
               onRetry={() => onLoadPreview(id)}
               {...(lod === 'overview' ? {} : { onOpen: () => runtime.onOpenReview(id) })}
             />
@@ -808,6 +817,39 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                     去检查模型设置
                   </button>
                 ) : null}
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {/*
+         * An aborted product is not a failure. It mirrors the StepCard's gentle amber stop
+         * (Issue #25 UX R1): amber frame, amber hint box, soft amber retry buttons — never a
+         * red border/ground/solid button and never "这个产物没有生成成功".
+         */}
+        {status === 'aborted' ? (
+          <div className="mt-2 space-y-1.5" data-artifact-aborted="true">
+            <p className="rounded-[4px] border border-warning/40 bg-warning-soft/50 px-2 py-1.5 font-body-sm text-body-sm leading-snug text-warning-ink">
+              已中止，未生成
+            </p>
+            {lod === 'overview' ? null : (
+              <div className="nodrag nopan flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-warning-soft px-2 font-label-sm text-label-sm text-warning-ink hover:opacity-90"
+                  onClick={() => runtime.onRerun(id, 'single')}
+                >
+                  <CardIcon name="refresh" size={12} />
+                  仅重试此步
+                </button>
+                <button
+                  type="button"
+                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] border border-warning/50 bg-card-artifact px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
+                  onClick={() => runtime.onRerun(id, 'downstream')}
+                >
+                  <CardIcon name="fast_forward" size={12} />
+                  重跑下游
+                </button>
               </div>
             )}
           </div>
@@ -1054,10 +1096,16 @@ function ArtifactBody(props: {
   badge: string | null;
   /** How many lines of prose this zoom tier shows. */
   lines: number;
+  /**
+   * When true, the prose placeholder is skipped if there is nothing to show. Failed/aborted/
+   * skipped products have no artifact yet, so the empty grey box would just be a dead strip
+   * between the title and the status box; only real preview content keeps it.
+   */
+  hideWhenEmpty?: boolean;
   onRetry(): void;
   onOpen?(): void;
 }) {
-  const { view, label, badge, lines, onRetry, onOpen } = props;
+  const { view, label, badge, lines, hideWhenEmpty = false, onRetry, onOpen } = props;
   const openProps =
     onOpen === undefined
       ? {}
@@ -1173,17 +1221,23 @@ function ArtifactBody(props: {
               ))}
         </div>
       );
-    default:
+    default: {
+      const text = (view.lines ?? []).join('\n');
+      // No real preview and the card is in a terminal-but-empty state (failed/aborted/
+      // skipped): draw nothing rather than an empty grey strip under the title.
+      if (hideWhenEmpty && text.trim() === '') return null;
       return (
         <div
           className={`rounded-[4px] bg-surface-sunken/60 p-2 font-body-sm text-body-sm leading-relaxed text-text-primary ${
             openProps.className ?? ''
           }`}
+          data-artifact-prose="true"
           {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
         >
-          <TextPreview text={(view.lines ?? []).join('\n')} lines={lines} />
+          <TextPreview text={text} lines={lines} />
         </div>
       );
+    }
   }
 }
 
