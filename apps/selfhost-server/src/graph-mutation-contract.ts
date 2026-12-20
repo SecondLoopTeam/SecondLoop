@@ -328,6 +328,19 @@ export function validateSetBlackboardShape(
     }
   }
 
+  const rawAssetUris = record['assetUris'];
+  if (rawAssetUris !== undefined) {
+    if (!isPlainObject(rawAssetUris)) {
+      return 'setBlackboard 的 assetUris 必须是 {名称: 存储键} 对象。';
+    }
+    for (const [name, uri] of Object.entries(rawAssetUris)) {
+      if (!nonEmptyString(name)) return 'setBlackboard 的 assetUris 键名必须是非空字符串。';
+      if (typeof uri !== 'string') {
+        return `setBlackboard 的 assetUris["${name}"] 必须是字符串。`;
+      }
+    }
+  }
+
   if (isPlainObject(rawEntries) && secretKeys.size > 0) {
     for (const key of secretKeys) {
       if (!Object.prototype.hasOwnProperty.call(rawEntries, key)) continue;

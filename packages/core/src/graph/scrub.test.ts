@@ -25,9 +25,15 @@ describe('scrubKnownSecrets', () => {
   });
 
   it('replaces the JSON-string-escaped variant', () => {
-    const value = 'a"b';
-    const escaped = JSON.stringify(value).slice(1, -1); // a\"b
+    const value = 'ab"cd';
+    const escaped = JSON.stringify(value).slice(1, -1); // ab\"cd
     expect(scrubKnownSecrets(`x ${escaped} y`, [value])).toBe('x *** y');
+  });
+
+  it('ignores very short values so a single character cannot blank out the text', () => {
+    // A value of "a" or "ok" used to replace every occurrence across the whole string.
+    expect(scrubKnownSecrets('a cat ok here', ['a', 'ok'])).toBe('a cat ok here');
+    expect(scrubKnownSecrets('ok', ['ok'])).toBe('ok');
   });
 
   it('ignores empty values so it cannot blank out the text', () => {
@@ -48,6 +54,19 @@ describe('scrubPatterns', () => {
     expect(scrubPatterns('api_key=abc123')).toBe('api_key=***');
     expect(scrubPatterns('secret: "hunter2"')).toBe('secret=***');
     expect(scrubPatterns('passwd: hunter2')).toBe('passwd=***');
+  });
+
+  it('scrubs the JSON object form of a credential', () => {
+    const out = scrubPatterns('{"token":"supersecret"}');
+    expect(out).toContain('***');
+    expect(out).not.toContain('supersecret');
+  });
+
+  it('does not mistake booleans, nulls or max_token for credentials', () => {
+    expect(scrubPatterns('secret: true')).toBe('secret: true');
+    expect(scrubPatterns('token: false')).toBe('token: false');
+    expect(scrubPatterns('secret: null')).toBe('secret: null');
+    expect(scrubPatterns('max_token: 4096')).toBe('max_token: 4096');
   });
 
   it('scrubs bearer tokens, keeping the scheme word', () => {

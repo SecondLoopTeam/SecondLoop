@@ -137,7 +137,10 @@ export interface PlanOptions {
   loopIterationsByNode?: ReadonlyMap<string, number>;
 }
 
-function collectStepBlackboardReferences(node: StepNode): { params: string[]; assets: string[] } {
+function collectStepBlackboardReferences(
+  node: StepNode,
+  effectiveConfig: Record<string, unknown>,
+): { params: string[]; assets: string[] } {
   const params = new Set<string>();
   const assets = new Set<string>();
   const ingest = (text: string | undefined): void => {
@@ -159,11 +162,14 @@ function collectStepBlackboardReferences(node: StepNode): { params: string[]; as
       for (const item of Object.values(value as Record<string, unknown>)) walk(item);
     }
   };
+  // Scan the *merged* effective config (skill-declared defaults folded in), matching what the
+  // runtime actually interpolates. The old version scanned only `node.config`, so a secret
+  // referenced solely by a skill default never invalidated this step's cache (Issue #33 P1-4).
   if (node.lightSpec !== undefined) {
     ingest(node.lightSpec.prompt);
     walk(node.lightSpec.transformConfig);
   }
-  walk(node.config);
+  walk(effectiveConfig);
   if (node.skillRef?.variant?.skillMarkdown !== undefined) {
     ingest(node.skillRef.variant.skillMarkdown);
   }
@@ -315,7 +321,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
           ? options.blackboardContentHash
           : computeReferencedBlackboardHash(
               options.blackboard,
-              collectStepBlackboardReferences(node),
+              collectStepBlackboardReferences(node, effectiveConfig),
             );
 
       const inputHash = computeInputHash({

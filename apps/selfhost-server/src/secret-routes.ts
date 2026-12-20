@@ -78,6 +78,14 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
     const draft = await deps.workbench.load(deps.config.workspaceId, resolvedGraphId);
     if (draft === null) return c.json({ value: null });
 
+    // Minimal audit hint: actor / workspace / graph / key only — never the plaintext.
+    console.info('[audit] shared secret reveal', {
+      actorId: guard.identity.actorId,
+      workspaceId: deps.config.workspaceId,
+      graphId: resolvedGraphId,
+      key,
+    });
+
     const blackboard = normalizeBlackboard(draft.blackboard);
     const ref = blackboard.secretRefs[key];
     if (ref === undefined) return c.json({ value: null });
@@ -111,6 +119,22 @@ export function registerSecretRoutes(api: Hono, deps: Dependencies): void {
       typeof body.expectedVersion === 'number' && Number.isFinite(body.expectedVersion)
         ? body.expectedVersion
         : undefined;
+
+    // Audit (no value): which actor changed which secret key on which graph.
+    console.info('[audit] shared secret write', {
+      actorId: guard.identity.actorId,
+      workspaceId: deps.config.workspaceId,
+      graphId: typeof body?.graphId === 'string' ? body.graphId : null,
+      key: typeof body?.key === 'string' ? body.key : null,
+    });
+
+    // An empty string is "not filled", the same meaning `reveal` gives it: clear the vault
+    // row instead of storing an empty secret, so reveal (`{value:null}`), describe (`null`)
+    // and this response (`filled:false`) all agree.
+    if (body.value === '') {
+      await vault.delete(deps.config.workspaceId, vaultId);
+      return c.json({ filled: false, version: 0, vaultId });
+    }
 
     // Only the vault is written here. The draft's `secretRefs` metadata is updated by the
     // client through the existing mutations path (see the WP1 report), which keeps this route

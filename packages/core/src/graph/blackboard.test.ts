@@ -103,6 +103,22 @@ describe('normalizeBlackboard', () => {
       description: '份数',
     });
   });
+
+  it('drops a stale secretRef for a key the draft declares non-sensitive (downgrade)', () => {
+    const v2 = normalizeBlackboard({
+      version: 2,
+      entries: { apiKey: 'now-plain' },
+      params: [{ key: 'apiKey', secret: false }],
+      secretRefs: { apiKey: { vaultId: 'vault-1', version: 3, filled: true } },
+    });
+    expect(v2.secretRefs.apiKey).toBeUndefined();
+    expect(v2.entries.apiKey).toBe('now-plain');
+    expect(v2.params.find((param) => param.key === 'apiKey')?.secret).toBe(false);
+    // Idempotent: normalising again keeps it non-sensitive.
+    const again = normalizeBlackboard(v2);
+    expect(again.secretRefs.apiKey).toBeUndefined();
+    expect(again.entries.apiKey).toBe('now-plain');
+  });
 });
 
 describe('secret helpers', () => {

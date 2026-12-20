@@ -115,9 +115,10 @@ describe('dispatchSkillJob shared settings + secret channel', () => {
     });
 
     const prompt = await readFile(join(dir, 'prompt.txt'), 'utf8');
-    expect(prompt).toContain('## 共享素材');
-    expect(prompt).toContain('/workspace/input/shared/Logo.png');
-    // The internal sl:// key never reaches the prompt.
+    // Issue #33 P1-3: the shared parameter/asset sections are rendered once, by the container's
+    // `renderInputContext` from `blackboard.json` + `shared-index.json`. The sandbox prompt must
+    // not duplicate them, and the internal sl:// key never reaches the prompt either way.
+    expect(prompt).not.toContain('## 共享素材');
     expect(prompt).not.toContain('sl://local');
   });
 
@@ -165,10 +166,9 @@ describe('dispatchSkillJob shared settings + secret channel', () => {
     // No plaintext in the prompt or the blackboard snapshot.
     expect(prompt).not.toContain('MY_API_KEY_VALUE');
     expect(blackboard).not.toContain('MY_API_KEY_VALUE');
-    // But the prompt names the key and the controlled channel.
-    expect(prompt).toContain('apiKey');
-    expect(prompt).toContain('SECRET_PARAM_APIKEY');
-    expect(prompt).toContain('/workspace/input/secrets/apiKey');
+    // The shared-settings sections are single-sourced in the container renderer, so the
+    // sandbox prompt carries no second copy.
+    expect(prompt).not.toContain('## 敏感参数');
 
     // Delivered through both channels, only for the referenced key.
     const spec = docker.specs[0];

@@ -1,6 +1,7 @@
 import { writeFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
+import { sharedAssetFileName } from '@secondloop/core';
 
 /**
  * The image tool, reached through the LLM proxy.
@@ -184,7 +185,10 @@ function resolveSharedReference(sharedDir: string | undefined, name: string): st
   if (sharedDir === undefined) return null;
   if (name.includes('/') || name.includes('\\') || name.includes('\0')) return null;
   const root = resolve(sharedDir);
-  const candidate = resolve(root, name);
+  // Resolve the asset *name* through the same deterministic naming function the harness used
+  // to write the file, so a Chinese name like `品牌 Logo.png` maps to its hashed on-disk name
+  // instead of failing with missingReferences (Issue #33 P1-7).
+  const candidate = resolve(root, sharedAssetFileName(name));
   const rel = relative(root, candidate);
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
   return candidate;

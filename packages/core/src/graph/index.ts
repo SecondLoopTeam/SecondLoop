@@ -50,6 +50,14 @@ export {
 
 export { SCRUB_PLACEHOLDER, scrubKnownSecrets, scrubPatterns } from './scrub.js';
 
+export {
+  matchSharedAssetByFileName,
+  secretFileName,
+  secretParamEnvName,
+  sharedAssetFileName,
+  shortHash,
+} from './shared-path.js';
+
 export { cardinalityMatches, compareDataTypes, mediaMatches, worstState } from './data-type.js';
 
 export type {

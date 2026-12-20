@@ -23,10 +23,10 @@ import type {
   RunView,
   SettingsResponse,
   SharedAssetMeta,
+  SharedParamMeta,
   SkillSummary,
   SourceAttachment,
   SourceInput,
-  TypeDiagnostic,
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
@@ -43,7 +43,6 @@ import {
   ApiRequestError,
   BranchCompareModal,
   Canvas,
-  canApply,
   deriveNodeStreams,
   formatRunLabel,
   highlightFromDiff,
@@ -288,7 +287,7 @@ type AgentReply = Pick<AgentMutateResponse, 'summary' | 'conflicts'> & {
  * mutation fold preserves existing refs but cannot introduce a new one, so secret pointers are
  * persisted through the whole-draft save (`PUT /workbench`) in `handleSaveSecret` instead.
  */
-function blackboardMutation(
+export function blackboardMutation(
   next: BlackboardSnapshot,
   current?: BlackboardSnapshot | null,
 ): GraphMutation {
@@ -345,6 +344,22 @@ function stableBlackboard(
     secretRefs:
       server.secretRefs === undefined ? localSnapshot.secretRefs : normalized.secretRefs,
   };
+}
+
+/**
+ * Overlay the "saved as secret" marker onto a parameter, preserving the label / type /
+ * description the operator set (P1-8). Writing a bare `{ key, secret:true }` used to drop that
+ * metadata every time a secret value was saved.
+ */
+export function withSavedSecretMeta(
+  params: readonly SharedParamMeta[],
+  key: string,
+): SharedParamMeta[] {
+  const next = [...params];
+  const index = next.findIndex((param) => param.key === key);
+  if (index >= 0) next[index] = { ...next[index], key, secret: true };
+  else next.push({ key, secret: true });
+  return next;
 }
 
 /** SHA-256 of a file's bytes, hex-encoded; `undefined` when WebCrypto is unavailable. */
@@ -658,6 +673,18 @@ export function App() {
    * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
    */
   const blackboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * The blackboard the server last acknowledged. `load` / `replace` / a confirmed `save` set
+   * `workbench.dirty` false while an optimistic `setBlackboard` sets it true, so this ref never
+   * advances on an in-flight local edit. It is the debounced diff baseline: without it a second
+   * edit inside the window diffs against the already-stripped optimistic snapshot and loses the
+   * earlier deletion's `removeKeys` (P1-8).
+   */
+  const lastSyncedBlackboardRef = useRef<BlackboardSnapshot | null>(null);
+  useEffect(() => {
+    if (!workbench.dirty) lastSyncedBlackboardRef.current = workbench.blackboard;
+  }, [workbench.blackboard, workbench.dirty]);
 
   /** The layout-only flush: debounced, and never an undo step. */
   const positionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2312,10 +2339,7 @@ export function App() {
           params = params.filter((param) => param.key !== prev);
         }
         delete entries[key];
-        const meta = { key, secret: true };
-        const index = params.findIndex((param) => param.key === key);
-        if (index >= 0) params[index] = meta;
-        else params.push(meta);
+        params = withSavedSecretMeta(params, key);
         secretRefs[key] = {
           vaultId: saved.vaultId,
           version: saved.version,
@@ -3294,10 +3318,16 @@ export function App() {
       workbench.setBlackboard(next);
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
-        void propose([blackboardMutation(next, blackboard)], 'edit the blackboard');
+        // Diff against what the server last acknowledged, not the optimistic local copy: a
+        // second edit inside the debounce window must still see the first edit's removals, or
+        // `removeKeys` goes empty and the removed entry resurrects on save (P1-8).
+        void propose(
+          [blackboardMutation(next, lastSyncedBlackboardRef.current)],
+          'edit the blackboard',
+        );
       }, BLACKBOARD_DEBOUNCE_MS);
     },
-    [blackboard, propose, workbench],
+    [propose, workbench],
   );
 
   const highlight: FlowHighlight = useMemo(() => {

@@ -176,3 +176,35 @@ describe('renderInputContext — shared assets + params', () => {
     expect(block).not.toContain('sl://local');
   });
 });
+
+/**
+ * Issue #33 P0-4: two equal-length Chinese asset names must be written to two distinct files.
+ * The old sanitiser collapsed both to `___.png`, so the second overwrote the first.
+ */
+describe('prepareWorkspaceInput — distinct Chinese asset file names', () => {
+  it('writes two equal-length Chinese assets to two different files', async () => {
+    await seed({
+      brand: {
+        slotId: 'brand',
+        name: '品牌图.png',
+        sizeBytes: 18,
+        downloadUrl: `${baseUrl}/shared/guide.md`,
+      },
+      cover: {
+        slotId: 'cover',
+        name: '封面图.png',
+        sizeBytes: 18,
+        downloadUrl: `${baseUrl}/shared/guide.md`,
+      },
+    });
+
+    const report = await prepareWorkspaceInput({ inputDir, manifest });
+    const paths = (report.shared ?? []).map((entry) => entry.relativePath);
+    expect(paths).toHaveLength(2);
+    expect(new Set(paths).size).toBe(2);
+    for (const path of paths) {
+      expect(path.startsWith('shared/')).toBe(true);
+      await expect(stat(join(inputDir, path))).resolves.toBeTruthy();
+    }
+  });
+});

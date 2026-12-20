@@ -50,7 +50,7 @@ import type {
   SecretVaultPort,
   StallReport,
 } from '@secondloop/core';
-import { normalizeBlackboard, registrableDomain } from '@secondloop/core';
+import { matchSharedAssetByFileName, normalizeBlackboard, registrableDomain } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
 import { activeJobs, artifacts, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
@@ -359,16 +359,6 @@ export function createCheckpointResolutionPublisher(
   };
 }
 
-/**
- * Path-safe file name for a shared asset, mirroring the harness sanitiser
- * (`packages/skill-runner/src/workspace-input.ts`). Used to match a Skill's sandbox file name
- * (`/workspace/input/shared/<file>`) back to the run's uploaded asset metadata (Issue #33).
- */
-function safeSharedName(name: string): string {
-  const sanitized = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/u, '');
-  return sanitized === '' ? 'asset' : sanitized;
-}
-
 export async function createDependencies(config: ServerConfig): Promise<Dependencies> {
   await mkdir(config.workdirRoot, { recursive: true });
   await mkdir(config.storageRoot, { recursive: true });
@@ -594,7 +584,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       const runRows = await db
         .select({ blackboardSnapshot: runs.blackboardSnapshot })
         .from(runs)
-        .where(eq(runs.id, runId))
+        // Scope by workspace too: a run id from another tenant must never resolve this
+        // workspace's storage paths (defence in depth).
+        .where(and(eq(runs.id, runId), eq(runs.workspaceId, config.workspaceId)))
         .limit(1);
       const normalized = normalizeBlackboard(runRows[0]?.blackboardSnapshot);
       const uploaded = normalized.assets.filter(
@@ -607,12 +599,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           );
         }
         const fileName = basename(sandboxPath);
-        const asset =
-          uploaded.find((candidate) => safeSharedName(candidate.name) === fileName) ??
-          uploaded.find(
-            (candidate) =>
-              safeSharedName(candidate.name).replace(/-\d+(\.[^.]*)?$/u, '$1') === fileName,
-          );
+        // The deterministic naming function (shared with the harness and the image tool) maps
+        // the file 1:1 back to its asset by name (then slot id), so a Chinese asset whose old
+        // sanitiser collapsed to `___-2.png` no longer mis-matches (Issue #33 P0-4).
+        const asset = matchSharedAssetByFileName(uploaded, fileName);
         if (asset === undefined || asset.uri === undefined) {
           throw new Error(
             `未找到共享素材「${fileName}」对应的已上传文件，无法上传；请确认该素材已在本工作流的共享设定中上传。`,

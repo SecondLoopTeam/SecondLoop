@@ -289,7 +289,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
         cancelEdit();
         return;
       }
-      const value = editValue;
+      const value = parseValue(editValue);
       props.onChange(withParam(snapshot, { key: targetKey, value, previousKey: originalKey }));
     }
     cancelEdit();
@@ -386,6 +386,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
             {params.map((param) => {
               const key = param.key;
               const secret = param.secret || secretOf(snapshot, key);
+              const secretFilled = snapshot.secretRefs[key]?.filled === true;
               const rawValue = entries[key];
               const empty = rawValue === undefined || rawValue === '';
               const editing = editingKey === key;
@@ -395,6 +396,17 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                   data-rail-key={`param:${key}`}
                   ref={(el) => {
                     if (props.highlightKey === key) pulseElRef.current = el;
+                  }}
+                  // Spec §1.5①: a revealed sensitive value re-hides the moment focus leaves
+                  // the card (tabbing away, clicking elsewhere), not only on the eye toggle.
+                  onBlur={(event) => {
+                    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                    setRevealed((current) => {
+                      if (current[key] === undefined) return current;
+                      const next = { ...current };
+                      delete next[key];
+                      return next;
+                    });
                   }}
                   className={`group rounded-lg border border-border bg-surface p-space-sm transition-colors hover:bg-surface-sunken/50 ${highlight(key)}`}
                 >
@@ -475,9 +487,10 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                           {secret ? (
                             <button
                               type="button"
+                              disabled={!secretFilled}
                               aria-label={`${revealed[key] === undefined ? '显示' : '隐藏'} ${key}`}
                               onClick={() => toggleReveal(key)}
-                              className="flex h-5 items-center justify-center rounded px-1 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
+                              className={`flex h-5 items-center justify-center rounded px-1 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken ${secretFilled ? '' : 'cursor-not-allowed opacity-40 hover:bg-transparent'}`}
                             >
                               {revealed[key] === undefined ? '显示' : '隐藏'}
                             </button>
@@ -502,15 +515,17 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                       </div>
                       <div
                         className={`break-words rounded px-1.5 py-1 font-body-sm text-body-sm ${
-                          secret
+                          secret && secretFilled
                             ? 'bg-warning-soft/30 font-mono-sm text-text-primary'
-                            : empty
+                            : secret || empty
                               ? 'bg-surface-sunken text-text-muted'
                               : 'bg-surface-sunken text-text-primary'
                         }`}
                       >
                         {secret
-                          ? (revealed[key] ?? SECRET_MASK)
+                          ? secretFilled
+                            ? (revealed[key] ?? SECRET_MASK)
+                            : '待填写'
                           : empty
                             ? '待填写'
                             : formatValue(rawValue)}
@@ -542,6 +557,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
               <input
                 value={newValue}
                 onChange={(event) => setNewValue(event.target.value)}
+                type={newSecret ? 'password' : 'text'}
                 placeholder="参数值（可留空待填写）"
                 aria-label="新参数值"
                 className="h-7 min-w-0 flex-1 rounded-lg border border-border bg-transparent px-2 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"

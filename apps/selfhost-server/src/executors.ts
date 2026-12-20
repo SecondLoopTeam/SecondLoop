@@ -157,10 +157,19 @@ async function resolveExplicitParams(
   context: NodeExecutionContext,
   normalized: BlackboardSnapshotV2,
   texts: readonly string[],
+  secretAuthorizingTexts: readonly string[] = texts,
 ): Promise<{ values: Map<string, string>; knownSecrets: string[]; warnings: InterpolateWarning[] }> {
   const referenced = new Set<string>();
   for (const text of texts) {
     for (const key of collectInterpolationReferences(text).params) referenced.add(key);
+  }
+  // A sensitive value may only be decrypted when a *trusted* text authorises it. For a
+  // builtin_transform that is the step's own config/transformConfig — never the untrusted
+  // upstream artifact body, whose external page could contain `{{param:secret}}` and trick
+  // the step into decrypting something it never referenced (Issue #33 P1-4).
+  const authorized = new Set<string>();
+  for (const text of secretAuthorizingTexts) {
+    for (const key of collectInterpolationReferences(text).params) authorized.add(key);
   }
   const secretKeys = secretParamKeys(normalized);
   const vault = secretVaultOf(deps);
@@ -174,6 +183,7 @@ async function resolveExplicitParams(
       }
       continue;
     }
+    if (!authorized.has(key)) continue;
     const ref = normalized.secretRefs[key];
     if (ref === undefined || ref.filled !== true) continue;
     if (vault === undefined) {
@@ -221,21 +231,33 @@ async function buildSharedSections(
       const base = `- ${asset.name}${asset.purpose !== undefined ? `（用途：${asset.purpose}）` : ''}`;
       const extension = assetExtension(asset);
       const isText = SHARED_TEXT_EXTENSIONS.has(extension);
-      const size = asset.sizeBytes ?? 0;
+      // A v1 asset synthesised from `assetUris` carries no `sizeBytes` at all. The old check
+      // required `size > 0`, so every v1 text asset was silently never inlined (Issue #33
+      // P1-6). Read it and validate the *real* byte length instead of trusting a declared one.
+      const declaredTooLarge =
+        asset.sizeBytes !== undefined && asset.sizeBytes > SHARED_TEXT_MAX_FILE_BYTES;
+      const declaredOverBudget =
+        asset.sizeBytes !== undefined &&
+        totalBytes + asset.sizeBytes > SHARED_TEXT_TOTAL_BUDGET_BYTES;
       if (
         asset.uploaded &&
         asset.uri !== undefined &&
         isText &&
-        size > 0 &&
-        size <= SHARED_TEXT_MAX_FILE_BYTES &&
-        totalBytes + size <= SHARED_TEXT_TOTAL_BUDGET_BYTES
+        !declaredTooLarge &&
+        !declaredOverBudget
       ) {
         const key = asset.uri.startsWith('sl://local/')
           ? asset.uri.slice('sl://local/'.length)
           : asset.uri;
         const bytes = await deps.storage.readObject(key).catch(() => null);
-        if (bytes !== null) {
-          totalBytes += size;
+        // The declared size can lie (or be absent); the actual byte length is what the
+        // 64KB-per-file / 256KB-total budget must be measured against.
+        if (
+          bytes !== null &&
+          bytes.byteLength <= SHARED_TEXT_MAX_FILE_BYTES &&
+          totalBytes + bytes.byteLength <= SHARED_TEXT_TOTAL_BUDGET_BYTES
+        ) {
+          totalBytes += bytes.byteLength;
           const content = Buffer.from(bytes).toString('utf8');
           blocks.push(`${base} 内容：`);
           blocks.push('  ```');
@@ -516,10 +538,14 @@ export async function executeBuiltinTransform(
         typeof input.value === 'string' ? input.value : JSON.stringify(input.value),
       )
       .filter((value) => value !== '');
-    const resolved = await resolveExplicitParams(deps, context, normalized, [
-      ...configStrings,
-      ...inputStrings,
-    ]);
+    const resolved = await resolveExplicitParams(
+      deps,
+      context,
+      normalized,
+      [...configStrings, ...inputStrings],
+      // Only the step's own config/transformConfig may authorise decrypting a sensitive key.
+      configStrings,
+    );
     const { values, warnings } = resolved;
     knownSecrets = resolved.knownSecrets;
     const assetByName = new Map(normalized.assets.map((asset) => [asset.name, asset]));

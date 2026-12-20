@@ -7,6 +7,7 @@ import type {
   BrowserProfileSummary,
   GraphMutation,
   MutateWorkbenchResponse,
+  SecretRef,
   SkillSummary,
   UndoWorkbenchResponse,
   WorkbenchState,
@@ -114,16 +115,50 @@ export async function loadDraft(
   if (graphId === null) throw new DraftMissing();
   const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (draft === null) throw new DraftMissing();
+  // Every read path normalises the snapshot to V2 so v1 drafts / templates / fixtures with
+  // only `entries` + `assetUris` come back complete (params/assets/secretRefs populated).
+  const blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(draft.blackboard));
   return {
     graph: draft.graph,
-    // Every read path normalises the snapshot to V2 so v1 drafts / templates / fixtures with
-    // only `entries` + `assetUris` come back complete (params/assets/secretRefs populated).
-    blackboard: normalizeBlackboard(draft.blackboard),
+    blackboard,
     positions: draft.positions,
     revision: draft.revision,
     canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
     canRedo: await deps.workbench.canRedo(deps.config.workspaceId, graphId),
   };
+}
+
+/**
+ * Align a normalised snapshot's secret pointers with the live vault (Issue #33 §1.4).
+ *
+ * A draft can carry a pointer whose vault row was deleted — most often after Undo resurrects a
+ * `secretRefs` entry the operator had already deleted. `reveal` already degrades such a ref to
+ * `{value:null}`; without this reconciliation the snapshot would keep claiming `filled:true`,
+ * so `evaluatePreflight` would stay silent about the now-missing value. Here every pointer is
+ * re-described and downgraded to `filled:false` when the vault has no live row. Hand-built
+ * deps with no vault skip this, leaving the snapshot unchanged.
+ */
+async function reconcileSecretFilled(
+  deps: Dependencies,
+  blackboard: BlackboardSnapshotV2,
+): Promise<BlackboardSnapshotV2> {
+  const vault = deps.secretVault;
+  if (vault === undefined) return blackboard;
+  const keys = Object.keys(blackboard.secretRefs);
+  if (keys.length === 0) return blackboard;
+  const secretRefs: Record<string, SecretRef> = { ...blackboard.secretRefs };
+  let changed = false;
+  for (const key of keys) {
+    const ref = secretRefs[key];
+    if (ref === undefined) continue;
+    const description = await vault.describe(deps.config.workspaceId, ref.vaultId);
+    const filled = description !== null && description.filled === true;
+    if (ref.filled !== filled) {
+      secretRefs[key] = { ...ref, filled };
+      changed = true;
+    }
+  }
+  return changed ? { ...blackboard, secretRefs } : blackboard;
 }
 
 /**
@@ -248,11 +283,14 @@ export async function undoDraft(
   // The restored state is a whole snapshot, so the diff is computed against what was on
   // screen rather than stored: the canvas needs to highlight what came *back*.
   const applied = applyMutations(undone.restored.graph, []);
+  // Undo can resurrect a pointer to a vault row deleted since: reconcile before returning so
+  // the pre-flight and UI see `filled:false` (待填写) instead of a stale `filled:true`.
+  const blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(undone.restored.blackboard));
 
   return {
     revision: undone.revision,
     graph: undone.restored.graph,
-    blackboard: undone.restored.blackboard,
+    blackboard,
     diff: applied.diff,
     canUndo: undone.canUndo,
     canRedo: undone.canRedo,
@@ -451,10 +489,17 @@ export function mergeBlackboard(
  */
 function rejectSecretEntries(mutation: GraphMutation, base: BlackboardSnapshotV2): void {
   if (mutation.kind !== 'setBlackboard' || mutation.entries === undefined) return;
+  // The decision is the *merged* secret mark, not the pre-existing pointer: a param this same
+  // batch explicitly downgrades to `secret:false` must be allowed to write its value into
+  // `entries`, even though `base.secretRefs` still names the old pointer.
   const secretKeys = new Set<string>();
   for (const param of base.params) if (param.secret) secretKeys.add(param.key);
   for (const key of Object.keys(base.secretRefs)) secretKeys.add(key);
-  for (const param of mutation.params ?? []) if (param.secret) secretKeys.add(param.key);
+  for (const param of mutation.params ?? []) {
+    if (param.secret) secretKeys.add(param.key);
+    else secretKeys.delete(param.key);
+  }
+  for (const key of mutation.removeKeys ?? []) secretKeys.delete(key);
   for (const key of Object.keys(mutation.entries)) {
     if (!secretKeys.has(key)) continue;
     const value = mutation.entries[key];

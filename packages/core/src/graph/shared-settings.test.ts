@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BlackboardSnapshot } from '../contracts/graph.js';
+import { normalizeBlackboard } from './blackboard.js';
 import {
   buildSharedContextForAgent,
   describeSecretRefs,
@@ -111,6 +112,61 @@ describe('mergeSharedSettings', () => {
     const first = mergeSharedSettings(snapshot, { entries: { brand: 'Acme' } });
     const second = mergeSharedSettings(snapshot, { entries: { brand: 'Globex' } });
     expect(first.contentHash).not.toBe(second.contentHash);
+  });
+
+  it('removeKeys deletes the vault pointer so a removed sensitive parameter cannot resurrect', () => {
+    const start: BlackboardSnapshot = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'vault-1', version: 3, filled: true } },
+      assets: [],
+    };
+    const merged = mergeSharedSettings(start, { removeKeys: ['apiKey'] });
+    expect(merged.params.some((param) => param.key === 'apiKey')).toBe(false);
+    expect(merged.secretRefs.apiKey).toBeUndefined();
+    // A read-time normalise must not synthesise the deleted key back.
+    expect(normalizeBlackboard(merged).params.some((param) => param.key === 'apiKey')).toBe(false);
+  });
+
+  it('an explicit downgrade (params secret:false) drops the stale pointer and keeps the new value', () => {
+    const start: BlackboardSnapshot = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'vault-1', version: 3, filled: true } },
+      assets: [],
+    };
+    const merged = mergeSharedSettings(start, {
+      entries: { apiKey: 'plain-now' },
+      params: [{ key: 'apiKey', secret: false }],
+    });
+    expect(merged.entries.apiKey).toBe('plain-now');
+    expect(merged.secretRefs.apiKey).toBeUndefined();
+    expect(merged.params.find((param) => param.key === 'apiKey')?.secret).toBe(false);
+  });
+
+  it('renames a sensitive parameter: the old pointer is dropped and the new param appears', () => {
+    const start: BlackboardSnapshot = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'vault-1', version: 3, filled: true } },
+      assets: [],
+    };
+    const merged = mergeSharedSettings(start, {
+      removeKeys: ['apiKey'],
+      params: [{ key: 'dbKey', secret: true }],
+    });
+    expect(merged.secretRefs.apiKey).toBeUndefined();
+    expect(merged.params.some((param) => param.key === 'apiKey')).toBe(false);
+    expect(merged.params.find((param) => param.key === 'dbKey')?.secret).toBe(true);
   });
 });
 

@@ -20,7 +20,9 @@ import {
   consumersOf,
   isArtifactNode,
   isStepNode,
+  normalizeBlackboard,
   producerOf,
+  secretParamKeys,
   skillDeclaresBrowserTools,
   stepNodes,
   validateGraph,
@@ -127,7 +129,12 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
 
     const parsed = parseAgentReply(reply.outputText);
     lastSummary = parsed.summary;
-    const mutations = sanitizeMutations(parsed.mutations, params.graph, params.scope);
+    const mutations = sanitizeMutations(
+      parsed.mutations,
+      params.graph,
+      params.scope,
+      secretParamKeys(normalizeBlackboard(params.blackboard)),
+    );
 
     if (mutations.length === 0) {
       // Valid JSON but nothing survived sanitising: the model answered "no change", used a
@@ -517,6 +524,7 @@ export function sanitizeMutations(
   mutations: readonly GraphMutation[],
   graph: GraphIR,
   scope?: AgentScope,
+  secretKeys?: Iterable<string>,
 ): GraphMutation[] {
   const allowed = new Set(graph.nodes.map((node) => node.id));
   const result: GraphMutation[] = [];
@@ -566,7 +574,11 @@ export function sanitizeMutations(
     // its own field-level contract. A malformed payload is dropped here rather than persisted;
     // this is the one-shot analogue of the streaming `validateMutationStructure` check.
     if (kind === 'setBlackboard') {
-      if (validateSetBlackboardShape(mutation as Record<string, unknown>) !== null) continue;
+      if (
+        validateSetBlackboardShape(mutation as Record<string, unknown>, { secretKeys }) !== null
+      ) {
+        continue;
+      }
     }
     result.push(mutation);
   }

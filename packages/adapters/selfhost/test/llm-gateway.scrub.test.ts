@@ -72,3 +72,39 @@ describe('llm gateway upstream error scrubbing', () => {
     ).rejects.toThrow(/api_key=\*\*\*/);
   });
 });
+
+/**
+ * Issue #33 P1-7: the image tool sends `referencePaths`, but the `images/generations` protocol
+ * this gateway speaks has no reference-image input. Silently dropping them (the old behaviour)
+ * produced an unrelated image and reported success; the gateway must now degrade loudly.
+ */
+describe('handleImageRequest — referencePaths are not silently ignored', () => {
+  it('returns a clear 501 when the caller sends reference images', async () => {
+    let fetched = 0;
+    const gw = gateway(async () => {
+      fetched += 1;
+      return new Response('{}', { status: 200 });
+    });
+    const token = await gw.issueSandboxProxyToken({
+      actorId: 'operator',
+      runId: 'run-img',
+      nodeId: 'node-img',
+      attempt: 1,
+      budget: { maxTokens: 100 },
+    });
+
+    const response = await gw.handleImageRequest(
+      new Request('http://control.test/api/llm/proxy/images', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'a logo', referencePaths: ['/workspace/input/shared/x.png'] }),
+      }),
+    );
+
+    expect(response.status).toBe(501);
+    const body = await response.text();
+    expect(body).toContain('参考图');
+    // The provider was never called with the references silently dropped.
+    expect(fetched).toBe(0);
+  });
+});

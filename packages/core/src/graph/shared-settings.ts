@@ -158,7 +158,10 @@ export interface SharedSettingsPatch {
  * - `assetUris` is rebuilt from the surviving uploaded assets (compat view stays in sync).
  *
  * The result's `contentHash` is recomputed over the V2 fields so a caller can persist it
- * directly. `secretRefs` are untouched: they are owned by the vault endpoints, not this fold.
+ * directly. `secretRefs` are copied from the base (this fold is not the vault) but a delete
+ * or an explicit downgrade is honoured here so a removed sensitive parameter cannot be
+ * resurrected by `normalizeBlackboard`: a `removeKeys` key drops its `secretRefs[key]`, and a
+ * `params` entry with `secret:false` drops its stale `secretRefs[key]` (downgrade).
  */
 export function mergeSharedSettings(
   current: BlackboardSnapshot | undefined,
@@ -171,9 +174,19 @@ export function mergeSharedSettings(
     for (const [key, value] of Object.entries(patch.entries)) entries[key] = value;
   }
 
+  // Secret pointers are owned by the vault endpoints, but this fold still has to *drop* a
+  // pointer when its parameter is removed or downgraded to non-sensitive; otherwise the
+  // vault pointer survives and `normalizeBlackboard` synthesises the parameter back.
+  const secretRefs: Record<string, SecretRef> = { ...base.secretRefs };
+
   const paramsByKey = new Map<string, SharedParamMeta>(base.params.map((param) => [param.key, param]));
   if (patch.params !== undefined) {
-    for (const param of patch.params) paramsByKey.set(param.key, { ...param });
+    for (const param of patch.params) {
+      paramsByKey.set(param.key, { ...param });
+      // An explicit `secret:false` is a downgrade: the value lives in `entries` now, so the
+      // old vault pointer must go or the key stays "sensitive" on every later read.
+      if (param.secret === false) delete secretRefs[param.key];
+    }
   }
 
   const assetsById = new Map<string, SharedAssetMeta>(base.assets.map((asset) => [asset.slotId, asset]));
@@ -186,6 +199,7 @@ export function mergeSharedSettings(
       delete entries[key];
       paramsByKey.delete(key);
       assetsById.delete(key);
+      delete secretRefs[key];
       // A slot may have been added under a different slotId than its readable name; drop by
       // name too so "remove 品牌手册" does not silently keep a same-named slot.
       for (const [slotId, asset] of assetsById) {
@@ -208,7 +222,7 @@ export function mergeSharedSettings(
     entries,
     assetUris,
     params: [...paramsByKey.values()],
-    secretRefs: base.secretRefs,
+    secretRefs,
     assets: [...assetsById.values()],
   };
   const normalized = normalizeBlackboard(mergedRaw);

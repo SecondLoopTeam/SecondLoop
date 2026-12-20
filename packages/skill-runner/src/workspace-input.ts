@@ -1,7 +1,7 @@
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import { basename, join, posix } from 'node:path';
 import type { ArtifactEnvelope, ArtifactType, BlackboardSnapshot } from '@secondloop/core';
-import { normalizeBlackboard } from '@secondloop/core';
+import { normalizeBlackboard, secretFileName, secretParamEnvName, sharedAssetFileName } from '@secondloop/core';
 import { ARTIFACT_TYPES, artifactExtension } from './artifact-types.js';
 import type { SkillManifest } from './skill-manifest.js';
 
@@ -433,7 +433,10 @@ async function readSharedIndex(filePath: string): Promise<SharedIndex> {
 
 /** A path-safe, collision-free file name for one shared asset. */
 function uniqueSharedFileName(name: string, taken: Set<string>): string {
-  const base = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '') || 'asset';
+  // The deterministic name is the single source of truth (shared with `sandbox.ts`, `deps.ts`
+  // and `image-tool.ts`), so a Chinese asset keeps a stable, non-colliding path (Issue #33
+  // P0-4). The taken-set suffix only guards the pathological duplicate-name case.
+  const base = sharedAssetFileName(name);
   if (!taken.has(base)) {
     taken.add(base);
     return base;
@@ -549,8 +552,8 @@ function renderSharedParams(blackboard: BlackboardSnapshot): string {
   for (const param of normalized.params) {
     if (param.secret) {
       const filled = normalized.secretRefs[param.key]?.filled === true;
-      const envName = `SECRET_PARAM_${param.key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-      const fileName = param.key.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '') || 'secret';
+      const envName = secretParamEnvName(param.key);
+      const fileName = secretFileName(param.key);
       lines.push(
         `- ${param.key}: ${filled ? '已填值' : '待填写'}（敏感，值受控）；如需使用请读取环境变量 ${envName} 或文件 /workspace/input/secrets/${fileName}（仅本步骤显式引用时投递）`,
       );

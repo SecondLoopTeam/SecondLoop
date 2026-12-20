@@ -10,7 +10,15 @@ import type {
   StoragePort,
   UsageReport,
 } from '@secondloop/core';
-import { normalizeBlackboard, scrubKnownSecrets, scrubPatterns } from '@secondloop/core';
+import {
+  normalizeBlackboard,
+  scrubKnownSecrets,
+  scrubPatterns,
+  secretFileName,
+  secretParamEnvName,
+  sharedAssetFileName,
+  interpolate,
+} from '@secondloop/core';
 import type { SandboxLimits } from './config.js';
 import type { ContainerState, DockerEngine } from './docker.js';
 import { hmacSha256Hex } from './signing.js';
@@ -160,27 +168,33 @@ const ABORT_GRACE_SEC = 5;
 /** The `input/shared-index.json` file name (mirrors `packages/skill-runner/src/workspace-input.ts`). */
 const SHARED_INDEX_FILE_NAME = 'shared-index.json';
 
-/**
- * The env var name a controlled sensitive parameter is delivered under: `SECRET_PARAM_<KEY>`.
- * Key characters that are illegal in an env name collapse to `_`, and it is upper-cased.
- */
-export function secretParamEnvName(key: string): string {
-  return `SECRET_PARAM_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-}
+/** Text-ish artifact extensions whose body is scrubbed before it is stored (Issue #33 P0-2). */
+const TEXT_ARTIFACT_EXTENSIONS = new Set([
+  '.md',
+  '.markdown',
+  '.txt',
+  '.json',
+  '.csv',
+  '.tsv',
+  '.yaml',
+  '.yml',
+  '.xml',
+  '.html',
+  '.htm',
+  '.log',
+]);
 
-/** A path-safe file name for a secret or shared asset, mirroring the harness sanitiser. */
-export function safeSharedFileName(name: string): string {
-  const sanitized = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
-  return sanitized === '' ? 'asset' : sanitized;
-}
-
 /**
- * Write the explicitly referenced sensitive parameters into `input/secrets/<key>` and return
+ * Write the explicitly referenced sensitive parameters into `input/secrets/<file>` and return
  * the matching `SECRET_PARAM_<KEY>` environment variables for the container.
  *
  * This is the controlled delivery channel: only keys the executor resolved from an explicit
  * `{{param:key}}` reference are present, and the files are removed when the job finishes.
  * The plaintext never enters `prompt.txt` or `blackboard.json`.
+ *
+ * File/env names come from `@secondloop/core`'s shared naming functions so the file the harness
+ * writes is the exact name the prompt and the tools resolve — including two equal-length
+ * Chinese keys that used to collapse to one `____` file (Issue #33 P0-4).
  */
 async function writeSecretFiles(
   inputDir: string,
@@ -197,8 +211,10 @@ async function writeSecretFiles(
   const env: Record<string, string> = {};
   for (const key of keys) {
     const value = secretParams[key] ?? '';
-    const target = join(secretsDir, safeSharedFileName(key));
+    const target = join(secretsDir, secretFileName(key));
     await writeFile(target, value, 'utf8');
+    // The container runs as uid 10001 while the host writes as the host user, so the file must
+    // stay group/other-readable or the harness cannot read it. It is deleted at finish().
     await chmod(target, 0o644).catch(() => {});
     env[secretParamEnvName(key)] = value;
   }
@@ -259,64 +275,12 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
             `attempt ${params.attempt}.`,
             'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
           ].join(' ');
-    return `${base}${configBlock(params)}${sharedSettingsBlock(params)}${correctionsBlock(params)}`;
-  }
-
-  /**
-   * Surface the workflow's shared settings in the opening prompt (Issue #33).
-   *
-   * Non-sensitive parameters get their value; a sensitive parameter is only ever named, never
-   * inlined — the model is told the controlled channel (env `SECRET_PARAM_<KEY>` / file
-   * `/workspace/input/secrets/<key>`). Shared assets are listed with their mounted path so the
-   * model can read/upload/generate from a real file instead of a dead `sl://` URI.
-   */
-  function sharedSettingsBlock(params: DispatchSkillJobParams): string {
-    const normalized = normalizeBlackboard(params.blackboardSnapshot);
-    const lines: string[] = [];
-    const nonSecret = normalized.params.filter((param) => !param.secret);
-    const secrets = normalized.params.filter((param) => param.secret);
-    if (nonSecret.length > 0) {
-      lines.push('', '## 共享参数');
-      for (const param of nonSecret) {
-        const value = normalized.entries[param.key];
-        const rendered =
-          value === undefined
-            ? '（待填写）'
-            : typeof value === 'string'
-              ? value
-              : JSON.stringify(value);
-        lines.push(`- ${param.key}: ${rendered}`);
-      }
-    }
-    if (secrets.length > 0) {
-      lines.push('', '## 敏感参数（值受控，切勿在输出或日志中回显）');
-      for (const param of secrets) {
-        const filled = normalized.secretRefs[param.key]?.filled === true;
-        const envName = secretParamEnvName(param.key);
-        const filePath = `/workspace/input/secrets/${safeSharedFileName(param.key)}`;
-        lines.push(
-          `- ${param.key}: ${filled ? '已填值' : '待填写'}；如需使用请读取环境变量 ${envName} 或文件 ${filePath}（仅当本步骤显式引用 {{param:${param.key}}} 时才会投递）`,
-        );
-      }
-    }
-    if (normalized.assets.length > 0) {
-      lines.push('', '## 共享素材');
-      for (const asset of normalized.assets) {
-        const meta: string[] = [];
-        if (asset.mimeType !== undefined) meta.push(asset.mimeType);
-        if (asset.sizeBytes !== undefined) meta.push(`${String(asset.sizeBytes)} bytes`);
-        if (asset.purpose !== undefined) meta.push(`用途：${asset.purpose}`);
-        const descriptor = meta.length > 0 ? ` [${meta.join('，')}]` : '';
-        if (asset.uploaded) {
-          lines.push(
-            `- ${asset.name}（已上传）${descriptor}；本地路径：/workspace/input/shared/${safeSharedFileName(asset.name)}`,
-          );
-        } else {
-          lines.push(`- ${asset.name}（待上传）${descriptor}`);
-        }
-      }
-    }
-    return lines.length === 0 ? '' : `\n${lines.join('\n')}`;
+    // Issue #33 P1-3: the shared parameter/asset sections are rendered exactly once, by the
+    // container's `renderInputContext` (`packages/skill-runner/src/workspace-input.ts`) from the
+    // blackboard + shared index this job writes. This prompt only carries the task goal/config
+    // and operator corrections — adding a second shared-settings block here duplicated the
+    // prompt and could disagree with the prefetched paths.
+    return `${base}${configBlock(params)}${correctionsBlock(params)}`;
   }
 
   /**
@@ -341,13 +305,36 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const config = effectiveConfigOf(params);
     const entries = Object.entries(config).filter(([, value]) => value !== undefined);
     if (entries.length === 0) return '';
-    const configText = entries
-      .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
-      .join('\n');
-    const objective = typeof config['objective'] === 'string' ? config['objective'].trim() : '';
-    const extraBody = entries
+    const normalized = normalizeBlackboard(params.blackboardSnapshot);
+    const secretKeys = new Set(
+      normalized.params.filter((param) => param.secret).map((param) => param.key),
+    );
+    // Issue #33 P1-3: resolve `{{param:key}}` / `{{asset:name}}` inside the step config. A
+    // non-sensitive parameter and a shared asset resolve to their value / real local path; a
+    // sensitive parameter resolves only to a controlled-read hint, never its plaintext.
+    const renderConfigValue = (value: unknown): string => {
+      if (typeof value !== 'string') return JSON.stringify(value);
+      return interpolate(value, {
+        resolveParam: (key) => {
+          if (secretKeys.has(key)) {
+            return `（敏感参数 ${key}：请通过环境变量 ${secretParamEnvName(key)} 或文件 /workspace/input/secrets/${secretFileName(key)} 受控读取）`;
+          }
+          if (Object.prototype.hasOwnProperty.call(normalized.entries, key)) {
+            const entry = normalized.entries[key];
+            return typeof entry === 'string' ? entry : JSON.stringify(entry);
+          }
+          return undefined;
+        },
+        resolveAsset: (name) => `/workspace/input/shared/${sharedAssetFileName(name)}`,
+      }).text;
+    };
+    const renderedEntries = entries.map(([key, value]) => [key, renderConfigValue(value)] as const);
+    const configText = renderedEntries.map(([key, value]) => `${key}: ${value}`).join('\n');
+    const objectiveEntry = renderedEntries.find(([key]) => key === 'objective');
+    const objective = objectiveEntry === undefined ? '' : objectiveEntry[1].trim();
+    const extraBody = renderedEntries
       .filter(([key]) => key !== 'objective' && key !== 'browserProfileKey')
-      .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+      .map(([key, value]) => `${key}: ${value}`)
       .join('\n');
     // An explicit objective is not a reason to silently drop the skill's other parameters:
     // keep them below the objective so custom/variant skills still see their inputs.
@@ -386,6 +373,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   async function collectArtifacts(
     record: JobRecord,
     parsed: SandboxContainerOutput,
+    scrub: (text: string) => string,
   ): Promise<ArtifactEnvelope[]> {
     const storage = options.storage;
     if (storage === undefined) return [];
@@ -406,7 +394,24 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
       const key = `artifacts/${record.params.runId}/${record.params.nodeId}/${record.params.attempt}/${relativePath}`;
       const bytes = await readFile(absolutePath);
-      const storageUri = await storage.putObject(key, toArrayBuffer(bytes), guessMimeType(relativePath));
+      // Issue #33 P0-2: a text/JSON/Markdown/CSV artifact produced by an agentic step can
+      // echo a controlled secret. Scrub it before it reaches storage, and record the scrubbed
+      // byte length (never the pre-scrub one). Binary artifacts are uploaded byte-for-byte.
+      let storedBytes = bytes;
+      let sizeBytes = info.size;
+      const declaredType = typeof file.type === 'string' ? file.type : '';
+      const textualType =
+        declaredType === 'markdown' || declaredType === 'text' || declaredType === 'json';
+      if (isTextArtifactPath(relativePath) || textualType) {
+        const scrubbed = Buffer.from(scrub(bytes.toString('utf8')), 'utf8');
+        storedBytes = scrubbed;
+        sizeBytes = scrubbed.byteLength;
+      }
+      const storageUri = await storage.putObject(
+        key,
+        toArrayBuffer(storedBytes),
+        guessMimeType(relativePath),
+      );
 
       envelopes.push({
         artifactId: `${record.jobId}:${relativePath}`,
@@ -419,7 +424,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
         type: (typeof file.type === 'string' ? file.type : 'bundle') as ArtifactType,
         summary: relativePath,
         storageUri,
-        sizeBytes: info.size,
+        sizeBytes,
       });
     }
     return envelopes;
@@ -434,19 +439,21 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
     const logs = await options.docker.logs(record.containerId).catch(() => '');
     const parsed = parseContainerOutput(logs);
-    const artifacts = status === 'succeeded' ? await collectArtifacts(record, parsed) : [];
     // The harness's own JSON line is tried first: it carries the real cause ("image generation
     // failed with HTTP 554", "manifest rejected: ...") while the exit code only says *that*
     // it failed. Preferring the exit code hid every useful diagnostic behind `exit code 1`.
     const failureMessage = parsed.error ?? error;
 
-    // Issue #33: a controlled secret's plaintext must never reach the callback's error/logs.
-    // Scrub the known values (raw + encoded variants) and credential-shaped patterns.
+    // Issue #33: a controlled secret's plaintext must never reach the callback's error/logs
+    // or a stored artifact. Scrub the known values (raw + encoded variants) and
+    // credential-shaped patterns; the same scrub is used for text artifacts below.
     const secretValues = Object.values(
       (record.params as DispatchSkillJobParams & { secretParams?: Record<string, string> })
         .secretParams ?? {},
     );
     const scrub = (text: string): string => scrubPatterns(scrubKnownSecrets(text, secretValues));
+    const artifacts =
+      status === 'succeeded' ? await collectArtifacts(record, parsed, scrub) : [];
     const scrubbedError = failureMessage === undefined ? undefined : scrub(failureMessage);
     const scrubbedLogs = scrub(logs);
 
@@ -465,11 +472,12 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       logs: scrubbedLogs,
     };
 
-    // Kept next to the workspace, not inside output/: output/ is what the manifest describes,
-    // and a stray text file there would confuse `collectArtifacts`. This is the container's own
-    // account of what it did, which is the only way to explain a failed node — the exit code
-    // and the one-line summary both stop short of naming the tool call that went wrong.
-    await writeFile(join(record.workspaceDir, 'container.log'), logs, 'utf8').catch(() => {});
+    // Issue #33 P0-1: write the *scrubbed* container log. The raw log can echo a controlled
+    // secret's plaintext, and this file persists after finish() (only input/secrets is
+    // removed), so writing `logs` here leaked a secret to disk.
+    await writeFile(join(record.workspaceDir, 'container.log'), scrubbedLogs, 'utf8').catch(
+      () => {},
+    );
 
     // Read the logs before removing: AutoRemove would race the read.
     await options.docker.removeContainer(record.containerId).catch(() => {});
@@ -667,6 +675,10 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       } catch (error) {
         jobs.delete(jobId);
         await options.docker.removeContainer(containerId).catch(() => {});
+        // Issue #33 P0-1: a container that never started still has the controlled secret files
+        // on disk. Delete them (and the now-orphaned workspace) before rethrowing so a failed
+        // start cannot leave plaintext behind — this path never reaches finish().
+        await rm(workspaceDir, { recursive: true, force: true }).catch(() => {});
         throw error;
       }
       watch(record);
@@ -1067,4 +1079,11 @@ function guessMimeType(relativePath: string): string {
   if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.txt')) return 'text/plain';
   return 'application/octet-stream';
+}
+
+/** Whether an artifact's extension marks it as text we decode, scrub and re-encode. */
+function isTextArtifactPath(relativePath: string): boolean {
+  const dot = relativePath.lastIndexOf('.');
+  if (dot < 0) return false;
+  return TEXT_ARTIFACT_EXTENSIONS.has(relativePath.slice(dot).toLowerCase());
 }

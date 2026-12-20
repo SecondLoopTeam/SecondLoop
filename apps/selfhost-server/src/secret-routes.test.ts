@@ -172,6 +172,28 @@ describe('POST /workbench/secrets/reveal', () => {
     await expect(response.json()).resolves.toEqual({ value: null });
   });
 
+  it('emits an audit line naming actor/workspace/graph/key but never the value', async () => {
+    const { app, vault } = harness({
+      blackboard: blackboardWith({ apiKey: { vaultId: 'vault-api', version: 1, filled: true } }),
+    });
+    await vault.put({ workspaceId: 'ws-1', vaultId: 'vault-api', value: 'hunter2' });
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const response = await app.request(revealRequest({ graphId: 'g1', key: 'apiKey' }));
+    expect(response.status).toBe(200);
+
+    const audit = info.mock.calls
+      .map((call) => JSON.stringify(call))
+      .find((line) => line.includes('shared secret reveal'));
+    expect(audit).toBeDefined();
+    expect(audit).toContain('operator');
+    expect(audit).toContain('ws-1');
+    expect(audit).toContain('g1');
+    expect(audit).toContain('apiKey');
+    // The plaintext must never appear, even in the audit trail.
+    expect(audit).not.toContain('hunter2');
+  });
+
   it('degrades a deleted vault row (undo-resurrected pointer) to { value: null }', async () => {
     // The pointer exists in the draft but the vault row does not.
     const { app } = harness({
@@ -233,6 +255,19 @@ describe('PUT /workbench/secrets/:vaultId', () => {
       putRequest('vault-1', { graphId: 'g1', key: 'apiKey', value: 'x'.repeat(32 * 1024 + 1) }),
     );
     expect(tooBig.status).toBe(413);
+  });
+
+  it('treats an empty value as "not filled": clears the row and returns filled:false', async () => {
+    const { app, vault, store } = harness();
+    await vault.put({ workspaceId: 'ws-1', vaultId: 'vault-1', value: 'old' });
+
+    const response = await app.request(
+      putRequest('vault-1', { graphId: 'g1', key: 'apiKey', value: '' }),
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ filled: false, version: 0, vaultId: 'vault-1' });
+    // Consistent with reveal treating an empty stored value as null: the row is gone.
+    expect(store.has('ws-1\u0000vault-1')).toBe(false);
   });
 
   it('rejects an unauthenticated caller', async () => {

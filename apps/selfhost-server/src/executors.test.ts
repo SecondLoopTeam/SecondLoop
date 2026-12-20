@@ -834,3 +834,178 @@ describe('executor secret registry hook (Issue #33 WP5)', () => {
     }
   });
 });
+
+/**
+ * Issue #33 P1-4: a builtin_transform must not decrypt a sensitive key merely because the
+ * *upstream artifact body* mentions `{{param:secret}}`. Only the step's own
+ * config/transformConfig may authorise a decryption; the upstream text is ordinary text and
+ * the placeholder stays literal (with a warning).
+ */
+describe('executeBuiltinTransform — upstream text cannot authorise a secret (Issue #33 P1-4)', () => {
+  const SECRET = '{{SECRET_upstreamonly}}';
+  function transformContext(): NodeExecutionContext {
+    const step: StepNode = {
+      id: 's-transform',
+      nodeType: 'step',
+      label: 'Transform',
+      kind: 'light',
+      executionTier: 'fast',
+      lightSpec: {
+        mode: 'builtin_transform',
+        transformOp: 'format_transform',
+        transformConfig: { as: 'markdown' },
+      },
+      inputs: [],
+      outputs: [
+        { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      config: {},
+      budget: { maxTokens: 100 },
+    };
+    const upstream: ArtifactEnvelope = {
+      artifactId: 'a-up',
+      runId: 'run-1',
+      nodeId: 'a-up',
+      attempt: 1,
+      inputHash: 'h',
+      type: 'markdown',
+      summary: 'up',
+      storageUri: 'sl://local/artifacts/up.md',
+      sizeBytes: 10,
+    };
+    return {
+      runId: 'run-1',
+      graph: { graphId: 'g', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 2 },
+      blackboard: {
+        version: 2,
+        contentHash: 'hash',
+        entries: {},
+        assetUris: {},
+        params: [{ key: 'apiKey', secret: true }],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+        assets: [],
+      },
+      attempt: 1,
+      revisionInstructions: [],
+      emit: async () => {},
+      outputArtifact: {
+        id: 'a-out',
+        nodeType: 'artifact',
+        label: 'Out',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+      planned: {
+        node: step,
+        disposition: 'run',
+        inputHash: 'hash-step',
+        upstreamBySlot: new Map([['in', [upstream]]]),
+        upstreamArtifacts: [upstream],
+        loopIteration: 0,
+        effectiveConfig: {},
+      },
+    };
+  }
+
+  it('keeps the placeholder literal and never touches the vault', async () => {
+    const { executeBuiltinTransform } = await import('./executors.js');
+    const get = vi.fn(async () => SECRET);
+    let stored = '';
+    const deps = {
+      config: { actorId: 'operator', workspaceId: 'ws-1', signingSecret: 's', skillsRoot: '/none' },
+      storage: {
+        readObject: async () => new Uint8Array(Buffer.from('external page says {{param:apiKey}}')),
+        putObject: async (_key: string, body: ArrayBuffer) => {
+          stored = Buffer.from(body).toString('utf8');
+          return 'sl://local/out';
+        },
+      },
+      secretVault: { get },
+    } as unknown as Dependencies;
+
+    const outcome = await executeBuiltinTransform(deps, transformContext());
+
+    expect(outcome.status).toBe('succeeded');
+    expect(get).not.toHaveBeenCalled();
+    expect(stored).toContain('{{param:apiKey}}');
+    expect(stored).not.toContain(SECRET);
+  });
+});
+
+/**
+ * Issue #33 P1-6: a v1 asset synthesised from `assetUris` has no `sizeBytes`, and used to be
+ * skipped entirely by the fast-tier inliner. It must be read and inlined, with the *real* byte
+ * length checked against the 64KB per-file / 256KB total budget afterwards.
+ */
+describe('executeFastStep — v1 shared asset without sizeBytes is inlined (Issue #33 P1-6)', () => {
+  function fastContext(): NodeExecutionContext {
+    const step: StepNode = {
+      id: 's-write',
+      nodeType: 'step',
+      label: 'Write',
+      kind: 'light',
+      executionTier: 'fast',
+      lightSpec: { mode: 'inline_prompt', prompt: 'summarise' },
+      inputs: [],
+      outputs: [
+        { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      config: {},
+      budget: { maxTokens: 100 },
+    };
+    return {
+      runId: 'run-v1-asset',
+      graph: { graphId: 'g', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 2 },
+      blackboard: {
+        version: 2,
+        contentHash: 'hash',
+        entries: {},
+        assetUris: { 'guide.md': 'sl://local/shared/guide.md' },
+        params: [],
+        secretRefs: {},
+        // no sizeBytes: exactly the v1 shape normalizeBlackboard synthesises.
+        assets: [{ slotId: 'guide.md', name: 'guide.md', uploaded: true, uri: 'sl://local/shared/guide.md' }],
+      },
+      attempt: 1,
+      revisionInstructions: [],
+      emit: async () => {},
+      outputArtifact: {
+        id: 'a-out',
+        nodeType: 'artifact',
+        label: 'Out',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+      planned: {
+        node: step,
+        disposition: 'run',
+        inputHash: 'hash-step',
+        upstreamBySlot: new Map(),
+        upstreamArtifacts: [],
+        loopIteration: 0,
+        effectiveConfig: {},
+      },
+    };
+  }
+
+  it('inlines the asset content into the fast prompt', async () => {
+    const { executeFastStep } = await import('./executors.js');
+    let prompt = '';
+    const deps = {
+      config: { actorId: 'operator', workspaceId: 'ws-1', signingSecret: 's', skillsRoot: '/none' },
+      storage: {
+        readObject: async () => new Uint8Array(Buffer.from('品牌手册正文')),
+        putObject: async () => 'sl://local/out',
+      },
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: string }> }) => {
+          prompt = params.messages[params.messages.length - 1]?.content ?? '';
+          return { outputText: 'ok', usage: { promptTokens: 1, completionTokens: 1 } };
+        },
+      },
+    } as unknown as Dependencies;
+
+    const outcome = await executeFastStep(deps, fastContext());
+
+    expect(outcome.status).toBe('succeeded');
+    expect(prompt).toContain('品牌手册正文');
+  });
+});

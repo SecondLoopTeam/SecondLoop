@@ -171,3 +171,50 @@ describe('generate_image tool', () => {
     }
   });
 });
+
+/**
+ * Issue #33 P1-7: a Chinese asset name must resolve to the file the harness wrote under the
+ * deterministic naming function, not fail with missingReferences.
+ */
+describe('generate_image tool — Chinese reference asset name', () => {
+  it('resolves a Chinese name to its deterministic on-disk file', async () => {
+    const { sharedAssetFileName } = await import('@secondloop/core');
+    const root = await mkdtemp(join(tmpdir(), 'secondloop-image-cn-'));
+    try {
+      const outputDir = join(root, 'output');
+      const sharedDir = join(root, 'shared');
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(outputDir, { recursive: true });
+      await mkdir(sharedDir, { recursive: true });
+      const diskName = sharedAssetFileName('品牌 Logo.png');
+      await writeFile(join(sharedDir, diskName), PNG_BYTES);
+
+      const seen: { body: unknown }[] = [];
+      const tool = createImageTool({
+        proxyUrl: 'http://control.test/api/llm/proxy',
+        token: 'job-token',
+        modelRef: 'image-model',
+        outputDir,
+        sharedDir,
+        fetchImpl: async (_input, init) => {
+          seen.push({ body: JSON.parse(String(init?.body ?? '{}')) });
+          return new Response(
+            JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64') }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const result = await tool.execute('call-1', {
+        prompt: 'use the brand logo',
+        referenceAssetNames: ['品牌 Logo.png'],
+      });
+
+      expect(result.isError).toBeUndefined();
+      const body = seen[0]?.body as { referencePaths?: string[] };
+      expect(body.referencePaths).toEqual([join(sharedDir, diskName)]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

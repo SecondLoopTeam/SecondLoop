@@ -85,13 +85,19 @@ export function normalizeBlackboard(raw: unknown): BlackboardSnapshotV2 {
   // and half-written v2 drafts both read back complete.
   const params: SharedParamMeta[] = [];
   const seenParamKeys = new Set<string>();
+  // Keys a draft explicitly declares as non-sensitive. A stale vault pointer for one of
+  // these is a downgrade in flight: the value now lives in `entries`, so the pointer must not
+  // survive to make `normalizeBlackboard` treat the key as sensitive again.
+  const declaredNonSecret = new Set<string>();
   if (Array.isArray(record.params)) {
     for (const candidate of record.params) {
       if (!isRecord(candidate)) continue;
       const key = typeof candidate.key === 'string' ? candidate.key : '';
       if (key === '' || seenParamKeys.has(key)) continue;
       seenParamKeys.add(key);
-      params.push(normalizeParam(candidate, key));
+      const meta = normalizeParam(candidate, key);
+      if (!meta.secret) declaredNonSecret.add(key);
+      params.push(meta);
     }
   }
 
@@ -110,6 +116,10 @@ export function normalizeBlackboard(raw: unknown): BlackboardSnapshotV2 {
       secretRefs[key] = { vaultId, version: refVersion, filled: candidate.filled === true };
     }
   }
+
+  // Drop a stale pointer for a key the draft explicitly declares non-sensitive (a downgrade),
+  // so "敏感切非敏感" cannot leave the key sensitive on the next read.
+  for (const key of declaredNonSecret) delete secretRefs[key];
 
   for (const key of Object.keys(entries)) {
     if (seenParamKeys.has(key)) continue;

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { stat } from 'node:fs/promises';
+import { stat, realpath } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { basename, isAbsolute, resolve as resolvePath, sep } from 'node:path';
 import {
@@ -3955,13 +3955,23 @@ export function createSelfhostBrowserProvider(
       }
       // Map + whitelist before Playwright reads anything: a path outside the shared-asset /
       // controlled-temp roots, or a relative path, is refused here rather than after a read.
-      const hostPaths = paths.map((path) => {
+      const hostPaths: string[] = [];
+      for (const path of paths) {
         if (!isAllowedUploadHostPath(path, allowedUploadDirs)) {
           const name = typeof path === 'string' ? basename(path) : String(path);
           throw new Error(`拒绝读取 ${name}：文件不在本运行共享素材或受控临时目录内`);
         }
-        return resolvePath(path);
-      });
+        // Resolve symlinks and re-check containment: a symlink sitting inside an allowed root
+        // could otherwise point at `/etc/passwd` and slip past a prefix-only string check.
+        const real = await realpath(resolvePath(path)).catch(() => null);
+        if (real === null) {
+          throw new Error(`待上传的素材文件不存在或不可读：${basename(path)}`);
+        }
+        if (!isAllowedUploadHostPath(real, allowedUploadDirs)) {
+          throw new Error(`拒绝读取 ${basename(path)}：文件不在本运行共享素材或受控临时目录内`);
+        }
+        hostPaths.push(real);
+      }
       for (const hostPath of hostPaths) {
         const info = await stat(hostPath).catch(() => null);
         if (info === null || !info.isFile()) {

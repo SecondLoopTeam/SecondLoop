@@ -55,16 +55,27 @@ function encodedVariants(value: string): string[] {
 }
 
 /**
+ * Shortest known value that is scrubbed verbatim.
+ *
+ * A one- or two-character "secret" replaced across a whole log destroys every occurrence of
+ * that character in unrelated text (a value of `"a"` would turn the entire message into `***`).
+ * Values below this length are left alone: the false-negative is the safer failure mode than
+ * corrupting every log line, event and artifact that happens to contain the character.
+ */
+export const MIN_KNOWN_SECRET_LENGTH = 4;
+
+/**
  * Replace every occurrence of each known secret — raw and encoded — with the placeholder.
  *
- * `values` may contain duplicates and empties; empties are ignored so an unset parameter cannot
- * blank out the whole string.
+ * `values` may contain duplicates and empties; empties and very short values are ignored so an
+ * unset or trivially short parameter cannot blank out the whole string.
  */
 export function scrubKnownSecrets(text: string, values: readonly string[]): string {
   if (text === '') return text;
   const variants = new Set<string>();
   for (const value of values) {
     if (typeof value !== 'string' || value === '') continue;
+    if (value.length < MIN_KNOWN_SECRET_LENGTH) continue;
     for (const variant of encodedVariants(value)) variants.add(variant);
   }
   let out = text;
@@ -75,9 +86,17 @@ export function scrubKnownSecrets(text: string, values: readonly string[]): stri
   return out;
 }
 
-/** `key = value` for anything that looks like a credential key, preserving the key name. */
+/**
+ * `key = value` for anything that looks like a credential key, preserving the key name.
+ *
+ * The leading `\b` stops `max_token`, `access_token`-style compounds that are not in the list,
+ * and identifier suffixes from being read as a bare `token`. The `"?` after the key lets the
+ * JSON form `{"token":"xyz"}` match (the quote sits between the key and the colon), which the
+ * old regex missed entirely. `true`/`false`/`null` values are left untouched by the replacer
+ * below, so `secret: true` is not corrupted.
+ */
 const CREDENTIAL_ASSIGNMENT =
-  /(passphrase|pass[w]ord|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\b\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi;
+  /\b(passphrase|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|auth[_-]?token)"?\s*[:=]\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}]+)/gi;
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/g;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
@@ -89,7 +108,12 @@ const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/gi;
 export function scrubPatterns(text: string): string {
   if (text === '') return text;
   let out = text;
-  out = out.replace(CREDENTIAL_ASSIGNMENT, (_match, key: string) => `${key}=${SCRUB_PLACEHOLDER}`);
+  out = out.replace(CREDENTIAL_ASSIGNMENT, (match, key: string, rawValue: string) => {
+    // A boolean/null marker is configuration, not a credential.
+    const bare = rawValue.replace(/^["']|["']$/g, '').trim();
+    if (/^(true|false|null)$/iu.test(bare)) return match;
+    return `${key}=${SCRUB_PLACEHOLDER}`;
+  });
   out = out.replace(BEARER_TOKEN, `Bearer ${SCRUB_PLACEHOLDER}`);
   out = out.replace(AWS_ACCESS_KEY, SCRUB_PLACEHOLDER);
   out = out.replace(OPENAI_KEY, SCRUB_PLACEHOLDER);

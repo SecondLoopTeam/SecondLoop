@@ -162,6 +162,28 @@ describe('shared-settings pure helpers', () => {
     expect(next.secretRefs).toEqual({});
   });
 
+  it('withParam downgrades a sensitive key: drops the vault pointer and writes the value', () => {
+    const start = board({
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'v', version: 2, filled: true } },
+    });
+    const next = withParam(start, { key: 'apiKey', value: 'plain-now' });
+    expect(next.secretRefs).toEqual({});
+    expect(next.entries.apiKey).toBe('plain-now');
+    expect(next.params).toEqual([{ key: 'apiKey', secret: false }]);
+  });
+
+  it('withSecretPlaceholder renames a sensitive key, dropping the old pointer', () => {
+    const start = board({
+      params: [{ key: 'old', secret: true }],
+      secretRefs: { old: { vaultId: 'v-old', version: 1, filled: true } },
+    });
+    const next = withSecretPlaceholder(start, 'dbKey', 'v-new', 'old');
+    expect(next.secretRefs.old).toBeUndefined();
+    expect(next.secretRefs.dbKey).toEqual({ vaultId: 'v-new', version: 0, filled: false });
+    expect(next.params).toEqual([{ key: 'dbKey', secret: true }]);
+  });
+
   it('withPendingAsset adds an uploaded:false slot; withoutAsset drops it and cleans assetUris', () => {
     const added = withPendingAsset(board(), { slotId: 'slot-logo', name: '品牌 Logo', purpose: '角标' });
     expect(added.assets).toEqual([
