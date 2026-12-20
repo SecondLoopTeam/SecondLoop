@@ -4,6 +4,7 @@ import { Icon } from '../icons/Icon.js';
 import { BuildStageTimeline } from './BuildStageTimeline.js';
 import { BuildMiniCapsule } from './BuildMiniCapsule.js';
 import { formatElapsed } from './BuildProgressCard.js';
+import { humanizeValidationReason, nodeLabelsFromGraph } from './build-humanize.js';
 
 /**
  * The docked progress panel (stage 3) that frees the canvas for the draft preview.
@@ -72,6 +73,11 @@ export function BuildProgressDock(props: {
   }
 
   const repairing = progress.status === 'repairing';
+  const nodeLabels = nodeLabelsFromGraph(progress.draftGraph);
+  const repairReasonText =
+    progress.repairReason === null
+      ? null
+      : humanizeValidationReason(progress.repairReason, nodeLabels);
 
   return (
     <aside
@@ -113,11 +119,19 @@ export function BuildProgressDock(props: {
       </div>
 
       <div className="space-y-3 p-3.5">
-        <BuildStageTimeline stages={progress.stages} variant="dock" />
+        <BuildStageTimeline
+          stages={progress.stages}
+          variant="dock"
+          status={progress.status}
+          round={progress.round}
+          pauseType={progress.pauseType}
+          stepCount={progress.draftGraph?.nodes.length ?? 0}
+          edgeCount={progress.draftGraph?.edges.length ?? 0}
+        />
 
-        {repairing && progress.repairReason !== null ? (
-          <div className="rounded-lg border border-warning-soft/60 bg-warning-soft/40 p-2.5 font-body-sm text-body-sm leading-relaxed text-text-primary">
-            {progress.repairReason}
+        {repairing && repairReasonText !== null && repairReasonText !== '' ? (
+          <div className="rounded-lg border border-warning/30 bg-warning/15 p-2.5 font-body-sm text-body-sm leading-relaxed text-warning-ink">
+            {repairReasonText}
           </div>
         ) : null}
 
@@ -140,7 +154,7 @@ export function BuildProgressDock(props: {
               <div className="mt-1.5 space-y-1 border-l-2 border-border/60 pl-2 font-body-sm text-body-sm text-text-secondary">
                 {progress.roundLog.map((entry) => (
                   <div key={`${String(entry.round)}-${entry.reason}`}>
-                    · 第 {entry.round} 轮：{entry.reason}
+                    · 第 {entry.round} 轮：{humanizeValidationReason(entry.reason, nodeLabels)}
                   </div>
                 ))}
               </div>

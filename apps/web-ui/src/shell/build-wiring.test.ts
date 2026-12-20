@@ -15,6 +15,8 @@ function read(relative: string): string {
 
 const app = read('../App.tsx');
 const canvas = read('../../../../packages/ui-canvas/src/Canvas.tsx');
+const topBar = read('./TopBar.tsx');
+const recovery = read('./BuildRecoveryCard.tsx');
 
 describe('build overlay lifecycle (P0-3)', () => {
   it('closes the overlay when switching or creating a workflow, not just clearing a flag', () => {
@@ -29,8 +31,10 @@ describe('build overlay lifecycle (P0-3)', () => {
     expect(app).not.toContain("name: '后台建流任务'");
   });
 
-  it('feeds the full recoverable list to the badge (count includes failed/stopped)', () => {
-    expect(app).toMatch(/const resumableBuilds = activeBuilds;/u);
+  it('feeds the background jobs (excluding the foreground one) to the badge', () => {
+    expect(app).toMatch(
+      /const resumableBuilds = activeBuilds\.filter\(\s*\(entry\) => entry\.creationId !== buildJob\?\.creationId,?\s*\);/u,
+    );
     expect(app).toContain('jobs={resumableBuilds}');
   });
 });
@@ -42,5 +46,42 @@ describe('build disables canvas shortcuts (P1-7) and restores attribution', () =
 
   it('keeps the React Flow attribution hidden', () => {
     expect(canvas).toContain('proOptions={{ hideAttribution: true }}');
+  });
+});
+
+describe('R1 UX fixes', () => {
+  it('optimistically updates the 2B badge after stop/continue/retry/regenerate/abandon', () => {
+    expect(app).toMatch(/const refreshActiveBuilds = useCallback\(/u);
+    expect(app).toMatch(/handleStopBuild = useCallback[\s\S]*?patchActiveBuild\(id, 'stopped'\)[\s\S]*?refreshActiveBuilds\(\)/u);
+    expect(app).toMatch(/handleContinueBuild = useCallback[\s\S]*?patchActiveBuild\(id, 'running'\)[\s\S]*?refreshActiveBuilds\(\)/u);
+    expect(app).toMatch(/handleRetryBuild = useCallback[\s\S]*?patchActiveBuild\(id, 'running'\)[\s\S]*?refreshActiveBuilds\(\)/u);
+    expect(app).toMatch(/handleRegenerateBuild = useCallback[\s\S]*?patchActiveBuild\(id, 'running'\)[\s\S]*?refreshActiveBuilds\(\)/u);
+    expect(app).toMatch(/handleAbandonBuild = useCallback[\s\S]*?setActiveBuilds\(\(list\) => list\.filter/u);
+  });
+
+  it('hides the floor chrome (modify-workflow, run data, zoom) while a build owns the canvas', () => {
+    expect(app).toMatch(/buildJob === null \? \(\s*<ZoomCluster/u);
+    expect(app).toContain('dataPanelExpanded || buildJob !== null ? null : (');
+    expect(app).toMatch(/buildJob === null \? \(\s*<WorkflowAgentPanel/u);
+    expect(app).toContain('buildJob === null && !isBlankGraph && dataPanelExpanded ? (');
+  });
+
+  it('fits the settled canvas once with padding after it mounts', () => {
+    expect(app).toContain('fitAfterBuildRef.current = true');
+    expect(app).toMatch(/if \(!fitAfterBuildRef\.current\) return;[\s\S]*?setFitViewKey/u);
+    expect(canvas).toContain('fitViewOptions={{ padding: 0.2 }}');
+  });
+
+  it('guards an empty edited request before regenerating', () => {
+    expect(app).toMatch(
+      /handleRegenerateBuild = useCallback[\s\S]*?const trimmed = instruction\.trim\(\);[\s\S]*?if \(trimmed === ''\) return;/u,
+    );
+    expect(recovery).toContain('resolveRegenerateInstruction');
+    expect(recovery).toContain('disabled={regenerateInstruction === null}');
+  });
+
+  it('lets the top bar shrink its left cluster instead of clipping the right cluster', () => {
+    expect(topBar).toContain('md:min-w-0 md:flex-1');
+    expect(topBar).toContain('md:shrink');
   });
 });

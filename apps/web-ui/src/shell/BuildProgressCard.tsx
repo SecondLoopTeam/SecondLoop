@@ -70,16 +70,24 @@ export function BuildProgressCard(props: {
       </div>
 
       <div className="px-space-xl py-5">
-        <BuildStageTimeline stages={progress.stages} variant="card" />
-        {progress.stages[1]?.status === 'active' ? (
-          <div className="mt-3 pl-8">
-            <ThinkingStream
-              reasoning={progress.reasoning}
-              contentChars={progress.heartbeat?.contentChars ?? progress.contentChars}
-              reasoningChars={progress.reasoningChars}
-            />
-          </div>
-        ) : null}
+        <BuildStageTimeline
+          stages={progress.stages}
+          variant="card"
+          status={progress.status}
+          round={progress.round}
+          pauseType={progress.pauseType}
+          stepCount={progress.draftGraph?.nodes.length ?? 0}
+          edgeCount={progress.draftGraph?.edges.length ?? 0}
+          thinking={
+            progress.stages[1]?.status === 'active' ? (
+              <ThinkingStream
+                reasoning={progress.reasoning}
+                contentChars={progress.heartbeat?.contentChars ?? progress.contentChars}
+                reasoningChars={progress.reasoningChars}
+              />
+            ) : null
+          }
+        />
       </div>
     </section>
   );

@@ -45,12 +45,12 @@ export function BuildResumeBadge(props: {
       type="button"
       onClick={props.onResume}
       title="点击切回后台建流任务"
-      className="inline-flex items-center gap-1.5 rounded-full border border-warning-soft bg-warning-soft/40 px-2.5 py-1 transition-all hover:bg-warning-soft/70 active:scale-95"
+      className="inline-flex min-w-0 shrink-0 items-center gap-1.5 rounded-full border border-warning-soft bg-warning-soft/40 px-2.5 py-1 transition-all hover:bg-warning-soft/70 active:scale-95"
       data-build-resume-badge="true"
     >
-      <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-warning" />
-      <span className="font-label-sm text-label-sm text-warning-ink">{label}</span>
-      <Icon name="arrow_forward" size={14} className="text-warning-ink" />
+      <span className="h-1.5 w-1.5 shrink-0 animate-pulse-dot rounded-full bg-warning" />
+      <span className="min-w-0 truncate font-label-sm text-label-sm text-warning-ink">{label}</span>
+      <Icon name="arrow_forward" size={14} className="shrink-0 text-warning-ink" />
     </button>
   );
 }

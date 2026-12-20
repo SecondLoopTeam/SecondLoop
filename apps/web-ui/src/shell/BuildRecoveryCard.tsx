@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { BuildJobUiStatus, BuildProgressState } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { BuildStageTimeline } from './BuildStageTimeline.js';
+import { humanizeValidationReason, nodeLabelsFromGraph } from './build-humanize.js';
 
 /**
  * The "keep the scene" recovery card (2B), shared by the soft-pause, manual-stop and failure
@@ -50,6 +51,12 @@ export function recoveryDescription(
   return '建流任务当前不可继续。';
 }
 
+/** Trim the edited request; an empty box must never overwrite the stored instruction. */
+export function resolveRegenerateInstruction(edited: string): string | null {
+  const trimmed = edited.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
 export function BuildRecoveryCard(props: {
   status: BuildJobUiStatus;
   pauseType: 'duplicate' | 'max_rounds' | null;
@@ -70,6 +77,12 @@ export function BuildRecoveryCard(props: {
     setEdited(props.instruction);
   }, [props.instruction]);
   const showContinue = props.status === 'paused' && props.onContinue !== undefined;
+  const nodeLabels = nodeLabelsFromGraph(props.progress.draftGraph);
+  const failedMessage =
+    props.failedMessage === null
+      ? null
+      : humanizeValidationReason(props.failedMessage, nodeLabels);
+  const regenerateInstruction = resolveRegenerateInstruction(edited);
 
   return (
     <section
@@ -96,13 +109,21 @@ export function BuildRecoveryCard(props: {
             {recoveryHeading(props.status, props.pauseType, props.progress.round)}
           </h1>
           <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
-            {recoveryDescription(props.status, props.pauseType, props.failedMessage)}
+            {recoveryDescription(props.status, props.pauseType, failedMessage)}
           </p>
         </div>
       </div>
 
       <div className="mt-4 space-y-2.5 rounded-lg border border-border/60 bg-surface-sunken/60 p-3">
-        <BuildStageTimeline stages={props.progress.stages} variant="dock" />
+        <BuildStageTimeline
+          stages={props.progress.stages}
+          variant="dock"
+          status={props.status}
+          round={props.progress.round}
+          pauseType={props.pauseType}
+          stepCount={props.progress.draftGraph?.nodes.length ?? 0}
+          edgeCount={props.progress.draftGraph?.edges.length ?? 0}
+        />
         {props.progress.roundLog.length > 0 ? (
           <div className="border-t border-border/50 pt-2">
             <button
@@ -124,7 +145,7 @@ export function BuildRecoveryCard(props: {
               <div className="mt-2.5 space-y-1.5 border-l-2 border-warning-soft pl-4 font-body-sm text-body-sm text-text-secondary">
                 {props.progress.roundLog.map((entry) => (
                   <div key={`${String(entry.round)}-${entry.reason}`} className="flex items-start justify-between gap-2">
-                    <span>第 {entry.round} 轮：{entry.reason}</span>
+                    <span>第 {entry.round} 轮：{humanizeValidationReason(entry.reason, nodeLabels)}</span>
                   </div>
                 ))}
               </div>
@@ -148,7 +169,9 @@ export function BuildRecoveryCard(props: {
           className="w-full resize-none rounded-lg border border-border bg-surface px-3 py-2 font-body-md text-body-md text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
         />
         <span className="font-label-sm text-label-sm text-text-secondary">
-          可补充字段或格式要求，无需重新输入
+          {regenerateInstruction === null
+            ? '修改后的需求不能为空；如需保持原需求可直接点「原样重试」'
+            : '可补充字段或格式要求，无需重新输入'}
         </span>
       </div>
 
@@ -163,8 +186,12 @@ export function BuildRecoveryCard(props: {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => props.onRegenerate(edited)}
-            className="h-8 whitespace-nowrap rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken active:scale-95"
+            disabled={regenerateInstruction === null}
+            onClick={() => {
+              if (regenerateInstruction === null) return;
+              props.onRegenerate(regenerateInstruction);
+            }}
+            className="h-8 whitespace-nowrap rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken active:scale-95 disabled:cursor-not-allowed disabled:opacity-50"
           >
             按修改后需求重新生成
           </button>

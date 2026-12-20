@@ -12,6 +12,7 @@
     { "name": "resume-2b-badge-present", "action": "assert", "expect": { "text": "后台建流 · 1 个任务待恢复" } },
     { "name": "resume-build-job", "action": "click", "target": "后台建流 · 1 个任务待恢复" },
     { "name": "resume-settle", "action": "wait", "ms": 1800 },
+    { "name": "foreground-paused-pill", "action": "assert", "expect": { "text": "新建工作流 · 已暂停" } },
     { "name": "draft-only-hint", "action": "assert", "expect": { "text": "未通过最终校验 · 仅草稿预览" } },
     { "name": "recovery-title", "action": "assert", "expect": { "text": "自动修复已暂停" } },
     { "name": "editable-requirement", "action": "assert", "expect": { "text": "微调需求（可选）" } },
@@ -27,7 +28,7 @@
     { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
     { "name": "wide-settle", "action": "wait", "ms": 600 },
     { "name": "wide-recovery-title", "action": "assert", "expect": { "text": "自动修复已暂停" } },
-    { "name": "wide-badge", "action": "assert", "expect": { "text": "后台建流 · 1 个任务待恢复" } },
+    { "name": "wide-paused-pill", "action": "assert", "expect": { "text": "新建工作流 · 已暂停" } },
     { "name": "probe-overlap-dark-1440", "action": "assert", "probe": ["overlap"] }
   ]
 }

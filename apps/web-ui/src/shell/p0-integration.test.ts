@@ -387,9 +387,10 @@ describe('run data panel docking (P1-4)', () => {
 
   it('draws only the collapsed capsule inside the canvas, and only while collapsed', () => {
     expect(app).not.toContain('expanded={dataPanelExpanded}');
-    expect(app).toContain('{dataPanelExpanded ? null : (');
+    // Also hidden while a build foreground owns the canvas (buildJob !== null).
+    expect(app).toContain('{dataPanelExpanded || buildJob !== null ? null : (');
     expect(app).toMatch(
-      /dataPanelExpanded \? null : \(\s*<div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-\[calc\(50%\+8px\)\]">\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}/u,
+      /dataPanelExpanded \|\| buildJob !== null \? null : \(\s*<div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-\[calc\(50%\+8px\)\]">\s*<div className="pointer-events-auto">\{renderRunDataPanel\(false\)\}/u,
     );
   });
 

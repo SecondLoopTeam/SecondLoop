@@ -526,8 +526,30 @@ export function App() {
   const [completionToast, setCompletionToast] = useState<BuildSettledSummary | null>(null);
   /** Guards the settle→reload transition so a replayed `settled` cannot reload twice. */
   const settledHandledRef = useRef<string | null>(null);
+  /** Set when a build settles so the freshly mounted Canvas gets one fitView with padding. */
+  const fitAfterBuildRef = useRef(false);
   /** Active/recoverable jobs for the 2B top-bar badge, polled from `listActiveBuildJobs`. */
   const [activeBuilds, setActiveBuilds] = useState<ActiveBuildJobSummary[]>([]);
+  /** Re-read the 2B badge list immediately (after an action, so it never waits for the poll). */
+  const refreshActiveBuilds = useCallback(async (): Promise<void> => {
+    try {
+      const list = await listActiveBuildJobs();
+      setActiveBuilds(list);
+    } catch {
+      // Badge only; keep the last known list on a transient failure.
+    }
+  }, []);
+  /** Optimistically move one job's status so the badge updates before the refetch lands. */
+  const patchActiveBuild = useCallback(
+    (creationId: string, status: ActiveBuildJobSummary['status']): void => {
+      setActiveBuilds((list) =>
+        list.map((entry) =>
+          entry.creationId === creationId ? { ...entry, status } : entry,
+        ),
+      );
+    },
+    [],
+  );
   const buildStream = useBuildJobStream(buildJob?.creationId ?? null, { token: operatorToken() });
   const buildProgress = useMemo(
     () => buildStream.events.reduce(projectBuildEvent, initBuildProgress(buildJob?.graphId ?? '')),
@@ -2314,58 +2336,83 @@ export function App() {
           name,
           instruction,
         });
+        // Pull the new job into the badge list now so switching away shows it without waiting
+        // for the poll (the badge itself hides the foreground job by creationId).
+        void refreshActiveBuilds();
       } catch (cause) {
         reportError(cause);
       }
     },
-    [reportError],
+    [refreshActiveBuilds, reportError],
   );
 
   const handleStopBuild = useCallback(async () => {
     if (buildJob === null) return;
+    const id = buildJob.creationId;
+    // Optimistic badge update; the refetch after the call corrects any drift.
+    patchActiveBuild(id, 'stopped');
     try {
-      await stopBuildJob(buildJob.creationId);
+      await stopBuildJob(id);
     } catch (cause) {
       reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
     }
-  }, [buildJob, reportError]);
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
 
   const handleContinueBuild = useCallback(async () => {
     if (buildJob === null) return;
+    const id = buildJob.creationId;
+    patchActiveBuild(id, 'running');
     try {
-      await continueBuildJob(buildJob.creationId);
+      await continueBuildJob(id);
     } catch (cause) {
       reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
     }
-  }, [buildJob, reportError]);
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
 
   const handleRetryBuild = useCallback(async () => {
     if (buildJob === null) return;
+    const id = buildJob.creationId;
+    patchActiveBuild(id, 'running');
     try {
-      await retryBuildJob(buildJob.creationId);
+      await retryBuildJob(id);
     } catch (cause) {
       reportError(cause);
+    } finally {
+      void refreshActiveBuilds();
     }
-  }, [buildJob, reportError]);
+  }, [buildJob, patchActiveBuild, refreshActiveBuilds, reportError]);
 
   const handleRegenerateBuild = useCallback(
     async (instruction: string) => {
       if (buildJob === null) return;
+      const trimmed = instruction.trim();
+      // Never send the empty string: it would blank the stored request on retry.
+      if (trimmed === '') return;
+      const id = buildJob.creationId;
+      patchActiveBuild(id, 'running');
       try {
-        await retryBuildJob(buildJob.creationId, instruction);
+        await retryBuildJob(id, trimmed);
         setBuildJob((current) =>
-          current === null ? current : { ...current, instruction },
+          current === null ? current : { ...current, instruction: trimmed },
         );
       } catch (cause) {
         reportError(cause);
+      } finally {
+        void refreshActiveBuilds();
       }
     },
-    [buildJob, reportError],
+    [buildJob, patchActiveBuild, refreshActiveBuilds, reportError],
   );
 
   const handleAbandonBuild = useCallback(async () => {
     if (buildJob === null) return;
     const id = buildJob.creationId;
+    // Optimistically drop it from the badge list; refetch confirms.
+    setActiveBuilds((list) => list.filter((entry) => entry.creationId !== id));
     try {
       await abandonBuildJob(id);
     } catch (cause) {
@@ -2375,8 +2422,9 @@ export function App() {
       // the overlay: the blank state underneath was never replaced.
       settledHandledRef.current = id;
       setBuildJob(null);
+      void refreshActiveBuilds();
     }
-  }, [buildJob, reportError]);
+  }, [buildJob, refreshActiveBuilds, reportError]);
 
   const handleResumeBuild = useCallback(() => {
     const target = activeBuilds.find((entry) => entry.creationId !== buildJob?.creationId);
@@ -2401,24 +2449,13 @@ export function App() {
   }, [buildJob]);
 
   // Poll listActiveBuildJobs so the 2B resume badge reflects background jobs (best effort:
-  // a failed poll must never raise a canvas error the operator cannot act on).
+  // a failed poll must never raise a canvas error the operator cannot act on). The actions
+  // above also refetch immediately, so an operator never waits out the 5s interval.
   useEffect(() => {
-    let active = true;
-    const load = async (): Promise<void> => {
-      try {
-        const list = await listActiveBuildJobs();
-        if (active) setActiveBuilds(list);
-      } catch {
-        // Badge only; keep the last known list on a transient failure.
-      }
-    };
-    void load();
-    const timer = setInterval(() => void load(), 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, []);
+    void refreshActiveBuilds();
+    const timer = setInterval(() => void refreshActiveBuilds(), 5000);
+    return () => clearInterval(timer);
+  }, [refreshActiveBuilds]);
 
   // When the job settles, load the persisted graph (its positions already written) and let
   // the real Canvas take over, then show the 6-second completion toast.
@@ -2433,24 +2470,37 @@ export function App() {
         await refreshWorkflows();
         chooseGraphId(summary?.graphId ?? buildJob.graphId);
         dispatch(resetPreviewFromWorkbench(await workbench.reload()));
-        setFitViewKey((value) => value + 1);
+        // Fit once the Canvas actually mounts with the persisted graph (see the effect below).
+        fitAfterBuildRef.current = true;
         if (summary !== null) setCompletionToast(summary);
       } catch (cause) {
         reportError(cause);
       } finally {
         setBuildJob(null);
+        void refreshActiveBuilds();
       }
     })();
   }, [
     buildProgress.status,
     buildProgress.settled,
     buildJob,
+    refreshActiveBuilds,
     refreshWorkflows,
     chooseGraphId,
     workbench,
     dispatch,
     reportError,
   ]);
+
+  // After a settled build hands the canvas back, trigger exactly one fitView once the real
+  // Canvas is mounted with the persisted graph, so the first frame is not clipped left/right.
+  useEffect(() => {
+    if (!fitAfterBuildRef.current) return;
+    if (buildJob !== null) return;
+    if (graph === null || graph.nodes.length === 0) return;
+    fitAfterBuildRef.current = false;
+    setFitViewKey((value) => value + 1);
+  }, [buildJob, graph]);
 
   /**
    * Give an empty graph its first node.
@@ -3765,10 +3815,13 @@ export function App() {
 
   /**
    * Background/recoverable jobs for the 2B badge. Protocol #4: the list endpoint already
-   * returns every recoverable job (running, paused, failed, stopped), so the badge counts the
-   * returned entries directly and lets each status read as 进行中 or 待恢复.
+   * returns every recoverable job (running, paused, failed, stopped). The job currently open
+   * foreground is excluded so the same task never renders both the status pill and a resume
+   * badge (and never overflows the 1280/1440 top bar); it only reappears after switching away.
    */
-  const resumableBuilds = activeBuilds;
+  const resumableBuilds = activeBuilds.filter(
+    (entry) => entry.creationId !== buildJob?.creationId,
+  );
 
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
@@ -4161,7 +4214,7 @@ export function App() {
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
         buildSlot={
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             {buildJob !== null && buildProgress.status !== 'settled' ? (
               <BuildStatusPill status={buildProgress.status} />
             ) : null}
@@ -4490,6 +4543,9 @@ export function App() {
                 </div>
               )}
 
+              {/* The build overlay owns the canvas: zoom controls and the run-data capsule
+                  belong to the settled canvas, not to a draft in progress. */}
+              {buildJob === null ? (
               <ZoomCluster
                 zoomPercent={zoomPercent}
                 onZoomIn={() => setZoom((value) => Math.min(2.5, value + 0.1))}
@@ -4497,6 +4553,7 @@ export function App() {
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />
+              ) : null}
 
               {/* Collapsed, the run-data panel is a capsule on the canvas floor just left
                   of the "修改工作流" trigger (both anchor to the canvas centre, so they sit
@@ -4505,7 +4562,7 @@ export function App() {
                   row), so the canvas — and the zoom cluster, the minimap and the trigger
                   capsule with it — gives up the panel's height instead of being covered
                   by it. */}
-              {dataPanelExpanded ? null : (
+              {dataPanelExpanded || buildJob !== null ? null : (
                 <div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]">
                   <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
                 </div>
@@ -4545,6 +4602,9 @@ export function App() {
           )}
         </section>
 
+        {/* The "修改工作流" capsule hides while a build foreground owns the canvas, so the
+            draft preview / recovery card is never sharing the floor with unrelated chrome. */}
+        {buildJob === null ? (
         <WorkflowAgentPanel
           key={activeGraphId ?? 'default'}
           activeGraphId={activeGraphId}
@@ -4570,6 +4630,7 @@ export function App() {
           seedInstruction={agentSeed?.text}
           seedNonce={agentSeed?.nonce}
         />
+        ) : null}
 
         {selectedNode === undefined ? null : (
           <NodeDetailDrawer
@@ -4642,7 +4703,7 @@ export function App() {
           whole point: the canvas row loses exactly the panel's height, so the zoom cluster,
           the minimap and the "修改工作流" capsule stay on the canvas floor, above the
           panel, with no overlap in either theme. */}
-      {!isBlankGraph && dataPanelExpanded ? (
+      {buildJob === null && !isBlankGraph && dataPanelExpanded ? (
         <div data-run-data-dock="" className="flex-none border-t border-border bg-surface">
           {renderRunDataPanel(true)}
         </div>

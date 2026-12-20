@@ -845,6 +845,7 @@ function CanvasSurface(props: CanvasProps) {
         minZoom={MIN_CANVAS_ZOOM}
         maxZoom={MAX_CANVAS_ZOOM}
         fitView
+        fitViewOptions={{ padding: 0.2 }}
         proOptions={{ hideAttribution: true }}
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >

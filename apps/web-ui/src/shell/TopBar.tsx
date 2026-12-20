@@ -113,7 +113,7 @@ function PendingButton(props: { labels: string; onFocusApprovals(): void }) {
 export function TopBar(props: TopBarProps) {
   return (
     <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:overflow-hidden lg:py-0">
-      <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:flex-none">
+      <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:min-w-0 md:flex-1">
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white">
             <Icon name="hub" size={14} />
@@ -126,7 +126,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenWorkflowMenu}
-          className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[104px] md:flex-none md:shrink-0"
+          className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[64px] md:max-w-[168px] md:flex-initial md:shrink"
         >
           <Icon name="account_tree" size={14} className="text-text-secondary" />
           <span className="min-w-0 max-w-[168px] truncate" title={props.workflowName}>
@@ -138,7 +138,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenRunMenu}
-          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-none md:shrink-0"
+          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[168px] md:min-w-[72px] md:shrink"
         >
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_TONE_DOT[props.runTone]}`} />
           <span className="min-w-0 truncate whitespace-nowrap font-mono-md text-xs" title={props.runLabel}>
