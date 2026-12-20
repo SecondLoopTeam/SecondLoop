@@ -482,6 +482,14 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   /** Whether the bottom run-data panel is expanded. */
   const [dataPanelExpanded, setDataPanelExpanded] = useState(false);
+  /**
+   * The canvas bottom dock element the collapsed "修改工作流" capsule is portaled into, so it
+   * shares one centred row with the run-data capsule and both are measured against the
+   * visible canvas `<section>` rather than the whole row (which also holds the settings rail
+   * and the right-hand drawers). Held in state, not a ref, because the portaling panel lives
+   * outside the section and only learns the target once the dock has mounted.
+   */
+  const [agentTriggerTarget, setAgentTriggerTarget] = useState<HTMLDivElement | null>(null);
   /** Whether the ⌘K command palette is open. */
   const [paletteOpen, setPaletteOpen] = useState(false);
   /**
@@ -4267,18 +4275,32 @@ export function App() {
                 onTidy={() => void handleTidy()}
               />
 
-              {/* Collapsed, the run-data panel is a capsule on the canvas floor just left
-                  of the "修改工作流" trigger (both anchor to the canvas centre, so they sit
-                  shoulder-to-shoulder). Expanded, it is *not* drawn here at all: the shell
-                  renders it as the flex-none block below this row (see the dock after the
-                  row), so the canvas — and the zoom cluster, the minimap and the trigger
-                  capsule with it — gives up the panel's height instead of being covered
-                  by it. */}
-              {dataPanelExpanded ? null : (
-                <div className="pointer-events-none absolute bottom-3 right-3 z-30 md:right-[calc(50%+8px)]">
-                  <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
+              {/* The collapsed run-data capsule and the "修改工作流" trigger share one bottom
+                  dock inside the canvas. It is centred on the visible canvas `<section>` —
+                  not on the whole row — so it stays centred whether the settings rail is
+                  open, a node drawer or the agent panel is docked on the right, or either is
+                  closed. A container query widens it to a single centred row once the visible
+                  canvas is wide enough, and otherwise stacks the two capsules centred and
+                  lifted above the bottom-left zoom cluster so nothing overlaps. The outer
+                  layer is `pointer-events-none` so it never eats canvas drags; only the two
+                  capsules opt back in. Expanded, the panel is not drawn here at all — the
+                  shell renders it as the flex-none block below the row (see the dock after
+                  the row), so the canvas gives up its height instead of being covered. */}
+              <div
+                data-canvas-bottom-dock=""
+                className="pointer-events-none absolute inset-0 z-30 @container flex items-end justify-center"
+              >
+                <div className="flex flex-col items-center gap-2 px-3 pb-16 @min-[48rem]:flex-row @min-[48rem]:justify-center @min-[48rem]:pb-3">
+                  {dataPanelExpanded ? null : (
+                    <div className="pointer-events-auto">{renderRunDataPanel(false)}</div>
+                  )}
+                  <div
+                    ref={setAgentTriggerTarget}
+                    data-canvas-dock-trigger=""
+                    className="pointer-events-auto empty:hidden"
+                  />
                 </div>
-              )}
+              </div>
             </>
           )}
 
@@ -4328,6 +4350,7 @@ export function App() {
           busyCanvas={preview.status !== 'idle'}
           hasOpenPreview={preview.preview !== null}
           suppressed={dataPanelExpanded}
+          triggerPortalTarget={agentTriggerTarget}
           onPreviewProposal={(mutations, summary, conflicts) =>
             void propose(mutations, '调整工作流', {
               mutations,

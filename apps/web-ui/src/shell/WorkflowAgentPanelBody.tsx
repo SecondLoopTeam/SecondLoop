@@ -8,7 +8,7 @@ import type { GraphMutation } from '@secondloop/core';
 import { ChatTextarea } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { operatorToken } from '../api.js';
-import { WorkflowAgentTrigger } from './CanvasFloating.js';
+import { WorkflowAgentTriggerSurface } from './WorkflowAgentTriggerSurface.js';
 import {
   EXAMPLES,
   TOOL_LABELS,
@@ -198,7 +198,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   }, [activeGraphId, chat]);
 
   if (!props.open) {
-    return <WorkflowAgentTrigger running={running} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} />;
+    return <WorkflowAgentTriggerSurface running={running} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} portalTarget={props.triggerPortalTarget} />;
   }
 
   const errorText = readableError(chat.error);

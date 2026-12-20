@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { WorkflowAgentTrigger } from './CanvasFloating.js';
+import { WorkflowAgentTriggerSurface } from './WorkflowAgentTriggerSurface.js';
 import type { WorkflowAgentPanelProps } from './workflow-agent-shared.js';
 
 /**
@@ -31,7 +31,7 @@ export function WorkflowAgentPanel(props: WorkflowAgentPanelProps) {
 
   if (!activated) {
     return (
-      <WorkflowAgentTrigger
+      <WorkflowAgentTriggerSurface
         running={false}
         hasOpenPreview={props.hasOpenPreview}
         suppressed={props.suppressed}
@@ -39,12 +39,13 @@ export function WorkflowAgentPanel(props: WorkflowAgentPanelProps) {
           setActivated(true);
           props.onOpen();
         }}
+        portalTarget={props.triggerPortalTarget}
       />
     );
   }
 
   return (
-    <Suspense fallback={<WorkflowAgentTrigger running={false} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} />}>
+    <Suspense fallback={<WorkflowAgentTriggerSurface running={false} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} portalTarget={props.triggerPortalTarget} />}>
       <LazyBody {...props} />
     </Suspense>
   );

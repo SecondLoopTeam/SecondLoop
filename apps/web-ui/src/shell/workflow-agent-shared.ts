@@ -58,6 +58,11 @@ export interface WorkflowAgentPanelProps {
   hasOpenPreview: boolean;
   /** Hide the collapsed agent capsule while the run-data panel is expanded (Issue #23 P2). */
   suppressed?: boolean;
+  /**
+   * The canvas bottom dock element the collapsed capsule is portaled into, so it shares one
+   * centred row with the run-data capsule and is measured against the visible canvas.
+   */
+  triggerPortalTarget?: HTMLElement | null;
   /** Open the diff preview for a validated proposal. */
   onPreviewProposal(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
   /** Apply a validated proposal directly; resolves with whether the draft was written. */

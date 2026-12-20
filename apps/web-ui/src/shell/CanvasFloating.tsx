@@ -87,6 +87,11 @@ export interface WorkflowAgentTriggerProps {
    * capsule steps aside and reappears the moment the panel collapses.
    */
   suppressed?: boolean;
+  /**
+   * Set when the capsule is portaled into the canvas bottom dock. The dock owns positioning,
+   * so in this mode the capsule renders as a plain flex child instead of anchoring itself.
+   */
+  docked?: boolean;
   onOpen(): void;
 }
 
@@ -99,28 +104,30 @@ export interface WorkflowAgentTriggerProps {
 export function WorkflowAgentTrigger(props: WorkflowAgentTriggerProps) {
   if (props.suppressed === true) return null;
   const overPreview = props.hasOpenPreview === true;
+  const docked = props.docked === true;
   const wrapperClass = overPreview
     ? // Top-right safe area, clear of the bottom diff sheet and of the top bar, above z-40.
       'absolute right-3 top-24 z-[45] w-auto max-w-[calc(100vw-24px)]'
-    : // Bottom-centre, but nudged just right of the midline so the run-data capsule can sit
-      // shoulder-to-shoulder on its left with a fixed 16px gap. Both anchor to the canvas
-      // region's centre, so neither can overlap the other however wide the label grows.
-      'absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none md:translate-x-[8px]';
+    : docked
+      ? // Inside the dock: a plain flex child, the dock positions the whole row.
+        'pointer-events-auto'
+      : // Inline fallback (blank workbench, or before the dock portal target exists).
+        'absolute bottom-16 left-1/2 z-30 w-[calc(100vw-24px)] max-w-[420px] -translate-x-1/2 md:bottom-3 md:w-auto md:max-w-none';
+  const buttonClass = overPreview
+    ? 'flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto'
+    : docked
+      ? 'flex h-11 items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10'
+      : 'flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto';
+  const labelClass = overPreview
+    ? 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary'
+    : docked
+      ? 'min-w-0 truncate text-left font-body-md text-body-md text-text-secondary'
+      : 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[260px]';
   return (
     <div className={wrapperClass}>
-      <button
-        type="button"
-        onClick={props.onOpen}
-        className="flex h-11 w-full items-center gap-2 rounded-full border border-border bg-surface pl-3 pr-1.5 floating-shadow md:h-10 md:w-auto"
-      >
+      <button type="button" onClick={props.onOpen} className={buttonClass}>
         <Icon name="auto_awesome" size={18} className="shrink-0 text-accent" />
-        <span
-          className={
-            overPreview
-              ? 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary'
-              : 'min-w-0 flex-1 truncate text-left font-body-md text-body-md text-text-secondary md:flex-none md:min-w-[260px]'
-          }
-        >
+        <span className={labelClass}>
           {props.running ? '正在修改工作流…' : '修改工作流'}
         </span>
         {props.running ? (

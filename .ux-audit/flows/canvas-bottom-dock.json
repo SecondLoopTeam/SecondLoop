@@ -1,0 +1,255 @@
+{
+  "targetType": "web",
+  "name": "canvas-bottom-dock",
+  "description": "画布底部统一居中 dock 回归：运行数据胶囊与修改工作流触发器在侧栏展开/收起、运行数据展开/收起、Agent 面板开合、节点详情抽屉打开、明暗双主题与移动视口下不重叠且入口完整可点；各状态跑 overlap 探针。",
+  "colorScheme": "light",
+  "steps": [
+    {
+      "name": "viewport-desktop",
+      "action": "viewport",
+      "viewport": "desktop"
+    },
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "run-data-capsule",
+      "action": "assert",
+      "expect": {
+        "text": "运行数据"
+      }
+    },
+    {
+      "name": "agent-trigger",
+      "action": "assert",
+      "expect": {
+        "text": "修改工作流"
+      }
+    },
+    {
+      "name": "desktop-collapsed-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "expand-rail",
+      "action": "click",
+      "target": "text=共享设定"
+    },
+    {
+      "name": "rail-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "rail-expanded-params",
+      "action": "assert",
+      "expect": {
+        "text": "共享参数"
+      }
+    },
+    {
+      "name": "desktop-rail-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "expand-run-data",
+      "action": "click",
+      "target": "text=运行数据"
+    },
+    {
+      "name": "data-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "data-expanded-metrics",
+      "action": "assert",
+      "expect": {
+        "text": "总耗时"
+      }
+    },
+    {
+      "name": "data-expanded-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "collapse-run-data",
+      "action": "click",
+      "target": "[aria-label=\"收起运行数据\"]"
+    },
+    {
+      "name": "data-collapse-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "trigger-back",
+      "action": "assert",
+      "expect": {
+        "text": "修改工作流"
+      }
+    },
+    {
+      "name": "open-agent-panel",
+      "action": "click",
+      "target": "text=修改工作流"
+    },
+    {
+      "name": "agent-settle",
+      "action": "wait",
+      "ms": 1100
+    },
+    {
+      "name": "agent-panel-newchat",
+      "action": "assert",
+      "expect": {
+        "text": "新对话"
+      }
+    },
+    {
+      "name": "agent-open-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-agent-panel",
+      "action": "click",
+      "target": "[aria-label=\"收起面板\"]"
+    },
+    {
+      "name": "agent-close-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "trigger-back-2",
+      "action": "assert",
+      "expect": {
+        "text": "修改工作流"
+      }
+    },
+    {
+      "name": "open-node-drawer",
+      "action": "click",
+      "target": "text=Write the note"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "drawer-visible",
+      "action": "assert",
+      "expect": {
+        "text": "概览与运行"
+      }
+    },
+    {
+      "name": "drawer-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "close-node-drawer",
+      "action": "click",
+      "target": "[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "drawer-close-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "to-dark",
+      "action": "click",
+      "target": "[aria-label=\"切换到暗色\"]"
+    },
+    {
+      "name": "dark-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "dark-run-data",
+      "action": "assert",
+      "expect": {
+        "text": "运行数据"
+      }
+    },
+    {
+      "name": "dark-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    },
+    {
+      "name": "to-light",
+      "action": "click",
+      "target": "[aria-label=\"切换到明色\"]"
+    },
+    {
+      "name": "light-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "mobile",
+      "action": "viewport",
+      "viewport": "mobile"
+    },
+    {
+      "name": "mobile-open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
+    },
+    {
+      "name": "mobile-settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "mobile-run-data",
+      "action": "assert",
+      "expect": {
+        "text": "运行数据"
+      }
+    },
+    {
+      "name": "mobile-agent-trigger",
+      "action": "assert",
+      "expect": {
+        "text": "修改工作流"
+      }
+    },
+    {
+      "name": "mobile-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ],
+  "url": "{{baseUrl}}/?graph=xhs-card-pipeline"
+}
