@@ -55,6 +55,13 @@ export interface LiveWatchOverlayProps {
   /** A short Chinese summary of what the AI is doing right now (from the live stream). */
   actionSummary?: string;
   /**
+   * Set by the parent when the step reached a terminal state (succeeded / failed / aborted).
+   * The overlay then stops streaming and shows a gentle "步骤已结束" panel instead of leaving a
+   * dead iframe attached; this is the authoritative fallback that does not rely on the cross-frame
+   * `secondloop-live-view:ended` postMessage.
+   */
+  stepEnded?: boolean;
+  /**
    * The per-step live execution log (Issue #25 Cap4), built from `canvas_events` by
    * `buildRunLog`. The small window shows it behind a toggle; full screen lays it out beside
    * the live frame. Kept optional so the read-only viewer still works before the stream
@@ -91,6 +98,9 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   const [expanded, setExpanded] = useState(false);
   // Small window hides the log until asked; full screen always shows it beside the frame.
   const [showLog, setShowLog] = useState(false);
+  // The embed page's normal close (code 1000/1001) posts `status:'ended'`; this mirror lets the
+  // same-origin message end the view even before the parent's `stepEnded` prop catches up.
+  const [ended, setEnded] = useState(false);
 
   const openTicket = useCallback(
     async (readOnly: boolean, nextPhase: LiveWatchPhase): Promise<void> => {
@@ -109,11 +119,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
 
   const startedRef = useRef(false);
   useEffect(() => {
+    // A step that is already over must not mint a ticket for a released session (that request
+    // can only 404). `stepEnded` flips this on; `ended` can also arrive before the first ticket.
+    if (props.stepEnded === true || ended) return;
     if (startedRef.current) return;
     startedRef.current = true;
     const takeover = props.checkpointKind === 'operator_takeover';
     void openTicket(!takeover, takeover ? 'interactive' : 'readonly');
-  }, [openTicket, props.checkpointKind]);
+  }, [openTicket, props.checkpointKind, props.stepEnded, ended]);
 
   // Issue #26: forward a transient click-location highlight into the same-origin embed page.
   // The embed page validates `event.origin === location.origin` on its side too; here we only
@@ -138,17 +151,37 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightTs, postHighlight]);
 
+  // The embed page posts from the same origin when its socket closes normally (the step
+  // ended). Only accept that same-origin `ended` signal when it comes from the exact iframe we
+  // own: a null `contentWindow` or a different `event.source` is ignored, never treated as
+  // trustworthy. This deliberately does not rely on a permissive "source missing = allow" path.
+  useEffect(() => {
+    const onMessage = (event: MessageEvent): void => {
+      if (event.origin !== window.location.origin) return;
+      const source = iframeRef.current?.contentWindow;
+      if (source == null || event.source !== source) return;
+      const data = event.data as { type?: unknown; status?: unknown } | null;
+      if (data === null || typeof data !== 'object') return;
+      if (data.type !== 'secondloop-live-view') return;
+      if (data.status === 'ended') setEnded(true);
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
   // A takeover requested while the AI was mid-action parks only when the gateway reaches the
   // tool boundary; the resulting `operator_takeover` checkpoint is what upgrades this panel.
   // It also covers opening the panel right as a takeover checkpoint lands (readonly → interactive).
   const upgradedRef = useRef(false);
   useEffect(() => {
+    // Nothing to upgrade once the step is over.
+    if (props.stepEnded === true || ended) return;
     if (props.checkpointKind !== 'operator_takeover') return;
     if (upgradedRef.current) return;
     if (phase !== 'pausing' && phase !== 'readonly') return;
     upgradedRef.current = true;
     void openTicket(false, 'interactive');
-  }, [props.checkpointKind, phase, openTicket]);
+  }, [props.checkpointKind, phase, openTicket, props.stepEnded, ended]);
 
   const startTakeover = useCallback(async () => {
     setBusy(true);
@@ -196,15 +229,18 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     [client, hint, props],
   );
 
-  const pill = liveWatchPhasePill(phase);
-  const interactive = phase === 'interactive';
+  const finished = props.stepEnded === true || ended;
+  const pill = finished
+    ? { text: '已结束', cls: 'bg-surface-sunken text-text-secondary', dot: 'bg-text-muted' }
+    : liveWatchPhasePill(phase);
+  const interactive = phase === 'interactive' && !finished;
   const logEntries = filterNoiseLog(props.log ?? []);
   // Cap2 × Cap4: a deterministic browser_login checkpoint is a detected auth wall; failing
   // that, repeated consecutive failures mean the agent is likely stuck behind an overlay.
   const takeover = takeoverBar(props.log ?? [], {
     authWall: props.checkpointKind === 'browser_login',
   });
-  const showTakeoverBar = takeover.show && !interactive;
+  const showTakeoverBar = takeover.show && !interactive && !finished;
   const logVisible = expanded || showLog;
   const shell = expanded
     ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
@@ -214,7 +250,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     : 'flex flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow';
 
   return (
-    <div className={shell} data-live-watch="true" data-live-watch-phase={phase}>
+    <div className={shell} data-live-watch="true" data-live-watch-phase={phase} data-live-watch-ended={finished ? 'true' : undefined}>
       <div className={panel} role="dialog" aria-label={`实时观看：${props.stepLabel}`}>
         {/* Top bar: step name · state capsule · current URL (truncated) · live action · actions */}
         <header className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-sunken/70 px-3 py-2">
@@ -229,7 +265,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 </h2>
                 <span
                   className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-label-sm text-label-sm ${pill.cls}`}
-                  data-live-watch-state={phase}
+                  data-live-watch-state={finished ? 'ended' : phase}
                 >
                   <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
                   {pill.text}
@@ -330,7 +366,25 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 expanded ? 'flex-1' : 'mx-auto w-full aspect-[16/10]'
               }`}
             >
-              {embedUrl === null ? (
+              {finished ? (
+                <div
+                  data-live-watch-ended-panel="true"
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center"
+                >
+                  <Icon name="check_circle" size={28} className="text-white/70" />
+                  <p className="font-body-md text-body-md leading-snug text-white/90">
+                    步骤已结束，实时画面已关闭
+                  </p>
+                  <button
+                    type="button"
+                    onClick={props.onClose}
+                    data-live-watch-ended-close="true"
+                    className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10"
+                  >
+                    关闭
+                  </button>
+                </div>
+              ) : embedUrl === null ? (
                 <div className="absolute inset-0 flex items-center justify-center px-4 text-center font-body-sm text-body-sm text-white/80">
                   {error ?? '正在连接实时画面…'}
                 </div>
@@ -426,7 +480,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
           </div>
         </div>
 
-        {error !== null && embedUrl !== null ? (
+        {error !== null && embedUrl !== null && !finished ? (
           <p className="mx-2 mb-1 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
             {error}
           </p>
@@ -434,7 +488,22 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
 
         {/* Footer: read-only → 暂停并接管; interactive → hint + 交回 / 停止 */}
         <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3 py-2">
-          {interactive ? (
+          {finished ? (
+            <>
+              <span className="flex min-w-0 items-center gap-1 font-label-sm text-label-sm text-text-muted">
+                <Icon name="check_circle" size={13} className="shrink-0" />
+                <span className="truncate">步骤已结束</span>
+              </span>
+              <button
+                type="button"
+                onClick={props.onClose}
+                data-live-watch-ended-footer-close="true"
+                className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+              >
+                关闭
+              </button>
+            </>
+          ) : interactive ? (
             <>
               <input
                 value={hint}

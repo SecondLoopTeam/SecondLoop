@@ -212,12 +212,14 @@ function layout(){const aspect=imgW/imgH;const cw=Math.min(window.innerWidth,win
 function draw(b64){const img=new Image();img.onload=()=>{imgW=img.naturalWidth||imgW;imgH=img.naturalHeight||imgH;last=img;layout();};img.src='data:image/jpeg;base64,'+b64;}
 function send(o){try{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o));}catch(e){}}
 function coords(e){const r=cv.getBoundingClientRect();return {x:Math.round((e.clientX-r.left)*(imgW/r.width)),y:Math.round((e.clientY-r.top)*(imgH/r.height))};}
-function post(status){try{if(parent!==window)parent.postMessage({type:'secondloop-live-view',status:status},location.origin);}catch(e){}}
+function post(status){try{if(window.parent&&window.parent!==window)window.parent.postMessage({type:'secondloop-live-view',status:status},location.origin);}catch(e){}}
 function connect(){ws=new WebSocket((location.protocol==='https:'?'wss':'ws')+'://'+location.host+${wsPathLiteral});ws.binaryType='arraybuffer';
  ws.onopen=()=>post('connected');
- ws.onerror=()=>post('disconnected');
+ // A socket error does not by itself mean the one-time ticket is invalid; keep the hint
+ // neutral rather than overwriting it with a misleading "票据已失效" message.
+ ws.onerror=()=>{};
  ws.onmessage=(ev)=>{if(typeof ev.data!=='string')return;let m;try{m=JSON.parse(ev.data);}catch(e){return;}if(m.type==='frame'&&m.data)draw(m.data);};
- ws.onclose=()=>{post('disconnected');const h=document.getElementById('hint');if(h)h.textContent='\u8fde\u63a5\u5df2\u65ad\u5f00\uff1a\u4e00\u6b21\u6027\u7968\u636e\u5df2\u5931\u6548\uff0c\u8bf7\u70b9\u51fb\u300c\u5237\u65b0\u300d\u91cd\u65b0\u8fde\u63a5';};}
+ ws.onclose=(ev)=>{const normal = ev.code === 1000 || ev.code === 1001;post('disconnected');if(normal)post('ended');const h=document.getElementById('hint');if(h)h.textContent=normal?'\u6b65\u9aa4\u5df2\u7ed3\u675f\uff0c\u5b9e\u65f6\u753b\u9762\u5df2\u5173\u95ed':'\u5b9e\u65f6\u753b\u9762\u8fde\u63a5\u5df2\u65ad\u5f00\uff0c\u8bf7\u91cd\u65b0\u6253\u5f00\u67e5\u770b';};}
 // A consumed ticket cannot be reused, so reconnecting on a timer just spams 401s; the
 // operator gets an explicit hint and the header's 刷新 button instead.
 

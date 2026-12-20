@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import net from 'node:net';
+import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifyNavigationTarget } from '@secondloop/core';
 import type { CanvasStreamEvent, GraphIR, SerializedBrowserState } from '@secondloop/core';
@@ -124,6 +125,8 @@ interface RouteHarness {
   grantStore: Map<string, Array<{ workspaceId: string; ownerActorId: string; origin: string; createdAt: string }>>;
   createdSessions: Array<Record<string, unknown>>;
   exportStateCalls: Array<{ sessionId: string; options?: Record<string, unknown> }>;
+  /** Provider `onSessionReleased` callbacks, so a test can simulate a released session. */
+  sessionReleasedCallbacks: Array<(sessionId: string) => void>;
 }
 
 function harness(options: {
@@ -143,6 +146,10 @@ function harness(options: {
   exportedState?: SerializedBrowserState;
   /** Per-profile rows for `getProfile`, keyed by profileKey. */
   profiles?: Record<string, Record<string, unknown>>;
+  /** Fake page/context the Live View bridge attaches to (for the WebSocket close-code test). */
+  liveViewBridge?: { page: unknown; context: unknown };
+  /** Ticket interactivity, so the close-code test can exercise the read-only hub branch too. */
+  interactive?: boolean;
 }): RouteHarness {
   const triggered: string[] = [];
   const released: string[] = [];
@@ -158,6 +165,7 @@ function harness(options: {
   const markedStatuses: Array<{ profileKey: string; status: string }> = [];
   const createdSessions: Array<Record<string, unknown>> = [];
   const exportStateCalls: Array<{ sessionId: string; options?: Record<string, unknown> }> = [];
+  const sessionReleasedCallbacks: Array<(sessionId: string) => void> = [];
   const grantStore = new Map<
     string,
     Array<{ workspaceId: string; ownerActorId: string; origin: string; createdAt: string }>
@@ -285,7 +293,10 @@ function harness(options: {
         released.push(sessionId);
       },
       setSessionStatus: async () => undefined,
-      onSessionReleased: () => () => undefined,
+      onSessionReleased: (cb: (sessionId: string) => void) => {
+        sessionReleasedCallbacks.push(cb);
+        return () => undefined;
+      },
       issueLiveViewTicket: async () => {
         if (options.ticketThrows === true) throw new Error('ticket minting failed');
         return {
@@ -296,7 +307,7 @@ function harness(options: {
           interactive: true,
         };
       },
-      consumeLiveViewTicket: async () => ({ interactive: true }),
+      consumeLiveViewTicket: async () => ({ interactive: options.interactive ?? true }),
       verifyLiveViewTicket: () => undefined,
       exportState: async (sessionId: string, exportOptions?: Record<string, unknown>) => {
         exportStateCalls.push({
@@ -312,8 +323,8 @@ function harness(options: {
           }
         );
       },
-      pageFor: async () => null,
-      contextFor: async () => null,
+      pageFor: async () => options.liveViewBridge?.page ?? null,
+      contextFor: async () => options.liveViewBridge?.context ?? null,
       currentUrl: async () => {
         if (options.currentUrl === null) throw new Error('no current url');
         return options.currentUrl ?? 'https://www.douyin.com/user/1';
@@ -423,6 +434,7 @@ function harness(options: {
     grantStore,
     createdSessions,
     exportStateCalls,
+    sessionReleasedCallbacks,
   };
 }
 
@@ -659,6 +671,82 @@ describe('Live View WebSocket upgrade', () => {
     // The listener is still serving: the URIError did not reach the process.
     const response = await fetch(`http://127.0.0.1:${String(port)}/anything`);
     expect(await response.text()).toBe('alive');
+  });
+
+  /**
+   * Stand up a real WebSocket upgrade, drive the bridge to its first `Page.startScreencast`,
+   * then release the session and capture the client-side close frame. Covers both the
+   * interactive `liveSockets` branch and the read-only `readonlyHubs` branch.
+   */
+  async function closeCodeOnSessionRelease(
+    interactive: boolean,
+  ): Promise<{ code: number; reason: string }> {
+    let releasedCallbacks: Array<(sessionId: string) => void> = [];
+    const fakeSession = {
+      send: async (method: string) => {
+        // The socket is registered right after `bridge.start()` resolves; firing the release on
+        // a 0ms timer lands after that microtask, so no polling/latency race or leaked interval.
+        if (method === 'Page.startScreencast') {
+          setTimeout(() => {
+            for (const callback of releasedCallbacks) callback('sess-1');
+          }, 0);
+        }
+      },
+      on: () => undefined,
+      detach: async () => undefined,
+    };
+    const fakeContext = {
+      newCDPSession: async () => fakeSession,
+      on: () => undefined,
+      off: () => undefined,
+      close: () => undefined,
+    };
+    const state = harness({
+      interactive,
+      liveViewBridge: { page: { id: 'p1' }, context: fakeContext },
+    });
+    releasedCallbacks = state.sessionReleasedCallbacks;
+    const routes = createBrowserRoutes(state.deps);
+    server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('alive');
+    });
+    routes.attachWebSocket(server);
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+    return await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const client = new WebSocket(
+        `ws://127.0.0.1:${String(port)}/api/browser/sessions/sess-1/cast?ticket=tkt`,
+      );
+      const timer = setTimeout(() => {
+        client.terminate();
+        reject(new Error('socket did not close'));
+      }, 3_000);
+      client.on('error', (error) => {
+        clearTimeout(timer);
+        client.terminate();
+        reject(error);
+      });
+      client.on('close', (code, reason) => {
+        clearTimeout(timer);
+        resolve({ code, reason: reason.toString() });
+      });
+    });
+  }
+
+  it('interactive: closes the viewer socket with code 1000 when the session is released', async () => {
+    const close = await closeCodeOnSessionRelease(true);
+    expect(close.code).toBe(1000);
+    expect(close.reason).toBe('session released');
+  });
+
+  it('read-only: closes the viewer socket with code 1000 when the session is released', async () => {
+    // Default Live Watch is read-only, which runs through the shared `readonlyHubs` branch.
+    const close = await closeCodeOnSessionRelease(false);
+    expect(close.code).toBe(1000);
+    expect(close.reason).toBe('session released');
   });
 });
 

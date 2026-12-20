@@ -135,7 +135,7 @@ import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { SettingsDialog } from './shell/SettingsDialog.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
-import { latestPointerHighlight, liveWatchSuppressed } from './shell/live-watch-helpers.js';
+import { latestPointerHighlight, liveWatchStepEnded, liveWatchSuppressed } from './shell/live-watch-helpers.js';
 import { buildRunLog } from './shell/run-log.js';
 import { StalledDecisionDialog } from './shell/StalledDecisionDialog.js';
 import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
@@ -4072,6 +4072,10 @@ export function App() {
                 : toolActionSummary(lastTool.name, lastTool.detail);
             // W0 wiring stub (Issue #25 Cap4): P4 renders `log`; the projection is already live.
             const liveWatchLog = buildRunLog(displayEvents, target.nodeId);
+            // Layer 3: the run view is the authority on node state. Once the step is terminal the
+            // browser session is released and the socket closes normally; flip the overlay to its
+            // ended panel here so it never relies on the cross-frame postMessage arriving.
+            const stepEnded = liveWatchStepEnded(runtimes[target.nodeId]?.state);
             // Issue #26: light the click landing spot. Pick the newest `browser_pointer` for
             // this session inside a 1.5s fresh window — an SSE replay of historical events is
             // far older than that, so a reconnect never re-lights an old click.
@@ -4089,6 +4093,7 @@ export function App() {
                 {...(actionSummary === undefined ? {} : { actionSummary })}
                 {...(pointerHighlight === undefined ? {} : { pointerHighlight })}
                 log={liveWatchLog}
+                stepEnded={stepEnded}
                 {...(stream?.checkpoint?.checkpointKind === undefined
                   ? {}
                   : { checkpointKind: stream.checkpoint.checkpointKind })}

@@ -82,13 +82,34 @@ describe('live view embed client', () => {
     // The old client retried every 600ms with a one-time ticket, which can only ever 401 and
     // floods the server. The operator gets a hint and the header's refresh button instead.
     expect(html).not.toContain('setTimeout(connect,600)');
-    expect(html).toContain('刷新');
+    // The old every-close "一次性票据已失效 … 请点击刷新" wording is gone entirely.
+    expect(html).not.toContain('一次性票据已失效');
+  });
+
+  it('branches the close hint on the WebSocket close code (Layer 1)', () => {
+    // A normal close (1000/1001) is a step that finished; only an abnormal close (1006 etc) is
+    // a dropped connection. The old client wrote the ticket-expired text for *every* close, so
+    // a finished step looked like an expired-ticket failure.
+    expect(html).toContain('ev.code === 1000');
+    expect(html).toContain('1001');
+    expect(html).toContain('步骤已结束，实时画面已关闭');
+    expect(html).toContain('实时画面连接已断开，请重新打开查看');
+    // The misleading ticket wording never appears on any path any more.
+    expect(html).not.toContain('一次性票据已失效');
+    expect(html).not.toContain('请点击刷新');
+    // A normal close still posts 'disconnected' (so the legacy BrowserLiveViewModal keeps
+    // flipping to its reconnect state, no regression) AND additionally posts 'ended' for the
+    // LiveWatchOverlay; a socket error must not overwrite the hint with a misleading message.
+    expect(html).toContain("post('disconnected');if(normal)post('ended');");
+    expect(html).toContain('ws.onerror=()=>{}');
   });
 
   it('reports the socket state to the parent frame', () => {
     expect(html).toContain('secondloop-live-view');
     expect(html).toContain("post('connected')");
+    // 'disconnected' is always posted; 'ended' is only added on a normal (1000/1001) close.
     expect(html).toContain("post('disconnected')");
+    expect(html).toContain("if(normal)post('ended')");
   });
 
   it('forwards one committed CJK word, not two', () => {
