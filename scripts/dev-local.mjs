@@ -25,6 +25,14 @@ import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { promisify } from 'node:util';
+import {
+  browserImageTag,
+  hashInputs,
+  imageBuildArgs,
+  imageProbeArgs,
+  sandboxImageTag,
+  serverImageEnv,
+} from './dev-local-lib.mjs';
 
 const run = promisify(execFile);
 const ROOT = process.cwd();
@@ -180,13 +188,14 @@ async function ensureSandboxImage() {
     const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
     parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
   }
-  const wanted = createHash('sha256').update(parts.join('|')).digest('hex');
+  const wanted = hashInputs(parts);
   const stampPath = join(stampDir, `${wanted}.ok`);
+  const tag = sandboxImageTag(wanted);
 
-  const image = await docker(['images', '-q', 'secondloop-sandbox:dev']).catch(() => ({ stdout: '' }));
+  const image = await docker(imageProbeArgs(tag)).catch(() => ({ stdout: '' }));
   if ((await stat(stampPath).catch(() => null)) !== null && image.stdout.trim() !== '') {
     log('sandbox image is current');
-    return;
+    return tag;
   }
 
   log('bundling the harness');
@@ -197,12 +206,11 @@ async function ensureSandboxImage() {
 
   log('building sandbox image (first run, or Dockerfile/harness changed)');
   // The Dockerfile copies `apps/sandbox-image/...` by repository-relative path, so the
-  // build context is the repository root, not the app directory.
-  await docker(
-    ['build', '-t', 'secondloop-sandbox:dev', '-f', 'apps/sandbox-image/Dockerfile', '.'],
-    { stdio: 'inherit' },
-  );
+  // build context is the repository root, not the app directory. The tag is the content
+  // address, so this checkout's rebuild cannot retag another worktree's image.
+  await docker(imageBuildArgs(tag, 'apps/sandbox-image/Dockerfile'), { stdio: 'inherit' });
   await writeFile(stampPath, `${new Date().toISOString()}\n`, 'utf8');
+  return tag;
 }
 
 /**
@@ -227,23 +235,23 @@ async function ensureBrowserImage() {
     const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
     parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
   }
-  const wanted = createHash('sha256').update(parts.join('|')).digest('hex');
+  const wanted = hashInputs(parts);
   const stampPath = join(stampDir, `${wanted}.ok`);
+  const tag = browserImageTag(wanted);
 
-  const image = await docker(['images', '-q', 'secondloop-browser-image:dev']).catch(() => ({ stdout: '' }));
+  const image = await docker(imageProbeArgs(tag)).catch(() => ({ stdout: '' }));
   if ((await stat(stampPath).catch(() => null)) !== null && image.stdout.trim() !== '') {
     log('browser image is current');
-    return;
+    return tag;
   }
 
   log('building browser image (first run, or Dockerfile/entrypoint changed)');
   // The Dockerfile copies `apps/browser-image/...` by repository-relative path, so the build
   // context is the repository root, matching the documented manual `docker build` command.
-  await docker(
-    ['build', '-t', 'secondloop-browser-image:dev', '-f', 'apps/browser-image/Dockerfile', '.'],
-    { stdio: 'inherit' },
-  );
+  // The tag is the content address, so this checkout's rebuild cannot retag another worktree.
+  await docker(imageBuildArgs(tag, 'apps/browser-image/Dockerfile'), { stdio: 'inherit' });
   await writeFile(stampPath, `${new Date().toISOString()}\n`, 'utf8');
+  return tag;
 }
 
 /**
@@ -361,10 +369,11 @@ async function main() {
   const databaseUrl = `postgresql://secondloop:secondloop@127.0.0.1:${String(PG_PORT)}/secondloop`;
   await applyMigrations(databaseUrl);
 
-  await ensureSandboxImage();
-  await ensureBrowserImage();
+  const sandboxImageTagValue = await ensureSandboxImage();
+  const browserImageTagValue = await ensureBrowserImage();
 
   const serverEnv = {
+    ...serverImageEnv(sandboxImageTagValue, browserImageTagValue),
     SECONDLOOP_DATABASE_URL: databaseUrl,
     SECONDLOOP_INNGEST_BASE_URL: `http://127.0.0.1:${String(INNGEST_PORT)}`,
     // Inngest runs in a container and must reach this process on the host.

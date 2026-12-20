@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
-import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR, UsageReport } from '@secondloop/core';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { approvals, artifacts as artifactsTable, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
-import { createApiRoutes } from './routes.js';
+import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
 
 /**
  * A decision or an abort aimed at a run that does not exist must be a 404.
@@ -2662,6 +2662,367 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
     expect(h.published).toEqual([]);
     expect(h.sent).toEqual([]);
     expect(h.clearedActive).toEqual([]);
+  });
+});
+
+/**
+ * Aborting must record the container's SIGTERM-flushed metrics, not the zeroes an empty
+ * event log yields (Issue #32). Both the node-level and run-level abort share this path.
+ */
+describe('abort records SIGTERM-flushed container usage', () => {
+  const CONTAINER_USAGE: UsageReport = {
+    promptTokens: 2_228_101,
+    completionTokens: 44_425,
+    sandboxSeconds: 697,
+    modelCalls: 58,
+    durationMs: 696_958,
+  };
+
+  function harness(opts?: {
+    activeJob?: Record<string, unknown> | null;
+    events?: CanvasStreamEvent[];
+    latestEvents?: CanvasStreamEvent[];
+    graph?: GraphIR;
+    containerUsage?: UsageReport;
+  }) {
+    const activeJob =
+      opts?.activeJob === undefined
+        ? { runId: 'run-1', nodeId: 'n1', attempt: 2, jobId: 'job-9', updatedAt: new Date() }
+        : opts.activeJob;
+    const activeRows = activeJob === null ? [] : [activeJob];
+    const events = opts?.events ?? [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: Date.now() - 1000, kind: 'node_started', payload: {} },
+    ];
+    let replayCount = 0;
+    const published: CanvasStreamEvent[] = [];
+    const sent: Array<{ name: string; data: unknown }> = [];
+    const sendSandboxResult = vi.fn(async (_body: Record<string, unknown>) => {});
+    const abortAndReadUsage = vi.fn(async (_jobId: string) => opts?.containerUsage);
+    const abortJob = vi.fn(async () => {});
+    const killJob = vi.fn(async () => {});
+    let selectCount = 0;
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const isRunLookup = selectCount === 0;
+          selectCount += 1;
+          const rows = isRunLookup
+            ? [{ id: 'run-1', status: 'running', ...(opts?.graph === undefined ? {} : { graphSnapshot: opts.graph }) }]
+            : activeRows;
+          const sub = {
+            from: () => sub,
+            where: () => sub,
+            limit: async () => rows,
+            orderBy: () => sub,
+            then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+          };
+          return sub;
+        },
+        update: () => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => [{ id: 'run-1' }],
+            }),
+          }),
+        }),
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        replayAfterSeq: async () => {
+          replayCount += 1;
+          // The first read is the route's snapshot; a later close-out re-reads to catch a
+          // terminal event that landed during the SIGTERM grace.
+          return replayCount === 1 ? events : (opts?.latestEvents ?? events);
+        },
+        publish: async (_runId: string, event: CanvasStreamEvent) => {
+          published.push(event);
+        },
+      },
+      inngest: {
+        send: async (message: { name: string; data: unknown }) => {
+          sent.push(message);
+        },
+      },
+      sandbox: {
+        abortAndReadUsage,
+        abortJob,
+        killJob,
+        pausedMsByRun: () => 0,
+      },
+      durableRunner: { runner: { sendHumanSignal: async () => {}, sendSandboxResult } },
+      repository: {
+        getActiveJobId: async () => activeJob?.jobId ?? null,
+        clearActiveJob: async () => {},
+      },
+      browserGateway: undefined,
+    } as unknown as Dependencies;
+    return {
+      app: createApiRoutes(deps),
+      published,
+      sent,
+      sendSandboxResult,
+      abortAndReadUsage,
+      abortJob,
+      killJob,
+      deps,
+      events,
+    };
+  }
+
+  function usageOf(body: unknown): UsageReport | undefined {
+    return (body as { usage?: UsageReport }).usage;
+  }
+
+  it('node abort: writes container usage to sandbox_results and node_aborted without legacy kill', async () => {
+    const h = harness({ containerUsage: CONTAINER_USAGE });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.abortAndReadUsage).toHaveBeenCalledWith('job-9');
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.killJob).not.toHaveBeenCalled();
+    expect(h.sendSandboxResult).toHaveBeenCalledTimes(1);
+    expect(usageOf(h.sendSandboxResult.mock.calls[0]![0])).toEqual(CONTAINER_USAGE);
+    const terminal = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.payload['usage']).toEqual(CONTAINER_USAGE);
+    // The run view reads usage from events; this is the value the drawer would show.
+    expect(usageFromEvents(h.published, 'n1', [])).toEqual(CONTAINER_USAGE);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('run abort: writes container usage to sandbox_results and node_aborted without legacy kill', async () => {
+    const h = harness({ containerUsage: CONTAINER_USAGE });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.abortAndReadUsage).toHaveBeenCalledWith('job-9');
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.killJob).not.toHaveBeenCalled();
+    expect(h.sendSandboxResult).toHaveBeenCalledTimes(1);
+    expect(usageOf(h.sendSandboxResult.mock.calls[0]![0])).toEqual(CONTAINER_USAGE);
+    const terminal = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.payload['usage']).toEqual(CONTAINER_USAGE);
+    expect(usageFromEvents(h.published, 'n1', [])).toEqual(CONTAINER_USAGE);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('falls back to event usage when the container reported no metrics', async () => {
+    const h = harness({ containerUsage: undefined });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.abortAndReadUsage).toHaveBeenCalledWith('job-9');
+    const body = h.sendSandboxResult.mock.calls[0]![0] as unknown as {
+      usage?: { promptTokens: number; modelCalls: number; durationMs?: number };
+    };
+    expect(body.usage?.promptTokens).toBe(0);
+    expect(body.usage?.modelCalls).toBe(0);
+    expect(body.usage?.durationMs).toBeGreaterThanOrEqual(0);
+    // The read-and-abort method already removed the container; no legacy kill runs.
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.killJob).not.toHaveBeenCalled();
+  });
+
+  it('no job id: falls back without calling the container read and does not error', async () => {
+    const h = harness({ activeJob: null });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.abortAndReadUsage).not.toHaveBeenCalled();
+    expect(h.abortJob).not.toHaveBeenCalled();
+    expect(h.killJob).not.toHaveBeenCalled();
+    expect(h.published.some((event) => event.kind === 'node_aborted')).toBe(true);
+  });
+
+  it('does not overwrite a terminal artifact_ready that landed during the abort grace', async () => {
+    const graph = {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'n1', nodeType: 'step' as const, label: 'step', kind: 'skill' as const, executionTier: 'agentic' as const, skillRef: { skillId: 's', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'a1', nodeType: 'artifact' as const, label: 'out', dataType: { media: 'markdown' as const, cardinality: 'single' as const } },
+      ],
+      edges: [{ id: 'e1', source: 'n1', target: 'a1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const }],
+    } as unknown as GraphIR;
+    const staleEvents: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+    ];
+    const latestEvents: CanvasStreamEvent[] = [
+      ...staleEvents,
+      { runId: 'run-1', nodeId: 'a1', attempt: 2, seq: 2, ts: 2000, kind: 'artifact_ready', payload: {} },
+    ];
+    const h = harness({ events: staleEvents, latestEvents, graph, containerUsage: undefined });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    // The step already succeeded while the SIGTERM grace ran; no zero-usage node_aborted.
+    expect(h.published.filter((event) => event.kind === 'node_aborted')).toEqual([]);
+  });
+
+  it('supplements a usage-less node_aborted from the grace window with the real usage', async () => {
+    const stale: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+    ];
+    const latestEvents: CanvasStreamEvent[] = [
+      ...stale,
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 2, ts: 1500, kind: 'node_aborted', payload: { reason: 'operator_aborted' } },
+    ];
+    const h = harness({ events: stale, latestEvents, containerUsage: CONTAINER_USAGE });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    const added = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(added).toHaveLength(1);
+    expect(added[0]!.payload['usage']).toEqual(CONTAINER_USAGE);
+    // The final log now carries the real numbers the run view reads.
+    expect(usageFromEvents([...latestEvents, ...h.published], 'n1', [])).toEqual(CONTAINER_USAGE);
+  });
+
+  it('protects a real artifact_ready from being overwritten by an abort', async () => {
+    const successUsage: UsageReport = {
+      promptTokens: 100,
+      completionTokens: 20,
+      sandboxSeconds: 5,
+      modelCalls: 2,
+      durationMs: 6000,
+    };
+    const graph = {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'n1', nodeType: 'step' as const, label: 'step', kind: 'skill' as const, executionTier: 'agentic' as const, skillRef: { skillId: 's', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'a1', nodeType: 'artifact' as const, label: 'out', dataType: { media: 'markdown' as const, cardinality: 'single' as const } },
+      ],
+      edges: [{ id: 'e1', source: 'n1', target: 'a1', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const }],
+    } as unknown as GraphIR;
+    const stale: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+    ];
+    const latestEvents: CanvasStreamEvent[] = [
+      ...stale,
+      { runId: 'run-1', nodeId: 'a1', attempt: 2, seq: 2, ts: 2000, kind: 'artifact_ready', payload: { usage: successUsage } },
+    ];
+    const h = harness({ events: stale, latestEvents, graph, containerUsage: CONTAINER_USAGE });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(h.published.filter((event) => event.kind === 'node_aborted')).toEqual([]);
+    expect(usageFromEvents(latestEvents, 'n1', ['a1'])).toEqual(successUsage);
+  });
+
+  it('publishes attempt 2 abort usage even when attempt 1 already recorded usage', async () => {
+    const attempt1Usage: UsageReport = {
+      promptTokens: 999,
+      completionTokens: 111,
+      sandboxSeconds: 30,
+      modelCalls: 7,
+      durationMs: 30_000,
+    };
+    const stale: CanvasStreamEvent[] = [
+      { runId: 'run-1', nodeId: 'n1', attempt: 1, seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+      { runId: 'run-1', nodeId: 'a1', attempt: 1, seq: 2, ts: 2000, kind: 'artifact_ready', payload: { usage: attempt1Usage } },
+      { runId: 'run-1', nodeId: 'n1', attempt: 2, seq: 3, ts: 3000, kind: 'node_started', payload: {} },
+    ];
+    const h = harness({ events: stale, latestEvents: stale, containerUsage: CONTAINER_USAGE });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(200);
+    const added = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(added).toHaveLength(1);
+    expect(added[0]!.attempt).toBe(2);
+    expect(added[0]!.payload['usage']).toEqual(CONTAINER_USAGE);
+    const attempt2Events = [
+      ...stale.filter((event) => event.attempt === 2),
+      ...h.published,
+    ];
+    expect(usageFromEvents(attempt2Events, 'n1', [])).toEqual(CONTAINER_USAGE);
+    // attempt 1's usage must not leak into attempt 2's read.
+    expect(usageFromEvents(attempt2Events, 'n1', [])).not.toEqual(attempt1Usage);
+  });
+
+  it('does not repeat a usage-less node_aborted when no usage was read for this attempt', async () => {
+    const existingAbort: CanvasStreamEvent = {
+      runId: 'run-1',
+      nodeId: 'n1',
+      attempt: 2,
+      seq: 1,
+      ts: 1000,
+      kind: 'node_aborted',
+      payload: { reason: 'operator_aborted' },
+    };
+    const h = harness({ events: [existingAbort], latestEvents: [existingAbort], activeJob: null });
+
+    await finalizeAbortedNode(h.deps, {
+      runId: 'run-1',
+      nodeId: 'n1',
+      attempt: 2,
+      reason: 'operator_aborted',
+      error: 'operator aborted',
+      releaseReason: 'node_aborted',
+      priorEvents: [],
+      producedIds: [],
+    });
+
+    expect(h.published.filter((event) => event.kind === 'node_aborted')).toEqual([]);
+  });
+
+  it('coalesces concurrent close-outs into one usage read and one node_aborted', async () => {
+    const h = harness({ containerUsage: CONTAINER_USAGE });
+    const params = {
+      runId: 'run-1',
+      nodeId: 'n1',
+      attempt: 2,
+      reason: 'operator_aborted',
+      error: 'operator aborted',
+      releaseReason: 'node_aborted',
+      jobId: 'job-9',
+      priorEvents: h.events,
+      producedIds: [],
+    };
+
+    await Promise.all([
+      finalizeAbortedNode(h.deps, params),
+      finalizeAbortedNode(h.deps, params),
+    ]);
+
+    expect(h.abortAndReadUsage).toHaveBeenCalledTimes(1);
+    expect(h.sendSandboxResult).toHaveBeenCalledTimes(1);
+    expect(usageOf(h.sendSandboxResult.mock.calls[0]![0])).toEqual(CONTAINER_USAGE);
+    expect(h.published.filter((event) => event.kind === 'node_aborted')).toHaveLength(1);
   });
 });
 

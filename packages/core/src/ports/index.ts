@@ -140,6 +140,14 @@ export interface SandboxPort {
   abortJob(jobId: string): Promise<void>;
   /** Forcibly destroys the container or sandbox. */
   killJob(jobId: string): Promise<void>;
+  /**
+   * Abort a live job and read the usage its container flushed on SIGTERM.
+   *
+   * Optional so adapters/fakes without container metrics keep satisfying the port; when
+   * absent the caller falls back to usage reported on events. Returns undefined when the
+   * job is unknown or its output carried no metrics.
+   */
+  abortAndReadUsage?(jobId: string): Promise<UsageReport | undefined>;
 }
 
 export interface EventBusPort {

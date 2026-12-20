@@ -1635,6 +1635,11 @@ describe('browser MCP gateway Issue #30 L1/L2 progressive disclosure', () => {
     expect(first512).toContain('抽查 1 条');
     expect(first512).toContain('request_human_login');
     expect(first512).toContain('request_sensitive_action');
+    // Issue #32: conditional-wait guidance is appended later and stays concise.
+    expect(text).toContain('browser_wait');
+    expect(text).toContain('networkidle');
+    expect(text).toContain("mode:'selector'");
+    expect(text).toContain("mode:'timeout'");
   });
 
   it('publishes annotations on all 19 tools and the cards enum on browser_extract', async () => {
@@ -1666,6 +1671,8 @@ describe('browser MCP gateway Issue #30 L1/L2 progressive disclosure', () => {
     const extract = tools.find((tool) => tool.name === 'browser_extract');
     expect(extract?.inputSchema?.properties?.['mode']?.enum).toContain('cards');
     expect(extract?.description).toContain('cards');
+    // Issue #32: selector description advertises CSS or Playwright selectors.
+    expect(extract?.inputSchema?.properties?.['selector']?.description).toContain('Playwright');
     const snapshot = tools.find((tool) => tool.name === 'browser_snapshot');
     expect(snapshot?.description).toContain('structured');
     expect(snapshot?.inputSchema?.properties?.['mode']?.description).toBeTruthy();
@@ -1875,5 +1882,193 @@ describe('browser MCP gateway Issue #30 profile allowlist defense in depth', () 
     });
     await callTool(gateway, token, 'browser_goto', { url: 'https://github.com/' });
     expect(createParams[0]?.['allowedDomains']).toEqual(['github.com', '*.github.com']);
+  });
+});
+
+/**
+ * Issue #32 WP-B: deterministic same-page capture dedup, selector error correction and the
+ * conditional-wait guidance in `initialize.instructions`.
+ */
+describe('browser MCP gateway Issue #32 same-page capture dedup', () => {
+  const LONG_CONTENT = `FIRST-PAGE-CONTENT-${'x'.repeat(4_000)}`;
+
+  function dedupSetup() {
+    const calls = newCalls();
+    const provider = fakeProvider(calls);
+    // A live session keeps its gateway-level state across tool calls (the fake returns null
+    // by default, which makes every call look like a freshly created container).
+    provider.getSession = async () => handleFor({ workspaceId: 'ws-1', ownerActorId: 'actor-1' });
+    let extractContent = LONG_CONTENT;
+    let snapshotCalls = 0;
+    provider.extract = async () => ({
+      content: extractContent,
+      truncated: false,
+      url: 'https://example.com/account',
+    });
+    provider.snapshot = async () => {
+      snapshotCalls += 1;
+      return SNAPSHOT;
+    };
+    (provider as unknown as { scroll: () => Promise<Record<string, unknown>> }).scroll = async () => ({
+      url: 'https://example.com/account',
+      title: 'Account',
+      scrollY: 800,
+      scrollHeight: 4_000,
+      viewportHeight: 800,
+      contentChanged: true,
+    });
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-dedup',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+    return {
+      gateway,
+      token,
+      setExtractContent: (value: string) => {
+        extractContent = value;
+      },
+      snapshotCalls: () => snapshotCalls,
+    };
+  }
+
+  it('returns a short Chinese anti-duplicate hint for an identical repeated browser_extract and never invents a sandbox path', async () => {
+    const { gateway, token } = dedupSetup();
+    const first = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('FIRST-PAGE-CONTENT');
+
+    const second = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(second.isError).toBe(false);
+    expect(second.text).toContain('[页面未变化]');
+    expect(second.text).toContain('browser_extract');
+    expect(second.text).toContain('不要重复提取');
+    expect(second.text.length).toBeLessThan(160);
+    expect(second.text).not.toContain('FIRST-PAGE-CONTENT');
+    // The gateway cannot know the sandbox-side mcp-output path, so it must never fabricate one.
+    expect(second.text).not.toContain('/workspace');
+    expect(second.text).not.toContain('mcp-output');
+  });
+
+  it('returns fresh content after scroll or goto advances the page version', async () => {
+    const { gateway, token } = dedupSetup();
+    await callTool(gateway, token, 'browser_extract');
+    const duplicate = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(duplicate.text).toContain('[页面未变化]');
+
+    const scrolled = await toolText(await callTool(gateway, token, 'browser_scroll', { direction: 'down' }));
+    expect(scrolled.isError).toBe(false);
+    const afterScroll = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(afterScroll.text).toContain('FIRST-PAGE-CONTENT');
+    expect(afterScroll.text).not.toContain('[页面未变化]');
+
+    const went = await toolText(await callTool(gateway, token, 'browser_goto', { url: 'https://example.com/account' }));
+    expect(went.isError).toBe(false);
+    const afterGoto = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(afterGoto.text).toContain('FIRST-PAGE-CONTENT');
+    expect(afterGoto.text).not.toContain('[页面未变化]');
+  });
+
+  it('returns fresh content when the page changed without a version bump (content hash mismatch)', async () => {
+    const { gateway, token, setExtractContent } = dedupSetup();
+    const first = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(first.text).toContain('FIRST-PAGE-CONTENT');
+
+    setExtractContent(`SECOND-PAGE-CONTENT-${'y'.repeat(4_000)}`);
+    const second = await toolText(await callTool(gateway, token, 'browser_extract'));
+    expect(second.text).toContain('SECOND-PAGE-CONTENT');
+    expect(second.text).not.toContain('[页面未变化]');
+  });
+
+  it('dedups repeated browser_snapshot including mode:structured while still refreshing provider refs', async () => {
+    const { gateway, token, snapshotCalls } = dedupSetup();
+    const first = await toolText(
+      await callTool(gateway, token, 'browser_snapshot', { mode: 'structured' }),
+    );
+    expect(first.text).toContain('example.com/account');
+
+    const second = await toolText(
+      await callTool(gateway, token, 'browser_snapshot', { mode: 'structured' }),
+    );
+    expect(second.isError).toBe(false);
+    expect(second.text).toContain('[页面未变化]');
+    expect(second.text).toContain('browser_snapshot');
+    expect(second.text.length).toBeLessThan(160);
+    expect(second.text).not.toContain('example.com/account');
+    // The provider snapshot still ran so its ref generation advanced.
+    expect(snapshotCalls()).toBe(2);
+
+    // A different mode is a different dedup key.
+    const textMode = await toolText(await callTool(gateway, token, 'browser_snapshot'));
+    expect(textMode.text).not.toContain('[页面未变化]');
+    expect(textMode.text).toContain('example.com/account');
+  });
+
+  it('turns a raw selector SyntaxError from the provider into a structured Chinese correction', async () => {
+    const calls = newCalls();
+    const provider = fakeProvider(calls);
+    provider.getSession = async () => handleFor({ workspaceId: 'ws-1', ownerActorId: 'actor-1' });
+    provider.extract = async () => {
+      throw new SyntaxError(
+        `Failed to execute 'querySelector' on 'Document': 'span:has-text("x")' is not a valid selector`,
+      );
+    };
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-selector',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+    const { text, isError } = await toolText(
+      await callTool(gateway, token, 'browser_extract', {
+        selector: 'span:has-text("x")',
+        mode: 'text',
+      }),
+    );
+    expect(isError).toBe(true);
+    expect(text).not.toContain('querySelector');
+    expect(text).not.toContain('SyntaxError');
+    expect(text).not.toContain('Failed to execute');
+    expect(text).toContain('选择器');
+    expect(text).toContain('Playwright');
+    expect(text).toContain("mode:'text'");
+    const parsed = JSON.parse(text) as { status?: string; reason?: string; message?: string };
+    expect(parsed.status).toBe('failed');
+    expect(parsed.reason).toBe('invalid_selector');
+    expect(parsed.message).toContain('选择器 "span:has-text(\"x\")"');
+  });
+
+  it('does not dedup a snapshot when only the screenshot image changed', async () => {
+    const calls = newCalls();
+    const provider = fakeProvider(calls);
+    provider.getSession = async () => handleFor({ workspaceId: 'ws-1', ownerActorId: 'actor-1' });
+    let shot = 'AAAA';
+    provider.snapshot = async () => ({ ...SNAPSHOT, screenshotBase64: shot });
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-shot-dedup',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+
+    const first = (await (await callTool(gateway, token, 'browser_snapshot', { includeScreenshot: true })).json()) as ToolResponse;
+    expect(first.result?.content?.find((block) => block.type === 'image')?.data).toBe('AAAA');
+    const second = (await (await callTool(gateway, token, 'browser_snapshot', { includeScreenshot: true })).json()) as ToolResponse;
+    expect(second.result?.content?.some((block) => (block.text ?? '').includes('[页面未变化]'))).toBe(true);
+
+    shot = 'BBBB';
+    const third = (await (await callTool(gateway, token, 'browser_snapshot', { includeScreenshot: true })).json()) as ToolResponse;
+    expect(third.result?.content?.some((block) => (block.text ?? '').includes('[页面未变化]'))).toBe(false);
+    expect(third.result?.content?.find((block) => block.type === 'image')?.data).toBe('BBBB');
   });
 });

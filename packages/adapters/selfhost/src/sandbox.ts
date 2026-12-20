@@ -112,6 +112,8 @@ export interface SelfhostSandboxOptions {
 }
 
 export interface SelfhostSandbox extends SandboxPort {
+  /** Always present on the self-host sandbox; see `SandboxPort.abortAndReadUsage`. */
+  abortAndReadUsage(jobId: string): Promise<UsageReport | undefined>;
   /** Kill every tracked job and delete its workdir. Safe to call repeatedly. */
   cleanup(): Promise<void>;
   /** Verify a callback POST body against the signature the sandbox sent. */
@@ -153,6 +155,10 @@ interface JobRecord {
   abortRequested: boolean;
   /** Set when the job was force-killed; such a job posts no callback. */
   killed: boolean;
+  /** Set while `abortAndReadUsage` owns the teardown, so a kill must not race the flush. */
+  aborting?: boolean;
+  /** Shared by reentrant aborts so the container is stopped and read exactly once. */
+  abortPromise?: Promise<UsageReport | undefined>;
   sandboxSessionId?: string;
   /** Set while the active clock is paused; resume banks `now - this` into pausedMs. */
   clockPausedAtMs?: number;
@@ -562,6 +568,12 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
         } catch {
           return;
         }
+        // `abortAndReadUsage` sets `killed` before stopping the container; re-check here
+        // so an inspect that was already in flight cannot still call `finish()`.
+        if (record.killed) {
+          clearInterval(timer);
+          return;
+        }
         if (state === null) {
           clearInterval(timer);
           await finish(record, 'failed', 'container disappeared before reporting');
@@ -589,6 +601,9 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   async function killJobById(jobId: string): Promise<void> {
     const job = jobs.get(jobId);
     if (job === undefined) return;
+    // `abortAndReadUsage` owns the teardown once it starts: an immediate SIGKILL here would
+    // cut off the SIGTERM flush it is reading. Its own promise removes the job and workspace.
+    if (job.aborting === true) return;
     job.killed = true;
     // SIGKILL, then remove the container and the workdir: a killed job leaves nothing
     // behind, and it deliberately posts no callback — the kill is the authoritative
@@ -725,10 +740,46 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     async abortJob(jobId): Promise<void> {
       const job = jobs.get(jobId);
       if (job === undefined) return;
+      // A read-and-abort already owns the SIGTERM; a second stop just races its flush.
+      if (job.aborting === true) return;
       job.abortRequested = true;
       // SIGTERM first: the container still flushes its output, and the watcher then reports
       // `aborted` instead of guessing from an exit code.
       await options.docker.stopContainer(job.containerId, ABORT_GRACE_SEC);
+    },
+
+    async abortAndReadUsage(jobId): Promise<UsageReport | undefined> {
+      const job = jobs.get(jobId);
+      if (job === undefined) return undefined;
+      // Reentrant or concurrent aborts (two clicks, one global-stop loop) share one read, so
+      // the container is stopped and its logs parsed exactly once and neither caller sees a
+      // later zero from an already-removed container.
+      if (job.abortPromise !== undefined) return job.abortPromise;
+      // A kill already owns the container; there is no SIGTERM flush left to read.
+      if (job.killed === true) return undefined;
+      const promise = (async (): Promise<UsageReport | undefined> => {
+        // Mark the job killed before SIGTERM: the watcher skips a killed job, so its
+        // `finish()` can no longer race this method's own log read.
+        job.aborting = true;
+        job.killed = true;
+        job.abortRequested = true;
+        try {
+          await options.docker.stopContainer(job.containerId, ABORT_GRACE_SEC).catch(() => {});
+          // SIGTERM makes the harness flush its measured metrics to stdout before exiting.
+          const logs = await options.docker.logs(job.containerId).catch(() => '');
+          await writeFile(join(job.workspaceDir, 'container.log'), logs, 'utf8').catch(() => {});
+          const parsed = parseContainerOutput(logs);
+          const usage = parsed.metrics === undefined ? undefined : usageFrom(parsed.metrics);
+          await options.docker.removeContainer(job.containerId).catch(() => {});
+          // Keep the workspace (and `container.log`) on disk for diagnosis, matching
+          // `finish()`: removing it here would delete the only record of what was flushed.
+          return usage;
+        } finally {
+          jobs.delete(jobId);
+        }
+      })();
+      job.abortPromise = promise;
+      return promise;
     },
 
     async killJob(jobId): Promise<void> {

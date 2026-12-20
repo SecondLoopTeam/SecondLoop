@@ -43,6 +43,8 @@ let offsiteRedirectUrl = '';
 let loginOrigin = '';
 let shadowUrl = '';
 let tallUrl = '';
+let selectorsUrl = '';
+let cardsScopeUrl = '';
 
 const SID_COOKIE = 'HTTPONLY-SID-VALUE';
 const LS_VALUE = 'LS-VALUE-123';
@@ -73,6 +75,34 @@ beforeAll(async () => {
         </script></body></html>`);
       return;
     }
+    if (url.pathname === '/selectors') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Selectors Site</title></head>
+        <body>
+        <h1>发布时间</h1>
+        <span class="note">第一条</span><span class="note">第二条</span>
+        <a href="/target">链接文字</a>
+        <table><tr><th>名称</th><th>数值</th></tr><tr><td>甲</td><td>1</td></tr></table>
+        </body></html>`);
+      return;
+    }
+    if (url.pathname === '/cards-scope') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Cards Scope Site</title></head>
+        <body>
+        <section id="scope-a">
+          <article><h3>甲一测试标题</h3><span aria-label="点赞">11</span></article>
+          <article><h3>甲二测试标题</h3><span aria-label="点赞">12</span></article>
+          <article><h3>甲三测试标题</h3><span aria-label="点赞">13</span></article>
+        </section>
+        <section id="scope-b">
+          <article><h3>乙一测试标题</h3><span aria-label="点赞">21</span></article>
+          <article><h3>乙二测试标题</h3><span aria-label="点赞">22</span></article>
+          <article><h3>乙三测试标题</h3><span aria-label="点赞">23</span></article>
+        </section>
+        </body></html>`);
+      return;
+    }
     if (url.pathname === '/tall') {
       const blocks = Array.from({ length: 80 }, (_, i) => `<div style="height:60px">row ${i}</div>`).join('');
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -100,6 +130,8 @@ beforeAll(async () => {
   offsiteRedirectUrl = `http://${testHost}:${port}/offsite`;
   shadowUrl = `http://${testHost}:${port}/shadow`;
   tallUrl = `http://${testHost}:${port}/tall`;
+  selectorsUrl = `http://${testHost}:${port}/selectors`;
+  cardsScopeUrl = `http://${testHost}:${port}/cards-scope`;
   loginOrigin = new URL(loginUrl).origin;
 
   database = await createTestDatabase();
@@ -419,5 +451,143 @@ describe.skipIf(!available)(
         await provider.releaseSession(handle.sessionId, 'som-label');
       }
     });
+
+    it('Issue #32: extract supports Playwright selectors (:has-text / text=) and returns a Chinese correction for bad ones', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-extract-selector',
+        ownerActorId: 'actor-extract-selector',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: selectorsUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        const scoped = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: 'h1:has-text("发布时间")',
+          mode: 'text',
+        });
+        expect(scoped.content.trim()).toBe('发布时间');
+
+        const byText = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: 'text=发布时间',
+          mode: 'text',
+        });
+        expect(byText.content.trim()).toBe('发布时间');
+
+        const links = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: 'a:has-text("链接文字")',
+          mode: 'links',
+        });
+        const parsedLinks = JSON.parse(links.content) as Array<{ text: string; href: string }>;
+        expect(parsedLinks).toEqual([{ text: '链接文字', href: expect.stringContaining('/target') }]);
+
+        const table = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: 'table:has-text("名称")',
+          mode: 'table_json',
+        });
+        expect(JSON.parse(table.content)).toEqual([[['名称', '数值'], ['甲', '1']]]);
+
+        // Zero matches for an otherwise valid Playwright selector: bounded wait + correction.
+        await expect(
+          provider.extract({
+            sessionId: handle.sessionId,
+            selector: 'span:has-text("不存在的文案")',
+            mode: 'text',
+          }),
+        ).rejects.toThrow(/选择器 .* 无法解析/u);
+
+        // Invalid selector syntax: correction, never a raw querySelector SyntaxError.
+        const invalid = await provider
+          .extract({ sessionId: handle.sessionId, selector: 'span:has-text(', mode: 'text' })
+          .then(() => null)
+          .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+        expect(invalid).not.toBeNull();
+        expect(invalid ?? '').toContain('Playwright');
+        expect(invalid ?? '').toContain("mode:'text'");
+        expect(invalid ?? '').not.toContain('querySelector');
+        expect(invalid ?? '').not.toContain('SyntaxError');
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'extract-selector');
+      }
+    }, 60_000);
+
+    it('Issue #32: cards extraction scopes a Playwright selector instead of running querySelector', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-extract-cards-scope',
+        ownerActorId: 'actor-extract-cards-scope',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: cardsScopeUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        const scoped = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: 'section:has-text("乙")',
+          mode: 'cards',
+        });
+        const cards = JSON.parse(scoped.content) as Array<{ title?: string }>;
+        expect(cards.map((card) => card.title)).toEqual(['乙一测试标题', '乙二测试标题', '乙三测试标题']);
+
+        const byId = await provider.extract({
+          sessionId: handle.sessionId,
+          selector: '#scope-a',
+          mode: 'cards',
+        });
+        const scopedById = JSON.parse(byId.content) as Array<{ title?: string }>;
+        expect(scopedById.map((card) => card.title)).toEqual(['甲一测试标题', '甲二测试标题', '甲三测试标题']);
+
+        await expect(
+          provider.extract({ sessionId: handle.sessionId, selector: 'section:has-text(', mode: 'cards' }),
+        ).rejects.toThrow(/选择器 .* 无法解析/u);
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'extract-cards-scope');
+      }
+    }, 60_000);
+
+    it('Issue #32 P0-1: reuses the snapshot generation for an unchanged page so earlier refs stay clickable', async () => {
+      if (provider === undefined) throw new Error('provider missing');
+      const params = {
+        workspaceId: 'ws-ref-generation',
+        ownerActorId: 'actor-ref-generation',
+        mode: 'automation' as const,
+        allowedDomains: [testHost],
+        initialUrl: loginUrl,
+        viewport: { width: 1024, height: 700 },
+        maxDurationSec: 120,
+        idleTimeoutSec: 120,
+      };
+      const handle = await provider.createSession(params);
+      try {
+        await provider.waitFor(handle.sessionId, { mode: 'networkidle', timeoutMs: 5_000 }).catch(() => undefined);
+        const first = await provider.snapshot(handle.sessionId);
+        const submit = first.elements.find((element) => element.name === 'Submit');
+        expect(submit, 'Submit button should be collected').toBeTruthy();
+
+        const second = await provider.snapshot(handle.sessionId);
+        // Unchanged interactive refs must not rotate the generation/refs (Issue #32 P0-1).
+        expect(second.snapshotId).toBe(first.snapshotId);
+        const secondSubmit = second.elements.find((element) => element.name === 'Submit');
+        expect(secondSubmit?.ref).toBe(submit!.ref);
+
+        await expect(provider.click(handle.sessionId, { ref: submit!.ref })).resolves.toBeTruthy();
+        const extracted = await provider.extract({ sessionId: handle.sessionId, mode: 'text' });
+        expect(extracted.content).toContain('SUBMITTED');
+      } finally {
+        await provider.releaseSession(handle.sessionId, 'ref-generation');
+      }
+    }, 60_000);
   },
 );

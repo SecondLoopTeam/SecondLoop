@@ -121,6 +121,7 @@ import {
 } from './api.js';
 import type { RelayPayload } from './lib/useRelay.js';
 import { groupForArtifact, groupImageCandidates } from './lib/branchGroups.js';
+import { deriveWorkflowName } from './lib/workflowName.js';
 import type { SettingsDraft } from './shell/SettingsDialog.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
@@ -2246,7 +2247,7 @@ export function App() {
       setShellError(null);
       try {
         const created = await createWorkflow({
-          name: instruction.slice(0, 24),
+          name: deriveWorkflowName(instruction),
           seed: 'agent',
           instruction,
           ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),

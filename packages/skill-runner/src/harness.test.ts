@@ -2065,15 +2065,16 @@ describe('context folding (harness side)', () => {
     expect(metrics.stepsUsed).toBe(9);
     expect(metrics.promptTokens).toBe(9 * 1_200);
 
-    // The final model request sees the two oldest tool results folded and the recent ones raw.
+    // The final model request sees only the most recent 2 tool results raw; the other 6 older
+    // results are folded (Issue #32 WP-C tightened keepRecentToolResults to 2).
     const lastRequest = requestToolTexts.at(-1) ?? [];
     expect(lastRequest).toHaveLength(8);
     const folded = lastRequest.filter((text) => text.includes('[secondloop:folded]'));
-    expect(folded).toHaveLength(2);
+    expect(folded).toHaveLength(6);
     expect(lastRequest.at(-1)).toContain(padding);
 
     // Folded originals were saved once each under mcp-output/folded-* despite 9 projections.
     const saved = await readdir(join(workspaceDir, 'mcp-output'));
-    expect(saved.filter((name) => name.startsWith('folded-'))).toHaveLength(2);
+    expect(saved.filter((name) => name.startsWith('folded-'))).toHaveLength(6);
   });
 });

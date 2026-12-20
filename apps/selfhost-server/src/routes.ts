@@ -2183,13 +2183,14 @@ function inFlightNodesFromEvents(
 }
 
 /**
- * The best server-side usage figure available at abort time.
+ * Fallback usage figure for an abort when no container metrics could be read.
  *
- * The container cannot be asked after it is killed, so this reads what the control plane
- * already knows: the usage report an earlier terminal event carried (Issue #30 removed the
- * in-process gateway counters and the dead `budget_soft_exceeded` cumulative total).
- * `durationMs` (already net of paused-for-human time) is always passed through when known so
- * the card still shows real elapsed time. Undefined only when there is nothing to say.
+ * Used for light steps (no job id), fakes without `abortAndReadUsage`, and adapters whose
+ * container output carried no metrics: reads the usage report an earlier terminal event
+ * carried (Issue #30 removed the in-process gateway counters and the dead
+ * `budget_soft_exceeded` cumulative total). `durationMs` (already net of paused-for-human
+ * time) is always passed through when known so the card still shows real elapsed time.
+ * Undefined only when there is nothing to say.
  */
 function usageAtAbort(
   _deps: Dependencies,
@@ -2233,13 +2234,41 @@ export interface FinalizeAbortParams {
  * The single atomic close-out for an aborted node, shared by the global stop and the
  * node-level abort (Issue #25 P1 #1).
  *
- * Reads the exact usage the gateway counted, writes the `sandbox_results` row, kills the
- * container/releases its browser session, publishes `node_aborted` carrying `usage` and
+ * Aborts the live container and reads the metrics it flushes on SIGTERM (falling back to
+ * event usage for light steps or containers without metrics), writes the `sandbox_results`
+ * row, releases its browser session, publishes `node_aborted` carrying `usage` and
  * `recentActions` (unless the step already reached a terminal state), and clears the
- * active-job marker through the repository port. `durationMs` is net of the time the job
- * spent paused for a human.
+ * active-job marker through the repository port. The wall-clock `durationMs` used as a
+ * fallback is net of paused-for-human time; a container-reported `durationMs` is used
+ * verbatim (the harness does not subtract pauses), and only supplied when the container
+ * omitted it.
  */
+const abortFinalizations = new WeakMap<Dependencies, Map<string, Promise<void>>>();
+
 export async function finalizeAbortedNode(
+  deps: Dependencies,
+  params: FinalizeAbortParams,
+): Promise<void> {
+  // Coalesce concurrent close-outs for the same step: with parallel steps a single-node
+  // abort does not take the run-level CAS, so two clicks would otherwise both stop the
+  // container and publish a duplicate `node_aborted`.
+  const key = `${params.runId}\u0000${params.nodeId}\u0000${String(params.attempt)}`;
+  let inFlight = abortFinalizations.get(deps);
+  if (inFlight === undefined) {
+    inFlight = new Map();
+    abortFinalizations.set(deps, inFlight);
+  }
+  const existing = inFlight.get(key);
+  if (existing !== undefined) return existing;
+  let pending: Promise<void>;
+  pending = finalizeAbortedNodeOnce(deps, params).finally(() => {
+    if (inFlight.get(key) === pending) inFlight.delete(key);
+  });
+  inFlight.set(key, pending);
+  return pending;
+}
+
+async function finalizeAbortedNodeOnce(
   deps: Dependencies,
   params: FinalizeAbortParams,
 ): Promise<void> {
@@ -2257,11 +2286,24 @@ export async function finalizeAbortedNode(
       ? Math.max(0, now - startedTs - pausedMs)
       : undefined;
   const recentActions = recentActionsOf(nodeEvents);
-  const usage = usageAtAbort(deps, priorEvents, runId, nodeId, attempt, producedIds, durationMs);
 
-  // Write the row before the container dies: `killJob` deliberately posts no callback, so
-  // without it an aborted node would leave no result record at all. The unique
-  // (run,node,attempt) index makes a repeated/racing abort idempotent.
+  // Abort the container first and read the metrics it flushes on SIGTERM. The usage on
+  // canvas_events is empty for a live step, so writing the row before this captured zeroes
+  // and won the unique (run,node,attempt) key against the container's real report.
+  const containerUsage =
+    params.jobId !== undefined && deps.sandbox.abortAndReadUsage !== undefined
+      ? await deps.sandbox.abortAndReadUsage(params.jobId).catch(() => undefined)
+      : undefined;
+  const usage =
+    containerUsage === undefined
+      ? usageAtAbort(deps, priorEvents, runId, nodeId, attempt, producedIds, durationMs)
+      : containerUsage.durationMs !== undefined || durationMs === undefined
+        ? containerUsage
+        : { ...containerUsage, durationMs };
+
+  // Write the row after the container is gone: abort posts no callback, so without it an
+  // aborted node would leave no result record at all. The unique (run,node,attempt) index
+  // makes a repeated/racing abort idempotent.
   try {
     await deps.durableRunner?.runner?.sendSandboxResult?.({
       runId,
@@ -2277,7 +2319,9 @@ export async function finalizeAbortedNode(
     // Best effort: the terminal event and active-job cleanup still run.
   }
 
-  if (params.jobId !== undefined) {
+  // Adapters/fakes without the read-and-abort method keep the old kill path; when it is
+  // present `abortAndReadUsage` already stopped and removed the container.
+  if (params.jobId !== undefined && deps.sandbox.abortAndReadUsage === undefined) {
     await deps.sandbox.abortJob(params.jobId).catch(() => undefined);
     await deps.sandbox.killJob(params.jobId).catch(() => undefined);
   }
@@ -2291,7 +2335,35 @@ export async function finalizeAbortedNode(
     )
     .catch(() => undefined);
 
-  if (!nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) {
+  // Re-read the log before publishing: the container may have finished normally during the
+  // SIGTERM grace (its `artifact_ready` arrived after the snapshot this close-out started
+  // with), and publishing onto a stale view would overwrite a real terminal state with an
+  // aborted zero. `browser-routes.ts` re-reads for the same reason.
+  const latestEvents = await deps.eventBus.replayAfterSeq(runId, 0).catch(() => priorEvents);
+  // Only this attempt's events decide whether to publish. A retried step keeps attempt 1's
+  // terminal events in the log, and `usageFromEvents` does not filter by attempt: judging the
+  // current attempt against them would suppress its abort (and its real usage) entirely.
+  const attemptEvents = latestEvents.filter((event) => event.attempt === attempt);
+  // `node_aborted` is deliberately not a protected terminal here: during the grace window
+  // `awaitSandboxResult` may already have emitted a usage-less `node_aborted`, and refusing
+  // to publish over it would leave the run view showing zero.
+  const produced = new Set(producedIds);
+  const nonAbortTerminal = attemptEvents.some((event) => {
+    // A step's success lands as `artifact_ready` on the artifact node it produced.
+    if (event.kind === 'artifact_ready') return event.nodeId === nodeId || produced.has(event.nodeId);
+    return (
+      event.nodeId === nodeId && (event.kind === 'node_failed' || event.kind === 'node_skipped')
+    );
+  });
+  const existingUsage = usageFromEvents(attemptEvents, nodeId, producedIds) !== undefined;
+  const existingAttemptAborted = attemptEvents.some(
+    (event) => event.nodeId === nodeId && event.kind === 'node_aborted',
+  );
+  // With real usage: publish even over a usage-less abort from the grace window. Without it:
+  // only when this attempt has not emitted any node_aborted, so a plain duplicate is skipped.
+  const shouldPublish =
+    !nonAbortTerminal && !existingUsage && (usage !== undefined || !existingAttemptAborted);
+  if (shouldPublish) {
     try {
       await deps.eventBus.publish(runId, {
         runId,

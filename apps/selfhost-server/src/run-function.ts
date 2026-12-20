@@ -23,6 +23,7 @@ import {
   type GraphIR,
   type NodeExecutionContext,
   type NodeOutcome,
+  type UsageReport,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import {
@@ -293,10 +294,13 @@ export function createRunFunction(deps: Dependencies) {
           // Any non-success reported result means the container is no longer live; close the
           // active marker in a terminal memoized step before returning.
           await clearActiveInStep();
-          return {
-            status: reported.status === 'aborted' ? 'aborted' : 'failed',
-            error: reported.error ?? `sandbox reported ${reported.status}`,
-          };
+          return outcomeForUnsuccessfulSandboxResult(
+            deps,
+            context.runId,
+            context.planned.node.id,
+            context.attempt,
+            reported,
+          );
         }
 
         // The callback only records the row; the artifacts are read back from it so a
@@ -309,10 +313,7 @@ export function createRunFunction(deps: Dependencies) {
         const artifact = collected.artifact;
         if (artifact === null) {
           await clearActiveInStep();
-          return {
-            status: 'failed',
-            error: `sandbox reported success but recorded no artifact for ${context.planned.node.id}`,
-          };
+          return outcomeForMissingSandboxArtifact(context.planned.node.id, collected.usage);
         }
 
         // A sandbox artifact is a first-class cache entry too. Without this row the next
@@ -439,6 +440,47 @@ export function createRunFunction(deps: Dependencies) {
       }
     },
   );
+}
+
+/**
+ * The failed outcome for a row that claims success but recorded no artifact.
+ *
+ * The row may still carry real usage (tokens were spent before the manifest came back empty),
+ * so the failure must show that cost instead of a zero.
+ */
+export function outcomeForMissingSandboxArtifact(
+  nodeId: string,
+  usage: UsageReport | undefined,
+): NodeOutcome {
+  return {
+    status: 'failed',
+    error: `sandbox reported success but recorded no artifact for ${nodeId}`,
+    ...(usage === undefined ? {} : { usage }),
+  };
+}
+
+/**
+ * Turn a non-success sandbox result into a step outcome that still carries its measured cost.
+ *
+ * A failed or aborted step burned real tokens and container time. The status alone used to be
+ * returned, so the interpreter emitted `node_failed`/`node_aborted` without `usage` and the
+ * run view showed zero even though `sandbox_results` held the real numbers. If the reported
+ * result came from an event without usage, read the (possibly abort-written) row once more.
+ */
+export async function outcomeForUnsuccessfulSandboxResult(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+  reported: RecordedSandboxResult,
+): Promise<NodeOutcome> {
+  const usage: UsageReport | undefined =
+    reported.usage ?? (await loadSandboxResult(deps, runId, nodeId, attempt)).usage;
+  return {
+    status: reported.status === 'aborted' ? 'aborted' : 'failed',
+    error: reported.error ?? `sandbox reported ${reported.status}`,
+    ...(usage === undefined ? {} : { usage }),
+  };
 }
 
 /**
