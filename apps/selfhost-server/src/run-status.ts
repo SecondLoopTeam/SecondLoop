@@ -104,6 +104,9 @@ export function entryArtifactIdSet(graph: GraphIR): ReadonlySet<string> {
  * has several producers.
  */
 const PRODUCER_TERMINAL_RANK: Readonly<Record<string, number>> = {
+  // failed and aborted share the top rank. A tie resolves to whichever is seen first, so a
+  // product with both may borrow either one; treating failed as no worse than aborted is the
+  // intended "worst terminal" semantics and needs no further disambiguation.
   failed: 4,
   aborted: 4,
   skipped: 3,

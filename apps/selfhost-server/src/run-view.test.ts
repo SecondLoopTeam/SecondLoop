@@ -280,12 +280,11 @@ describe('stateFromEvents for entries', () => {
   });
 
   it('never derives a busy state for an entry, even from stray run events', () => {
-    // The event must actually target the entry — the shared `event` helper defaults to
-    // nodeId 'card', which would leave the entry's own log empty and prove nothing.
-    const stray = [
-      { ...event(1, 'node_started'), nodeId: 'entry' },
-      { ...event(2, 'artifact_ready'), nodeId: 'entry' },
-    ];
+    // Only a node_started event, and it must actually target the entry — the shared `event`
+    // helper defaults to nodeId 'card', which would leave the entry's own log empty and prove
+    // nothing. No artifact_ready here on purpose: that would take the recorded-artifact
+    // terminal branch instead of the isEntry gate this case is pinning.
+    const stray = [{ ...event(1, 'node_started'), nodeId: 'entry' }];
     expect(stateFromEvents(stray, 'entry', false, false, false, true)).toBe('succeeded');
   });
 
