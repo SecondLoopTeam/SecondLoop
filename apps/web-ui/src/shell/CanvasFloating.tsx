@@ -17,6 +17,10 @@ import { Icon } from '../icons/Icon.js';
 
 export interface CanvasFloatingBarProps {
   zoomPercent: number;
+  /** The real viewport zoom is at the canvas minimum, so 「缩小」 has nothing left to do. */
+  zoomOutDisabled?: boolean;
+  /** The real viewport zoom is at the canvas maximum, so 「放大」 has nothing left to do. */
+  zoomInDisabled?: boolean;
   onZoomIn(): void;
   onZoomOut(): void;
   onFitView(): void;
@@ -30,7 +34,8 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="缩小"
         onClick={props.onZoomOut}
-        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
+        disabled={props.zoomOutDisabled ?? false}
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent md:h-6 md:w-6"
       >
         <Icon name="remove" size={15} />
       </button>
@@ -39,7 +44,8 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="放大"
         onClick={props.onZoomIn}
-        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
+        disabled={props.zoomInDisabled ?? false}
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent md:h-6 md:w-6"
       >
         <Icon name="add" size={15} />
       </button>

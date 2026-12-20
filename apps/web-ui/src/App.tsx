@@ -66,12 +66,14 @@ import {
   useRunStream,
   useWorkbench,
   toolActionSummary,
+  zoomReadout,
 } from '@secondloop/ui-canvas';
 import type {
   AgentMode,
   ApprovalSubmission,
   BranchCompareCandidate,
   BrokenLink,
+  CanvasHandle,
   DecisionOptions,
   FlowHighlight,
   LinkingAction,
@@ -664,7 +666,11 @@ export function App() {
     panelOpenRef.current = agentPanelOpen;
     setFitViewKey((value) => value + 1);
   }, [agentPanelOpen]);
-  const [zoom, setZoom] = useState(1);
+  // The real canvas viewport zoom, reported up by the canvas. It is the single source of
+  // truth for the percentage shown in the zoom cluster and for the ± buttons' disabled
+  // state; the local copy only mirrors it for rendering.
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const canvasRef = useRef<CanvasHandle>(null);
   const [linkingIssue, setLinkingIssue] = useState<string | null>(null);
   const [reviewNodeId, setReviewNodeId] = useState<string | null>(null);
   /** 从画布直接打开「对比 AI 原稿」时定位到的审校弹窗页签。 */
@@ -3569,7 +3575,7 @@ export function App() {
   /** A graph with no nodes is the empty state, not a canvas with nothing on it. */
   const isBlankGraph = graph !== null && graph.nodes.length === 0;
 
-  const zoomPercent = Math.round(zoom * 100);
+  const { zoomPercent, canZoomIn, canZoomOut } = zoomReadout(canvasZoom);
 
   /** Open the in-place rename editor on the selected node (F2 / the palette's rename). */
   const requestRename = useCallback(() => {
@@ -4146,7 +4152,9 @@ export function App() {
           ) : (
             <>
               <Canvas
+                ref={canvasRef}
                 fitViewKey={fitViewKey}
+                onViewportChange={setCanvasZoom}
                 graph={graph}
                 positions={workbench.positions}
                 run={run}
@@ -4251,8 +4259,10 @@ export function App() {
 
               <ZoomCluster
                 zoomPercent={zoomPercent}
-                onZoomIn={() => setZoom((value) => Math.min(2.5, value + 0.1))}
-                onZoomOut={() => setZoom((value) => Math.max(0.1, value - 0.1))}
+                zoomOutDisabled={!canZoomOut}
+                zoomInDisabled={!canZoomIn}
+                onZoomIn={() => canvasRef.current?.zoomIn()}
+                onZoomOut={() => canvasRef.current?.zoomOut()}
                 onFitView={() => setFitViewKey((value) => value + 1)}
                 onTidy={() => void handleTidy()}
               />

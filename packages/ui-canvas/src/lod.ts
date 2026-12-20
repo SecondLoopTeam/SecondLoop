@@ -40,3 +40,29 @@ export function lodForZoom(zoom: number | undefined | null): LodTier {
   if (value < DETAIL_MIN_ZOOM) return 'standard';
   return 'detail';
 }
+
+/**
+ * What the zoom cluster shows for a given viewport zoom.
+ *
+ * The percentage is rounded for display, but the button limits are judged against the real
+ * zoom so a button disables exactly at the canvas range instead of one notch past it. A
+ * small epsilon absorbs the floating-point residue React Flow leaves after clamping
+ * (0.12 / 1.2 is not exactly 0.1).
+ */
+export interface ZoomReadout {
+  /** The integer percentage the indicator displays. */
+  zoomPercent: number;
+  /** True while there is room to zoom in; false at the canvas maximum. */
+  canZoomIn: boolean;
+  /** True while there is room to zoom out; false at the canvas minimum. */
+  canZoomOut: boolean;
+}
+
+export function zoomReadout(zoom: number | undefined | null): ZoomReadout {
+  const value = safeZoom(zoom);
+  return {
+    zoomPercent: Math.round(value * 100),
+    canZoomIn: value < MAX_CANVAS_ZOOM - 1e-4,
+    canZoomOut: value > MIN_CANVAS_ZOOM + 1e-4,
+  };
+}

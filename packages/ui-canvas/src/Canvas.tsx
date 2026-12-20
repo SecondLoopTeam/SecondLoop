@@ -11,8 +11,16 @@ import {
   useViewport,
 } from '@xyflow/react';
 import type { Connection, FinalConnectionState, OnConnectStartParams } from '@xyflow/react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { MouseEvent as ReactMouseEvent, Ref } from 'react';
 import type {
   ArtifactPreviewResponse,
   CanvasPositions,
@@ -146,6 +154,17 @@ export interface CanvasProps extends CanvasActions {
    * repeated poll with the same request cannot keep re-opening it.
    */
   renameRequest?: { nodeId: string; nonce: number };
+  /**
+   * Reports the real viewport zoom whenever it changes (fit, wheel, pinch, the zoom cluster).
+   * The shell uses it as the single source of truth for the displayed percentage and for
+   * enabling/disabling the zoom buttons at the canvas range limits.
+   */
+  onViewportChange?(zoom: number): void;
+}
+
+interface CanvasSurfaceProps extends CanvasProps {
+  /** Forwarded from the `Canvas` wrapper so the shell can drive the zoom buttons. */
+  canvasHandleRef?: Ref<CanvasHandle>;
 }
 
 const NODE_TYPES = { [ARTIFACT_NODE_TYPE]: ArtifactCard, [STEP_NODE_TYPE]: StepCard };
@@ -157,6 +176,26 @@ const EDGE_TYPES = { slc: RuntimeEdge };
  */
 const SNAP_GRID: [number, number] = [16, 16];
 const CONNECTION_RADIUS = 48;
+
+/**
+ * How long the imperative zoom buttons animate for. Short enough to feel immediate, long
+ * enough to read as a transition rather than a jump.
+ */
+const ZOOM_STEP_DURATION = 160;
+
+/**
+ * The imperative handle the shell drives the canvas zoom with.
+ *
+ * The zoom cluster lives outside the canvas row, so it cannot reach React Flow's instance
+ * directly. Both directions still go through this one handle, which calls React Flow's own
+ * `zoomIn`/`zoomOut` — those anchor on the viewport centre and clamp to the canvas zoom range.
+ */
+export interface CanvasHandle {
+  /** Zoom in about the viewport centre, animated. */
+  zoomIn(): void;
+  /** Zoom out about the viewport centre, animated. */
+  zoomOut(): void;
+}
 
 /**
  * How far a press must travel before it counts as dragging off a handle rather than a click.
@@ -173,7 +212,7 @@ const DRAG_THRESHOLD = 6;
  */
 const FIT_RETRY_FRAMES = 30;
 
-function CanvasSurface(props: CanvasProps) {
+function CanvasSurface(props: CanvasSurfaceProps) {
   const {
     graph,
     positions,
@@ -219,6 +258,8 @@ function CanvasSurface(props: CanvasProps) {
     onDisconnectEdge,
     onEdgeSelectionChange,
     renameRequest,
+    onViewportChange,
+    canvasHandleRef,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -259,6 +300,13 @@ function CanvasSurface(props: CanvasProps) {
 
   const { zoom } = useViewport();
   const lod = lodForZoom(zoom);
+
+  // Report the real viewport zoom up so the shell's percentage indicator and the zoom
+  // buttons' disabled state are driven by what the canvas is actually showing. Non-finite
+  // zoom (React Flow's transient NaN during a zero-size fit) is skipped rather than shown.
+  useEffect(() => {
+    if (Number.isFinite(zoom)) onViewportChange?.(zoom);
+  }, [zoom, onViewportChange]);
 
   // The saved draft is the source of truth for the graph and its positions. This runs
   // when either is replaced — including after a tidy-up — and never on a stream frame,
@@ -397,7 +445,23 @@ function CanvasSurface(props: CanvasProps) {
    * The start is captured here and the end decides — if `toNode` is null the operator let go
    * over the background, which is the signal to open the picker rather than give up.
    */
-  const { screenToFlowPosition, flowToScreenPosition, fitView, fitBounds } = useReactFlow();
+  const { screenToFlowPosition, flowToScreenPosition, fitView, fitBounds, zoomIn, zoomOut } =
+    useReactFlow();
+  // The shell's zoom cluster drives the real viewport through this handle — React Flow owns
+  // the anchor (viewport centre) and the min/max clamp, so the buttons cannot drift out of
+  // sync with wheel/pinch/fit zoom.
+  useImperativeHandle(
+    canvasHandleRef,
+    () => ({
+      zoomIn: () => {
+        void zoomIn({ duration: ZOOM_STEP_DURATION });
+      },
+      zoomOut: () => {
+        void zoomOut({ duration: ZOOM_STEP_DURATION });
+      },
+    }),
+    [zoomIn, zoomOut],
+  );
   // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
   // docked agent panel finishes collapsing/expanding the canvas width.
   const flowWrapRef = useRef<HTMLDivElement>(null);
@@ -1034,10 +1098,10 @@ function miniMapColor(node: { data?: { typeState?: string } }): string {
   }
 }
 
-export function Canvas(props: CanvasProps) {
+export const Canvas = forwardRef<CanvasHandle, CanvasProps>(function Canvas(props, ref) {
   return (
     <ReactFlowProvider>
-      <CanvasSurface {...props} />
+      <CanvasSurface {...props} canvasHandleRef={ref} />
     </ReactFlowProvider>
   );
-}
+});

@@ -1,0 +1,22 @@
+{
+  "targetType": "web",
+  "name": "canvas-zoom-cluster",
+  "description": "画布左下角缩放簇回归（画布缩放比例修复守护）：画布可加载、点击放大/缩小/适应画布不崩溃且百分比实时刷新（截图为证）、缩放后全页无 overlap。百分比数值同步与 10%/250% 边界禁用见本会话人工证据（含真实画布节点 bounding box 随 zoom 等比变化）。",
+  "url": "{{baseUrl}}/?graph=xhs-card-pipeline",
+  "viewport": "desktop",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": "desktop" },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=xhs-card-pipeline" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "canvas-loaded", "action": "assert", "expect": { "text": "共享设定" }, "screenshot": "viewport" },
+    { "name": "zoom-in", "action": "click", "target": "[aria-label=\"放大\"]" },
+    { "name": "wait-in", "action": "wait", "ms": 350 },
+    { "name": "zoom-in-shot", "action": "assert", "expect": { "text": "%" }, "screenshot": "viewport" },
+    { "name": "zoom-out", "action": "click", "target": "[aria-label=\"缩小\"]" },
+    { "name": "wait-out", "action": "wait", "ms": 350 },
+    { "name": "fit", "action": "click", "target": "[aria-label=\"适应画布\"]" },
+    { "name": "wait-fit", "action": "wait", "ms": 600 },
+    { "name": "fit-shot", "action": "assert", "expect": { "text": "共享设定" }, "screenshot": "viewport" },
+    { "name": "no-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}
