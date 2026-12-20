@@ -666,7 +666,12 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           </p>
         )}
 
-        {status === 'busy' ? (
+        {/*
+         * An entry card is the run's input, not a generated product: it never renders the
+         * busy banner or its spinner, whatever state the backend hands us. The card stays
+         * quiet — only the 入口 label and the input/material (SourceInputField) remain.
+         */}
+        {status === 'busy' && !data.entry ? (
           <div
             className="mt-2 flex items-center gap-1.5 rounded-[4px] border border-accent/30 bg-accent-soft px-2 py-1.5 font-body-sm text-body-sm text-accent-ink"
             data-busy="true"

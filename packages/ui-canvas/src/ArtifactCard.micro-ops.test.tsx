@@ -292,3 +292,48 @@ describe('multi-candidate branch comparison', () => {
     expect(html).toContain('并排比稿 (2 方案)');
   });
 });
+
+/**
+ * An entry card is the run's input, not a generated product. It must never paint the busy
+ * banner or its spinner, even if the backend hands it a `queued`/`running` state — the card
+ * stays quiet and shows only the 入口 label plus the input/material (Route A hardening).
+ */
+describe('entry card never renders the busy banner', () => {
+  const withState = (state: 'queued' | 'running'): CanvasRuntimeValue =>
+    runtime('detail', {
+      runtimes: {
+        n1: { state, attempt: 1, awaitingApproval: false, branchCandidates: [] },
+      },
+    });
+
+  it('never spins for an entry card, whatever state it receives', () => {
+    for (const state of ['queued', 'running'] as const) {
+      const html = render(
+        React.createElement(ArtifactCard, props(artifactData({ entry: true }))),
+        withState(state),
+      );
+      expect(html).not.toContain('data-busy="true"');
+      expect(html).not.toContain('等待生成…');
+      expect(html).not.toContain('生成中…');
+      expect(html).not.toContain('animate-spin');
+    }
+  });
+
+  it('keeps the 入口 label and input field on the quiet entry card', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ entry: true }))),
+      withState('queued'),
+    );
+    expect(html).toContain('入口');
+    expect(html).toContain('data-source-input="true"');
+  });
+
+  it('still shows the busy banner on a non-entry product card', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ entry: false }))),
+      withState('queued'),
+    );
+    expect(html).toContain('data-busy="true"');
+    expect(html).toContain('等待生成…');
+  });
+});

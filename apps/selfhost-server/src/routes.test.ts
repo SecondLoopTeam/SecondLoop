@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
 import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR, UsageReport } from '@secondloop/core';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
-import { approvals, artifacts as artifactsTable, runs } from '@secondloop/db/schema';
+import { approvals, artifacts as artifactsTable, nodeExecutions, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
 
@@ -796,16 +796,21 @@ describe('GET /runs/:runId run-data derivations', () => {
       event(2, 'art-1', 'node_started', 2000),
       event(3, 'art-1', 'artifact_ready', 7000, { usage: { durationMs: 4800 }, artifactId: 'a1' }),
     ],
+    over: {
+      status?: string;
+      executions?: Array<{ nodeId: string; state: string; attempt?: number }>;
+      graph?: unknown;
+    } = {},
   ) {
     const runRow = {
       id: 'run-1',
       workspaceId: 'ws-test',
       graphId: 'g-1',
       graphVersion: 1,
-      status: 'succeeded',
+      status: over.status ?? 'succeeded',
       createdAt: new Date('2026-01-01T00:00:00Z'),
       updatedAt: new Date('2026-01-01T00:00:00Z'),
-      graphSnapshot: graph(),
+      graphSnapshot: over.graph ?? graph(),
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
     };
 
@@ -824,7 +829,12 @@ describe('GET /runs/:runId run-data derivations', () => {
       select: (fields?: unknown) => {
         if (fields !== undefined) return countChain;
         return {
-          from: (table: unknown) => (table === runs ? chainFor([runRow]) : chainFor([])),
+          from: (table: unknown) =>
+            table === runs
+              ? chainFor([runRow])
+              : table === nodeExecutions
+                ? chainFor(over.executions ?? [])
+                : chainFor([]),
         };
       },
     };
@@ -845,8 +855,11 @@ describe('GET /runs/:runId run-data derivations', () => {
     return createApiRoutes(deps);
   }
 
-  async function fetchNodes(events?: CanvasStreamEvent[]) {
-    const app = harness(events);
+  async function fetchNodes(
+    events?: CanvasStreamEvent[],
+    over?: Parameters<typeof harness>[1],
+  ) {
+    const app = harness(events, over);
     const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
     expect(response.status).toBe(200);
     const body = (await response.json()) as { nodes: Array<Record<string, unknown>> };
@@ -923,6 +936,99 @@ describe('GET /runs/:runId run-data derivations', () => {
     const entry = nodes.get('entry');
     expect(entry?.['entrySourceInput']).toEqual({ value: '旧输入' });
     expect(entry?.['producerStepId']).toBeUndefined();
+  });
+
+  it('derives an entry artifact as succeeded, never the queued it starts as', async () => {
+    // The entry emits no events (no step writes it), so the old derivation read `queued` and
+    // the canvas pulsing “等待生成…” forever. It must land on a non-busy state.
+    const nodes = await fetchNodes();
+    const entry = nodes.get('entry');
+    expect(entry?.['state']).toBe('succeeded');
+    expect(entry?.['state']).not.toBe('queued');
+    expect(entry?.['state']).not.toBe('running');
+  });
+
+  it('closes a product card with its failed producing step', async () => {
+    // The step's terminal event lands under `step-1`; `art-1` never logs anything. It must
+    // borrow the failure and stop spinning instead of sitting at `queued`.
+    const nodes = await fetchNodes(
+      [
+        event(1, 'step-1', 'node_started', 1000),
+        event(2, 'step-1', 'node_failed', 2000, { error: 'sandbox exited 1' }),
+      ],
+      { status: 'failed' },
+    );
+    expect(nodes.get('art-1')?.['state']).toBe('failed');
+    expect(nodes.get('entry')?.['state']).toBe('succeeded');
+  });
+
+  it('leaves no card busy once the run is terminal (aborted, no events)', async () => {
+    // An abort can catch the run before any wave emits an event. Every node would derive
+    // `queued`; the terminal invariant closes them so nothing spins on a dead run.
+    const nodes = await fetchNodes([], { status: 'aborted' });
+    for (const node of nodes.values()) {
+      expect(node['state']).not.toBe('queued');
+      expect(node['state']).not.toBe('running');
+    }
+    expect(nodes.get('entry')?.['state']).toBe('succeeded');
+  });
+
+  it('overrides a stale running execution row so a terminal entry does not spin', async () => {
+    // Very old rows can carry `node_executions.state = running`; the read-only fallback must
+    // not let that overwrite the entry's at-rest derivation.
+    const nodes = await fetchNodes(undefined, {
+      status: 'succeeded',
+      executions: [{ nodeId: 'entry', state: 'running', attempt: 1 }],
+    });
+    expect(nodes.get('entry')?.['state']).toBe('succeeded');
+  });
+
+  it('ignores a loop edge when borrowing a product state from its real producer', async () => {
+    // A loop edge points from the checking step back at the artifact to redo, so it is also
+    // `step_to_artifact`. Only the `data` edge is the real producer: the skipped producer must
+    // win, not the failing loop checker, so the product closes as skipped rather than failed.
+    const loopGraph = {
+      graphId: 'g-loop',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'text', cardinality: 'single' }, sourceInput: { value: 'v' } },
+        { id: 'step-a', nodeType: 'step', label: 'real', kind: 'skill', executionTier: 'fast', skillRef: { skillId: 'a', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'step-b', nodeType: 'step', label: 'loop', kind: 'skill', executionTier: 'fast', skillRef: { skillId: 'b', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'art', nodeType: 'artifact', label: '产物', dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      edges: [
+        { id: 'e1', source: 'entry', target: 'step-a', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'e2', source: 'step-a', target: 'art', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+        { id: 'e3', source: 'step-b', target: 'art', direction: 'step_to_artifact', slot: 'redo', kind: 'loop' },
+      ],
+    };
+    const nodes = await fetchNodes(
+      [
+        event(1, 'step-a', 'node_started', 1000),
+        event(2, 'step-a', 'node_skipped', 2000, { reason: 'not_reachable' }),
+        event(3, 'step-b', 'node_started', 3000),
+        event(4, 'step-b', 'node_failed', 4000, { error: 'loop check failed' }),
+      ],
+      { status: 'failed', graph: loopGraph },
+    );
+    expect(nodes.get('art')?.['state']).toBe('skipped');
+    expect(nodes.get('entry')?.['state']).toBe('succeeded');
+  });
+
+  it('drops a dead decision on an already-terminal run instead of leaving it waiting', async () => {
+    // A checkpoint still unanswered after the run was aborted is a dead wait: the card must
+    // take the run outcome and lose its decision prompt, not sit in 待拍板 on a dead run.
+    const nodes = await fetchNodes(
+      [
+        event(1, 'step-1', 'node_started', 1000),
+        event(2, 'art-1', 'checkpoint_waiting', 2000),
+      ],
+      { status: 'aborted' },
+    );
+    const art = nodes.get('art-1');
+    expect(art?.['state']).toBe('aborted');
+    expect(art?.['awaitingApproval']).toBeUndefined();
   });
 });
 

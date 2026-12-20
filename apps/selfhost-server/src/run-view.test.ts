@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import type { CanvasStreamEvent } from '@secondloop/core';
+import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
 import {
   cachedArtifactIdFromEvents,
   failureReasonFromEvents,
   stateFromEvents,
   usageFromEvents,
 } from './routes.js';
+import {
+  borrowProducerTerminal,
+  deriveArtifactNodeState,
+  deriveRunStatus,
+  entryArtifactIdSet,
+  stateFromProducedArtifacts,
+} from './run-status.js';
 
 /**
  * The canvas reads node state from the run view, and the run view derives it from the
@@ -248,5 +255,187 @@ describe('usageFromEvents with a later cache hit', () => {
     ];
 
     expect(usageFromEvents(events, 'write-note', ['note'])).toBeUndefined();
+  });
+});
+
+/**
+ * Entry artifacts and failed producers must never leave a card spinning.
+ *
+ * An entry is the run's input: no step writes it, so it emits no `artifact_ready` and has no
+ * producer — deriving it from its own empty log read `queued` and the canvas pulsed “等待生成…”
+ * forever. A produced artifact whose step failed is the mirror image: the terminal event lands
+ * under the *step* id, so the artifact, left to its own empty log, also read `queued`.
+ */
+describe('stateFromEvents for entries', () => {
+  it('never reports an entry as queued when it has no events and no artifact', () => {
+    expect(stateFromEvents([], 'entry', false, false, false, true)).toBe('succeeded');
+  });
+
+  it('reports an entry with a recorded artifact as succeeded despite zero events', () => {
+    expect(stateFromEvents([], 'entry', false, false, true, true)).toBe('succeeded');
+  });
+
+  it('keeps an entry quiet even while a decision about it is pending', () => {
+    expect(stateFromEvents([], 'entry', true, false, false, true)).toBe('waiting_approval');
+  });
+
+  it('never derives a busy state for an entry, even from stray run events', () => {
+    // The event must actually target the entry — the shared `event` helper defaults to
+    // nodeId 'card', which would leave the entry's own log empty and prove nothing.
+    const stray = [
+      { ...event(1, 'node_started'), nodeId: 'entry' },
+      { ...event(2, 'artifact_ready'), nodeId: 'entry' },
+    ];
+    expect(stateFromEvents(stray, 'entry', false, false, false, true)).toBe('succeeded');
+  });
+
+  it('treats a recorded artifact with zero events as succeeded, not queued', () => {
+    expect(stateFromEvents([], 'art', false, false, true, false)).toBe('succeeded');
+    expect(stateFromEvents([], 'art', false, false, false, false)).toBe('queued');
+  });
+});
+
+describe('entryArtifactIdSet', () => {
+  function graphWith(edges: GraphIR['edges']): GraphIR {
+    return {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'text', cardinality: 'single' } },
+        { id: 'step', nodeType: 'step', label: 's', kind: 'skill', executionTier: 'fast', skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'out', nodeType: 'artifact', label: '产物', dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      edges,
+    } as GraphIR;
+  }
+
+  it('names only artifact nodes with no incoming edge', () => {
+    const graph = graphWith([
+      { id: 'e1', source: 'entry', target: 'step', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e2', source: 'step', target: 'out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ]);
+    expect([...entryArtifactIdSet(graph)]).toEqual(['entry']);
+  });
+});
+
+describe('borrowProducerTerminal', () => {
+  it('borrows a failed, aborted or skipped producer to stop spinning', () => {
+    expect(borrowProducerTerminal('queued', ['failed'])).toBe('failed');
+    expect(borrowProducerTerminal('running', ['aborted'])).toBe('aborted');
+    expect(borrowProducerTerminal('queued', ['skipped'])).toBe('skipped');
+  });
+
+  it('takes the worst terminal across several producers (failure beats skip)', () => {
+    // A loop edge can add a checking step as a second producer; the real data producer
+    // skipped must not be masked by a failing checker, and vice versa a failure must win.
+    expect(borrowProducerTerminal('queued', ['skipped', 'failed'])).toBe('failed');
+    expect(borrowProducerTerminal('queued', ['succeeded', 'skipped'])).toBe('skipped');
+  });
+
+  it('leaves a busy artifact busy when no producer has gone terminal', () => {
+    expect(borrowProducerTerminal('queued', ['running'])).toBe('queued');
+    expect(borrowProducerTerminal('running', [])).toBe('running');
+  });
+
+  it('never overrides a terminal artifact state', () => {
+    expect(borrowProducerTerminal('succeeded', ['failed'])).toBe('succeeded');
+  });
+});
+
+describe('deriveArtifactNodeState', () => {
+  const base = {
+    events: [] as CanvasStreamEvent[],
+    nodeId: 'art',
+    awaiting: false,
+    answered: false,
+    hasRecordedArtifact: false,
+    isEntry: false,
+  };
+
+  it('derives an entry as succeeded even when a stale execution row says running', () => {
+    expect(
+      deriveArtifactNodeState({ ...base, nodeId: 'entry', isEntry: true, executionState: 'running' }),
+    ).toBe('succeeded');
+    expect(
+      deriveArtifactNodeState({ ...base, nodeId: 'entry', isEntry: true, executionState: 'queued' }),
+    ).toBe('succeeded');
+  });
+
+  it('overrides a stale running execution row for a recorded artifact', () => {
+    expect(
+      deriveArtifactNodeState({ ...base, hasRecordedArtifact: true, executionState: 'running' }),
+    ).toBe('succeeded');
+  });
+
+  it('borrows the producing step terminal state so a failed product closes', () => {
+    const events = [{ ...event(1, 'node_failed', { reason: 'timeout' }), nodeId: 'step' }];
+    expect(deriveArtifactNodeState({ ...base, events, producerNodeIds: ['step'] })).toBe('failed');
+  });
+
+  it('borrows abort and skip from the producer too', () => {
+    const aborted = [{ ...event(1, 'node_aborted'), nodeId: 'step' }];
+    expect(deriveArtifactNodeState({ ...base, events: aborted, producerNodeIds: ['step'] })).toBe(
+      'aborted',
+    );
+    const skipped = [{ ...event(1, 'node_skipped'), nodeId: 'step' }];
+    expect(deriveArtifactNodeState({ ...base, events: skipped, producerNodeIds: ['step'] })).toBe(
+      'skipped',
+    );
+  });
+
+  it('keeps a product queued while its producer is still running', () => {
+    const events = [{ ...event(1, 'node_started'), nodeId: 'step' }];
+    expect(deriveArtifactNodeState({ ...base, events, producerNodeIds: ['step'] })).toBe('queued');
+  });
+
+  it('aggregates several producers to the worst terminal', () => {
+    // Real producer skipped, loop checker failed: the product must close as failed.
+    const events = [
+      { ...event(1, 'node_skipped'), nodeId: 'step-a' },
+      { ...event(2, 'node_failed'), nodeId: 'step-b' },
+    ];
+    expect(
+      deriveArtifactNodeState({ ...base, events, producerNodeIds: ['step-a', 'step-b'] }),
+    ).toBe('failed');
+  });
+});
+
+describe('stateFromProducedArtifacts closes on a terminal product', () => {
+  const started = [{ ...event(1, 'node_started'), nodeId: 'step' }];
+  it('propagates aborted and skipped instead of falling through to running', () => {
+    expect(stateFromProducedArtifacts(['aborted'], started)).toBe('aborted');
+    expect(stateFromProducedArtifacts(['skipped'], started)).toBe('skipped');
+  });
+
+  it('lets a pending decision outrank a pruned sibling', () => {
+    expect(stateFromProducedArtifacts(['waiting_approval', 'skipped'], started)).toBe(
+      'waiting_approval',
+    );
+    expect(stateFromProducedArtifacts(['aborted', 'waiting_approval'], started)).toBe(
+      'waiting_approval',
+    );
+  });
+
+  it('does not read a partial success as skipped', () => {
+    expect(stateFromProducedArtifacts(['succeeded', 'skipped'], started)).toBe('succeeded');
+    expect(stateFromProducedArtifacts(['succeeded', 'aborted'], started)).toBe('aborted');
+  });
+
+  it('still reports running when a product is merely absent and the step has started', () => {
+    expect(stateFromProducedArtifacts(['queued'], started)).toBe('running');
+    expect(stateFromProducedArtifacts(['queued'], [])).toBe('queued');
+    expect(stateFromProducedArtifacts([], started)).toBe('running');
+  });
+});
+
+describe('deriveRunStatus aborted branch', () => {
+  it('reports aborted from node states when the stored status is not terminal', () => {
+    expect(deriveRunStatus('running', ['succeeded', 'aborted'])).toBe('aborted');
+  });
+
+  it('keeps a stored terminal status authoritative', () => {
+    expect(deriveRunStatus('succeeded', ['aborted'])).toBe('succeeded');
+    expect(deriveRunStatus('failed', ['aborted'])).toBe('failed');
   });
 });
