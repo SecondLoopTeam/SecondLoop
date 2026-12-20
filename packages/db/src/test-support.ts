@@ -47,6 +47,34 @@ const DDL = [
     CONSTRAINT "workflows_workspace_id_graph_id_pk" PRIMARY KEY("workspace_id","graph_id")
   )`,
   `CREATE INDEX "workflows_workspace_updated_idx" ON "workflows" USING btree ("workspace_id","updated_at")`,
+  `CREATE TABLE "build_jobs" (
+    "creation_id" text NOT NULL,
+    "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL,
+    "instruction" text NOT NULL,
+    "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL,
+    "status" text DEFAULT 'queued' NOT NULL,
+    "round" integer DEFAULT 0 NOT NULL,
+    "seq" bigint DEFAULT 0 NOT NULL,
+    "last_valid_draft" jsonb,
+    "round_log" jsonb DEFAULT '[]'::jsonb NOT NULL,
+    "failure_reason" text,
+    "created_at" bigint NOT NULL,
+    "updated_at" bigint NOT NULL,
+    "expires_at" bigint,
+    CONSTRAINT "build_jobs_creation_id_pk" PRIMARY KEY("creation_id")
+  )`,
+  `CREATE INDEX "build_jobs_ws_status_idx" ON "build_jobs" USING btree ("workspace_id","status","updated_at")`,
+  `CREATE INDEX "build_jobs_expires_idx" ON "build_jobs" USING btree ("expires_at")`,
+  `CREATE TABLE "build_events" (
+    "creation_id" text NOT NULL,
+    "seq" bigint NOT NULL,
+    "ts" bigint NOT NULL,
+    "phase" text NOT NULL,
+    "kind" text NOT NULL,
+    "payload" jsonb NOT NULL,
+    CONSTRAINT "build_events_creation_id_seq_pk" PRIMARY KEY("creation_id","seq")
+  )`,
 ];
 
 export type TestDb = PgDatabase<any>;
