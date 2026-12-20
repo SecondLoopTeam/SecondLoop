@@ -1,0 +1,26 @@
+{
+  "name": "Issue #33 共享参数直存落库回归（新增→刷新后仍在→删除清理）",
+  "description": "守护 P0 修复：手动新增普通共享参数必须直存落库（走 persistSharedSettings 直存、不再弹「AI 改动方案预览」/顶栏「AI 改动预检完成」），刷新页面后仍在（旧缺陷会刷新丢失）；随后删除以自清理。若「预览+禁应用」缺陷回归，刷新后断言会失败。",
+  "targetType": "web",
+  "url": "{{baseUrl}}",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "打开工作台", "action": "goto", "url": "{{baseUrl}}" },
+    { "name": "等待加载", "action": "wait", "ms": 1800 },
+    { "name": "展开共享设定", "action": "click", "target": "text=共享设定" },
+    { "name": "填参数名", "action": "fill", "target": "input[aria-label=\"新参数名\"]", "value": "回归标记参数" },
+    { "name": "填参数值", "action": "fill", "target": "input[aria-label=\"新参数值\"]", "value": "回归标记值-简体" },
+    { "name": "点新增参数", "action": "click", "target": "text=+ 新增参数" },
+    { "name": "等待直存落库", "action": "wait", "ms": 1400 },
+    { "name": "断言新增卡片显示值", "action": "assert", "expect": { "text": "回归标记值-简体" } },
+    { "name": "刷新页面", "action": "goto", "url": "{{baseUrl}}" },
+    { "name": "等待重载", "action": "wait", "ms": 1800 },
+    { "name": "刷新后展开共享设定", "action": "click", "target": "text=共享设定" },
+    { "name": "断言刷新后参数仍在（核心守护）", "action": "assert", "expect": { "text": "回归标记值-简体" } },
+    { "name": "删除回归参数", "action": "click", "target": "[aria-label=\"删除 回归标记参数\"]" },
+    { "name": "等待删除落库", "action": "wait", "ms": 1400 },
+    { "name": "刷新确认删除", "action": "goto", "url": "{{baseUrl}}" },
+    { "name": "等待重载2", "action": "wait", "ms": 1600 },
+    { "name": "删除后展开共享设定", "action": "click", "target": "text=共享设定" }
+  ]
+}
