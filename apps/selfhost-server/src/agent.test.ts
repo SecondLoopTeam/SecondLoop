@@ -8,7 +8,7 @@ import {
   type GraphMutation,
   type SkillSummary,
 } from '@secondloop/core';
-import { proposeMutations } from './agent.js';
+import { proposeMutations, runBuildAgent } from './agent.js';
 import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 
 /**
@@ -508,6 +508,23 @@ function proposeDouyin(replies: unknown[]) {
   };
 }
 
+function runBuildDouyin(replies: unknown[]) {
+  const seq = sequencedGateway(replies);
+  return {
+    prompts: seq.prompts,
+    run: () =>
+      runBuildAgent({
+        llmGateway: seq.gateway as never,
+        config: { actorId: 'operator' } as never,
+        graph: EMPTY_GRAPH,
+        blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+        skills: [WEB_RESEARCHER],
+        instruction: DOUYIN_INSTRUCTION,
+        browserProfiles: [DOUYIN_PROFILE] as never,
+      }),
+  };
+}
+
 describe('proposeMutations bounded repair loop (P0-1)', () => {
   it('repairs the real "step inputs [] / no entry artifact" payload into a valid, wired graph', async () => {
     const { run, prompts } = proposeDouyin([REAL_FAILURE_REPLY, CORRECTED_REPLY]);
@@ -554,22 +571,28 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
   });
 
-  it('keeps repairing past three turns when each failure is different (no fixed attempt cap)', async () => {
-    const { run, prompts } = proposeDouyin([
+  it('soft-pauses after three consecutive failed rounds instead of repairing forever (Issue #35)', async () => {
+    const { run, prompts } = runBuildDouyin([
       REAL_FAILURE_REPLY,
       OTHER_INVALID_REPLY,
       THIRD_INVALID_REPLY,
       CORRECTED_REPLY,
     ]);
     const result = await run();
-    expect(prompts.length).toBe(4);
-    expect(validateGraph(applyMutationsLenient(EMPTY_GRAPH, result.mutations).graph)).toEqual([]);
+    // Three distinct failures in a row trip the soft pause; the fixable fourth round is NOT
+    // auto-run (it stays reachable through `continue`), so only three prompts were sent.
+    expect(prompts.length).toBe(3);
+    expect(result.status).toBe('paused_max_rounds');
+    expect(result.rounds).toBe(3);
+    // The last attempt is still handed back so the route gate renders its Chinese 4xx.
+    expect(result.finalMutations?.length ?? 0).toBeGreaterThan(0);
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.finalMutations ?? [])).toThrow();
   });
 
-  it('stops on A↔B oscillation across non-adjacent repeats (P2-3)', async () => {
-    // Each turn differs from the turn immediately before it, so a same-as-last streak check
-    // would loop forever; historical repeat detection ends the loop at the first repeat.
-    const { run, prompts } = proposeDouyin([
+  it('soft-pauses on a historical A↔B repeat rather than breaking (Issue #35)', async () => {
+    // Each turn differs from the one immediately before it, so an adjacent-only streak check
+    // would loop forever; historical repeat detection pauses at the first repeated proposal.
+    const { run, prompts } = runBuildDouyin([
       REAL_FAILURE_REPLY,
       OTHER_INVALID_REPLY,
       REAL_FAILURE_REPLY,
@@ -577,8 +600,9 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     ]);
     const result = await run();
     expect(prompts.length).toBe(3);
-    // The repaired proposal was never reached and the last attempt is handed to the route gate.
-    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
+    expect(result.status).toBe('paused_duplicate');
+    // The repaired proposal was never reached; the last attempt is still unusable.
+    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.finalMutations ?? [])).toThrow();
   });
 
   it('teaches the one-shot prompt the well-formedness rules and shows the minimal example', async () => {

@@ -366,7 +366,13 @@ export function createSelfhostLlmGateway(
           max_tokens: params.budget.maxTokens,
           ...advancedBody(advanced),
         }),
-        signal: AbortSignal.timeout(modelRequestTimeoutMs),
+        // Combine the caller's cancellation with the per-request timeout: either aborts the
+        // upstream call (Issue #35). `AbortSignal.any` needs at least one signal; the timeout
+        // is always present, and the caller signal is added only when supplied.
+        signal:
+          params.signal === undefined
+            ? AbortSignal.timeout(modelRequestTimeoutMs)
+            : AbortSignal.any([params.signal, AbortSignal.timeout(modelRequestTimeoutMs)]),
       });
 
       if (!response.ok || response.body === null) {
@@ -380,6 +386,7 @@ export function createSelfhostLlmGateway(
       }
 
       const pieces: string[] = [];
+      const reasoningPieces: string[] = [];
       let usage: UsageReport = emptyUsage();
       for await (const chunk of readOpenAiSse(response.body)) {
         if (chunk.delta !== '') {
@@ -388,12 +395,19 @@ export function createSelfhostLlmGateway(
           // contract is that no delta is still in flight when the call resolves.
           await params.onDelta(chunk.delta);
         }
+        if (chunk.reasoning !== undefined && chunk.reasoning !== '') {
+          reasoningPieces.push(chunk.reasoning);
+          // Reasoning is kept out of `outputText` and forwarded on its own channel so a UI
+          // can show a thinking stream without polluting the answer (Issue #35).
+          if (params.onReasoning !== undefined) await params.onReasoning(chunk.reasoning);
+        }
         if (chunk.usage !== undefined) usage = chunk.usage;
       }
 
       return {
         outputText: pieces.join(''),
         usage: { ...usage, modelCalls: Math.max(1, usage.modelCalls) },
+        ...(reasoningPieces.length === 0 ? {} : { reasoningText: reasoningPieces.join('') }),
       };
     },
 
@@ -617,6 +631,8 @@ interface OpenAiToolCallDelta {
 
 interface OpenAiChunk {
   delta: string;
+  /** Reasoning/thinking delta, when the provider streams one (`reasoning_content`/`reasoning`/`thinking`). */
+  reasoning?: string;
   toolCalls?: OpenAiToolCallDelta[];
   finishReason?: string;
   usage?: UsageReport;
@@ -672,7 +688,13 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
 
   const record = parsed as {
     choices?: Array<{
-      delta?: { content?: unknown; tool_calls?: unknown };
+      delta?: {
+        content?: unknown;
+        tool_calls?: unknown;
+        reasoning_content?: unknown;
+        reasoning?: unknown;
+        thinking?: unknown;
+      };
       finish_reason?: unknown;
     }>;
     usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
@@ -681,6 +703,20 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
   const delta = choice?.delta?.content;
   const usage = record.usage;
   const chunk: OpenAiChunk = { delta: typeof delta === 'string' ? delta : '' };
+
+  // Reasoning/thinking arrives under one of three vendor-specific keys. Take the first
+  // non-empty string; a model that streams none simply never sets it (honest fallback).
+  const reasoningFields = [
+    choice?.delta?.reasoning_content,
+    choice?.delta?.reasoning,
+    choice?.delta?.thinking,
+  ];
+  for (const candidate of reasoningFields) {
+    if (typeof candidate === 'string' && candidate !== '') {
+      chunk.reasoning = candidate;
+      break;
+    }
+  }
 
   // Tool calls arrive as fragments: the first carries id and name, the rest only append
   // to `arguments`. They must be relayed verbatim — dropping them leaves the model with

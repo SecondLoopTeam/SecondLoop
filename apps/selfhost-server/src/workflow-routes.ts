@@ -7,20 +7,12 @@ import type {
   GraphIR,
   ListWorkflowsResponse,
   ListWorkflowTemplatesResponse,
-  SharedAssetMeta,
   WorkflowSummary,
 } from '@secondloop/core';
-import {
-  applyMutationsLenient,
-  computeBlackboardContentHash,
-  mergeSharedSettings,
-  MutationError,
-} from '@secondloop/core';
+import { computeBlackboardContentHash, mergeSharedSettings } from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
-import { proposeMutations } from './agent.js';
 import { listSkills } from './skills.js';
-import { mergeBlackboard, readBrowserProfiles } from './workbench-routes.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
 
 /**
@@ -50,54 +42,6 @@ function emptyBlackboard(): BlackboardSnapshot {
     entries: {},
     assetUris: {},
   };
-}
-
-function tailOfAssetUri(assetUri: string): string {
-  const withoutQuery = assetUri.split(/[?#]/u)[0] ?? assetUri;
-  const segments = withoutQuery.split('/');
-  const tail = segments[segments.length - 1] ?? '';
-  return tail === '' ? assetUri : tail;
-}
-
-/**
- * Turn a one-sentence build's reference attachments into shared asset metadata + the compat
- * `assetUris` view (Issue #33).
- *
- * The display file name (when present, else the URI's last segment) is both the `slotId` and
- * the `assetUris` key, so downstream steps can refer to the file by a name the operator
- * recognises. Same-name entries keep the last one, but the key keeps its original position
- * (the newer file replaces the bytes, not the slot). Crucially the attachment's
- * `mimeType` / `sizeBytes` travel into `assets` instead of being dropped, so the model and the
- * UI can show readable metadata and future upload flows have the content hash hook. Non-array
- * or malformed entries are ignored rather than failing the whole creation.
- */
-function attachmentAssets(raw: unknown): {
-  assets: SharedAssetMeta[];
-  assetUris: Record<string, string>;
-} {
-  if (!Array.isArray(raw)) return { assets: [], assetUris: {} };
-  const byName = new Map<string, SharedAssetMeta>();
-  const assetUris: Record<string, string> = {};
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue;
-    const entry = item as Record<string, unknown>;
-    const assetUri = typeof entry.assetUri === 'string' ? entry.assetUri.trim() : '';
-    if (assetUri === '') continue;
-    const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
-    const name = rawName === '' ? tailOfAssetUri(assetUri) : rawName;
-    const asset: SharedAssetMeta = { slotId: name, name, uploaded: true, uri: assetUri };
-    if (typeof entry.mimeType === 'string' && entry.mimeType !== '') {
-      asset.mimeType = entry.mimeType;
-    }
-    if (typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes)) {
-      asset.sizeBytes = entry.sizeBytes;
-    }
-    // `Map.set` keeps the first insertion position on overwrite, so the name stays where it
-    // first appeared while the latest attachment wins the bytes.
-    byName.set(name, asset);
-    assetUris[name] = assetUri;
-  }
-  return { assets: [...byName.values()], assetUris };
 }
 
 /**
@@ -189,119 +133,11 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
     const graphId = randomUUID();
 
     let graph = emptyGraph(graphId);
-    // Shared settings a one-sentence build starts from: attachment files become uploaded
-    // shared assets, then the model's own `setBlackboard` payload is merged on top. Persisting
-    // this (instead of rebuilding an empty blackboard) is what stops the build dropping the
-    // shared params/assets the model produced.
-    let agentBlackboard: BlackboardSnapshot = emptyBlackboard();
     if (body.seed === 'agent') {
-      const attachment = attachmentAssets(body.attachments);
-      agentBlackboard = mergeBlackboard(emptyBlackboard(), [
-        { kind: 'setBlackboard', assets: attachment.assets, assetUris: attachment.assetUris },
-      ]);
-      const baseInstruction =
-        typeof body.instruction === 'string' && body.instruction !== ''
-          ? body.instruction
-          : name;
-      const referenceNames = attachment.assets.map((asset) => asset.name);
-      // The agent prompt reads blackboard entries, not `assetUris`, so name the references
-      // in the instruction too. Without this the model cannot tell that files were attached.
-      const instruction =
-        referenceNames.length === 0
-          ? baseInstruction
-          : `${baseInstruction}\n参考素材：${referenceNames.join('、')}`;
-      // A failed proposal must not leave a half-created workflow behind: the row is written
-      // after this block, so answering 502 here means the operator retries a clean slate
-      // instead of finding an empty canvas they did not ask for. The message is passed
-      // through because "the model returned nothing" is actionable and a bare 500 is not.
-      let proposed;
-      try {
-        proposed = await proposeMutations({
-          llmGateway: deps.llmGateway,
-          config: deps.config,
-          graph,
-          blackboard: agentBlackboard,
-          skills: await listSkills(deps.config.skillsRoot),
-          scope: { kind: 'graph' },
-          instruction,
-          browserProfiles: await readBrowserProfiles(deps),
-        });
-      } catch (cause: unknown) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        // The home page renders this `error` verbatim, so an English upstream message
-        // ("Internal Server Error", "fetch failed", "429 ...") must never reach it. Keep the
-        // raw text in the server log and answer a clear Chinese sentence; a message that is
-        // already Chinese (our own "模型没有返回任何内容") is safe to pass through.
-        if (!/[\u4e00-\u9fff]/u.test(message)) {
-          console.error('[workflow] proposeMutations failed', { message });
-          return c.json({ error: '模型服务调用失败，请检查模型配置或网络后重试' }, 502);
-        }
-        return c.json({ error: message }, 502);
-      }
-      // An empty proposal is not success: the model returned valid JSON but no mutation, or
-      // an unparseable reply folded to `[]`. Silently creating a blank workflow left the
-      // operator on an empty canvas that looked like a generated one — answer 400 instead.
-      if (proposed.mutations.length === 0) {
-        return c.json({ error: '模型没有生成有效工作流，请重试或换一个模型' }, 400);
-      }
-      // The proposal is applied here rather than handed back as mutations: a workflow that
-      // exists but whose canvas is still empty would be indistinguishable from `blank`, and
-      // the client would have to run a second round trip to make it real.
-      //
-      // Lenient on purpose: a model that wires a step and then hangs `setApproval` on that
-      // step (or emits an empty approval no-op) used to throw a MutationError and 500 the
-      // whole one-sentence build. Those wrong-node-kind mistakes are skipped; anything else
-      // still fails.
-      let applied;
-      try {
-        applied = applyMutationsLenient(emptyGraph(graphId), proposed.mutations);
-      } catch (cause: unknown) {
-        if (cause instanceof MutationError) {
-          // The proposal itself is unusable — answer in Chinese (4xx), never a raw English
-          // MutationError as a 500. Log the exact rejection and the mutations that caused it
-          // so a support engineer can see what the model emitted without changing the reply.
-          console.error('[workflow] agent proposal rejected by applyMutations', {
-            graphId,
-            message: cause.message,
-            mutations: proposed.mutations,
-          });
-          return c.json({ error: '模型返回的方案无法应用，请调整需求后重试。' }, 400);
-        }
-        throw cause;
-      }
-      graph = applied.graph;
-      // Preserve the shared settings the model emitted (params/entries/assets/slots) instead of
-      // overwriting them with an empty blackboard. `mergeBlackboard` normalises to V2, rejects
-      // any secret written into `entries`, and recomputes the content hash + version.
-      try {
-        agentBlackboard = mergeBlackboard(agentBlackboard, proposed.mutations);
-      } catch (cause: unknown) {
-        if (cause instanceof MutationError) {
-          console.error('[workflow] setBlackboard rejected', { graphId, message: cause.message });
-          return c.json({ error: '模型返回的共享设定无法应用，请调整需求后重试。' }, 400);
-        }
-        throw cause;
-      }
-      if (applied.skipped.length > 0) {
-        // Record what the lenient apply dropped so a support engineer can see why a node the
-        // model named never appeared, without changing the operator-facing response.
-        console.warn('[workflow] skipped lenient mutations', {
-          graphId,
-          skipped: applied.skipped.map((entry) => ({
-            kind: entry.mutation.kind,
-            nodeId: 'nodeId' in entry.mutation ? entry.mutation.nodeId : undefined,
-            reason: entry.reason,
-          })),
-        });
-      }
-      // If every mutation was skipped the canvas is empty, which is the same "workflow
-      // exists but has nothing in it" trap as a blank seed. Answer a friendly 4xx instead.
-      if (applied.skipped.length > 0 && graph.nodes.length === 0) {
-        return c.json(
-          { error: '模型没能生成可用的步骤（部分修改无法应用），请补充更具体的需求后重试。' },
-          400,
-        );
-      }
+      // AI workflow creation now runs as a resumable background build job (Issue #35). The
+      // old synchronous in-request build path is retired so blank/template stay byte-for-byte
+      // unchanged; the client must submit through the build-job API instead.
+      return c.json({ error: '请使用 /api/build-jobs 创建 AI 工作流' }, 400);
     }
 
     if (body.seed === 'template') {
@@ -320,9 +156,7 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
     const blackboard: BlackboardSnapshot =
       body.seed === 'template'
         ? mergeSharedSettings(templateBlackboard(), {})
-        : body.seed === 'agent'
-          ? agentBlackboard
-          : mergeSharedSettings(emptyBlackboard(), {});
+        : mergeSharedSettings(emptyBlackboard(), {});
     // Index first: the draft row is unreachable without it, and `save` writes the draft and
     // its undo baseline in two statements that assume the workflow exists.
     await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId, name });
@@ -342,7 +176,6 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
         updatedAt: new Date().toISOString(),
         nodeCount: graph.nodes.length,
       },
-      ...(body.seed === 'agent' ? { graph } : {}),
     };
     return c.json(response, 201);
   });
