@@ -173,6 +173,12 @@ function collectStepBlackboardReferences(
   if (node.skillRef?.variant?.skillMarkdown !== undefined) {
     ingest(node.skillRef.variant.skillMarkdown);
   }
+  // Companion scripts are interpolated with the same `{{param}}` / `{{asset}}` tokens as the
+  // body, so a secret they reference must invalidate this step's cache the same way (Issue #42).
+  const variantScripts = node.skillRef?.variant?.scripts;
+  if (variantScripts !== undefined) {
+    for (const source of Object.values(variantScripts)) ingest(source);
+  }
   return { params: [...params], assets: [...assets] };
 }
 

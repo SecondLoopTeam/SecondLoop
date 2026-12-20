@@ -54,7 +54,8 @@ export function createFileTools(options: FileToolOptions): AgentTool[] {
     name: 'read_file',
     label: 'Read file',
     description:
-      'Read a UTF-8 text file inside the workspace. Paths are absolute or relative to the workspace root.',
+      'Read a UTF-8 text file inside the workspace. Use an absolute `/workspace/...` path when you can. ' +
+      'A relative path resolves against the workspace root, then falls back to the output directory.',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string', description: 'File to read.' } },
@@ -64,33 +65,73 @@ export function createFileTools(options: FileToolOptions): AgentTool[] {
     execute: async (_id: string, params: unknown): Promise<AgentToolResult> => {
       const raw = typeof params === 'object' && params !== null ? (params as { path?: unknown }).path : undefined;
       if (typeof raw !== 'string' || raw === '') return refusal(String(raw), 'path is required');
-      const target = resolve(workspaceDir, rebaseWorkspaceAlias(workspaceDir, raw));
-      if (!isInside(workspaceDir, target)) return refusal(raw, 'outside the workspace');
+      const rebased = rebaseWorkspaceAlias(workspaceDir, raw);
+      const rootTarget = resolve(workspaceDir, rebased);
+      if (!isInside(workspaceDir, rootTarget)) return refusal(raw, 'outside the workspace');
 
-      try {
-        const bytes = await readFile(target);
-        // A Skill that reads a multi-megabyte PNG as text floods its own context and
-        // stops before writing its manifest. Report the shape instead of the bytes.
-        if (looksBinary(bytes)) {
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `${raw} is a ${String(bytes.byteLength)}-byte binary file, not text; it was not read.`,
-              },
-            ],
-            details: { path: target, sizeBytes: bytes.byteLength, binary: true },
-          };
+      // Relative paths are ambiguous: `write_file` treats one as relative to `output/`, but
+      // the workspace root is the documented base for reads. Keep the root first so an
+      // explicit `input/...` still resolves, then fall back to `output/<path>` for a bare
+      // name like `report.json` that a Skill just wrote — avoiding a pointless ENOENT round
+      // trip and the `report.json` vs `output/report.json` guesswork.
+      const candidates: string[] = [rootTarget];
+      if (!isAbsolute(rebased)) {
+        const outputTarget = resolve(outputDir, rebased);
+        if (outputTarget !== rootTarget && isInside(outputDir, outputTarget)) {
+          candidates.push(outputTarget);
         }
-        const text = bytes.toString('utf8');
-        return { content: [{ type: 'text', text }], details: { path: target } };
-      } catch (error) {
+      }
+
+      let bytes: Buffer | undefined;
+      let target = rootTarget;
+      let readError: unknown;
+      for (const candidate of candidates) {
+        try {
+          bytes = await readFile(candidate);
+          target = candidate;
+          readError = undefined;
+          break;
+        } catch (error) {
+          readError = error;
+          // Only a missing file justifies trying the next base; a permission error means the
+          // path exists but is unreadable and retrying a different base would mask it.
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') break;
+        }
+      }
+      if (bytes === undefined) {
+        const errno = readError as NodeJS.ErrnoException | undefined;
+        // A bare name that looked at both the workspace root and `output/` ends in two
+        // ENOENTs; printing the resolved `output/...` path as "the" missing file misleads the
+        // agent into chasing a path it never asked for. Say what was tried in plain terms and
+        // keep the real OS error only for a genuinely unexpected (non-ENOENT) failure.
+        const text =
+          errno?.code === 'ENOENT'
+            ? candidates.length > 1
+              ? `未找到文件 ${raw}；已尝试工作区根与 output/ 目录，请确认路径与文件名是否正确。`
+              : `未找到文件 ${raw}，请确认路径与文件名是否正确。`
+            : `cannot read ${raw}: ${String(readError)}`;
         return {
-          content: [{ type: 'text', text: `cannot read ${raw}: ${String(error)}` }],
+          content: [{ type: 'text', text }],
           details: undefined,
           isError: true,
         };
       }
+
+      // A Skill that reads a multi-megabyte PNG as text floods its own context and
+      // stops before writing its manifest. Report the shape instead of the bytes.
+      if (looksBinary(bytes)) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `${raw} is a ${String(bytes.byteLength)}-byte binary file, not text; it was not read.`,
+            },
+          ],
+          details: { path: target, sizeBytes: bytes.byteLength, binary: true },
+        };
+      }
+      const text = bytes.toString('utf8');
+      return { content: [{ type: 'text', text }], details: { path: target } };
     },
   };
 

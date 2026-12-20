@@ -1,0 +1,586 @@
+import { request as httpRequest } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { chmod, chown, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS } from '@secondloop/core';
+import type { ContainerSpec, DockerEngine } from './docker.js';
+
+/**
+ * Throwaway offline self-test harness for a candidate Skill variant (Issue #42 gate 3).
+ *
+ * A candidate package is never allowed to touch the live runtime network or a reused job
+ * container: this creates a brand-new container from the existing sandbox image with
+ * `NetworkMode: 'none'`, mounts the candidate's files at the identical host path and runs
+ * only the self-test entrypoint. Every run removes the container and its temp workspace.
+ *
+ * The Docker Engine adapter's `ContainerSpec` cannot override an image ENTRYPOINT (it only
+ * exposes `Cmd`), and the sandbox image's entrypoint is the live harness — running that would
+ * start the LLM-driven workflow rather than a self-test. This module therefore sends the one
+ * `POST /containers/create` request itself with an explicit `Entrypoint`, still using the
+ * shared `DockerEngine` for start / inspect / logs / stop / remove. `docker.ts` stays
+ * untouched so the live sandbox path is byte-for-byte unchanged.
+ */
+
+export interface SkillSelfTestRequest {
+  skillMarkdown: string;
+  scripts: Record<string, string>;
+}
+
+export interface SkillSelfTestCheck {
+  /** File name inside `scripts/` (or `SKILL.md` for the package check). */
+  script: string;
+  phase: 'package' | 'syntax' | 'smoke';
+  ok: boolean;
+  exitCode?: number | null;
+  signal?: string | null;
+  timedOut?: boolean;
+  stdout?: string;
+  stderr?: string;
+  message?: string;
+}
+
+export interface SkillSelfTestResult {
+  ok: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  checks: SkillSelfTestCheck[];
+  error?: string;
+}
+
+export interface SkillSelfTestRunner {
+  run(request: SkillSelfTestRequest): Promise<SkillSelfTestResult>;
+}
+
+export interface SelfhostSkillSelfTestOptions {
+  /** Shared Docker Engine adapter (start / inspect / logs / stop / remove). */
+  docker: DockerEngine;
+  /** Image holding Node and the sandbox runtime; reused, never rebuilt here. */
+  image: string;
+  /** Docker socket path used for the single Entrypoint-overriding create call. */
+  socketPath?: string;
+  /** Defaults to `os.tmpdir()`. */
+  workdirRoot?: string;
+  limits?: { memoryMb?: number; cpus?: number; pidsLimit?: number };
+  /** Unprivileged image user, matching the live sandbox. */
+  containerUser?: string;
+  /** Overall wall-clock budget; defaults to the locked 60 s constant. */
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  /** Test seam replacing the raw Engine API create call. */
+  createContainerWithEntrypoint?: (
+    name: string,
+    spec: ContainerSpec,
+    entrypoint: string[],
+  ) => Promise<string>;
+}
+
+const DEFAULT_LIMITS = { memoryMb: 512, cpus: 1, pidsLimit: 128 };
+const CONTAINER_UID = 10001;
+const SUMMARY_LIMIT = 4_000;
+const CHECK_OUTPUT_LIMIT = 600;
+
+/** True when a script key stays strictly inside the scripts directory. */
+export function isSafeSelfTestScriptPath(relPath: string): boolean {
+  if (typeof relPath !== 'string' || relPath === '' || relPath.includes('\0')) return false;
+  if (relPath.startsWith('/') || relPath.startsWith('\\')) return false;
+  if (/^[A-Za-z]:[\\/]/u.test(relPath)) return false;
+  const segments = relPath.split(/[\\/]/u);
+  return segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function truncate(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit)}…`;
+}
+
+/**
+ * Create a container with an explicit ENTRYPOINT over the Engine unix socket.
+ *
+ * Mirrors `createDockerEngine`'s create payload (identical mounts, limits and hardening) and
+ * adds `Entrypoint`, which the shared adapter does not expose.
+ */
+function createContainerWithEntrypointApi(
+  socketPath: string,
+  name: string,
+  spec: ContainerSpec,
+  entrypoint: string[],
+): Promise<string> {
+  const body = JSON.stringify({
+    Image: spec.image,
+    Env: Object.entries(spec.env).map(([key, value]) => `${key}=${value}`),
+    WorkingDir: spec.workspaceDir,
+    User: spec.user,
+    Entrypoint: entrypoint,
+    ...(spec.cmd === undefined ? {} : { Cmd: spec.cmd }),
+    ...(spec.labels === undefined ? {} : { Labels: spec.labels }),
+    AttachStdout: true,
+    AttachStderr: true,
+    HostConfig: {
+      Binds: spec.mounts.map(
+        (mount) => `${mount.source}:${mount.target}:${mount.readOnly === true ? 'ro' : 'rw'}`,
+      ),
+      Memory: spec.memoryMb * 1024 * 1024,
+      NanoCpus: Math.round(spec.cpus * 1_000_000_000),
+      PidsLimit: spec.pidsLimit,
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true'],
+      // Hard-coded `none`: a self-test container can never reach the network, even if a
+      // caller forgot to set it.
+      NetworkMode: 'none',
+      AutoRemove: false,
+    },
+  });
+  return new Promise<string>((resolvePromise, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        method: 'POST',
+        path: `/containers/create?name=${encodeURIComponent(name)}`,
+        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          if (res.statusCode !== 201) {
+            let message = text;
+            try {
+              const parsed = JSON.parse(text) as { message?: unknown };
+              if (typeof parsed.message === 'string') message = parsed.message;
+            } catch {
+              // Keep the raw text.
+            }
+            reject(new Error(`docker selftest create failed (${String(res.statusCode)}): ${message}`));
+            return;
+          }
+          try {
+            const parsed = JSON.parse(text) as { Id?: unknown };
+            if (typeof parsed.Id !== 'string' || parsed.Id === '') {
+              reject(new Error('docker selftest create returned no container id'));
+              return;
+            }
+            resolvePromise(parsed.Id);
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      },
+    );
+    req.setTimeout(30_000, () => {
+      req.destroy(new Error('docker selftest create timed out after 30000ms'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+/**
+ * The in-container self-test entrypoint, written into the throwaway workspace.
+ *
+ * It never talks to the network and never starts the live harness: it reads SKILL.md, rejects
+ * `.sh` executable scripts (the runtime only spawns Node), runs a syntax check for every JS
+ * script and then a no-argument smoke run with empty stdin.
+ * A clean non-zero exit carrying a plain diagnostic (a script rejecting missing input on
+ * purpose) passes; a stack trace / syntax / module error, a signal kill or a timeout fails.
+ */
+const SELFTEST_ENTRYPOINT_SOURCE = [
+  "import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';",
+  "import { join, relative, extname } from 'node:path';",
+  "import { spawnSync } from 'node:child_process';",
+  '',
+  'const workspace = process.argv[2];',
+  'const scriptsDir = join(workspace, "skill", "scripts");',
+  'const LIMIT = 600;',
+  'const truncate = (value) => {',
+  '  const text = typeof value === "string" ? value : value === undefined || value === null ? "" : String(value);',
+  '  return text.length > LIMIT ? text.slice(0, LIMIT) + "…" : text;',
+  '};',
+  'const checks = [];',
+  '',
+  'function walk(dir, base) {',
+  '  const out = [];',
+  '  for (const entry of readdirSync(dir, { withFileTypes: true })) {',
+  '    const full = join(dir, entry.name);',
+  '    if (entry.isDirectory()) out.push(...walk(full, base));',
+  '    else if (entry.isFile()) out.push(relative(base, full).replaceAll("\\\\", "/"));',
+  '  }',
+  '  return out;',
+  '}',
+  '',
+  'function crashMarker(text) {',
+  '  const patterns = [',
+  '    /\\b(SyntaxError|ReferenceError|TypeError|RangeError|EvalError|URIError|AggregateError)\\b/,',
+  '    /\\bCannot find module\\b/,',
+  '    /\\bERR_MODULE_NOT_FOUND\\b/,',
+  '    /\\bERR_REQUIRE_ESM\\b/,',
+  '    /\\bUncaught\\b/,',
+  '    /\\bnode:internal\\//,',
+  '    /(^|\\n)\\s+at\\s+/,',
+  '  ];',
+  '  return patterns.some((pattern) => pattern.test(text));',
+  '}',
+  '',
+  'function smoke(rel, cmd, args, cwd) {',
+  '  const result = spawnSync(cmd, args, {',
+  '    input: "",',
+  '    encoding: "utf8",',
+  '    timeout: 15000,',
+  '    maxBuffer: 1024 * 1024,',
+  '    cwd,',
+  '    env: {',
+  '      PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",',
+  '      HOME: "/tmp",',
+  '      TMPDIR: "/tmp",',
+  '      SECONDLOOP_WORKSPACE_DIR: workspace,',
+  '    },',,
+  '  });',
+  '  const stderr = result.stderr || "";',
+  '  const stdout = result.stdout || "";',
+  '  const timedOut = result.error && result.error.code === "ETIMEDOUT";',
+  '  const base = {',
+  '    script: rel,',
+  '    phase: "smoke",',
+  '    exitCode: typeof result.status === "number" ? result.status : null,',
+  '    signal: result.signal || null,',
+  '    timedOut: Boolean(timedOut),',
+  '    stdout: truncate(stdout),',
+  '    stderr: truncate(stderr),',
+  '  };',
+  '  if (timedOut) return { ...base, ok: false, message: "冒烟运行超时（15000ms）" };',
+  '  if (result.error) return { ...base, ok: false, message: "无法运行脚本：" + result.error.message };',
+  '  if (result.signal) return { ...base, ok: false, message: "被信号 " + result.signal + " 终止" };',
+  '  if (result.status === 0) return { ...base, ok: true };',
+  '  const combined = stderr + "\\n" + stdout;',
+  '  if (combined.trim() === "") {',
+  '    return { ...base, ok: false, message: "退出码 " + String(result.status) + " 且无任何输出" };',
+  '  }',
+  '  if (crashMarker(combined)) {',
+  '    return {',
+  '      ...base,',
+  '      ok: false,',
+  '      message: "运行时崩溃（退出码 " + String(result.status) + "）：" + truncate((stderr || stdout).trim()),',
+  '    };',
+  '  }',
+  '  return { ...base, ok: true };',
+  '}',
+  '',
+  'if (typeof workspace !== "string" || workspace === "") {',
+  '  process.stdout.write(JSON.stringify({ ok: false, checks: [], error: "missing workspace argument" }) + "\\n");',
+  '  process.exit(1);',
+  '}',
+  '',
+  // Package check: SKILL.md must exist and be readable text.
+  'try {',
+  '  const skillMd = readFileSync(join(workspace, "skill", "SKILL.md"), "utf8");',
+  '  checks.push({',
+  '    script: "SKILL.md",',
+  '    phase: "package",',
+  '    ok: skillMd.trim() !== "",',
+  '    ...(skillMd.trim() === "" ? { message: "SKILL.md 为空" } : {}),',
+  '  });',
+  '} catch (error) {',
+  '  checks.push({ script: "SKILL.md", phase: "package", ok: false, message: "无法读取 SKILL.md：" + String(error && error.message ? error.message : error) });',
+  '}',
+  '',
+  'const files = existsSync(scriptsDir) ? walk(scriptsDir, scriptsDir).sort() : [];',
+  'for (const rel of files) {',
+  '  const file = join(scriptsDir, rel);',
+  '  const ext = extname(rel).toLowerCase();',
+  '  const isJs = ext === ".js" || ext === ".mjs" || ext === ".cjs";',
+  '  const isSh = ext === ".sh";',
+  '  if (isSh) {',
+  '    checks.push({ script: rel, phase: "syntax", ok: false, message: "仅支持 Node 可执行脚本（.js/.mjs/.cjs）" });',
+  '    continue;',
+  '  }',
+  '  if (!isJs) {',
+  '    checks.push({ script: rel, phase: "syntax", ok: true, message: "非 Node 脚本文件，跳过执行检查" });',
+  '    continue;',
+  '  }',
+  '  const syntax = spawnSync(process.execPath, ["--check", file], { encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024 });',
+  '  const syntaxOk = syntax.status === 0 && !syntax.error;',
+  '  checks.push({',
+  '    script: rel,',
+  '    phase: "syntax",',
+  '    ok: syntaxOk,',
+  '    exitCode: typeof syntax.status === "number" ? syntax.status : null,',
+  '    stdout: truncate(syntax.stdout || ""),',
+  '    stderr: truncate(syntax.stderr || ""),',
+  '    ...(syntaxOk ? {} : { message: "语法检查失败" + (syntax.error ? "：" + syntax.error.message : "") }),',
+  '  });',
+  '  if (!syntaxOk) continue;',
+  '  checks.push(smoke(rel, process.execPath, [file], workspace));',
+  '}',
+  '',
+  'const ok = checks.every((check) => check.ok);',
+  'process.stdout.write(JSON.stringify({ ok, checks }) + "\\n");',
+  'process.exit(ok ? 0 : 1);',
+].join('\n');
+
+function parseSelfTestOutput(logs: string): {
+  ok: boolean;
+  checks: SkillSelfTestCheck[];
+  error?: string;
+} | null {
+  const lines = logs
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? '';
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line) as {
+        ok?: unknown;
+        checks?: unknown;
+        error?: unknown;
+      };
+      if (typeof parsed.ok !== 'boolean' || !Array.isArray(parsed.checks)) continue;
+      const checks: SkillSelfTestCheck[] = [];
+      for (const raw of parsed.checks) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const entry = raw as Record<string, unknown>;
+        const script = typeof entry['script'] === 'string' ? entry['script'] : '';
+        const phase =
+          entry['phase'] === 'package' || entry['phase'] === 'syntax' || entry['phase'] === 'smoke'
+            ? entry['phase']
+            : 'syntax';
+        if (script === '') continue;
+        const check: SkillSelfTestCheck = {
+          script,
+          phase,
+          ok: entry['ok'] === true,
+        };
+        if (typeof entry['exitCode'] === 'number' || entry['exitCode'] === null) {
+          check.exitCode = entry['exitCode'] as number | null;
+        }
+        if (typeof entry['signal'] === 'string' || entry['signal'] === null) {
+          check.signal = entry['signal'] as string | null;
+        }
+        if (typeof entry['timedOut'] === 'boolean') check.timedOut = entry['timedOut'];
+        if (typeof entry['stdout'] === 'string') check.stdout = entry['stdout'];
+        if (typeof entry['stderr'] === 'string') check.stderr = entry['stderr'];
+        if (typeof entry['message'] === 'string') check.message = entry['message'];
+        checks.push(check);
+      }
+      return {
+        ok: parsed.ok,
+        checks,
+        ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
+      };
+    } catch {
+      // Not the result line; keep looking upwards.
+    }
+  }
+  return null;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+
+export function createSelfhostSkillSelfTest(
+  options: SelfhostSkillSelfTestOptions,
+): SkillSelfTestRunner {
+  const timeoutMs = options.timeoutMs ?? SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? 200;
+  const limits = { ...DEFAULT_LIMITS, ...options.limits };
+  const workdirRoot = options.workdirRoot ?? tmpdir();
+  const containerUser = options.containerUser ?? '10001:10001';
+
+  async function run(request: SkillSelfTestRequest): Promise<SkillSelfTestResult> {
+    const startedAt = Date.now();
+    const id = randomUUID().replaceAll('-', '').slice(0, 12);
+    const containerName = `secondloop-selftest-${id}`;
+    let workspaceDir: string | null = null;
+    let containerId: string | null = null;
+    let timedOut = false;
+    let exitCode: number | null = null;
+
+    const failed = (error: string): SkillSelfTestResult => ({
+      ok: false,
+      exitCode,
+      timedOut,
+      durationMs: Date.now() - startedAt,
+      stdout: '',
+      stderr: '',
+      checks: [],
+      error,
+    });
+
+    try {
+      await mkdir(workdirRoot, { recursive: true });
+      workspaceDir = await mkdtemp(join(workdirRoot, 'secondloop-selftest-'));
+      // mkdtemp creates 0700; the container runs as uid 10001 and must traverse the mount.
+      await chmod(workspaceDir, 0o755).catch(() => {});
+      await chown(workspaceDir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+
+      const skillDir = join(workspaceDir, 'skill');
+      const scriptsDir = join(skillDir, 'scripts');
+      await mkdir(scriptsDir, { recursive: true });
+      await chmod(skillDir, 0o755).catch(() => {});
+      await chmod(scriptsDir, 0o755).catch(() => {});
+      await writeFile(join(skillDir, 'SKILL.md'), request.skillMarkdown, 'utf8');
+      await chmod(join(skillDir, 'SKILL.md'), 0o644).catch(() => {});
+
+      for (const [relPath, source] of Object.entries(request.scripts ?? {})) {
+        if (!isSafeSelfTestScriptPath(relPath)) {
+          return failed(`invalid skill script path: ${JSON.stringify(relPath)}`);
+        }
+        const target = join(scriptsDir, relPath);
+        await mkdir(dirname(target), { recursive: true });
+        // Open every intermediate directory up so the container user can read it.
+        let current = scriptsDir;
+        for (const segment of relPath.split(/[\\/]/u).slice(0, -1)) {
+          current = join(current, segment);
+          await chmod(current, 0o755).catch(() => {});
+          await chown(current, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+        }
+        await writeFile(target, source, 'utf8');
+        await chmod(target, relPath.toLowerCase().endsWith('.sh') ? 0o755 : 0o644).catch(() => {});
+        await chown(target, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+      }
+
+      const selftestDir = join(workspaceDir, 'selftest');
+      const entrypointPath = join(selftestDir, 'run.mjs');
+      await mkdir(selftestDir, { recursive: true });
+      await chmod(selftestDir, 0o755).catch(() => {});
+      await writeFile(entrypointPath, SELFTEST_ENTRYPOINT_SOURCE, 'utf8');
+      await chmod(entrypointPath, 0o644).catch(() => {});
+      await chown(entrypointPath, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+
+      // The live sandbox gives scripts both the real workdir and the `/workspace/{input,output,
+      // skill}` alias view; mirror it here so a self-test run of a script that writes
+      // `/workspace/output` behaves the same as the live harness. `skill` stays read-only.
+      const inputDir = join(workspaceDir, 'input');
+      const outputDir = join(workspaceDir, 'output');
+      await mkdir(inputDir, { recursive: true });
+      await mkdir(outputDir, { recursive: true });
+      await chmod(inputDir, 0o777).catch(() => {});
+      await chmod(outputDir, 0o777).catch(() => {});
+
+      const spec: ContainerSpec = {
+        image: options.image,
+        workspaceDir,
+        // Minimal operational env: no proxy token, no callback secret, no control URL.
+        env: {
+          PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          HOME: '/tmp',
+          TMPDIR: '/tmp',
+        },
+        user: containerUser,
+        memoryMb: limits.memoryMb,
+        cpus: limits.cpus,
+        pidsLimit: limits.pidsLimit,
+        network: 'none',
+        labels: { 'secondloop.role': 'skill-selftest' },
+        mounts: [
+          { source: workspaceDir, target: workspaceDir },
+          { source: skillDir, target: skillDir, readOnly: true },
+          { source: inputDir, target: '/workspace/input' },
+          { source: outputDir, target: '/workspace/output' },
+          { source: skillDir, target: '/workspace/skill', readOnly: true },
+        ],
+      };
+      const entrypoint = ['node', entrypointPath, workspaceDir];
+
+      const create =
+        options.createContainerWithEntrypoint ??
+        ((name: string, containerSpec: ContainerSpec, entry: string[]) => {
+          if (options.socketPath === undefined || options.socketPath === '') {
+            return Promise.reject(new Error('skill self-test requires a Docker socket path'));
+          }
+          return createContainerWithEntrypointApi(options.socketPath, name, containerSpec, entry);
+        });
+      containerId = await create(containerName, spec, entrypoint);
+      await options.docker.startContainer(containerId);
+
+      const deadline = startedAt + timeoutMs;
+      while (true) {
+        const state = await options.docker.inspectState(containerId);
+        if (state === null) {
+          exitCode = null;
+          break;
+        }
+        if (!state.running) {
+          exitCode = state.exitCode;
+          break;
+        }
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          break;
+        }
+        await sleep(pollIntervalMs);
+      }
+
+      if (timedOut) {
+        await options.docker.stopContainer(containerId, 1).catch(() => {});
+      }
+      const rawLogs = await options.docker.logs(containerId).catch(() => '');
+      const parsed = parseSelfTestOutput(rawLogs);
+      const durationMs = Date.now() - startedAt;
+
+      if (timedOut) {
+        return {
+          ok: false,
+          exitCode,
+          timedOut: true,
+          durationMs,
+          stdout: truncate(rawLogs, SUMMARY_LIMIT),
+          stderr: '',
+          checks: parsed?.checks ?? [],
+          error: `自测容器超时（${String(timeoutMs)}ms，已强制终止）`,
+        };
+      }
+      if (parsed === null) {
+        return {
+          ok: false,
+          exitCode,
+          timedOut: false,
+          durationMs,
+          stdout: truncate(rawLogs, SUMMARY_LIMIT),
+          stderr: '',
+          checks: [],
+          error: `自测容器未输出结果 JSON（退出码 ${String(exitCode)}）：${truncate(rawLogs.trim(), CHECK_OUTPUT_LIMIT)}`,
+        };
+      }
+      return {
+        ok: parsed.ok && exitCode === 0,
+        exitCode,
+        timedOut: false,
+        durationMs,
+        stdout: truncate(rawLogs, SUMMARY_LIMIT),
+        stderr: '',
+        checks: parsed.checks,
+        ...(parsed.ok && exitCode === 0
+          ? {}
+          : {
+              error:
+                parsed.error ??
+                `自测未通过（退出码 ${String(exitCode)}）：${
+                  parsed.checks
+                    .filter((check) => !check.ok)
+                    .map((check) => `${check.script}:${check.message ?? check.phase}`)
+                    .join('; ') || '未知原因'
+                }`,
+            }),
+      };
+    } catch (error) {
+      return failed(
+        `自测容器执行失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      if (containerId !== null) {
+        await options.docker.removeContainer(containerId).catch(() => {});
+      }
+      if (workspaceDir !== null) {
+        await rm(workspaceDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  return { run };
+}

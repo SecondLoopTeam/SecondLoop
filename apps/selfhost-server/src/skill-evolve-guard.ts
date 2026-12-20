@@ -1,0 +1,1072 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { and, desc, eq } from 'drizzle-orm';
+import {
+  SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
+  SKILL_SCRIPT_MAX_BYTES,
+  SKILL_VARIANT_MAX_BYTES,
+  diffSkillVariants,
+  scrubKnownSecrets,
+  scrubPatterns,
+} from '@secondloop/core';
+import type {
+  GraphIR,
+  GetSkillEvolutionStateResponse,
+  SkillEvolutionAppliedState,
+  SkillEvolutionNodeState,
+  SkillEvolutionProposalStatus,
+  SkillEvolutionProposalView,
+  SkillVariantOverride,
+  SkillVariantPackage,
+  StepNode,
+} from '@secondloop/core';
+import {
+  createDockerEngine,
+  createSelfhostSkillSelfTest,
+  type SkillSelfTestResult,
+  type SkillSelfTestRunner,
+} from '@secondloop/adapters-selfhost';
+import { skillEvolutionProposals } from '@secondloop/db/schema';
+import type { Dependencies } from './deps.js';
+import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.js';
+
+/**
+ * Issue #42 WP6: the four safety gates around Skill evolution and the apply/stage boundary.
+ *
+ * - Gate 1 (syntax): every added/changed executable script is Node-only: `.js/.mjs/.cjs` is
+ *   checked locally with `node --check`, and `.sh` is explicitly rejected (the runtime only
+ *   spawns Node). Other extensions are treated as data files and only validated for path
+ *   safety / binary NUL bytes. Package byte budgets are enforced here too.
+ * - Gate 2 (sensitive / one-time data): the whole package is scanned with `scrubPatterns` and
+ *   against the run's known one-time values (`scrubKnownSecrets`), plus heuristics that reject
+ *   a script carrying a large inline literal array, an over-long string literal, or a concrete
+ *   fixed URL that pins a one-time resource (query string / id-like path segment).
+ * - Gate 3 (self-test): a brand-new `--network none` container from the sandbox image runs the
+ *   candidate package's syntax + no-argument empty-stdin smoke checks under a wall-clock timeout.
+ * - Apply / stage: a passing candidate lands atomically through `mutateDraft` (single-node
+ *   `updateStep.patch.variant` whole-object replacement, CAS + undo) and records an `applied`
+ *   proposal; a revision conflict records a `pending` proposal and never overwrites the
+ *   operator's manual edit.
+ *
+ * This module never writes to the database from the gate evaluator; only
+ * {@link applyOrStageSkillEvolution} and the route helpers touch `skill_evolution_proposals`.
+ */
+
+export interface SkillEvolutionCandidate {
+  graphId: string;
+  nodeId: string;
+  workspaceId: string;
+  /** Complete pre-change package `{ skillMarkdown, scripts }`. */
+  previousVariant: SkillVariantPackage;
+  /** Complete candidate package `{ skillMarkdown, scripts }`. */
+  proposedVariant: SkillVariantPackage;
+  /** One-line operator-facing Chinese summary ("因上次遇到 XX…"). */
+  summary: string;
+}
+
+export interface SkillEvolutionGateFailure {
+  gate: 'syntax' | 'sensitive' | 'selftest';
+  script?: string;
+  message: string;
+}
+
+export interface SkillEvolutionGateResult {
+  ok: boolean;
+  failures: SkillEvolutionGateFailure[];
+}
+
+export class SkillEvolutionGateError extends Error {
+  readonly failures: SkillEvolutionGateFailure[];
+
+  constructor(failures: SkillEvolutionGateFailure[]) {
+    super(
+      failures
+        .map((failure) => `[${failure.gate}${failure.script === undefined ? '' : `:${failure.script}`}] ${failure.message}`)
+        .join('; '),
+    );
+    this.name = 'SkillEvolutionGateError';
+    this.failures = failures;
+  }
+}
+
+export class ProposalNotFound extends Error {
+  constructor() {
+    super('proposal not found');
+    this.name = 'ProposalNotFound';
+  }
+}
+
+export class ProposalNotPending extends Error {
+  readonly status: SkillEvolutionProposalStatus;
+
+  constructor(status: SkillEvolutionProposalStatus) {
+    super(`proposal is ${status}, not pending`);
+    this.name = 'ProposalNotPending';
+    this.status = status;
+  }
+}
+
+/** Optional extras accepted alongside `knownOneTimeValues`; the locked two-arg call stays valid. */
+export interface SkillEvolutionGateOptions {
+  knownOneTimeValues?: string[];
+  /** Inject the container self-test runner (tests / custom wiring). */
+  selfTestRunner?: SkillSelfTestRunner;
+  /** Server deps used to resolve gateway/socket/image config and (for apply) storage. */
+  deps?: Dependencies;
+  /** Reuse an already-computed passing gate result to avoid a second container boot. */
+  gateResult?: SkillEvolutionGateResult;
+}
+
+export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
+  /**
+   * The draft revision the candidate's `previousVariant` was read at.
+   *
+   * WP5 reads the variant (and the model + gates take a while) before calling apply, so an
+   * operator edit can land in between. When supplied, apply treats this revision as the
+   * expected baseline: if the draft is no longer at it, the candidate is staged `pending`
+   * and never applied — the manual edit wins. Omitted (the locked two-arg call keep its old
+   * behaviour) apply baselines on the revision it reads when it starts.
+   */
+  expectedBaseRevision?: number;
+}
+
+/** Test-friendly thresholds for the one-time-data heuristics (exported so tests pin them). */
+export const SENSITIVE_ARRAY_SOFT_ELEMENTS = 8;
+export const SENSITIVE_ARRAY_HARD_ELEMENTS = 16;
+export const SENSITIVE_LITERAL_SOFT_CHARS = 1_000;
+export const SENSITIVE_LITERAL_HARD_CHARS = 4_000;
+/** Cumulative soft findings at or above this count fail gate 2. */
+export const SENSITIVE_SOFT_FINDING_LIMIT = 2;
+
+function normalizePackage(pkg: SkillVariantPackage | undefined): SkillVariantPackage {
+  const scripts: Record<string, string> = {};
+  if (pkg !== undefined && pkg !== null && typeof pkg.scripts === 'object' && pkg.scripts !== null) {
+    for (const [name, source] of Object.entries(pkg.scripts)) {
+      if (typeof source === 'string') scripts[name] = source;
+    }
+  }
+  return {
+    skillMarkdown: typeof pkg?.skillMarkdown === 'string' ? pkg.skillMarkdown : '',
+    scripts,
+  };
+}
+
+function isSafeScriptPath(relPath: string): boolean {
+  if (relPath === '' || relPath.includes('\0')) return false;
+  if (relPath.startsWith('/') || relPath.startsWith('\\')) return false;
+  if (/^[A-Za-z]:[\\/]/u.test(relPath)) return false;
+  const segments = relPath.split(/[\\/]/u);
+  return segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function scrubGateText(text: string, known: readonly string[] | undefined): string {
+  return scrubPatterns(scrubKnownSecrets(text, known ?? []))
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 400);
+}
+
+interface CommandResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  error?: string;
+}
+
+function runLocalCommand(command: string, args: string[], timeoutMs: number): Promise<CommandResult> {
+  return new Promise((resolvePromise) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const finish = (result: CommandResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }, Math.max(100, timeoutMs));
+    timer.unref?.();
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      if (stdout.length < 4_000) stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 4_000) stderr += String(chunk);
+    });
+    child.on('error', (error) => {
+      finish({
+        code: null,
+        signal: null,
+        stdout,
+        stderr,
+        timedOut,
+        error: error.message,
+      });
+    });
+    child.on('close', (code, signal) => {
+      finish({ code, signal, stdout, stderr, timedOut });
+    });
+  });
+}
+
+const SYNTAX_CHECK_TIMEOUT_MS = 10_000;
+
+/** Gate 1: package structure, byte budgets, path safety and per-language syntax checks. */
+async function evaluateSyntaxGate(
+  proposed: SkillVariantPackage,
+  known: readonly string[] | undefined,
+): Promise<SkillEvolutionGateFailure[]> {
+  const failures: SkillEvolutionGateFailure[] = [];
+  const markdownBytes = Buffer.byteLength(proposed.skillMarkdown, 'utf8');
+  let totalBytes = markdownBytes;
+  const checkable: Array<{ name: string; source: string }> = [];
+
+  for (const [name, source] of Object.entries(proposed.scripts)) {
+    if (!isSafeScriptPath(name)) {
+      failures.push({
+        gate: 'syntax',
+        script: name,
+        message: scrubGateText(`脚本路径非法（必须位于 scripts 目录内）：${name}`, known),
+      });
+      continue;
+    }
+    if (source.includes('\0')) {
+      failures.push({
+        gate: 'syntax',
+        script: name,
+        message: '脚本包含 NUL 字节，疑似二进制文件而非文本脚本',
+      });
+      continue;
+    }
+    const bytes = Buffer.byteLength(source, 'utf8');
+    if (bytes > SKILL_SCRIPT_MAX_BYTES) {
+      failures.push({
+        gate: 'syntax',
+        script: name,
+        message: `脚本超过单文件字节上限（${String(bytes)} > ${String(SKILL_SCRIPT_MAX_BYTES)}）`,
+      });
+      continue;
+    }
+    totalBytes += bytes;
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+      checkable.push({ name, source });
+    } else if (lower.endsWith('.sh')) {
+      failures.push({
+        gate: 'syntax',
+        script: name,
+        message: scrubGateText(
+          '不支持 .sh 可执行脚本：仅支持 Node 可执行脚本（.js/.mjs/.cjs）',
+          known,
+        ),
+      });
+      continue;
+    }
+    // Any other extension is treated as a data file: path/UTF-8/NUL/budget checks only; its
+    // syntax is not executable by the sandbox script tool (which runs Node on .js/.mjs/.cjs).
+  }
+  if (totalBytes > SKILL_VARIANT_MAX_BYTES) {
+    failures.push({
+      gate: 'syntax',
+      message: `变体包超过总字节上限（${String(totalBytes)} > ${String(SKILL_VARIANT_MAX_BYTES)}）`,
+    });
+  }
+  if (checkable.length === 0) return failures;
+
+  let tempRoot: string | null = null;
+  try {
+    tempRoot = await mkdtemp(join(tmpdir(), 'sl-skill-syntax-'));
+    for (const [index, entry] of checkable.entries()) {
+      const target = join(tempRoot, `s${String(index)}`, entry.name.split(/[\\/]/u).at(-1) ?? 'script');
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, entry.source, 'utf8');
+      const result = await runLocalCommand(
+        process.execPath,
+        ['--check', target],
+        SYNTAX_CHECK_TIMEOUT_MS,
+      );
+      if (result.timedOut) {
+        failures.push({
+          gate: 'syntax',
+          script: entry.name,
+          message: scrubGateText('node --check 语法检查超时', known),
+        });
+        continue;
+      }
+      if (result.error !== undefined || result.code !== 0) {
+        const detail = (result.stderr || result.stdout || result.error || '').trim().slice(0, 200);
+        failures.push({
+          gate: 'syntax',
+          script: entry.name,
+          message: scrubGateText(
+            `语法检查未通过（node --check 退出码 ${String(result.code)}）：${detail}`,
+            known,
+          ),
+        });
+      }
+    }
+  } catch (error) {
+    failures.push({
+      gate: 'syntax',
+      message: scrubGateText(
+        `语法检查执行失败：${error instanceof Error ? error.message : String(error)}`,
+        known,
+      ),
+    });
+  } finally {
+    if (tempRoot !== null) await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+  return failures;
+}
+
+const QUOTED_LITERAL_PATTERNS = [
+  /"((?:[^"\\]|\\.)*)"/gsu,
+  /'((?:[^'\\]|\\.)*)'/gsu,
+  /`((?:[^`\\]|\\.)*)`/gsu,
+];
+
+function longestQuotedLiteral(text: string): number {
+  let longest = 0;
+  for (const pattern of QUOTED_LITERAL_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const length = match[1]?.length ?? 0;
+      if (length > longest) longest = length;
+    }
+  }
+  return longest;
+}
+
+interface ArrayLiteralHit {
+  elements: number;
+}
+
+function largeArrayLiterals(text: string): ArrayLiteralHit[] {
+  const hits: ArrayLiteralHit[] = [];
+  const pattern = /\[([^\[\]]*)\]/gsu;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const body = match[1] ?? '';
+    if (body.length < 20) continue;
+    const elements = body
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part !== '');
+    if (elements.length >= SENSITIVE_ARRAY_SOFT_ELEMENTS) hits.push({ elements: elements.length });
+  }
+  return hits;
+}
+
+const URL_PATTERN = /\bhttps?:\/\/[^\s"'`<>()[\]{}]+/gu;
+const UUID_PATH_SEGMENT =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
+const LONG_ID_PATH_SEGMENT = /\/[^/]*\d{5,}[^/]*(?:\/|$)/u;
+
+function fixedConcreteUrls(text: string): string[] {
+  const found: string[] = [];
+  URL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_PATTERN.exec(text)) !== null) {
+    const raw = match[0].replace(/[.,;:!?]+$/u, '');
+    if (raw.includes('{{') || raw.includes('}}') || raw.includes('${')) continue;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    const host = url.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === 'example.com' ||
+      host === 'example.org' ||
+      host === 'example.net' ||
+      host.endsWith('.example.com') ||
+      host.endsWith('.example.org') ||
+      host.endsWith('.example.net')
+    ) {
+      continue;
+    }
+    const concreteQuery = url.search.length > 1;
+    const idPath =
+      UUID_PATH_SEGMENT.test(url.pathname) || LONG_ID_PATH_SEGMENT.test(url.pathname);
+    if (concreteQuery || idPath) found.push(raw);
+  }
+  return found;
+}
+
+const NON_ASSIGNMENT_CREDENTIAL_PATTERNS: readonly RegExp[] = [
+  /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/u,
+  /\bAKIA[0-9A-Z]{16}\b/u,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/u,
+  /-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*?-----END[^-]*PRIVATE KEY-----/u,
+  /\b([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/iu,
+];
+
+const GATE_CREDENTIAL_ASSIGNMENT =
+  /("?)\b(passphrase|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|auth[_-]?token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}]+)/giu;
+
+const NON_SECRET_LITERAL_WORDS = new Set([
+  'string',
+  'number',
+  'boolean',
+  'object',
+  'array',
+  'unknown',
+  'any',
+  'void',
+  'never',
+  'null',
+  'undefined',
+  'true',
+  'false',
+  'none',
+  'empty',
+  'example',
+  'sample',
+  'placeholder',
+  'changeme',
+  'default',
+  'test',
+  'demo',
+  'todo',
+  'required',
+  'optional',
+  'readonly',
+]);
+
+/**
+ * Whether a credential-assignment RHS is a quoted string literal that actually looks like a
+ * secret. Non-literal RHS (`process.env.X`, `process.argv[2]`, `input.key`, a bare variable),
+ * type annotations (`token: string`) and harmless placeholder words are not secrets — flagging
+ * them rejected legitimate skill scripts and docs (Issue #42 P1-2).
+ */
+function looksLikeSecretLiteral(rawValue: string): boolean {
+  const first = rawValue[0];
+  const last = rawValue[rawValue.length - 1];
+  if (
+    rawValue.length < 2 ||
+    (first !== '"' && first !== "'" && first !== '`') ||
+    last !== first
+  ) {
+    return false;
+  }
+  const value = rawValue.slice(1, -1).trim();
+  if (value.length < 6) return false;
+  if (value.includes('${')) return false;
+  if (/^\{\{\s*(?:param|asset):[^}]+\}\}$/u.test(value)) return false;
+  if (NON_SECRET_LITERAL_WORDS.has(value.toLowerCase())) return false;
+  if (/^(?:process\.|input\.|context\.|require\(|import\b|node:|\.{0,2}\/)/u.test(value)) {
+    return false;
+  }
+  if (/^(?:sk-|pk_|rk_|ghp_|gho_|github_pat_|xox[baprs]-|AKIA)/u.test(value)) return true;
+  if (/\s/u.test(value)) {
+    return value.length >= 24 && /[0-9]/u.test(value) && /[A-Za-z]/u.test(value);
+  }
+  const hasLower = /[a-z]/u.test(value);
+  const hasUpper = /[A-Z]/u.test(value);
+  const hasDigit = /[0-9]/u.test(value);
+  if (value.length >= 8 && hasDigit && (hasLower || hasUpper)) return true;
+  if (value.length >= 16 && hasLower && hasUpper) return true;
+  if (value.length >= 20 && (hasLower || hasUpper)) return true;
+  return false;
+}
+
+/** Detect credential-shaped material without rejecting ordinary JS/markdown assignments. */
+function hasCredentialPattern(text: string): boolean {
+  for (const pattern of NON_ASSIGNMENT_CREDENTIAL_PATTERNS) {
+    if (pattern.test(text)) return true;
+  }
+  GATE_CREDENTIAL_ASSIGNMENT.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = GATE_CREDENTIAL_ASSIGNMENT.exec(text)) !== null) {
+    const rawValue = match[4] ?? '';
+    if (looksLikeSecretLiteral(rawValue)) return true;
+    if (match[0].length === 0) GATE_CREDENTIAL_ASSIGNMENT.lastIndex += 1;
+  }
+  return false;
+}
+
+/** Gate 2: credential/secret patterns, known one-time values and hardcoded-data heuristics. */
+function evaluateSensitiveGate(
+  proposed: SkillVariantPackage,
+  knownValues: readonly string[],
+): SkillEvolutionGateFailure[] {
+  const failures: SkillEvolutionGateFailure[] = [];
+  const texts: Array<{ script?: string; text: string }> = [
+    { text: proposed.skillMarkdown },
+    ...Object.entries(proposed.scripts).map(([script, text]) => ({ script, text })),
+  ];
+
+  for (const entry of texts) {
+    const patternHit = hasCredentialPattern(entry.text);
+    if (patternHit) {
+      failures.push({
+        gate: 'sensitive',
+        ...(entry.script === undefined ? {} : { script: entry.script }),
+        message: '包含疑似密钥/凭据模式（凭据赋值、Bearer、私钥或 URL 内嵌凭据）',
+      });
+    }
+    const knownHit = scrubKnownSecrets(entry.text, knownValues) !== entry.text;
+    if (knownHit) {
+      failures.push({
+        gate: 'sensitive',
+        ...(entry.script === undefined ? {} : { script: entry.script }),
+        message: '包含本次运行中出现的具体一次性值（账号/链接/临时文件名/密钥值）',
+      });
+    }
+  }
+
+  const softFindings: string[] = [];
+  for (const [script, source] of Object.entries(proposed.scripts)) {
+    for (const hit of largeArrayLiterals(source)) {
+      if (hit.elements >= SENSITIVE_ARRAY_HARD_ELEMENTS) {
+        failures.push({
+          gate: 'sensitive',
+          script,
+          message: `疑似硬编码一次性数据：内联数组字面量含 ${String(hit.elements)} 个元素（硬阈值 ${String(SENSITIVE_ARRAY_HARD_ELEMENTS)}）`,
+        });
+      } else if (hit.elements >= SENSITIVE_ARRAY_SOFT_ELEMENTS) {
+        softFindings.push(`${script}:数组${String(hit.elements)}元素`);
+      }
+    }
+    const longest = longestQuotedLiteral(source);
+    if (longest >= SENSITIVE_LITERAL_HARD_CHARS) {
+      failures.push({
+        gate: 'sensitive',
+        script,
+        message: `疑似硬编码一次性数据：单个字符串字面量长 ${String(longest)} 字符（硬阈值 ${String(SENSITIVE_LITERAL_HARD_CHARS)}）`,
+      });
+    } else if (longest >= SENSITIVE_LITERAL_SOFT_CHARS) {
+      softFindings.push(`${script}:长字面量${String(longest)}字符`);
+    }
+    for (const url of fixedConcreteUrls(source)) {
+      failures.push({
+        gate: 'sensitive',
+        script,
+        message: `疑似硬编码具体固定 URL（含一次性查询参数或资源 ID）：${url.slice(0, 160)}`,
+      });
+    }
+  }
+  for (const url of fixedConcreteUrls(proposed.skillMarkdown)) {
+    failures.push({
+      gate: 'sensitive',
+      message: `疑似硬编码具体固定 URL（含一次性查询参数或资源 ID）：${url.slice(0, 160)}`,
+    });
+  }
+  if (softFindings.length >= SENSITIVE_SOFT_FINDING_LIMIT) {
+    failures.push({
+      gate: 'sensitive',
+      message: `疑似硬编码一次性业务数据（软阈值累计 ${String(softFindings.length)} 项：${softFindings.slice(0, 4).join('；')}）`,
+    });
+  }
+  return failures;
+}
+
+function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRunner {
+  const config = opts.deps?.config;
+  const socketPath =
+    config?.dockerSocketPath ?? process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
+  const image =
+    config?.sandboxImage ?? process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop-sandbox:dev';
+  const limits =
+    config !== undefined
+      ? {
+          memoryMb: config.sandboxLimits?.memoryMb,
+          cpus: config.sandboxLimits?.cpus,
+          pidsLimit: config.sandboxLimits?.pidsLimit,
+        }
+      : undefined;
+  return createSelfhostSkillSelfTest({
+    docker: createDockerEngine({ socketPath }),
+    socketPath,
+    image,
+    ...(limits === undefined ? {} : { limits }),
+    timeoutMs: SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
+  });
+}
+
+function selfTestFailures(
+  result: SkillSelfTestResult,
+  known: readonly string[] | undefined,
+): SkillEvolutionGateFailure[] {
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const check of result.checks) {
+    if (check.ok) continue;
+    const details: string[] = [];
+    if (check.message !== undefined && check.message !== '') details.push(check.message);
+    if (check.exitCode !== undefined && check.exitCode !== null) {
+      details.push(`exit=${String(check.exitCode)}`);
+    }
+    if (check.timedOut === true) details.push('timeout');
+    if (check.stderr !== undefined && check.stderr.trim() !== '') {
+      details.push(`stderr=${check.stderr.trim().slice(0, 200)}`);
+    }
+    if (details.length === 0) details.push(`${check.phase} 未通过`);
+    failures.push({
+      gate: 'selftest',
+      ...(check.script === 'SKILL.md' ? {} : { script: check.script }),
+      message: scrubGateText(`断网容器自测未通过：${details.join('；')}`, known),
+    });
+  }
+  if (failures.length === 0 && !result.ok) {
+    const fallback =
+      result.error ??
+      `断网容器自测失败（退出码 ${String(result.exitCode)}${result.timedOut ? '，超时' : ''}）`;
+    failures.push({
+      gate: 'selftest',
+      message: scrubGateText(fallback, known),
+    });
+  }
+  return failures;
+}
+
+/**
+ * Run gates 1 → 2 → 3 in order. Does not touch the database.
+ *
+ * Gates 1 and 2 always run; a failure in either short-circuits before the container boot of
+ * gate 3 (no reason to spend a container on a package that is already refused).
+ */
+export async function evaluateSkillEvolutionGates(
+  candidate: SkillEvolutionCandidate,
+  opts: SkillEvolutionGateOptions,
+): Promise<SkillEvolutionGateResult> {
+  const known = opts.knownOneTimeValues ?? [];
+  const proposed = normalizePackage(candidate.proposedVariant);
+  const failures: SkillEvolutionGateFailure[] = [];
+
+  failures.push(...(await evaluateSyntaxGate(proposed, known)));
+  failures.push(...evaluateSensitiveGate(proposed, known));
+  if (failures.length > 0) return { ok: false, failures };
+
+  const runner = opts.selfTestRunner ?? defaultSelfTestRunner(opts);
+  let result: SkillSelfTestResult;
+  try {
+    result = await runner.run({
+      skillMarkdown: proposed.skillMarkdown,
+      scripts: proposed.scripts,
+    });
+  } catch (error) {
+    result = {
+      ok: false,
+      exitCode: null,
+      timedOut: false,
+      durationMs: 0,
+      stdout: '',
+      stderr: '',
+      checks: [],
+      error: `自测执行器异常：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!result.ok) failures.push(...selfTestFailures(result, known));
+  return { ok: failures.length === 0, failures };
+}
+
+// ---------------------------------------------------------------------------
+// Apply / stage + proposal persistence helpers
+// ---------------------------------------------------------------------------
+
+let boundDeps: Dependencies | undefined;
+
+/**
+ * Bind server deps for callers that use the locked two-argument functions.
+ *
+ * `registerSkillEvolutionRoutes(api, deps)` calls this automatically; an engine running
+ * outside the route module can either call it once at boot or pass `opts.deps`.
+ */
+export function bindSkillEvolutionDeps(deps: Dependencies): void {
+  boundDeps = deps;
+}
+
+export function resolveSkillEvolutionDeps(opts?: { deps?: Dependencies }): Dependencies {
+  const deps = opts?.deps ?? boundDeps;
+  if (deps === undefined) {
+    throw new Error(
+      'skill evolution runtime is not bound to server deps; call bindSkillEvolutionDeps(deps) or pass opts.deps',
+    );
+  }
+  return deps;
+}
+
+export function buildSkillVariantOverride(
+  node: StepNode,
+  pkg: SkillVariantPackage,
+): SkillVariantOverride {
+  const skillRef = node.skillRef;
+  if (skillRef === undefined) {
+    throw new Error(`step "${node.id}" has no skill to derive a variant of`);
+  }
+  const base = skillRef.variant;
+  return {
+    baseSkillId: base?.baseSkillId ?? skillRef.skillId,
+    baseSkillVersion: base?.baseSkillVersion ?? skillRef.skillVersion,
+    variantId: base?.variantId ?? `${node.id}-variant`,
+    skillMarkdown: pkg.skillMarkdown,
+    scripts: { ...pkg.scripts },
+    inputs: base?.inputs ?? node.inputs,
+    outputs: base?.outputs ?? node.outputs,
+  };
+}
+
+function requireStepNode(graph: GraphIR, nodeId: string): StepNode {
+  const found = graph.nodes.find((node) => node.id === nodeId);
+  if (found === undefined || found.nodeType !== 'step') {
+    throw new Error(`step node "${nodeId}" does not exist in graph "${graph.graphId}"`);
+  }
+  if (found.skillRef === undefined) {
+    throw new Error(`step node "${nodeId}" has no skill binding`);
+  }
+  return found;
+}
+
+function newProposalId(): string {
+  return `sep-${randomUUID()}`;
+}
+
+export type SkillEvolutionProposalRow = typeof skillEvolutionProposals.$inferSelect;
+
+function isoString(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+export function toSkillEvolutionProposalView(
+  row: SkillEvolutionProposalRow,
+): SkillEvolutionProposalView {
+  const previousVariant = normalizePackage(row.previousVariant);
+  const proposedVariant = normalizePackage(row.proposedVariant);
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    graphId: row.graphId,
+    nodeId: row.nodeId,
+    baseRevision: row.baseRevision,
+    preChangeRevision: row.preChangeRevision,
+    previousVariant,
+    proposedVariant,
+    skillPackageDiff: diffSkillVariants(previousVariant, proposedVariant),
+    summary: row.summary,
+    status: row.status,
+    createdAt: isoString(row.createdAt),
+  };
+}
+
+export interface InsertProposalInput {
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  baseRevision: number;
+  preChangeRevision: number;
+  previousVariant: SkillVariantPackage;
+  proposedVariant: SkillVariantPackage;
+  summary: string;
+  status: SkillEvolutionProposalStatus;
+}
+
+export async function insertSkillEvolutionProposal(
+  deps: Dependencies,
+  input: InsertProposalInput,
+): Promise<SkillEvolutionProposalRow> {
+  const id = newProposalId();
+  const inserted = await deps.db
+    .insert(skillEvolutionProposals)
+    .values({
+      id,
+      workspaceId: input.workspaceId,
+      graphId: input.graphId,
+      nodeId: input.nodeId,
+      baseRevision: input.baseRevision,
+      preChangeRevision: input.preChangeRevision,
+      previousVariant: normalizePackage(input.previousVariant),
+      proposedVariant: normalizePackage(input.proposedVariant),
+      summary: input.summary,
+      status: input.status,
+    })
+    .returning();
+  const row = inserted[0];
+  if (row === undefined) throw new Error('failed to insert skill evolution proposal');
+  return row;
+}
+
+export async function loadSkillEvolutionProposal(
+  deps: Dependencies,
+  workspaceId: string,
+  proposalId: string,
+): Promise<SkillEvolutionProposalRow | null> {
+  const rows = await deps.db
+    .select()
+    .from(skillEvolutionProposals)
+    .where(
+      and(
+        eq(skillEvolutionProposals.workspaceId, workspaceId),
+        eq(skillEvolutionProposals.id, proposalId),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function listSkillEvolutionProposals(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId?: string,
+): Promise<SkillEvolutionProposalRow[]> {
+  const scope = [
+    eq(skillEvolutionProposals.workspaceId, workspaceId),
+    eq(skillEvolutionProposals.graphId, graphId),
+  ];
+  if (nodeId !== undefined) scope.push(eq(skillEvolutionProposals.nodeId, nodeId));
+  return await deps.db
+    .select()
+    .from(skillEvolutionProposals)
+    .where(and(...scope))
+    .orderBy(desc(skillEvolutionProposals.createdAt), desc(skillEvolutionProposals.id));
+}
+
+export interface SkillEvolutionProposalStatusUpdate {
+  /** Only update when the row is currently in this status (guards double-apply). */
+  expectedStatus?: SkillEvolutionProposalStatus;
+  /** Replace the stored pre-change snapshot (accepting a staged pending proposal). */
+  previousVariant?: SkillVariantPackage;
+  /** Replace the stored pre-change revision. */
+  preChangeRevision?: number;
+}
+
+export async function setSkillEvolutionProposalStatus(
+  deps: Dependencies,
+  workspaceId: string,
+  proposalId: string,
+  status: SkillEvolutionProposalStatus,
+  update: SkillEvolutionProposalStatusUpdate = {},
+): Promise<SkillEvolutionProposalRow | null> {
+  const updated = await deps.db
+    .update(skillEvolutionProposals)
+    .set({
+      status,
+      ...(update.previousVariant === undefined
+        ? {}
+        : { previousVariant: normalizePackage(update.previousVariant) }),
+      ...(update.preChangeRevision === undefined
+        ? {}
+        : { preChangeRevision: update.preChangeRevision }),
+    })
+    .where(
+      and(
+        eq(skillEvolutionProposals.workspaceId, workspaceId),
+        eq(skillEvolutionProposals.id, proposalId),
+        ...(update.expectedStatus === undefined
+          ? []
+          : [eq(skillEvolutionProposals.status, update.expectedStatus)]),
+      ),
+    )
+    .returning();
+  return updated[0] ?? null;
+}
+
+function sortNewestFirst(rows: readonly SkillEvolutionProposalRow[]): SkillEvolutionProposalRow[] {
+  return [...rows].sort((a, b) => {
+    const time = isoString(b.createdAt).localeCompare(isoString(a.createdAt));
+    return time !== 0 ? time : b.id.localeCompare(a.id);
+  });
+}
+
+/** Build one node's `{ applied?, pending? }` state from its proposal rows. */
+export function nodeStateFromProposalRows(
+  nodeId: string,
+  rows: readonly SkillEvolutionProposalRow[],
+): SkillEvolutionNodeState {
+  const sorted = sortNewestFirst(rows.filter((row) => row.nodeId === nodeId));
+  const appliedRow = sorted.find((row) => row.status === 'applied');
+  const pendingRow = sorted.find((row) => row.status === 'pending');
+  const state: SkillEvolutionNodeState = {};
+  if (appliedRow !== undefined) {
+    const applied: SkillEvolutionAppliedState = {
+      proposalId: appliedRow.id,
+      variantId: `${nodeId}-variant`,
+      summary: appliedRow.summary,
+      previousVariant: normalizePackage(appliedRow.previousVariant),
+      createdAt: isoString(appliedRow.createdAt),
+    };
+    state.applied = applied;
+  }
+  if (pendingRow !== undefined) {
+    state.pending = toSkillEvolutionProposalView(pendingRow);
+  }
+  return state;
+}
+
+export function buildSkillEvolutionNodeStates(
+  graph: GraphIR,
+  rows: readonly SkillEvolutionProposalRow[],
+): GetSkillEvolutionStateResponse {
+  const stepIds = new Set(
+    graph.nodes.filter((node) => node.nodeType === 'step').map((node) => node.id),
+  );
+  // A row for a deleted node has nothing to render on the canvas; skip it.
+  const byNode = new Map<string, SkillEvolutionProposalRow[]>();
+  for (const row of rows) {
+    if (!stepIds.has(row.nodeId)) continue;
+    const list = byNode.get(row.nodeId) ?? [];
+    list.push(row);
+    byNode.set(row.nodeId, list);
+  }
+  const nodes: Record<string, SkillEvolutionNodeState> = {};
+  for (const [nodeId, nodeRows] of byNode) {
+    const state = nodeStateFromProposalRows(nodeId, nodeRows);
+    if (state.applied !== undefined || state.pending !== undefined) nodes[nodeId] = state;
+  }
+  return { nodes };
+}
+
+export async function computeSkillEvolutionState(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  graph: GraphIR,
+): Promise<GetSkillEvolutionStateResponse> {
+  const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId);
+  return buildSkillEvolutionNodeStates(graph, rows);
+}
+
+export async function loadSkillEvolutionNodeState(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId: string,
+): Promise<SkillEvolutionNodeState> {
+  const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId);
+  return nodeStateFromProposalRows(nodeId, rows);
+}
+
+export async function latestAppliedSkillEvolutionProposal(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId: string,
+): Promise<SkillEvolutionProposalRow | null> {
+  const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId);
+  return sortNewestFirst(rows).find((row) => row.status === 'applied') ?? null;
+}
+
+/**
+ * Apply a candidate through `mutateDraft` at CAS `baseRevision`, or stage it as `pending` when
+ * the operator edited the draft while the gates were running.
+ *
+ * The CAS baseline is `opts.expectedBaseRevision` when the caller supplies the revision it
+ * read `previousVariant` at, otherwise the draft revision observed when this call starts.
+ * Either way a draft that has moved past that baseline makes the candidate `pending` rather
+ * than applied: when the caller's baseline is already stale the check happens before any
+ * mutation (a manual edit landed while the model/gates ran, e.g. during the container
+ * self-test), and a conflict on the mutation itself (`revision_conflict`) records the
+ * proposal at the conflict revision. The draft is never overwritten in either case. A
+ * successful apply records `applied` with the pre-change snapshot and the undo row's
+ * pre-change revision, then returns the final status and proposal id.
+ */
+export async function applyOrStageSkillEvolution(
+  candidate: SkillEvolutionCandidate,
+  opts: ApplySkillEvolutionOptions,
+): Promise<{ status: 'applied' | 'pending'; proposalId: string }> {
+  const deps = resolveSkillEvolutionDeps(opts);
+  const workspaceId = candidate.workspaceId;
+  const draftBefore = await deps.workbench.load(deps.config.workspaceId, candidate.graphId);
+  if (draftBefore === null) throw new DraftMissing();
+  const baseRevision = opts.expectedBaseRevision ?? draftBefore.revision;
+  // Fail fast before spending a container boot on a node that cannot carry a variant.
+  const nodeBefore = requireStepNode(draftBefore.graph, candidate.nodeId);
+
+  const gateResult =
+    opts.gateResult?.ok === true
+      ? opts.gateResult
+      : await evaluateSkillEvolutionGates(candidate, opts);
+  if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
+
+  const previousVariant = normalizePackage(candidate.previousVariant);
+  const proposedVariant = normalizePackage(candidate.proposedVariant);
+
+  // The candidate was derived from the variant as it stood at `expectedBaseRevision`.
+  // Applying it on a draft that has since moved would overwrite whatever the operator
+  // changed in between, so stage it for the operator instead of applying it.
+  if (opts.expectedBaseRevision !== undefined) {
+    const draftNow = await deps.workbench.load(deps.config.workspaceId, candidate.graphId);
+    if (draftNow === null) throw new DraftMissing();
+    if (draftNow.revision !== opts.expectedBaseRevision) {
+      const row = await insertSkillEvolutionProposal(deps, {
+        workspaceId,
+        graphId: candidate.graphId,
+        nodeId: candidate.nodeId,
+        baseRevision: opts.expectedBaseRevision,
+        preChangeRevision: draftNow.revision,
+        previousVariant,
+        proposedVariant,
+        summary: candidate.summary,
+        status: 'pending',
+      });
+      return { status: 'pending', proposalId: row.id };
+    }
+  }
+
+  const mutation = {
+    kind: 'updateStep' as const,
+    nodeId: candidate.nodeId,
+    patch: {
+      variant: buildSkillVariantOverride(nodeBefore, proposedVariant),
+    },
+  };
+
+  try {
+    await mutateDraft(deps, {
+      graphId: candidate.graphId,
+      baseRevision,
+      mutations: [mutation],
+      label: 'skill evolution apply',
+    });
+  } catch (error) {
+    if (error instanceof RevisionConflict) {
+      // The operator's manual edit wins. Stage the proposal against the current revision so
+      // accepting it later still has to pass the same CAS check.
+      const conflictRevision = error.revision;
+      const row = await insertSkillEvolutionProposal(deps, {
+        workspaceId,
+        graphId: candidate.graphId,
+        nodeId: candidate.nodeId,
+        baseRevision: conflictRevision,
+        preChangeRevision: conflictRevision,
+        previousVariant,
+        proposedVariant,
+        summary: candidate.summary,
+        status: 'pending',
+      });
+      return { status: 'pending', proposalId: row.id };
+    }
+    throw error;
+  }
+
+  const row = await insertSkillEvolutionProposal(deps, {
+    workspaceId,
+    graphId: candidate.graphId,
+    nodeId: candidate.nodeId,
+    baseRevision,
+    preChangeRevision: baseRevision,
+    previousVariant,
+    proposedVariant,
+    summary: candidate.summary,
+    status: 'applied',
+  });
+  return { status: 'applied', proposalId: row.id };
+}

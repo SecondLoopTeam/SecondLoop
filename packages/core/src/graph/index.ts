@@ -140,3 +140,5 @@ export {
 } from './humanize.js';
 
 export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
+
+export { shouldEvolve } from './skill-evolve-trigger.js';

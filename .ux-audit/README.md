@@ -51,7 +51,7 @@ node .ux-audit/p0-fixtures.mjs clean   # 删除夹具并恢复 provider_credenti
 
 | graphId | 剧本 | 覆盖 |
 | --- | --- | --- |
-| `p0-empty` | `flows/p0-empty-templates.json`、`flows/keyboard-modal-cycle.json`、`flows/novice-blank-start.json` | 空画布三入口、模板计数与就绪徽标、示例胶囊、空白入口；键盘阻断弹窗 |
+| `p0-empty` | `flows/p0-empty-templates.json`、`flows/keyboard-modal-cycle.json`、`flows/novice-blank-start.json` | 空画布入口（Issue #42 起无内置模板，模板区不出现）、示例胶囊、空白入口；键盘阻断弹窗 |
 | `p0-preflight` | `flows/p0-preflight.json` | 类型阻断、生图渠道缺失、网站账号未登录、字段提醒；画布定位、去配模型、去登录 |
 | `p0-run-path` | `flows/p0-run-path.json`、`flows/run-failure-surface.json` | 缓存命中/3 张配图药丸、failed/running/skipped 节点、失败抽屉、2 处待拍板轮跳 |
 | `p0-diff` | `flows/p0-diff-dual-mode.json` | 有跑运行 vs 旧终态运行的「只改本次结果」双态；`UXP0DIFF` 方案预览、未应用条与快照隔离条 |
@@ -60,7 +60,7 @@ node .ux-audit/p0-fixtures.mjs clean   # 删除夹具并恢复 provider_credenti
 前置：
 
 1. `pixi run dev-local` 起本地栈，打开 `http://127.0.0.1:5174`。
-2. `node .ux-audit/p0-fixtures.mjs seed`；Agent 与快速文本凭据必须已配置。seed 只把 image 角色的密钥临时清空，让模板和体检显示「缺生图渠道」；原值备份在 `.ux-audit/.p0-fixtures-backup.json`，`clean` 会恢复。
+2. `node .ux-audit/p0-fixtures.mjs seed`；Agent 与快速文本凭据必须已配置。seed 只把 image 角色的密钥临时清空，让体检显示「缺生图渠道」；原值备份在 `.ux-audit/.p0-fixtures-backup.json`，`clean` 会恢复。
 3. `p0-diff-dual-mode` 需要 `node .ux-audit/mock-provider.mjs`，并在设置里把 Agent / 快速文本 / 生图三个 Base URL 都改成 `http://127.0.0.1:4599/v1`。mock 会识别 `UXP0DIFF`，对 `p0-diff` 返回合法方案；一句话的新建工作流请求（system/user 含 GraphMutation 契约）也会返回可解析的 `{summary, mutations}`。
 
 `p0-empty-templates` 和 `novice-blank-start` 最后会向 `p0-empty` 写入一个入口节点，重跑前必须重新 `seed`。`p0-preflight`、`p0-run-path`、`p0-diff-dual-mode`、`p0-pain-points` 不写入草稿（`p0-diff-dual-mode` 最后点「放弃」，不应用）。

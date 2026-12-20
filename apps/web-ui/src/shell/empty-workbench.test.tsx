@@ -48,38 +48,38 @@ function skill(name: string): SkillSummary {
 
 const TEMPLATES: readonly WorkflowTemplate[] = [
   {
-    id: 'xhs-image-note',
+    id: 'sample-image-note',
     name: '小红书图文',
     description: '写一篇小红书笔记，再由封面技能生成 3:4 封面图。',
-    skills: ['xhs-note-writer', 'xhs-cover-maker'],
+    skills: ['skill-creator', 'browser-agent'],
     stepCount: 2,
     artifactCount: 3,
     requirements: {
       roles: ['agent', 'fast_text', 'image'],
       browser: false,
-      skills: ['xhs-note-writer', 'xhs-cover-maker'],
+      skills: ['skill-creator', 'browser-agent'],
     },
   },
   {
-    id: 'brief-to-card',
+    id: 'sample-to-card',
     name: '简报转图文卡',
     description: '把一段素材整理成结构化简报，再渲染成一张图文卡片。',
-    skills: ['text-brief-writer', 'image-card-maker'],
+    skills: ['skill-creator', 'browser-agent'],
     stepCount: 2,
     artifactCount: 3,
     requirements: {
       roles: ['agent', 'image'],
       browser: false,
-      skills: ['text-brief-writer', 'image-card-maker'],
+      skills: ['skill-creator', 'browser-agent'],
     },
   },
 ];
 
 const ALL_SKILLS = [
-  skill('xhs-note-writer'),
-  skill('xhs-cover-maker'),
-  skill('text-brief-writer'),
-  skill('image-card-maker'),
+  skill('skill-creator'),
+  skill('browser-agent'),
+  skill('skill-creator'),
+  skill('browser-agent'),
 ];
 
 function render(overrides: Partial<EmptyWorkbenchProps> = {}): string {
@@ -148,6 +148,14 @@ describe('EmptyWorkbench', () => {
     expect(html).not.toContain('从现成模板开始');
     expect(html).not.toContain('2 步骤 · 3 产物');
     expect(html).not.toContain('就绪可用');
+    // No empty template shell, placeholder card or dead link is left behind.
+    expect(html).not.toContain('<section');
+    expect(html).not.toContain('group flex w-full');
+    expect(html).not.toContain('依赖待确认');
+    expect(html).not.toContain('缺生图渠道');
+    // The other two entry points (prompt box + blank canvas) still render.
+    expect(html).toContain('生成工作流');
+    expect(html).toContain('或从空白画布开始，手工添加第一个入口节点');
   });
 
   it('shows the generating state and disables the inputs while busy', () => {

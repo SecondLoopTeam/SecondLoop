@@ -1,5 +1,7 @@
 import type {
   AbortRunResponse,
+  AcceptSkillEvolutionProposalRequest,
+  AcceptSkillEvolutionProposalResponse,
   AgentMutateRequest,
   AgentMutateResponse,
   ApprovalDecision,
@@ -14,6 +16,10 @@ import type {
   ListPendingApprovalsResponse,
   ListRunsResponse,
   ListWorkflowsResponse,
+  GetSkillEvolutionStateResponse,
+  RejectSkillEvolutionProposalResponse,
+  RestoreSkillEvolutionRequest,
+  RestoreSkillEvolutionResponse,
   RunHistoryEntry,
   RerunNodeResponse,
   RelayStepRequest,
@@ -45,6 +51,7 @@ import type {
   BrowserCheckpointKind,
   LocalAccessGrant,
 } from '@secondloop/core';
+import { SKILL_EVOLUTION_ROUTES } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 
 /**
@@ -181,6 +188,49 @@ export async function getArtifactPreview(artifactId: string): Promise<ArtifactPr
 
 export function listSkills(): Promise<SkillSummary[]> {
   return sendJson<SkillSummary[]>('/skills', 'GET');
+}
+
+/**
+ * Per-node Skill evolution state for the draft on screen (Issue #42).
+ *
+ * The canvas reads this alongside the graph so a step that was auto-optimised or has a
+ * pending suggestion can show a quiet badge without a second request per card.
+ */
+export function getSkillEvolutionState(graphId: string): Promise<GetSkillEvolutionStateResponse> {
+  return sendJson<GetSkillEvolutionStateResponse>(
+    `${SKILL_EVOLUTION_ROUTES.state}?graphId=${encodeURIComponent(graphId)}`,
+    'GET',
+  );
+}
+
+/** Accept a pending evolution proposal; the server applies the proposed variant to its node. */
+export function acceptSkillEvolutionProposal(
+  proposalId: string,
+  request: AcceptSkillEvolutionProposalRequest = {},
+): Promise<AcceptSkillEvolutionProposalResponse> {
+  return sendJson<AcceptSkillEvolutionProposalResponse>(
+    SKILL_EVOLUTION_ROUTES.accept.replace(':id', encodeURIComponent(proposalId)),
+    'POST',
+    request,
+  );
+}
+
+/** Ignore a pending evolution proposal without touching the node. */
+export function rejectSkillEvolutionProposal(
+  proposalId: string,
+): Promise<RejectSkillEvolutionProposalResponse> {
+  return sendJson<RejectSkillEvolutionProposalResponse>(
+    SKILL_EVOLUTION_ROUTES.reject.replace(':id', encodeURIComponent(proposalId)),
+    'POST',
+    {},
+  );
+}
+
+/** One-click restore of the node's applied variant back to its previous package. */
+export function restoreSkillEvolutionNode(
+  request: RestoreSkillEvolutionRequest,
+): Promise<RestoreSkillEvolutionResponse> {
+  return sendJson<RestoreSkillEvolutionResponse>(SKILL_EVOLUTION_ROUTES.restore, 'POST', request);
 }
 
 export function listRuns(params?: {

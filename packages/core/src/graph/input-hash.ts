@@ -82,9 +82,15 @@ export function stepSourceIdentity(node: StepNode): string {
   if (ref === undefined) return 'skill:missing';
   const variant = ref.variant;
   if (variant !== undefined) {
+    // `scripts` joins the fingerprint only when the map is non-empty (Issue #42): a variant
+    // authored before companion scripts existed must hash byte-identically to the old
+    // `{ body, inputs, outputs }` form so its cached artifacts stay hits.
+    const scripts = variant.scripts;
+    const hasScripts = scripts !== undefined && Object.keys(scripts).length > 0;
     return `variant:${variant.baseSkillId}@${variant.baseSkillVersion}:${sha256Hex(
       canonicalJson({
         body: variant.skillMarkdown,
+        ...(hasScripts ? { scripts } : {}),
         inputs: variant.inputs,
         outputs: variant.outputs,
       }),

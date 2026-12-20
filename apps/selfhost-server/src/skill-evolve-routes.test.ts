@@ -1,0 +1,675 @@
+import { Hono } from 'hono';
+import { describe, expect, it } from 'vitest';
+import type {
+  AcceptSkillEvolutionProposalResponse,
+  ArtifactNode,
+  BipartiteEdge,
+  GetSkillEvolutionStateResponse,
+  GraphIR,
+  PortSpec,
+  RejectSkillEvolutionProposalResponse,
+  RestoreSkillEvolutionResponse,
+  SkillVariantPackage,
+  StepNode,
+} from '@secondloop/core';
+import { diffSkillVariants } from '@secondloop/core';
+import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
+import { createWorkbenchStore } from '@secondloop/db';
+import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { eq } from 'drizzle-orm';
+import { withDb } from '../../../packages/db/src/test-support.js';
+import type { Dependencies } from './deps.js';
+import {
+  applyOrStageSkillEvolution,
+  insertSkillEvolutionProposal,
+  loadSkillEvolutionProposal,
+} from './skill-evolve-guard.js';
+import {
+  acceptSkillEvolutionProposal,
+  mutateDraft,
+  registerSkillEvolutionRoutes,
+  rejectSkillEvolutionProposal,
+  restoreSkillEvolution,
+  undoDraft,
+} from './workbench-routes.js';
+
+const PORT = (slot: string): PortSpec => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'markdown', cardinality: 'single' },
+});
+
+function pkg(tag: string): SkillVariantPackage {
+  return {
+    skillMarkdown: `# Writer ${tag}\n\nBody ${tag}.`,
+    scripts: { [`${tag}.js`]: `process.stdout.write('${tag}');` },
+  };
+}
+
+function stepNode(id: string, skillId: string, variant: SkillVariantPackage): StepNode {
+  return {
+    id,
+    nodeType: 'step',
+    label: 'Write',
+    kind: 'skill',
+    executionTier: 'agentic',
+    skillRef: {
+      skillId,
+      skillVersion: '1.0.0',
+      variant: {
+        baseSkillId: skillId,
+        baseSkillVersion: '1.0.0',
+        variantId: `${id}-variant`,
+        skillMarkdown: variant.skillMarkdown,
+        scripts: { ...variant.scripts },
+        inputs: [PORT('topic')],
+        outputs: [PORT('result')],
+      },
+    },
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+    config: {},
+    budget: { maxTokens: 2048 },
+  };
+}
+
+function twoStepGraph(
+  first: SkillVariantPackage,
+  second: SkillVariantPackage,
+  secondLabel = 'Write 2',
+): GraphIR {
+  const artifact = (id: string, label: string): ArtifactNode => ({
+    id,
+    nodeType: 'artifact',
+    label,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+  const s1 = stepNode('s-1', 'writer-one', first);
+  const s2 = stepNode('s-2', 'writer-two', second);
+  s2.label = secondLabel;
+  const edges: BipartiteEdge[] = [
+    { id: 'e1', source: 'a-in', target: 's-1', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+    { id: 'e2', source: 's-1', target: 'a-mid', direction: 'step_to_artifact', slot: 'result', kind: 'data' },
+    { id: 'e3', source: 'a-mid', target: 's-2', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+    { id: 'e4', source: 's-2', target: 'a-out', direction: 'step_to_artifact', slot: 'result', kind: 'data' },
+  ];
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [artifact('a-in', 'Input'), s1, artifact('a-mid', 'Mid'), s2, artifact('a-out', 'Output')],
+    edges,
+  };
+}
+
+function okRunner(): SkillSelfTestRunner {
+  return {
+    async run(request) {
+      return {
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 1,
+        stdout: '',
+        stderr: '',
+        checks: Object.keys(request.scripts).map((script) => ({
+          script,
+          phase: 'smoke' as const,
+          ok: true,
+          exitCode: 0,
+        })),
+      };
+    },
+  };
+}
+
+function request(
+  method: string,
+  path: string,
+  body?: unknown,
+  authenticated = true,
+): Request {
+  const headers: Record<string, string> = {};
+  if (authenticated) headers.authorization = 'Bearer test';
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  return new Request(`http://127.0.0.1${path}`, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+interface RouteHarness {
+  app: Hono;
+  deps: Dependencies;
+  workbench: ReturnType<typeof createWorkbenchStore>;
+}
+
+async function withRouteHarness(
+  initialGraph: GraphIR,
+  run: (ctx: RouteHarness) => Promise<void>,
+): Promise<void> {
+  await withDb(async (db) => {
+    const workbench = createWorkbenchStore(db);
+    const deps = {
+      config: { workspaceId: 'ws-1' },
+      auth: {
+        verifyRequest: async (req: Request) =>
+          req.headers.get('authorization') === 'Bearer test'
+            ? { actorId: 'operator', workspaceId: 'ws-1', role: 'operator' }
+            : null,
+      },
+      workflows: { latest: async () => ({ graphId: initialGraph.graphId }) },
+      workbench,
+      db,
+    } as unknown as Dependencies;
+    await workbench.save({
+      workspaceId: 'ws-1',
+      graphId: initialGraph.graphId,
+      graph: initialGraph,
+      blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+      positions: {},
+      pushUndo: false,
+    });
+    const app = new Hono();
+    registerSkillEvolutionRoutes(app, deps);
+    await run({ app, deps, workbench });
+  });
+}
+
+describe('GET /workbench/evolution', () => {
+  it('requires identity', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app }) => {
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1', undefined, false));
+      expect(res.status).toBe(401);
+    });
+  });
+
+  it('returns applied state and a pending view with the file-level diff', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const applied = await applyOrStageSkillEvolution(
+        {
+          graphId: 'g-1',
+          nodeId: 's-1',
+          workspaceId: 'ws-1',
+          previousVariant: pkg('old1'),
+          proposedVariant: pkg('new1'),
+          summary: '补充了脚本',
+        },
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(applied.status).toBe('applied');
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      // Pending proposal for the other node, computed against the current revision.
+      const pendingPrevious: SkillVariantPackage = {
+        skillMarkdown: '# Writer old2\n\nBody old2.',
+        scripts: { 'old2.js': 'old body', 'drop.js': 'drop me' },
+      };
+      const pendingProposed: SkillVariantPackage = {
+        skillMarkdown: '# Writer old2\n\nImproved body.',
+        scripts: { 'old2.js': 'new body', 'add.js': 'add me' },
+      };
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-2',
+        baseRevision: 2,
+        preChangeRevision: 2,
+        previousVariant: pendingPrevious,
+        proposedVariant: pendingProposed,
+        summary: '新增 add.js',
+        status: 'pending',
+      });
+
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      expect(res.status).toBe(200);
+      const state = (await res.json()) as GetSkillEvolutionStateResponse;
+      expect(state.nodes['s-1']?.applied).toMatchObject({
+        proposalId: applied.proposalId,
+        variantId: 's-1-variant',
+        summary: '补充了脚本',
+        previousVariant: pkg('old1'),
+      });
+      expect(typeof state.nodes['s-1']?.applied?.createdAt).toBe('string');
+      expect(state.nodes['s-1']?.pending).toBeUndefined();
+
+      expect(state.nodes['s-2']?.applied).toBeUndefined();
+      expect(state.nodes['s-2']?.pending).toMatchObject({
+        id: pending.id,
+        status: 'pending',
+        summary: '新增 add.js',
+        skillPackageDiff: diffSkillVariants(pendingPrevious, pendingProposed),
+      });
+      expect(state.nodes['s-2']?.pending?.skillPackageDiff).toEqual({
+        skillMarkdownChanged: true,
+        scripts: { added: ['add.js'], updated: ['old2.js'], removed: ['drop.js'] },
+      });
+    });
+  });
+});
+
+describe('POST /workbench/evolution/proposals/:id/accept', () => {
+  it('applies the proposed variant to the node, pushes undo, and marks the proposal applied', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '采纳候选',
+        status: 'pending',
+      });
+
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      expect(body.revision).toBe(2);
+      expect(body.proposal.status).toBe('applied');
+      expect(body.proposal.skillPackageDiff).toEqual(diffSkillVariants(pkg('old1'), pkg('new1')));
+      expect(body.node.applied).toMatchObject({
+        proposalId: pending.id,
+        variantId: 's-1-variant',
+        previousVariant: pkg('old1'),
+      });
+      expect(body.node.pending).toBeUndefined();
+      expect(body.canUndo).toBe(true);
+      expect(body.diff.modifiedNodes.some((entry) => entry.nodeId === 's-1')).toBe(true);
+      const node = body.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(pkg('new1').skillMarkdown);
+      expect(node.skillRef?.variant?.scripts).toEqual(pkg('new1').scripts);
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(row?.status).toBe('applied');
+    });
+  });
+
+  it('accepts a pending proposal after the draft moved, keeping current node metadata and pushing undo', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '采纳被搁置的候选',
+        status: 'pending',
+      });
+
+      // The operator hand-edits the very node the proposal targets: the draft moves to
+      // revision 2 and the node's variant metadata changes.
+      const beforeEdit = await workbench.load('ws-1', 'g-1');
+      const originalNode = beforeEdit?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      const originalVariant = originalNode.skillRef?.variant;
+      expect(originalVariant).toBeDefined();
+      const edited = await mutateDraft(deps, {
+        graphId: 'g-1',
+        baseRevision: 1,
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 's-1',
+            patch: {
+              label: 'Manual Edit',
+              variant: {
+                ...originalVariant!,
+                variantId: 's-1-manual-variant',
+                skillMarkdown: '# Writer manual\n\nHand edited.',
+                scripts: { 'manual.js': "process.stdout.write('manual');" },
+              },
+            },
+          },
+        ],
+        label: 'manual edit',
+      });
+      expect(edited.revision).toBe(2);
+
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 2 }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      expect(body.revision).toBe(3);
+      expect(body.proposal.status).toBe('applied');
+      const manualPackage: SkillVariantPackage = {
+        skillMarkdown: '# Writer manual\n\nHand edited.',
+        scripts: { 'manual.js': "process.stdout.write('manual');" },
+      };
+      expect(body.proposal.previousVariant).toEqual(manualPackage);
+      expect(body.proposal.preChangeRevision).toBe(2);
+      expect(body.node.applied).toMatchObject({
+        proposalId: pending.id,
+        previousVariant: manualPackage,
+      });
+      expect(body.node.pending).toBeUndefined();
+      expect(body.canUndo).toBe(true);
+
+      const node = body.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.label).toBe('Manual Edit');
+      expect(node.skillRef?.variant).toMatchObject({
+        baseSkillId: 'writer-one',
+        baseSkillVersion: '1.0.0',
+        variantId: 's-1-manual-variant',
+        skillMarkdown: pkg('new1').skillMarkdown,
+        scripts: pkg('new1').scripts,
+      });
+      expect(node.skillRef?.variant?.inputs).toEqual([PORT('topic')]);
+      expect(node.skillRef?.variant?.outputs).toEqual([PORT('result')]);
+
+      // Undo reverts only the accept, back to the operator's hand edit.
+      const undone = await undoDraft(deps, 3, 'g-1');
+      const undoneNode = undone.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(undoneNode.skillRef?.variant?.skillMarkdown).toBe('# Writer manual\n\nHand edited.');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(row?.status).toBe('applied');
+
+      // Restore after accepting a pending proposal returns to the operator's hand edit
+      // V_manual, NOT the stale V0 snapshot the proposal was computed against (P1-3).
+      const restoredRes = await app.request(
+        request('POST', '/workbench/evolution/restore', { graphId: 'g-1', nodeId: 's-1' }),
+      );
+      expect(restoredRes.status).toBe(200);
+      const restoredBody = (await restoredRes.json()) as RestoreSkillEvolutionResponse;
+      const restoredNode = restoredBody.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(restoredNode.skillRef?.variant?.skillMarkdown).toBe(manualPackage.skillMarkdown);
+      expect(restoredNode.skillRef?.variant?.scripts).toEqual(manualPackage.scripts);
+      const rowAfterRestore = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(rowAfterRestore?.status).toBe('rejected');
+    });
+  });
+
+  it('applies a pending proposal at most once (status pending guard)', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '只应用一次',
+        status: 'pending',
+      });
+      const originalSave = workbench.save.bind(workbench);
+      let injected = false;
+      workbench.save = async (params) => {
+        if (!injected) {
+          injected = true;
+          // Simulate another accept landing between this request's load and its save:
+          // mark the proposal applied so the guarded update must reject a second write.
+          await deps.db
+            .update(skillEvolutionProposals)
+            .set({ status: 'applied' })
+            .where(eq(skillEvolutionProposals.id, pending.id));
+        }
+        return await originalSave(params);
+      };
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: 'proposal_not_pending' });
+      const draft = await workbench.load('ws-1', 'g-1');
+      // The draft mutation that raced the other accept is still only one revision (the
+      // competing status update did not write the graph), and the proposal stays applied.
+      expect(draft?.revision).toBe(2);
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(row?.status).toBe('applied');
+    });
+  });
+
+  it('uses the current draft revision when accept omits baseRevision', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '无基线采纳',
+        status: 'pending',
+      });
+      const edited = await mutateDraft(deps, {
+        graphId: 'g-1',
+        baseRevision: 1,
+        mutations: [{ kind: 'updateStep', nodeId: 's-2', patch: { label: 'Edited' } }],
+        label: 'manual edit',
+      });
+      expect(edited.revision).toBe(2);
+
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, {}),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      expect(body.revision).toBe(3);
+      expect(body.proposal.status).toBe('applied');
+      const node = body.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(pkg('new1').skillMarkdown);
+      expect(node.skillRef?.variant?.scripts).toEqual(pkg('new1').scripts);
+    });
+  });
+
+  it('answers 409 for a stale baseRevision or a concurrent save without writing', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '采纳候选',
+        status: 'pending',
+      });
+
+      const edited = await mutateDraft(deps, {
+        graphId: 'g-1',
+        baseRevision: 1,
+        mutations: [{ kind: 'updateStep', nodeId: 's-2', patch: { label: 'Edited' } }],
+        label: 'manual edit',
+      });
+      expect(edited.revision).toBe(2);
+
+      const stale = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ error: 'revision_conflict', revision: 2 });
+      const stillPending = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(stillPending?.status).toBe('pending');
+      const afterStale = await workbench.load('ws-1', 'g-1');
+      expect(afterStale?.revision).toBe(2);
+      const staleNode = afterStale?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(staleNode.skillRef?.variant?.skillMarkdown).toBe(pkg('old1').skillMarkdown);
+
+      // A competing edit lands between accept's revision check and its CAS save.
+      const originalSave = workbench.save.bind(workbench);
+      let competingWritten = false;
+      workbench.save = async (params) => {
+        if (!competingWritten) {
+          competingWritten = true;
+          const current = await workbench.load('ws-1', 'g-1');
+          if (current !== null) {
+            const competingGraph: GraphIR = {
+              ...current.graph,
+              nodes: current.graph.nodes.map((node) =>
+                node.id === 's-2' ? { ...node, label: 'Concurrent edit' } : node,
+              ),
+            };
+            await originalSave({
+              ...params,
+              graph: competingGraph,
+              baseRevision: current.revision,
+              pushUndo: true,
+              undoLabel: 'concurrent edit',
+            });
+          }
+        }
+        return await originalSave(params);
+      };
+
+      const lost = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 2 }),
+      );
+      expect(lost.status).toBe(409);
+      expect(await lost.json()).toMatchObject({ error: 'revision_conflict', revision: 3 });
+      const pendingAfterLoss = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(pendingAfterLoss?.status).toBe('pending');
+      const afterLoss = await workbench.load('ws-1', 'g-1');
+      expect(afterLoss?.revision).toBe(3);
+      const lossNode = afterLoss?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(lossNode.skillRef?.variant?.skillMarkdown).toBe(pkg('old1').skillMarkdown);
+      const competingNode = afterLoss?.graph.nodes.find((n) => n.id === 's-2') as StepNode;
+      expect(competingNode.label).toBe('Concurrent edit');
+    });
+  });
+
+  it('404s an unknown proposal and 409s a non-pending one through the service function', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const missing = await app.request(
+        request('POST', '/workbench/evolution/proposals/does-not-exist/accept', {}),
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ error: 'proposal_not_found' });
+
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: 'x',
+        status: 'pending',
+      });
+      await acceptSkillEvolutionProposal(deps, pending.id, { baseRevision: 1 });
+      await expect(acceptSkillEvolutionProposal(deps, pending.id, {})).rejects.toThrow(/not pending/u);
+    });
+  });
+});
+
+describe('POST /workbench/evolution/proposals/:id/reject', () => {
+  it('marks a pending proposal rejected without changing the draft', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '拒绝候选',
+        status: 'pending',
+      });
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/reject`),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as RejectSkillEvolutionProposalResponse;
+      expect(body.proposal.status).toBe('rejected');
+      expect(body.proposal.skillPackageDiff).toEqual(diffSkillVariants(pkg('old1'), pkg('new1')));
+      expect(body.node.pending).toBeUndefined();
+      expect(body.node.applied).toBeUndefined();
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      await expect(rejectSkillEvolutionProposal(deps, pending.id)).rejects.toThrow(/not pending/u);
+    });
+  });
+});
+
+describe('POST /workbench/evolution/restore', () => {
+  it('restores only that node, pushes its own undo, and does not disturb later edits on other nodes', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const applied = await applyOrStageSkillEvolution(
+        {
+          graphId: 'g-1',
+          nodeId: 's-1',
+          workspaceId: 'ws-1',
+          previousVariant: pkg('old1'),
+          proposedVariant: pkg('new1'),
+          summary: '应用 s-1',
+        },
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(applied.status).toBe('applied');
+
+      // A later operator edit on the *other* node (and its undo entry) must survive restore.
+      const later = await mutateDraft(deps, {
+        graphId: 'g-1',
+        baseRevision: 2,
+        mutations: [{ kind: 'updateStep', nodeId: 's-2', patch: { label: 'Operator later edit' } }],
+        label: 'operator edit on s-2',
+      });
+      expect(later.revision).toBe(3);
+
+      // A stale CAS guard is refused before any mutation.
+      const stale = await app.request(
+        request('POST', '/workbench/evolution/restore', { graphId: 'g-1', nodeId: 's-1', baseRevision: 2 }),
+      );
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ error: 'revision_conflict', revision: 3 });
+
+      const res = await app.request(
+        request('POST', '/workbench/evolution/restore', { graphId: 'g-1', nodeId: 's-1' }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as RestoreSkillEvolutionResponse;
+      expect(body.revision).toBe(4);
+      expect(body.canUndo).toBe(true);
+      expect(body.node.applied).toBeUndefined();
+      expect(body.node.pending).toBeUndefined();
+      const s1 = body.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      const s2 = body.graph.nodes.find((n) => n.id === 's-2') as StepNode;
+      expect(s1.skillRef?.variant?.skillMarkdown).toBe(pkg('old1').skillMarkdown);
+      expect(s1.skillRef?.variant?.scripts).toEqual(pkg('old1').scripts);
+      // The other node's later edit is untouched.
+      expect(s2.label).toBe('Operator later edit');
+      expect(s2.skillRef?.variant?.skillMarkdown).toBe(pkg('old2').skillMarkdown);
+
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', applied.proposalId);
+      expect(row?.status).toBe('rejected');
+
+      // Restore pushed its own undo entry: undoing it reverts only s-1 back to the evolved
+      // variant while s-2's later edit stays put (it never invokes the global draft undo).
+      const undone = await undoDraft(deps, 4, 'g-1');
+      const afterUndo1 = undone.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      const afterUndo2 = undone.graph.nodes.find((n) => n.id === 's-2') as StepNode;
+      expect(afterUndo1.skillRef?.variant?.skillMarkdown).toBe(pkg('new1').skillMarkdown);
+      expect(afterUndo2.label).toBe('Operator later edit');
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(5);
+    });
+  });
+
+  it('404s when the node has no applied proposal', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const res = await app.request(
+        request('POST', '/workbench/evolution/restore', { graphId: 'g-1', nodeId: 's-1' }),
+      );
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({ error: 'proposal_not_found' });
+      await expect(restoreSkillEvolution(deps, { graphId: 'g-1', nodeId: 's-1' })).rejects.toThrow(
+        /proposal not found/u,
+      );
+    });
+  });
+});

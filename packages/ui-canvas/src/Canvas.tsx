@@ -29,6 +29,7 @@ import type {
   GraphIR,
   MediaKind,
   RunView,
+  SkillEvolutionNodeState,
   TypeDiagnostic,
 } from '@secondloop/core';
 import {
@@ -106,6 +107,8 @@ export interface CanvasProps extends CanvasActions {
   diagnostics?: readonly TypeDiagnostic[];
   /** Edges that are blocking a run; the canvas marks them as blocked. */
   blockedEdgeIds?: readonly string[];
+  /** Per-node Skill evolution state, shown as a quiet badge on the step card. */
+  evolution?: Readonly<Record<string, SkillEvolutionNodeState>>;
   /**
    * A one-shot request to bring a node or the endpoints of some edges into view.
    *
@@ -229,6 +232,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     highlight,
     diagnostics,
     blockedEdgeIds,
+    evolution,
     onRerun,
     onAbort,
     onSteer,
@@ -241,6 +245,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onOpenStalled,
     onOpenInterruption,
     onOpenSettings,
+    onOpenEvolution,
+    onRestoreEvolution,
     onSelectNode,
     onEditArtifactType,
     onEditSourceInput,
@@ -818,6 +824,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onOpenStalled,
       onOpenInterruption,
       onOpenSettings,
+      onOpenEvolution,
+      onRestoreEvolution,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,
@@ -835,6 +843,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       lod,
       runtimes,
       streams,
+      evolution,
       previews,
       previewErrors,
       selectedNodeId,
@@ -854,6 +863,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onOpenStalled,
       onOpenInterruption,
       onOpenSettings,
+      onOpenEvolution,
+      onRestoreEvolution,
       onSelectNode,
       onEditArtifactType,
       onEditSourceInput,
@@ -870,6 +881,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       lod,
       runtimes,
       streams,
+      evolution,
       previews,
       previewErrors,
       selectedNodeId,

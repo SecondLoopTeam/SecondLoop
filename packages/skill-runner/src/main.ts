@@ -5,13 +5,14 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
-import { scrubPatterns } from '@secondloop/core';
+import { scrubPatterns, type SkillProcessSummary } from '@secondloop/core';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
 import { connectMcpServer, type McpServerConnection } from './mcp-tools.js';
 import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
 import { createCheckControlTool, createControlPoller, type ControlPoller } from './control-poll.js';
 import { createFileTools } from './file-tools.js';
+import { createSkillScriptTool } from './skill-script-tool.js';
 import { createAgentEventReporter, type AgentPhase } from './agent-event-reporter.js';
 import { OutputManifestError } from './output-manifest.js';
 import { renderInputContext } from './workspace-input.js';
@@ -90,6 +91,15 @@ async function main(): Promise<void> {
     workspaceDir: WORKSPACE_DIR,
     outputDir: join(WORKSPACE_DIR, 'output'),
   });
+  // The single controlled entry point for companion skill scripts (Issue #42). It is always
+  // registered here; the harness filters it by `allowedTools` and auto-grants it when the
+  // skill variant actually carries a non-empty `scripts/` directory.
+  extraTools.push(
+    createSkillScriptTool({
+      scriptsDir: join(WORKSPACE_DIR, 'skill', 'scripts'),
+      workdir: WORKSPACE_DIR,
+    }),
+  );
   // The step-internal control channel. One poller is shared by the harness's tool-boundary
   // poll and the model-callable `check_control` tool, so a pause/stop is never drained twice.
   const controlPoller: ControlPoller | undefined =
@@ -153,7 +163,13 @@ async function main(): Promise<void> {
     process.stdout.write(JSON.stringify(payload));
   };
   const onStopSignal = (signal: NodeJS.Signals): void => {
-    emitOnce(buildFailurePayload(new Error(`terminated by ${signal}`), harness));
+    emitOnce(
+      buildFailurePayload(
+        new Error(`terminated by ${signal}`),
+        harness,
+        harness.processSummarySnapshot(),
+      ),
+    );
     process.exitCode = 1;
     // Best-effort: drain queued agent events, but never let a dead transport keep the
     // process — and therefore its concurrency slot and memory — alive.
@@ -208,6 +224,7 @@ async function main(): Promise<void> {
       });
     });
     const summary = summarizeCollectedOutput(validated);
+    const processSummary = await harness.buildProcessSummary();
 
     emitOnce({
       ok: true,
@@ -219,12 +236,19 @@ async function main(): Promise<void> {
       // card. Without it every sandbox step reported zero, which reads as "the model did
       // nothing" on a node that just spent a minute inside a container.
       metrics: summary.manifest.metrics,
+      // Container-level compact, desensitised step-level summary (Issue #42).
+      processSummary,
     });
   } catch (error) {
     // Failure self-evidence: the run failed, but what it already spent is still a fact the operator
     // needs. `collectOutput()` cannot be used (there is no valid manifest), so the harness's
     // own metric collector and transcript diagnosis are written onto the error line here.
-    emitOnce(buildFailurePayload(error, harness));
+    // The process summary rides the failure result too (Issue #42): a failed run's steps are
+    // the evidence evolution needs.
+    const processSummary = await harness
+      .buildProcessSummary()
+      .catch(() => harness.processSummarySnapshot());
+    emitOnce(buildFailurePayload(error, harness, processSummary));
     process.exitCode = 1;
   } finally {
     // Flush any events still queued before the process exits. This is the failure-path
@@ -248,11 +272,13 @@ async function main(): Promise<void> {
 export function buildFailurePayload(
   error: unknown,
   harness: SkillHarness,
+  processSummary?: SkillProcessSummary,
 ): {
   ok: false;
   error: string;
   metrics: ReturnType<SkillHarness['measureMetrics']>;
   diagnosis?: ReturnType<typeof diagnoseRunFailure>;
+  processSummary?: SkillProcessSummary;
 } {
   const message = error instanceof Error ? error.message : String(error);
   const diagnosis = diagnoseRunFailure(harness.agent.state.messages);
@@ -269,6 +295,7 @@ export function buildFailurePayload(
     ...(Object.keys(clean).length === 0
       ? {}
       : { diagnosis: scrubDiagnosis(clean) as ReturnType<typeof diagnoseRunFailure> }),
+    ...(processSummary === undefined ? {} : { processSummary }),
   };
 }
 

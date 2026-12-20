@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   GraphInterpreter,
+  SKILL_EVOLVE_REQUESTED_EVENT,
   type ArtifactEnvelope,
   type BipartiteEdge,
   type BlackboardSnapshot,
@@ -22,6 +23,7 @@ import {
   loadOrProbeSandboxResult,
   outcomeForUnsuccessfulSandboxResult,
   outcomeForMissingSandboxArtifact,
+  requestSkillEvolutionForAttempt,
 } from './run-function.js';
 import { usageFromEvents } from './routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
@@ -714,5 +716,63 @@ describe('aborted sandbox usage reaches node_aborted and usageFromEvents', () =>
       completionTokens: 44_425,
       durationMs: 696_958,
     });
+  });
+});
+
+/**
+ * Issue #42 WP4: the node-end evolution trigger event.
+ *
+ * The event id is deterministic on (runId, nodeId, attempt) so an Inngest replay or a
+ * retried step cannot enqueue a second evolution request for the same attempt; a transport
+ * failure is swallowed so evidence collection never breaks the main run.
+ */
+describe('requestSkillEvolutionForAttempt', () => {
+  it('sends the evolution event with a deterministic idempotent id per attempt', async () => {
+    const sent: unknown[] = [];
+    const inngest = {
+      send: async (event: unknown) => {
+        sent.push(event);
+        return { ids: ['evt'] };
+      },
+    } as unknown as Dependencies['inngest'];
+
+    await requestSkillEvolutionForAttempt(inngest, {
+      runId: 'run-1',
+      nodeId: 's-draft',
+      attempt: 2,
+    });
+    await requestSkillEvolutionForAttempt(inngest, {
+      runId: 'run-1',
+      nodeId: 's-draft',
+      attempt: 2,
+    });
+
+    expect(sent).toEqual([
+      {
+        id: 'skill-evolve:run-1:s-draft:2',
+        name: SKILL_EVOLVE_REQUESTED_EVENT,
+        data: { runId: 'run-1', nodeId: 's-draft', attempt: 2 },
+      },
+      {
+        id: 'skill-evolve:run-1:s-draft:2',
+        name: SKILL_EVOLVE_REQUESTED_EVENT,
+        data: { runId: 'run-1', nodeId: 's-draft', attempt: 2 },
+      },
+    ]);
+  });
+
+  it('swallows send failures and reports false', async () => {
+    const inngest = {
+      send: async () => {
+        throw new Error('inngest down');
+      },
+    } as unknown as Dependencies['inngest'];
+    await expect(
+      requestSkillEvolutionForAttempt(inngest, {
+        runId: 'run-1',
+        nodeId: 's-draft',
+        attempt: 1,
+      }),
+    ).resolves.toBe(false);
   });
 });

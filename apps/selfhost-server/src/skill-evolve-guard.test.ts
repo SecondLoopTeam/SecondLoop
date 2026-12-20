@@ -1,0 +1,723 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  ArtifactNode,
+  BipartiteEdge,
+  GraphIR,
+  PortSpec,
+  SkillVariantPackage,
+  StepNode,
+} from '@secondloop/core';
+import type { SkillSelfTestRequest, SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
+import { createWorkbenchStore } from '@secondloop/db';
+import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { eq } from 'drizzle-orm';
+import { withDb } from '../../../packages/db/src/test-support.js';
+import type { Dependencies } from './deps.js';
+import {
+  SkillEvolutionGateError,
+  SENSITIVE_ARRAY_HARD_ELEMENTS,
+  applyOrStageSkillEvolution,
+  bindSkillEvolutionDeps,
+  evaluateSkillEvolutionGates,
+  listSkillEvolutionProposals,
+  loadSkillEvolutionProposal,
+  type SkillEvolutionCandidate,
+} from './skill-evolve-guard.js';
+import {
+  acceptSkillEvolutionProposal,
+  undoDraft,
+} from './workbench-routes.js';
+
+const PORT = (slot: string): PortSpec => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'markdown', cardinality: 'single' },
+});
+
+function previousPackage(): SkillVariantPackage {
+  return {
+    skillMarkdown: '# Writer\n\nWrite a short note.',
+    scripts: { 'old.js': "process.stdout.write('old');" },
+  };
+}
+
+function proposedPackage(overrides: Partial<SkillVariantPackage> = {}): SkillVariantPackage {
+  return {
+    skillMarkdown: '# Writer\n\nWrite a short note, reading any input from stdin.',
+    scripts: {
+      'collect.js': [
+        "const input = require('node:fs').readFileSync(0, 'utf8');",
+        "if (input.trim() === '') { process.stderr.write('missing input'); process.exit(1); }",
+        "process.stdout.write(input.trim());",
+      ].join('\n'),
+    },
+    ...overrides,
+  };
+}
+
+function stepNode(pkg: SkillVariantPackage, label = 'Write'): StepNode {
+  return {
+    id: 's-1',
+    nodeType: 'step',
+    label,
+    kind: 'skill',
+    executionTier: 'agentic',
+    skillRef: {
+      skillId: 'writer',
+      skillVersion: '1.0.0',
+      variant: {
+        baseSkillId: 'writer',
+        baseSkillVersion: '1.0.0',
+        variantId: 's-1-variant',
+        skillMarkdown: pkg.skillMarkdown,
+        scripts: { ...pkg.scripts },
+        inputs: [PORT('topic')],
+        outputs: [PORT('result')],
+      },
+    },
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+    config: {},
+    budget: { maxTokens: 2048 },
+  };
+}
+
+function graphWith(pkg: SkillVariantPackage, label = 'Write'): GraphIR {
+  const input: ArtifactNode = {
+    id: 'a-in',
+    nodeType: 'artifact',
+    label: 'Input',
+    dataType: { media: 'markdown', cardinality: 'single' },
+  };
+  const output: ArtifactNode = {
+    id: 'a-out',
+    nodeType: 'artifact',
+    label: 'Output',
+    dataType: { media: 'markdown', cardinality: 'single' },
+  };
+  const edges: BipartiteEdge[] = [
+    { id: 'e-in', source: 'a-in', target: 's-1', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+    { id: 'e-out', source: 's-1', target: 'a-out', direction: 'step_to_artifact', slot: 'result', kind: 'data' },
+  ];
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [input, stepNode(pkg, label), output],
+    edges,
+  };
+}
+
+function candidate(
+  overrides: Partial<SkillEvolutionCandidate> = {},
+): SkillEvolutionCandidate {
+  return {
+    graphId: 'g-1',
+    nodeId: 's-1',
+    workspaceId: 'ws-1',
+    previousVariant: previousPackage(),
+    proposedVariant: proposedPackage(),
+    summary: '因上次遇到空输入报错，补充了脚本与说明',
+    ...overrides,
+  };
+}
+
+function okRunner(calls: SkillSelfTestRequest[] = []): SkillSelfTestRunner {
+  return {
+    async run(request) {
+      calls.push(request);
+      return {
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 1,
+        stdout: '',
+        stderr: '',
+        checks: Object.keys(request.scripts).map((script) => ({
+          script,
+          phase: 'smoke' as const,
+          ok: true,
+          exitCode: 0,
+        })),
+      };
+    },
+  };
+}
+
+function failingRunner(script: string, message: string): SkillSelfTestRunner {
+  return {
+    async run() {
+      return {
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        durationMs: 1,
+        stdout: '',
+        stderr: '',
+        checks: [{ script, phase: 'smoke', ok: false, exitCode: 1, message }],
+      };
+    },
+  };
+}
+
+describe('evaluateSkillEvolutionGates: gate 1 syntax', () => {
+  it('rejects a JavaScript syntax error and short-circuits before the container', async () => {
+    let booted = false;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'bad.js': 'function broken( {' },
+        }),
+      }),
+      {
+        selfTestRunner: {
+          async run() {
+            booted = true;
+            throw new Error('gate 3 must not run after a gate 1 failure');
+          },
+        },
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(booted).toBe(false);
+    expect(result.failures).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ gate: 'syntax', script: 'bad.js' }),
+      ]),
+    );
+  });
+
+  it('rejects .sh scripts: only Node scripts are executable in the runtime (P2-1)', async () => {
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'run.sh': '#!/bin/bash\necho ok\n' },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result.ok).toBe(false);
+    expect(
+      result.failures.some(
+        (f) =>
+          f.gate === 'syntax' &&
+          f.script === 'run.sh' &&
+          f.message.includes('仅支持 Node 可执行脚本'),
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects an escaping script path', async () => {
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({ scripts: { '../escape.js': 'console.log(1);' } }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.failures[0]).toMatchObject({ gate: 'syntax', script: '../escape.js' });
+  });
+
+  it('accepts valid Node JS scripts and treats unknown extensions as data files', async () => {
+    const calls: SkillSelfTestRequest[] = [];
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'ok.js': "console.log('ok');",
+            'notes.py': 'not executed by the sandbox script tool',
+          },
+        }),
+      }),
+      { selfTestRunner: okRunner(calls) },
+    );
+    expect(result).toEqual({ ok: true, failures: [] });
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('evaluateSkillEvolutionGates: gate 2 sensitive / one-time data', () => {
+  it('rejects credential patterns in SKILL.md and scripts', async () => {
+    const mdSecret = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          skillMarkdown: "# Writer\napi_key = 'abcd1234'",
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(mdSecret.ok).toBe(false);
+    expect(mdSecret.failures.some((f) => f.gate === 'sensitive')).toBe(true);
+
+    const scriptSecret = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'collect.js': "const api_key = 'abcd1234';" },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(scriptSecret.ok).toBe(false);
+    expect(
+      scriptSecret.failures.some((f) => f.gate === 'sensitive' && f.script === 'collect.js'),
+    ).toBe(true);
+  });
+
+  it('rejects values seen in this run (knownOneTimeValues)', async () => {
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'collect.js': "const tmp = 'upload-tmp-998877'; process.stdout.write(tmp);",
+          },
+        }),
+      }),
+      {
+        knownOneTimeValues: ['upload-tmp-998877'],
+        selfTestRunner: okRunner(),
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(
+      result.failures.some(
+        (f) => f.gate === 'sensitive' && f.message.includes('一次性值'),
+      ),
+    ).toBe(true);
+  });
+
+  it('passes the Douyin benchmark: report.json, process.argv access and token: string docs (P1-2)', async () => {
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          skillMarkdown: [
+            '---',
+            'name: writer',
+            'description: Douyin notes',
+            '---',
+            '',
+            '# Writer',
+            '',
+            '输出 `report.json`，在文档中声明字段 `token: string`。',
+            '脚本通过 `process.argv[2]` 读取账号，不写死一次性值。',
+          ].join('\n'),
+          scripts: {
+            'collect.js': [
+              "const { writeFileSync } = require('node:fs');",
+              'const token = process.argv[2];',
+              'const endpoint = process.env.DOUYIN_ENDPOINT;',
+              'const account = input.account;',
+              'function normalize(input) { return { token, endpoint, account }; }',
+              'writeFileSync("output/report.json", JSON.stringify(normalize({ token })));',
+            ].join('\n'),
+          },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result).toEqual({ ok: true, failures: [] });
+  });
+
+  it('still rejects a real hardcoded one-time account or secret literal (P1-2)', async () => {
+    const account = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'collect.js': "const account = 'douyin-account-8848'; console.log(account);",
+          },
+        }),
+      }),
+      {
+        knownOneTimeValues: ['douyin-account-8848'],
+        selfTestRunner: okRunner(),
+      },
+    );
+    expect(account.ok).toBe(false);
+    expect(account.failures.some((f) => f.gate === 'sensitive')).toBe(true);
+
+    const secret = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'collect.js': "const token = 'tok-8f3a9c2e71b4'; console.log(token);",
+          },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(secret.ok).toBe(false);
+    expect(
+      secret.failures.some(
+        (f) => f.gate === 'sensitive' && f.script === 'collect.js',
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects a large inline array literal and an over-long string literal', async () => {
+    const elements = Array.from(
+      { length: SENSITIVE_ARRAY_HARD_ELEMENTS },
+      (_, index) => `'item-${String(index)}'`,
+    ).join(', ');
+    const arrayResult = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'collect.js': `const items = [${elements}]; process.stdout.write(String(items.length));` },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(arrayResult.ok).toBe(false);
+    expect(
+      arrayResult.failures.some(
+        (f) => f.gate === 'sensitive' && f.script === 'collect.js' && f.message.includes('内联数组'),
+      ),
+    ).toBe(true);
+
+    const longLiteral = 'x'.repeat(4200);
+    const longResult = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'collect.js': `const blob = "${longLiteral}"; console.log(blob.length);` },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(longResult.ok).toBe(false);
+    expect(
+      longResult.failures.some(
+        (f) => f.gate === 'sensitive' && f.message.includes('字符串字面量'),
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects a concrete fixed URL with a one-time query/id', async () => {
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'collect.js': "const url = 'https://api.shop.cn/orders?id=998877'; console.log(url);",
+          },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result.ok).toBe(false);
+    expect(
+      result.failures.some((f) => f.gate === 'sensitive' && f.message.includes('固定 URL')),
+    ).toBe(true);
+  });
+
+  it('escalates cumulative soft findings but lets a single moderate one pass', async () => {
+    const eight = Array.from({ length: 8 }, (_, index) => `'v${String(index)}'`).join(', ');
+    const single = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: { 'collect.js': `const small = [${eight}]; console.log(small.length);` },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(single.ok).toBe(true);
+
+    const double = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          scripts: {
+            'collect.js': [
+              `const first = [${eight}];`,
+              `const second = [${eight}];`,
+              'console.log(first.length + second.length);',
+            ].join('\n'),
+          },
+        }),
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(double.ok).toBe(false);
+    expect(
+      double.failures.some((f) => f.gate === 'sensitive' && f.message.includes('软阈值')),
+    ).toBe(true);
+  });
+});
+
+describe('evaluateSkillEvolutionGates: gate 3 offline self-test', () => {
+  it('marks a failing container check as a selftest failure with the script', async () => {
+    const result = await evaluateSkillEvolutionGates(candidate(), {
+      selfTestRunner: failingRunner('collect.js', '运行时崩溃（退出码 1）'),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      expect.objectContaining({
+        gate: 'selftest',
+        script: 'collect.js',
+        message: expect.stringContaining('运行时崩溃'),
+      }),
+    ]);
+  });
+
+  it('marks a container-level error with no checks as a selftest failure', async () => {
+    const result = await evaluateSkillEvolutionGates(candidate(), {
+      selfTestRunner: {
+        async run() {
+          return {
+            ok: false,
+            exitCode: 125,
+            timedOut: false,
+            durationMs: 1,
+            stdout: '',
+            stderr: '',
+            checks: [],
+            error: '自测容器启动失败',
+          };
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures).toEqual([
+      expect.objectContaining({ gate: 'selftest', message: '自测容器启动失败' }),
+    ]);
+  });
+});
+
+async function makeApplyHarness(db: Parameters<typeof createWorkbenchStore>[0]) {
+  const workbench = createWorkbenchStore(db);
+  const deps = {
+    config: { workspaceId: 'ws-1' },
+    workbench,
+    db,
+  } as unknown as Dependencies;
+  await workbench.save({
+    workspaceId: 'ws-1',
+    graphId: 'g-1',
+    graph: graphWith(previousPackage()),
+    blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    positions: {},
+    pushUndo: false,
+  });
+  return { deps, workbench };
+}
+
+describe('applyOrStageSkillEvolution', () => {
+  it('applies through mutateDraft with CAS + undo and records an applied proposal', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('applied');
+
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row).not.toBeNull();
+      expect(row?.status).toBe('applied');
+      expect(row?.baseRevision).toBe(1);
+      expect(row?.preChangeRevision).toBe(1);
+      expect(row?.previousVariant).toEqual(previousPackage());
+      expect(row?.proposedVariant).toEqual(proposedPackage());
+      expect(row?.summary).toContain('空输入');
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(proposedPackage().skillMarkdown);
+      expect(node.skillRef?.variant?.scripts).toEqual(proposedPackage().scripts);
+      expect(node.skillRef?.variant?.baseSkillId).toBe('writer');
+      expect(node.skillRef?.variant?.variantId).toBe('s-1-variant');
+      expect(node.skillRef?.variant?.inputs).toEqual([PORT('topic')]);
+
+      expect(await workbench.canUndo('ws-1', 'g-1')).toBe(true);
+      const undone = await undoDraft(deps, 2, 'g-1');
+      expect(undone.revision).toBe(3);
+      const restored = undone.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(restored.skillRef?.variant?.skillMarkdown).toBe(previousPackage().skillMarkdown);
+      expect(restored.skillRef?.variant?.scripts).toEqual(previousPackage().scripts);
+    });
+  });
+
+  it('stages pending without overwriting a manual edit that landed during the gates', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const runner: SkillSelfTestRunner = {
+        async run() {
+          // Simulate the operator editing the draft while the container self-test runs.
+          const saved = await workbench.save({
+            workspaceId: 'ws-1',
+            graphId: 'g-1',
+            graph: graphWith(previousPackage(), 'Manual Edit'),
+            blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+            positions: {},
+            baseRevision: 1,
+            pushUndo: true,
+            undoLabel: 'manual edit',
+          });
+          expect(saved.ok).toBe(true);
+          return {
+            ok: true,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 1,
+            stdout: '',
+            stderr: '',
+            checks: [{ script: 'collect.js', phase: 'smoke', ok: true, exitCode: 0 }],
+          };
+        },
+      };
+
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: runner,
+      });
+      expect(result.status).toBe('pending');
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.label).toBe('Manual Edit');
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(previousPackage().skillMarkdown);
+
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('pending');
+      expect(row?.baseRevision).toBe(2);
+      expect(row?.preChangeRevision).toBe(2);
+    });
+  });
+
+  it('stages pending at expectedBaseRevision when the draft moved before apply, never overwriting the edit', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      // The caller read previousVariant at revision 1; the operator then hand-edits the node.
+      const manualPackage: SkillVariantPackage = {
+        skillMarkdown: '# Writer\n\nHand-edited by the operator.',
+        scripts: { 'manual.js': "process.stdout.write('manual');" },
+      };
+      const saved = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWith(manualPackage, 'Manual Edit'),
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        positions: {},
+        baseRevision: 1,
+        pushUndo: true,
+        undoLabel: 'manual edit',
+      });
+      expect(saved.ok).toBe(true);
+
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        expectedBaseRevision: 1,
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('pending');
+
+      // The operator's edit survived untouched.
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.label).toBe('Manual Edit');
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(manualPackage.skillMarkdown);
+      expect(node.skillRef?.variant?.scripts).toEqual(manualPackage.scripts);
+
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('pending');
+      // baseRevision stays the revision the candidate was computed against; preChangeRevision
+      // is the revision the draft had reached.
+      expect(row?.baseRevision).toBe(1);
+      expect(row?.preChangeRevision).toBe(2);
+      expect(row?.previousVariant).toEqual(previousPackage());
+      expect(row?.proposedVariant).toEqual(proposedPackage());
+
+      // Accepting the pending suggestion is an explicit adoption against the current draft
+      // revision: it applies proposedPackage to the node (preserving the operator's label)
+      // and records the proposal applied.
+      const accepted = await acceptSkillEvolutionProposal(deps, result.proposalId, {
+        baseRevision: 2,
+      });
+      expect(accepted.revision).toBe(3);
+      expect(accepted.proposal.status).toBe('applied');
+      expect(accepted.proposal.previousVariant).toEqual(manualPackage);
+      expect(accepted.proposal.preChangeRevision).toBe(2);
+      expect(accepted.node.applied).toMatchObject({
+        proposalId: result.proposalId,
+        previousVariant: manualPackage,
+      });
+      const acceptedNode = accepted.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(acceptedNode.label).toBe('Manual Edit');
+      expect(acceptedNode.skillRef?.variant?.skillMarkdown).toBe(proposedPackage().skillMarkdown);
+      expect(acceptedNode.skillRef?.variant?.scripts).toEqual(proposedPackage().scripts);
+      const afterAccept = await workbench.load('ws-1', 'g-1');
+      expect(afterAccept?.revision).toBe(3);
+      const nodeAfterAccept = afterAccept?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(nodeAfterAccept.skillRef?.variant?.skillMarkdown).toBe(proposedPackage().skillMarkdown);
+    });
+  });
+
+  it('applies at expectedBaseRevision when the draft has not moved, and undo restores it', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        expectedBaseRevision: 1,
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('applied');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('applied');
+      expect(row?.baseRevision).toBe(1);
+      expect(row?.preChangeRevision).toBe(1);
+
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(proposedPackage().skillMarkdown);
+
+      const undone = await undoDraft(deps, 2, 'g-1');
+      expect(undone.revision).toBe(3);
+      const restored = undone.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(restored.skillRef?.variant?.skillMarkdown).toBe(previousPackage().skillMarkdown);
+      expect(restored.skillRef?.variant?.scripts).toEqual(previousPackage().scripts);
+    });
+  });
+
+  it('throws SkillEvolutionGateError on a failed gate and leaves the draft/database untouched', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      let booted = false;
+      const bad = candidate({
+        proposedVariant: proposedPackage({ scripts: { 'bad.js': 'function (' } }),
+      });
+      await expect(
+        applyOrStageSkillEvolution(bad, {
+          deps,
+          selfTestRunner: {
+            async run() {
+              booted = true;
+              throw new Error('should not boot');
+            },
+          },
+        }),
+      ).rejects.toBeInstanceOf(SkillEvolutionGateError);
+      expect(booted).toBe(false);
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      const rows = await db
+        .select()
+        .from(skillEvolutionProposals)
+        .where(eq(skillEvolutionProposals.graphId, 'g-1'));
+      expect(rows).toHaveLength(0);
+    });
+  });
+
+  it('also works through the locked two-argument signature once deps are bound', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      bindSkillEvolutionDeps(deps);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('applied');
+      const rows = await listSkillEvolutionProposals(deps, 'ws-1', 'g-1', 's-1');
+      expect(rows).toHaveLength(1);
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(2);
+    });
+  });
+});

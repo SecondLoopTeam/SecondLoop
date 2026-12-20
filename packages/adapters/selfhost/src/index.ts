@@ -46,6 +46,16 @@ export {
 } from './sandbox.js';
 
 export {
+  createSelfhostSkillSelfTest,
+  isSafeSelfTestScriptPath,
+  type SkillSelfTestCheck,
+  type SkillSelfTestRequest,
+  type SkillSelfTestResult,
+  type SkillSelfTestRunner,
+  type SelfhostSkillSelfTestOptions,
+} from './skill-selftest.js';
+
+export {
   createDockerEngine,
   demuxDockerStream,
   DockerApiError,

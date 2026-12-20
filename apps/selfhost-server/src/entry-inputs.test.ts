@@ -23,7 +23,7 @@ function graph(): GraphIR {
         label: 'Note',
         kind: 'skill',
         executionTier: 'agentic',
-        skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.0.0' },
+        skillRef: { skillId: 'note-writer', skillVersion: '1.0.0' },
         inputs: [{ slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
         outputs: [{ slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } }],
         config: {},

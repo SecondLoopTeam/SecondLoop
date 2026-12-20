@@ -161,6 +161,17 @@ export interface SkillVariantOverride {
   variantId: string;
   /** The derived SKILL.md body. Part of the hash, not a display detail. */
   skillMarkdown: string;
+  /**
+   * The variant's companion `scripts/` files, keyed by file name (Issue #42).
+   *
+   * This map is the **authoritative whole set** for the variant — scripts are never overlaid
+   * on the public skill's base directory and never expressed as a delta — so removing a key
+   * deletes the script. Optional because a pre-Issue-#42 draft carries no scripts; when it is
+   * absent or empty the step's source identity is byte-identical to the old fingerprint.
+   * Non-empty scripts also auto-grant `run_skill_script` at run time (see
+   * `SKILL_EVOLVE_TOOL_NAME` in `contracts/skill-evolution.ts`).
+   */
+  scripts?: Record<string, string>;
   inputs: PortSpec[];
   outputs: PortSpec[];
 }

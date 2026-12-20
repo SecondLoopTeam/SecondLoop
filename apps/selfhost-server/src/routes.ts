@@ -34,6 +34,7 @@ import type {
   RelayStepRequest,
   RelayStepResponse,
   RunNodeState,
+  SkillProcessSummary,
   UsageReport,
   RunNodeView,
   RunView,
@@ -69,6 +70,7 @@ import {
   artifactPreview,
   loadDraft,
   mutateDraft,
+  registerSkillEvolutionRoutes,
   undoDraft,
   validateBlackboardForStore,
 } from './workbench-routes.js';
@@ -1559,6 +1561,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         durationMs?: number;
       };
       error?: string;
+      processSummary?: SkillProcessSummary;
     };
 
     // The secret is derived here, from the same inputs the dispatcher derived it from,
@@ -1598,6 +1601,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
             },
           }),
       ...(body.error === undefined ? {} : { error: body.error }),
+      ...(body.processSummary === undefined ? {} : { processSummary: body.processSummary }),
     });
 
     // The step is over, so its browser container has no more work: release it here rather
@@ -1626,6 +1630,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);
   registerAgentChat(api, deps);
+  registerSkillEvolutionRoutes(api, deps);
 
   return api;
 }

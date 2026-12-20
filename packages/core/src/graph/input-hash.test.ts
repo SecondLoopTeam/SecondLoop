@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { GraphIR, StepNode } from '../contracts/graph.js';
+import type { GraphIR, PortSpec, StepNode } from '../contracts/graph.js';
+import { canonicalJson, sha256Hex } from '../crypto/index.js';
 import { normalizeBlackboard } from './blackboard.js';
 import {
   computeBlackboardContentHash,
   computeReferencedBlackboardHash,
+  stepSourceIdentity,
 } from './input-hash.js';
 import { planExecution } from './plan.js';
 
@@ -155,5 +157,99 @@ describe('planExecution uses the referenced blackboard hash', () => {
   it('only the step that references the sensitive key re-hashes on a version bump', () => {
     expect(hashOf(base, 's-ref')).not.toBe(hashOf(bumped, 's-ref'));
     expect(hashOf(base, 's-plain')).toBe(hashOf(bumped, 's-plain'));
+  });
+});
+
+describe('stepSourceIdentity with variant scripts (Issue #42)', () => {
+  function variantStep(scripts?: Record<string, string>): StepNode {
+    const inputs: PortSpec[] = [];
+    const outputs: PortSpec[] = [];
+    return {
+      id: 's-draft',
+      nodeType: 'step',
+      label: 'Draft',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: {
+        skillId: 'draft-writer',
+        skillVersion: '1.0.0',
+        variant: {
+          baseSkillId: 'draft-writer',
+          baseSkillVersion: '1.0.0',
+          variantId: 's-draft-variant',
+          skillMarkdown: '# Draft v1',
+          ...(scripts === undefined ? {} : { scripts }),
+          inputs,
+          outputs,
+        },
+      },
+      inputs,
+      outputs,
+      config: {},
+    };
+  }
+
+  it('keeps the legacy fingerprint byte-identical when scripts are absent or empty', () => {
+    const legacy = `variant:draft-writer@1.0.0:${sha256Hex(
+      canonicalJson({ body: '# Draft v1', inputs: [], outputs: [] }),
+    )}`;
+    expect(stepSourceIdentity(variantStep())).toBe(legacy);
+    expect(stepSourceIdentity(variantStep({}))).toBe(legacy);
+  });
+
+  it('folds a non-empty scripts map into the fingerprint, content- and key-order-sensitively', () => {
+    const none = stepSourceIdentity(variantStep());
+    const one = stepSourceIdentity(variantStep({ 'collect.py': 'print(1)' }));
+    const changed = stepSourceIdentity(variantStep({ 'collect.py': 'print(2)' }));
+    const reordered = stepSourceIdentity(
+      variantStep({ 'collect.py': 'print(1)', 'helper.py': 'x = 1' }),
+    );
+    const reorderedAgain = stepSourceIdentity(
+      variantStep({ 'helper.py': 'x = 1', 'collect.py': 'print(1)' }),
+    );
+    expect(one).not.toBe(none);
+    expect(changed).not.toBe(one);
+    expect(reordered).toBe(reorderedAgain);
+  });
+
+  it('scans variant script bodies for {{param}} references in the plan blackboard hash', () => {
+    const artifact: GraphIR['nodes'][number] = {
+      id: 'a-in',
+      nodeType: 'artifact',
+      label: 'in',
+      dataType: { media: 'text', cardinality: 'single' },
+    };
+    const step = variantStep({ 'run.sh': 'curl -H "{{param:pin}}" https://example.test' });
+    step.inputs = [
+      { slot: 'in', label: 'in', required: true, dataType: { media: 'text', cardinality: 'single' } },
+    ];
+    const graph: GraphIR = {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 2,
+      nodes: [artifact, step],
+      edges: [
+        { id: 'e1', source: 'a-in', target: 's-draft', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      ],
+    };
+    const base = normalizeBlackboard({
+      version: 1,
+      entries: {},
+      params: [{ key: 'pin', secret: true }],
+      secretRefs: { pin: { vaultId: 'v', version: 1, filled: true } },
+      assets: [],
+    });
+    const bumped = { ...base, secretRefs: { pin: { vaultId: 'v', version: 2, filled: true } } };
+    const hashOf = (snapshot: typeof base): string | undefined =>
+      planExecution({
+        graph,
+        blackboardContentHash: 'ignored-when-snapshot-present',
+        blackboard: snapshot,
+        artifactsByNode: new Map(),
+      }).waves
+        .flatMap((wave) => wave.steps)
+        .find((planned) => planned.node.id === 's-draft')?.inputHash;
+
+    expect(hashOf(base)).not.toBe(hashOf(bumped));
   });
 });

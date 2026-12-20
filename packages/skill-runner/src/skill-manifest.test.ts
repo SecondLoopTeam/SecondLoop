@@ -90,7 +90,7 @@ describe('parseSkillManifest', () => {
     const parsed = parseSkillManifest(
       manifest(
         [
-          'name: xhs-note-writer',
+          'name: storyboard-writer',
           'description: Writes a note',
           'executionTier: fast',
           'inputs:',
@@ -538,92 +538,11 @@ describe('renderSystemMessage', () => {
 describe('the checked-in skill packages', () => {
   const skillsRoot = fileURLToPath(new URL('../../../skills/', import.meta.url));
 
-  it('parses xhs-note-writer as a fast tier step that answers with a note object', async () => {
-    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'xhs-note-writer'));
-
-    expect(frontmatter.executionTier).toBe('fast');
-    expect(frontmatter.inputs).toEqual([]);
-    expect(frontmatter.outputs).toEqual([
-      {
-        slot: 'note',
-        label: 'Note',
-        required: true,
-        dataType: {
-          media: 'json',
-          cardinality: 'single',
-          semanticTag: 'xhs-note',
-          requiredFields: {
-            title: 'string',
-            body: 'string',
-            hashtags: 'array',
-            coverPrompt: 'string',
-          },
-        },
-      },
-    ]);
-    expect(frontmatter.configSchema).toContainEqual(
-      expect.objectContaining({ key: 'tone', type: 'string', default: 'friendly' }),
-    );
-  });
-
-  it('parses xhs-cover-maker as a 3:4 cover renderer fed by a note', async () => {
-    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'xhs-cover-maker'));
-
-    expect(frontmatter.executionTier).toBe('agentic');
-    expect(frontmatter.inputs).toEqual([
-      {
-        slot: 'note',
-        label: 'Note',
-        required: true,
-        dataType: {
-          media: 'json',
-          cardinality: 'single',
-          semanticTag: 'xhs-note',
-          requiredFields: { coverPrompt: 'string' },
-        },
-      },
-    ]);
-    expect(frontmatter.outputs).toEqual([
-      {
-        slot: 'cover',
-        label: 'Cover',
-        required: true,
-        dataType: {
-          media: 'image',
-          cardinality: 'single',
-          mediaConstraints: { aspectRatio: '3:4' },
-        },
-      },
-    ]);
-  });
-
-  it('parses image-card-maker as markdown in, image out', async () => {
-    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'image-card-maker'));
-
-    expect(frontmatter.executionTier).toBe('agentic');
-    expect(frontmatter.inputs).toEqual([
-      {
-        slot: 'source',
-        label: 'Source',
-        required: true,
-        dataType: { media: 'markdown', cardinality: 'single' },
-      },
-    ]);
-    expect(frontmatter.outputs).toEqual([
-      {
-        slot: 'card',
-        label: 'Card',
-        required: true,
-        dataType: { media: 'image', cardinality: 'single' },
-      },
-    ]);
-  });
-
   // Issue #30 §1.3-L3 contract: the browser skills may be slimmed down at any time, but
   // every browser_*/request_* name they mention (in prose or `allowedTools`) must still be
   // one of the 18 statically defined browser tools. This holds both before and after the
   // SKILL.md slimming: it forbids stale/invented names, it does not require every name.
-  for (const skillId of ['browser-agent', 'web-researcher'] as const) {
+  for (const skillId of ['browser-agent'] as const) {
     it(`${skillId} only mentions browser_*/request_* names from the 18-tool contract`, async () => {
       const manifest = await loadSkillManifest(join(skillsRoot, skillId));
       const browserTools = new Set(BROWSER_TOOL_NAMES);
@@ -649,25 +568,30 @@ describe('the checked-in skill packages', () => {
     });
   }
 
-  it('parses text-brief-writer as markdown in, markdown out', async () => {
-    const { frontmatter } = await loadSkillManifest(join(skillsRoot, 'text-brief-writer'));
+  // Issue #42 replaced the built-in content skills with a trimmed `skill-creator`. The
+  // palette lists a directory only when `loadSkillManifest` accepts it, so this test is
+  // also the proof that the new package is visible at all: a block scalar or an unknown
+  // frontmatter key here would silently drop it.
+  it('parses skill-creator as an agentic package-authoring skill', async () => {
+    const { frontmatter, body } = await loadSkillManifest(join(skillsRoot, 'skill-creator'));
 
+    expect(frontmatter.name).toBe('skill-creator');
     expect(frontmatter.executionTier).toBe('agentic');
-    expect(frontmatter.inputs).toEqual([
-      {
-        slot: 'upstream',
-        label: 'Upstream',
-        required: true,
-        dataType: { media: 'markdown', cardinality: 'single' },
-      },
-    ]);
+    expect(frontmatter.allowedTools).toEqual(
+      expect.arrayContaining(['read_file', 'write_file', 'run_skill_script']),
+    );
     expect(frontmatter.outputs).toEqual([
       {
-        slot: 'document',
-        label: 'Document',
+        slot: 'skill',
+        label: 'Skill package',
         required: true,
-        dataType: { media: 'markdown', cardinality: 'single' },
+        dataType: { media: 'bundle', cardinality: 'single', semanticTag: 'skill-package' },
       },
     ]);
+    expect(frontmatter.configSchema).toContainEqual(
+      expect.objectContaining({ key: 'objective', type: 'string', required: false }),
+    );
+    expect(body).toContain('scripts/');
+    expect(body).toContain('Apache-2.0');
   });
 });

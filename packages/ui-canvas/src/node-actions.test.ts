@@ -15,7 +15,7 @@ function step(overrides: Partial<StepNode> = {}): StepNode {
     label: '写文案',
     kind: 'skill',
     executionTier: 'agentic',
-    skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.2.0' },
+    skillRef: { skillId: 'note-writer', skillVersion: '1.2.0' },
     inputs: [{ slot: 'upstream', label: '上游', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
     outputs: [{ slot: 'card', label: '成图', required: true, dataType: { media: 'image', cardinality: 'single' } }],
     config: { tone: 'warm' },
@@ -66,7 +66,7 @@ describe('buildCopyMutations', () => {
       label: '写文案 副本',
       kind: 'skill',
       executionTier: 'agentic',
-      skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.2.0' },
+      skillRef: { skillId: 'note-writer', skillVersion: '1.2.0' },
       config: { tone: 'warm' },
       budget: { maxTokens: 8192 },
     });

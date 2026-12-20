@@ -219,8 +219,10 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
         AttachStdout: true,
         AttachStderr: true,
         HostConfig: {
-          // Every mount uses the same absolute path on both sides, so the control plane
-          // and the container never disagree about where a job's files live.
+          // The main workdir mount uses the same absolute path on both sides, so the control
+          // plane and the container never disagree about where a job's files live. The
+          // `/workspace/{input,output,skill}` alias mounts deliberately map a real workdir
+          // subdir onto the canonical in-image path so scripts and the file tools agree.
           Binds: spec.mounts.map(
             (mount) => `${mount.source}:${mount.target}:${mount.readOnly === true ? 'ro' : 'rw'}`,
           ),

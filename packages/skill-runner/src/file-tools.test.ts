@@ -50,6 +50,27 @@ describe('createFileTools', () => {
     expect(await readFile(join(workspace, 'output', 'manifest.json'), 'utf8')).toBe('{"files":[]}');
   });
 
+  it('falls back to the output directory when a relative read is missing at the root', async () => {
+    const { write, read } = tools();
+    await call(write, { path: 'report.json', content: '{"videos":[]}' });
+    // `report.json` names the file just written under output/; a root-relative read would
+    // otherwise miss it and force the model into an extra round trip.
+    const result = await call(read, { path: 'report.json' });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toBe('{"videos":[]}');
+  });
+
+  it('reports a friendly not-found message when a bare name misses both roots (REVIEW3 P2-2)', async () => {
+    const { read } = tools();
+    const result = await call(read, { path: 'missing-report.json' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('未找到文件');
+    expect(result.content[0]?.text).toContain('output/');
+    // The internal fallback path and raw OS error must not leak as "the" missing path.
+    expect(result.content[0]?.text).not.toContain('ENOENT');
+    expect(result.content[0]?.text).not.toContain(join(workspace, 'output'));
+  });
+
   it('refuses a read outside the workspace', async () => {
     const { read } = tools();
     const result = await call(read, { path: '../../etc/passwd' });

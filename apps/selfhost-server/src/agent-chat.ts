@@ -29,6 +29,7 @@ import {
   validateSetBlackboardShape,
 } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
+import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
 
 /**
@@ -673,7 +674,7 @@ export function buildSystemPrompt(
     '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
     '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
     '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
-    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务优先选用 `browser-agent` 技能，兼容使用 `web-researcher`。',
+    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务统一选用 `browser-agent` 技能。',
     '- 不要为浏览器步骤的 objective 写入「不登录」「无需登录」「禁止登录」等禁止登录的强禁令，除非操作者明确要求禁止登录：运行时遇到登录墙会主动请求人工登录并继续，写入此禁令只会让步骤在登录墙前卡死。',
     '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',
     '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
@@ -688,6 +689,8 @@ export function buildSystemPrompt(
     ...OBJECTIVE_FIDELITY_RULES,
     '',
     SKILL_AUTHORING_RULES,
+    '',
+    SKILL_CREATOR_METHODOLOGY,
   ].join('\n');
 }
 

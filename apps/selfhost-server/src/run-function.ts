@@ -14,6 +14,7 @@ import {
 } from '@secondloop/adapters-selfhost';
 import {
   GraphInterpreter,
+  SKILL_EVOLVE_REQUESTED_EVENT,
   onceOnlyEventKey,
   pickArtifactRow,
   type ApprovalRequester,
@@ -36,6 +37,10 @@ import { loadApprovalDecision } from './approvals.js';
 import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 import type { RecordedSandboxResult } from './sandbox-results.js';
+import {
+  recordSkillRunInsightsAtNodeEnd,
+  skillEvolveEventId,
+} from './skill-run-insights.js';
 
 /**
  * Scrub an artifact's `summary` (its only free-text field) against the run's known secrets,
@@ -204,7 +209,7 @@ export function createRunFunction(deps: Dependencies) {
         repository: deps.repository,
       });
 
-      const executeNode = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
+      const executeNodeCore = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
         const path = stepPath(context.planned.node);
 
         if (path === 'builtin_transform') {
@@ -341,6 +346,73 @@ export function createRunFunction(deps: Dependencies) {
         };
       };
 
+      /**
+       * Issue #42 WP4: at every Skill node's end (success, failure, timeout, abort or after a
+       * stall/takeover was resumed), aggregate its desensitised process evidence, persist
+       * `skill_run_insights`, and — only when `shouldEvolve` selects the attempt — request
+       * evolution. Runs in its own memoized step and swallows all errors so evidence can
+       * never fail the main run or its downstream.
+       */
+      const recordSkillInsights = async (
+        context: NodeExecutionContext,
+        outcome: NodeOutcome,
+      ): Promise<void> => {
+        const stepNode = context.planned.node;
+        if (
+          stepNode.nodeType !== 'step' ||
+          stepNode.kind !== 'skill' ||
+          stepNode.skillRef === undefined
+        ) {
+          return;
+        }
+        const skillRef = stepNode.skillRef;
+        try {
+          await step.run(`insights:${stepNode.id}:${context.attempt}`, async () => {
+            try {
+              const insights = await recordSkillRunInsightsAtNodeEnd(deps.db, {
+                runId: context.runId,
+                workspaceId: row.workspaceId,
+                nodeId: stepNode.id,
+                attempt: context.attempt,
+                skillId: skillRef.skillId,
+                skillVersion: skillRef.skillVersion,
+                variantId: skillRef.variant?.variantId ?? null,
+                existingScriptCount: Object.keys(skillRef.variant?.scripts ?? {}).length,
+                nodeOutcome: outcome,
+              });
+              if (insights !== null && insights.triggerReason !== null) {
+                await requestSkillEvolutionForAttempt(deps.inngest, {
+                  runId: context.runId,
+                  nodeId: stepNode.id,
+                  attempt: context.attempt,
+                });
+              }
+              return insights === null ? null : insights.triggerReason;
+            } catch (error) {
+              console.error(
+                `[skill-evolve] node insights failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              );
+              return null;
+            }
+          });
+        } catch (error) {
+          // Even a step-memoization failure must not break the run itself.
+          console.error(
+            `[skill-evolve] insights step failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      };
+
+      const executeNode = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
+        const outcome = await executeNodeCore(context);
+        await recordSkillInsights(context, outcome);
+        return outcome;
+      };
+
       const requestApproval: ApprovalRequester = async (request) =>
         awaitApproval(
           {
@@ -440,6 +512,34 @@ export function createRunFunction(deps: Dependencies) {
       }
     },
   );
+}
+
+/**
+ * Ask the evolution engine to inspect one finished attempt (Issue #42 WP4).
+ *
+ * The event id is deterministic on `(runId, nodeId, attempt)`, so an Inngest replay or a
+ * retried step cannot enqueue a second evolution request for the same attempt. Sending is
+ * best effort: a transport failure is logged and must never fail the run or its downstream.
+ */
+export async function requestSkillEvolutionForAttempt(
+  inngest: Dependencies['inngest'],
+  params: { runId: string; nodeId: string; attempt: number },
+): Promise<boolean> {
+  try {
+    await inngest.send({
+      id: skillEvolveEventId(params.runId, params.nodeId, params.attempt),
+      name: SKILL_EVOLVE_REQUESTED_EVENT,
+      data: { runId: params.runId, nodeId: params.nodeId, attempt: params.attempt },
+    });
+    return true;
+  } catch (error) {
+    console.error(
+      `[skill-evolve] failed to request evolution for ${params.runId}/${params.nodeId}#${params.attempt}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return false;
+  }
 }
 
 /**

@@ -22,6 +22,7 @@ import { registerRunSecret } from '@secondloop/adapters-selfhost';
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
+  SKILL_EVOLVE_TOOL_NAME,
   buildSharedContextForAgent,
   collectInterpolationReferences,
   interpolate,
@@ -34,6 +35,7 @@ import {
 } from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { ensureRunSkillScriptAllowed } from './skill-allowed-tools.js';
 
 /**
  * The three execution paths a step can take.
@@ -605,6 +607,20 @@ type DispatchSkillJobParamsWithSecrets = Parameters<
   Dependencies['sandbox']['dispatchSkillJob']
 >[0] & { secretParams?: Record<string, string> };
 
+/** Whether a draft-private variant carries any companion script (Issue #42). */
+function variantHasScripts(
+  variant: NonNullable<StepNode['skillRef']>['variant'] | undefined,
+): boolean {
+  return variant?.scripts !== undefined && Object.keys(variant.scripts).length > 0;
+}
+
+/** The variant SKILL.md to dispatch, with `run_skill_script` auto-granted when scripts exist. */
+function effectiveVariantSkillMarkdown(
+  variant: NonNullable<NonNullable<StepNode['skillRef']>['variant']>,
+): string {
+  return ensureRunSkillScriptAllowed(variant.skillMarkdown, variantHasScripts(variant));
+}
+
 /**
  * Resolve the sensitive parameters an agentic step **explicitly references** into a plaintext
  * map for the controlled delivery channel (env / `input/secrets/`). Only referenced secret
@@ -705,7 +721,12 @@ export async function startSandboxStep(
     // A draft variant lives under its base skill's id on disk (`plan.ts` resolves the same
     // way), so references/ must be looked up via baseSkillId when it differs.
     skillUri: `skill://${step.skillRef?.variant?.baseSkillId ?? step.skillRef?.skillId ?? step.id}`,
-    ...(variant === undefined ? {} : { skillMarkdown: variant.skillMarkdown }),
+    ...(variant === undefined
+      ? {}
+      : {
+          skillMarkdown: effectiveVariantSkillMarkdown(variant),
+          ...(variantHasScripts(variant) ? { scripts: variant.scripts } : {}),
+        }),
     // Keyed by the *input slot*: the workspace contract reads
     // `/workspace/input/upstream/<slot>/`, and keying by artifact id made every prefetch
     // land in a directory the Skill was told to read from but nothing wrote to.
@@ -843,6 +864,9 @@ async function maybeIssueBrowserMcp(
     const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId)).catch(() => null);
     if (manifest === null) return undefined;
     allowedTools = manifest.frontmatter.allowedTools;
+  }
+  if (variantHasScripts(variant) && !allowedTools.includes(SKILL_EVOLVE_TOOL_NAME)) {
+    allowedTools = [...allowedTools, SKILL_EVOLVE_TOOL_NAME];
   }
   if (!skillDeclaresBrowserTools(allowedTools)) return undefined;
 

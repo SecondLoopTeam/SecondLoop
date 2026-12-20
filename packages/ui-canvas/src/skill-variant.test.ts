@@ -18,7 +18,7 @@ function step(overrides: Partial<StepNode> = {}): StepNode {
     label: 'writer',
     kind: 'skill',
     executionTier: 'agentic',
-    skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.0.0' },
+    skillRef: { skillId: 'note-writer', skillVersion: '1.0.0' },
     inputs: [
       {
         slot: 'upstream',
@@ -50,10 +50,10 @@ describe('stepSource', () => {
       stepSource(
         step({
           skillRef: {
-            skillId: 'xhs-note-writer',
+            skillId: 'note-writer',
             skillVersion: '1.0.0',
             variant: {
-              baseSkillId: 'xhs-note-writer',
+              baseSkillId: 'note-writer',
               baseSkillVersion: '1.0.0',
               variantId: 'writer-variant',
               skillMarkdown: '# derived',
@@ -124,10 +124,10 @@ describe('planStepEdit', () => {
     const plan = planStepEdit({
       node: step({
         skillRef: {
-          skillId: 'xhs-note-writer',
+          skillId: 'note-writer',
           skillVersion: '1.0.0',
           variant: {
-            baseSkillId: 'xhs-note-writer',
+            baseSkillId: 'note-writer',
             baseSkillVersion: '1.0.0',
             variantId: 'writer-variant',
             skillMarkdown: body,

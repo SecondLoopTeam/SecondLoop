@@ -1,7 +1,18 @@
+import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
-import type { ArtifactEnvelope, CanvasStreamEvent, GraphIR, UsageReport } from '@secondloop/core';
-import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
+import type {
+  ArtifactEnvelope,
+  CanvasStreamEvent,
+  GraphIR,
+  SkillProcessSummary,
+  UsageReport,
+} from '@secondloop/core';
+import {
+  SANDBOX_SIGNATURE_HEADER,
+  clearRunSecrets,
+  registerRunSecret,
+} from '@secondloop/adapters-selfhost';
 import { approvals, artifacts as artifactsTable, nodeExecutions, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
@@ -3353,5 +3364,71 @@ describe('GET trace read-side scrubbing (Issue #33 WP5)', () => {
     } finally {
       clearRunSecrets(runId);
     }
+  });
+});
+
+/**
+ * Issue #42: the signed sandbox callback must forward the container's `processSummary` into
+ * `sendSandboxResult`, which writes `sandbox_results.process_summary` (WP2 -> WP4 seam).
+ */
+describe('POST /internal/sandbox-callback processSummary (Issue #42)', () => {
+  it('forwards processSummary to the durable runner', async () => {
+    const sendSandboxResult = vi.fn(async (_body: Record<string, unknown>) => {});
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      durableRunner: {
+        runner: { sendHumanSignal: async () => {}, sendSandboxResult },
+      },
+      sandbox: { abortJob: async () => {}, killJob: async () => {} },
+      repository: { getActiveJobId: async () => null },
+      browserGateway: undefined,
+    } as unknown as Dependencies;
+    const app = createApiRoutes(deps);
+    const processSummary: SkillProcessSummary = {
+      version: 1,
+      steps: [{ kind: 'script', name: 'collect.py', ok: true }],
+      retries: 2,
+    };
+    const payload = {
+      runId: 'run-summary',
+      nodeId: 'node-summary',
+      attempt: 1,
+      idempotencyKey: 'sandbox-result:job-summary',
+      status: 'succeeded',
+      artifacts: [],
+      logs: '{"ok":true}',
+      processSummary,
+    };
+    const raw = JSON.stringify(payload);
+    const signature = `sha256=${createHmac('sha256', 'secret:run-summary:node-summary:1')
+      .update(raw)
+      .digest('hex')}`;
+
+    const response = await app.request(
+      new Request('http://127.0.0.1/internal/sandbox-callback', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [SANDBOX_SIGNATURE_HEADER]: signature,
+        },
+        body: raw,
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(sendSandboxResult).toHaveBeenCalledTimes(1);
+    const forwarded = sendSandboxResult.mock.calls[0]![0] as unknown as {
+      idempotencyKey: string;
+      processSummary?: SkillProcessSummary;
+    };
+    expect(forwarded.idempotencyKey).toBe('sandbox-result:job-summary');
+    expect(forwarded.processSummary).toEqual(processSummary);
   });
 });

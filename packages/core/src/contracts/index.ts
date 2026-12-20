@@ -49,6 +49,7 @@ export type {
   NodeTypeDiagnostic,
   TypeDiagnostic,
   TypeMatchState,
+  VariantPackageChange,
 } from './mutation.js';
 
 export type {
@@ -111,6 +112,43 @@ export type {
   StallReport,
   StallDecision,
 } from './step-control.js';
+
+export type {
+  AcceptSkillEvolutionProposalRequest,
+  AcceptSkillEvolutionProposalResponse,
+  GetSkillEvolutionStateRequest,
+  GetSkillEvolutionStateResponse,
+  RejectSkillEvolutionProposalResponse,
+  RestoreSkillEvolutionRequest,
+  RestoreSkillEvolutionResponse,
+  SkillEvolutionAppliedState,
+  SkillEvolutionNodeState,
+  SkillEvolutionProposal,
+  SkillEvolutionProposalStatus,
+  SkillEvolutionProposalView,
+  SkillPackageDiff,
+  SkillProcessStepKind,
+  SkillProcessSummary,
+  SkillProcessSummaryStep,
+  SkillRunInsights,
+  SkillRunOutcome,
+  SkillRunSignals,
+  SkillVariantPackage,
+  SkillVariantSnapshot,
+} from './skill-evolution.js';
+export {
+  SKILL_EVOLUTION_ROUTES,
+  SKILL_EVOLVE_MAX_AUTO_FIXES,
+  SKILL_EVOLVE_REQUESTED_EVENT,
+  SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
+  SKILL_EVOLVE_TOOL_NAME,
+  SKILL_SCRIPT_MAX_BYTES,
+  SKILL_SCRIPT_STDERR_MAX_BYTES,
+  SKILL_SCRIPT_STDOUT_MAX_BYTES,
+  SKILL_SCRIPT_TIMEOUT_MS,
+  SKILL_VARIANT_MAX_BYTES,
+  diffSkillVariants,
+} from './skill-evolution.js';
 
 export {
   normalizeOrigin,

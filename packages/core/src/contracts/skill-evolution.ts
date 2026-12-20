@@ -1,0 +1,410 @@
+/**
+ * Shared contracts for Issue #42: self-hosted, non-public Skill evolution after a run.
+ *
+ * The paradigm: a non-public Skill is a `SKILL.md` body plus companion scripts under
+ * `scripts/`, always driven by a live agent. After a run the control plane aggregates a
+ * compact, container-level process summary into `skill_run_insights`; a pure decision
+ * (`shouldEvolve`, WP4) selects the runs worth evolving; the engine (WP5) self-tests a
+ * candidate package in a throwaway container and records a proposal; the operator accepts,
+ * rejects, or later restores the node's previous variant (WP6 routes, WP7 canvas).
+ *
+ * Everything that crosses a work-package boundary lives here so WP1–WP7 cannot drift: the
+ * constants the container harness, the control plane and the canvas all read; the
+ * {@link SkillVariantPackage} a proposal proposes and restores; the process-summary payload
+ * the container emits ({@link SkillProcessSummary}); the insights row shape; and the locked
+ * HTTP surface for the evolution panel. WP6 only implements the route handlers and WP7 only
+ * consumes them — neither redefines a shape declared here.
+ */
+import type { BlackboardSnapshot, GraphIR } from './graph.js';
+import type { GraphDiff } from './mutation.js';
+
+/**
+ * The single tool a Skill script is run through.
+ *
+ * Gate rule (enforced at run time by WP2/WP3, never here): a non-public variant that carries
+ * a non-empty `scripts` map is **automatically granted** this tool for its step, even when
+ * the skill's `allowedTools` does not list it — the scripts ARE the skill's companion files,
+ * so demanding a redundant opt-in would only let the model write dead code. `allowedTools`
+ * remains the explicit gate for every other tool. `skill-creator` and the evolution engine
+ * (WP5) also write this name into `allowedTools` when they author a script, so the rendered
+ * skill declaration is honest on its own.
+ */
+export const SKILL_EVOLVE_TOOL_NAME = 'run_skill_script';
+
+/** Hard byte budget (UTF-8) for one script file in a variant package. */
+export const SKILL_SCRIPT_MAX_BYTES = 128 * 1024;
+
+/** Hard byte budget (UTF-8) for the whole variant package: every script plus the body. */
+export const SKILL_VARIANT_MAX_BYTES = 512 * 1024;
+
+/** Default wall-clock limit for one `run_skill_script` invocation. */
+export const SKILL_SCRIPT_TIMEOUT_MS = 30_000;
+
+/** The most stdout one script run may return to the model (excess is truncated). */
+export const SKILL_SCRIPT_STDOUT_MAX_BYTES = 16 * 1024;
+
+/** The most stderr one script run may return to the model (excess is truncated). */
+export const SKILL_SCRIPT_STDERR_MAX_BYTES = 16 * 1024;
+
+/**
+ * Wall-clock budget of the throwaway container that self-tests a candidate variant (WP5)
+ * before the proposal is shown to the operator. Longer than a script run on purpose: it
+ * covers the harness boot, seeding the real upstream input and running the candidate.
+ */
+export const SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS = 60_000;
+
+/** Automatic fix rounds after a failing self-test: one retry, then surface the failure. */
+export const SKILL_EVOLVE_MAX_AUTO_FIXES = 1;
+
+/** Inngest event that asks the evolution engine to inspect a finished run. */
+export const SKILL_EVOLVE_REQUESTED_EVENT = 'secondloop/skill.evolve.requested';
+
+/**
+ * One self-contained variant of a non-public Skill: the `SKILL.md` body and its companion
+ * scripts.
+ *
+ * `scripts` is keyed by the file name inside the variant's `scripts/` directory (e.g.
+ * `normalize-likes.mjs`) and maps to the full UTF-8 source. It is the **authoritative whole set** for
+ * the variant — never overlaid on a public base directory and never a delta — so a key that
+ * disappears from the map is a deleted script. The same shape is the grantable unit of the
+ * proposal table's `previousVariant`/`proposedVariant` jsonb columns and the payload the
+ * accept/restore routes write onto the step node.
+ */
+export interface SkillVariantPackage {
+  skillMarkdown: string;
+  scripts: Record<string, string>;
+}
+
+/** The fields of a variant package a diff needs; either side may be absent. */
+export interface SkillVariantSnapshot {
+  skillMarkdown?: string;
+  scripts?: Record<string, string>;
+}
+
+/**
+ * File-level difference between two variant packages.
+ *
+ * Script names are sorted so the mutation diff (WP0) and the proposal view (WP6) produce the
+ * same value for the same pair. `skillMarkdownChanged` is true only when the `SKILL.md` body
+ * text actually differs.
+ */
+export interface SkillPackageDiff {
+  skillMarkdownChanged: boolean;
+  scripts: {
+    added: string[];
+    updated: string[];
+    removed: string[];
+  };
+}
+
+/**
+ * Compare two variant snapshots, treating `scripts` as the authoritative whole set.
+ *
+ * Pure and deterministic. A missing side diffs as an empty package (no body, no scripts),
+ * which is what makes the first fork report every script as `added` and dropping a variant
+ * report every script as `removed`.
+ */
+export function diffSkillVariants(
+  before: SkillVariantSnapshot | undefined,
+  after: SkillVariantSnapshot | undefined,
+): SkillPackageDiff {
+  const beforeScripts = before?.scripts ?? {};
+  const afterScripts = after?.scripts ?? {};
+  const added: string[] = [];
+  const updated: string[] = [];
+  const removed: string[] = [];
+  for (const name of Object.keys(afterScripts).sort()) {
+    if (!Object.hasOwn(beforeScripts, name)) added.push(name);
+    else if (beforeScripts[name] !== afterScripts[name]) updated.push(name);
+  }
+  for (const name of Object.keys(beforeScripts).sort()) {
+    if (!Object.hasOwn(afterScripts, name)) removed.push(name);
+  }
+  return {
+    skillMarkdownChanged: (before?.skillMarkdown ?? '') !== (after?.skillMarkdown ?? ''),
+    scripts: { added, updated, removed },
+  };
+}
+
+/**
+ * How a recorded Skill run ended.
+ *
+ * `stalled_resumed` and `takeover_resumed` are distinct from plain `succeeded` because a
+ * run that only finished after a human unblocked it is evidence the skill's own instructions
+ * or scripts were insufficient — exactly the signal evolution should learn from.
+ */
+export type SkillRunOutcome =
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'aborted'
+  | 'stalled_resumed'
+  | 'takeover_resumed';
+
+/** The kind of one step in a container-level process summary. */
+export type SkillProcessStepKind = 'tool' | 'script' | 'assistant';
+
+/**
+ * One compact step of what the container actually did.
+ *
+ * `inputShape`/`resultShape` are shapes, not payloads (e.g. `"{url:string,tags:string[]}"`),
+ * and `error` is already scrubbed. There is deliberately no field for a raw tool result, a
+ * binary body or a secret plaintext: this is a structure digest, not a log.
+ */
+export interface SkillProcessSummaryStep {
+  kind: SkillProcessStepKind;
+  /** Tool name, script file name, or assistant phase label. */
+  name: string;
+  ok?: boolean;
+  error?: string;
+  inputShape?: string;
+  resultShape?: string;
+}
+
+/**
+ * The container-level compact step-level process summary (Issue #42, "2A desensitised
+ * process summary", not a 2B coarse log).
+ *
+ * Emitted by `skill-runner` on finish as the job result's `processSummary` payload, carried
+ * verbatim through the sandbox callback (`SandboxJobCallbackBody.processSummary`) into
+ * `sandbox_results.process_summary` (WP2/WP4), and aggregated into
+ * `skill_run_insights.summary` (WP4). It records the order of key tool/script calls, the
+ * compact shapes of their inputs and results, errors and retries, and the structure of the
+ * produced JSON — with no secret plaintext and no binary originals.
+ */
+export interface SkillProcessSummary {
+  version: 1;
+  steps: SkillProcessSummaryStep[];
+  /** How many times a step was retried (script re-run or self-test fix round). */
+  retries?: number;
+  /** Shape of the JSON the step finally produced, when applicable (keys/types, no values). */
+  outputStructure?: unknown;
+  /** True when the steps read like a repeated mechanical sequence a script could replace. */
+  repeatedMechanicalOpsHint?: boolean;
+}
+
+/**
+ * The `signals` jsonb of one `skill_run_insights` row.
+ *
+ * Plain booleans and counts so {@link shouldEvolve} (WP4) is a pure, table-testable decision
+ * over recorded facts: no re-parsing of `summary` and no second read of the container log.
+ */
+export interface SkillRunSignals {
+  outcome: SkillRunOutcome;
+  /** A tool call in the run returned an error. */
+  hasToolError: boolean;
+  /** A companion script failed or timed out. */
+  hasScriptErrorOrTimeout: boolean;
+  /** The step parked on a `stalled` checkpoint at least once. */
+  hadStall: boolean;
+  /** An operator takeover or hint was applied to resume the step. */
+  hadTakeoverOrHint: boolean;
+  /** The run was aborted (operator stop, budget, or kill). */
+  aborted: boolean;
+  /** The failure looks like upstream/external noise (network 5xx, rate limit) rather than the skill. */
+  externalNoise: boolean;
+  /** The summary carried `repeatedMechanicalOpsHint`. */
+  repeatedMechanicalOps: boolean;
+  /** How many scripts the variant already had when the run started (0 = none to reuse). */
+  existingScriptCount: number;
+}
+
+/**
+ * One row of `skill_run_insights`, the per-attempt evidence table (Issue #42).
+ *
+ * Unique on `(runId, nodeId, attempt)`: one attempt is recorded once, so a replayed callback
+ * cannot double-count evidence.
+ */
+export interface SkillRunInsights {
+  id: string;
+  workspaceId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  skillId: string;
+  skillVersion: string;
+  /** The draft-private variant that ran, or `null` when a public skill ran directly. */
+  variantId: string | null;
+  outcome: SkillRunOutcome;
+  /** Why this attempt was recorded/considered for evolution; `null` when nothing triggered it. */
+  triggerReason: string | null;
+  /**
+   * The aggregated container-level process summary for this attempt (WP4 folds the run's
+   * `sandbox_results.process_summary` payloads into one value of this shape). Compact and
+   * desensitised — never a raw container log.
+   */
+  summary: SkillProcessSummary;
+  signals: SkillRunSignals;
+  /** Drizzle timestamps are `Date`; the HTTP views below serialise it as an ISO string. */
+  createdAt: Date;
+}
+
+/** Lifecycle of one `skill_evolution_proposals` row. Closed set. */
+export type SkillEvolutionProposalStatus = 'pending' | 'applied' | 'rejected';
+
+/**
+ * One row of `skill_evolution_proposals`: a single node's proposed variant change.
+ *
+ * `previousVariant` is a complete snapshot of the node's package before the change — the
+ * exact `{ skillMarkdown, scripts }` pair. That is what makes "restore previous version" a
+ * single-node atomic mutation of THIS node's snapshot (which itself pushes an undo entry)
+ * rather than a global draft undo that would also revert later edits the operator made to
+ * other nodes.
+ *
+ * `baseRevision` is the draft revision the proposal was computed against; `preChangeRevision`
+ * is the revision captured immediately before the apply landed (the undo row's revision).
+ */
+export interface SkillEvolutionProposal {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  baseRevision: number;
+  preChangeRevision: number;
+  previousVariant: SkillVariantPackage;
+  proposedVariant: SkillVariantPackage;
+  summary: string;
+  status: SkillEvolutionProposalStatus;
+  createdAt: Date;
+}
+
+/** One proposal as the HTTP surface returns it (timestamps ISO strings, diff precomputed). */
+export interface SkillEvolutionProposalView {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  baseRevision: number;
+  preChangeRevision: number;
+  previousVariant: SkillVariantPackage;
+  proposedVariant: SkillVariantPackage;
+  /** File-level change between `previousVariant` and `proposedVariant` (same function as the mutation diff). */
+  skillPackageDiff: SkillPackageDiff;
+  /** Operator-facing one-line Chinese explanation of the proposal. */
+  summary: string;
+  status: SkillEvolutionProposalStatus;
+  createdAt: string;
+}
+
+/**
+ * The applied state of one node, as `GET /workbench/evolution` reports it.
+ *
+ * Carries the `previousVariant` snapshot so the canvas can show what "一键恢复上一版" would
+ * restore without a second request.
+ */
+export interface SkillEvolutionAppliedState {
+  proposalId: string;
+  /** The variant id the apply wrote on the node (by convention `${nodeId}-variant`). */
+  variantId: string;
+  /** One-line Chinese summary of what the applied variant changed. */
+  summary: string;
+  /** The pre-change snapshot; the exact package `POST /workbench/evolution/restore` puts back. */
+  previousVariant: SkillVariantPackage;
+  /** ISO timestamp the applied proposal was created (the proposal row's `createdAt`). */
+  createdAt: string;
+}
+
+/**
+ * One node's evolution state.
+ *
+ * `pending` is the single undecided proposal for the node; `applied` is the last proposal the
+ * operator accepted and that is still in effect. `POST /workbench/evolution/restore` applies
+ * `applied.previousVariant` to the node and marks that proposal `rejected` (no longer in
+ * effect), so both fields can be absent afterwards.
+ */
+export interface SkillEvolutionNodeState {
+  applied?: SkillEvolutionAppliedState;
+  pending?: SkillEvolutionProposalView;
+}
+
+/**
+ * The locked evolution HTTP surface (paths are server-relative; the web client prefixes its
+ * `/api` base like every other route).
+ *
+ * - `GET /workbench/evolution?graphId=...` → {@link GetSkillEvolutionStateResponse}
+ * - `POST /workbench/evolution/proposals/:id/accept` → {@link AcceptSkillEvolutionProposalResponse}
+ * - `POST /workbench/evolution/proposals/:id/reject` → {@link RejectSkillEvolutionProposalResponse}
+ * - `POST /workbench/evolution/restore` → {@link RestoreSkillEvolutionResponse}
+ *
+ * WP6 implements these handlers; WP7 consumes them.
+ */
+export const SKILL_EVOLUTION_ROUTES = {
+  /** `GET`, query `graphId`. */
+  state: '/workbench/evolution',
+  /** `POST`, `:id` is the pending proposal id. */
+  accept: '/workbench/evolution/proposals/:id/accept',
+  /** `POST`, `:id` is the pending proposal id. */
+  reject: '/workbench/evolution/proposals/:id/reject',
+  /** `POST`, body {@link RestoreSkillEvolutionRequest}. */
+  restore: '/workbench/evolution/restore',
+} as const;
+
+/** `GET /workbench/evolution?graphId=<graphId>`. */
+export interface GetSkillEvolutionStateRequest {
+  graphId: string;
+}
+
+export interface GetSkillEvolutionStateResponse {
+  /** Keyed by step node id; a node with no evolution activity is absent. */
+  nodes: Record<string, SkillEvolutionNodeState>;
+}
+
+/** `POST /workbench/evolution/proposals/:id/accept`. */
+export interface AcceptSkillEvolutionProposalRequest {
+  /**
+   * The draft revision the operator was looking at. When supplied and stale the route
+   * answers 409 instead of silently overwriting an edit that landed in another tab; the
+   * route also refuses when the draft no longer matches the proposal's `baseRevision`.
+   */
+  baseRevision?: number;
+}
+
+/**
+ * Accepting a pending proposal writes the proposed variant onto the node through the normal
+ * single-node mutation path, which pushes an ordinary undo entry — never a global draft
+ * restore.
+ */
+export interface AcceptSkillEvolutionProposalResponse {
+  revision: number;
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  diff: GraphDiff;
+  canUndo: boolean;
+  canRedo: boolean;
+  /** The proposal after the apply (`status: 'applied'`). */
+  proposal: SkillEvolutionProposalView;
+  /** The node's evolution state after the apply, so the canvas need not re-fetch. */
+  node: SkillEvolutionNodeState;
+}
+
+/** `POST /workbench/evolution/proposals/:id/reject`. */
+export interface RejectSkillEvolutionProposalResponse {
+  /** The proposal after the reject (`status: 'rejected'`). */
+  proposal: SkillEvolutionProposalView;
+  /** The node state now that the pending proposal is gone. */
+  node: SkillEvolutionNodeState;
+}
+
+/** `POST /workbench/evolution/restore` — one-click restore of the node's applied variant. */
+export interface RestoreSkillEvolutionRequest {
+  graphId: string;
+  nodeId: string;
+  /** Optional CAS guard, same meaning as on accept. */
+  baseRevision?: number;
+}
+
+/**
+ * Restoring applies `applied.previousVariant` to that one node atomically and pushes its own
+ * undo entry; the applied proposal row is marked `rejected` because it is no longer in
+ * effect. It never touches another node and never invokes the global draft undo.
+ */
+export interface RestoreSkillEvolutionResponse {
+  revision: number;
+  graph: GraphIR;
+  blackboard: BlackboardSnapshot;
+  diff: GraphDiff;
+  canUndo: boolean;
+  canRedo: boolean;
+  /** The node's evolution state after the restore. */
+  node: SkillEvolutionNodeState;
+}

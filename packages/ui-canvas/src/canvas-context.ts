@@ -7,6 +7,7 @@ import type {
   MediaKind,
   ProviderRole,
   RunView,
+  SkillEvolutionNodeState,
   TypeDiagnostic,
 } from '@secondloop/core';
 import type { FlowHighlight } from './graph-to-flow.js';
@@ -130,6 +131,10 @@ export interface CanvasActions {
       artifactNodeId?: string;
     },
   ): Promise<void> | void;
+  /** Open the node drawer on the Skill evolution comparison for this node. */
+  onOpenEvolution?(nodeId: string): void;
+  /** Restore this node to the variant snapshot before its applied evolution proposal. */
+  onRestoreEvolution?(nodeId: string): void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {
@@ -145,6 +150,8 @@ export interface CanvasRuntimeValue extends CanvasActions {
   lod: LodTier;
   runtimes: Readonly<Record<string, NodeRuntime>>;
   streams: Readonly<Record<string, NodeStream>>;
+  /** Per-node Skill evolution state for the draft on screen (Issue #42). */
+  evolution?: Readonly<Record<string, SkillEvolutionNodeState>>;
   /** Keyed by artifact node id. */
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
   previewErrors: Readonly<Record<string, string>>;

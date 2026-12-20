@@ -151,7 +151,7 @@ function p0PreflightGraph() {
       label: '写小红书文案',
       kind: 'skill',
       executionTier: 'fast',
-      skillRef: { skillId: 'xhs-note-writer', skillVersion: '1.0.0' },
+      skillRef: { skillId: 'skill-creator', skillVersion: '1.0.0' },
       inputs: [port('upstream', '上游素材', 'markdown', 'single')],
       outputs: [port('note', '小红书文案', 'json', 'single', { semanticTag: 'xhs-note' })],
       config: {},
@@ -164,7 +164,7 @@ function p0PreflightGraph() {
       label: '生成封面图',
       kind: 'skill',
       executionTier: 'agentic',
-      skillRef: { skillId: 'xhs-cover-maker', skillVersion: '1.0.0' },
+      skillRef: { skillId: 'skill-creator', skillVersion: '1.0.0' },
       inputs: [
         port('note', '文案', 'json', 'single', {
           semanticTag: 'xhs-note',
@@ -195,7 +195,7 @@ function p0PreflightGraph() {
       label: '网页调研',
       kind: 'skill',
       executionTier: 'agentic',
-      skillRef: { skillId: 'web-researcher', skillVersion: '1.0.0' },
+      skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
       inputs: [port('brief', '简报', 'markdown', 'single')],
       outputs: [port('report', '调研报告', 'json', 'single')],
       config: {

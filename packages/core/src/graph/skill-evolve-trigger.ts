@@ -1,0 +1,73 @@
+import type { SkillRunInsights } from '../contracts/skill-evolution.js';
+
+export type {
+  SkillRunInsights,
+  SkillRunOutcome,
+  SkillRunSignals,
+} from '../contracts/skill-evolution.js';
+
+/**
+ * The evolution trigger decision (Issue #42).
+ *
+ * The signature is the frozen contract shared by WP4 (the decision table that implements it)
+ * and every caller that asks "should this finished attempt be proposed for evolution?".
+ * It takes only the recorded facts — the run's `outcome` and its `signals` jsonb — so the
+ * decision stays pure, deterministic and table-testable: no clock, no repository, no model.
+ *
+ * Decision table:
+ *
+ * 1. An explicit abort never asks for evolution: the operator or a budget stopped the run,
+ *    not the skill.
+ * 2. Pure external noise (network blip, transient 5xx, login wall, captcha, unfilled shared
+ *    parameter) with no internal tool/script error is silently "no change needed".
+ * 3. Case A — something inside the skill's own execution went wrong or needed a human:
+ *    a tool error, a script error/timeout, a stall, an operator takeover/hint, or a
+ *    `failed`/`timed_out` outcome.
+ * 4. Case B — first-time efficiency consolidation: the attempt succeeded, the variant has
+ *    no scripts yet, and the process summary shows repeated mechanical work a script could
+ *    replace. Once a script exists this branch stops firing, so a stable script that keeps
+ *    succeeding without errors is left alone.
+ * 5. Everything else: no evolution.
+ */
+export function shouldEvolve(
+  insights: Pick<SkillRunInsights, 'outcome' | 'signals'>,
+): boolean {
+  const { signals } = insights;
+  const outcome = insights.outcome;
+
+  // 1. An abort is a human/control decision, not evidence about the skill.
+  if (signals.aborted || outcome === 'aborted' || signals.outcome === 'aborted') {
+    return false;
+  }
+
+  const hasInternalError = signals.hasToolError || signals.hasScriptErrorOrTimeout;
+
+  // 2. External noise with no internal error is silent: the skill itself did nothing wrong.
+  if (signals.externalNoise && !hasInternalError) {
+    return false;
+  }
+
+  // 3. Case A: an internal defect, interruption or unfinished outcome.
+  if (
+    signals.hasToolError ||
+    signals.hasScriptErrorOrTimeout ||
+    signals.hadStall ||
+    signals.hadTakeoverOrHint ||
+    outcome === 'failed' ||
+    outcome === 'timed_out'
+  ) {
+    return true;
+  }
+
+  // 4. Case B: first-time script consolidation for repeated mechanical work.
+  if (
+    outcome === 'succeeded' &&
+    signals.existingScriptCount === 0 &&
+    signals.repeatedMechanicalOps &&
+    !signals.externalNoise
+  ) {
+    return true;
+  }
+
+  return false;
+}
