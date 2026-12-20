@@ -9,6 +9,7 @@ import {
   type SkillSummary,
 } from '@secondloop/core';
 import { proposeMutations } from './agent.js';
+import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 
 /**
  * One-sentence workflow generation on a *blank* canvas.
@@ -231,6 +232,44 @@ describe('proposeMutations prompt — real account connections', () => {
     expect(prompt).toContain('默认不绑账号');
     expect(prompt).toContain('不要凭空编造 profileKey');
     expect(prompt).toContain('browser-agent');
+  });
+});
+
+describe('proposeMutations prompt — objective field fidelity', () => {
+  async function capture(instruction: string): Promise<string> {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: { kind: 'graph' },
+      instruction,
+    });
+    return captured;
+  }
+
+  it('renders the shared fidelity rules for a latest-N like-count instruction', async () => {
+    const prompt = await capture('给定一个抖音用户 id，打开他的主页，抓取最新 20 个视频的点赞数');
+    const rules = OBJECTIVE_FIDELITY_RULES.join('\n');
+    expect(prompt).toContain(rules);
+    // The rules steer both the step objective and the artifact contract, and forbid
+    // inventing fields a list page does not show (which is what forced detail-page visits).
+    expect(rules).toContain('明确点名');
+    expect(rules).toContain('requiredFields');
+    expect(rules).toContain('最新 N 条');
+    expect(rules).toContain('页面展示顺序');
+    expect(rules).toContain('null');
+    // Rules sit after the hard rules so they read as a constraint on the proposal.
+    expect(prompt.indexOf('Hard rules:')).toBeLessThan(prompt.indexOf(rules));
+    // Generic across sites: no site name or fabricated field key baked into the rule.
+    expect(rules).not.toMatch(/douyin|抖音|publishTime|publish_time/iu);
   });
 });
 /**

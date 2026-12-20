@@ -21,6 +21,7 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
   GRAPH_MUTATION_SHAPES,
+  OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
   renderGraphMutationExample,
@@ -654,6 +655,8 @@ export function buildSystemPrompt(
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
+    '',
+    ...OBJECTIVE_FIDELITY_RULES,
     '',
     SKILL_AUTHORING_RULES,
   ].join('\n');

@@ -6,6 +6,7 @@ import {
   type Browser,
   type BrowserContext,
   type CDPSession,
+  type ElementHandle,
   type Frame,
   type Locator,
   type Page,
@@ -376,6 +377,12 @@ interface SessionRecord {
   snapshotSomLabels?: Map<string, string>;
   /** Refs whose owning iframe offset was unreachable: readable only, never clickable (Issue #26 P1-4). */
   snapshotUnclickableRefs?: Set<string>;
+  /**
+   * Stable fingerprint of the last snapshot's interactive refs (local keys without the
+   * generation prefix). Unchanged means the previous generation can be reused so refs a
+   * dedup-suppressed snapshot did not resend stay valid (Issue #32 P0-1).
+   */
+  snapshotFingerprint?: string;
 }
 
 /**
@@ -1379,6 +1386,147 @@ function boundSemanticOutline(text: string): string {
     total += line.length + 1;
   }
   return kept.join('\n');
+}
+
+const EXTRACT_SELECTOR_TIMEOUT_MS = 1_500;
+
+/** Shared actionable tail of the selector-correction message (single source of truth). */
+export const SELECTOR_CORRECTION_NEXT_STEP =
+  "请改用标准 CSS 选择器（如 '.class'、'a[href]'）或 Playwright 选择器（如 'text=发布时间'），或省略 selector 做整页提取（mode:'text' / 'cards'）。";
+
+/** Structured Chinese correction for an unparseable/unmatched extraction selector (Issue #32). */
+export function buildSelectorCorrectionMessage(selector: string | undefined): string {
+  const shown =
+    selector === undefined || selector === ''
+      ? ''
+      : ` "${selector.length > 160 ? `${selector.slice(0, 160)}…` : selector}"`;
+  return `选择器${shown} 无法解析或未匹配到任何元素：${SELECTOR_CORRECTION_NEXT_STEP}`;
+}
+
+function extractSelectorCorrection(selector: string): Error {
+  return new Error(buildSelectorCorrectionMessage(selector));
+}
+
+/** Closed/crashed page errors must not be misreported as a bad selector (Issue #32 P2-2). */
+function isPageUnavailableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Target page, context or browser has been closed|Target closed|has been closed|browser has disconnected|Browser has been closed|Page crashed|Target crashed|Session closed|连接已断开/u.test(
+    message,
+  );
+}
+
+/**
+ * Resolve an extraction selector through Playwright's own engine (CSS + `:has-text()` + `text=`)
+ * instead of page-side `document.querySelector` (Issue #32).
+ */
+async function resolveExtractScope(page: Page, selector: string): Promise<ElementHandle> {
+  try {
+    const handle = await page
+      .locator(selector)
+      .first()
+      .elementHandle({ timeout: EXTRACT_SELECTOR_TIMEOUT_MS });
+    if (handle === null) throw extractSelectorCorrection(selector);
+    return handle;
+  } catch (error) {
+    if (isPageUnavailableError(error)) throw error;
+    throw extractSelectorCorrection(selector);
+  }
+}
+
+/** Local ref without the generation prefix; stable across generations for the same DOM. */
+function snapshotLocalRef(ref: string, generation: string): string {
+  const prefix = `${generation}:`;
+  return ref.startsWith(prefix) ? ref.slice(prefix.length) : ref;
+}
+
+/** Interactive-ref fingerprint: unchanged DOM keeps the same generation and refs. */
+function snapshotRefFingerprint(
+  elements: Array<{ ref?: string }>,
+  cards: Array<{ ref?: string }> | undefined,
+  generation: string,
+): string {
+  const locals = (list?: Array<{ ref?: string }>): string[] =>
+    (list ?? []).map((entry) => (entry.ref === undefined ? '' : snapshotLocalRef(entry.ref, generation)));
+  return JSON.stringify({ elements: locals(elements), cards: locals(cards) });
+}
+
+/** Rewrite every `data-sl-ref` from one generation prefix to another (main frame + iframes). */
+async function rewriteSnapshotRefPrefixInPage(
+  page: Page,
+  fromGeneration: string,
+  toGeneration: string,
+): Promise<void> {
+  const fromPrefix = `${fromGeneration}:`;
+  const toPrefix = `${toGeneration}:`;
+  const rewriteInFrame = async (frame: Frame): Promise<void> => {
+    await frame
+      .evaluate(
+        ({ fromPrefix: from, toPrefix: to }: { fromPrefix: string; toPrefix: string }) => {
+          const doc = (globalThis as unknown as { document?: any }).document;
+          if (!doc?.querySelectorAll) return;
+          // Pierce open shadow roots: a shadow button's `data-sl-ref` lives outside the light
+          // tree and a plain document.querySelectorAll would leave it on the old generation.
+          const rewriteRoot = (root: any): void => {
+            for (const element of Array.from(root.querySelectorAll('*')) as any[]) {
+              const value = String(element.getAttribute?.('data-sl-ref') ?? '');
+              if (value.startsWith(from)) {
+                element.setAttribute('data-sl-ref', `${to}${value.slice(from.length)}`);
+              }
+              if (element.shadowRoot !== null && element.shadowRoot !== undefined) {
+                rewriteRoot(element.shadowRoot);
+              }
+            }
+          };
+          rewriteRoot(doc);
+        },
+        { fromPrefix, toPrefix },
+      )
+      .catch(() => undefined);
+  };
+  await rewriteInFrame(page.mainFrame());
+  await Promise.all(
+    page
+      .frames()
+      .filter((frame) => frame !== page.mainFrame())
+      .map(rewriteInFrame),
+  );
+}
+
+function rewriteRefGeneration(ref: string | undefined, fromGeneration: string, toGeneration: string): string | undefined {
+  if (ref === undefined) return undefined;
+  const prefix = `${fromGeneration}:`;
+  return ref.startsWith(prefix) ? `${toGeneration}:${ref.slice(prefix.length)}` : ref;
+}
+
+/** Self-contained in-page content extractor run against a resolved scope element (Issue #32). */
+function extractContentFromRoot(root: any, extractMode: string): string {
+  if (root === null || root === undefined) return '';
+  const includeSelf = (tag: string): boolean =>
+    typeof root.matches === 'function' && root.matches(tag) === true;
+  if (extractMode === 'links') {
+    const anchors = Array.from(root.querySelectorAll('a') as any[]);
+    if (includeSelf('a')) anchors.unshift(root);
+    return JSON.stringify(
+      anchors.map((a: any) => ({
+        text: (a.innerText || '').trim().slice(0, 200),
+        href: a.href,
+      })),
+    );
+  }
+  if (extractMode === 'table_json') {
+    const tables = Array.from(root.querySelectorAll('table') as any[]);
+    if (includeSelf('table')) tables.unshift(root);
+    return JSON.stringify(
+      tables.map((table: any) =>
+        Array.from(table.querySelectorAll('tr') as any[]).map((row: any) =>
+          Array.from(row.querySelectorAll('th,td') as any[]).map((cell: any) =>
+            (cell.innerText || '').trim(),
+          ),
+        ),
+      ),
+    );
+  }
+  return root.innerText ?? '';
 }
 
 export function createSelfhostBrowserProvider(
@@ -2972,6 +3120,10 @@ export function createSelfhostBrowserProvider(
   ): Promise<SelfhostBrowserSnapshot> {
     touch(record);
     const page = record.page;
+    // Capture the prior snapshot state *before* this build overwrites `record` below.
+    const previousGeneration = record.snapshotGeneration;
+    const previousFingerprint = record.snapshotFingerprint;
+    const previousSomLabels = record.snapshotSomLabels;
     const generation = createSnapshotGeneration();
     const mainOptions: CollectSnapshotOptions = {
       mode: snapshotOptions?.mode ?? 'text',
@@ -3106,6 +3258,48 @@ export function createSelfhostBrowserProvider(
       }
     }
 
+    // Issue #32 P0-1: reuse the previous snapshot generation when the interactive-ref
+    // fingerprint is unchanged. The refs already returned in an earlier snapshot therefore
+    // stay valid even when the gateway suppresses this payload as a same-page duplicate.
+    const fingerprint = snapshotRefFingerprint(elements, cards, generation);
+    let effectiveGeneration = generation;
+    if (previousGeneration !== undefined && previousFingerprint === fingerprint) {
+      effectiveGeneration = previousGeneration;
+      await rewriteSnapshotRefPrefixInPage(page, generation, effectiveGeneration);
+      for (const element of elements) {
+        const rewritten = rewriteRefGeneration(element.ref, generation, effectiveGeneration);
+        if (rewritten !== undefined) element.ref = rewritten;
+      }
+      if (cards !== undefined) {
+        for (const card of cards) {
+          const rewritten = rewriteRefGeneration(
+            (card as { ref?: string }).ref,
+            generation,
+            effectiveGeneration,
+          );
+          if (rewritten !== undefined) (card as { ref?: string }).ref = rewritten;
+        }
+      }
+      const rewrittenFrameByRef = new Map<string, Frame>();
+      for (const [ref, frame] of snapshotFrameByRef) {
+        const rewritten = rewriteRefGeneration(ref, generation, effectiveGeneration);
+        if (rewritten !== undefined) rewrittenFrameByRef.set(rewritten, frame);
+      }
+      const rewrittenUnclickableRefs = new Set<string>();
+      for (const ref of snapshotUnclickableRefs) {
+        const rewritten = rewriteRefGeneration(ref, generation, effectiveGeneration);
+        if (rewritten !== undefined) rewrittenUnclickableRefs.add(rewritten);
+      }
+      record.snapshotFrameByRef = rewrittenFrameByRef;
+      record.snapshotRefOrder = elements.map((element) => element.ref);
+      record.snapshotUnclickableRefs = rewrittenUnclickableRefs;
+      record.snapshotGeneration = effectiveGeneration;
+      // Keep the `[eN]` labels minted for this reused generation.
+      record.snapshotSomLabels = previousSomLabels;
+    } else {
+      record.snapshotFingerprint = fingerprint;
+    }
+
     // P2-1: bounded CDP accessibility tree summary (Shadow DOM / aria-labelledby aware); the
     // DOM extraction above stays the fallback if the CDP call fails. Issue #30 denoise: skip
     // InlineTextBox noise and StaticText already contained in its parent's name.
@@ -3194,7 +3388,7 @@ export function createSelfhostBrowserProvider(
     const snapshot: SelfhostBrowserSnapshot = {
       url: main.url,
       title: main.title,
-      snapshotId: generation,
+      snapshotId: effectiveGeneration,
       elementsTruncated,
       ...(cards === undefined ? {} : { cards }),
       elements: elements as unknown as BrowserSnapshotElement[],
@@ -4083,12 +4277,41 @@ export function createSelfhostBrowserProvider(
       touch(record);
       const mode: BrowserExtractMode = params.mode ?? 'text';
       const maxChars = params.maxChars ?? 16_000;
+      const selector =
+        params.selector !== undefined && params.selector !== '' ? params.selector : null;
       if (mode === 'cards') {
         // Same self-contained collector as browser_snapshot({mode:'structured'}).cards.
-        const cards = await record.page.evaluate(collectCardsInPage, {
-          rootSelector: params.selector ?? null,
-          cap: 30,
-        });
+        let cards: ReturnType<typeof collectCardsInPage>;
+        if (selector === null) {
+          cards = await record.page.evaluate(collectCardsInPage, {
+            rootSelector: null,
+            cap: 30,
+          });
+        } else {
+          // Resolve the scope through Playwright (CSS + :has-text() + text=), then point the
+          // in-page collector at that exact element via a temporary generic marker attribute.
+          // Limitation (Issue #32 P2-4): `collectCardsInPage` uses document.querySelector, so a
+          // scope element *inside* an open shadow root can be located by Playwright but the
+          // marker lookup cannot see it and returns [] — use a light-DOM ancestor instead.
+          const scope = await resolveExtractScope(record.page, selector);
+          const marker = `sl-extract-root-${randomUUID()}`;
+          try {
+            await scope.evaluate((element: any, value: string) => {
+              element.setAttribute('data-sl-extract-root', value);
+            }, marker);
+            cards = await record.page.evaluate(collectCardsInPage, {
+              rootSelector: `[data-sl-extract-root="${marker}"]`,
+              cap: 30,
+            });
+          } finally {
+            await scope
+              .evaluate((element: any) => {
+                element.removeAttribute('data-sl-extract-root');
+              })
+              .catch(() => undefined);
+            await scope.dispose().catch(() => undefined);
+          }
+        }
         const bounded = boundCardsJson(cards, maxChars);
         return {
           content: bounded.content,
@@ -4096,42 +4319,27 @@ export function createSelfhostBrowserProvider(
           url: record.page.url(),
         };
       }
-      const content = await record.page.evaluate(
-        ({ selector, extractMode }: { selector: string | null; extractMode: string }) => {
-          const g = globalThis as unknown as { document: any };
-          const root: any = selector === null ? g.document.body : g.document.querySelector(selector);
-          if (root === null) return '';
-          if (extractMode === 'links') {
-            return JSON.stringify(
-              Array.from(root.querySelectorAll('a') as any[]).map((a: any) => ({
-                text: (a.innerText || '').trim().slice(0, 200),
-                href: a.href,
-              })),
-            );
-          }
-          if (extractMode === 'table_json') {
-            return JSON.stringify(
-              Array.from(root.querySelectorAll('table') as any[]).map((table: any) =>
-                Array.from(table.querySelectorAll('tr') as any[]).map((row: any) =>
-                  Array.from(row.querySelectorAll('th,td') as any[]).map((cell: any) =>
-                    (cell.innerText || '').trim(),
-                  ),
-                ),
-              ),
-            );
-          }
-          // `text` and a deliberately simple `markdown` both take the readable text; a real
-          // markdown serialiser can come later without changing the tool contract.
-          return root.innerText ?? '';
-        },
-        { selector: params.selector ?? null, extractMode: mode },
-      );
-      const truncated = content.length > maxChars;
-      return {
-        content: truncated ? content.slice(0, maxChars) : content,
-        truncated,
-        url: record.page.url(),
-      };
+      const rootHandle =
+        selector === null
+          ? await record.page.evaluateHandle(
+              () =>
+                (globalThis as unknown as { document?: { body?: unknown } }).document?.body ??
+                null,
+            )
+          : await resolveExtractScope(record.page, selector);
+      try {
+        // `text` and a deliberately simple `markdown` both take the readable text; a real
+        // markdown serialiser can come later without changing the tool contract.
+        const content = await rootHandle.evaluate(extractContentFromRoot, mode);
+        const truncated = content.length > maxChars;
+        return {
+          content: truncated ? content.slice(0, maxChars) : content,
+          truncated,
+          url: record.page.url(),
+        };
+      } finally {
+        await rootHandle.dispose().catch(() => undefined);
+      }
     },
 
     async pageFor(sessionId: string): Promise<Page | null> {

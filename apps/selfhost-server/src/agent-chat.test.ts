@@ -23,6 +23,7 @@ import {
   GRAPH_MUTATION_EXAMPLE,
   GRAPH_MUTATION_KINDS,
   GRAPH_MUTATION_SHAPES,
+  OBJECTIVE_FIDELITY_RULES,
 } from './graph-mutation-contract.js';
 
 /**
@@ -263,6 +264,11 @@ describe('GraphMutation contract is in the prompt and the tool description', () 
     // The wrong field name and the right one must BOTH be present (not "or").
     expect(prompt).toContain('artifactType');
     expect(prompt).toContain('dataType');
+  });
+
+  it('the system prompt renders the same objective fidelity rules as the one-shot prompt', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).toContain(OBJECTIVE_FIDELITY_RULES.join('\n'));
   });
 
   it('documented shapes cover every declared kind', () => {

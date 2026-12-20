@@ -361,4 +361,72 @@ describe('foldOldToolOutputs', () => {
       .map((message) => (message.role === 'assistant' ? message.usage : undefined));
     expect(usageAfter).toEqual(usageBefore);
   });
+
+  // Issue #32 WP-C: the harness now passes tightened parameters. This pins that behaviour at
+  // the fold seam: keep only the most recent 2 turns / 2 results raw, fold the rest, fold
+  // browser text from 1,200 chars and read_file text from 1,500 chars, while staying
+  // idempotent and preserving role/toolCallId/toolName/details and tool_use↔tool_result pairing.
+  it('honours the tightened Issue #32 parameters (2 turns, 2 results, 1,200/1,500 chars)', async () => {
+    const tightened: FoldOldToolOutputsOptions = {
+      keepRecentTurns: 2,
+      keepRecentToolResults: 2,
+      browserMinChars: 1_200,
+      readFileMinChars: 1_500,
+      saveOutput: async (_data, extension) => `/workspace/mcp-output/folded${extension}`,
+      cache: new Map<string, string>(),
+    };
+
+    // 8 browser_extract turns; only the last 2 results stay raw.
+    const messages = conversation(8, bigExtract);
+    const folded = await foldOldToolOutputs(messages, tightened);
+    const foldedIds = folded
+      .filter((message) => message.role === 'toolResult' && textOf(message).startsWith(FOLDED_MARKER))
+      .map((message) => (message as { toolCallId: string }).toolCallId);
+    expect(foldedIds).toEqual(['call-1', 'call-2', 'call-3', 'call-4', 'call-5', 'call-6']);
+
+    // A middle result near the boundary keeps its pairing fields, first line and full-text path.
+    const foldedResult = folded[3];
+    const original = messages[3];
+    if (foldedResult?.role !== 'toolResult' || original?.role !== 'toolResult') {
+      throw new Error('expected toolResult messages');
+    }
+    expect(foldedResult.toolCallId).toBe(original.toolCallId);
+    expect(foldedResult.toolName).toBe(original.toolName);
+    expect(foldedResult.timestamp).toBe(original.timestamp);
+    expect(foldedResult.isError).toBe(original.isError);
+    expect(foldedResult.details).toEqual(original.details);
+    const summary = textOf(foldedResult);
+    const originalText = bigExtract(1);
+    expect(summary).toContain(`首行: ${originalText.slice(0, 160)}…`);
+    expect(summary).toContain('/workspace/mcp-output/folded.txt');
+
+    // Pairing: every assistant toolCall id still has exactly one matching toolResult.
+    const callIds = folded
+      .filter((message) => message.role === 'assistant')
+      .flatMap((message) =>
+        message.role === 'assistant'
+          ? message.content.filter((block) => block.type === 'toolCall').map((block) => block.id)
+          : [],
+      );
+    const resultIds = folded
+      .filter((message) => message.role === 'toolResult')
+      .map((message) => (message as { toolCallId: string }).toolCallId);
+    expect(resultIds).toEqual(callIds);
+
+    // Idempotent: a second projection over the already-folded view is a no-op.
+    const again = await foldOldToolOutputs(folded, tightened);
+    expect(again).toEqual(folded);
+
+    // The tightened browser threshold (1,200) folds a 1,500-char extract that the old 2,000
+    // default would have kept raw.
+    const midBrowser = conversation(8, () => 'b'.repeat(1_500), 'browser_extract');
+    const midFolded = await foldOldToolOutputs(midBrowser, tightened);
+    expect(textOf(midFolded[3] as AgentMessage)).toContain(FOLDED_MARKER);
+
+    // The tightened read_file threshold (1,500) folds a 2,000-char output that the old 4,000
+    // default would have kept raw.
+    const midRead = conversation(8, () => 'r'.repeat(2_000), 'read_file');
+    const readFolded = await foldOldToolOutputs(midRead, tightened);
+    expect(textOf(readFolded[3] as AgentMessage)).toContain(FOLDED_MARKER);
+  });
 });

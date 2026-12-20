@@ -127,7 +127,9 @@ export function TopBar(props: TopBarProps) {
           className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[104px] md:flex-none md:shrink-0"
         >
           <Icon name="account_tree" size={14} className="text-text-secondary" />
-          <span className="min-w-0 max-w-[168px] truncate">{props.workflowName}</span>
+          <span className="min-w-0 max-w-[168px] truncate" title={props.workflowName}>
+            {props.workflowName}
+          </span>
           <Icon name="expand_more" size={14} className="text-text-secondary" />
         </button>
         <button

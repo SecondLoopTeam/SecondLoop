@@ -8,6 +8,8 @@ import {
   type DataTypeSpec,
   type EventBusPort,
   type GraphIR,
+  type NodeExecutionContext,
+  type NodeOutcome,
   type RepositoryPort,
   type SandboxPort,
 } from '@secondloop/core';
@@ -18,7 +20,10 @@ import {
   awaitSandboxResult,
   nodeWasAborted,
   loadOrProbeSandboxResult,
+  outcomeForUnsuccessfulSandboxResult,
+  outcomeForMissingSandboxArtifact,
 } from './run-function.js';
+import { usageFromEvents } from './routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 
 /**
@@ -257,6 +262,17 @@ describe('loadRecordedSandboxResult', () => {
     expect(result).toEqual({ status: 'failed', error: 'skill exited 1' });
   });
 
+  it('carries the container usage an aborted row recorded', async () => {
+    const usage = { promptTokens: 2_228_101, completionTokens: 44_425, sandboxSeconds: 697, modelCalls: 58, durationMs: 696_958 };
+    const result = await loadRecordedSandboxResult(
+      depsWithRows([{ status: 'aborted', error: 'operator aborted', usage }]),
+      'run-1',
+      'make-cover',
+      1,
+    );
+    expect(result).toEqual({ status: 'aborted', error: 'operator aborted', usage });
+  });
+
   it('answers null when the container has not reported at all', async () => {
     // Only then is the run genuinely out of time, which is what the caller turns into a
     // timeout and a killed container.
@@ -486,6 +502,21 @@ describe('awaitSandboxResult abort detection', () => {
     expect(waits).toBe(1);
   });
 
+  it('returns aborted with the row usage instead of a bare status', async () => {
+    const usage = { promptTokens: 12, completionTokens: 3, sandboxSeconds: 4, modelCalls: 1, durationMs: 5 };
+    const result = await awaitSandboxResult({
+      sliceSec: 2,
+      stepIdPrefix: 'node:abort-usage',
+      loadRecorded: async () => ({ status: 'aborted', error: 'aborted before the node reported a result', usage }),
+      waitForSlice: async () => null,
+    });
+    expect(result).toEqual({
+      status: 'aborted',
+      error: 'aborted before the node reported a result',
+      usage,
+    });
+  });
+
   it('keeps waiting while the job is still live', async () => {
     let waits = 0;
     const result = await awaitSandboxResult({
@@ -591,6 +622,97 @@ describe('nodeWasAborted', () => {
     await expect(loadOrProbeSandboxResult(deps, 'run-1', 'node-a', 1)).resolves.toEqual({
       status: 'aborted',
       error: 'aborted before the node reported a result',
+    });
+  });
+});
+
+/**
+ * The regression this change is for: an aborted row's usage must reach the emitted event and
+ * the run view's `usageFromEvents`, not stop at `sandbox_results`.
+ */
+describe('aborted sandbox usage reaches node_aborted and usageFromEvents', () => {
+  const usage = {
+    promptTokens: 2_228_101,
+    completionTokens: 44_425,
+    sandboxSeconds: 697,
+    modelCalls: 58,
+    durationMs: 696_958,
+  };
+
+  it('carries usage through the artifact-null failure branch', () => {
+    expect(outcomeForMissingSandboxArtifact('s-draft', usage)).toEqual({
+      status: 'failed',
+      error: 'sandbox reported success but recorded no artifact for s-draft',
+      usage,
+    });
+    expect(outcomeForMissingSandboxArtifact('s-draft', undefined)).toEqual({
+      status: 'failed',
+      error: 'sandbox reported success but recorded no artifact for s-draft',
+    });
+  });
+
+  it('falls back to the abort-written row when the reported event has no usage', async () => {
+    const outcome = await outcomeForUnsuccessfulSandboxResult(
+      depsWithRows([{ artifacts: [], usage }]),
+      'run-1',
+      's-draft',
+      1,
+      { status: 'aborted', error: 'operator aborted' },
+    );
+    expect(outcome).toEqual({ status: 'aborted', error: 'operator aborted', usage });
+  });
+
+  it('emits node_aborted with the row usage and usageFromEvents reports it', async () => {
+    const deps = depsWithRows([{ status: 'aborted', error: 'operator aborted', artifacts: [], usage }]);
+    const bus = recordingBus();
+    const interpreter = new GraphInterpreter({
+      sandbox: replaySandbox,
+      eventBus: bus,
+      repository: replayRepository,
+    });
+    const blackboard: BlackboardSnapshot = {
+      version: 1,
+      contentHash: 'h',
+      entries: { topic: 'x' },
+      assetUris: {},
+    };
+    const execute = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
+      const reported = await loadOrProbeSandboxResult(
+        deps,
+        'run-replay',
+        context.planned.node.id,
+        context.attempt,
+      );
+      if (reported !== null) {
+        return outcomeForUnsuccessfulSandboxResult(
+          deps,
+          'run-replay',
+          context.planned.node.id,
+          context.attempt,
+          reported,
+        );
+      }
+      throw new Error('no recorded result');
+    };
+
+    await interpreter.run({
+      runId: 'run-replay',
+      graph: tinyGraph(),
+      blackboard,
+      workspaceId: 'ws',
+      executeNode: execute,
+    });
+
+    const aborted = bus.events.filter((event) => event.kind === 'node_aborted');
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0]!.payload['usage']).toEqual(usage);
+
+    const fromEvents = usageFromEvents(bus.events, 's-draft', ['a-draft']);
+    expect(fromEvents).toMatchObject({
+      modelCalls: 58,
+      promptTokens: 2_228_101,
+      completionTokens: 44_425,
+      durationMs: 696_958,
     });
   });
 });

@@ -64,6 +64,8 @@ export async function loadSandboxResult(
 export interface RecordedSandboxResult {
   status: 'succeeded' | 'failed' | 'aborted';
   error?: string;
+  /** What the container reported; carried so an aborted step's card is not shown as free. */
+  usage?: UsageReport;
 }
 
 /**
@@ -96,8 +98,10 @@ export async function loadRecordedSandboxResult(
   if (row === undefined) return null;
   const status = row.status;
   if (status !== 'succeeded' && status !== 'failed' && status !== 'aborted') return null;
+  const usage = row.usage as UsageReport | null;
   return {
     status,
     ...(row.error === null || row.error === undefined ? {} : { error: row.error }),
+    ...(usage === null || usage === undefined ? {} : { usage }),
   };
 }

@@ -740,7 +740,17 @@ export class SkillHarness {
         tools: [...mcp.tools, ...extras],
       },
       transformContext: async (messages) =>
-        foldOldToolOutputs(messages, { saveOutput: foldSaver, cache: foldCache }),
+        // Issue #32 WP-C: tighten the fold window so a detail-page loop only keeps the most
+        // recent 2 turns / 2 tool results raw, and fold smaller browser/read_file outputs
+        // sooner. The projection semantics (pairing, idempotency, summary shape) are unchanged.
+        foldOldToolOutputs(messages, {
+          saveOutput: foldSaver,
+          cache: foldCache,
+          keepRecentTurns: 2,
+          keepRecentToolResults: 2,
+          browserMinChars: 1_200,
+          readFileMinChars: 1_500,
+        }),
       // `beforeToolCall` runs before a tool executes. It drives the browser-first nudge and
       // is the *step-internal control boundary* (Issue #23 WP2): a `stop` blocks the call and
       // terminates, a `pause` parks here until `resume`/`stop`. There is deliberately no fixed

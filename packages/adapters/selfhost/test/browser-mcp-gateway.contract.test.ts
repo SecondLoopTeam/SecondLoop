@@ -1238,7 +1238,8 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
         const p1 = JSON.parse(textOf(snap1)) as { elements: Array<{ ref: string; name: string }> };
         const submit = p1.elements.find((el) => el.name === 'Submit');
         expect(submit, 'Submit button should be collected').toBeTruthy();
-        // A second snapshot advances the generation, invalidating the first ref.
+        // Navigating to a different page rotates the snapshot generation, so the old ref is stale.
+        await client.callTool('browser_goto', { url: `${base}/long` });
         await client.callTool('browser_snapshot', {});
         const staleStart = Date.now();
         const stale = await client.callTool('browser_click', { ref: submit!.ref });
@@ -1495,5 +1496,88 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
         await gateway.cleanup();
       }
     }, 90_000);
+  });
+
+  describe('Issue #32 same-page dedup and selector correction (site-agnostic)', () => {
+    it('dedups an identical repeated extract and returns fresh content after scroll/goto', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-dedup' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/form` });
+        const first = textOf(await client.callTool('browser_extract', { mode: 'text' }));
+        expect(first).toContain('Submit');
+
+        const second = textOf(await client.callTool('browser_extract', { mode: 'text' }));
+        expect(second).toContain('[页面未变化]');
+        expect(second).toContain('browser_extract');
+        expect(second.length).toBeLessThan(160);
+        expect(second).not.toContain('/workspace');
+        expect(second).not.toContain('mcp-output');
+
+        const scrolled = await client.callTool('browser_scroll', { direction: 'down' });
+        expect(scrolled.isError ?? false).toBe(false);
+        const afterScroll = textOf(await client.callTool('browser_extract', { mode: 'text' }));
+        expect(afterScroll).toContain('Submit');
+        expect(afterScroll).not.toContain('[页面未变化]');
+
+        await client.callTool('browser_goto', { url: `${base}/long` });
+        const afterGoto = textOf(await client.callTool('browser_extract', { mode: 'text' }));
+        expect(afterGoto).toContain('条目 1');
+        expect(afterGoto).not.toContain('[页面未变化]');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
+
+    it('keeps the first snapshot refs valid when a second same-page snapshot is deduped (P0-1)', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-ref-dedup' }));
+      try {
+        await client.callTool('browser_goto', { url: `${base}/form` });
+        const first = await client.callTool('browser_snapshot', {});
+        const firstPayload = JSON.parse(textOf(first)) as {
+          elements: Array<{ ref: string; name: string }>;
+        };
+        const submit = firstPayload.elements.find((element) => element.name === 'Submit');
+        expect(submit, 'Submit button should be collected').toBeTruthy();
+
+        const second = await client.callTool('browser_snapshot', {});
+        expect(textOf(second)).toContain('[页面未变化]');
+
+        // The dedup-suppressed snapshot must not invalidate the refs it already returned.
+        const click = await client.callTool('browser_click', { ref: submit!.ref });
+        expect(click.isError ?? false, textOf(click)).toBe(false);
+        expect(textOf(await client.callTool('browser_extract', { mode: 'text' }))).toContain('SUBMITTED');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
+
+    it('returns a structured Chinese selector correction instead of a raw querySelector error', async () => {
+      const { gateway } = makeGateway();
+      const client = await connectClient(
+        gateway,
+        issueToken(gateway, { runId: 'run-selector-correction' }),
+      );
+      try {
+        await client.callTool('browser_goto', { url: `${base}/form` });
+        const res = await client.callTool('browser_extract', {
+          selector: 'span:has-text("不存在的文案")',
+          mode: 'text',
+        });
+        expect(res.isError ?? false).toBe(true);
+        const body = textOf(res);
+        expect(body).toContain('选择器');
+        expect(body).toContain('Playwright');
+        expect(body).toContain('invalid_selector');
+        expect(body).not.toContain('querySelector');
+        expect(body).not.toContain('SyntaxError');
+      } finally {
+        await client.close().catch(() => undefined);
+        await gateway.cleanup();
+      }
+    }, 60_000);
   });
 });

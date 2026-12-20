@@ -1,10 +1,11 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { makeDispatchSkillJobParams } from '@secondloop/adapter-tests';
+import type { ContainerSpec, DockerEngine } from '../src/docker.js';
 import {
   SANDBOX_SIGNATURE_HEADER,
   createSelfhostSandbox,
@@ -195,4 +196,182 @@ describe.skipIf(!probe.available)(`sandbox callback over real HTTP (${skipReason
     // A missing header is not a valid signature.
     expect(sandbox!.verifyCallback(CALLBACK_SECRET, callback.body, null)).toBe(false);
   }, 90_000);
+});
+
+/**
+ * The abort read path, without a real container: the SIGTERM flush is simulated by the
+ * fake engine returning the synthetic output the harness would have printed.
+ */
+function abortDocker(logs: string, stopDelayMs = 0) {
+  const state = {
+    stopped: [] as Array<{ id: string; graceSec: number }>,
+    killed: [] as string[],
+    logsCalls: 0,
+    removed: [] as string[],
+    containerLogAtRemove: null as string | null,
+    specs: [] as ContainerSpec[],
+  };
+  const removedSnapshot = async (spec: ContainerSpec | undefined): Promise<void> => {
+    if (spec === undefined) return;
+    state.containerLogAtRemove = await readFile(join(spec.workspaceDir, 'container.log'), 'utf8').catch(
+      () => null,
+    );
+  };
+  const docker = {
+    async createContainer(_name: string, spec: ContainerSpec) {
+      state.specs.push(spec);
+      return 'fake-container';
+    },
+    async startContainer() {},
+    async stopContainer(id: string, graceSec: number) {
+      state.stopped.push({ id, graceSec });
+      if (stopDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, stopDelayMs));
+    },
+    async killContainer(id: string) {
+      state.killed.push(id);
+    },
+    async removeContainer(id: string) {
+      state.removed.push(id);
+      await removedSnapshot(state.specs[0]);
+      return true;
+    },
+    async inspectState() {
+      return { running: true, exitCode: null };
+    },
+    async logs() {
+      state.logsCalls += 1;
+      return logs;
+    },
+  } as unknown as DockerEngine;
+  return { docker, state };
+}
+
+describe('abortAndReadUsage', () => {
+  async function setup(logs: string, stopDelayMs = 0) {
+    const workdirRoot = await mkdtemp(join(tmpdir(), 'secondloop-abort-usage-'));
+    const { docker, state } = abortDocker(logs, stopDelayMs);
+    const owner = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 128, cpus: 0.5, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'fixture/model',
+      pollIntervalMs: 60_000,
+    });
+    const { jobId } = await owner.dispatchSkillJob(
+      makeDispatchSkillJobParams({
+        runId: `run-abort-${Date.now().toString(36)}`,
+        nodeId: 'node-abort',
+        attempt: 1,
+        skillUri: 'skill://nonexistent-skill-for-abort-test',
+        callbackUrl: 'http://127.0.0.1:9/callback',
+        callbackSecret: CALLBACK_SECRET,
+        budget: { maxTokens: 1 },
+      }),
+    );
+    return {
+      owner,
+      jobId,
+      state,
+      workspaceDir: state.specs[0]?.workspaceDir ?? '',
+      workdirRoot,
+      async done() {
+        await owner.cleanup().catch(() => {});
+        await rm(workdirRoot, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('reads the SIGTERM-flushed metrics, writes container.log and keeps it for diagnosis', async () => {
+    const logs = [
+      'harness noise',
+      JSON.stringify({
+        ok: false,
+        error: 'aborted',
+        metrics: {
+          promptTokens: 2_228_101,
+          completionTokens: 44_425,
+          sandboxSeconds: 697,
+          modelCalls: 58,
+          durationMs: 696_958,
+        },
+      }),
+    ].join('\n');
+    const fixture = await setup(logs);
+    try {
+      const usage = await fixture.owner.abortAndReadUsage(fixture.jobId);
+
+      expect(usage).toMatchObject({
+        promptTokens: 2_228_101,
+        completionTokens: 44_425,
+        sandboxSeconds: 697,
+        modelCalls: 58,
+        durationMs: 696_958,
+      });
+      expect(fixture.state.stopped).toEqual([{ id: 'fake-container', graceSec: 5 }]);
+      expect(fixture.state.logsCalls).toBe(1);
+      expect(fixture.state.removed).toEqual(['fake-container']);
+      expect(fixture.state.containerLogAtRemove).toBe(logs);
+      // P2-5: the workspace is not removed, so the flushed log survives like `finish()`.
+      expect((await stat(fixture.workspaceDir)).isDirectory()).toBe(true);
+      await expect(readFile(join(fixture.workspaceDir, 'container.log'), 'utf8')).resolves.toBe(
+        logs,
+      );
+      await expect(fixture.owner.abortAndReadUsage(fixture.jobId)).resolves.toBeUndefined();
+    } finally {
+      await fixture.done();
+    }
+  });
+
+  it('returns undefined when the container output carried no metrics but still cleans up', async () => {
+    const logs = '{"ok":false,"error":"container died"}';
+    const fixture = await setup(logs);
+    try {
+      await expect(fixture.owner.abortAndReadUsage(fixture.jobId)).resolves.toBeUndefined();
+      expect(fixture.state.removed).toEqual(['fake-container']);
+      expect((await stat(fixture.workspaceDir)).isDirectory()).toBe(true);
+    } finally {
+      await fixture.done();
+    }
+  });
+
+  it('coalesces concurrent aborts and never lets killJob race the SIGTERM flush', async () => {
+    const logs = JSON.stringify({
+      ok: false,
+      error: 'aborted',
+      metrics: { promptTokens: 10, completionTokens: 2, sandboxSeconds: 3, modelCalls: 1, durationMs: 4 },
+    });
+    const fixture = await setup(logs, 25);
+    try {
+      const [first, second, killed] = await Promise.all([
+        fixture.owner.abortAndReadUsage(fixture.jobId),
+        fixture.owner.abortAndReadUsage(fixture.jobId),
+        fixture.owner.killJob(fixture.jobId),
+      ]);
+
+      expect(first).toMatchObject({ promptTokens: 10, modelCalls: 1, durationMs: 4 });
+      expect(second).toEqual(first);
+      expect(killed).toBeUndefined();
+      // One SIGTERM, one log read, one removal, and the concurrent kill never SIGKILLs.
+      expect(fixture.state.stopped).toHaveLength(1);
+      expect(fixture.state.logsCalls).toBe(1);
+      expect(fixture.state.removed).toEqual(['fake-container']);
+      expect(fixture.state.killed).toEqual([]);
+    } finally {
+      await fixture.done();
+    }
+  });
+
+  it('is a no-op for an unknown job id', async () => {
+    const fixture = await setup('{"ok":false}');
+    try {
+      await expect(fixture.owner.abortAndReadUsage('job-missing')).resolves.toBeUndefined();
+      expect(fixture.state.stopped).toEqual([]);
+      expect(fixture.state.logsCalls).toBe(0);
+      expect(fixture.state.removed).toEqual([]);
+    } finally {
+      await fixture.done();
+    }
+  });
 });
