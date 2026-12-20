@@ -318,12 +318,15 @@ export function stateFromProducedArtifacts(
   // on purpose — a live wait must not be masked by a pruned sibling.
   if (producedStates.some((state) => state === 'waiting_approval')) return 'waiting_approval';
   if (producedStates.some((state) => state === 'aborted')) return 'aborted';
-  // A partial success is not a skip: a step that produced at least one artifact ran, so a
-  // single succeeded product settles it even when a sibling was pruned.
-  if (producedStates.some((state) => state === 'succeeded')) return 'succeeded';
   // Only when every product was skipped is the step itself skipped. Without this a step that
   // started but whose only output was skipped fell through to `running` and spun forever.
   if (producedStates.every((state) => state === 'skipped')) return 'skipped';
+  // A partial success is not a skip: a step that produced at least one artifact ran, so
+  // succeeded-plus-pruned settles it as succeeded — but only once nothing is still queued or
+  // running, so a sibling output still generating keeps the step honest as running.
+  if (producedStates.every((state) => state === 'succeeded' || state === 'skipped')) {
+    return 'succeeded';
+  }
   // Not `running` blindly: a step whose output is merely absent has not necessarily started.
   // Claiming it runs leaves a node spinning that the planner has not reached yet — what a
   // downstream node showed while an upstream checkpoint was still waiting on a human.

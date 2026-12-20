@@ -426,6 +426,8 @@ describe('stateFromProducedArtifacts closes on a terminal product', () => {
     expect(stateFromProducedArtifacts(['queued'], started)).toBe('running');
     expect(stateFromProducedArtifacts(['queued'], [])).toBe('queued');
     expect(stateFromProducedArtifacts([], started)).toBe('running');
+    // A finished sibling does not hide an output still generating: keep the step running.
+    expect(stateFromProducedArtifacts(['succeeded', 'queued'], started)).toBe('running');
   });
 });
 
