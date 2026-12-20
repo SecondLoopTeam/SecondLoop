@@ -1,11 +1,16 @@
 import type {
   ArtifactEnvelope,
   ArtifactNode,
+  BlackboardSnapshot,
   GraphIR,
   MediaKind,
+  SecretRef,
+  SharedAssetMeta,
+  SharedParamMeta,
   StepNode,
 } from '../contracts/graph.js';
 import { canonicalJson, sha256Hex } from '../crypto/index.js';
+import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 
 /**
  * The multi-dimensional `inputHash`.
@@ -108,17 +113,135 @@ export function effectiveNodeConfig(
 }
 
 /**
+ * The V2 pieces that extend a blackboard hash beyond the v1 `entries` + `assetUris`.
+ *
+ * All of these are optional so the two-argument call sites keep producing the exact v1 hash
+ * they always did (`sha256Hex({ entries, assetUris })`), which is what keeps old drafts' cached
+ * `contentHash` compatible.
+ */
+export interface BlackboardHashExtras {
+  params?: readonly SharedParamMeta[];
+  secretRefs?: Record<string, SecretRef>;
+  assets?: readonly SharedAssetMeta[];
+}
+
+function extrasSecretKeys(extras: BlackboardHashExtras): Set<string> {
+  const keys = new Set<string>();
+  for (const param of extras.params ?? []) if (param.secret) keys.add(param.key);
+  if (extras.secretRefs !== undefined) {
+    for (const key of Object.keys(extras.secretRefs)) keys.add(key);
+  }
+  return keys;
+}
+
+/**
  * Hash a blackboard snapshot from its entries and asset URIs.
  *
  * The stored `contentHash` is trusted only when the caller froze the snapshot; a caller
  * that just mutated `entries` must recompute, otherwise a stale hash would make a changed
  * blackboard hit the cache.
+ *
+ * The optional `extras` fold in the V2 fields (Issue #33): parameter metadata (never a
+ * sensitive plaintext), only the `version` of each secret ref, and each asset's identity +
+ * `contentSha256`/`uploaded` state. When `extras` is omitted the result is byte-identical to
+ * the v1 hash. Entries whose key is sensitive are always excluded so a plaintext can never
+ * reach the hash.
  */
 export function computeBlackboardContentHash(
   entries: Record<string, unknown>,
   assetUris: Record<string, string>,
+  extras?: BlackboardHashExtras,
 ): string {
-  return sha256Hex(canonicalJson({ entries, assetUris }));
+  if (extras === undefined) {
+    return sha256Hex(canonicalJson({ entries, assetUris }));
+  }
+
+  const secretKeys = extrasSecretKeys(extras);
+  const safeEntries: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entries)) {
+    if (secretKeys.has(key)) continue;
+    safeEntries[key] = value;
+  }
+  const params = (extras.params ?? [])
+    .map((param) => ({ key: param.key, type: param.type ?? 'string', secret: param.secret }))
+    .sort((left, right) => left.key.localeCompare(right.key));
+  const secretVersions: Record<string, number> = {};
+  for (const [key, ref] of Object.entries(extras.secretRefs ?? {})) {
+    secretVersions[key] = ref.version;
+  }
+  const assets = (extras.assets ?? [])
+    .map((asset) => ({
+      slotId: asset.slotId,
+      uploaded: asset.uploaded,
+      contentSha256: asset.contentSha256 ?? null,
+    }))
+    .sort((left, right) => left.slotId.localeCompare(right.slotId));
+
+  return sha256Hex(
+    canonicalJson({ entries: safeEntries, assetUris, params, secretRefs: secretVersions, assets }),
+  );
+}
+
+/** The explicit `{{param:key}}` / `{{asset:name}}` references a single step makes. */
+export interface BlackboardReferenceSet {
+  params?: Iterable<string>;
+  assets?: Iterable<string>;
+}
+
+/**
+ * The per-step blackboard hash used inside a step's `inputHash` (Issue #33 caching rules).
+ *
+ * Everything that is globally injected into every step's context is covered for every step —
+ * non-sensitive `entries`, all uploaded asset identities/`contentSha256`, and parameter
+ * metadata — so changing a brand tone or swapping a reference image invalidates the whole
+ * unlocked downstream subtree.
+ *
+ * The one thing that must *not* leak across steps is a sensitive secret: its `version` enters
+ * the hash only when the step explicitly references that key, so re-filling a secret only
+ * re-runs the steps that name it.
+ *
+ * Sensitive plaintext is never in `entries`; any such key is filtered defensively so it can
+ * never reach the hash regardless.
+ */
+export function computeReferencedBlackboardHash(
+  snapshot: BlackboardSnapshot,
+  refs: BlackboardReferenceSet = {},
+): string {
+  const normalized = normalizeBlackboard(snapshot);
+  const secretKeys = secretParamKeys(normalized);
+
+  const safeEntries: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(normalized.entries)) {
+    if (secretKeys.has(key)) continue;
+    safeEntries[key] = value;
+  }
+
+  const params = normalized.params
+    .map((param) => ({ key: param.key, type: param.type ?? 'string', secret: param.secret }))
+    .sort((left, right) => left.key.localeCompare(right.key));
+  const assets = normalized.assets
+    .map((asset) => ({
+      slotId: asset.slotId,
+      uploaded: asset.uploaded,
+      contentSha256: asset.contentSha256 ?? null,
+    }))
+    .sort((left, right) => left.slotId.localeCompare(right.slotId));
+
+  const referencedSecretVersions: Record<string, number> = {};
+  for (const key of [...refs.params ?? []].sort()) {
+    const ref = normalized.secretRefs[key];
+    if (ref !== undefined) referencedSecretVersions[key] = ref.version;
+  }
+
+  return sha256Hex(
+    canonicalJson({
+      entries: safeEntries,
+      assetUris: normalized.assetUris,
+      params,
+      assets,
+      secretRefs: referencedSecretVersions,
+    }),
+  );
 }
 
 /**

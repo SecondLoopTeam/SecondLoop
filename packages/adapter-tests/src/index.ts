@@ -37,6 +37,8 @@ export type {
 } from './browser-provider.suite.js';
 export { describeBrowserProviderContract } from './browser-provider.suite.js';
 
+export { createInMemorySecretVault, describeSecretVaultPortContract } from './secret-vault.suite.js';
+
 export {
   FAKE_UPSTREAM_API_KEY,
   contentDigest,

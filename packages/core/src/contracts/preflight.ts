@@ -1,6 +1,6 @@
 import type { ProviderRole, SettingsResponse, SkillSummary } from '../api/contract.js';
 import type { BrowserProfileSummary } from './browser.js';
-import type { GraphIR } from './graph.js';
+import type { BlackboardSnapshot, GraphIR } from './graph.js';
 
 /**
  * The pure contracts behind the pre-run check.
@@ -41,4 +41,11 @@ export interface PreflightInput {
   skills: readonly SkillSummary[];
   skillsUnavailable: boolean;
   browserProfiles: readonly BrowserProfileSummary[];
+  /**
+   * The draft's blackboard, when available.
+   *
+   * Optional so existing callers keep compiling; the empty-value / pending-asset checks (2A,
+   * implemented in WP4) read this and emit `suggest`-level items rather than hard blocks.
+   */
+  blackboard?: BlackboardSnapshot;
 }

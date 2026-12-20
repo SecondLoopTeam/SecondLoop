@@ -288,3 +288,4 @@ export interface PlatformAdapters {
 }
 
 export * from './browser.js';
+export * from './secret-vault.js';

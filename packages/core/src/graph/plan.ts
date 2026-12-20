@@ -1,6 +1,7 @@
 import type {
   ArtifactEnvelope,
   ArtifactNode,
+  BlackboardSnapshot,
   GraphIR,
   RerunScope,
   StepNode,
@@ -8,10 +9,12 @@ import type {
 import { projectLegacyBrowserConfig } from './config-compat.js';
 import {
   computeInputHash,
+  computeReferencedBlackboardHash,
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
   stepSourceIdentity,
 } from './input-hash.js';
+import { collectInterpolationReferences } from './interpolate.js';
 import {
   collectDownstream,
   collectDownstreamSkippingEdges,
@@ -91,6 +94,16 @@ export interface ExecutionPlan {
 export interface PlanOptions {
   graph: GraphIR;
   blackboardContentHash: string;
+  /**
+   * The full blackboard snapshot, when available.
+   *
+   * When present, each step's blackboard hash is computed from it with
+   * {@link computeReferencedBlackboardHash}: globally-injected non-secret params and assets
+   * invalidate every step, while a sensitive secret's `version` invalidates only the steps that
+   * explicitly reference that key. When absent, the precomputed `blackboardContentHash` is used
+   * unchanged (the full-hash compatibility fallback).
+   */
+  blackboard?: BlackboardSnapshot;
   /** Artifacts already produced for this run, keyed by producing *artifact* node id. */
   artifactsByNode: ReadonlyMap<string, ArtifactEnvelope>;
   /**
@@ -122,6 +135,39 @@ export interface PlanOptions {
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
   /** Per-node loop iteration counters, already resolved by the caller. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
+}
+
+function collectStepBlackboardReferences(node: StepNode): { params: string[]; assets: string[] } {
+  const params = new Set<string>();
+  const assets = new Set<string>();
+  const ingest = (text: string | undefined): void => {
+    if (text === undefined) return;
+    const refs = collectInterpolationReferences(text);
+    for (const key of refs.params) params.add(key);
+    for (const name of refs.assets) assets.add(name);
+  };
+  const walk = (value: unknown): void => {
+    if (typeof value === 'string') {
+      ingest(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+      return;
+    }
+    if (value !== null && typeof value === 'object') {
+      for (const item of Object.values(value as Record<string, unknown>)) walk(item);
+    }
+  };
+  if (node.lightSpec !== undefined) {
+    ingest(node.lightSpec.prompt);
+    walk(node.lightSpec.transformConfig);
+  }
+  walk(node.config);
+  if (node.skillRef?.variant?.skillMarkdown !== undefined) {
+    ingest(node.skillRef.variant.skillMarkdown);
+  }
+  return { params: [...params], assets: [...assets] };
 }
 
 /**
@@ -262,11 +308,21 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         (skillId === undefined ? undefined : options.configDefaultsBySkill?.get(skillId)) ?? {};
       const effectiveConfig = projectLegacyBrowserConfig(effectiveNodeConfig(node, defaults));
 
+      // The per-step blackboard contribution: referenced-secret-scoped when the full snapshot
+      // is available, otherwise the precomputed full hash (compatibility fallback).
+      const blackboardContributionHash =
+        options.blackboard === undefined
+          ? options.blackboardContentHash
+          : computeReferencedBlackboardHash(
+              options.blackboard,
+              collectStepBlackboardReferences(node),
+            );
+
       const inputHash = computeInputHash({
         upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
         sourceIdentity: stepSourceIdentity(node),
         nodeConfig: effectiveConfig,
-        blackboardContentHash: options.blackboardContentHash,
+        blackboardContentHash: blackboardContributionHash,
         humanRevisionInstructions: options.revisionInstructionsByNode?.get(nodeId) ?? [],
         loopIteration,
       });

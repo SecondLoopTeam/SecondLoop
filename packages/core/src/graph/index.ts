@@ -1,9 +1,10 @@
-export type { InputHashComponents } from './input-hash.js';
+export type { InputHashComponents, BlackboardHashExtras, BlackboardReferenceSet } from './input-hash.js';
 export { LEGACY_BROWSER_CONFIG_KEYS, projectLegacyBrowserConfig } from './config-compat.js';
 export {
   artifactNodes,
   computeBlackboardContentHash,
   computeInputHash,
+  computeReferencedBlackboardHash,
   consumersOf,
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
@@ -14,6 +15,40 @@ export {
   stepSourceIdentity,
   stepSupportsOutput,
 } from './input-hash.js';
+
+export {
+  SECRET_MASK,
+  SECRET_MASK_LABEL,
+  isSecretKey,
+  maskSensitive,
+  normalizeBlackboard,
+  secretParamKeys,
+} from './blackboard.js';
+
+export type {
+  InterpolateResult,
+  InterpolateResolver,
+  InterpolateWarning,
+  InterpolationReferences,
+} from './interpolate.js';
+export { collectInterpolationReferences, interpolate } from './interpolate.js';
+
+export type {
+  BuildSharedContextOptions,
+  SharedAgentContext,
+  SharedAssetView,
+  SharedParamView,
+  SharedSettingsPatch,
+} from './shared-settings.js';
+export {
+  buildSharedContextForAgent,
+  describeSecretRefs,
+  maskedSecretKeys,
+  mergeSharedSettings,
+  secretMask,
+} from './shared-settings.js';
+
+export { SCRUB_PLACEHOLDER, scrubKnownSecrets, scrubPatterns } from './scrub.js';
 
 export { cardinalityMatches, compareDataTypes, mediaMatches, worstState } from './data-type.js';
 

@@ -323,12 +323,94 @@ export interface NodeBudget {
   maxTokens?: number;
 }
 
+/**
+ * The value type of one shared parameter (Issue #33 V2 blackboard).
+ *
+ * Secret parameters are constrained to `string` at the storage layer: a JSON object cannot be
+ * partially masked or interpolated unambiguously, so a sensitive value is always a scalar.
+ */
+export type SharedParamType = 'string' | 'number' | 'boolean' | 'json';
+
+/**
+ * Metadata for one shared parameter of the V2 blackboard.
+ *
+ * The value itself never lives in the snapshot JSON: a non-secret value rides in
+ * {@link BlackboardSnapshot.entries}, while a secret value lives encrypted behind
+ * {@link SecretRef} and only its `version`/`filled` state is echoed here. That physical split
+ * is what keeps a sensitive plaintext out of every draft / run / undo JSON by construction.
+ */
+export interface SharedParamMeta {
+  /** Stable key referenced from prompts as `{{param:key}}`. */
+  key: string;
+  label?: string;
+  type?: SharedParamType;
+  description?: string;
+  /** When true the value is stored encrypted in the vault, never in `entries`. */
+  secret: boolean;
+}
+
+/**
+ * A pointer to an encrypted secret in the vault.
+ *
+ * `version` is the only mutable component folded into a step's referenced hash, so bumping a
+ * secret invalidates exactly the steps that explicitly reference it. `filled` lets the UI and
+ * pre-flight degrade gracefully to "待填写" when the vault entry was deleted (e.g. after an
+ * undo resurrected a `secretRefs` row).
+ */
+export interface SecretRef {
+  vaultId: string;
+  version: number;
+  filled: boolean;
+}
+
+/**
+ * Metadata for one shared asset (uploaded file or a not-yet-uploaded slot).
+ *
+ * `slotId` is the stable identity; `name` is the readable filename shown to the operator.
+ * `uploaded:false` marks a pending slot created by the AI or the user, which the UI renders as
+ * a dashed "上传文件" card. `contentSha256` is what makes replacing a file invalidate the
+ * downstream cache even when the slot id and name are unchanged.
+ */
+export interface SharedAssetMeta {
+  slotId: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  purpose?: string;
+  uploaded: boolean;
+  /** Internal storage key — never surfaced to the model or the operator. */
+  uri?: string;
+  contentSha256?: string;
+}
+
 export interface BlackboardSnapshot {
   version: number;
   /** SHA256 of canonicalized JSON plus the hashes of every referenced asset. */
   contentHash: string;
+  /** Non-sensitive shared parameters only, keyed by name. A secret value never lands here. */
   entries: Record<string, unknown>;
+  /** Compat view of uploaded asset storage keys; always kept in sync with `assets`. */
   assetUris: Record<string, string>;
+  /**
+   * V2 additions. Optional on a raw v1 snapshot and always populated after
+   * {@link normalizeBlackboard}; every read path normalises first, so consumers may treat a
+   * normalised {@link BlackboardSnapshotV2} as authoritative.
+   */
+  params?: SharedParamMeta[];
+  secretRefs?: Record<string, SecretRef>;
+  assets?: SharedAssetMeta[];
+}
+
+/**
+ * A snapshot that has been through {@link normalizeBlackboard}: every V2 field is present.
+ *
+ * Kept as a distinct type so hashing / sandbox-writing / API entry points can require the
+ * fully-populated shape while persistence still round-trips v1 drafts unchanged.
+ */
+export interface BlackboardSnapshotV2 extends BlackboardSnapshot {
+  params: SharedParamMeta[];
+  secretRefs: Record<string, SecretRef>;
+  assets: SharedAssetMeta[];
 }
 
 export interface ArtifactEnvelope {
