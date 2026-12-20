@@ -35,6 +35,8 @@ export interface TopBarProps {
   canRun: boolean;
   isRunning: boolean;
   isDark: boolean;
+  /** The build status pill + resume badge, when a build job is live (Issue #35). */
+  buildSlot?: ReactNode;
   /** A draft edit that no in-flight run will see; the banner names it. */
   onOpenWorkflowMenu(): void;
   onOpenRunMenu(): void;
@@ -132,6 +134,7 @@ export function TopBar(props: TopBarProps) {
           </span>
           <Icon name="expand_more" size={14} className="text-text-secondary" />
         </button>
+        {props.buildSlot ?? null}
         <button
           type="button"
           onClick={props.onOpenRunMenu}

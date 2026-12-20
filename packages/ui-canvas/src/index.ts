@@ -155,6 +155,22 @@ export type { NodeRuntime, NodeStream, NodeUsage, ToolActivity, ToolActivityStat
 export { useRunStream } from './useRunStream.js';
 export type { RunStreamOptions, RunStreamState } from './useRunStream.js';
 
+export { useBuildJobStream } from './useBuildJobStream.js';
+export type { BuildStreamOptions, BuildStreamState } from './useBuildJobStream.js';
+
+export {
+  initBuildProgress,
+  projectBuildEvent,
+} from './build-progress.js';
+export type {
+  BuildJobUiStatus,
+  BuildProgressState,
+  BuildSettledSummary,
+  BuildStage,
+  BuildStageKey,
+  BuildStageStatus,
+} from './build-progress.js';
+
 export { ApiRequestError } from './http-error.js';
 export { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 
