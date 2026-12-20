@@ -32,6 +32,7 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
+  OBJECTIVE_FIDELITY_RULES,
   renderGraphMutationExample,
 } from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
@@ -432,6 +433,8 @@ function buildPrompt(params: ProposeParams, context: ScopeContext, repair?: stri
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
+    '',
+    ...OBJECTIVE_FIDELITY_RULES,
     '',
     'Well-formedness rules (the resulting graph is validated; a violation rejects the whole proposal):',
     '- The graph must contain at least one ENTRY artifact: an artifact node that no edge feeds (normally with a sourceInput) and that feeds a downstream step. Without one the graph cannot start running.',

@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   BrowserActionResult,
   BrowserCheckpoint,
@@ -35,6 +35,7 @@ import type {
   SelfhostBrowserSnapshot,
 } from './browser-provider.js';
 import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-access.js';
+import { buildSelectorCorrectionMessage, SELECTOR_CORRECTION_NEXT_STEP } from './browser-provider.js';
 import { isValidNormalizedPoint } from './browser-som.js';
 
 /**
@@ -77,6 +78,7 @@ const MCP_SERVER_INSTRUCTIONS = [
   '3. 登录墙、验证码、扫码、滑块一律 request_human_login 请操作员处理，不要反复关弹窗或绕圈换链接。',
   '4. 同一页面未变化时不要重复 extract；发布、提交、支付、删除、改密码等不可逆高危操作前先 request_sensitive_action 请求确认。',
   '5. 仅识图模型可用 browser_click_at；纯文本模型始终用 browser_snapshot 的 ref 调 browser_click。截图用 browser_screenshot。',
+  "6. 需要等待时优先用有明确条件的等待：browser_wait({mode:'networkidle'}) 等网络稳定、browser_wait({mode:'selector', value:'…'}) 等目标元素出现；避免反复用固定时长 browser_wait({mode:'timeout'}) 干等浪费轮次。",
   '',
   '输出事实必须来自本会话实际读取的页面；列表页已展示的数据可直接引用列表页 URL。',
 ].join('\n');
@@ -324,6 +326,14 @@ interface GatewaySession {
   pauseRequested: boolean;
   /** True while an `operator_takeover` wait is parked (a tool call is blocked). */
   operatorWaitActive: boolean;
+  /**
+   * Monotonic page-state version (Issue #32). Only tools that can change visible content,
+   * the URL or the scroll position advance it; read-only tools never do. It is part of the
+   * capture dedup key so a changed page is never mistaken for a repeated capture.
+   */
+  pageVersion: number;
+  /** Content hashes of `browser_extract`/`browser_snapshot` results for the current version. */
+  lastCaptures: Map<string, string>;
 }
 
 interface PendingInterruption {
@@ -511,13 +521,14 @@ const TOOL_DEFINITIONS = [
   {
     name: 'browser_extract',
     description:
-      "Extract readable text, links, tables or structured cards from the page or a selector. mode:'text'/'markdown' return readable text; 'links' returns JSON [{text,href}]; 'table_json' returns nested table arrays; 'cards' returns JSON cards with title/text/href/metrics/labels/groupBy (labels only from page-provided semantics; unlabeled numbers have label:null). maxChars defaults to 16000 and truncates the head with truncated:true.",
+      "Extract readable text, links, tables or structured cards from the page or a selector. mode:'text'/'markdown' return readable text; 'links' returns JSON [{text,href}]; 'table_json' returns nested table arrays; 'cards' returns JSON cards with title/text/href/metrics/labels/groupBy (labels only from page-provided semantics; unlabeled numbers have label:null). maxChars defaults to 16000 and truncates the head with truncated:true. A 'cards' selector must resolve to a light-DOM scope; an element inside an open shadow root is not supported.",
     inputSchema: {
       type: 'object',
       properties: {
         selector: {
           type: 'string',
-          description: 'Optional CSS selector scoping the extraction (defaults to the whole page).',
+          description:
+            'Optional CSS or Playwright selector (supports :has-text() and text= syntax) scoping the extraction (defaults to the whole page).',
         },
         mode: {
           type: 'string',
@@ -1274,6 +1285,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           createdAtMs: Date.now(),
           pauseRequested: false,
           operatorWaitActive: false,
+          pageVersion: 0,
+          lastCaptures: new Map(),
         };
         sessions.set(identity, session);
         // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
@@ -1308,6 +1321,29 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     } finally {
       creating.delete(identity);
     }
+  }
+
+  /**
+   * Advance the page-state version (Issue #32). Called only after a call that may change
+   * visible content / URL / scroll position, or after a human login / takeover resume.
+   */
+  function bumpPageVersion(session: GatewaySession): void {
+    session.pageVersion += 1;
+    session.lastCaptures.clear();
+  }
+
+  /** Short Chinese anti-duplicate hint; deliberately carries no sandbox path (unknown here). */
+  function duplicateCaptureHint(toolName: string): string {
+    return `[页面未变化] 与上次相同参数的 ${toolName} 结果完全一致，请直接复用前文已有数据推进下一步，不要重复提取。`;
+  }
+
+  /** Remember the capture hash for the current page version; true when it is a repeat. */
+  function isDuplicateCapture(session: GatewaySession, key: string, hash: string): boolean {
+    const versionedKey = `${String(session.pageVersion)}|${key}`;
+    const previous = session.lastCaptures.get(versionedKey);
+    if (previous === hash) return true;
+    session.lastCaptures.set(versionedKey, hash);
+    return false;
   }
 
   function toolResult(
@@ -1769,6 +1805,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (resolved === null) return;
     try {
       await extras.injectState(session.sessionId, resolved.state, { targetUrl: url });
+      // Injecting a remembered site session may change the visible page state.
+      bumpPageVersion(session);
     } catch {
       // Injection is best-effort; a failure must not break the navigation itself.
     }
@@ -1828,6 +1866,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       if (preGate === 'resumed') {
         // A normal hand-back is not a failed tool call (P2-6): keep `ok=true` so the
         // execution log does not paint a successful resume red as a failure.
+        const gateSession = sessions.get(claimIdentity(claims));
+        if (gateSession !== undefined) bumpPageVersion(gateSession);
         endDetail = '人工接管已结束，等待重新快照';
         return toolResult({ status: 'operator_takeover_resumed', message: OPERATOR_RESUME_NOTICE });
       }
@@ -1856,7 +1896,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         ok = false;
         endDetail = summariseToolError(resultText(result));
       }
-      if (postGate === 'resumed') return withOperatorResumeNote(result);
+      if (postGate === 'resumed') {
+        const gateSession = sessions.get(claimIdentity(claims));
+        if (gateSession !== undefined) bumpPageVersion(gateSession);
+        return withOperatorResumeNote(result);
+      }
       return result;
     } catch (error) {
       ok = false;
@@ -1923,6 +1967,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           authWall = after.authWall;
         }
         if (authWall === undefined) {
+          // Dismissing the wall changed the visible page; the cache belongs to the old state.
+          bumpPageVersion(session);
           return { kind: 'cleared', snapshot: current };
         }
       }
@@ -1951,6 +1997,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         hint: authWallHintZh(kind),
       }),
     });
+    if (result.outcome === 'resumed') bumpPageVersion(session);
     return {
       kind: 'paused',
       result: toolResult({
@@ -1993,6 +2040,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           ...(hint === undefined ? {} : { hint }),
         }),
       });
+      if (result.outcome === 'resumed') bumpPageVersion(session);
       return toolResult({
         status: result.outcome,
         ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
@@ -2018,6 +2066,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             ? waitUntil
             : undefined,
         );
+        bumpPageVersion(session);
         // Issue #25 Cap2: a goto can land straight on a login wall / modal / captcha / QR /
         // slider. Detect it deterministically, try one close, else pause for a human login.
         const gotoWallFlow = await resolveAuthWallFlow(
@@ -2052,6 +2101,21 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (rest.elementsTruncated === true) {
           payload['notice'] =
             '元素数量超出上限，已按顶层弹窗/视口内优先排序后截断；如需更多元素请滚动或关闭弹窗后重新获取页面快照。';
+        }
+        // Issue #32 P0-1: same-page dedup for snapshots (including mode:'structured'). The
+        // provider reuses its previous snapshot generation when the interactive-ref
+        // fingerprint is unchanged, so refs already returned earlier stay valid while this
+        // payload is suppressed. `snapshotId`/refs are deliberately part of the hash: a
+        // rotated generation can never be swallowed. The screenshot bytes are hashed too,
+        // so a changed canvas/video frame still returns a fresh image.
+        const snapshotKey = `browser_snapshot|${snapshotOptions.mode ?? 'text'}|screenshot=${String(snapshotOptions.includeScreenshot)}`;
+        const snapshotHash = createHash('sha256')
+          .update(JSON.stringify(payload))
+          .update('\u0000')
+          .update(typeof screenshotBase64 === 'string' ? screenshotBase64 : '')
+          .digest('hex');
+        if (isDuplicateCapture(session, snapshotKey, snapshotHash)) {
+          return toolResult(duplicateCaptureHint('browser_snapshot'));
         }
         if (typeof screenshotBase64 === 'string' && screenshotBase64 !== '') {
           return toolResult(payload, false, [
@@ -2111,6 +2175,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             true,
           );
         }
+        bumpPageVersion(session);
         if (coordinateResult.newTab !== undefined) {
           return toolResult({
             ...coordinateResult,
@@ -2143,6 +2208,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             true,
           );
         }
+        bumpPageVersion(session);
         if (result.newTab !== undefined) {
           return toolResult({
             ...result,
@@ -2173,19 +2239,56 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           const { reason, nextStep } = classifyBrowserActionError(message);
           return toolResult({ status: 'failed', reason, message, nextStep }, true);
         }
+        bumpPageVersion(session);
         return toolResult(result);
       }
       case 'browser_extract': {
-        const mode = asString(args.mode);
-        const result = await provider.extract({
-          sessionId: session.sessionId,
-          ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
-          mode:
-            mode === 'markdown' || mode === 'links' || mode === 'table_json' || mode === 'cards'
-              ? mode
-              : 'text',
-          ...(typeof args.maxChars === 'number' ? { maxChars: args.maxChars } : {}),
-        });
+        const rawMode = asString(args.mode);
+        const mode =
+          rawMode === 'markdown' || rawMode === 'links' || rawMode === 'table_json' || rawMode === 'cards'
+            ? rawMode
+            : 'text';
+        const selector = asString(args.selector);
+        const maxChars = typeof args.maxChars === 'number' ? args.maxChars : undefined;
+        let result: { content: string; truncated: boolean; url: string };
+        try {
+          result = await provider.extract({
+            sessionId: session.sessionId,
+            ...(selector === undefined ? {} : { selector }),
+            mode,
+            ...(maxChars === undefined ? {} : { maxChars }),
+          });
+        } catch (error) {
+          // Issue #32: never leak the raw `querySelector` SyntaxError; return a structured
+          // Chinese correction the model can act on in one step.
+          const raw = error instanceof Error ? error.message : String(error);
+          if (raw.startsWith('选择器 ') || /querySelector|is not a valid selector|SyntaxError|selector/iu.test(raw)) {
+            const message = raw.startsWith('选择器 ') ? raw : buildSelectorCorrectionMessage(selector);
+            return toolResult(
+              {
+                status: 'failed',
+                reason: 'invalid_selector',
+                message,
+                nextStep: SELECTOR_CORRECTION_NEXT_STEP,
+              },
+              true,
+            );
+          }
+          return toolResult(
+            { status: 'failed', reason: 'extract_failed', message: raw },
+            true,
+          );
+        }
+        // Issue #32: deterministic same-page dedup. Identical parameters on the same
+        // pageVersion whose returned content hashes the same collapse to a short Chinese
+        // hint; changed content (dynamic page, version not advanced) still returns fresh.
+        const key = `browser_extract|${mode}|${selector ?? ''}|${String(maxChars ?? 'default')}`;
+        const hash = createHash('sha256')
+          .update(`${result.content}\u0000${String(result.truncated)}\u0000${result.url}`)
+          .digest('hex');
+        if (isDuplicateCapture(session, key, hash)) {
+          return toolResult(duplicateCaptureHint('browser_extract'));
+        }
         return toolResult(result);
       }
       case 'browser_scroll': {
@@ -2205,6 +2308,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
           ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
         });
+        bumpPageVersion(session);
         return toolResult(result);
       }
       case 'browser_press_key': {
@@ -2215,6 +2319,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           ? args.modifiers.filter((entry): entry is string => typeof entry === 'string')
           : undefined;
         const result = await extras.pressKey.call(provider, session.sessionId, key, modifiers);
+        bumpPageVersion(session);
         return toolResult(result);
       }
       case 'browser_wait': {
@@ -2232,11 +2337,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       }
       case 'browser_back': {
         if (extras.back === undefined) return toolResult('当前浏览器提供方不支持后退', true);
-        return toolResult(await extras.back.call(provider, session.sessionId));
+        const result = await extras.back.call(provider, session.sessionId);
+        bumpPageVersion(session);
+        return toolResult(result);
       }
       case 'browser_forward': {
         if (extras.forward === undefined) return toolResult('当前浏览器提供方不支持前进', true);
-        return toolResult(await extras.forward.call(provider, session.sessionId));
+        const result = await extras.forward.call(provider, session.sessionId);
+        bumpPageVersion(session);
+        return toolResult(result);
       }
       case 'browser_hover': {
         if (extras.hover === undefined) return toolResult('当前浏览器提供方不支持悬停', true);
@@ -2250,9 +2359,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           : [];
         if (values.length === 0) return toolResult('browser_select 需要 values 数组', true);
         if (extras.select === undefined) return toolResult('当前浏览器提供方不支持下拉选择', true);
-        return toolResult(
-          await extras.select.call(provider, session.sessionId, targetOf(args), values),
-        );
+        const result = await extras.select.call(provider, session.sessionId, targetOf(args), values);
+        bumpPageVersion(session);
+        return toolResult(result);
       }
       case 'browser_tabs': {
         if (extras.tabs === undefined) return toolResult('当前浏览器提供方不支持标签页', true);
@@ -2264,7 +2373,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (extras.switchTab === undefined) {
           return toolResult('当前浏览器提供方不支持切换标签页', true);
         }
-        return toolResult(await extras.switchTab.call(provider, session.sessionId, tabId));
+        const result = await extras.switchTab.call(provider, session.sessionId, tabId);
+        bumpPageVersion(session);
+        return toolResult(result);
       }
       case 'browser_screenshot': {
         if (extras.screenshot === undefined) {

@@ -69,6 +69,7 @@ the official page.
   already shown on a list/overview page, extract and summarize them directly from that page
   and cite that page. Never open every item's detail page; at most spot-check 1 item to
   confirm what a field means.
+- 只提取 objective 明确要求的字段；不要自行追加 objective 未点名的字段。
 - Use `browser_extract` with `text`, `markdown`, `links`, `table_json` or `cards`. `cards`
   returns each card's `title`/`href`/`text`/`metrics`; a metric's `label` comes from page
   semantics, and `label: null` means the page gives no semantic name — infer its meaning from

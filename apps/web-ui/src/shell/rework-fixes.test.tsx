@@ -181,4 +181,36 @@ describe('F-13 TopBar hides zero-count pending pill', () => {
     expect(markup).not.toContain('待拍板');
     expect(markup).not.toContain('待登录');
   });
+
+  it('exposes the full workflow name as a title for hover when the bar truncates it', () => {
+    const markup = renderToStaticMarkup(
+      <TopBar
+        workflowName="给定一个抖音用户 id，打开他的主页，抓取最新 20 个视频的点赞数"
+        runLabel="未运行"
+        runTone="idle"
+        warnings={0}
+        errors={0}
+        pendingApprovals={0}
+        pendingLogins={0}
+        deliverableCount={0}
+        canRun
+        isRunning={false}
+        isDark={false}
+        onOpenWorkflowMenu={() => undefined}
+        onOpenRunMenu={() => undefined}
+        onRun={() => undefined}
+        onStop={() => undefined}
+        onFocusApprovals={() => undefined}
+        onTidy={() => undefined}
+        onUndo={() => undefined}
+        onRedo={() => undefined}
+        canUndo={false}
+        canRedo={false}
+        onOpenDeliverables={() => undefined}
+        onToggleTheme={() => undefined}
+        onOpenSettings={() => undefined}
+      />,
+    );
+    expect(markup).toContain('title="给定一个抖音用户 id，打开他的主页，抓取最新 20 个视频的点赞数"');
+  });
 });

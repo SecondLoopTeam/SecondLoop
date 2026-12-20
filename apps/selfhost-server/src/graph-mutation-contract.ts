@@ -142,6 +142,22 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
 ];
 
 /**
+ * Field-fidelity rules for step objectives and artifact contracts; shared verbatim by both
+ * prompts.
+ *
+ * Without these the model reads "最新 20 个" as "also collect publish time and sort by it",
+ * which turns a list page that already shows every requested field into a forced visit to
+ * each item's detail page. The rules only forbid fields the operator did not name; they
+ * never remove a field the operator actually asked for.
+ */
+export const OBJECTIVE_FIDELITY_RULES: readonly string[] = [
+  'Objective 字段忠实性（适用于每个步骤的 objective 与产物 requiredFields / 契约；只保留用户明确点名的字段）：',
+  '- 只把用户在原话中明确点名的字段写进 objective 与 requiredFields / 契约；不得自行追加列表页通常不展示、会逼迫逐条进详情页的附加字段（例如发布时间、评论数/转发数、作者简介、正文全文等）。',
+  '- 用户说「最新 N 条 / 前 N 条」时，按页面展示顺序取前 N 条即可，不要先去查发布时间再排序；只有用户明确要求「按时间排序 / 要发布时间」时才允许出现时间字段。',
+  '- 若某字段确需但仅详情页可见，宁可让 objective 写「列表页可见字段优先，缺失字段标注 null 并说明」，也不要把「必须逐条采集该字段」写成硬要求。',
+];
+
+/**
  * A minimal, fully-valid end-to-end build: one entry artifact, one processing step, one
  * output artifact, and the two `connect`s that wire them.
  *
