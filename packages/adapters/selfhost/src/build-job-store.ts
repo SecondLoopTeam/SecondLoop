@@ -7,12 +7,13 @@ import type {
 import type { RepositoryDb } from '@secondloop/db';
 import {
   appendBuildJobRoundLog,
+  claimBuildJobForContinue,
+  claimBuildJobForRetry,
   failInFlightBuildJobs,
   getBuildJob,
   insertBuildJob,
   listActiveBuildJobs,
   pruneBuildJobs,
-  resetBuildJobForRetry,
   saveBuildJobDraft,
   updateBuildJob,
 } from '@secondloop/db';
@@ -30,14 +31,25 @@ import {
 export interface SelfhostBuildJobStore extends BuildJobPort {
   /** The runner hands its controller here so a stop can abort the live upstream call. */
   registerAbortController(creationId: string, controller: AbortController): void;
+  /** Whether a runner currently holds a controller for this job (double-run guard, P1-2). */
+  hasActiveController(creationId: string): boolean;
+  /** Remember the operator-supplied display name (scrubbed) for the settled workflow (P1-6). */
+  setDisplayName(creationId: string, name: string): void;
+  getDisplayName(creationId: string): string | undefined;
   /** Drop the controller + abort intent once the run finishes (terminal). */
   releaseAbortController(creationId: string): void;
   /** Whether `requestAbort` was called for this id (checked when a controller registers late). */
   wasAbortRequested(creationId: string): boolean;
-  /** Fail every in-flight job a process restart orphaned, keeping draft + timeline. */
-  recoverStale(reason: string, nowMs: number): Promise<number>;
-  /** Reset a job for a clean retry, optionally replacing its instruction. */
-  resetForRetry(creationId: string, instruction: string | undefined, nowMs: number): Promise<void>;
+  /** Fail every in-flight job a process restart orphaned; returns the affected ids. */
+  recoverStale(reason: string, nowMs: number): Promise<string[]>;
+  /** Atomically claim a paused job to continue; null when another click already took it. */
+  claimForContinue(creationId: string, nowMs: number): Promise<BuildJobRecord | null>;
+  /** Atomically claim a recoverable job to retry cleanly; null when not retryable. */
+  claimForRetry(
+    creationId: string,
+    instruction: string | undefined,
+    nowMs: number,
+  ): Promise<BuildJobRecord | null>;
 }
 
 export interface SelfhostBuildJobStoreOptions {
@@ -50,6 +62,8 @@ export function createSelfhostBuildJobStore(
   const { db } = options;
   const controllers = new Map<string, AbortController>();
   const abortRequested = new Set<string>();
+  // Operator-supplied workflow display name, kept in-process only (contract has no column).
+  const displayNames = new Map<string, string>();
 
   return {
     async create(params): Promise<BuildJobRecord> {
@@ -96,29 +110,54 @@ export function createSelfhostBuildJobStore(
       if (abortRequested.has(creationId)) controller.abort();
     },
 
+    hasActiveController(creationId: string): boolean {
+      return controllers.has(creationId);
+    },
+
+    setDisplayName(creationId: string, name: string): void {
+      displayNames.set(creationId, name);
+    },
+
+    getDisplayName(creationId: string): string | undefined {
+      return displayNames.get(creationId);
+    },
+
     releaseAbortController(creationId: string): void {
       controllers.delete(creationId);
       abortRequested.delete(creationId);
+      displayNames.delete(creationId);
     },
 
     wasAbortRequested(creationId: string): boolean {
       return abortRequested.has(creationId);
     },
 
-    async recoverStale(reason: string, nowMs: number): Promise<number> {
+    async recoverStale(reason: string, nowMs: number): Promise<string[]> {
       return await failInFlightBuildJobs(db, reason, nowMs);
     },
 
-    async resetForRetry(
+    async claimForContinue(creationId: string, nowMs: number): Promise<BuildJobRecord | null> {
+      const claimed = await claimBuildJobForContinue(db, creationId, nowMs);
+      if (claimed !== null) {
+        // A fresh cycle: drop any stale abort intent/controller so the new runner is not
+        // immediately aborted by a leftover stop flag.
+        abortRequested.delete(creationId);
+        controllers.delete(creationId);
+      }
+      return claimed;
+    },
+
+    async claimForRetry(
       creationId: string,
       instruction: string | undefined,
       nowMs: number,
-    ): Promise<void> {
-      // A retry is a fresh start: drop any stale abort intent/controller so a leftover stop
-      // flag cannot immediately abort the new cycle when the runner registers its controller.
-      abortRequested.delete(creationId);
-      controllers.delete(creationId);
-      await resetBuildJobForRetry(db, creationId, instruction, nowMs);
+    ): Promise<BuildJobRecord | null> {
+      const claimed = await claimBuildJobForRetry(db, creationId, instruction, nowMs);
+      if (claimed !== null) {
+        abortRequested.delete(creationId);
+        controllers.delete(creationId);
+      }
+      return claimed;
     },
   };
 }

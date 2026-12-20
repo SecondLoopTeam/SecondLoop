@@ -28,11 +28,24 @@ async function main(): Promise<void> {
   // Fail those (keeping their draft + timeline so the operator can retry), then reap expired
   // terminal jobs now and hourly. Best-effort: a DB hiccup must not keep the server from booting.
   try {
-    const recovered = await deps.buildJobs.recoverStale(
-      '服务已重启，建流已中断，可一键重试',
-      Date.now(),
-    );
-    if (recovered > 0) console.log(`[build] recovered ${recovered} interrupted build job(s)`);
+    const reason = '服务已重启，建流已中断，可一键重试';
+    const recovered = await deps.buildJobs.recoverStale(reason, Date.now());
+    // P0-2: each orphaned job gets a `failed` event in `build_events` too, so an open/reconnecting
+    // SSE client learns it failed instead of spinning forever. The active list (Protocol #4)
+    // keeps these recoverable-failed rows visible until their 24h TTL expires.
+    for (const creationId of recovered) {
+      await deps.buildEvents
+        .append(creationId, { kind: 'failed', message: reason })
+        .catch((error: unknown) => {
+          console.error('[build] failed to append recovery event', {
+            creationId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
+    if (recovered.length > 0) {
+      console.log(`[build] recovered ${recovered.length} interrupted build job(s)`);
+    }
     await deps.buildJobs.prune(Date.now());
   } catch (error: unknown) {
     console.error(

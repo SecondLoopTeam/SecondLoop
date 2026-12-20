@@ -7,7 +7,7 @@ import type {
   BuildRoundLogEntry,
   CreateBuildJobParams,
 } from '@secondloop/core';
-import { and, asc, desc, eq, gt, inArray, isNotNull, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import { buildEvents, buildJobs } from './schema.js';
 
@@ -24,15 +24,12 @@ export type BuildJobDb = PgDatabase<any>;
 /** Terminal jobs keep their draft + timeline for 24h before `prune` removes them. */
 export const BUILD_JOB_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** The statuses that mean "a job is in flight or recoverable" (the 2B badge / restart sweep). */
-export const ACTIVE_BUILD_JOB_STATUSES: readonly BuildJobStatus[] = [
-  'queued',
-  'running',
-  'drafting',
-  'repairing',
-  'paused_duplicate',
-  'paused_max_rounds',
-];
+/**
+ * The statuses a completed/abandoned job never returns to. Everything else is *recoverable* —
+ * the 2B badge shows it (Protocol #4): in-flight, soft-paused, restart-failed and manually
+ * stopped jobs all stay visible (while unexpired) so the operator can resume or retry.
+ */
+const TERMINAL_HIDDEN_STATUSES: readonly BuildJobStatus[] = ['completed', 'abandoned'];
 
 /** The in-flight (non-recoverable) statuses a process restart has to fail. */
 export const IN_FLIGHT_BUILD_JOB_STATUSES: readonly BuildJobStatus[] = [
@@ -102,18 +99,26 @@ export async function getBuildJob(db: BuildJobDb, creationId: string): Promise<B
   return row === undefined ? null : toRecord(row);
 }
 
-/** Active + recoverable jobs for a workspace, newest first (2B top-bar badge). */
+/**
+ * Recoverable jobs for a workspace, newest first (2B top-bar badge, Protocol #4).
+ *
+ * Recoverable = not `completed`/`abandoned` and not past its TTL. That deliberately includes
+ * a restart-failed or manually-stopped job (both carry `expires_at = now + 24h`), so a refresh
+ * after a crash or a stop still shows the resume entry until it expires.
+ */
 export async function listActiveBuildJobs(
   db: BuildJobDb,
   workspaceId: string,
 ): Promise<BuildJobRecord[]> {
+  const now = Date.now();
   const rows = await db
     .select()
     .from(buildJobs)
     .where(
       and(
         eq(buildJobs.workspaceId, workspaceId),
-        inArray(buildJobs.status, [...ACTIVE_BUILD_JOB_STATUSES]),
+        notInArray(buildJobs.status, [...TERMINAL_HIDDEN_STATUSES]),
+        or(isNull(buildJobs.expiresAt), gt(buildJobs.expiresAt, now)),
       ),
     )
     .orderBy(desc(buildJobs.updatedAt));
@@ -172,31 +177,59 @@ export async function appendBuildJobRoundLog(
 
 /**
  * Fail every in-flight job a process restart orphaned, keeping its draft + timeline so the
- * operator can still see what happened and retry. Returns how many rows changed.
+ * operator can still see what happened and retry. Returns the affected `creationId`s so the
+ * caller can append a `failed` event for each (the SSE replay needs it — Protocol/P0-2).
  */
 export async function failInFlightBuildJobs(
   db: BuildJobDb,
   reason: string,
   nowMs: number,
-): Promise<number> {
+): Promise<string[]> {
   const changed = await db
     .update(buildJobs)
     .set({ status: 'failed', failureReason: reason, expiresAt: nowMs + BUILD_JOB_TTL_MS, updatedAt: nowMs })
     .where(inArray(buildJobs.status, [...IN_FLIGHT_BUILD_JOB_STATUSES]))
     .returning({ creationId: buildJobs.creationId });
-  return changed.length;
+  return changed.map((row) => row.creationId);
 }
 
 /**
- * Reset a job for a clean retry: optionally replace the instruction, clear the draft and the
- * round log, and drop back to `queued` with no TTL. Used by `retry` (both variants).
+ * Atomically claim a soft-paused job to continue (Protocol: `continue`). A conditional
+ * `WHERE status IN (paused_*) RETURNING` is what stops two concurrent clicks from launching two
+ * runners that would overwrite each other's `AbortController`. Returns the claimed row, or null
+ * when another caller already took it (or the status is not paused).
  */
-export async function resetBuildJobForRetry(
+export async function claimBuildJobForContinue(
+  db: BuildJobDb,
+  creationId: string,
+  nowMs: number,
+): Promise<BuildJobRecord | null> {
+  const rows = await db
+    .update(buildJobs)
+    .set({ status: 'running', failureReason: null, expiresAt: null, updatedAt: nowMs })
+    .where(
+      and(
+        eq(buildJobs.creationId, creationId),
+        inArray(buildJobs.status, ['paused_duplicate', 'paused_max_rounds']),
+      ),
+    )
+    .returning();
+  const row = rows[0];
+  return row === undefined ? null : toRecord(row);
+}
+
+/**
+ * Atomically claim a recoverable job to retry cleanly (Protocol: `retry`, both variants). It
+ * clears the stale draft/round log and resets to round 0 so a bad draft cannot bias the model,
+ * and only fires when the job is actually retryable (`stopped`/`failed`/`paused_*`). Returns
+ * the claimed row, or null when the job is in flight / already completed / abandoned.
+ */
+export async function claimBuildJobForRetry(
   db: BuildJobDb,
   creationId: string,
   instruction: string | undefined,
   nowMs: number,
-): Promise<void> {
+): Promise<BuildJobRecord | null> {
   const set: Record<string, unknown> = {
     status: 'queued',
     round: 0,
@@ -207,16 +240,52 @@ export async function resetBuildJobForRetry(
     updatedAt: nowMs,
   };
   if (instruction !== undefined) set['instruction'] = instruction;
-  await db.update(buildJobs).set(set).where(eq(buildJobs.creationId, creationId));
+  const rows = await db
+    .update(buildJobs)
+    .set(set)
+    .where(
+      and(
+        eq(buildJobs.creationId, creationId),
+        inArray(buildJobs.status, ['stopped', 'failed', 'paused_duplicate', 'paused_max_rounds']),
+      ),
+    )
+    .returning();
+  const row = rows[0];
+  return row === undefined ? null : toRecord(row);
 }
 
-/** Delete terminal jobs past their TTL; returns how many rows were removed. */
+/**
+ * Delete terminal jobs past their TTL *and their events* in one transaction (P0-6).
+ *
+ * `build_events` has no foreign key (repo style), so a job's reasoning/heartbeat/draft rows
+ * would otherwise accumulate forever. We delete the removed jobs' events explicitly, then any
+ * residual orphan events whose job no longer exists.
+ */
 export async function pruneBuildJobs(db: BuildJobDb, nowMs: number): Promise<number> {
-  const removed = await db
-    .delete(buildJobs)
-    .where(and(isNotNull(buildJobs.expiresAt), lt(buildJobs.expiresAt, nowMs)))
-    .returning({ creationId: buildJobs.creationId });
-  return removed.length;
+  return await db.transaction(async (tx) => {
+    const removed = await tx
+      .delete(buildJobs)
+      .where(and(isNotNull(buildJobs.expiresAt), lt(buildJobs.expiresAt, nowMs)))
+      .returning({ creationId: buildJobs.creationId });
+    const ids = removed.map((row) => row.creationId);
+    if (ids.length > 0) {
+      await tx.delete(buildEvents).where(inArray(buildEvents.creationId, ids));
+    }
+    // Cascade any event whose owning job is gone (a pre-existing orphan, or one just removed).
+    await tx.delete(buildEvents).where(
+      sql`NOT EXISTS (SELECT 1 FROM ${buildJobs} WHERE ${buildJobs.creationId} = ${buildEvents.creationId})`,
+    );
+    return ids.length;
+  });
+}
+
+/** Record the highest published event seq on the job (P2-3: keep `build_jobs.seq` truthful). */
+export async function setBuildJobSeq(
+  db: BuildJobDb,
+  creationId: string,
+  seq: number,
+): Promise<void> {
+  await db.update(buildJobs).set({ seq }).where(eq(buildJobs.creationId, creationId));
 }
 
 /** The highest event seq already committed for a job (0 when none). */

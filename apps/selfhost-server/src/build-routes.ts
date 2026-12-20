@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
-import type { SourceAttachment } from '@secondloop/core';
+import type { BuildStreamEvent, SourceAttachment } from '@secondloop/core';
 import { scrubRunText } from '@secondloop/adapters-selfhost';
+import { BUILD_JOB_TTL_MS } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { runBuildJob } from './build-runner.js';
 
@@ -10,11 +11,9 @@ import { runBuildJob } from './build-runner.js';
  * A build job is created, runs in the background, and is observed through a replayable
  * event stream — never through the request that created it. `POST /api/build-jobs` returns
  * `202 {creationId, graphId}` immediately and never binds `c.req.raw.signal`, so a browser
- * refresh cannot kill a job. The stream replays from `afterSeq` and then subscribes live, the
- * same replay-then-subscribe + 15s keep-alive shape as `/runs/:runId/stream`.
+ * refresh cannot kill a job. The stream subscribes before replaying so no event is lost in the
+ * gap, then replays from `afterSeq` and switches to live fan-out.
  */
-
-const TTL_MS = 24 * 60 * 60 * 1000;
 
 interface CreateBuildJobBody {
   name?: unknown;
@@ -33,6 +32,9 @@ interface ActiveBuildJobView {
   instruction: string;
 }
 
+const TERMINAL_STATUSES = ['completed', 'failed', 'abandoned', 'stopped'];
+const IN_FLIGHT_STATUSES = ['queued', 'running', 'drafting', 'repairing'];
+
 export function createBuildRoutes(deps: Dependencies): Hono {
   const api = new Hono();
 
@@ -45,6 +47,13 @@ export function createBuildRoutes(deps: Dependencies): Hono {
       return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
     }
     return { identity, response: null };
+  };
+
+  /** Load a job enforcing this deployment's workspace boundary (P2-4 multi-tenant isolation). */
+  const loadJob = async (creationId: string) => {
+    const job = await deps.buildJobs.get(creationId);
+    if (job === null || job.workspaceId !== deps.config.workspaceId) return null;
+    return job;
   };
 
   api.post('/build-jobs', async (c) => {
@@ -66,6 +75,11 @@ export function createBuildRoutes(deps: Dependencies): Hono {
       instruction,
       attachments,
     });
+
+    // Pass through the operator-supplied name (P1-6); it is scrubbed before it can become a
+    // workflow name. The runner derives one from the instruction when this is empty.
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (name !== '') deps.buildJobs.setDisplayName(job.creationId, scrubRunText(job.creationId, name));
 
     // Kick the run in the background and return at once. Deliberately NOT tied to
     // `c.req.raw.signal`: a refresh aborts that signal, and killing the job would defeat the
@@ -107,30 +121,58 @@ export function createBuildRoutes(deps: Dependencies): Hono {
     if (identity === null) return c.json({ error: 'unauthorized' }, 401);
 
     const creationId = c.req.param('creationId');
+    const job = await loadJob(creationId);
+    // An unknown / cross-workspace id is 404, not a 200 empty long-lived connection (P2-4).
+    if (job === null) return c.json({ error: 'not found' }, 404);
+
     const afterSeq = Number(c.req.query('afterSeq') ?? '0');
-    const backlog = await deps.buildEvents.replayAfterSeq(
-      creationId,
-      Number.isFinite(afterSeq) ? afterSeq : 0,
-    );
+    const fromSeq = Number.isFinite(afterSeq) ? afterSeq : 0;
 
     const encoder = new TextEncoder();
-    let unsubscribe: () => void = () => {};
+    const buffered: BuildStreamEvent[] = [];
+    let live = false;
+    let liveWriter: ((event: BuildStreamEvent) => void) | null = null;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+    // Subscribe BEFORE awaiting the replay (P1-1). Events emitted during the replay query are
+    // buffered, then flushed after the backlog using their seq to dedupe.
+    const unsubscribe = deps.buildEvents.subscribe(creationId, (event) => {
+      if (live) liveWriter?.(event);
+      else buffered.push(event);
+    });
+
+    let backlog: BuildStreamEvent[];
+    try {
+      backlog = await deps.buildEvents.replayAfterSeq(creationId, fromSeq);
+    } catch (error) {
+      unsubscribe();
+      throw error;
+    }
 
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const write = (event: unknown): void => {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-        };
-        for (const event of backlog) write(event);
-
-        unsubscribe = deps.buildEvents.subscribe(creationId, (event) => {
           try {
-            write(event);
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
           } catch {
             // The client went away between frames; `cancel` handles cleanup.
           }
-        });
+        };
+        let maxSeq = fromSeq;
+        for (const event of backlog) {
+          write(event);
+          if (event.seq > maxSeq) maxSeq = event.seq;
+        }
+        buffered.sort((a, b) => a.seq - b.seq);
+        for (const event of buffered) {
+          if (event.seq > maxSeq) {
+            write(event);
+            maxSeq = event.seq;
+          }
+        }
+        buffered.length = 0;
+        liveWriter = write;
+        live = true;
 
         heartbeat = setInterval(() => {
           try {
@@ -158,10 +200,10 @@ export function createBuildRoutes(deps: Dependencies): Hono {
   api.post('/build-jobs/:creationId/stop', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
-    const job = await deps.buildJobs.get(c.req.param('creationId'));
+    const job = await loadJob(c.req.param('creationId'));
     if (job === null) return c.json({ error: 'not found' }, 404);
 
-    if (['completed', 'failed', 'abandoned', 'stopped'].includes(job.status)) {
+    if (TERMINAL_STATUSES.includes(job.status)) {
       return c.json({ ok: true, status: job.status });
     }
     // Abort the live upstream call (if any); the runner turns that into a `stopped` event and
@@ -169,69 +211,82 @@ export function createBuildRoutes(deps: Dependencies): Hono {
     await deps.buildJobs.requestAbort(job.creationId);
     await deps.buildJobs.updateStatus(job.creationId, 'stopped', {
       failureReason: '已手动停止生成',
-      expiresAt: Date.now() + TTL_MS,
+      expiresAt: Date.now() + BUILD_JOB_TTL_MS,
     });
+    // Publish `stopped` here unconditionally (P1-2): a paused job has no in-flight runner to
+    // emit it, and an in-flight one may race the abort on its normal-completion path — either
+    // way an open SSE client must switch to the stopped state. A duplicate later is harmless
+    // (the projection sets status idempotently).
+    await deps.buildEvents.append(job.creationId, { kind: 'stopped' }).catch(() => undefined);
     return c.json({ ok: true, status: 'stopped' });
   });
 
   api.post('/build-jobs/:creationId/continue', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
-    const job = await deps.buildJobs.get(c.req.param('creationId'));
+    const job = await loadJob(c.req.param('creationId'));
     if (job === null) return c.json({ error: 'not found' }, 404);
-    if (job.status !== 'paused_duplicate' && job.status !== 'paused_max_rounds') {
+
+    // Atomic claim (P1-2): two concurrent continues cannot both start a runner.
+    const claimed = await deps.buildJobs.claimForContinue(job.creationId, Date.now());
+    if (claimed === null) {
+      const current = await deps.buildJobs.get(job.creationId);
+      const status = current?.status;
+      if (status !== undefined && IN_FLIGHT_STATUSES.includes(status)) {
+        return c.json({ error: '任务正在进行中' }, 409);
+      }
       return c.json({ error: '仅可继续已软暂停的建流任务' }, 400);
     }
 
-    // Continue: keep the last repair reason, keep round numbering, and hand a fresh 3-round
-    // budget to a new run. History (`round_log`) is preserved.
-    const lastValidator = [...job.roundLog]
+    const lastValidator = [...claimed.roundLog]
       .reverse()
       .map((entry) => entry.validatorReason)
       .find((reason) => typeof reason === 'string' && reason !== '');
-    await deps.buildJobs.updateStatus(job.creationId, 'running', {
-      failureReason: null,
-      expiresAt: null,
-    });
-    void runBuildJob(deps, job.creationId, {
-      initialRound: job.round + 1,
+    void runBuildJob(deps, claimed.creationId, {
+      initialRound: claimed.round + 1,
+      isContinuation: true,
       ...(lastValidator === undefined ? {} : { initialRepair: lastValidator }),
     }).catch(() => undefined);
-    return c.json({ creationId: job.creationId, graphId: job.graphId }, 202);
+    return c.json({ creationId: claimed.creationId, graphId: claimed.graphId }, 202);
   });
 
   api.post('/build-jobs/:creationId/retry', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
-    const job = await deps.buildJobs.get(c.req.param('creationId'));
+    const job = await loadJob(c.req.param('creationId'));
     if (job === null) return c.json({ error: 'not found' }, 404);
-    if (['queued', 'running', 'drafting', 'repairing'].includes(job.status)) {
-      return c.json({ error: '任务正在进行中，无法重试' }, 409);
-    }
 
     const body = (await c.req.json().catch(() => ({}))) as { instruction?: unknown };
     const newInstruction =
       typeof body.instruction === 'string' && body.instruction.trim() !== ''
         ? body.instruction.trim()
         : undefined;
-    // A retry starts clean from round 1: the bad draft and round log are cleared so a stale
-    // graph cannot bias the model (`retry` with a new instruction also replaces the request).
-    await deps.buildJobs.resetForRetry(job.creationId, newInstruction, Date.now());
-    void runBuildJob(deps, job.creationId).catch(() => undefined);
-    return c.json({ creationId: job.creationId, graphId: job.graphId }, 202);
+    // Atomic claim (P1-2): retry resets to round 0 with a cleared draft/round log so a stale
+    // graph cannot bias the model; a concurrent retry cannot start a second runner.
+    const claimed = await deps.buildJobs.claimForRetry(job.creationId, newInstruction, Date.now());
+    if (claimed === null) {
+      const current = await deps.buildJobs.get(job.creationId);
+      const status = current?.status;
+      if (status !== undefined && IN_FLIGHT_STATUSES.includes(status)) {
+        return c.json({ error: '任务正在进行中，无法重试' }, 409);
+      }
+      return c.json({ error: '当前任务状态不可重试' }, 400);
+    }
+    void runBuildJob(deps, claimed.creationId).catch(() => undefined);
+    return c.json({ creationId: claimed.creationId, graphId: claimed.graphId }, 202);
   });
 
   api.post('/build-jobs/:creationId/abandon', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
-    const job = await deps.buildJobs.get(c.req.param('creationId'));
+    const job = await loadJob(c.req.param('creationId'));
     if (job === null) return c.json({ error: 'not found' }, 404);
 
     // Stop any live call, then drop the job: because the draft never became a workflow, there
     // is nothing else to clean up (no orphan).
     await deps.buildJobs.requestAbort(job.creationId);
     await deps.buildJobs.updateStatus(job.creationId, 'abandoned', {
-      expiresAt: Date.now() + TTL_MS,
+      expiresAt: Date.now() + BUILD_JOB_TTL_MS,
     });
     return c.json({ ok: true, status: 'abandoned' });
   });

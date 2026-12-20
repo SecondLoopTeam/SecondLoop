@@ -3,6 +3,7 @@ import type {
   BuildDraftSnapshot,
   BuildEvent,
   GraphIR,
+  SharedAssetMeta,
   SourceAttachment,
 } from '@secondloop/core';
 import {
@@ -10,7 +11,8 @@ import {
   computeBlackboardContentHash,
   MutationError,
 } from '@secondloop/core';
-import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
+import { clearRunSecrets, scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
+import { BUILD_JOB_TTL_MS } from '@secondloop/db';
 import { listSkills } from './skills.js';
 import { mergeBlackboard, readBrowserProfiles } from './workbench-routes.js';
 import { runBuildAgent } from './agent.js';
@@ -26,7 +28,20 @@ import type { Dependencies } from './deps.js';
  * unfinished, stopped or abandoned build never leaves an orphan workflow behind.
  */
 
-const TTL_MS = 24 * 60 * 60 * 1000;
+/** Options a resumed cycle passes in (`continue`); a fresh create/retry passes none. */
+export interface RunBuildJobOptions {
+  /** 1-based round this cycle starts at (continue keeps counting). */
+  initialRound?: number;
+  /** The last validator reason, so continue's first round repairs the same defect. */
+  initialRepair?: string;
+  /**
+   * True for `continue`: skip the `loading_capabilities` stage events so the client keeps its
+   * accumulated timeline (Protocol #3). A fresh create / retry re-emits them to reset the UI.
+   */
+  isContinuation?: boolean;
+  /** A scrubbed summary of the last valid draft, injected into the continue prompt (P2-3). */
+  previousDraftSummary?: string;
+}
 
 /** A brand-new graph for a freshly created build job. */
 function emptyGraph(graphId: string): GraphIR {
@@ -40,41 +55,73 @@ function emptyBlackboard(): BlackboardSnapshot {
 /**
  * Fold the prompt's reference attachments into the base blackboard as uploaded shared assets,
  * mirroring what `POST /workflows` used to do, so the model sees the files it was given.
+ *
+ * Robust against malformed input (P1-6): non-object / empty-URI entries are skipped, names are
+ * trimmed, and a same-name attachment overwrites the previous one's bytes while keeping the
+ * slot's original position (the old `Map` behaviour the regression tests relied on).
  */
-function attachmentBlackboard(attachments: readonly SourceAttachment[]): BlackboardSnapshot {
-  const assets: Array<Record<string, unknown>> = [];
+function attachmentBlackboard(attachments: readonly unknown[] | undefined): BlackboardSnapshot {
+  if (!Array.isArray(attachments)) return emptyBlackboard();
+  const byName = new Map<string, SharedAssetMeta>();
   const assetUris: Record<string, string> = {};
   for (const attachment of attachments) {
-    const uri = typeof attachment.assetUri === 'string' ? attachment.assetUri.trim() : '';
+    if (typeof attachment !== 'object' || attachment === null) continue;
+    const entry = attachment as Record<string, unknown>;
+    const uri = typeof entry['assetUri'] === 'string' ? entry['assetUri'].trim() : '';
     if (uri === '') continue;
+    const rawName = typeof entry['name'] === 'string' ? entry['name'].trim() : '';
     const tail = uri.split(/[?#]/u)[0]?.split('/').pop() ?? uri;
-    const name = typeof attachment.name === 'string' && attachment.name !== '' ? attachment.name : tail;
-    const asset: Record<string, unknown> = { slotId: name, name, uploaded: true, uri };
-    if (attachment.mimeType !== undefined) asset['mimeType'] = attachment.mimeType;
-    if (attachment.sizeBytes !== undefined) asset['sizeBytes'] = attachment.sizeBytes;
-    assets.push(asset);
+    const name = rawName === '' ? tail : rawName;
+    const asset: SharedAssetMeta = { slotId: name, name, uploaded: true, uri };
+    if (typeof entry['mimeType'] === 'string' && entry['mimeType'] !== '') {
+      asset.mimeType = entry['mimeType'];
+    }
+    if (typeof entry['sizeBytes'] === 'number' && Number.isFinite(entry['sizeBytes'])) {
+      asset.sizeBytes = entry['sizeBytes'];
+    }
+    // Map.set keeps the first position on overwrite: the slot stays put, the latest bytes win.
+    byName.set(name, asset);
     assetUris[name] = uri;
   }
-  if (assets.length === 0) return emptyBlackboard();
+  if (byName.size === 0) return emptyBlackboard();
   return mergeBlackboard(emptyBlackboard(), [
-    { kind: 'setBlackboard', assets, assetUris } as never,
+    { kind: 'setBlackboard', assets: [...byName.values()], assetUris } as never,
   ]);
 }
 
-/** A human sentence for the operator; an English upstream error never reaches the UI verbatim. */
-export function humanizeBuildError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/[\u4e00-\u9fff]/u.test(message)) return message;
-  return '模型服务调用失败，请检查模型配置或网络后重试';
+/** A controlled operator-facing failure: a human Chinese sentence plus a stable machine code. */
+export interface BuildFailure {
+  message: string;
+  code?: string;
 }
 
-function isAbort(error: unknown, controller: AbortController): boolean {
-  if (controller.signal.aborted) return true;
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    (error as { name?: unknown }).name === 'AbortError'
-  );
+/**
+ * Map any thrown error to a controlled Chinese sentence + `code` (P1-5).
+ *
+ * Never pass a raw upstream message through: an `llm upstream responded 502: {…json…}` string
+ * would otherwise reach the UI verbatim. The upstream HTTP status / `TimeoutError` is inspected
+ * and mapped; everything else falls back to a generic sentence.
+ */
+export function humanizeBuildError(error: unknown): BuildFailure {
+  const message = error instanceof Error ? error.message : String(error);
+  const name =
+    typeof error === 'object' && error !== null ? (error as { name?: unknown }).name : undefined;
+  if (name === 'TimeoutError') return { message: '模型响应超时，请稍后重试', code: 'timeout' };
+
+  const upstream = /llm upstream responded (\d{3})/u.exec(message);
+  if (upstream !== null) {
+    const status = Number(upstream[1]);
+    if (status === 401 || status === 403) {
+      return { message: '模型鉴权失败，请检查 API Key 与权限后重试', code: 'auth' };
+    }
+    if (status === 429) return { message: '模型请求过于频繁（429），请稍后重试', code: 'rate_limit' };
+    if (status >= 500) return { message: '模型服务暂时不可用，请稍后重试', code: 'upstream' };
+    if (status >= 400) {
+      return { message: `模型请求被拒绝（${status}），请检查模型配置后重试`, code: 'request' };
+    }
+  }
+  if (name === 'AbortError') return { message: '模型请求已中断，请重试', code: 'aborted' };
+  return { message: '模型服务调用失败，请检查模型配置或网络后重试', code: 'unknown' };
 }
 
 function stepCount(graph: GraphIR): number {
@@ -86,60 +133,97 @@ function scrubDraft(creationId: string, draft: BuildDraftSnapshot): BuildDraftSn
   return scrubRunValue(creationId, draft);
 }
 
+/** A short, scrubbed text summary of a previous valid draft, for a `continue` prompt (P2-3). */
+function summarizeDraft(graph: GraphIR): string {
+  if (graph.nodes.length === 0) return '';
+  const nodes = graph.nodes.map((node) => `- ${node.nodeType} ${node.id} (${node.label})`);
+  const edges = graph.edges.map((edge) => `- ${edge.source} -> ${edge.target} slot=${edge.slot}`);
+  return [`Nodes:`, ...nodes, `Edges:`, ...(edges.length === 0 ? ['(none)'] : edges)].join('\n');
+}
+
 /**
  * Run one build job to a terminal state.
  *
- * `opts.initialRound` / `opts.initialRepair` are for `continue`: the runner keeps the persisted
- * round log and the last repair reason and hands them to a fresh {@link runBuildAgent} cycle.
+ * Every published event and status write is guarded against an operator stop/abandon that
+ * landed while the model was finishing (P1-2), so a late callback can never resurrect a killed
+ * job. `paused_*` keeps no TTL (Protocol #5); only terminal states expire after 24h.
  */
 export async function runBuildJob(
   deps: Dependencies,
   creationId: string,
-  opts: { initialRound?: number; initialRepair?: string } = {},
+  opts: RunBuildJobOptions = {},
 ): Promise<void> {
   const job = await deps.buildJobs.get(creationId);
   if (job === null) return;
   if (['completed', 'stopped', 'failed', 'abandoned'].includes(job.status)) return;
 
+  // Atomic re-entry guard: a second runner for the same job (a double continue/retry) must not
+  // overwrite this run's AbortController. The store claims the job before kicking us, so a live
+  // controller here means another runner is already in charge.
+  if (deps.buildJobs.hasActiveController(creationId)) return;
+
   const controller = new AbortController();
   deps.buildJobs.registerAbortController(creationId, controller);
 
-  const publish = (event: BuildEvent): Promise<number> => deps.buildEvents.append(creationId, event);
+  const aborted = (): boolean =>
+    controller.signal.aborted || deps.buildJobs.wasAbortRequested(creationId);
+
+  const publish = async (event: BuildEvent): Promise<number> => {
+    // Late streaming events after a stop are dropped; the explicit `stopped` terminal event is
+    // the only thing that still goes out (handled on the catch path directly).
+    if (aborted() && event.kind !== 'stopped') return 0;
+    return deps.buildEvents.append(creationId, event);
+  };
 
   let contentChars = 0;
   let reasoningChars = 0;
   let lastActivityAt = Date.now();
   let lastContentEmitAt = 0;
-  let currentRound = opts.initialRound ?? 0;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   const startedAt = Date.now();
 
-  try {
-    await deps.buildJobs.updateStatus(creationId, 'running', { failureReason: null, expiresAt: null });
+  const externalStop = async (): Promise<boolean> => {
+    if (aborted()) return true;
+    const current = await deps.buildJobs.get(creationId).catch(() => null);
+    return current === null || current.status === 'stopped' || current.status === 'abandoned';
+  };
 
-    // --- Phase 1: read capabilities (honest, real counts) ---
-    await publish({ kind: 'stage', phase: 'loading_capabilities', status: 'started' });
+  try {
+    if (aborted()) return;
+    await deps.buildJobs.updateStatus(creationId, 'running', {
+      failureReason: null,
+      expiresAt: null,
+    });
+
+    // --- Phase 1: read capabilities (honest, real counts). Skip the stage events on continue
+    // so the client keeps its accumulated timeline (Protocol #3). ---
+    if (opts.isContinuation !== true) {
+      await publish({ kind: 'stage', phase: 'loading_capabilities', status: 'started' });
+    }
     const capStart = Date.now();
     const [skills, profiles] = await Promise.all([
       listSkills(deps.config.skillsRoot),
       readBrowserProfiles(deps),
     ]);
     const capDuration = Date.now() - capStart;
-    await publish({
-      kind: 'ability_loaded',
-      skillCount: skills.length,
-      accountCount: profiles.length,
-      durationMs: capDuration,
-    });
-    await publish({
-      kind: 'stage',
-      phase: 'loading_capabilities',
-      status: 'done',
-      durationMs: capDuration,
-    });
+    if (opts.isContinuation !== true) {
+      await publish({
+        kind: 'ability_loaded',
+        skillCount: skills.length,
+        accountCount: profiles.length,
+        durationMs: capDuration,
+      });
+      await publish({
+        kind: 'stage',
+        phase: 'loading_capabilities',
+        status: 'done',
+        durationMs: capDuration,
+      });
+    }
 
     // --- Heartbeat: 2s real-activity pulse, never a fake percentage/ETA ---
     heartbeat = setInterval(() => {
+      if (aborted()) return;
       void publish({
         kind: 'heartbeat',
         elapsedMs: Date.now() - startedAt,
@@ -154,6 +238,9 @@ export async function runBuildJob(
 
     const baseBlackboard = attachmentBlackboard(job.attachments);
     const baseGraph = emptyGraph(job.graphId);
+    const previousDraftSummary =
+      opts.previousDraftSummary ??
+      (job.lastValidDraft === null ? undefined : summarizeDraft(job.lastValidDraft.graph));
 
     const result = await runBuildAgent({
       llmGateway: deps.llmGateway,
@@ -166,16 +253,18 @@ export async function runBuildJob(
       signal: controller.signal,
       ...(opts.initialRound === undefined ? {} : { initialRound: opts.initialRound }),
       ...(opts.initialRepair === undefined ? {} : { initialRepair: opts.initialRepair }),
+      ...(previousDraftSummary === undefined || previousDraftSummary === ''
+        ? {}
+        : { previousDraftSummary: scrubRunText(creationId, previousDraftSummary) }),
+      onRoundStarted: async (round) => {
+        if (aborted()) return;
+        await deps.buildJobs.updateStatus(creationId, round === 1 ? 'drafting' : 'repairing');
+        await publish({ kind: 'round_started', round });
+      },
       onStage: async (phase, status, detail, durationMs) => {
+        if (aborted()) return;
         if (phase === 'drafting' && status === 'started') {
           await deps.buildJobs.updateStatus(creationId, 'drafting');
-        } else if (phase === 'repairing' && status === 'started') {
-          await deps.buildJobs.updateStatus(creationId, 'repairing');
-          await publish({
-            kind: 'repair_round',
-            round: currentRound + 1,
-            reason: detail ?? '正在自动修复上一轮校验问题',
-          });
         }
         await publish({
           kind: 'stage',
@@ -186,15 +275,15 @@ export async function runBuildJob(
         });
       },
       onReasoning: async (text) => {
+        if (aborted()) return;
         reasoningChars += text.length;
         lastActivityAt = Date.now();
         await publish({ kind: 'reasoning_delta', text });
       },
       onDelta: async (chars) => {
+        if (aborted()) return;
         contentChars += chars;
         lastActivityAt = Date.now();
-        // Throttle persisted content deltas so streaming is not slowed to the DB write rate;
-        // the heartbeat still reports the honest running character count.
         const now = Date.now();
         if (now - lastContentEmitAt >= 200) {
           lastContentEmitAt = now;
@@ -202,11 +291,11 @@ export async function runBuildJob(
         }
       },
       onDraft: async (mutations, round) => {
-        currentRound = round;
-        await publish({ kind: 'round_started', round });
+        if (aborted()) return;
         await publish({ kind: 'draft_ready', mutations, round });
       },
       onValidation: async (round, ok, conflicts, reason) => {
+        if (aborted()) return;
         await publish({
           kind: 'validation',
           round,
@@ -215,7 +304,17 @@ export async function runBuildJob(
           ...(reason === undefined ? {} : { reason: scrubRunText(creationId, reason) }),
         });
       },
+      onRepairRound: async (round, reason) => {
+        if (aborted()) return;
+        await deps.buildJobs.updateStatus(creationId, 'repairing');
+        await publish({
+          kind: 'repair_round',
+          round,
+          reason: scrubRunText(creationId, reason),
+        });
+      },
       onRoundResult: async (outcome) => {
+        if (aborted()) return;
         // Persist the audit trail + last valid draft BEFORE deciding the terminal state, so a
         // paused/stopped job still lets the operator see its timeline and retry from here.
         if (outcome.lastValidDraft !== undefined) {
@@ -238,11 +337,17 @@ export async function runBuildJob(
       },
     });
 
+    // No deltas can fire after the agent resolved; stop the heartbeat before terminal writes.
+    if (heartbeat !== null) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+
     // --- Terminal handling ---
     if (result.status === 'completed') {
       // Anti-orphan guard: a stop/abandon that landed while the model was finishing must win —
       // never write a workflow for a job the operator killed.
-      if (await shouldSkipPersistence(deps, creationId)) return;
+      if (await externalStop()) return;
 
       await publish({ kind: 'stage', phase: 'finalizing', status: 'started' });
       const mutations = result.finalMutations ?? [];
@@ -251,14 +356,19 @@ export async function runBuildJob(
         graph = applyMutationsLenient(baseGraph, mutations).graph;
       } catch (error: unknown) {
         if (error instanceof MutationError) {
-          const reason = `模型返回的方案无法应用，请调整需求后重试：${error.message}`;
-          await failJob(deps, creationId, publish, reason);
+          await failJob(deps, creationId, publish, {
+            message: `模型返回的方案无法应用，请调整需求后重试：${error.message}`,
+            code: 'invalid_plan',
+          });
           return;
         }
         throw error;
       }
       if (graph.nodes.length === 0) {
-        await failJob(deps, creationId, publish, '模型没能生成可用的步骤，请补充更具体的需求后重试。');
+        await failJob(deps, creationId, publish, {
+          message: '模型没能生成可用的步骤，请补充更具体的需求后重试。',
+          code: 'empty_plan',
+        });
         return;
       }
 
@@ -267,15 +377,19 @@ export async function runBuildJob(
         blackboard = mergeBlackboard(baseBlackboard, mutations);
       } catch (error: unknown) {
         if (error instanceof MutationError) {
-          await failJob(deps, creationId, publish, `模型返回的共享设定无法应用：${error.message}`);
+          await failJob(deps, creationId, publish, {
+            message: `模型返回的共享设定无法应用：${error.message}`,
+            code: 'invalid_shared_settings',
+          });
           return;
         }
         throw error;
       }
 
       // Re-check right before the write: the two statements below must not straddle a stop.
-      if (await shouldSkipPersistence(deps, creationId)) return;
-      const name = deriveName(job.instruction);
+      if (await externalStop()) return;
+      const explicitName = deps.buildJobs.getDisplayName(creationId) ?? deriveName(job.instruction);
+      const name = scrubRunText(creationId, explicitName).trim() || '未命名工作流';
       await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId: job.graphId, name });
       await deps.workbench.save({
         workspaceId: deps.config.workspaceId,
@@ -299,12 +413,14 @@ export async function runBuildJob(
       await deps.buildJobs.updateStatus(creationId, 'completed', {
         round: Math.max(0, result.rounds - 1),
         failureReason: null,
-        expiresAt: Date.now() + TTL_MS,
+        expiresAt: Date.now() + BUILD_JOB_TTL_MS,
       });
       return;
     }
 
     if (result.status === 'paused_duplicate' || result.status === 'paused_max_rounds') {
+      // Protocol #5: a soft pause is recoverable, so it keeps NO TTL.
+      if (await externalStop()) return;
       const reasonType = result.status === 'paused_duplicate' ? 'duplicate' : 'max_rounds';
       const reason =
         result.failureReason ??
@@ -313,41 +429,52 @@ export async function runBuildJob(
           : '连续 3 轮自动修复仍未通过校验，已软暂停；可继续尝试修复或调整需求后重试。');
       await publish({
         kind: 'paused',
-        round: Math.max(0, result.rounds - 1),
+        round: result.rounds,
         reasonType,
         reason: scrubRunText(creationId, reason),
       });
       await deps.buildJobs.updateStatus(creationId, result.status, {
-        round: Math.max(0, result.rounds - 1),
+        round: result.rounds,
         failureReason: scrubRunText(creationId, reason),
-        expiresAt: Date.now() + TTL_MS,
+        expiresAt: null,
       });
       return;
     }
 
-    // result.status === 'failed'
-    await failJob(deps, creationId, publish, result.failureReason ?? '建流失败，请重试。');
+    // result.status === 'failed' — a controlled Chinese reason from the agent.
+    if (await externalStop()) return;
+    await failJob(deps, creationId, publish, {
+      message: result.failureReason ?? '建流失败，请重试。',
+      code: result.failureKind ?? 'failed',
+    });
   } catch (error: unknown) {
-    if (isAbort(error, controller)) {
+    // P1-5: `isAbort` only trusts the caller's controller, so an unrelated AbortError from the
+    // upstream is treated as a real failure rather than a phantom "手动停止".
+    if (controller.signal.aborted) {
       const current = await deps.buildJobs.get(creationId).catch(() => null);
-      // An abandon that raced the abort already put the job in `abandoned`; leave it there and
-      // do not announce a `stopped` the UI never asked for.
       const abandoned = current !== null && current.status === 'abandoned';
       if (!abandoned) {
         await deps.buildJobs.updateStatus(creationId, 'stopped', {
           failureReason: '已手动停止生成',
-          expiresAt: Date.now() + TTL_MS,
+          expiresAt: Date.now() + BUILD_JOB_TTL_MS,
         });
-        await publish({ kind: 'stopped' }).catch(() => undefined);
+        await deps.buildEvents
+          .append(creationId, { kind: 'stopped' })
+          .catch(() => undefined);
       }
       return;
     }
-    const reason = humanizeBuildError(error);
-    if (!/[\u4e00-\u9fff]/u.test(reason)) console.error('[build] run failed', { creationId, error });
-    await failJob(deps, creationId, publish, reason).catch(() => undefined);
+    const failure = humanizeBuildError(error);
+    // Log the *original* (scrubbed) error — the old guard tested the already-Chinese reason and
+    // never fired (P1-5 dead code).
+    const raw = error instanceof Error ? error.message : String(error);
+    console.error('[build] run failed', { creationId, error: scrubRunText(creationId, raw) });
+    await failJob(deps, creationId, publish, failure).catch(() => undefined);
   } finally {
     if (heartbeat !== null) clearInterval(heartbeat);
     deps.buildJobs.releaseAbortController(creationId);
+    // P1-4: drop any registered plaintext for this job once it is over; nothing should outlive it.
+    clearRunSecrets(creationId);
   }
 }
 
@@ -355,20 +482,17 @@ async function failJob(
   deps: Dependencies,
   creationId: string,
   publish: (event: BuildEvent) => Promise<number>,
-  reason: string,
+  failure: BuildFailure,
 ): Promise<void> {
-  await publish({ kind: 'failed', message: scrubRunText(creationId, reason) }).catch(() => undefined);
+  await publish({
+    kind: 'failed',
+    message: scrubRunText(creationId, failure.message),
+    ...(failure.code === undefined ? {} : { code: failure.code }),
+  }).catch(() => undefined);
   await deps.buildJobs.updateStatus(creationId, 'failed', {
-    failureReason: scrubRunText(creationId, reason),
-    expiresAt: Date.now() + TTL_MS,
+    failureReason: scrubRunText(creationId, failure.message),
+    expiresAt: Date.now() + BUILD_JOB_TTL_MS,
   });
-}
-
-async function shouldSkipPersistence(deps: Dependencies, creationId: string): Promise<boolean> {
-  const current = await deps.buildJobs.get(creationId);
-  if (current === null) return true;
-  if (current.status === 'stopped' || current.status === 'abandoned') return true;
-  return deps.buildJobs.wasAbortRequested(creationId);
 }
 
 function deriveName(instruction: string): string {

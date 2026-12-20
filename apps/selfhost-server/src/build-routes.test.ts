@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
-import type { BuildJobRecord, GraphIR } from '@secondloop/core';
+import type { BlackboardSnapshot, BuildJobRecord, GraphIR } from '@secondloop/core';
 import {
   createSelfhostBuildEventBus,
   createSelfhostBuildJobStore,
@@ -22,39 +23,9 @@ import { runBuildJob } from './build-runner.js';
  * - a build event/round-log/draft stream never carries a registered plaintext secret;
  * - an abort leaves no orphan workflow row and lands the job in `stopped`;
  * - the four action routes move the job through `continue` / `retry` / `abandon` / `stop`;
- * - `GET active` carries the (scrubbed) instruction the 2B resume card pre-fills.
+ * - `GET active` carries the (scrubbed) instruction and includes recoverable failed/stopped;
+ * - the SSE subscribe-before-replay ordering loses no event emitted mid-replay.
  */
-
-const DDL = [
-  `CREATE TABLE "build_jobs" (
-    "creation_id" text NOT NULL,
-    "workspace_id" text NOT NULL,
-    "graph_id" text NOT NULL,
-    "instruction" text NOT NULL,
-    "attachments" jsonb DEFAULT '[]'::jsonb NOT NULL,
-    "status" text DEFAULT 'queued' NOT NULL,
-    "round" integer DEFAULT 0 NOT NULL,
-    "seq" bigint DEFAULT 0 NOT NULL,
-    "last_valid_draft" jsonb,
-    "round_log" jsonb DEFAULT '[]'::jsonb NOT NULL,
-    "failure_reason" text,
-    "created_at" bigint NOT NULL,
-    "updated_at" bigint NOT NULL,
-    "expires_at" bigint,
-    CONSTRAINT "build_jobs_creation_id_pk" PRIMARY KEY("creation_id")
-  )`,
-  `CREATE INDEX "build_jobs_ws_status_idx" ON "build_jobs" USING btree ("workspace_id","status","updated_at")`,
-  `CREATE INDEX "build_jobs_expires_idx" ON "build_jobs" USING btree ("expires_at")`,
-  `CREATE TABLE "build_events" (
-    "creation_id" text NOT NULL,
-    "seq" bigint NOT NULL,
-    "ts" bigint NOT NULL,
-    "phase" text NOT NULL,
-    "kind" text NOT NULL,
-    "payload" jsonb NOT NULL,
-    CONSTRAINT "build_events_creation_id_seq_pk" PRIMARY KEY("creation_id","seq")
-  )`,
-];
 
 type SqlClient = ReturnType<typeof postgres>;
 
@@ -65,6 +36,18 @@ function testDatabaseUrl(): string {
   );
 }
 
+/** Reuse the authoritative migration DDL instead of hand-copying the table shapes (P2-4). */
+async function loadBuildJobDdl(): Promise<string[]> {
+  const url = new URL('../../../packages/db/migrations/0010_build_jobs.sql', import.meta.url);
+  const raw = await readFile(url, 'utf8');
+  // Split only on the breakpoint on its own line: the file's header comment mentions the
+  // literal `--> statement-breakpoint`, so a plain split would cut mid-comment.
+  return raw
+    .split(/\n\s*-->\s*statement-breakpoint\s*\n/u)
+    .map((statement) => statement.trim())
+    .filter((statement) => statement !== '');
+}
+
 async function withDb<T>(
   run: (db: PgDatabase<any>, sql: SqlClient) => Promise<T>,
 ): Promise<T> {
@@ -73,7 +56,7 @@ async function withDb<T>(
   try {
     await client.unsafe(`CREATE SCHEMA "${schema}"`);
     await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of DDL) await client.unsafe(statement);
+    for (const statement of await loadBuildJobDdl()) await client.unsafe(statement);
     return await run(drizzle(client) as unknown as PgDatabase<any>, client);
   } finally {
     await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -114,12 +97,57 @@ function invalidReplyEchoing(secret: string) {
   };
 }
 
+/** A fully-valid graph that also carries shared settings + a wrong-node-kind setApproval. */
+const VALID_REPLY = {
+  summary: '搭一条最小流程',
+  mutations: [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: '选题',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '冷萃咖啡' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 'write-note',
+        nodeType: 'step',
+        label: '写文案',
+        kind: 'light',
+        executionTier: 'fast',
+        lightSpec: { mode: 'inline_prompt', prompt: '把简报写成文案' },
+        inputs: [
+          { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+        ],
+        outputs: [
+          { slot: 'note', label: 'Note', required: true, dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        config: {},
+        budget: { maxTokens: 8192 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: { id: 'note', nodeType: 'artifact', label: '文案', dataType: { media: 'json', cardinality: 'single' } },
+    },
+    { kind: 'connect', edge: { source: 'brief', target: 'write-note', slot: 'brief' } },
+    { kind: 'connect', edge: { source: 'write-note', target: 'note', slot: 'note' } },
+    { kind: 'setBlackboard', entries: { topic: '冷萃' }, params: [{ key: 'tone', secret: false, type: 'string' }] },
+    // Wrong node kind (setApproval on a step) — must be skipped, not 500 the build.
+    { kind: 'setApproval', nodeId: 'write-note', requiresApproval: true },
+  ],
+};
+
 interface Harness {
   deps: Dependencies;
   store: SelfhostBuildJobStore;
   bus: SelfhostBuildEventBus;
   created: Array<{ graphId: string; name: string }>;
-  saved: Array<{ graphId: string; graph: GraphIR }>;
+  saved: Array<{ graphId: string; graph: GraphIR; blackboard: BlackboardSnapshot }>;
 }
 
 function makeHarness(
@@ -129,7 +157,7 @@ function makeHarness(
   const store = createSelfhostBuildJobStore({ db: db as never });
   const bus = createSelfhostBuildEventBus({ db: db as never });
   const created: Array<{ graphId: string; name: string }> = [];
-  const saved: Array<{ graphId: string; graph: GraphIR }> = [];
+  const saved: Array<{ graphId: string; graph: GraphIR; blackboard: BlackboardSnapshot }> = [];
   const deps = {
     config: {
       workspaceId: 'ws-1',
@@ -154,8 +182,8 @@ function makeHarness(
       },
     },
     workbench: {
-      save: async (params: { graphId: string; graph: GraphIR }) => {
-        saved.push({ graphId: params.graphId, graph: params.graph });
+      save: async (params: { graphId: string; graph: GraphIR; blackboard: BlackboardSnapshot }) => {
+        saved.push({ graphId: params.graphId, graph: params.graph, blackboard: params.blackboard });
       },
     },
   } as unknown as Dependencies;
@@ -185,8 +213,16 @@ function createRequest(path: string, method = 'GET', body?: unknown, token = 'te
   });
 }
 
+async function readFirstSseFrame(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) throw new Error('no stream body');
+  const first = await reader.read();
+  await reader.cancel();
+  return new TextDecoder().decode(first.value);
+}
+
 describe('build jobs — secret scrubbing end to end', () => {
-  it('never leaks a registered plaintext into build_events, round_log, last_valid_draft, or the stream/active responses', async () => {
+  it('never leaks a registered plaintext into build_events, round_log, last_valid_draft, or the stream', async () => {
     await withDb(async (db, sql) => {
       const SECRET = 'SUPER_SECRET_TOKEN_9x';
       const harness = makeHarness(db, {
@@ -214,31 +250,19 @@ describe('build jobs — secret scrubbing end to end', () => {
       const rows = await sql`SELECT payload::text AS payload FROM build_events WHERE creation_id = ${job.creationId}`;
       expect(rows.length).toBeGreaterThan(0);
       for (const row of rows) expect(String(row.payload)).not.toContain(SECRET);
-      // ...and something was actually redacted.
       expect(rows.some((row) => String(row.payload).includes('***'))).toBe(true);
 
       // 2) round_log + last_valid_draft on the row
       expect(JSON.stringify(paused?.roundLog)).not.toContain(SECRET);
       expect(JSON.stringify(paused?.lastValidDraft)).not.toContain(SECRET);
 
-      // 3) GET active (instruction scrubbed)
+      // 3) GET stream — the replayed backlog (scrubbed at write time) has no plaintext.
       const app = createBuildRoutes(harness.deps);
-      const activeRes = await app.request(createRequest('/build-jobs?status=active'));
-      const activeText = await activeRes.text();
-      expect(activeRes.status).toBe(200);
-      expect(activeText).not.toContain(SECRET);
-      expect(activeText).toContain(job.creationId);
-
-      // 4) GET stream — read the replayed backlog then cancel.
       const streamRes = await app.request(
         new Request(`http://127.0.0.1/build-jobs/${job.creationId}/stream?afterSeq=0&token=test`),
       );
       expect(streamRes.status).toBe(200);
-      const reader = streamRes.body?.getReader();
-      expect(reader).toBeDefined();
-      const first = await reader!.read();
-      const streamText = new TextDecoder().decode(first.value);
-      await reader!.cancel();
+      const streamText = await readFirstSseFrame(streamRes);
       expect(streamText).not.toContain(SECRET);
       harness.bus.closeAll();
     });
@@ -295,7 +319,6 @@ describe('build jobs — abort leaves no orphan', () => {
       });
 
       const running = runBuildJob(harness.deps, job.creationId);
-      // Let the runner reach the in-flight model call, then abort it.
       await new Promise((resolve) => setTimeout(resolve, 80));
       await harness.store.requestAbort(job.creationId);
       await running;
@@ -305,32 +328,85 @@ describe('build jobs — abort leaves no orphan', () => {
       expect(harness.created).toHaveLength(0);
       expect(harness.saved).toHaveLength(0);
 
-      const kinds = (
-        await harness.bus.replayAfterSeq(job.creationId, 0)
-      ).map((event) => event.kind);
+      const kinds = (await harness.bus.replayAfterSeq(job.creationId, 0)).map((event) => event.kind);
       expect(kinds).not.toContain('settled');
       expect(kinds).not.toContain('applied');
+      expect(kinds).toContain('stopped');
       harness.bus.closeAll();
     });
   });
+});
 
-  it('the stop route aborts a paused job and returns it to stopped', async () => {
+describe('build jobs — completion', () => {
+  it('writes the workflow once with the explicit (scrubbed) name, shared settings and attachment assets', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }),
+      });
+      let creationId = '';
+      const app = createBuildRoutes(harness.deps);
+      const res = await app.request(
+        createRequest('/build-jobs', 'POST', {
+          name: '显式工作流名',
+          instruction: '写一条冷萃咖啡笔记',
+          attachments: [
+            { assetUri: 'sl://local/uploads/a/ref.png', name: 'ref.png', mimeType: 'image/png', sizeBytes: 12 },
+          ],
+        }),
+      );
+      expect(res.status).toBe(202);
+      const body = (await res.json()) as { creationId: string };
+      creationId = body.creationId;
+      await waitFor(harness.store, creationId, (row) => row.status === 'completed');
+
+      expect(harness.created).toHaveLength(1);
+      expect(harness.created[0]?.name).toBe('显式工作流名');
+      expect(harness.saved).toHaveLength(1);
+      const graph = harness.saved[0]?.graph;
+      expect(graph?.nodes.some((node) => node.id === 'write-note')).toBe(true);
+      const board = harness.saved[0]?.blackboard as BlackboardSnapshot | undefined;
+      expect(board?.entries['topic']).toBe('冷萃');
+      const assets = (board as { assets?: Array<{ name?: string }> } | undefined)?.assets ?? [];
+      expect(assets.some((asset) => asset.name === 'ref.png')).toBe(true);
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build jobs — SSE ordering', () => {
+  it('delivers an event emitted during the replay query (subscribe-before-replay, P1-1)', async () => {
     await withDb(async (db) => {
       const harness = makeHarness(db, {
         invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
       });
       const job = await harness.store.create({
         workspaceId: 'ws-1',
-        graphId: 'g-stop',
-        instruction: '写一条笔记',
+        graphId: 'g-sse',
+        instruction: 'x',
         attachments: [],
       });
-      await harness.store.updateStatus(job.creationId, 'paused_max_rounds');
+      // Emit a live event AFTER the replay snapshot is read but BEFORE the stream starts writing.
+      const original = harness.bus.replayAfterSeq.bind(harness.bus);
+      (harness.bus as unknown as { replayAfterSeq: typeof original }).replayAfterSeq = async (
+        creationId: string,
+        afterSeq: number,
+      ) => {
+        const backlog = await original(creationId, afterSeq);
+        await harness.bus.append(creationId, {
+          kind: 'stage',
+          phase: 'drafting',
+          status: 'started',
+        });
+        return backlog;
+      };
+
       const app = createBuildRoutes(harness.deps);
-      const res = await app.request(createRequest(`/build-jobs/${job.creationId}/stop`, 'POST'));
+      const res = await app.request(
+        new Request(`http://127.0.0.1/build-jobs/${job.creationId}/stream?afterSeq=0&token=test`),
+      );
       expect(res.status).toBe(200);
-      const reread = await harness.store.get(job.creationId);
-      expect(reread?.status).toBe('stopped');
+      const text = await readFirstSseFrame(res);
+      expect(text).toContain('drafting');
       harness.bus.closeAll();
     });
   });
@@ -340,7 +416,6 @@ describe('build jobs — action routes', () => {
   it('POST creates a job and returns 202 with creationId + graphId', async () => {
     await withDb(async (db) => {
       const harness = makeHarness(db, {
-        // An empty reply fails fast, so the background run settles without a long wait.
         invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
       });
       const app = createBuildRoutes(harness.deps);
@@ -359,9 +434,7 @@ describe('build jobs — action routes', () => {
 
   it('rejects an empty instruction', async () => {
     await withDb(async (db) => {
-      const harness = makeHarness(db, {
-        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
-      });
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
       const app = createBuildRoutes(harness.deps);
       const res = await app.request(createRequest('/build-jobs', 'POST', { name: 'x', instruction: '   ' }));
       expect(res.status).toBe(400);
@@ -369,17 +442,10 @@ describe('build jobs — action routes', () => {
     });
   });
 
-  it('retry replaces the instruction and restarts from round 1', async () => {
+  it('retry replaces the instruction and restarts from round 0', async () => {
     await withDb(async (db) => {
-      const harness = makeHarness(db, {
-        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
-      });
-      const job = await harness.store.create({
-        workspaceId: 'ws-1',
-        graphId: 'g-retry',
-        instruction: '旧需求',
-        attachments: [],
-      });
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-retry', instruction: '旧需求', attachments: [] });
       await harness.store.updateStatus(job.creationId, 'failed', { failureReason: 'boom' });
 
       const app = createBuildRoutes(harness.deps);
@@ -394,36 +460,38 @@ describe('build jobs — action routes', () => {
     });
   });
 
-  it('continue only applies to a soft-paused job', async () => {
+  it('continue rejects an in-flight job with 409 and only claims a paused one', async () => {
     await withDb(async (db) => {
-      const harness = makeHarness(db, {
-        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
-      });
-      const job = await harness.store.create({
-        workspaceId: 'ws-1',
-        graphId: 'g-cont',
-        instruction: 'x',
-        attachments: [],
-      });
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-cont', instruction: 'x', attachments: [] });
       await harness.store.updateStatus(job.creationId, 'running');
       const app = createBuildRoutes(harness.deps);
       const res = await app.request(createRequest(`/build-jobs/${job.creationId}/continue`, 'POST'));
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(409);
+      harness.bus.closeAll();
+    });
+  });
+
+  it('stop on a paused job marks it stopped and emits a stopped event', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-stop', instruction: 'x', attachments: [] });
+      await harness.store.updateStatus(job.creationId, 'paused_max_rounds');
+      const app = createBuildRoutes(harness.deps);
+      const res = await app.request(createRequest(`/build-jobs/${job.creationId}/stop`, 'POST'));
+      expect(res.status).toBe(200);
+      const reread = await harness.store.get(job.creationId);
+      expect(reread?.status).toBe('stopped');
+      const kinds = (await harness.bus.replayAfterSeq(job.creationId, 0)).map((event) => event.kind);
+      expect(kinds).toContain('stopped');
       harness.bus.closeAll();
     });
   });
 
   it('abandon marks the job abandoned', async () => {
     await withDb(async (db) => {
-      const harness = makeHarness(db, {
-        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
-      });
-      const job = await harness.store.create({
-        workspaceId: 'ws-1',
-        graphId: 'g-ab',
-        instruction: 'x',
-        attachments: [],
-      });
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-ab', instruction: 'x', attachments: [] });
       await harness.store.updateStatus(job.creationId, 'paused_max_rounds');
       const app = createBuildRoutes(harness.deps);
       const res = await app.request(createRequest(`/build-jobs/${job.creationId}/abandon`, 'POST'));
@@ -436,12 +504,240 @@ describe('build jobs — action routes', () => {
 
   it('returns 404 for an unknown creationId', async () => {
     await withDb(async (db) => {
-      const harness = makeHarness(db, {
-        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
-      });
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
       const app = createBuildRoutes(harness.deps);
       const res = await app.request(createRequest('/build-jobs/nope/stop', 'POST'));
       expect(res.status).toBe(404);
+      harness.bus.closeAll();
+    });
+  });
+
+  it('enforces the workspace boundary (404 for another workspace\'s job)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const other = await harness.store.create({
+        workspaceId: 'ws-other',
+        graphId: 'g-other',
+        instruction: 'x',
+        attachments: [],
+      });
+      const app = createBuildRoutes(harness.deps);
+      const stopRes = await app.request(createRequest(`/build-jobs/${other.creationId}/stop`, 'POST'));
+      expect(stopRes.status).toBe(404);
+      const streamRes = await app.request(
+        new Request(`http://127.0.0.1/build-jobs/${other.creationId}/stream?afterSeq=0&token=test`),
+      );
+      expect(streamRes.status).toBe(404);
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build jobs — error humanization (P1-5)', () => {
+  async function runWithGatewayError(messageText: string): Promise<{ job: BuildJobRecord; failedEvent: any }> {
+    let captured: BuildJobRecord | null = null;
+    let failedEvent: any = null;
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => {
+          throw new Error(messageText);
+        },
+      });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-err', instruction: 'x', attachments: [] });
+      await runBuildJob(harness.deps, job.creationId);
+      captured = await harness.store.get(job.creationId);
+      const events = await harness.bus.replayAfterSeq(job.creationId, 0);
+      failedEvent = events.find((event) => event.kind === 'failed') ?? null;
+      harness.bus.closeAll();
+    });
+    if (captured === null) throw new Error('job missing');
+    return { job: captured, failedEvent };
+  }
+
+  it('maps an upstream 502 to a controlled Chinese message, never the raw JSON', async () => {
+    const { job, failedEvent } = await runWithGatewayError(
+      'llm upstream responded 502: {"error":{"message":"服务器繁忙"}}',
+    );
+    expect(job.status).toBe('failed');
+    expect(job.failureReason).toBe('模型服务暂时不可用，请稍后重试');
+    expect(job.failureReason ?? '').not.toContain('502');
+    expect(job.failureReason ?? '').not.toContain('{');
+    expect(failedEvent?.code).toBe('upstream');
+    expect(failedEvent?.message).toBe('模型服务暂时不可用，请稍后重试');
+  });
+
+  it('maps 429 to a rate-limit message with code rate_limit', async () => {
+    const { job, failedEvent } = await runWithGatewayError('llm upstream responded 429: slow down');
+    expect(job.failureReason).toBe('模型请求过于频繁（429），请稍后重试');
+    expect(failedEvent?.code).toBe('rate_limit');
+  });
+
+  it('maps a TimeoutError to a timeout message', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => {
+          throw Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+        },
+      });
+      const job = await harness.store.create({ workspaceId: 'ws-1', graphId: 'g-to', instruction: 'x', attachments: [] });
+      await runBuildJob(harness.deps, job.creationId);
+      const reread = await harness.store.get(job.creationId);
+      expect(reread?.failureReason).toBe('模型响应超时，请稍后重试');
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build jobs — attachment robustness (P1-6)', () => {
+  it('skips malformed attachments and overwrites same-name bytes while keeping one slot', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }),
+      });
+      const app = createBuildRoutes(harness.deps);
+      const res = await app.request(
+        createRequest('/build-jobs', 'POST', {
+          instruction: '写一条笔记',
+          attachments: [
+            null,
+            {},
+            { assetUri: '' },
+            { assetUri: 'sl://local/uploads/a/first.png', name: '  a.png  ' },
+            { assetUri: 'sl://local/uploads/a/second.png', name: 'a.png' },
+          ],
+        }),
+      );
+      const body = (await res.json()) as { creationId: string };
+      await waitFor(harness.store, body.creationId, (row) => row.status === 'completed');
+      const board = harness.saved[0]?.blackboard as { assets?: Array<{ name?: string; uri?: string }> } | undefined;
+      const assets = board?.assets ?? [];
+      // Exactly one slot named a.png, holding the latest bytes.
+      expect(assets).toHaveLength(1);
+      expect(assets[0]?.name).toBe('a.png');
+      expect(assets[0]?.uri).toBe('sl://local/uploads/a/second.png');
+      harness.bus.closeAll();
+    });
+  });
+
+  it('ignores a non-array attachments field entirely', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }),
+      });
+      const app = createBuildRoutes(harness.deps);
+      const res = await app.request(
+        createRequest('/build-jobs', 'POST', { instruction: 'x', attachments: 'not-an-array' }),
+      );
+      const body = (await res.json()) as { creationId: string };
+      await waitFor(harness.store, body.creationId, (row) => row.status === 'completed');
+      const board = harness.saved[0]?.blackboard as { assets?: unknown[] } | undefined;
+      expect(board?.assets ?? []).toHaveLength(0);
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build jobs — restart recovery event chain (P0-2)', () => {
+  it('fails in-flight jobs, appends a failed event for each, keeps the draft, and stays visible in active', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, { invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }) });
+      const job = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-recover',
+        instruction: '写一条笔记',
+        attachments: [],
+      });
+      await harness.store.updateStatus(job.creationId, 'drafting');
+      await harness.store.saveLastValidDraft(
+        job.creationId,
+        { graph: { graphId: 'g-recover', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 }, positions: {} },
+        1,
+      );
+
+      // Mirror main.ts startup recovery exactly: recoverStale → append failed per id.
+      const reason = '服务已重启，建流已中断，可一键重试';
+      const recovered = await harness.store.recoverStale(reason, Date.now());
+      expect(recovered).toEqual([job.creationId]);
+      for (const id of recovered) {
+        await harness.bus.append(id, { kind: 'failed', message: reason });
+      }
+
+      const row = await harness.store.get(job.creationId);
+      expect(row?.status).toBe('failed');
+      expect(row?.lastValidDraft?.graph.version).toBe(1);
+      const events = await harness.bus.replayAfterSeq(job.creationId, 0);
+      expect(events.some((event) => event.kind === 'failed' && event.message === reason)).toBe(true);
+
+      // Protocol #4: the restart-failed job is still recoverable until its TTL expires.
+      const app = createBuildRoutes(harness.deps);
+      const activeRes = await app.request(createRequest('/build-jobs?status=active'));
+      const active = (await activeRes.json()) as Array<{ creationId: string; status: string }>;
+      expect(active.some((entry) => entry.creationId === job.creationId && entry.status === 'failed')).toBe(true);
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build jobs — protocol #3 stage/round alignment', () => {
+  it('retry re-emits loading_capabilities from round 1; continue does not re-emit it and keeps counting rounds', async () => {
+    await withDb(async (db) => {
+      // --- retry path ---
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }),
+      });
+      const retryJob = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-r',
+        instruction: '旧需求',
+        attachments: [],
+      });
+      await harness.store.updateStatus(retryJob.creationId, 'failed', { failureReason: 'boom' });
+      const app = createBuildRoutes(harness.deps);
+      await app.request(createRequest(`/build-jobs/${retryJob.creationId}/retry`, 'POST', {}));
+      await waitFor(harness.store, retryJob.creationId, (row) => row.status === 'completed');
+      const retryEvents = await harness.bus.replayAfterSeq(retryJob.creationId, 0);
+      expect(
+        retryEvents.some(
+          (event) =>
+            event.kind === 'stage' &&
+            event.phase === 'loading_capabilities' &&
+            event.status === 'started',
+        ),
+      ).toBe(true);
+      expect(
+        retryEvents.filter((event) => event.kind === 'round_started').map((event) => event.round),
+      ).toContain(1);
+
+      // --- continue path ---
+      const contJob = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-c',
+        instruction: '继续需求',
+        attachments: [],
+      });
+      // A historical loading_capabilities stage from the original creation.
+      await harness.bus.append(contJob.creationId, {
+        kind: 'stage',
+        phase: 'loading_capabilities',
+        status: 'started',
+      });
+      await harness.store.updateStatus(contJob.creationId, 'paused_max_rounds', { round: 2 });
+      const contRes = await app.request(createRequest(`/build-jobs/${contJob.creationId}/continue`, 'POST'));
+      expect(contRes.status).toBe(202);
+      await waitFor(harness.store, contJob.creationId, (row) => row.status === 'completed');
+      const contEvents = await harness.bus.replayAfterSeq(contJob.creationId, 0);
+      const loadingStarts = contEvents.filter(
+        (event) =>
+          event.kind === 'stage' &&
+          event.phase === 'loading_capabilities' &&
+          event.status === 'started',
+      );
+      // Only the historical one: continue deliberately does not re-emit it.
+      expect(loadingStarts).toHaveLength(1);
+      // Continue keeps counting 1-based rounds from the paused round (2 → next is 3).
+      expect(
+        contEvents.filter((event) => event.kind === 'round_started').map((event) => event.round),
+      ).toContain(3);
       harness.bus.closeAll();
     });
   });

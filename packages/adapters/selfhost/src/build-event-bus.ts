@@ -10,6 +10,7 @@ import {
   insertBuildEventRow,
   readBuildEventsAfterSeq,
   readMaxBuildEventSeq,
+  setBuildJobSeq,
 } from '@secondloop/db';
 import { scrubRunValue } from './secret-registry.js';
 
@@ -97,6 +98,11 @@ export function createSelfhostBuildEventBus(
       lastSeq.set(creationId, seq);
     }
     if (!written) return seq;
+
+    // Keep `build_jobs.seq` truthful (P2-3): append owns the seq, so it records the high-water
+    // mark here rather than leaving the column stuck at 0. Best-effort — a failed bookkeeping
+    // write must not drop an event that is already durable.
+    await setBuildJobSeq(db, creationId, seq).catch(() => undefined);
 
     emitter.emit(channel(creationId), { ...safe, seq, ts, creationId });
     return seq;

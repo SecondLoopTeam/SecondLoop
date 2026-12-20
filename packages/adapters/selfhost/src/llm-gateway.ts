@@ -237,6 +237,11 @@ export function createSelfhostLlmGateway(
         // Any non-abort throw out of fetch is a network-level failure; fall through to retry.
       }
       await retryDelay(attempt, init.signal);
+      // The backoff wait may itself have been cut short by an abort; do not start another try
+      // against an already-aborted signal (P1-3).
+      if (init.signal?.aborted === true) {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
     }
     // Unreachable: the loop returns or throws on its last iteration.
     throw new Error('upstream request failed after retries');
@@ -352,6 +357,10 @@ export function createSelfhostLlmGateway(
         ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
         : creds.advancedParams;
 
+      const combinedSignal =
+        params.signal === undefined
+          ? AbortSignal.timeout(modelRequestTimeoutMs)
+          : AbortSignal.any([params.signal, AbortSignal.timeout(modelRequestTimeoutMs)]);
       const response = await fetchWithRetry(upstreamUrl('chat/completions', baseUrl), {
         method: 'POST',
         headers: {
@@ -369,10 +378,7 @@ export function createSelfhostLlmGateway(
         // Combine the caller's cancellation with the per-request timeout: either aborts the
         // upstream call (Issue #35). `AbortSignal.any` needs at least one signal; the timeout
         // is always present, and the caller signal is added only when supplied.
-        signal:
-          params.signal === undefined
-            ? AbortSignal.timeout(modelRequestTimeoutMs)
-            : AbortSignal.any([params.signal, AbortSignal.timeout(modelRequestTimeoutMs)]),
+        signal: combinedSignal,
       });
 
       if (!response.ok || response.body === null) {
@@ -388,7 +394,9 @@ export function createSelfhostLlmGateway(
       const pieces: string[] = [];
       const reasoningPieces: string[] = [];
       let usage: UsageReport = emptyUsage();
-      for await (const chunk of readOpenAiSse(response.body)) {
+      for await (const chunk of readOpenAiSse(response.body, combinedSignal)) {
+        // A stop can land mid-stream; do not dispatch a late delta to the caller (P1-3).
+        if (combinedSignal.aborted) break;
         if (chunk.delta !== '') {
           pieces.push(chunk.delta);
           // Awaited on purpose: the caller persists each delta to the event log, and the
@@ -402,6 +410,10 @@ export function createSelfhostLlmGateway(
           if (params.onReasoning !== undefined) await params.onReasoning(chunk.reasoning);
         }
         if (chunk.usage !== undefined) usage = chunk.usage;
+      }
+      // Surface a mid-stream abort to the caller as an AbortError, matching a fetch abort.
+      if (combinedSignal.aborted) {
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       }
 
       return {
@@ -646,27 +658,56 @@ interface OpenAiChunk {
  */
 async function* readOpenAiSse(
   body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
 ): AsyncGenerator<OpenAiChunk, void, undefined> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let aborted = false;
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value !== undefined) buffer += decoder.decode(value, { stream: true });
+  // Explicitly cancel the reader the instant the caller aborts — do not rely on the underlying
+  // fetch surfacing the abort from a blocking read (P1-3, Spec §1.6).
+  const onAbort = (): void => {
+    aborted = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
 
-    let separator = buffer.indexOf('\n\n');
-    while (separator !== -1) {
-      const frame = buffer.slice(0, separator);
-      buffer = buffer.slice(separator + 2);
-      separator = buffer.indexOf('\n\n');
-      const chunk = parseOpenAiFrame(frame);
-      if (chunk !== null) yield chunk;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || aborted) break;
+      if (value !== undefined) buffer += decoder.decode(value, { stream: true });
+
+      let separator = buffer.indexOf('\n\n');
+      while (separator !== -1) {
+        if (aborted) break;
+        const frame = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        separator = buffer.indexOf('\n\n');
+        const chunk = parseOpenAiFrame(frame);
+        if (chunk !== null) yield chunk;
+      }
+    }
+    if (!aborted) {
+      const tail = parseOpenAiFrame(buffer);
+      if (tail !== null) yield tail;
+    }
+  } finally {
+    if (signal !== undefined) signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released/cancelled; nothing to do.
     }
   }
-  const tail = parseOpenAiFrame(buffer);
-  if (tail !== null) yield tail;
 }
 
 function parseOpenAiFrame(frame: string): OpenAiChunk | null {
