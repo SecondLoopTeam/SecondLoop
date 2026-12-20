@@ -583,6 +583,10 @@ describe('build jobs — error humanization (P1-5)', () => {
       await runBuildJob(harness.deps, job.creationId);
       const reread = await harness.store.get(job.creationId);
       expect(reread?.failureReason).toBe('模型响应超时，请稍后重试');
+      const failed = (await harness.bus.replayAfterSeq(job.creationId, 0)).find(
+        (event) => event.kind === 'failed',
+      );
+      expect(failed?.code).toBe('timeout');
       harness.bus.closeAll();
     });
   });
@@ -738,6 +742,56 @@ describe('build jobs — protocol #3 stage/round alignment', () => {
       expect(
         contEvents.filter((event) => event.kind === 'round_started').map((event) => event.round),
       ).toContain(3);
+      harness.bus.closeAll();
+    });
+  });
+});
+
+describe('build job store in-process state (R1 P2)', () => {
+  it('keeps the controller a fast retry registered when a stale runner releases its own', async () => {
+    await withDb(async (db) => {
+      const store = createSelfhostBuildJobStore({ db: db as never });
+      const stale = new AbortController();
+      const fresh = new AbortController();
+      store.registerAbortController('job-a', stale);
+      // A fast retry replaces the controller before the old runner's `finally` runs.
+      store.registerAbortController('job-a', fresh);
+      store.releaseAbortController('job-a', stale);
+      expect(store.hasActiveController('job-a')).toBe(true);
+      store.releaseAbortController('job-a', fresh);
+      expect(store.hasActiveController('job-a')).toBe(false);
+    });
+  });
+
+  it('keeps an explicit display name on pause and uses it when the continued job completes', async () => {
+    await withDb(async (db) => {
+      let reply: () => Promise<any> = async () => ({
+        outputText: JSON.stringify(invalidReplyEchoing('x')),
+        usage: emptyUsage,
+      });
+      const harness = makeHarness(db, { invokeFastNode: () => reply() });
+      const job = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-name',
+        instruction: '从需求派生名字',
+        attachments: [],
+      });
+      await harness.store.setDisplayName(job.creationId, '显式工作流名');
+      await runBuildJob(harness.deps, job.creationId);
+      expect((await harness.store.get(job.creationId))?.status).toBe('paused_duplicate');
+      // Paused keeps the name so continue can still settle with the operator's explicit title.
+      expect(harness.store.getDisplayName(job.creationId)).toBe('显式工作流名');
+
+      reply = async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage });
+      const app = createBuildRoutes(harness.deps);
+      const res = await app.request(
+        createRequest(`/build-jobs/${job.creationId}/continue`, 'POST'),
+      );
+      expect(res.status).toBe(202);
+      await waitFor(harness.store, job.creationId, (row) => row.status === 'completed');
+      expect(harness.created.at(-1)?.name).toBe('显式工作流名');
+      // Completed is final: the in-process name is dropped with it.
+      expect(harness.store.getDisplayName(job.creationId)).toBeUndefined();
       harness.bus.closeAll();
     });
   });

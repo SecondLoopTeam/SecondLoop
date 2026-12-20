@@ -288,6 +288,8 @@ export function createBuildRoutes(deps: Dependencies): Hono {
     await deps.buildJobs.updateStatus(job.creationId, 'abandoned', {
       expiresAt: Date.now() + BUILD_JOB_TTL_MS,
     });
+    // Abandoned is final: drop the in-process display name with the job (R1 P2).
+    deps.buildJobs.clearDisplayName(job.creationId);
     return c.json({ ok: true, status: 'abandoned' });
   });
 

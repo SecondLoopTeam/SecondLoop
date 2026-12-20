@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   createSelfhostLlmGateway,
+  MODEL_REQUEST_TIMEOUT_ENV,
   type SelfhostLlmGateway,
 } from '../src/llm-gateway.js';
 
@@ -90,6 +91,30 @@ describe('llm gateway reasoning extraction', () => {
     expect(reasoningCalls).toBe(0);
     expect(result.outputText).toBe('普通回复');
     expect(result.reasoningText).toBeUndefined();
+  });
+
+  it('surfaces a request-timeout abort with the timeout reason (TimeoutError), not a generic abort', async () => {
+    const previous = process.env[MODEL_REQUEST_TIMEOUT_ENV];
+    process.env[MODEL_REQUEST_TIMEOUT_ENV] = '25';
+    try {
+      const gateway = gatewayWith(async () => {
+        // A stream that never sends a frame: only the 25ms request budget can end it.
+        const stream = new ReadableStream<Uint8Array>({ start() {} });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      });
+      await expect(
+        gateway.invokeFastNode({
+          actorId: 'op',
+          modelRef: '',
+          messages: [{ role: 'user', content: 'hi' }],
+          budget: { maxTokens: 128 },
+          onDelta: async () => {},
+        }),
+      ).rejects.toMatchObject({ name: 'TimeoutError' });
+    } finally {
+      if (previous === undefined) delete process.env[MODEL_REQUEST_TIMEOUT_ENV];
+      else process.env[MODEL_REQUEST_TIMEOUT_ENV] = previous;
+    }
   });
 
   it('combines the caller signal with the request timeout so a stop aborts the upstream fetch', async () => {

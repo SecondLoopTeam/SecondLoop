@@ -196,6 +196,17 @@ export function createSelfhostLlmGateway(
     return error.name === 'AbortError' || error.name === 'TimeoutError';
   }
 
+  /**
+   * The reason an aborted signal carries: a manual stop is an `AbortError`, an expired
+   * `AbortSignal.timeout` budget is a `TimeoutError`. Preserve it so the build runner maps a
+   * 300s stall to `code: 'timeout'` rather than the generic `aborted` (R1 P2).
+   */
+  function abortReason(signal: AbortSignal): Error {
+    return signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('aborted'), { name: 'AbortError' });
+  }
+
   function retryDelay(attempt: number, signal?: AbortSignal | null): Promise<void> {
     if (signal?.aborted === true) return Promise.resolve();
     const base = retryBaseDelayMs * (attempt + 1);
@@ -239,8 +250,9 @@ export function createSelfhostLlmGateway(
       await retryDelay(attempt, init.signal);
       // The backoff wait may itself have been cut short by an abort; do not start another try
       // against an already-aborted signal (P1-3).
-      if (init.signal?.aborted === true) {
-        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      const signal = init.signal;
+      if (signal !== null && signal !== undefined && signal.aborted) {
+        throw abortReason(signal);
       }
     }
     // Unreachable: the loop returns or throws on its last iteration.
@@ -411,9 +423,10 @@ export function createSelfhostLlmGateway(
         }
         if (chunk.usage !== undefined) usage = chunk.usage;
       }
-      // Surface a mid-stream abort to the caller as an AbortError, matching a fetch abort.
+      // Surface a mid-stream abort to the caller with the signal's own reason: a manual stop
+      // throws `AbortError`, an expired request budget throws `TimeoutError` (R1 P2).
       if (combinedSignal.aborted) {
-        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+        throw abortReason(combinedSignal);
       }
 
       return {

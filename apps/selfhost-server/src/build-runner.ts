@@ -415,6 +415,9 @@ export async function runBuildJob(
         failureReason: null,
         expiresAt: Date.now() + BUILD_JOB_TTL_MS,
       });
+      // The job is settled for good; its display name is no longer needed (paused/failed keep
+      // it so a follow-up continue/retry can reuse the operator's explicit name, R1 P2).
+      deps.buildJobs.clearDisplayName(creationId);
       return;
     }
 
@@ -472,7 +475,7 @@ export async function runBuildJob(
     await failJob(deps, creationId, publish, failure).catch(() => undefined);
   } finally {
     if (heartbeat !== null) clearInterval(heartbeat);
-    deps.buildJobs.releaseAbortController(creationId);
+    deps.buildJobs.releaseAbortController(creationId, controller);
     // P1-4: drop any registered plaintext for this job once it is over; nothing should outlive it.
     clearRunSecrets(creationId);
   }

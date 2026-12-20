@@ -36,8 +36,14 @@ export interface SelfhostBuildJobStore extends BuildJobPort {
   /** Remember the operator-supplied display name (scrubbed) for the settled workflow (P1-6). */
   setDisplayName(creationId: string, name: string): void;
   getDisplayName(creationId: string): string | undefined;
-  /** Drop the controller + abort intent once the run finishes (terminal). */
-  releaseAbortController(creationId: string): void;
+  /**
+   * Drop the controller + abort intent once *this* runner finishes (terminal). Only the runner
+   * that owns the current controller may clear it, so a stale runner's `finally` cannot evict a
+   * controller a fast retry already registered (R1 P2).
+   */
+  releaseAbortController(creationId: string, controller: AbortController): void;
+  /** Drop the remembered display name once the job settles for good (completed/abandoned/prune). */
+  clearDisplayName(creationId: string): void;
   /** Whether `requestAbort` was called for this id (checked when a controller registers late). */
   wasAbortRequested(creationId: string): boolean;
   /** Fail every in-flight job a process restart orphaned; returns the affected ids. */
@@ -101,7 +107,17 @@ export function createSelfhostBuildJobStore(
     },
 
     async prune(nowMs: number): Promise<number> {
-      return await pruneBuildJobs(db, nowMs);
+      const removed = await pruneBuildJobs(db, nowMs);
+      if (removed > 0) {
+        // Display names live in process; a name must never outlive its row. Completed/abandoned
+        // names are cleared eagerly, so this only sweeps expired paused/failed/stopped entries
+        // (R1 P2).
+        for (const creationId of [...displayNames.keys()]) {
+          const row = await getBuildJob(db, creationId).catch(() => null);
+          if (row === null) displayNames.delete(creationId);
+        }
+      }
+      return removed;
     },
 
     registerAbortController(creationId: string, controller: AbortController): void {
@@ -122,9 +138,15 @@ export function createSelfhostBuildJobStore(
       return displayNames.get(creationId);
     },
 
-    releaseAbortController(creationId: string): void {
+    releaseAbortController(creationId: string, controller: AbortController): void {
+      // A stop followed by an immediate retry registers a new controller; the first runner's
+      // `finally` must not delete it (R1 P2).
+      if (controllers.get(creationId) !== controller) return;
       controllers.delete(creationId);
       abortRequested.delete(creationId);
+    },
+
+    clearDisplayName(creationId: string): void {
       displayNames.delete(creationId);
     },
 
