@@ -1,4 +1,7 @@
-import type { GraphMutation, GraphMutationKind as CoreGraphMutationKind } from '@secondloop/core';
+import type {
+  GraphMutation,
+  GraphMutationKind as CoreGraphMutationKind,
+} from '@secondloop/core';
 
 /**
  * The single source of truth for the `GraphMutation` contract shown to a model.
@@ -116,7 +119,7 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
-  '- {"kind":"setBlackboard","entries"?:{...},"assetUris"?:{...}}',
+  '- {"kind":"setBlackboard","entries"?:{key:value},"params"?:[{key,label?,type?,description?,secret}],"assets"?:[{slotId,name,mimeType?,sizeBytes?,purpose?,uploaded,uri?,contentSha256?}],"assetSlots"?:[{slotId,name,purpose?,uploaded:false}],"assetUris"?:{name:uri},"removeKeys"?:[key]}',
   '- {"kind":"disconnect","edgeId":"..."}',
   '- {"kind":"removeNode","nodeId":"..."}',
   '- {"kind":"forkSkillVariant","nodeId":"...","skillMarkdown":"...","inputs"?:[...],"outputs"?:[...]}',
@@ -140,6 +143,218 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
   '- `connect.edge.source` / `target` are existing node ids, or ids you add earlier in the SAME mutation list.',
   '- Every step must declare at least one output port; a step that produces nothing fails validation.',
 ];
+
+/**
+/**
+ * How `setBlackboard` is meant to be used, shared verbatim by both prompts.
+ *
+ * The V2 blackboard keeps a physical split the model must respect: normal values go in
+ * `entries`, sensitive values never do. A secret is declared with `params[].secret: true`
+ * and its value is left for the operator to fill in the shared-settings rail; writing it into
+ * `entries` is rejected because that would put a plaintext into every draft/run/undo JSON.
+ */
+export const SET_BLACKBOARD_USAGE: readonly string[] = [
+  'setBlackboard 用于维护跨步骤共享设定（不是连线、不代替步骤的 inputs/outputs）：',
+  '- entries：非敏感共享参数的键值对，如 {"brandTone":"克制专业"}。用户给了值才填；没给就只在 params 里登记、entries 留空。',
+  '- params：参数元数据 [{key,label?,type?,description?,secret}]。secret 为 true 的参数必须在 entries 中留空（不写值），由用户在共享设定栏填写。',
+  '- assets：已上传共享素材元数据 [{slotId,name,mimeType?,sizeBytes?,purpose?,uploaded:true,uri?,contentSha256?}]，复用已有素材或登记已上传文件。',
+  '- assetSlots：待上传素材槽位 [{slotId,name,purpose?,uploaded:false}]，用于 AI 判断需要但尚未上传的固定参考文件（如品牌手册、Logo）。',
+  '- removeKeys：要一次性从 entries/params/assets 删除的键名或 slotId 列表。',
+  '- 相关步骤应在 prompt/config 里用 {{param:key}} / {{asset:name}} 显式引用这些共享设定，不要硬编码；需要输出字面量双花括号时用 \\{{ 转义。',
+  '- 绝不在对话里向用户索取密码/密钥明文，也不要把敏感值写进 entries。',
+];
+
+/**
+ * Bounds for a single `setBlackboard` payload, so a runaway model reply cannot append an
+ * unbounded amount of state to a draft in one batch. Sized generously for real workflows.
+ */
+export const SET_BLACKBOARD_LIMITS = {
+  maxEntries: 200,
+  maxParams: 200,
+  maxAssets: 200,
+  maxRemoveKeys: 200,
+  maxKeyLength: 128,
+  maxValueLength: 100_000,
+} as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function validParamType(value: unknown): boolean {
+  return value === 'string' || value === 'number' || value === 'boolean' || value === 'json';
+}
+
+/** Structural result of a `setBlackboard` check: an actionable Chinese message or `null`. */
+export interface SetBlackboardCheckContext {
+  /**
+   * Keys already known to be secret in the current snapshot. An `entries` write to one of
+   * these is rejected here too, so a plaintext cannot slip in under a previously-declared
+   * secret even if the model omits the `params` metadata in this batch.
+   */
+  secretKeys?: Iterable<string>;
+}
+
+/**
+ * Field-level validation for one `setBlackboard` payload (Issue #33).
+ *
+ * Returns a Chinese correction naming the exact defect, or `null` when the payload is a
+ * well-shaped shared-settings patch. Structural only: it does not touch the graph or a
+ * stored snapshot beyond the `secretKeys` hint, so both the one-shot sanitiser and the
+ * streaming `validateMutationStructure` can share it.
+ */
+export function validateSetBlackboardShape(
+  record: Record<string, unknown>,
+  context: SetBlackboardCheckContext = {},
+): string | null {
+  const limits = SET_BLACKBOARD_LIMITS;
+
+  const rawEntries = record['entries'];
+  if (rawEntries !== undefined) {
+    if (!isPlainObject(rawEntries)) return 'setBlackboard 的 entries 必须是键值对对象。';
+    const keys = Object.keys(rawEntries);
+    if (keys.length > limits.maxEntries) {
+      return `setBlackboard 的 entries 最多 ${String(limits.maxEntries)} 项。`;
+    }
+    for (const key of keys) {
+      if (key === '' || key.length > limits.maxKeyLength) {
+        return `setBlackboard 的 entries 键名不能为空且不得超过 ${String(limits.maxKeyLength)} 个字符。`;
+      }
+      const value = rawEntries[key];
+      if (typeof value === 'string' && value.length > limits.maxValueLength) {
+        return `setBlackboard 的 entries["${key}"] 值过长（上限 ${String(limits.maxValueLength)} 字符）。`;
+      }
+    }
+  }
+
+  const rawParams = record['params'];
+  const paramKeys = new Set<string>();
+  const secretKeys = new Set<string>([...(context.secretKeys ?? [])]);
+  if (rawParams !== undefined) {
+    if (!Array.isArray(rawParams)) return 'setBlackboard 的 params 必须是数组。';
+    if (rawParams.length > limits.maxParams) {
+      return `setBlackboard 的 params 最多 ${String(limits.maxParams)} 项。`;
+    }
+    for (const [index, candidate] of rawParams.entries()) {
+      if (!isPlainObject(candidate)) return `setBlackboard 的 params[${String(index)}] 必须是对象。`;
+      const key = candidate['key'];
+      if (!nonEmptyString(key)) return `setBlackboard 的 params[${String(index)}].key 必须是非空字符串。`;
+      if (key.length > limits.maxKeyLength) {
+        return `setBlackboard 的参数键名不得超过 ${String(limits.maxKeyLength)} 个字符。`;
+      }
+      if (paramKeys.has(key)) return `setBlackboard 的参数键名重复："${key}"。`;
+      paramKeys.add(key);
+      if (typeof candidate['secret'] !== 'boolean') {
+        return `setBlackboard 的 params["${key}"].secret 必须是布尔值。`;
+      }
+      if (candidate['secret'] === true) secretKeys.add(key);
+      if (candidate['type'] !== undefined && !validParamType(candidate['type'])) {
+        return `setBlackboard 的 params["${key}"].type 必须是 string|number|boolean|json。`;
+      }
+      for (const field of ['label', 'description'] as const) {
+        if (candidate[field] !== undefined && typeof candidate[field] !== 'string') {
+          return `setBlackboard 的 params["${key}"].${field} 必须是字符串。`;
+        }
+      }
+    }
+  }
+
+  const assetIds = new Set<string>();
+  const validateAssets = (raw: unknown, field: 'assets' | 'assetSlots'): string | null => {
+    if (raw === undefined) return null;
+    if (!Array.isArray(raw)) return `setBlackboard 的 ${field} 必须是数组。`;
+    if (raw.length > limits.maxAssets) {
+      return `setBlackboard 的 ${field} 最多 ${String(limits.maxAssets)} 项。`;
+    }
+    for (const [index, candidate] of raw.entries()) {
+      if (!isPlainObject(candidate)) return `setBlackboard 的 ${field}[${String(index)}] 必须是对象。`;
+      const slotId = candidate['slotId'];
+      if (!nonEmptyString(slotId)) {
+        return `setBlackboard 的 ${field}[${String(index)}].slotId 必须是非空字符串。`;
+      }
+      if (slotId.length > limits.maxKeyLength) {
+        return `setBlackboard 的素材标识不得超过 ${String(limits.maxKeyLength)} 个字符。`;
+      }
+      if (assetIds.has(slotId)) return `setBlackboard 的素材槽位标识重复："${slotId}"。`;
+      assetIds.add(slotId);
+      if (!nonEmptyString(candidate['name'])) {
+        return `setBlackboard 的 ${field}["${slotId}"].name 必须是非空字符串。`;
+      }
+      // `assets` describe an uploaded file, so `uploaded` is required and typically true.
+      // `assetSlots` describe a pending slot: `uploaded` may be omitted (normalised to false)
+      // but may never be true, otherwise the "待上传" card would be a lie.
+      if (field === 'assets') {
+        if (typeof candidate['uploaded'] !== 'boolean') {
+          return `setBlackboard 的 assets["${slotId}"].uploaded 必须是布尔值。`;
+        }
+      } else {
+        if (candidate['uploaded'] !== undefined && typeof candidate['uploaded'] !== 'boolean') {
+          return `setBlackboard 的 assetSlots["${slotId}"].uploaded 必须是布尔值。`;
+        }
+        if (candidate['uploaded'] === true) {
+          return `setBlackboard 的 assetSlots 只能创建待上传槽位（uploaded 必须为 false）。`;
+        }
+      }
+      if (candidate['sizeBytes'] !== undefined) {
+        const size = candidate['sizeBytes'];
+        if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
+          return `setBlackboard 的 ${field}["${slotId}"].sizeBytes 必须是非负数字。`;
+        }
+      }
+      for (const optional of ['mimeType', 'purpose', 'uri', 'contentSha256'] as const) {
+        if (candidate[optional] !== undefined && typeof candidate[optional] !== 'string') {
+          return `setBlackboard 的 ${field}["${slotId}"].${optional} 必须是字符串。`;
+        }
+      }
+    }
+    return null;
+  };
+  const assetsError = validateAssets(record['assets'], 'assets');
+  if (assetsError !== null) return assetsError;
+  const slotsError = validateAssets(record['assetSlots'], 'assetSlots');
+  if (slotsError !== null) return slotsError;
+
+  const rawRemove = record['removeKeys'];
+  if (rawRemove !== undefined) {
+    if (!Array.isArray(rawRemove)) return 'setBlackboard 的 removeKeys 必须是字符串数组。';
+    if (rawRemove.length > limits.maxRemoveKeys) {
+      return `setBlackboard 的 removeKeys 最多 ${String(limits.maxRemoveKeys)} 项。`;
+    }
+    for (const key of rawRemove) {
+      if (!nonEmptyString(key)) return 'setBlackboard 的 removeKeys 每项必须是非空字符串。';
+    }
+  }
+
+  const rawAssetUris = record['assetUris'];
+  if (rawAssetUris !== undefined) {
+    if (!isPlainObject(rawAssetUris)) {
+      return 'setBlackboard 的 assetUris 必须是 {名称: 存储键} 对象。';
+    }
+    for (const [name, uri] of Object.entries(rawAssetUris)) {
+      if (!nonEmptyString(name)) return 'setBlackboard 的 assetUris 键名必须是非空字符串。';
+      if (typeof uri !== 'string') {
+        return `setBlackboard 的 assetUris["${name}"] 必须是字符串。`;
+      }
+    }
+  }
+
+  if (isPlainObject(rawEntries) && secretKeys.size > 0) {
+    for (const key of secretKeys) {
+      if (!Object.prototype.hasOwnProperty.call(rawEntries, key)) continue;
+      const value = rawEntries[key];
+      if (value !== undefined && value !== null && value !== '') {
+        return `敏感参数 "${key}" 的值不能写入 entries，请改用 params 标记 secret:true 并在共享设定栏填写。`;
+      }
+    }
+  }
+
+  return null;
+}
+
 
 /**
  * Field-fidelity rules for step objectives and artifact contracts; shared verbatim by both

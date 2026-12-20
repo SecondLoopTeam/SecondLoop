@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createImageTool } from './image-tool.js';
@@ -95,5 +95,126 @@ describe('generate_image tool', () => {
       expect(result.isError).toBe(true);
       expect(called).toBe(false);
     });
+  });
+
+  it('resolves referenceAssetNames to real shared files and passes their paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'secondloop-image-ref-'));
+    try {
+      const outputDir = join(root, 'output');
+      const sharedDir = join(root, 'shared');
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(outputDir, { recursive: true });
+      await mkdir(sharedDir, { recursive: true });
+      await writeFile(join(sharedDir, 'Logo.png'), PNG_BYTES);
+
+      const seen: { body: unknown }[] = [];
+      const tool = createImageTool({
+        proxyUrl: 'http://control.test/api/llm/proxy',
+        token: 'job-token',
+        modelRef: 'image-model',
+        outputDir,
+        sharedDir,
+        fetchImpl: async (_input, init) => {
+          seen.push({ body: JSON.parse(String(init?.body ?? '{}')) });
+          return new Response(
+            JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64') }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const result = await tool.execute('call-1', {
+        prompt: 'add the logo',
+        referenceAssetNames: ['Logo.png'],
+      });
+
+      expect(result.isError).toBeUndefined();
+      const body = seen[0]?.body as { referencePaths?: string[] };
+      expect(body.referencePaths).toEqual([join(sharedDir, 'Logo.png')]);
+      expect(JSON.stringify(result.details)).toContain('referencePaths');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('drops an escaping reference into missingReferences without passing it through', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'secondloop-image-ref-'));
+    try {
+      const outputDir = join(root, 'output');
+      const sharedDir = join(root, 'shared');
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(outputDir, { recursive: true });
+      await mkdir(sharedDir, { recursive: true });
+
+      const seen: { body: unknown }[] = [];
+      const tool = createImageTool({
+        proxyUrl: 'http://control.test/api/llm/proxy',
+        token: 'job-token',
+        modelRef: 'image-model',
+        outputDir,
+        sharedDir,
+        fetchImpl: async (_input, init) => {
+          seen.push({ body: JSON.parse(String(init?.body ?? '{}')) });
+          return new Response(
+            JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64') }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      await tool.execute('call-1', { prompt: 'x', referenceAssetNames: ['../../etc/passwd'] });
+
+      const body = seen[0]?.body as { referencePaths?: string[] };
+      expect(body.referencePaths).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * Issue #33 P1-7: a Chinese asset name must resolve to the file the harness wrote under the
+ * deterministic naming function, not fail with missingReferences.
+ */
+describe('generate_image tool — Chinese reference asset name', () => {
+  it('resolves a Chinese name to its deterministic on-disk file', async () => {
+    const { sharedAssetFileName } = await import('@secondloop/core');
+    const root = await mkdtemp(join(tmpdir(), 'secondloop-image-cn-'));
+    try {
+      const outputDir = join(root, 'output');
+      const sharedDir = join(root, 'shared');
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(outputDir, { recursive: true });
+      await mkdir(sharedDir, { recursive: true });
+      const diskName = sharedAssetFileName('品牌 Logo.png');
+      await writeFile(join(sharedDir, diskName), PNG_BYTES);
+
+      const seen: { body: unknown }[] = [];
+      const tool = createImageTool({
+        proxyUrl: 'http://control.test/api/llm/proxy',
+        token: 'job-token',
+        modelRef: 'image-model',
+        outputDir,
+        sharedDir,
+        fetchImpl: async (_input, init) => {
+          seen.push({ body: JSON.parse(String(init?.body ?? '{}')) });
+          return new Response(
+            JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64') }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const result = await tool.execute('call-1', {
+        prompt: 'use the brand logo',
+        referenceAssetNames: ['品牌 Logo.png'],
+      });
+
+      expect(result.isError).toBeUndefined();
+      const body = seen[0]?.body as { referencePaths?: string[] };
+      expect(body.referencePaths).toEqual([join(sharedDir, diskName)]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

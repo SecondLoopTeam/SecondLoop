@@ -172,11 +172,11 @@ function bareToolName(name: string): string {
 /**
  * True when a Skill's declared tools include any controlled browser tool.
  *
- * This mirrors `@secondloop/core`'s `skillDeclaresBrowserTools` and is re-implemented here on
- * purpose: the harness bundle (`esbuild --packages=external`) treats `@secondloop/core` as an
- * external package that is not installed in the sandbox image, so only its *types* may be
- * imported (they are erased at build time). A runtime value import would crash the container
- * with `ERR_MODULE_NOT_FOUND`.
+ * This mirrors `@secondloop/core`'s `skillDeclaresBrowserTools`. The harness bundle inlines
+ * core and marks only the pi-* packages external (apps/sandbox-image/package.json), so a
+ * bare `@secondloop/core` import must never be left external: nothing else is installed in
+ * the sandbox image. The local copy is kept to avoid loading core's module graph on this hot
+ * path; type-only imports are still fine because they erase at build time.
  */
 function declaresBrowserTools(allowedTools: readonly string[]): boolean {
   return allowedTools.some((tool) => isBrowserToolName(tool) || tool.startsWith('mcp__browser'));

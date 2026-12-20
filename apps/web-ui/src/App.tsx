@@ -22,15 +22,19 @@ import type {
   RunSummary,
   RunView,
   SettingsResponse,
+  SharedAssetMeta,
+  SharedParamMeta,
   SkillSummary,
   SourceAttachment,
   SourceInput,
-  TypeDiagnostic,
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
 import {
+  SECRET_MASK_LABEL,
   evaluatePreflight,
+  normalizeBlackboard,
+  secretParamKeys,
   sourceInputAttachments,
   validateGraph,
   validateTypes,
@@ -39,7 +43,6 @@ import {
   ApiRequestError,
   BranchCompareModal,
   Canvas,
-  canApply,
   deriveNodeStreams,
   formatRunLabel,
   highlightFromDiff,
@@ -104,7 +107,9 @@ import {
   redoWorkbench,
   rerunNode,
   restoreArtifactVersion,
+  revealSharedSecret,
   saveArtifactVersion,
+  saveSharedSecret,
   saveSettings,
   saveWorkbench,
   startRun,
@@ -127,7 +132,8 @@ import {
   PreviewPendingBanner,
   PreviewingNotice,
 } from './shell/DiffAndDraft.js';
-import { SharedSettingsRail } from './shell/SharedSettingsRail.js';
+import { SharedSettingsRail, withRenamedSecret } from './shell/SharedSettingsRail.js';
+import type { SharedAssetUploadOptions } from './shell/SharedSettingsRail.js';
 import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
@@ -274,6 +280,109 @@ type AgentReply = Pick<AgentMutateResponse, 'summary' | 'conflicts'> & {
   mutations?: GraphMutation[];
 };
 
+/**
+ * Build the `setBlackboard` mutation carrying the shared parameters and assets.
+ *
+ * Only `entries / assetUris / params / assets` travel here: the server's `mergeSharedSettings`
+ * fold owns those and persists them. A `secretRefs` pointer is deliberately **not** sent — the
+ * mutation fold preserves existing refs but cannot introduce a new one, so secret pointers are
+ * persisted through the whole-draft save (`PUT /workbench`) in `handleSaveSecret` instead.
+ */
+export function blackboardMutation(
+  next: BlackboardSnapshot,
+  current?: BlackboardSnapshot | null,
+): GraphMutation {
+  const snapshot = normalizeBlackboard(next);
+  const mutation: Extract<GraphMutation, { kind: 'setBlackboard' }> = {
+    kind: 'setBlackboard',
+    entries: snapshot.entries,
+    assetUris: snapshot.assetUris,
+    params: snapshot.params,
+    assets: snapshot.assets,
+  };
+  // The fold only merges/upserts, so a deletion has to be spelled out. Diff the current draft
+  // against the next one and let `removeKeys` drop anything the operator removed (an entry, a
+  // parameter metadata row, or an asset slot).
+  if (current !== undefined && current !== null) {
+    const before = normalizeBlackboard(current);
+    const surviving = new Set<string>([
+      ...Object.keys(snapshot.entries),
+      ...snapshot.params.map((param) => param.key),
+      ...snapshot.assets.map((asset) => asset.slotId),
+    ]);
+    const removed = new Set<string>();
+    for (const key of [...Object.keys(before.entries), ...before.params.map((p) => p.key)]) {
+      if (!surviving.has(key)) removed.add(key);
+    }
+    for (const asset of before.assets) {
+      if (!surviving.has(asset.slotId)) removed.add(asset.slotId);
+    }
+    if (removed.size > 0) mutation.removeKeys = [...removed];
+  }
+  return mutation;
+}
+
+/**
+ * Preserve the V2-only fields a control plane may not echo back yet.
+ *
+ * Until WP2's `mergeBlackboard` returns `params / assets / secretRefs`, the server response
+ * carries only `entries / assetUris`; adopting it verbatim would erase the operator's secret
+ * parameters and asset metadata on every save (the "保存后回弹" symptom). When a field is
+ * absent from the raw server snapshot we keep the optimistic local copy, and defer to the
+ * server the moment it does send it.
+ */
+function stableBlackboard(
+  server: BlackboardSnapshot,
+  local: BlackboardSnapshot | null,
+): BlackboardSnapshot {
+  const normalized = normalizeBlackboard(server);
+  if (local === null) return normalized;
+  const localSnapshot = normalizeBlackboard(local);
+  return {
+    ...normalized,
+    params: server.params === undefined ? localSnapshot.params : normalized.params,
+    assets: server.assets === undefined ? localSnapshot.assets : normalized.assets,
+    secretRefs:
+      server.secretRefs === undefined ? localSnapshot.secretRefs : normalized.secretRefs,
+  };
+}
+
+/**
+ * Overlay the "saved as secret" marker onto a parameter, preserving the label / type /
+ * description the operator set (P1-8). Writing a bare `{ key, secret:true }` used to drop that
+ * metadata every time a secret value was saved.
+ */
+export function withSavedSecretMeta(
+  params: readonly SharedParamMeta[],
+  key: string,
+  previousKey?: string,
+): SharedParamMeta[] {
+  const existing = params.find((param) => param.key === key);
+  const previous =
+    previousKey !== undefined && previousKey !== key
+      ? params.find((param) => param.key === previousKey)
+      : undefined;
+  const next = params.filter(
+    (param) => param.key !== key && (previousKey === undefined || param.key !== previousKey),
+  );
+  next.push({ ...(previous ?? {}), ...(existing ?? {}), key, secret: true });
+  return next;
+}
+
+/** SHA-256 of a file's bytes, hex-encoded; `undefined` when WebCrypto is unavailable. */
+async function sha256Hex(file: File): Promise<string | undefined> {
+  try {
+    if (typeof crypto === 'undefined' || crypto.subtle === undefined) return undefined;
+    const buffer = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return undefined;
+  }
+}
+
 export function App() {
   // The active workflow has to be part of the load call, not just of the mutations: a bare
   // `GET /workbench` answers about the *most recently updated* workflow, so switching to B
@@ -295,6 +404,18 @@ export function App() {
   );
   const workbench = useWorkbench(workbenchApi);
   const [preview, dispatch] = useReducer(previewReducer, initialPreviewState(0, false, false));
+  /**
+   * The latest revision and draft, read synchronously by the shared-settings writer.
+   *
+   * That writer runs off React's render cycle (a serial async queue), so it cannot rely on the
+   * `preview.revision` / `workbench` captured in the render that enqueued it: a write queued
+   * behind an in-flight one must build on the revision that write just committed, not the one
+   * from before it. Updated every render; also bumped explicitly after each landed write.
+   */
+  const previewRevisionRef = useRef(preview.revision);
+  previewRevisionRef.current = preview.revision;
+  const workbenchRef = useRef(workbench);
+  workbenchRef.current = workbench;
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
@@ -520,6 +641,13 @@ export function App() {
 
   const [railOpen, setRailOpen] = useState(false);
   /**
+   * A one-shot request for the shared-settings rail to open, scroll to and pulse a row.
+   * `key` is a parameter key (`suggest:shared:param:<k>`) or asset slotId; `nonce` re-pulses
+   * the same target when 「前往补齐」 is clicked twice (2A, Issue #33).
+   */
+  const [railHighlight, setRailHighlight] = useState<{ key: string; nonce: number } | null>(null);
+  const railHighlightNonceRef = useRef(0);
+  /**
    * Which card's connection warning is open.
    *
    * The warning belongs to an *edge*, but the operator reaches it from the card it lands
@@ -564,6 +692,18 @@ export function App() {
    * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
    */
   const blackboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * The blackboard the server last acknowledged. `load` / `replace` / a confirmed `save` set
+   * `workbench.dirty` false while an optimistic `setBlackboard` sets it true, so this ref never
+   * advances on an in-flight local edit. It is the debounced diff baseline: without it a second
+   * edit inside the window diffs against the already-stripped optimistic snapshot and loses the
+   * earlier deletion's `removeKeys` (P1-8).
+   */
+  const lastSyncedBlackboardRef = useRef<BlackboardSnapshot | null>(null);
+  useEffect(() => {
+    if (!workbench.dirty) lastSyncedBlackboardRef.current = workbench.blackboard;
+  }, [workbench.blackboard, workbench.dirty]);
 
   /** The layout-only flush: debounced, and never an undo step. */
   const positionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1110,6 +1250,9 @@ export function App() {
         Object.keys(introduced).length === 0 ? undefined : { ...known, ...introduced };
       let positions = basePositions;
       let revision = result.revision;
+      // Keep V2-only fields (params/assets/secretRefs) the control plane may not echo yet, so
+      // saving a shared setting never visually rebounds to an older snapshot.
+      const appliedBlackboard = stableBlackboard(result.blackboard, workbench.blackboard);
       if (needsLayout) {
         try {
           // Use each card's real box where the canvas has measured one, so a tall image card
@@ -1125,7 +1268,7 @@ export function App() {
           positions = { ...laid, ...introduced };
           const saved = await saveWorkbench({
             graph: result.graph,
-            blackboard: result.blackboard,
+            blackboard: appliedBlackboard,
             positions,
             baseRevision: revision,
             pushUndo: false,
@@ -1138,7 +1281,7 @@ export function App() {
           positions = basePositions;
         }
       }
-      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo, positions);
+      workbench.replace(result.graph, appliedBlackboard, result.canUndo, result.canRedo, positions);
       dispatch({
         type: 'applied',
         revision,
@@ -1150,6 +1293,10 @@ export function App() {
     },
     [workbench, sizeRuntimesFor],
   );
+  // The queue reads the *latest* commit routine, so a write that was enqueued before a render
+  // still adopts what the server returned with the current workbench closures.
+  const commitAppliedBatchRef = useRef(commitAppliedBatch);
+  commitAppliedBatchRef.current = commitAppliedBatch;
 
   const applyPreview = useCallback(async () => {
     if (preview.preview === null) return;
@@ -1254,6 +1401,81 @@ export function App() {
       }
     },
     [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+  );
+
+  /**
+   * Serial queue for manual shared-settings writes.
+   *
+   * Manual edits to the shared settings (parameters, sensitive placeholders, assets, pending
+   * slots) are concrete operator actions, not proposals: they are written straight through a
+   * non-dry-run `mutateWorkbench` + `commitAppliedBatch`, never the dry-run preview sheet. Two
+   * such writes can still overlap — the debounced blackboard flush and an asset upload, or a
+   * fresh keystroke burst while a write is on the wire. `applyMutationsDirect` *drops* an
+   * overlapping structural gesture to avoid a self-inflicted 409; for shared settings a drop
+   * would silently lose a manual edit, so this path queues instead: the newest pending
+   * snapshot is written once the current write lands, each time rebuilt against the revision
+   * and baseline that write just committed.
+   */
+  const sharedPersistPendingRef = useRef<{ next: BlackboardSnapshot; label: string } | null>(null);
+  const sharedPersistRunningRef = useRef(false);
+
+  const flushSharedPersist = useCallback(async (): Promise<void> => {
+    if (sharedPersistRunningRef.current) return;
+    sharedPersistRunningRef.current = true;
+    try {
+      while (sharedPersistPendingRef.current !== null) {
+        const pending = sharedPersistPendingRef.current;
+        sharedPersistPendingRef.current = null;
+        // Diff against the last server-acknowledged board (not the optimistic one) so a
+        // deletion made inside the queue window still names its `removeKeys` (P1-8).
+        const mutation = blackboardMutation(pending.next, lastSyncedBlackboardRef.current);
+        dispatch({ type: 'applyStarted' });
+        try {
+          const result = await mutateWorkbench({
+            mutations: [mutation],
+            baseRevision: previewRevisionRef.current,
+            label: pending.label,
+            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          });
+          if (result.revision !== undefined) previewRevisionRef.current = result.revision;
+          await commitAppliedBatchRef.current(result);
+        } catch (cause) {
+          if (cause instanceof ApiRequestError && cause.status === 409) {
+            // Another writer moved the revision. Reload to adopt it and drop the stale
+            // snapshot rather than replaying it onto a base it was not computed against.
+            await reloadAfterConflict();
+            break;
+          }
+          dispatch({ type: 'applyFailed', error: messageOf(cause) });
+          reportError(cause);
+          break;
+        }
+        // A newer edit arrived mid-write: the commit adopted the server's snapshot, which
+        // predates it. Re-assert the newest optimistic value so the rail keeps showing it
+        // until the next queued write lands.
+        const newer = sharedPersistPendingRef.current as {
+          next: BlackboardSnapshot;
+          label: string;
+        } | null;
+        if (newer !== null && workbenchRef.current.blackboard !== null) {
+          workbenchRef.current.setBlackboard(newer.next);
+        }
+      }
+    } finally {
+      sharedPersistRunningRef.current = false;
+    }
+  }, [reloadAfterConflict, reportError]);
+
+  /**
+   * Persist one manual shared-settings snapshot immediately (non-dry-run). Coalesces with any
+   * write still in flight via {@link flushSharedPersist}; never opens the AI preview sheet.
+   */
+  const persistSharedSettings = useCallback(
+    (next: BlackboardSnapshot, label: string): void => {
+      sharedPersistPendingRef.current = { next, label };
+      void flushSharedPersist();
+    },
+    [flushSharedPersist],
   );
 
   const handleUndo = useCallback(async () => {
@@ -1361,6 +1583,7 @@ export function App() {
           skills: latestSkills,
           skillsUnavailable,
           browserProfiles,
+          ...(blackboard === null ? {} : { blackboard }),
         });
         if (report.blocks.length > 0) {
           setPreflight(report);
@@ -1392,7 +1615,7 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [browserProfiles, graph, reportError, settings, skills],
+    [blackboard, browserProfiles, graph, reportError, settings, skills],
   );
 
   /**
@@ -1501,12 +1724,36 @@ export function App() {
           skills: latestSkills,
           skillsUnavailable,
           browserProfiles,
+          ...(blackboard === null ? {} : { blackboard }),
         });
         setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
       })();
     },
-    [browserProfiles, graph, openSettings, settings, skills],
+    [blackboard, browserProfiles, graph, openSettings, settings, skills],
   );
+
+  /**
+   * 「前往补齐」: close the pre-flight dialog, expand the rail and pulse the first missing row.
+   *
+   * The missing target's identity rides in the suggestion id (`suggest:shared:param:<key>` /
+   * `suggest:shared:asset:<slotId>`); we hand its bare key/slotId to the rail, which scrolls
+   * to and outlines the matching card for three seconds.
+   */
+  const handlePreflightGoFill = useCallback(() => {
+    const first = preflight?.suggestions.find((item) => item.id.startsWith('suggest:shared:'));
+    setPreflight(null);
+    setRailOpen(true);
+    if (first === undefined) return;
+    let target: string | undefined;
+    if (first.id.startsWith('suggest:shared:param:')) {
+      target = first.id.slice('suggest:shared:param:'.length);
+    } else if (first.id.startsWith('suggest:shared:asset:')) {
+      target = first.id.slice('suggest:shared:asset:'.length);
+    }
+    if (target === undefined || target === '') return;
+    railHighlightNonceRef.current += 1;
+    setRailHighlight({ key: target, nonce: railHighlightNonceRef.current });
+  }, [preflight]);
 
   /**
    * The layout flush a card drag ends with.
@@ -2089,48 +2336,198 @@ export function App() {
   );
 
   /**
-   * Upload a reference file and name it in the shared material.
+   * Upload one or more shared material files.
    *
-   * Bytes go to the signed target and only the resulting URI is recorded, so the blackboard
-   * stays a small JSON document no matter how large the file is.
+   * Bytes go to the signed target and only the readable metadata plus the resulting URI are
+   * recorded, so the blackboard stays a small JSON document no matter how large the file is.
+   * `options.replaceSlotId` replaces an existing slot's file in place (same name, new URI +
+   * sha256 so downstream caches recompute); `options.slotId` fills a pending slot.
    */
-  const handleUploadReference = useCallback(
-    async (file: File) => {
+  const handleUploadSharedAssets = useCallback(
+    async (files: File[], options: SharedAssetUploadOptions = {}) => {
+      if (files.length === 0) return;
+      // An upload is its own proposal; cancel a pending debounced blackboard edit so the two
+      // snapshots cannot race and overwrite each other (Issue #33 P2-3).
+      if (blackboardTimer.current !== null) {
+        clearTimeout(blackboardTimer.current);
+        blackboardTimer.current = null;
+      }
       try {
-        const contentType = file.type === '' ? 'application/octet-stream' : file.type;
-        const target = await createUploadTarget({ fileName: file.name, contentType });
-        await uploadStorageBytes(target.uploadUrl, file, contentType);
-        const base: BlackboardSnapshot = blackboard ?? {
-          entries: {},
-          assetUris: {},
-          version: 0,
-          contentHash: '',
-        };
-        const next: BlackboardSnapshot = {
-          ...base,
-          assetUris: { ...base.assetUris, [file.name]: target.storageUri },
-        };
-        workbench.setBlackboard(next);
-        await propose(
-          [{ kind: 'setBlackboard', entries: next.entries, assetUris: next.assetUris }],
-          '上传参考素材',
+        let next = normalizeBlackboard(
+          blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
         );
+        for (let index = 0; index < files.length; index += 1) {
+          const file = files[index];
+          if (file === undefined) continue;
+          const contentType = file.type === '' ? 'application/octet-stream' : file.type;
+          const target = await createUploadTarget({ fileName: file.name, contentType });
+          await uploadStorageBytes(target.uploadUrl, file, contentType);
+          const contentSha256 = await sha256Hex(file);
+
+          // Only the first file targets a specific/replacement slot; the rest become new slots.
+          const first = index === 0;
+          const current = normalizeBlackboard(next);
+          const targetedId = first ? (options.replaceSlotId ?? options.slotId) : undefined;
+          const targeted =
+            targetedId === undefined
+              ? undefined
+              : current.assets.find((asset) => asset.slotId === targetedId);
+          const slotId =
+            targetedId ??
+            `slot-${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Date.now())}`;
+          const name = targeted?.name ?? (first ? options.name ?? file.name : file.name);
+          const purpose = targeted?.purpose ?? (first ? options.purpose : undefined);
+          const asset: SharedAssetMeta = {
+            slotId,
+            name,
+            uploaded: true,
+            uri: target.storageUri,
+            mimeType: contentType,
+            sizeBytes: file.size,
+            ...(purpose === undefined || purpose === '' ? {} : { purpose }),
+            ...(contentSha256 === undefined ? {} : { contentSha256 }),
+          };
+          const assets = [...current.assets.filter((entry) => entry.slotId !== slotId), asset];
+          next = {
+            ...current,
+            assets,
+            assetUris: { ...current.assetUris, [name]: target.storageUri },
+          };
+        }
+        workbench.setBlackboard(next);
+        // A manual upload is a real write, not an AI proposal: persist it immediately so it
+        // survives a refresh instead of waiting on a preview sheet the operator must apply.
+        persistSharedSettings(next, '上传共享素材');
       } catch (cause) {
         reportError(cause);
       }
     },
-    [blackboard, propose, reportError, workbench],
+    [blackboard, persistSharedSettings, reportError, workbench],
   );
 
-  const handleUploadSharedAsset = useCallback(() => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.onchange = () => {
-      const file = input.files?.[0];
-      if (file !== undefined) void handleUploadReference(file);
-    };
-    input.click();
-  }, [handleUploadReference]);
+  /** Reveal one sensitive parameter's plaintext for the transient eye toggle (never cached). */
+  const handleRevealSecret = useCallback(
+    async (key: string): Promise<string> => {
+      const graphId = activeGraphIdRef.current;
+      const revealed = await revealSharedSecret(key, graphId === null ? undefined : graphId);
+      return revealed.value ?? '';
+    },
+    [],
+  );
+
+  /**
+   * Save a sensitive value to the vault, then point `secretRefs` at the bumped version.
+   *
+   * The plaintext only ever travels inside this call; the blackboard JSON receives the vault
+   * pointer (`{vaultId, version, filled:true}`) and never the value itself.
+   */
+  const handleSaveSecret = useCallback(
+    async (key: string, value: string, previousKey?: string): Promise<void> => {
+      if (graph === null) return;
+      const prev = previousKey ?? key;
+      const base = normalizeBlackboard(
+        blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
+      );
+      const vaultId =
+        base.secretRefs[prev]?.vaultId ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `vault-${String(Date.now())}`);
+      try {
+        const saved = await saveSharedSecret(vaultId, value);
+        const current = normalizeBlackboard(workbench.blackboard ?? base);
+        const entries = { ...current.entries };
+        const secretRefs = { ...current.secretRefs };
+        let params = [...current.params];
+        if (prev !== key) {
+          delete entries[prev];
+          delete secretRefs[prev];
+        }
+        delete entries[key];
+        params = withSavedSecretMeta(params, key, prev);
+        secretRefs[key] = {
+          vaultId: saved.vaultId,
+          version: saved.version,
+          filled: saved.filled,
+        };
+        const next: BlackboardSnapshot = { ...current, entries, params, secretRefs };
+        workbench.setBlackboard(next);
+        const graphId = activeGraphIdRef.current;
+        // The `secretRefs` pointer rides the whole-draft save, not a `setBlackboard` mutation:
+        // the mutation fold preserves existing refs but cannot introduce a new/renamed one, so
+        // `PUT /workbench` is the path that persists the vault pointer alongside the metadata.
+        await saveWorkbench({
+          graph,
+          blackboard: next,
+          positions: workbench.positions,
+          baseRevision: preview.revision,
+          ...(graphId === null ? {} : { graphId }),
+        });
+        const state = await workbench.reload();
+        dispatch({
+          type: 'reset',
+          revision: state.revision,
+          canUndo: state.canUndo,
+          canRedo: state.canRedo,
+        });
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        reportError(cause);
+      }
+    },
+    [blackboard, graph, preview.revision, reloadAfterConflict, reportError, workbench],
+  );
+
+  /**
+   * Rename a sensitive parameter without re-entering its value (Issue #33 P1-1).
+   *
+   * `withRenamedSecret` migrates the original `{vaultId, version, filled}` pointer and the
+   * parameter metadata to the new key. No vault write happens; the pointer move is persisted
+   * through `PUT /workbench`, the whole-draft save that carries `secretRefs`.
+   */
+  const handleRenameSecret = useCallback(
+    async (oldKey: string, newKey: string): Promise<void> => {
+      if (graph === null || oldKey === newKey) return;
+      const base = normalizeBlackboard(
+        blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
+      );
+      const vaultId =
+        base.secretRefs[oldKey]?.vaultId ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `vault-${String(Date.now())}`);
+      try {
+        const current = normalizeBlackboard(workbench.blackboard ?? base);
+        const next = withRenamedSecret(current, { oldKey, newKey, vaultId });
+        workbench.setBlackboard(next);
+        const graphId = activeGraphIdRef.current;
+        await saveWorkbench({
+          graph,
+          blackboard: next,
+          positions: workbench.positions,
+          baseRevision: preview.revision,
+          ...(graphId === null ? {} : { graphId }),
+        });
+        const state = await workbench.reload();
+        dispatch({
+          type: 'reset',
+          revision: state.revision,
+          canUndo: state.canUndo,
+          canRedo: state.canRedo,
+        });
+      } catch (cause) {
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        reportError(cause);
+      }
+    },
+    [blackboard, graph, preview.revision, reloadAfterConflict, reportError, workbench],
+  );
 
   const handleSaveSettings = useCallback(
     async (role: ProviderRole, draft: SettingsDraft) => {
@@ -3061,26 +3458,26 @@ export function App() {
   );
 
   /**
-   * Blackboard edits arrive once per keystroke, so they are debounced into one proposal.
+   * Blackboard edits arrive once per keystroke, so they are debounced into one save.
    *
-   * They go through the same preview machine as every other edit rather than writing
-   * directly. Two reasons, and the second is the one that forced it: a blackboard entry has
-   * no shape to diff, so "just write it" looks tempting — but a direct write would advance
-   * the revision underneath an open preview and silently discard it. One machine means the
-   * revision only ever moves by an operator's explicit Apply.
+   * These are manual shared-settings edits, not AI proposals: they are written straight
+   * through `persistSharedSettings` (non-dry-run + undo stack) rather than the preview
+   * machine. A dry-run proposal would leave a pure blackboard change looking like "没有任何改动"
+   * — the preview sheet could never apply it — so the value was lost on refresh. Writing
+   * directly keeps the on-screen value and the persisted value identical, and still debounces
+   * a burst of keystrokes into a single write.
    */
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
       workbench.setBlackboard(next);
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
-        void propose(
-          [{ kind: 'setBlackboard', entries: next.entries, assetUris: next.assetUris }],
-          'edit the blackboard',
-        );
+        // Diff against what the server last acknowledged (inside the queue) so a deletion made
+        // inside the debounce window still names its `removeKeys` (P1-8).
+        persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
-    [propose, workbench],
+    [persistSharedSettings, workbench],
   );
 
   const highlight: FlowHighlight = useMemo(() => {
@@ -3439,6 +3836,38 @@ export function App() {
     value === null ? '未运行' : formatRunLabel(value, RUN_STATUS_LABELS);
 
   /*
+   * The V2 shared-settings view the review sidebar and step drawer render.
+   *
+   * A sensitive parameter is always reduced to `••••••••（敏感已隐藏）` here — its plaintext is
+   * never read into this value, so the review column cannot leak one by construction. The
+   * secret-key list drives the step drawer's reference hint.
+   */
+  const reviewBlackboard = normalizeBlackboard(blackboard);
+  const reviewSharedSettings = reviewBlackboard.params.map((param) => {
+    const secret =
+      param.secret || reviewBlackboard.secretRefs[param.key] !== undefined;
+    if (secret) return { key: param.key, value: SECRET_MASK_LABEL };
+    const value = reviewBlackboard.entries[param.key];
+    return {
+      key: param.key,
+      value:
+        value === undefined || value === ''
+          ? '待填写'
+          : typeof value === 'string'
+            ? value
+            : JSON.stringify(value),
+    };
+  });
+  const reviewSharedAssets = reviewBlackboard.assets.map((asset) => ({
+    name: asset.name,
+    uploaded: asset.uploaded,
+    ...(asset.mimeType === undefined ? {} : { mimeType: asset.mimeType }),
+    ...(asset.sizeBytes === undefined ? {} : { sizeBytes: asset.sizeBytes }),
+    ...(asset.purpose === undefined ? {} : { purpose: asset.purpose }),
+  }));
+  const secretParamKeyList = [...secretParamKeys(reviewBlackboard)];
+
+  /*
    * The run-data panel in whichever of its two placements is live: the collapsed capsule on
    * the canvas floor, or the expanded dock under the canvas row. They never coexist, so one
    * helper keeps the prop list in a single place — the two placements can then never drift
@@ -3576,10 +4005,18 @@ export function App() {
         <SharedSettingsRail
           blackboard={blackboard}
           onChange={handleBlackboardChange}
-          count={Object.keys(blackboard.entries).length + Object.keys(blackboard.assetUris).length}
+          count={
+            normalizeBlackboard(blackboard).params.length +
+            normalizeBlackboard(blackboard).assets.length
+          }
           expanded={railOpen}
           onToggle={() => setRailOpen((open) => !open)}
-          onUpload={() => void handleUploadSharedAsset()}
+          onUploadAssets={(files, options) => void handleUploadSharedAssets(files, options)}
+          onRevealSecret={handleRevealSecret}
+          onSaveSecret={handleSaveSecret}
+          onRenameSecret={handleRenameSecret}
+          highlightKey={railHighlight?.key}
+          highlightNonce={railHighlight?.nonce}
         />
 
         <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
@@ -3912,6 +4349,7 @@ export function App() {
             hasAiOriginal={selectedHasAiOriginal}
             error={agentError}
             notice={agentNotice}
+            secretParamKeys={secretParamKeyList}
             onClose={() => setSelectedNodeId(null)}
             onSelectNode={(nodeId, tab) => {
               setSelectedNodeId(nodeId);
@@ -4246,10 +4684,8 @@ export function App() {
             setAiOriginalLoading(false);
           }}
           busy={decisionPending}
-          sharedSettings={Object.entries(blackboard.entries).map(([key, value]) => ({
-            key,
-            value: typeof value === 'string' ? value : JSON.stringify(value),
-          }))}
+          sharedSettings={reviewSharedSettings}
+          sharedAssets={reviewSharedAssets}
         />
       )}
 
@@ -4332,6 +4768,7 @@ export function App() {
           onClose={() => setPreflight(null)}
           onRunAnyway={() => void handleStartRun(true)}
           onAction={handlePreflightAction}
+          onGoFill={handlePreflightGoFill}
         />
       )}
 

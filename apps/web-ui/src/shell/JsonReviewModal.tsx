@@ -28,6 +28,8 @@ export interface JsonReviewModalProps {
   onRetryPreview?(): void;
   upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
+  /** Read-only shared material list (Issue #33); optional so older callers keep working. */
+  sharedAssets?: ReadonlyArray<import('./ReviewReferenceSidebar.js').SharedAssetView>;
   sourceLabel?: string;
   onChange(text: string): void;
   onApprove(): void;
@@ -375,7 +377,11 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
         )}
       </main>
 
-      <ReviewReferenceSidebar upstream={props.upstream} sharedSettings={props.sharedSettings} />
+      <ReviewReferenceSidebar
+        upstream={props.upstream}
+        sharedSettings={props.sharedSettings}
+        {...(props.sharedAssets === undefined ? {} : { sharedAssets: props.sharedAssets })}
+      />
     </ReviewModalShell>
   );
 }

@@ -64,6 +64,13 @@
 			"when": 1796231600000,
 			"tag": "0008_provider_vision",
 			"breakpoints": true
+		},
+		{
+			"idx": 9,
+			"version": "7",
+			"when": 1796235200000,
+			"tag": "0009_shared_secret_vault",
+			"breakpoints": true
 		}
 	]
 }

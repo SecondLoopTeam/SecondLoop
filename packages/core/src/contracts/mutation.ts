@@ -5,6 +5,8 @@ import type {
   LightTransformOp,
   MediaKind,
   PortSpec,
+  SharedAssetMeta,
+  SharedParamMeta,
   SkillVariantOverride,
   SourceAttachment,
 } from './graph.js';
@@ -121,8 +123,18 @@ export type GraphMutation =
   | { kind: 'setApproval'; nodeId: string; requiresApproval: boolean; deliverable?: boolean }
   | {
       kind: 'setBlackboard';
+      /** Merge these non-sensitive parameters into `entries`. */
       entries?: Record<string, unknown>;
+      /** Merge these uploaded asset storage keys into `assetUris` (compat view). */
       assetUris?: Record<string, string>;
+      /** Upsert these shared-parameter metadata rows (keyed by `key`). */
+      params?: SharedParamMeta[];
+      /** Upsert these shared assets (keyed by `slotId`), uploaded or not. */
+      assets?: SharedAssetMeta[];
+      /** Create/update pending "待上传" slots (`uploaded:false`), keyed by `slotId`. */
+      assetSlots?: SharedAssetMeta[];
+      /** Keys/slotIds to drop from entries, params and assets in the same batch. */
+      removeKeys?: string[];
     };
 
 /**

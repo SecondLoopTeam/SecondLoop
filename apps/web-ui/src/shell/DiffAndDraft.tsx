@@ -178,13 +178,18 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
     diagnostics,
   });
   const { counts, items, issues, conflicts } = detail;
+  const blackboardChanged = diff.blackboardChanged === true;
   const total =
     counts.addedNodes +
     counts.modifiedNodes +
     counts.removedNodes +
     counts.addedEdges +
     counts.modifiedEdges +
-    counts.removedEdges;
+    counts.removedEdges +
+    // A shared-settings change has no node or edge shape to count, but it is still a real
+    // draft change: without this a pure blackboard edit read as "没有改动", disabled Apply,
+    // and the change never reached the draft. Count it as one item.
+    (blackboardChanged ? 1 : 0);
   const nothing = total === 0;
   const summary = props.summary?.trim() ?? '';
 
@@ -240,6 +245,14 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
               ) : null}
               {counts.removedEdges > 0 ? (
                 <CountPill tone="removed" text={`移除 ${String(counts.removedEdges)} 条连线`} />
+              ) : null}
+              {blackboardChanged ? (
+                <span
+                  data-diff-count="blackboard"
+                  className="inline-flex items-center rounded-full bg-warning-soft px-2 py-0.5 font-label-sm text-label-sm text-warning-ink"
+                >
+                  更新共享设定（参数/素材）
+                </span>
               ) : null}
             </div>
 

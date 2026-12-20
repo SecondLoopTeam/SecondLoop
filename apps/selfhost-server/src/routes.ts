@@ -12,9 +12,11 @@ import {
 import {
   RUN_ABORTED_EVENT,
   SANDBOX_SIGNATURE_HEADER,
+  clearRunSecrets,
   equalText,
   hmacSha256Hex,
   parseContainerOutput,
+  scrubRunValue,
 } from '@secondloop/adapters-selfhost';
 import type {
   AbortRunResponse,
@@ -49,13 +51,13 @@ import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   canRun,
+  computeBlackboardContentHash,
   isArtifactNode,
   mergeSourceInput,
+  normalizeBlackboard,
   pickArtifactRow,
   relayInputHash,
   sourceInputAttachments,
-  validateGraph,
-  validateTypes,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
@@ -68,7 +70,9 @@ import {
   loadDraft,
   mutateDraft,
   undoDraft,
+  validateBlackboardForStore,
 } from './workbench-routes.js';
+import { registerSecretRoutes } from './secret-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
@@ -453,11 +457,42 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // another's key.
     const graphId = body.graphId ?? body.graph.graphId;
 
+    // Validate and normalise the client's snapshot before it touches the draft (Issue #33):
+    // an illegal shape is a 400 and is never stored; a valid one becomes the canonical V2
+    // snapshot (a v1 `{entries, assetUris}` body is upgraded on the way in). This is the save
+    // path WP4's whole-draft sensitive save uses, so `secretRefs` / `assets` metadata must be
+    // persisted — normalisation preserves them and `save` writes the object verbatim.
+    const validation = validateBlackboardForStore(body.blackboard);
+    if (!validation.ok) return c.json({ error: validation.error }, 400);
+    const normalizedBlackboard = validation.blackboard;
+
+    // Keep the blackboard `version` monotonic across saves: step past both the stored version
+    // (0 when the draft does not exist yet) and whatever the client sent. `contentHash` is then
+    // recomputed over the V2 fields — params, each secretRef's `version`, and each asset's
+    // `contentSha256`/`uploaded` — so a changed secret or swapped asset invalidates exactly the
+    // steps the hash rules select. The version never enters the hash, so an unchanged payload
+    // keeps its contentHash even as the version advances.
+    const existing = await deps.workbench.load(deps.config.workspaceId, graphId).catch(() => null);
+    const storedVersion = existing === null ? 0 : normalizeBlackboard(existing.blackboard).version;
+    const blackboard = {
+      ...normalizedBlackboard,
+      version: Math.max(storedVersion, normalizedBlackboard.version) + 1,
+      contentHash: computeBlackboardContentHash(
+        normalizedBlackboard.entries,
+        normalizedBlackboard.assetUris,
+        {
+          params: normalizedBlackboard.params,
+          secretRefs: normalizedBlackboard.secretRefs,
+          assets: normalizedBlackboard.assets,
+        },
+      ),
+    };
+
     const saved = await deps.workbench.save({
       workspaceId: deps.config.workspaceId,
       graphId,
       graph: body.graph,
-      blackboard: body.blackboard,
+      blackboard,
       positions: body.positions,
       ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
       // Saving a whole draft from the client is an edit like any other, so it belongs on
@@ -475,7 +510,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
     return c.json({
       revision: saved.revision,
-      blackboard: body.blackboard,
+      // Echo the normalised snapshot actually stored, not the client's raw body: the UI then
+      // settles on the canonical V2 shape (version bumped, hash recomputed, secretRefs kept)
+      // instead of snapping back to a stale local value.
+      blackboard,
       canRedo: saved.canRedo,
     });
   });
@@ -488,18 +526,16 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const draft = await loadDraft(deps, body.graphId);
 
-    // The gate the canvas mirrors: a red connection blocks, a yellow one needs an explicit
-    // acknowledgement. Letting a red graph through would start a run that is guaranteed to
-    // feed a step an input it cannot read, and the failure would surface minutes later.
+    // The gate the canvas mirrors: a red connection blocks. Warnings are `suggest`-level
+    // (Issue #33 2A) and never reach here — `canRun` only lists hard structural and
+    // `incompatible` reasons, never `warning` diagnostics — so there is no "warnings not
+    // acknowledged" 409 to serve. `acknowledgeWarnings` still rides on the request body for
+    // the client's own pre-flight flow and is intentionally a server no-op: the operator's
+    // "ignore and continue" already means proceed. Letting a red graph through would start a
+    // run that is guaranteed to feed a step an input it cannot read.
     const gate = canRun(draft.graph);
     if (!gate.ok) {
-      const blocking = gate.reasons.filter((reason) => !isWarningOnly(draft.graph, reason));
-      if (blocking.length > 0) {
-        return c.json({ error: 'graph is not runnable', reasons: blocking }, 400);
-      }
-      if (body.acknowledgeWarnings !== true) {
-        return c.json({ error: 'warnings not acknowledged', reasons: gate.reasons }, 409);
-      }
+      return c.json({ error: 'graph is not runnable', reasons: gate.reasons }, 400);
     }
 
     const runId = randomUUID();
@@ -1102,6 +1138,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // Broadcast the cancel event the function's `cancelOn` matches on.
     await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
 
+    // Issue #33 WP5: `cancelOn` halts the run function without running its own handler, so its
+    // `finally` may never clear the registry. Drop this run's decrypted secrets here, now that
+    // every node has been finalised and no further plaintext-bearing event can be produced.
+    clearRunSecrets(runId);
+
     const response: AbortRunResponse = { ok: true };
     return c.json(response);
   });
@@ -1273,9 +1314,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
-    const events: CanvasStreamEvent[] = (await deps.eventBus.replayAfterSeq(runId, 0)).filter(
-      (event) => event.nodeId === nodeId,
-    );
+    const events: CanvasStreamEvent[] = (await deps.eventBus.replayAfterSeq(runId, 0))
+      .filter((event) => event.nodeId === nodeId)
+      // Read-side defence in depth (Issue #33 WP5): the write path already scrubs at the
+      // event bus, but a trace is a redaction boundary of its own — scrub again against the
+      // run's known secrets + credential patterns so a legacy row or a re-registered value
+      // can never surface a plaintext here.
+      .map((event) => ({ ...event, payload: scrubRunValue(runId, event.payload) }));
     return c.json({ nodeId, events });
   });
 
@@ -1574,6 +1619,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   // from becoming the place every route lands.
   registerWorkflowRoutes(api, deps);
   registerSettingsRoutes(api, deps);
+  registerSecretRoutes(api, deps);
   registerApprovalRoutes(api, deps);
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);
@@ -2706,22 +2752,6 @@ function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
       ? {}
       : { previewMeta: row.previewMeta as Record<string, unknown> }),
   };
-}
-
-/**
- * Whether a `canRun` reason came from a yellow type diagnostic rather than a hard block.
- *
- * `canRun` flattens both into one string list, and the run gate has to tell them apart:
- * a red connection blocks unconditionally, a yellow one needs an acknowledgement. Matching
- * on the message text is what the diagnostic set actually offers, so the check re-derives
- * the diagnostic set and compares membership instead of pattern-matching prose.
- */
-function isWarningOnly(graph: GraphIR, reason: string): boolean {
-  const issues = new Set(validateGraph(graph).map((issue) => issue.message));
-  if (issues.has(reason)) return false;
-  return validateTypes(graph).some(
-    (diagnostic) => diagnostic.message === reason && diagnostic.state === 'warning',
-  );
 }
 
 /**

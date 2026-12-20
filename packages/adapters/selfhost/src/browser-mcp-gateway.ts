@@ -128,6 +128,28 @@ export interface IssueBrowserMcpTokenParams {
   ttlSec?: number;
 }
 
+/** Parameters handed to the shared-asset resolver for a `browser_file_upload` call. */
+export interface SharedAssetPathResolutionParams {
+  workspaceId: string;
+  runId: string;
+  nodeId: string;
+  /**
+   * Sandbox-workspace paths the Skill sent (each starts with `/workspace/input/shared/`).
+   * They name the local files the Skill has, which the control plane maps to host files.
+   */
+  sandboxPaths: string[];
+}
+
+/**
+ * Map a run's sandbox shared-asset paths to host files readable by the browser provider
+ * (Issue #33). The control plane implements this from the run's blackboard `assets`
+ * (`name`/`uri` → storage host path). Throwing a Chinese-message `Error` fails the tool call
+ * with that message; the resolver must never return an arbitrary host path.
+ */
+export type ResolveSharedAssetPaths = (
+  params: SharedAssetPathResolutionParams,
+) => Promise<string[]> | string[];
+
 export interface BrowserToolEvent {
   /** The MCP tool name, e.g. `browser_goto`. */
   tool: string;
@@ -264,6 +286,12 @@ export interface BrowserMcpGatewayOptions {
    * an inactive job is rejected immediately. Throwing/absent falls back to rejecting.
    */
   isJobActive?: (claims: { runId: string; nodeId: string; attempt: number }) => Promise<boolean>;
+  /**
+   * Maps a `browser_file_upload` call's sandbox shared-asset paths to host files readable by
+   * the browser provider (Issue #33). Absent means file upload is unsupported: the tool
+   * returns a clear "不支持" error and no host file is ever read.
+   */
+  resolveSharedAssetPaths?: ResolveSharedAssetPaths;
 }
 
 export interface BrowserMcpGateway {
@@ -366,6 +394,18 @@ interface GatewayProviderExtras {
     target: { ref?: string; selector?: string },
     values: string[],
   ): Promise<BrowserSelectResult>;
+  /**
+   * Set the files of a file `<input>` (Issue #33 `browser_file_upload`). `paths` are host
+   * file paths the gateway already mapped from the Skill's sandbox paths via
+   * `resolveSharedAssetPaths`; the provider whitelists them against its `allowedUploadDirs`
+   * and calls Playwright `locator.setInputFiles`. Optional so fakes/older providers still
+   * compile; the gateway reports a clear "不支持" error when it is absent.
+   */
+  setInputFiles?(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    paths: string[],
+  ): Promise<BrowserActionResult>;
   tabs(sessionId: string): Promise<BrowserTabInfo[]>;
   switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
   screenshot(sessionId: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult>;
@@ -510,6 +550,34 @@ const TOOL_DEFINITIONS = [
         pressEnter: { type: 'boolean', description: 'Press Enter after filling the field.' },
       },
       required: ['value'],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
+      idempotentHint: false,
+    },
+  },
+  {
+    name: 'browser_file_upload',
+    description:
+      'Set the files of a file <input> element (by ref from the most recent browser_snapshot or a CSS selector) using shared assets already mounted in the sandbox workspace. Paths must be inside the sandbox workspace (/workspace/...); host paths and path traversal are rejected.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref from the most recent browser_snapshot.' },
+        selector: {
+          type: 'string',
+          description: 'CSS selector of the file input when no snapshot ref is available.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Absolute sandbox-workspace paths of the files to upload, e.g. /workspace/input/shared/Logo.png.',
+        },
+      },
+      required: ['paths'],
     },
     annotations: {
       readOnlyHint: false,
@@ -837,6 +905,18 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
+/**
+ * Whether a path is a readable sandbox-workspace path for `browser_file_upload` (Issue #33).
+ *
+ * Only `/workspace/...` is accepted; an absolute host path or any `..` traversal (after
+ * either slash) is refused so the tool cannot be turned into an arbitrary host-file read.
+ */
+function isSafeSandboxFilePath(path: string): boolean {
+  if (!path.startsWith('/workspace/')) return false;
+  if (path.includes('\0') || path.includes('\\')) return false;
+  return !path.split('/').includes('..');
+}
+
 /** The semantic tools whose calls are surfaced in the operator's execution log. */
 const BROWSER_TOOL_NAMES = new Set([
   'browser_goto',
@@ -844,6 +924,7 @@ const BROWSER_TOOL_NAMES = new Set([
   'browser_click',
   'browser_click_at',
   'browser_fill',
+  'browser_file_upload',
   'browser_extract',
   'request_human_login',
   'browser_scroll',
@@ -908,6 +989,9 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
       return '按画面坐标点击';
     case 'browser_fill':
       return '填写页面输入框';
+    case 'browser_file_upload':
+      // Never echo the actual file paths into the operator log; the count is enough.
+      return '上传文件到页面';
     case 'browser_extract': {
       const mode = asString(args.mode);
       const labels: Record<string, string> = {
@@ -2240,6 +2324,59 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           return toolResult({ status: 'failed', reason, message, nextStep }, true);
         }
         bumpPageVersion(session);
+        return toolResult(result);
+      }
+      case 'browser_file_upload': {
+        const target = targetOf(args);
+        const rawPaths = Array.isArray(args.paths) ? args.paths : [];
+        const paths = rawPaths.filter((entry): entry is string => typeof entry === 'string' && entry !== '');
+        if (paths.length === 0) {
+          return toolResult('browser_file_upload 需要非空的 paths 数组', true);
+        }
+        // Only a sandbox-workspace path is allowed: an absolute host path (e.g. /etc/passwd)
+        // or any `..` traversal is rejected before it can reach the provider.
+        for (const path of paths) {
+          if (!isSafeSandboxFilePath(path)) {
+            return toolResult(
+              `拒绝访问 ${path}：browser_file_upload 仅允许沙箱工作区（/workspace/）内的可读文件路径，且禁止路径穿越与宿主路径。`,
+              true,
+            );
+          }
+        }
+        if (extras.setInputFiles === undefined) {
+          return toolResult('当前浏览器提供方不支持文件上传（setInputFiles 未实现）', true);
+        }
+        if (options.resolveSharedAssetPaths === undefined) {
+          return toolResult(
+            '当前环境未配置共享素材映射，无法安全地把沙箱文件解析为可上传的宿主文件（浏览器文件上传不可用）',
+            true,
+          );
+        }
+        // Map each sandbox path to a host file the browser provider can read. The resolver
+        // (control plane) only ever returns this run's uploaded shared assets; a missing map
+        // or a bad path throws a Chinese error and never reads an arbitrary host path.
+        let hostPaths: string[];
+        try {
+          hostPaths = await options.resolveSharedAssetPaths({
+            workspaceId: session.claims.workspaceId,
+            runId: session.claims.runId,
+            nodeId: session.claims.nodeId,
+            sandboxPaths: paths,
+          });
+        } catch (error) {
+          return toolResult(error instanceof Error ? error.message : String(error), true);
+        }
+        if (!Array.isArray(hostPaths) || hostPaths.length !== paths.length) {
+          return toolResult('共享素材解析失败：解析结果与请求文件数量不一致', true);
+        }
+        let result: BrowserActionResult;
+        try {
+          result = await extras.setInputFiles.call(provider, session.sessionId, target, hostPaths);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const { reason, nextStep } = classifyBrowserActionError(message);
+          return toolResult({ status: 'failed', reason, message, nextStep }, true);
+        }
         return toolResult(result);
       }
       case 'browser_extract': {

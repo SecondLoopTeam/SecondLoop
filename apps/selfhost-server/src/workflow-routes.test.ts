@@ -347,12 +347,112 @@ describe('POST /workflows', () => {
     };
     expect(savedDrafts).toHaveLength(1);
     expect(savedDrafts[0]?.blackboard.assetUris).toEqual(assetUris);
-    expect(savedDrafts[0]?.blackboard.contentHash).toBe(
-      computeBlackboardContentHash({}, assetUris),
+    // Attachment metadata travels into V2 `assets` (name/mimeType/sizeBytes/uploaded/uri).
+    const assets = savedDrafts[0]?.blackboard.assets ?? [];
+    expect(assets.find((asset) => asset.name === 'file1.png')).toMatchObject({
+      slotId: 'file1.png',
+      name: 'file1.png',
+      uploaded: true,
+      uri: 'sl://local/uploads/c/file1.png',
+    });
+    expect(assets.find((asset) => asset.name === 'file2.pdf')).toMatchObject({
+      slotId: 'file2.pdf',
+      name: 'file2.pdf',
+      uploaded: true,
+      uri: 'sl://local/uploads/b/file2.pdf',
+    });
+    // The content hash covers the V2 fields (entries/params/assets/assetUris), not just v1.
+    const bb = savedDrafts[0]!.blackboard;
+    expect(bb.contentHash).toBe(
+      computeBlackboardContentHash(bb.entries, bb.assetUris, {
+        params: bb.params,
+        secretRefs: bb.secretRefs,
+        assets: bb.assets,
+      }),
     );
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain('Instruction: 做一套冷萃咖啡图文');
     expect(prompts[0]).toContain('参考素材：file1.png、file2.pdf');
+  });
+
+  it('preserves the setBlackboard the model emitted instead of dropping it (one-sentence build)', async () => {
+    // The regression: `applyMutationsLenient` applied the graph but the route then rebuilt an
+    // empty blackboard, so every shared param/asset the model produced was silently lost.
+    const reply = {
+      summary: '科技极客风爆款图文',
+      mutations: [
+        ...MINIMAL_AGENT_REPLY.mutations,
+        {
+          kind: 'setBlackboard',
+          entries: { brandTone: '科技极客' },
+          params: [
+            { key: 'brandTone', secret: false },
+            { key: 'targetDouyin', secret: false, description: '目标抖音号' },
+            { key: 'apiKey', secret: true, type: 'string' },
+          ],
+          assetSlots: [
+            { slotId: 'brand-manual', name: '品牌手册', purpose: '品牌调性与禁用词参考', uploaded: false },
+          ],
+        },
+      ],
+    };
+    const { app, savedDrafts } = harness([], { reply });
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '科技极客流程',
+        seed: 'agent',
+        instruction: '参考品牌手册，用科技极客风格做图文',
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(savedDrafts).toHaveLength(1);
+    const blackboard = savedDrafts[0]!.blackboard;
+
+    // Non-secret value lands in entries; the secret never does.
+    expect(blackboard.entries).toMatchObject({ brandTone: '科技极客' });
+    expect(blackboard.entries).not.toHaveProperty('apiKey');
+    // A declared-but-unfilled non-secret param is registered with no value.
+    expect(blackboard.entries).not.toHaveProperty('targetDouyin');
+
+    const params = blackboard.params ?? [];
+    expect(params.find((param) => param.key === 'apiKey')?.secret).toBe(true);
+    expect(params.find((param) => param.key === 'targetDouyin')?.secret).toBe(false);
+    // The pending slot survives with its readable metadata, not just a bare URI.
+    const slot = (blackboard.assets ?? []).find((asset) => asset.name === '品牌手册');
+    expect(slot).toMatchObject({
+      slotId: 'brand-manual',
+      name: '品牌手册',
+      purpose: '品牌调性与禁用词参考',
+      uploaded: false,
+    });
+  });
+
+  it('keeps attachment mimeType/sizeBytes in the V2 assets (metadata not dropped)', async () => {
+    const { app, savedDrafts } = harness([], { reply: MINIMAL_AGENT_REPLY });
+    const response = await app.request(
+      call('POST', '/workflows', {
+        name: '带元数据附件',
+        seed: 'agent',
+        instruction: '用这张 Logo 做图文',
+        attachments: [
+          {
+            assetUri: 'sl://local/uploads/x/logo.png',
+            name: 'logo.png',
+            mimeType: 'image/png',
+            sizeBytes: 2048,
+          },
+        ],
+      }),
+    );
+    expect(response.status).toBe(201);
+    const logo = (savedDrafts[0]?.blackboard.assets ?? []).find((asset) => asset.name === 'logo.png');
+    expect(logo).toMatchObject({
+      name: 'logo.png',
+      uploaded: true,
+      uri: 'sl://local/uploads/x/logo.png',
+      mimeType: 'image/png',
+      sizeBytes: 2048,
+    });
   });
 
   it('leaves the agent path unchanged without attachments', async () => {

@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { stat, realpath } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
+import { basename, isAbsolute, resolve as resolvePath, sep } from 'node:path';
 import {
   chromium,
   type Browser,
@@ -285,6 +287,13 @@ export interface SelfhostBrowserProviderOptions {
   axSummaryMaxChars?: number;
   /** Maximum interactive elements kept per snapshot after tier sorting (Issue #26, default 300). */
   snapshotElementCap?: number;
+  /**
+   * Host directories whose files `browser_file_upload` may read and feed to Playwright
+   * `setInputFiles` (Issue #33). Empty means no uploads are permitted. A resolved host path
+   * outside every entry is refused before it reaches the browser, so a compromised or buggy
+   * resolver cannot turn the tool into an arbitrary host-file read.
+   */
+  allowedUploadDirs?: readonly string[];
   /**
    * Resolver used by the SSRF check. Defaults to `node:dns/promises` `lookup`.
    *
@@ -1037,6 +1046,19 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     target: { ref?: string; selector?: string },
     values: string[],
   ): Promise<BrowserSelectResult>;
+  /**
+   * Set the files of a file `<input>` (Issue #33 `browser_file_upload`).
+   *
+   * `paths` are absolute **host** file paths already mapped from the Skill's sandbox paths by
+   * the control plane (Playwright reads them client-side and streams the bytes to the remote
+   * browser). Only files under an `allowedUploadDirs` entry are accepted; everything else is
+   * refused before Playwright sees it.
+   */
+  setInputFiles(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    paths: string[],
+  ): Promise<BrowserActionResult>;
   tabs(sessionId: string): Promise<BrowserTabInfo[]>;
   switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
   screenshot(
@@ -1388,6 +1410,90 @@ function boundSemanticOutline(text: string): string {
   return kept.join('\n');
 }
 
+/**
+ * Whether `rawPath` is an absolute host file path inside one of `allowedDirs` (Issue #33).
+ *
+ * Pure and exported so the whitelist that guards `browser_file_upload` unit-tests without a
+ * browser. Traversal is normalised away first (`/root/../etc` resolves outside the root), so a
+ * `..` segment cannot smuggle an arbitrary host file past the prefix check.
+ */
+export function isAllowedUploadHostPath(
+  rawPath: string,
+  allowedDirs: readonly string[],
+): boolean {
+  if (typeof rawPath !== 'string' || rawPath === '' || rawPath.includes('\0')) return false;
+  if (!isAbsolute(rawPath)) return false;
+  const resolved = resolvePath(rawPath);
+  return allowedDirs.some((dir) => {
+    if (typeof dir !== 'string' || dir === '') return false;
+    const root = resolvePath(dir);
+    return resolved === root || resolved.startsWith(`${root}${sep}`);
+  });
+}
+
+/**
+ * Resolve each allowed upload root through symlinks so real-path containment checks compare
+ * like with like.
+ *
+ * A configured root can itself be a symlink (macOS `/tmp` -> `/private/tmp`, or a symlinked
+ * `SECONDLOOP_STORAGE_ROOT`). Comparing a `realpath`'d file against the unresolved root string
+ * rejects every legitimate upload; roots that do not exist fall back to their lexical path.
+ */
+export async function resolveAllowedUploadDirs(dirs: readonly string[]): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const dir of dirs) {
+    if (typeof dir !== 'string' || dir === '') continue;
+    const lexical = resolvePath(dir);
+    resolved.push(await realpath(lexical).catch(() => lexical));
+  }
+  return resolved;
+}
+
+/**
+ * Validate and resolve the host files `browser_file_upload` is allowed to read.
+ *
+ * Both the lexical path and its `realpath` must stay inside the (real-path-normalised) allowed
+ * roots: a symlink sitting inside an allowed directory must not be able to point at
+ * `/etc/hosts` and slip past a prefix-only check.
+ */
+export async function resolveAllowedUploadPaths(
+  paths: readonly string[],
+  allowedDirs: readonly string[],
+  realAllowedDirs?: readonly string[],
+): Promise<string[]> {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    throw new Error('上传文件需要至少一个宿主文件路径');
+  }
+  if (allowedDirs.length === 0) {
+    throw new Error('当前浏览器未配置可上传的素材目录，无法上传文件');
+  }
+  const realDirs = realAllowedDirs ?? (await resolveAllowedUploadDirs(allowedDirs));
+  const hostPaths: string[] = [];
+  for (const path of paths) {
+    if (!isAllowedUploadHostPath(path, allowedDirs)) {
+      const name = typeof path === 'string' ? basename(path) : String(path);
+      throw new Error(`拒绝读取 ${name}：文件不在本运行共享素材或受控临时目录内`);
+    }
+    // Resolve symlinks and re-check containment: a symlink sitting inside an allowed root
+    // could otherwise point at `/etc/passwd` and slip past a prefix-only string check.
+    const real = await realpath(resolvePath(path)).catch(() => null);
+    if (real === null) {
+      throw new Error(`待上传的素材文件不存在或不可读：${basename(path)}`);
+    }
+    if (!isAllowedUploadHostPath(real, realDirs)) {
+      throw new Error(`拒绝读取 ${basename(path)}：文件不在本运行共享素材或受控临时目录内`);
+    }
+    hostPaths.push(real);
+  }
+  for (const hostPath of hostPaths) {
+    const info = await stat(hostPath).catch(() => null);
+    if (info === null || !info.isFile()) {
+      throw new Error(`待上传的素材文件不存在或不可读：${basename(hostPath)}`);
+    }
+  }
+  return hostPaths;
+}
+
 const EXTRACT_SELECTOR_TIMEOUT_MS = 1_500;
 
 /** Shared actionable tail of the selector-correction message (single source of truth). */
@@ -1544,6 +1650,16 @@ export function createSelfhostBrowserProvider(
    * synchronously before the first `await`, so it closes that window.
    */
   let inFlightCreates = 0;
+  /** Normalised host roots `browser_file_upload` may read from (Issue #33). */
+  const allowedUploadDirs = (options.allowedUploadDirs ?? [])
+    .filter((dir): dir is string => typeof dir === 'string' && dir !== '')
+    .map((dir) => resolvePath(dir));
+  /** Symlink-resolved roots, computed once on first upload and reused for containment. */
+  let realAllowedUploadDirs: Promise<string[]> | null = null;
+  const getRealAllowedUploadDirs = (): Promise<string[]> => {
+    realAllowedUploadDirs ??= resolveAllowedUploadDirs(allowedUploadDirs);
+    return realAllowedUploadDirs;
+  };
   /** Listeners notified when a session is torn down, so an open Live View WS can close. */
   const releaseListeners = new Set<(sessionId: string, reason: string) => void>();
   /**
@@ -4085,6 +4201,30 @@ export function createSelfhostBrowserProvider(
         title: await record.page.title().catch(() => ''),
         selected,
       };
+    },
+
+    async setInputFiles(
+      sessionId: string,
+      target: { ref?: string; selector?: string },
+      paths: string[],
+    ): Promise<BrowserActionResult> {
+      const record = require(sessionId);
+      touch(record);
+      // Map + whitelist before Playwright reads anything: a path outside the shared-asset /
+      // controlled-temp roots, or a relative path, is refused here rather than after a read.
+      const hostPaths = await resolveAllowedUploadPaths(
+        paths,
+        allowedUploadDirs,
+        await getRealAllowedUploadDirs(),
+      );
+      const { locator } = locateTarget(record, target);
+      try {
+        await locator.setInputFiles(hostPaths, { timeout: 5_000 });
+      } catch (error) {
+        throw actionError(error, '上传文件');
+      }
+      touch(record);
+      return { url: record.page.url(), title: await record.page.title().catch(() => '') };
     },
 
     async tabs(sessionId: string): Promise<BrowserTabInfo[]> {

@@ -69,6 +69,24 @@ describe('describeEntry', () => {
   it('is empty rather than fabricated when there is nothing to describe', () => {
     expect(describeEntry(graph([]), blackboard([]))).toBe('');
   });
+
+  it('masks a sensitive parameter instead of ever naming its plaintext', () => {
+    const snapshot: BlackboardSnapshot = {
+      version: 2,
+      contentHash: 'hash',
+      entries: { brandVoice: 'warm' },
+      assetUris: {},
+      params: [
+        { key: 'brandVoice', secret: false },
+        { key: 'accessToken', secret: true },
+      ],
+      secretRefs: { accessToken: { vaultId: 'v', version: 3, filled: true } },
+    };
+
+    expect(describeEntry(graph([]), snapshot)).toBe(
+      'brandVoice、accessToken ••••••••（敏感已隐藏）',
+    );
+  });
 });
 
 

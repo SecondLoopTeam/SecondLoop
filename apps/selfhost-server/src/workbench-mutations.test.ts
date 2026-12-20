@@ -180,7 +180,7 @@ describe('mutateDraft blackboard', () => {
   it('persists the entries a setBlackboard batch carries', async () => {
     const { deps, saved } = harness(3);
 
-    await mutateDraft(deps, {
+    const result = await mutateDraft(deps, {
       mutations: [{ kind: 'setBlackboard', entries: { topic: '冷萃咖啡液' } }],
       baseRevision: 3,
     });
@@ -189,6 +189,42 @@ describe('mutateDraft blackboard', () => {
     expect(saved[0]?.blackboard.entries).toEqual({ topic: '冷萃咖啡液' });
     // The hash keys cache identity, so it must describe what was actually stored.
     expect(saved[0]?.blackboard.contentHash).not.toBe('bb');
+    // The response must carry the *merged* blackboard, not the pre-apply stale value: the UI
+    // uses it to replace state, so returning `draft.blackboard` made every save snap back.
+    expect(result.blackboard).toEqual(saved[0]?.blackboard);
+  });
+
+  it('returns a V2 blackboard whose version is monotonic across saves', async () => {
+    const { deps, saved } = harness(3);
+    const first = await mutateDraft(deps, {
+      mutations: [{ kind: 'setBlackboard', entries: { a: 1 } }],
+      baseRevision: 3,
+    });
+    const second = await mutateDraft(deps, {
+      mutations: [{ kind: 'setBlackboard', entries: { b: 2 } }],
+      baseRevision: first.revision ?? 4,
+    });
+    expect(first.blackboard.version).toBeGreaterThan(1);
+    expect(second.blackboard.version).toBeGreaterThan(first.blackboard.version);
+    expect(saved.at(-1)?.blackboard).toEqual(second.blackboard);
+  });
+
+  it('rejects a sensitive value written into entries instead of persisting it', async () => {
+    const { deps, saved } = harness(3);
+    await expect(
+      mutateDraft(deps, {
+        mutations: [
+          {
+            kind: 'setBlackboard',
+            params: [{ key: 'dbPassword', secret: true }],
+            entries: { dbPassword: 'hunter2' },
+          },
+        ],
+        baseRevision: 3,
+      }),
+    ).rejects.toThrow(/敏感参数/u);
+    // Nothing reached the store; the plaintext was never persisted.
+    expect(saved).toHaveLength(0);
   });
 
   it('keeps entries the batch does not mention', async () => {

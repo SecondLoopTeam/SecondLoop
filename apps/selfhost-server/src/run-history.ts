@@ -8,6 +8,11 @@ import type {
   RunHistoryEntry,
 } from '@secondloop/core';
 import { entryArtifactIds } from '@secondloop/core';
+import {
+  normalizeBlackboard,
+  SECRET_MASK_LABEL,
+  secretParamKeys,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { checkpointResolvedByEvents, deriveStatusFromEvents } from './run-status.js';
 
@@ -23,12 +28,18 @@ import { checkpointResolvedByEvents, deriveStatusFromEvents } from './run-status
 /** A short digest of the material a run started from, for the history switcher. */
 export function describeEntry(graph: GraphIR, blackboard: BlackboardSnapshot): string {
   // The blackboard is the shared material every run reads, so its keys are the honest
-  // answer to "what was this run about". Falling back to the entry artifacts' labels keeps
-  // a run that reads only inline values from showing an empty line.
-  const blackboardKeys = Object.keys(blackboard.entries);
-  if (blackboardKeys.length > 0) {
-    return blackboardKeys.slice(0, 3).join('、');
+  // answer to "what was this run about". A sensitive parameter never contributes its value —
+  // only its key plus the mask — so the digest can never leak a plaintext into the run list.
+  const snapshot = normalizeBlackboard(blackboard);
+  const secretKeys = secretParamKeys(snapshot);
+  const parts = snapshot.params.map((param) =>
+    secretKeys.has(param.key) ? `${param.key} ${SECRET_MASK_LABEL}` : param.key,
+  );
+  if (parts.length > 0) {
+    return parts.slice(0, 3).join('、');
   }
+  // Falling back to the entry artifacts' labels keeps a run that reads only inline values
+  // from showing an empty line.
   const labels = entryArtifactIds(graph)
     .map((nodeId) => graph.nodes.find((node) => node.id === nodeId))
     .map((node) => node?.label ?? '')

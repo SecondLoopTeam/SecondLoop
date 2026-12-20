@@ -2,15 +2,46 @@
  * The right-hand reference column shared by the text and JSON review modals.
  *
  * Two groups: the two-hop upstream artifacts (label + a short body or a thumbnail) and the
- * shared blackboard settings the step reads. Pulled into one component because the text and
- * JSON screens carry the identical column — keeping two copies is how one drifts from the other.
+ * shared blackboard settings the step reads, plus (Issue #33) a read-only list of the shared
+ * material files. Pulled into one component because the text and JSON screens carry the
+ * identical column — keeping two copies is how one drifts from the other.
+ *
+ * The sidebar must never surface a sensitive plaintext: callers pass already-masked
+ * `sharedSettings` (a secret shows `••••••••（敏感已隐藏）`), and this component renders the
+ * string it is given verbatim.
  */
+export interface SharedAssetView {
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  purpose?: string;
+  uploaded: boolean;
+}
+
 export interface ReviewReferenceSidebarProps {
   upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
+  /** Read-only shared material list; omitted by callers that predate Issue #33. */
+  sharedAssets?: ReadonlyArray<SharedAssetView>;
+}
+
+function formatAssetBytes(bytes?: number): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb < 10 ? 1 : 0)} KB`;
+  return `${(kb / 1024).toFixed(kb / 1024 < 10 ? 1 : 0)} MB`;
+}
+
+function assetMetaLine(asset: SharedAssetView): string {
+  const parts = [asset.mimeType ?? '文件', formatAssetBytes(asset.sizeBytes)].filter(
+    (part) => part !== '',
+  );
+  return parts.join(' · ');
 }
 
 export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
+  const sharedAssets = props.sharedAssets ?? [];
   return (
     <aside className="flex h-full w-[35%] flex-col gap-space-lg overflow-y-auto border-l border-border bg-surface-sunken/60 p-space-xl">
       {props.upstream.length === 0 ? null : (
@@ -61,6 +92,40 @@ export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
           )}
         </div>
       </section>
+
+      {sharedAssets.length === 0 ? null : (
+        <section className="space-y-space-sm">
+          <h3 className="font-label-md text-label-md text-text-secondary">共享素材</h3>
+          <div className="divide-y divide-border/40 overflow-hidden rounded-xl border border-border/80 bg-surface">
+            {sharedAssets.map((asset) => (
+              <div key={asset.name} className="flex items-start justify-between gap-3 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="truncate font-body-sm text-body-sm text-text-primary">
+                    {asset.name}
+                  </div>
+                  <div className="font-mono-sm text-mono-sm text-text-muted">
+                    {assetMetaLine(asset)}
+                  </div>
+                  {asset.purpose === undefined || asset.purpose === '' ? null : (
+                    <div className="mt-0.5 line-clamp-2 font-body-sm text-body-sm text-text-secondary">
+                      {asset.purpose}
+                    </div>
+                  )}
+                </div>
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${
+                    asset.uploaded
+                      ? 'bg-success-soft text-success-ink'
+                      : 'bg-warning-soft text-warning-ink'
+                  }`}
+                >
+                  {asset.uploaded ? '已上传' : '待上传'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </aside>
   );
 }

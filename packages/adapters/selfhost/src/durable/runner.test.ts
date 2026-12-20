@@ -4,6 +4,7 @@ import type { Inngest } from 'inngest';
 import type { RepositoryDb } from '@secondloop/db';
 import { createSelfhostDurableRunner } from './runner.js';
 import { RUN_REQUESTED_EVENT } from './inngest.js';
+import { clearRunSecrets, registerRunSecret } from '../secret-registry.js';
 
 /**
  * What `triggerRun` carries into the event payload.
@@ -119,5 +120,68 @@ describe('SelfhostDurableRunner.triggerRun', () => {
     expect(event.data).not.toHaveProperty('revisionInstruction');
     expect(event.data).not.toHaveProperty('humanRelay');
     expect(event.data).not.toHaveProperty('scope');
+  });
+});
+
+/**
+ * `sandbox_results` is a read surface for the run view, and the durable `secondloop/sandbox.result`
+ * event is read by the run function. Both carry the container's error text and each artifact's
+ * summary, so a decrypted shared-parameter secret echoed there must be redacted at ingress
+ * (Issue #33 WP5) — while an ordinary error passes through untouched.
+ */
+describe('SelfhostDurableRunner.sendSandboxResult secret scrubbing (Issue #33 WP5)', () => {
+  const SECRET = '{{SECRET_ffqkmwpd}}';
+
+  it('scrubs a registered secret from the stored error, artifact summary and event', async () => {
+    const { runner, insertedValues, send } = harness();
+    const runId = 'run-scrub-sandbox';
+    registerRunSecret(runId, SECRET);
+    try {
+      await runner.sendSandboxResult({
+        runId,
+        nodeId: 'node-a',
+        attempt: 1,
+        idempotencyKey: 'idem-scrub',
+        status: 'failed',
+        error: `container failed with ${SECRET}`,
+        artifacts: [
+          {
+            artifactId: 'a-1',
+            runId,
+            nodeId: 'node-a',
+            attempt: 1,
+            inputHash: 'h',
+            type: 'markdown',
+            summary: `output echoed ${SECRET}`,
+            storageUri: 'sl://local/x.md',
+            sizeBytes: 1,
+          },
+        ],
+      });
+
+      const row = insertedValues[0]!;
+      expect(JSON.stringify(row['error'])).toContain('***');
+      expect(JSON.stringify(row['error'])).not.toContain(SECRET);
+      expect(JSON.stringify(row['artifacts'])).not.toContain(SECRET);
+
+      const event = send.mock.calls[0]![0];
+      expect(JSON.stringify(event.data)).toContain('***');
+      expect(JSON.stringify(event.data)).not.toContain(SECRET);
+    } finally {
+      clearRunSecrets(runId);
+    }
+  });
+
+  it('leaves an ordinary error untouched', async () => {
+    const { runner, insertedValues } = harness();
+    await runner.sendSandboxResult({
+      runId: 'run-plain-sandbox',
+      nodeId: 'node-a',
+      attempt: 1,
+      idempotencyKey: 'idem-plain',
+      status: 'failed',
+      error: 'timed out while rendering the cover',
+    });
+    expect(insertedValues[0]!['error']).toBe('timed out while rendering the cover');
   });
 });

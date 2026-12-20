@@ -589,3 +589,50 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     expect(prompts[0]).toContain('Minimal end-to-end example');
   });
 });
+
+describe('proposeMutations prompt — shared settings context', () => {
+  it('injects existing shared params/assets and never leaks a secret plaintext', async () => {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: {
+        version: 2,
+        contentHash: 'x',
+        // A mistakenly-stored secret plaintext must still never reach the prompt.
+        entries: { brandTone: '科技极客', dbPassword: 'hunter2' },
+        assetUris: {},
+        params: [
+          { key: 'brandTone', secret: false },
+          { key: 'targetAccount', secret: false },
+          { key: 'dbPassword', secret: true },
+        ],
+        secretRefs: { dbPassword: { vaultId: 'v1', version: 1, filled: true } },
+        assets: [{ slotId: 'brand-manual', name: '品牌手册', purpose: '参考', uploaded: false }],
+      } as never,
+      skills: [],
+      scope: { kind: 'graph' },
+      instruction: '用品牌手册做图文',
+    });
+
+    // Non-secret value and pending slot are visible to the model…
+    expect(captured).toContain('brandTone');
+    expect(captured).toContain('科技极客');
+    expect(captured).toContain('品牌手册');
+    expect(captured).toContain('待上传');
+    // …a secret is surfaced only as key + filled state, never the plaintext.
+    expect(captured).toContain('dbPassword');
+    expect(captured).toMatch(/dbPassword.*(已填值|待填写).*敏感已隐藏/u);
+    expect(captured).not.toContain('hunter2');
+    // …and the prompt teaches the reference syntax and the proactive-planning rules.
+    expect(captured).toContain('{{param:key}}');
+    expect(captured).toContain('assetSlots');
+    expect(captured).toContain('secret:true');
+  });
+});

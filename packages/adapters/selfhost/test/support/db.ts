@@ -30,6 +30,8 @@ const MIGRATIONS = [
   '0005_rerun_base_run.sql',
   '0006_browser_profiles.sql',
   '0007_browser_local_access.sql',
+  '0008_provider_vision.sql',
+  '0009_shared_secret_vault.sql',
 ];
 
 export interface TestDatabase {
@@ -103,6 +105,10 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0006_browser_profiles.sql': 'browser_profiles',
   // 0007 creates the local-network access grant table.
   '0007_browser_local_access.sql': 'browser_local_access_grants',
+  // 0008 only adds `provider_credentials.supports_vision`; guard on the column.
+  '0008_provider_vision.sql': { table: 'provider_credentials', column: 'supports_vision' },
+  // 0009 creates the encrypted shared secret vault.
+  '0009_shared_secret_vault.sql': 'shared_secret_vault',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

@@ -818,6 +818,8 @@ export const BROWSER_TOOL_NAMES: readonly string[] = [
   'request_sensitive_action',
   // Issue #26: controlled normalized-coordinate click for vision-capable models only.
   'browser_click_at',
+  // Issue #33: upload a shared asset file into a file <input> via Playwright setInputFiles.
+  'browser_file_upload',
 ];
 
 /** True when a Skill's declared tools include any controlled browser tool. */

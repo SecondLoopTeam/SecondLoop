@@ -38,6 +38,8 @@ export interface ReviewModalProps {
   onClose(): void;
   busy: boolean;
   sharedSettings: Array<{ key: string; value: string }>;
+  /** Read-only shared material list shown in the reference column (Issue #33, optional). */
+  sharedAssets?: Array<import('./ReviewReferenceSidebar.js').SharedAssetView>;
   /** 打开即定位到的页签（例如从画布直接打开「对比 AI 原稿」）。 */
   initialTab?: 'readable' | 'raw' | 'compare';
   /** 已由 App 拉取的 AI 原稿内容，供文本/JSON 审校对比。 */
@@ -313,6 +315,7 @@ export function ReviewModal(props: ReviewModalProps) {
         }}
         upstream={upstream}
         sharedSettings={props.sharedSettings}
+        {...(props.sharedAssets === undefined ? {} : { sharedAssets: props.sharedAssets })}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onChange={(text) => props.onChange(nodeId, text)}
         onApprove={() => approve(nodeId)}
@@ -347,6 +350,7 @@ export function ReviewModal(props: ReviewModalProps) {
         }}
         upstream={upstream}
         sharedSettings={props.sharedSettings}
+        {...(props.sharedAssets === undefined ? {} : { sharedAssets: props.sharedAssets })}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onChange={(text) => props.onChange(nodeId, text)}
         onApprove={() => approve(nodeId)}

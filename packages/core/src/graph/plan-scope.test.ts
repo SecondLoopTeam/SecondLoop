@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type {
   ArtifactNode,
   BipartiteEdge,
+  BlackboardSnapshot,
   DataTypeSpec,
   GraphIR,
   PortSpec,
@@ -160,5 +161,47 @@ describe('planExecution revision instructions', () => {
 
     // `s-three` reads only `s-two`'s (not yet produced) artifact, so its own hash is stable.
     expect(steered.get('s-three')).toBe(plain.get('s-three'));
+  });
+});
+
+/**
+ * Issue #33 P1-4: the planner must scan the *merged* effective config, not just `node.config`.
+ *
+ * A skill-declared default that references a sensitive key has to invalidate the step when the
+ * secret's version changes, or a re-filled secret silently reuses the cached artifact.
+ */
+describe('planExecution scans merged effectiveConfig for blackboard references', () => {
+  function blackboard(version: number): BlackboardSnapshot {
+    return {
+      version: 2,
+      contentHash: 'bb',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'apiKey', secret: true }],
+      secretRefs: { apiKey: { vaultId: 'v', version, filled: true } },
+      assets: [],
+    };
+  }
+
+  function hashes(version: number): { one: string; two: string } {
+    const plan = planExecution({
+      graph: chain(),
+      blackboardContentHash: 'bb',
+      blackboard: blackboard(version),
+      artifactsByNode: new Map(),
+      startNodeIds: ['s-one'],
+      configDefaultsBySkill: new Map([['skill-s-two', { instruction: 'use {{param:apiKey}}' }]]),
+    });
+    const byNode = new Map(
+      plan.waves.flatMap((wave) => wave.steps.map((step) => [step.node.id, step.inputHash])),
+    );
+    return { one: byNode.get('s-one') ?? '', two: byNode.get('s-two') ?? '' };
+  }
+
+  it('invalidates only the step whose skill default references the secret', () => {
+    const v1 = hashes(1);
+    const v2 = hashes(2);
+    expect(v2.two).not.toBe(v1.two);
+    expect(v2.one).toBe(v1.one);
   });
 });

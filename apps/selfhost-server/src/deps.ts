@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
+import { basename } from 'node:path';
 import {
   createDatabase,
   createDockerEngine,
@@ -17,6 +18,7 @@ import {
   createSelfhostBrowserProfileStore,
   createSelfhostLocalAccessGrantStore,
   createSelfhostBrowserProvider,
+  createSelfhostSecretVault,
   createBrowserMcpGateway,
   storageUriFor,
   type BrowserMcpGateway,
@@ -45,9 +47,10 @@ import type {
   LlmGatewayPort,
   RepositoryPort,
   SerializedBrowserState,
+  SecretVaultPort,
   StallReport,
 } from '@secondloop/core';
-import { registrableDomain } from '@secondloop/core';
+import { matchSharedAssetByFileName, normalizeBlackboard, registrableDomain } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
 import { activeJobs, artifacts, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
@@ -98,6 +101,11 @@ export interface Dependencies {
   credentialResolver?: CredentialResolver;
   /** Encrypted browser login-state store. Absent only in unit tests that build deps by hand. */
   browserProfileStore?: SelfhostBrowserProfileStore;
+  /**
+   * Encrypted shared sensitive-parameter vault (Issue #33). Absent only in hand-built test
+   * deps that never touch a secret route.
+   */
+  secretVault?: SecretVaultPort;
   /** Persisted "allow and remember" grants for local/private origins. */
   browserLocalAccessGrantStore?: SelfhostLocalAccessGrantStore;
   /** Browser session runtime. Absent only in unit tests that build deps by hand. */
@@ -488,6 +496,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     defaultTtlDays: browserProfileTtlDays,
   });
   const browserLocalAccessGrantStore = createSelfhostLocalAccessGrantStore({ db });
+  // Shared sensitive parameters (Issue #33): a purpose-scoped AES-256-GCM vault over
+  // `shared_secret_vault`, independent of the provider-credential and browser-state keys.
+  const secretVault = createSelfhostSecretVault({ db, rootSecret: config.signingSecret });
   const checkpointResolutionPublisher = createCheckpointResolutionPublisher(eventBus);
   const hostInterfaceIps = collectHostInterfaceIps();
   const blockedLocalPorts = deploymentBlockedLocalPorts(config);
@@ -503,6 +514,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // Infrastructure ports derived from this deployment's config, on top of the adapter's
     // static defaults, so a custom control-plane/DB/Inngest port is hard-blocked too.
     blockedLocalPorts,
+    // Issue #33: `browser_file_upload` may only read files under the storage root (the run's
+    // uploaded shared assets live there); any other host path is refused by the provider.
+    allowedUploadDirs: [config.storageRoot],
     // Host NIC addresses (non-loopback): infrastructure ports on a host's public interface
     // address must be hard-blocked too, not classified as a public website.
     ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
@@ -561,6 +575,46 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     pausedGraceMs: (claims) => pausedMsByRun(claims.runId, claims.nodeId, claims.attempt),
     // Issue #30 token renewal: an expired token is accepted while its job is active.
     isJobActive,
+    // Issue #33: `browser_file_upload` maps a Skill's sandbox shared-asset path back to the
+    // host file of this run's uploaded asset, so Playwright can read it client-side and stream
+    // it to the remote browser (which shares no mount with the Skill sandbox). Only assets in
+    // the run's blackboard are reachable; a path naming no uploaded asset, or a dir outside
+    // /workspace/input/shared, is a clear error and never reads an arbitrary host file.
+    resolveSharedAssetPaths: async ({ runId, sandboxPaths }) => {
+      const runRows = await db
+        .select({ blackboardSnapshot: runs.blackboardSnapshot })
+        .from(runs)
+        // Scope by workspace too: a run id from another tenant must never resolve this
+        // workspace's storage paths (defence in depth).
+        .where(and(eq(runs.id, runId), eq(runs.workspaceId, config.workspaceId)))
+        .limit(1);
+      const normalized = normalizeBlackboard(runRows[0]?.blackboardSnapshot);
+      const uploaded = normalized.assets.filter(
+        (asset) => asset.uploaded && typeof asset.uri === 'string' && asset.uri !== '',
+      );
+      return sandboxPaths.map((sandboxPath) => {
+        if (!sandboxPath.startsWith('/workspace/input/shared/')) {
+          throw new Error(
+            `browser_file_upload 仅支持上传已挂载的共享素材（/workspace/input/shared/…）：${sandboxPath}`,
+          );
+        }
+        const fileName = basename(sandboxPath);
+        // The deterministic naming function (shared with the harness and the image tool) maps
+        // the file 1:1 back to its asset by name (then slot id), so a Chinese asset whose old
+        // sanitiser collapsed to `___-2.png` no longer mis-matches (Issue #33 P0-4).
+        const asset = matchSharedAssetByFileName(uploaded, fileName);
+        if (asset === undefined || asset.uri === undefined) {
+          throw new Error(
+            `未找到共享素材「${fileName}」对应的已上传文件，无法上传；请确认该素材已在本工作流的共享设定中上传。`,
+          );
+        }
+        try {
+          return storage.resolveObjectPathFromUri(asset.uri);
+        } catch {
+          throw new Error(`共享素材「${fileName}」的存储位置无效，无法上传。`);
+        }
+      });
+    },
     // Host NIC addresses for the same hard-block rule on the gateway side (when it
     // classifies navigation targets itself).
     ...(hostInterfaceIps.length === 0 ? {} : { hostInterfaceIps }),
@@ -962,6 +1016,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     credentialResolver,
     browserProfileStore,
     browserLocalAccessGrantStore,
+    secretVault,
     browserProvider,
     browserGateway,
     inngest,

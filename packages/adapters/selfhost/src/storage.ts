@@ -34,6 +34,14 @@ export interface LocalStorage extends StoragePort {
   /** Resolve a key to its on-disk path, rejecting traversal. Throws on an unsafe key. */
   resolveObjectPath(key: string): string;
   /**
+   * Resolve a `sl://local/<key>` storage URI to its on-disk host path (Issue #33).
+   *
+   * Read-only helper for the control plane to map a run's shared-asset URI to a real file the
+   * browser provider can read. Any other scheme throws, and the underlying key still goes
+   * through {@link assertSafeObjectKey}, so this cannot escape the storage root.
+   */
+  resolveObjectPathFromUri(uri: string): string;
+  /**
    * Read an object's bytes.
    *
    * `StoragePort` is deliberately URL-only so a cloud adapter can stay a thin proxy, but an
@@ -126,6 +134,14 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
 
   const storage: LocalStorage = {
     resolveObjectPath,
+
+    resolveObjectPathFromUri(uri: string): string {
+      const prefix = 'sl://local/';
+      if (typeof uri !== 'string' || !uri.startsWith(prefix)) {
+        throw new Error(`unsupported storage uri: ${JSON.stringify(uri)}`);
+      }
+      return resolveObjectPath(uri.slice(prefix.length));
+    },
 
     async readObject(key: string): Promise<Uint8Array> {
       return new Uint8Array(await readFile(resolveObjectPath(key)));

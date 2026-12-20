@@ -17,6 +17,11 @@ export interface RunPreflightDialogProps {
   onAction(item: PreflightItem, action: PreflightAction): void;
   onRunAnyway(): void;
   onClose(): void;
+  /**
+   * Jump to the first missing shared-parameter / pending-asset row (2A, Issue #33).
+   * Shown as 「前往补齐」 when the report carries `suggest:shared:*` items.
+   */
+  onGoFill?(): void;
   starting?: boolean;
 }
 
@@ -121,6 +126,7 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
 
   const blocks = props.report.blocks;
   const suggestions = props.report.suggestions;
+  const hasSharedSuggestions = suggestions.some((item) => item.id.startsWith('suggest:shared:'));
   const subtitle =
     blocks.length > 0
       ? `发现 ${blocks.length} 项阻断问题${
@@ -189,6 +195,15 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
             </button>
           ) : (
             <>
+              {hasSharedSuggestions && props.onGoFill !== undefined ? (
+                <button
+                  type="button"
+                  onClick={props.onGoFill}
+                  className="h-8 rounded-lg border border-warning bg-warning-soft px-3 font-label-md text-label-md text-warning-ink hover:bg-warning-soft/70"
+                >
+                  前往补齐
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={props.onClose}

@@ -1,8 +1,13 @@
 import type { Hono } from 'hono';
-import { applyMutations } from '@secondloop/core';
+import { applyMutations, normalizeBlackboard } from '@secondloop/core';
 import type { UndoWorkbenchRequest, UndoWorkbenchResponse } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { DraftMissing, RevisionConflict, resolveGraphId } from './workbench-routes.js';
+import {
+  DraftMissing,
+  RevisionConflict,
+  reconcileSecretFilled,
+  resolveGraphId,
+} from './workbench-routes.js';
 
 /**
  * Redo: the forward half of the undo cursor.
@@ -42,11 +47,14 @@ export async function redoDraft(
   // The restored state is a whole snapshot, so the diff is computed against what is on
   // screen rather than stored: the canvas needs to highlight what came *back*.
   const applied = applyMutations(redone.restored.graph, []);
+  // Like loadDraft / undoDraft: a redo can resurrect a pointer whose vault row was deleted
+  // since, so reconcile before returning or pre-flight would stay silent (Issue #33 P2-1).
+  const blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(redone.restored.blackboard));
 
   return {
     revision: redone.revision,
     graph: redone.restored.graph,
-    blackboard: redone.restored.blackboard,
+    blackboard,
     diff: applied.diff,
     canUndo: redone.canUndo,
     canRedo: redone.canRedo,

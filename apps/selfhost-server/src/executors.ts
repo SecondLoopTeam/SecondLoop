@@ -8,15 +8,28 @@ import {
 import type {
   ArtifactEnvelope,
   ArtifactNode,
+  BlackboardSnapshotV2,
+  InterpolateResolver,
+  InterpolateWarning,
   MediaKind,
   NodeBudget,
+  SecretVaultPort,
+  SharedAssetMeta,
   StepNode,
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
+import { registerRunSecret } from '@secondloop/adapters-selfhost';
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
+  buildSharedContextForAgent,
+  collectInterpolationReferences,
+  interpolate,
+  normalizeBlackboard,
   runBuiltinTransform,
+  scrubKnownSecrets,
+  scrubPatterns,
+  secretParamKeys,
   skillDeclaresBrowserTools,
 } from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
@@ -100,19 +113,195 @@ function stripFrontmatter(markdown: string): string {
   return trimmed.slice(end + 4).trim();
 }
 
-/** Builds the message a fast step sends: blackboard, upstream summaries, steer. */
-function buildMessages(context: NodeExecutionContext, skillBody: string | null): unknown[] {
+/** Access the optional unified secret vault (WP1). Absent when WP1 has not been wired yet. */
+function secretVaultOf(deps: Dependencies): SecretVaultPort | undefined {
+  return (deps as { secretVault?: SecretVaultPort }).secretVault;
+}
+
+/** Render one blackboard/param value as prompt text (strings stay raw, everything else JSON). */
+function renderValue(value: unknown): string {
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** Text asset extensions inlinable into a fast-step prompt, and the size budgets (Issue #33). */
+const SHARED_TEXT_EXTENSIONS = new Set(['.md', '.txt', '.json', '.csv']);
+const SHARED_TEXT_MAX_FILE_BYTES = 64 * 1024;
+const SHARED_TEXT_TOTAL_BUDGET_BYTES = 256 * 1024;
+
+function assetExtension(asset: SharedAssetMeta): string {
+  const name = asset.name.toLowerCase();
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 ? name.slice(dot) : '';
+}
+
+/** A human description of a shared asset; never a fabricated local path in the fast tier. */
+function describeAsset(asset: SharedAssetMeta): string {
+  const meta: string[] = [];
+  if (asset.mimeType !== undefined) meta.push(asset.mimeType);
+  if (asset.sizeBytes !== undefined) meta.push(`${String(asset.sizeBytes)} bytes`);
+  if (asset.purpose !== undefined) meta.push(`用途：${asset.purpose}`);
+  const suffix = meta.length > 0 ? `（${meta.join('，')}）` : '';
+  return `${asset.name}${suffix}`;
+}
+
+/**
+ * Resolve the explicitly referenced shared parameters into a value map.
+ *
+ * A non-sensitive key reads straight from `entries`. A sensitive key is decrypted **only**
+ * when the text actually names it (`{{param:key}}`), which is the "explicit reference" rule:
+ * nothing secret is ever placed into a prompt merely because it exists. Decrypted values are
+ * also returned in `knownSecrets` so the caller can scrub every output/error.
+ */
+async function resolveExplicitParams(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+  normalized: BlackboardSnapshotV2,
+  texts: readonly string[],
+  secretAuthorizingTexts: readonly string[] = texts,
+): Promise<{ values: Map<string, string>; knownSecrets: string[]; warnings: InterpolateWarning[] }> {
+  const referenced = new Set<string>();
+  for (const text of texts) {
+    for (const key of collectInterpolationReferences(text).params) referenced.add(key);
+  }
+  // A sensitive value may only be decrypted when a *trusted* text authorises it. For a
+  // builtin_transform that is the step's own config/transformConfig — never the untrusted
+  // upstream artifact body, whose external page could contain `{{param:secret}}` and trick
+  // the step into decrypting something it never referenced (Issue #33 P1-4).
+  const authorized = new Set<string>();
+  for (const text of secretAuthorizingTexts) {
+    for (const key of collectInterpolationReferences(text).params) authorized.add(key);
+  }
+  const secretKeys = secretParamKeys(normalized);
+  const vault = secretVaultOf(deps);
+  const values = new Map<string, string>();
+  const knownSecrets: string[] = [];
+  const warnings: InterpolateWarning[] = [];
+  for (const key of referenced) {
+    if (!secretKeys.has(key)) {
+      if (Object.prototype.hasOwnProperty.call(normalized.entries, key)) {
+        values.set(key, renderValue(normalized.entries[key]));
+      }
+      continue;
+    }
+    if (!authorized.has(key)) continue;
+    const ref = normalized.secretRefs[key];
+    if (ref === undefined || ref.filled !== true) continue;
+    if (vault === undefined) {
+      // No vault wired yet (WP1 pending): leave the token literal and emit a gentle hint.
+      warnings.push({ kind: 'param', key, reason: 'missing', token: `{{param:${key}}}` });
+      continue;
+    }
+    const plaintext = await vault.get(deps.config.workspaceId, ref.vaultId).catch(() => null);
+    if (plaintext === null || plaintext === '') continue;
+    values.set(key, plaintext);
+    knownSecrets.push(plaintext);
+    // Issue #33 WP5: remember this decrypted plaintext for the run so every later write/read
+    // boundary (event bus, artifacts, sandbox results, trace) can scrub it. In memory only.
+    registerRunSecret(context.runId, plaintext);
+  }
+  return { values, knownSecrets, warnings };
+}
+
+/** Build the non-sensitive shared-parameter + shared-asset sections for a fast prompt. */
+async function buildSharedSections(
+  deps: Dependencies,
+  normalized: BlackboardSnapshotV2,
+): Promise<string[]> {
+  const blocks: string[] = [];
+  const shared = buildSharedContextForAgent(normalized, { revealSecrets: false });
+  if (shared.params.length > 0) {
+    blocks.push('Shared parameters:');
+    for (const param of shared.params) {
+      if (param.secret) {
+        const state = param.filled === true ? '已填值' : '待填写';
+        blocks.push(
+          `- ${param.key}: ${state}（敏感已隐藏，如需使用请显式引用 {{param:${param.key}}}）`,
+        );
+      } else {
+        const value = param.value === undefined ? '（待填写）' : renderValue(param.value);
+        blocks.push(`- ${param.key}: ${value}`);
+      }
+    }
+  }
+
+  if (shared.assets.length > 0) {
+    blocks.push('Shared assets:');
+    let totalBytes = 0;
+    for (const asset of shared.assets) {
+      const base = `- ${asset.name}${asset.purpose !== undefined ? `（用途：${asset.purpose}）` : ''}`;
+      const extension = assetExtension(asset);
+      const isText = SHARED_TEXT_EXTENSIONS.has(extension);
+      // A v1 asset synthesised from `assetUris` carries no `sizeBytes` at all. The old check
+      // required `size > 0`, so every v1 text asset was silently never inlined (Issue #33
+      // P1-6). Read it and validate the *real* byte length instead of trusting a declared one.
+      const declaredTooLarge =
+        asset.sizeBytes !== undefined && asset.sizeBytes > SHARED_TEXT_MAX_FILE_BYTES;
+      const declaredOverBudget =
+        asset.sizeBytes !== undefined &&
+        totalBytes + asset.sizeBytes > SHARED_TEXT_TOTAL_BUDGET_BYTES;
+      if (
+        asset.uploaded &&
+        asset.uri !== undefined &&
+        isText &&
+        !declaredTooLarge &&
+        !declaredOverBudget
+      ) {
+        const key = asset.uri.startsWith('sl://local/')
+          ? asset.uri.slice('sl://local/'.length)
+          : asset.uri;
+        const bytes = await deps.storage.readObject(key).catch(() => null);
+        // The declared size can lie (or be absent); the actual byte length is what the
+        // 64KB-per-file / 256KB-total budget must be measured against.
+        if (
+          bytes !== null &&
+          bytes.byteLength <= SHARED_TEXT_MAX_FILE_BYTES &&
+          totalBytes + bytes.byteLength <= SHARED_TEXT_TOTAL_BUDGET_BYTES
+        ) {
+          totalBytes += bytes.byteLength;
+          const content = Buffer.from(bytes).toString('utf8');
+          blocks.push(`${base} 内容：`);
+          blocks.push('  ```');
+          for (const line of content.split('\n')) blocks.push(`  ${line}`);
+          blocks.push('  ```');
+          continue;
+        }
+      }
+      blocks.push(
+        `${base}（${asset.uploaded ? '已上传' : '待上传'}；本步骤无沙箱文件，仅提供元信息）`,
+      );
+    }
+  }
+  return blocks;
+}
+
+/** Surface interpolation warnings as gentle operator events; never throw on a missing value. */
+async function emitInterpolationWarnings(
+  context: NodeExecutionContext,
+  warnings: readonly InterpolateWarning[],
+): Promise<void> {
+  for (const warning of warnings) {
+    await context.emit('tool_update', {
+      toolName: 'shared_settings',
+      status: 'warning',
+      message: `共享设定引用未解析：${warning.token}（${warning.reason === 'empty' ? '值为空' : '缺失'}）`,
+    });
+  }
+}
+
+/** Builds the message a fast step sends: blackboard, shared settings, upstream summaries, steer. */
+async function buildMessages(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+  skillBody: string | null,
+): Promise<{ messages: unknown[]; knownSecrets: string[]; warnings: InterpolateWarning[] }> {
   const step = context.planned.node;
+  const normalized = normalizeBlackboard(context.blackboard);
   const lines: string[] = [`Step: ${step.id} (${step.label})`];
   if (skillBody === null) lines.unshift(`Skill: ${step.skillRef?.skillId ?? 'light'}`);
 
-  const blackboardEntries = Object.entries(context.blackboard.entries);
-  if (blackboardEntries.length > 0) {
-    lines.push('Blackboard:');
-    for (const [key, value] of blackboardEntries) {
-      lines.push(`- ${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
-    }
-  }
+  // Non-sensitive entries and their metadata are rendered once by `buildSharedSections`
+  // (`Shared parameters:`); a separate `Blackboard:` block duplicated every value (P2-6).
+  lines.push(...(await buildSharedSections(deps, normalized)));
 
   if (context.planned.upstreamArtifacts.length > 0) {
     lines.push('Upstream artifacts:');
@@ -121,14 +310,42 @@ function buildMessages(context: NodeExecutionContext, skillBody: string | null):
     }
   }
 
-  const config = context.planned.effectiveConfig;
-  for (const [key, value] of Object.entries(config)) {
-    if (value === undefined) continue;
-    lines.push(`${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+  // Resolve every string that may carry a reference once, then interpolate each text so a
+  // secret is decrypted at most once and the known-secret registry can scrub all output.
+  const configEntries = Object.entries(context.planned.effectiveConfig).filter(
+    ([, value]) => value !== undefined,
+  );
+  const promptText =
+    step.kind === 'light' && step.lightSpec?.prompt !== undefined ? step.lightSpec.prompt : '';
+  const configStrings = configEntries
+    .map(([, value]) => (typeof value === 'string' ? value : ''))
+    .filter((value) => value !== '');
+  const { values, knownSecrets, warnings } = await resolveExplicitParams(deps, context, normalized, [
+    promptText,
+    ...configStrings,
+  ]);
+
+  const assetByName = new Map(normalized.assets.map((asset) => [asset.name, asset]));
+  const resolver: InterpolateResolver = {
+    resolveParam: (key) => values.get(key),
+    resolveAsset: (name) => {
+      const asset = assetByName.get(name);
+      return asset === undefined ? undefined : describeAsset(asset);
+    },
+  };
+  const interpolateOne = (text: string): string => {
+    if (text === '') return text;
+    const result = interpolate(text, resolver);
+    warnings.push(...result.warnings);
+    return result.text;
+  };
+
+  for (const [key, value] of configEntries) {
+    lines.push(`${key}: ${typeof value === 'string' ? interpolateOne(value) : JSON.stringify(value)}`);
   }
 
-  if (step.kind === 'light' && step.lightSpec?.prompt !== undefined) {
-    lines.push(`Instruction: ${step.lightSpec.prompt}`);
+  if (promptText !== '') {
+    lines.push(`Instruction: ${interpolateOne(promptText)}`);
   }
 
   if (context.revisionInstructions.length > 0) {
@@ -136,7 +353,12 @@ function buildMessages(context: NodeExecutionContext, skillBody: string | null):
     for (const steer of context.revisionInstructions) lines.push(`- ${steer}`);
   }
 
-  return [{ role: 'user', content: lines.join('\n') }];
+  return { messages: [{ role: 'user', content: lines.join('\n') }], knownSecrets, warnings };
+}
+
+/** Scrub a step output/error before it is persisted or logged (known values + patterns). */
+function scrubText(text: string, knownSecrets: readonly string[]): string {
+  return scrubPatterns(scrubKnownSecrets(text, [...knownSecrets]));
 }
 
 /**
@@ -221,9 +443,13 @@ export async function executeFastStep(
   const modelRef = typeof configured === 'string' ? configured : '';
 
   const startedAtMs = Date.now();
+  let knownSecrets: string[] = [];
   try {
     const skillBody = await resolveSkillBody(deps, step);
-    const messages = buildMessages(context, skillBody);
+    const built = await buildMessages(deps, context, skillBody);
+    knownSecrets = built.knownSecrets;
+    await emitInterpolationWarnings(context, built.warnings);
+    const messages = built.messages;
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
       modelRef,
@@ -250,16 +476,20 @@ export async function executeFastStep(
         error: `model returned an empty response (${String(result.usage.completionTokens)} completion tokens); the step produced no content`,
       };
     }
+    // Issue #33: scrub known secret values (and credential-shaped patterns) before the output
+    // is persisted or read by a downstream step. The plaintext only ever lived in memory.
+    const scrubbedText = scrubText(output.text, knownSecrets);
     return {
       status: 'succeeded',
-      artifact: await persistArtifact(deps, context, output),
+      artifact: await persistArtifact(deps, context, { text: scrubbedText, media: output.media }),
       // The gateway reports tokens only, so the elapsed time is measured here. A step that
       // never gets a container would otherwise show no duration at all once the page is
       // refreshed, and the card's whole point is to still say how long it took.
       usage: { ...result.usage, durationMs: Date.now() - startedAtMs },
     };
   } catch (error) {
-    return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+    const message = error instanceof Error ? error.message : String(error);
+    return { status: 'failed', error: scrubText(message, knownSecrets) };
   }
 }
 
@@ -281,6 +511,7 @@ export async function executeBuiltinTransform(
     return { status: 'failed', error: `light step ${step.id} declares no transform to run` };
   }
 
+  let knownSecrets: string[] = [];
   try {
     const inputs: TransformInput[] = [];
     for (const [slot, artifacts] of context.planned.upstreamBySlot) {
@@ -289,18 +520,55 @@ export async function executeBuiltinTransform(
       }
     }
 
-    const result = runBuiltinTransform(spec.transformOp, inputs, {
-      config: { ...(spec.transformConfig ?? {}), ...context.planned.effectiveConfig },
-      blackboard: context.blackboard.entries,
-    });
+    const normalized = normalizeBlackboard(context.blackboard);
+    const config = { ...(spec.transformConfig ?? {}), ...context.planned.effectiveConfig };
+    const configStrings = Object.values(config).filter(
+      (value): value is string => typeof value === 'string' && value !== '',
+    );
+    // References may also live in the artifact body (e.g. a merged template); collect them
+    // too so a `{{param:key}}`/`{{asset:name}}` inside the input resolves, not just in config.
+    const inputStrings = inputs
+      .map((input) =>
+        typeof input.value === 'string' ? input.value : JSON.stringify(input.value),
+      )
+      .filter((value) => value !== '');
+    const resolved = await resolveExplicitParams(
+      deps,
+      context,
+      normalized,
+      [...configStrings, ...inputStrings],
+      // Only the step's own config/transformConfig may authorise decrypting a sensitive key.
+      configStrings,
+    );
+    const { values, warnings } = resolved;
+    knownSecrets = resolved.knownSecrets;
+    const assetByName = new Map(normalized.assets.map((asset) => [asset.name, asset]));
+    const resolver: InterpolateResolver = {
+      resolveParam: (key) => values.get(key),
+      resolveAsset: (name) => {
+        const asset = assetByName.get(name);
+        return asset === undefined ? undefined : describeAsset(asset);
+      },
+    };
 
-    const text = typeof result.value === 'string' ? result.value : JSON.stringify(result.value, null, 2);
+    const result = runBuiltinTransform(spec.transformOp, inputs, {
+      config,
+      blackboard: normalized.entries,
+      sharedBlackboard: normalized,
+      resolver,
+    });
+    if (result.warnings !== undefined) warnings.push(...result.warnings);
+    await emitInterpolationWarnings(context, warnings);
+
+    const raw = typeof result.value === 'string' ? result.value : JSON.stringify(result.value, null, 2);
+    const text = scrubText(raw, knownSecrets);
     return {
       status: 'succeeded',
       artifact: await persistArtifact(deps, context, { text, media: result.media }),
     };
   } catch (error) {
-    return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+    const message = error instanceof Error ? error.message : String(error);
+    return { status: 'failed', error: scrubText(message, knownSecrets) };
   }
 }
 
@@ -330,6 +598,42 @@ async function readArtifactValue(
     }
   }
   return text;
+}
+
+/** The dispatch payload plus the WP3-only controlled secret channel (structural, no core change). */
+type DispatchSkillJobParamsWithSecrets = Parameters<
+  Dependencies['sandbox']['dispatchSkillJob']
+>[0] & { secretParams?: Record<string, string> };
+
+/**
+ * Resolve the sensitive parameters an agentic step **explicitly references** into a plaintext
+ * map for the controlled delivery channel (env / `input/secrets/`). Only referenced secret
+ * keys are decrypted; an unreferenced secret is never touched, and none ever reaches the
+ * prompt text or `blackboard.json`.
+ */
+async function resolveExplicitSecretDelivery(
+  deps: Dependencies,
+  normalized: BlackboardSnapshotV2,
+  texts: readonly string[],
+): Promise<Record<string, string>> {
+  const referenced = new Set<string>();
+  for (const text of texts) {
+    for (const key of collectInterpolationReferences(text).params) referenced.add(key);
+  }
+  if (referenced.size === 0) return {};
+  const secretKeys = secretParamKeys(normalized);
+  const vault = secretVaultOf(deps);
+  if (vault === undefined) return {};
+  const delivery: Record<string, string> = {};
+  for (const key of referenced) {
+    if (!secretKeys.has(key)) continue;
+    const ref = normalized.secretRefs[key];
+    if (ref === undefined || ref.filled !== true) continue;
+    const plaintext = await vault.get(deps.config.workspaceId, ref.vaultId).catch(() => null);
+    if (plaintext === null || plaintext === '') continue;
+    delivery[key] = plaintext;
+  }
+  return delivery;
 }
 
 /**
@@ -369,6 +673,22 @@ export async function startSandboxStep(
   // skill folder by the adapter from this markdown rather than from `skills/<id>`.
   const variant = step.skillRef?.variant;
 
+  // Issue #33: normalise the blackboard so the sandbox receives the V2 asset/param metadata,
+  // and resolve the sensitive params the step explicitly references into a controlled
+  // delivery map (env `SECRET_PARAM_<KEY>` + `input/secrets/<key>`). Nothing sensitive reaches
+  // the prompt text or `blackboard.json`; only referenced keys are decrypted.
+  const normalizedBlackboard = normalizeBlackboard(context.blackboard);
+  const scanBody = await resolveSkillBody(deps, step).catch(() => null);
+  const secretParams = await resolveExplicitSecretDelivery(deps, normalizedBlackboard, [
+    JSON.stringify(context.planned.effectiveConfig),
+    variant?.skillMarkdown ?? '',
+    scanBody ?? '',
+  ]);
+  // Issue #33 WP5: register each plaintext delivered through the controlled channel so any
+  // event/result the container reports that echoes it is scrubbed at the write boundary. The
+  // plaintext is delivered to the container, not written into the prompt or `blackboard.json`.
+  for (const value of Object.values(secretParams)) registerRunSecret(context.runId, value);
+
   // Claim the active-job row before the container can issue its first model/browser call
   // (Issue #30 rework P1-4): the gateways check `isJobActive` unconditionally, so waiting
   // until dispatch returns would race the first request into a spurious 401. The row is
@@ -378,8 +698,7 @@ export async function startSandboxStep(
 
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
-  const dispatched = await deps.sandbox
-    .dispatchSkillJob({
+  const dispatchPayload: DispatchSkillJobParamsWithSecrets = {
     runId: context.runId,
     nodeId: step.id,
     attempt,
@@ -393,7 +712,7 @@ export async function startSandboxStep(
     upstream: [...context.planned.upstreamBySlot].flatMap(([slot, artifacts]) =>
       artifacts.map((artifact) => ({ slot, artifact })),
     ),
-    blackboardSnapshot: context.blackboard,
+    blackboardSnapshot: normalizedBlackboard,
     // The step's projected effective config (a single `objective`, plus any skill-specific
     // keys) must reach the sandbox so the Skill can read it without a second lookup.
     effectiveConfig: context.planned.effectiveConfig,
@@ -418,7 +737,11 @@ export async function startSandboxStep(
       ? {}
       : { revisionInstructions: context.revisionInstructions }),
     ...(browserMcp === undefined ? {} : browserMcp),
-    })
+    ...(Object.keys(secretParams).length === 0 ? {} : { secretParams }),
+  };
+
+  const dispatched = await deps.sandbox
+    .dispatchSkillJob(dispatchPayload)
     .catch(async (error: unknown) => {
       await deps.repository.clearActiveJob?.(context.runId, step.id).catch(() => undefined);
       throw error;

@@ -387,6 +387,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
           'browser_click',
           'browser_click_at',
           'browser_fill',
+          'browser_file_upload',
           'browser_extract',
           'browser_scroll',
           'browser_press_key',

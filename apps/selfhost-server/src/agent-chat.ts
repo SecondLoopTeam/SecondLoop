@@ -9,7 +9,7 @@ import type {
   GraphMutation,
   SkillSummary,
 } from '@secondloop/core';
-import { applyMutations, MutationError, skillDeclaresBrowserTools, validateGraph, validateTypes } from '@secondloop/core';
+import { applyMutations, buildSharedContextForAgent, MutationError, normalizeBlackboard, secretParamKeys, skillDeclaresBrowserTools, validateGraph, validateTypes } from '@secondloop/core';
 import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
@@ -24,7 +24,9 @@ import {
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
+  SET_BLACKBOARD_USAGE,
   renderGraphMutationExample,
+  validateSetBlackboardShape,
 } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
@@ -60,6 +62,8 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
     ...(diagnostic.edgeId === null ? {} : { edgeId: diagnostic.edgeId }),
     ...(diagnostic.nodeId === undefined ? {} : { nodeId: diagnostic.nodeId }),
   }));
+  const normalized = normalizeBlackboard(snapshot.blackboard);
+  const shared = buildSharedContextForAgent(normalized);
   return {
     graphId: snapshot.graph.graphId,
     revision: snapshot.revision,
@@ -79,10 +83,16 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
       slot: edge.slot,
       kind: edge.kind,
     })),
+    // `blackboard` is kept in its original `{entries, assetUris}` shape for backward
+    // compatibility with existing callers/tests; the unified V2 view rides alongside it.
     blackboard: {
-      entries: snapshot.blackboard.entries,
-      assetUris: Object.keys(snapshot.blackboard.assetUris),
+      // Sensitive plaintext never lives in `entries`; normalisation drops any that slipped in.
+      entries: normalized.entries,
+      assetUris: Object.keys(normalized.assetUris),
     },
+    // Unified shared-settings context (Issue #33): params carry only key + secret + filled,
+    // assets include pending slots. A sensitive value is never present here.
+    sharedContext: shared,
     accounts: snapshot.connections ?? [],
     diagnostics,
     issues: validateGraph(snapshot.graph).map((issue) => issue.message),
@@ -204,6 +214,7 @@ function isValidBudget(value: unknown): boolean {
 export function validateMutationStructure(
   rawMutations: readonly unknown[],
   scope: AgentScope,
+  context: { secretKeys?: Iterable<string> } = {},
 ): string | null {
   for (const [index, mutation] of rawMutations.entries()) {
     const position = index + 1;
@@ -307,6 +318,10 @@ export function validateMutationStructure(
         return `第 ${position} 条 ${kind} 必须包含非空字符串 targetSkillId。`;
       }
     }
+    if (kind === 'setBlackboard') {
+      const shapeError = validateSetBlackboardShape(record, context);
+      if (shapeError !== null) return `第 ${position} 条 ${shapeError}`;
+    }
     if (kind === 'disconnect' && (typeof record['edgeId'] !== 'string' || record['edgeId'] === '')) {
       return `第 ${position} 条 disconnect 必须包含字符串 edgeId。`;
     }
@@ -329,7 +344,9 @@ export function proposeWorkflowChanges(
   // Structural shape check first: a batch of `{ op }`, `{ type }` or flattened nodes used
   // to be silently dropped and reported as "mutations 为空或越权", which sent the model
   // guessing the same wrong shape again. Name the exact defect instead.
-  const structuralError = validateMutationStructure(rawMutations, snapshot.scope);
+  const structuralError = validateMutationStructure(rawMutations, snapshot.scope, {
+    secretKeys: secretParamKeys(normalizeBlackboard(snapshot.blackboard)),
+  });
   if (structuralError !== null) {
     return { ok: false, error: structuralError };
   }
@@ -617,6 +634,7 @@ export function parseAgentScope(value: unknown): AgentScope | undefined | 'inval
 export function buildSystemPrompt(
   scope: AgentScope,
   connections: readonly AccountConnectionSummary[] = [],
+  sharedContext?: ReturnType<typeof buildSharedContextForAgent>,
 ): string {
   const scopeLine =
     scope.kind === 'node'
@@ -631,6 +649,17 @@ export function buildSystemPrompt(
     '',
     '## 网站账号连接（浏览器步骤专用）',
     describeAccountConnections(connections),
+    '',
+    '## 共享设定感知与主动规划（setBlackboard）',
+    ...(sharedContext === undefined
+      ? []
+      : ['当前工作流已有的共享设定（敏感参数只给键名与填写状态，绝不出现明文）：', sharedContext.summary, '']),
+    ...(sharedContext === undefined ? [] : [sharedContext.usageGuide]),
+    '主动规划要求：',
+    '- 若需求包含跨步骤共用、或换项目只需改一处的设定（品牌名、调性、禁用词、目标账号/网址、统一语言/输出规范等），用 setBlackboard 抽取为共享参数键值对：用户给了具体值就填 entries；没给就只在 params 登记、entries 留空（secret:false）；属密码/密钥/Token 等敏感项则 params 标记 secret:true 且不写值（留空待用户在共享设定栏填写）。',
+    '- 若需求涉及跨步骤共用的固定参考文件（参考图、Logo、风格指南、模板文档），复用已有共享素材，缺失时用 setBlackboard 的 assetSlots 创建待上传槽位（uploaded:false，写清 name/purpose）。',
+    '- 在相关步骤的 prompt/config 里用 {{param:key}} / {{asset:name}} 显式引用共享设定，不要硬编码；绝不在聊天里向用户索取密码/密钥明文。',
+    ...SET_BLACKBOARD_USAGE,
     '',
     '## GraphMutation 契约（严格按此提交，字段名不可自造）',
     `每条 mutation 必须有字符串 kind，允许的 kind 只有：${GRAPH_MUTATION_KINDS.join(', ')}。`,
@@ -769,7 +798,11 @@ export async function streamAgentChat(
     connections,
   };
 
-  const systemPrompt = buildSystemPrompt(snapshot.scope, connections);
+  const systemPrompt = buildSystemPrompt(
+    snapshot.scope,
+    connections,
+    buildSharedContextForAgent(snapshot.blackboard),
+  );
   const result = streamText({
     model: buildModel(resolved),
     system: systemPrompt,

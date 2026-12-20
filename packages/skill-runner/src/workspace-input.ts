@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import { basename, join, posix } from 'node:path';
 import type { ArtifactEnvelope, ArtifactType, BlackboardSnapshot } from '@secondloop/core';
+import { normalizeBlackboard, secretFileName, secretParamEnvName, sharedAssetFileName } from '@secondloop/core';
 import { ARTIFACT_TYPES, artifactExtension } from './artifact-types.js';
 import type { SkillManifest } from './skill-manifest.js';
 
@@ -17,6 +18,10 @@ import type { SkillManifest } from './skill-manifest.js';
 export const BLACKBOARD_FILE_NAME = 'blackboard.json';
 export const INPUT_INDEX_FILE_NAME = 'index.json';
 export const UPSTREAM_DIR_NAME = 'upstream';
+/** Shared workflow assets are pulled to `input/shared/<file>` (Issue #33). */
+export const SHARED_DIR_NAME = 'shared';
+/** The control-plane-written index of uploaded shared assets + signed download URLs. */
+export const SHARED_INDEX_FILE_NAME = 'shared-index.json';
 export const DEFAULT_PREFETCH_THRESHOLD_BYTES = 10 * 1024 * 1024;
 
 /** Short text/markdown inputs up to this size are inlined into the model's opening prompt. */
@@ -50,11 +55,37 @@ export interface DeferredInput {
   downloadUrl: string;
 }
 
+/** One uploaded shared asset entry in `shared-index.json`. */
+export interface SharedIndexEntry {
+  slotId: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  purpose?: string;
+  storageUri?: string;
+  downloadUrl: string;
+  downloadHeaders?: Record<string, string>;
+}
+
+/** Keyed by `slotId`. */
+export type SharedIndex = Record<string, SharedIndexEntry>;
+
+/** One shared asset pulled into `input/shared/`. */
+export interface PrefetchedShared {
+  slotId: string;
+  name: string;
+  /** Path relative to `/workspace/input`. */
+  relativePath: string;
+  sizeBytes: number;
+}
+
 export interface WorkspaceInputReport {
   blackboard: BlackboardSnapshot;
   index: InputIndex;
   prefetched: PrefetchedInput[];
   deferred: DeferredInput[];
+  /** Uploaded shared assets pulled to `input/shared/` (Issue #33). Absent when none. */
+  shared?: PrefetchedShared[];
 }
 
 export interface PrepareWorkspaceInputOptions {
@@ -84,6 +115,7 @@ export async function prepareWorkspaceInput(
 
   const blackboard = await readBlackboard(join(inputDir, BLACKBOARD_FILE_NAME));
   const index = await readInputIndex(join(inputDir, INPUT_INDEX_FILE_NAME));
+  const sharedIndex = await readSharedIndex(join(inputDir, SHARED_INDEX_FILE_NAME));
 
   const prefetchAll = options.manifest.frontmatter.prefetchInputs;
   const prefetched: PrefetchedInput[] = [];
@@ -121,7 +153,28 @@ export async function prepareWorkspaceInput(
     });
   }
 
-  return { blackboard, index, prefetched, deferred };
+  // Issue #33: pull each uploaded shared asset to `input/shared/<sanitised-name>` so a browser
+  // file upload / image reference / document read has a real local file, not an `sl://` URI.
+  const shared: PrefetchedShared[] = [];
+  const sharedEntries = Object.values(sharedIndex);
+  if (sharedEntries.length > 0) {
+    const sharedDir = join(inputDir, SHARED_DIR_NAME);
+    await mkdir(sharedDir, { recursive: true });
+    const sharedTaken = new Set<string>();
+    for (const entry of sharedEntries) {
+      if (entry.downloadUrl === '') continue;
+      const fileName = uniqueSharedFileName(entry.name, sharedTaken);
+      await downloadSharedToFile(entry, join(sharedDir, fileName));
+      shared.push({
+        slotId: entry.slotId,
+        name: entry.name,
+        relativePath: posix.join(SHARED_DIR_NAME, fileName),
+        sizeBytes: entry.sizeBytes ?? 0,
+      });
+    }
+  }
+
+  return { blackboard, index, prefetched, deferred, shared };
 }
 
 async function readBlackboard(filePath: string): Promise<BlackboardSnapshot> {
@@ -143,12 +196,9 @@ async function readBlackboard(filePath: string): Promise<BlackboardSnapshot> {
   if (!isRecord(assetUris)) {
     throw new WorkspaceInputError(`${filePath}: blackboard.assetUris must be a JSON object`);
   }
-  return {
-    version,
-    contentHash,
-    entries,
-    assetUris: assetUris as Record<string, string>,
-  };
+  // Normalise to V2 so the caller (renderInputContext) can read params/assets/secretRefs.
+  // A V1 snapshot with only `entries`/`assetUris` still reads back complete, with no secrets.
+  return normalizeBlackboard(record);
 }
 
 async function readInputIndex(filePath: string): Promise<InputIndex> {
@@ -338,6 +388,120 @@ async function downloadToFile(entry: InputIndexEntry, targetPath: string): Promi
   return written;
 }
 
+/**
+ * Read `shared-index.json` if it exists.
+ *
+ * A missing file is not an error: an older control plane (or a step with no uploaded shared
+ * asset) simply omits it. Each entry is validated defensively so one malformed row cannot
+ * take down a whole step's input preparation.
+ */
+async function readSharedIndex(filePath: string): Promise<SharedIndex> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return {};
+  }
+  if (!isRecord(parsed)) return {};
+  const index: SharedIndex = {};
+  for (const [slotId, value] of Object.entries(parsed)) {
+    if (!isRecord(value)) continue;
+    const name = typeof value.name === 'string' && value.name !== '' ? value.name : slotId;
+    const downloadUrl = typeof value.downloadUrl === 'string' ? value.downloadUrl : '';
+    const entry: SharedIndexEntry = { slotId, name, downloadUrl };
+    if (typeof value.mimeType === 'string' && value.mimeType !== '') entry.mimeType = value.mimeType;
+    if (typeof value.sizeBytes === 'number' && Number.isFinite(value.sizeBytes)) {
+      entry.sizeBytes = value.sizeBytes;
+    }
+    if (typeof value.purpose === 'string' && value.purpose !== '') entry.purpose = value.purpose;
+    if (typeof value.storageUri === 'string' && value.storageUri !== '') {
+      entry.storageUri = value.storageUri;
+    }
+    if (isRecord(value.downloadHeaders)) {
+      entry.downloadHeaders = value.downloadHeaders as Record<string, string>;
+    }
+    index[slotId] = entry;
+  }
+  return index;
+}
+
+/** A path-safe, collision-free file name for one shared asset. */
+function uniqueSharedFileName(name: string, taken: Set<string>): string {
+  // The deterministic name is the single source of truth (shared with `sandbox.ts`, `deps.ts`
+  // and `image-tool.ts`), so a Chinese asset keeps a stable, non-colliding path (Issue #33
+  // P0-4). The taken-set suffix only guards the pathological duplicate-name case.
+  const base = sharedAssetFileName(name);
+  if (!taken.has(base)) {
+    taken.add(base);
+    return base;
+  }
+  for (let index = 2; ; index += 1) {
+    const dot = base.lastIndexOf('.');
+    const candidate =
+      dot > 0 ? `${base.slice(0, dot)}-${String(index)}${base.slice(dot)}` : `${base}-${String(index)}`;
+    if (!taken.has(candidate)) {
+      taken.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+/**
+ * Stream one shared asset to disk. Strict about the declared size when known (a truncated
+ * shared reference file is a silent correctness bug), tolerant when it is absent.
+ */
+async function downloadSharedToFile(entry: SharedIndexEntry, targetPath: string): Promise<number> {
+  const expected = entry.sizeBytes;
+  const response = await fetch(entry.downloadUrl, {
+    ...(entry.downloadHeaders === undefined ? {} : { headers: entry.downloadHeaders }),
+  });
+  if (!response.ok) {
+    throw new WorkspaceInputError(
+      `failed to fetch shared asset ${JSON.stringify(entry.name)} (${entry.downloadUrl}): HTTP ${response.status}`,
+    );
+  }
+  if (response.body === null) {
+    throw new WorkspaceInputError(
+      `failed to fetch shared asset ${JSON.stringify(entry.name)} (${entry.downloadUrl}): empty body`,
+    );
+  }
+  const handle = await open(targetPath, 'w');
+  let written = 0;
+  try {
+    const reader = response.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      written += value.byteLength;
+      if (expected !== undefined && written > expected) {
+        await reader.cancel();
+        throw new WorkspaceInputError(
+          `shared asset ${JSON.stringify(entry.name)} exceeded its declared ${expected}-byte size`,
+        );
+      }
+      await handle.write(value);
+    }
+    if (expected !== undefined && written !== expected) {
+      throw new WorkspaceInputError(
+        `shared asset ${JSON.stringify(entry.name)} declared ${expected} bytes but delivered ${written}`,
+      );
+    }
+  } catch (error) {
+    await handle.close();
+    await rm(targetPath, { force: true });
+    throw error;
+  }
+  await handle.close();
+  return written;
+}
+
 async function readJson(filePath: string, label: string): Promise<unknown> {
   let raw: string;
   try {
@@ -380,44 +544,111 @@ export interface RenderInputContextOptions {
  * Returns an empty string when there are no inputs, so a skill without upstreams keeps its
  * prompt byte-for-byte unchanged.
  */
+/** Rendered summary of a workflow's shared parameters (Issue #33); '' when none. */
+function renderSharedParams(blackboard: BlackboardSnapshot): string {
+  const normalized = normalizeBlackboard(blackboard);
+  if (normalized.params.length === 0) return '';
+  const lines: string[] = ['## 共享参数（Shared parameters）'];
+  for (const param of normalized.params) {
+    if (param.secret) {
+      const filled = normalized.secretRefs[param.key]?.filled === true;
+      const envName = secretParamEnvName(param.key);
+      const fileName = secretFileName(param.key);
+      lines.push(
+        `- ${param.key}: ${filled ? '已填值' : '待填写'}（敏感，值受控）；如需使用请读取环境变量 ${envName} 或文件 /workspace/input/secrets/${fileName}（仅本步骤显式引用时投递）`,
+      );
+    } else {
+      const value = normalized.entries[param.key];
+      const rendered =
+        value === undefined
+          ? '（待填写）'
+          : typeof value === 'string'
+            ? value
+            : JSON.stringify(value);
+      lines.push(`- ${param.key}: ${rendered}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** Rendered list of shared assets with their real local paths (Issue #33); '' when none. */
+function renderSharedAssets(input: WorkspaceInputReport): string {
+  const shared = input.shared ?? [];
+  const normalized = normalizeBlackboard(input.blackboard);
+  if (normalized.assets.length === 0 && shared.length === 0) return '';
+  const bySlot = new Map(shared.map((entry) => [entry.slotId, entry]));
+  const lines: string[] = ['## 共享素材（真实本地路径，可直接读取 / 上传 / 生图参考）'];
+  for (const asset of normalized.assets) {
+    const prefetched = bySlot.get(asset.slotId);
+    const meta: string[] = [];
+    if (asset.mimeType !== undefined) meta.push(asset.mimeType);
+    if (asset.sizeBytes !== undefined) meta.push(`${asset.sizeBytes} bytes`);
+    if (asset.purpose !== undefined) meta.push(`用途：${asset.purpose}`);
+    const descriptor = meta.length > 0 ? `（${meta.join('，')}）` : '';
+    if (prefetched !== undefined) {
+      lines.push(`- ${asset.name}${descriptor}：\`/workspace/input/${prefetched.relativePath}\``);
+    } else if (asset.uploaded) {
+      lines.push(`- ${asset.name}${descriptor}（已上传；本地文件不可用，仅提供元信息）`);
+    } else {
+      lines.push(`- ${asset.name}${descriptor}（待上传）`);
+    }
+  }
+  for (const entry of shared) {
+    if (!normalized.assets.some((asset) => asset.slotId === entry.slotId)) {
+      lines.push(`- ${entry.name}：\`/workspace/input/${entry.relativePath}\``);
+    }
+  }
+  return lines.join('\n');
+}
+
 export async function renderInputContext(
   input: WorkspaceInputReport,
   options: RenderInputContextOptions,
 ): Promise<string> {
   const entries = Object.entries(input.index);
-  if (entries.length === 0) return '';
   const maxInline = options.maxInlineBytes ?? INPUT_INLINE_MAX_BYTES;
-  const prefetchedBySlot = new Map(input.prefetched.map((entry) => [entry.inputSlot, entry]));
-  const lines: string[] = [
-    '## 本次运行的上游输入（真实结构与路径，禁止猜测文件名）',
-    '请只读取下面列出的真实路径；不要猜 `input/config.json`、`input/data.json` 等不存在的文件。',
-    '需要机器可读的完整清单时，读取 `/workspace/input/index.json`。',
-    '',
-  ];
-  for (const [slot, entry] of entries) {
-    const prefetched = prefetchedBySlot.get(slot);
-    lines.push(`- 槽位 \`${slot}\`（类型 ${entry.type}）`);
-    if (prefetched !== undefined) {
-      const readablePath = `input/${prefetched.relativePath}`;
-      lines.push(`  - 文件：\`${readablePath}\``);
-      const isShortText =
-        (entry.type === 'text' || entry.type === 'markdown') && entry.sizeBytes <= maxInline;
-      if (isShortText) {
-        const content = await readFile(join(options.inputDir, prefetched.relativePath), 'utf8').catch(
-          () => undefined,
-        );
-        if (content !== undefined && content.trim() !== '') {
-          lines.push('  - 内容：');
-          lines.push('    ```');
-          for (const contentLine of content.trim().split('\n')) lines.push(`    ${contentLine}`);
-          lines.push('    ```');
+  const blocks: string[] = [];
+
+  if (entries.length > 0) {
+    const prefetchedBySlot = new Map(input.prefetched.map((entry) => [entry.inputSlot, entry]));
+    const lines: string[] = [
+      '## 本次运行的上游输入（真实结构与路径，禁止猜测文件名）',
+      '请只读取下面列出的真实路径；不要猜 `input/config.json`、`input/data.json` 等不存在的文件。',
+      '需要机器可读的完整清单时，读取 `/workspace/input/index.json`。',
+      '',
+    ];
+    for (const [slot, entry] of entries) {
+      const prefetched = prefetchedBySlot.get(slot);
+      lines.push(`- 槽位 \`${slot}\`（类型 ${entry.type}）`);
+      if (prefetched !== undefined) {
+        const readablePath = `input/${prefetched.relativePath}`;
+        lines.push(`  - 文件：\`${readablePath}\``);
+        const isShortText =
+          (entry.type === 'text' || entry.type === 'markdown') && entry.sizeBytes <= maxInline;
+        if (isShortText) {
+          const content = await readFile(join(options.inputDir, prefetched.relativePath), 'utf8').catch(
+            () => undefined,
+          );
+          if (content !== undefined && content.trim() !== '') {
+            lines.push('  - 内容：');
+            lines.push('    ```');
+            for (const contentLine of content.trim().split('\n')) lines.push(`    ${contentLine}`);
+            lines.push('    ```');
+          }
         }
+      } else {
+        lines.push(
+          `  - 文件较大未预取（${entry.sizeBytes} 字节）；其可下载地址见 \`/workspace/input/index.json\` 中槽位 \`${slot}\` 的 downloadUrl。`,
+        );
       }
-    } else {
-      lines.push(
-        `  - 文件较大未预取（${entry.sizeBytes} 字节）；其可下载地址见 \`/workspace/input/index.json\` 中槽位 \`${slot}\` 的 downloadUrl。`,
-      );
     }
+    blocks.push(lines.join('\n'));
   }
-  return lines.join('\n');
+
+  const paramsBlock = renderSharedParams(input.blackboard);
+  if (paramsBlock !== '') blocks.push(paramsBlock);
+  const sharedBlock = renderSharedAssets(input);
+  if (sharedBlock !== '') blocks.push(sharedBlock);
+
+  return blocks.join('\n\n');
 }

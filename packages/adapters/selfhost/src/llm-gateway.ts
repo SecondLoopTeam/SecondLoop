@@ -7,6 +7,7 @@ import {
   type UsageReport,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
+import { scrubAnyRunText, scrubRunText } from './secret-registry.js';
 import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
 
 /**
@@ -370,8 +371,11 @@ export function createSelfhostLlmGateway(
 
       if (!response.ok || response.body === null) {
         const detail = await response.text().catch(() => '');
+        // Issue #33 WP5: an upstream error body can echo a credential or a referenced secret.
+        // Scrub before it is thrown back to the executor (which scrubs known values again on
+        // its own catch), so patterns never reach a caller error surface in the clear.
         throw new Error(
-          `llm upstream responded ${response.status}${detail === '' ? '' : `: ${detail.slice(0, 512)}`}`,
+          `llm upstream responded ${response.status}${detail === '' ? '' : `: ${scrubAnyRunText(detail.slice(0, 512))}`}`,
         );
       }
 
@@ -459,14 +463,14 @@ export function createSelfhostLlmGateway(
         // receiving a bare HTTP 500 it cannot decode.
         const detail = error instanceof Error ? error.message : String(error);
         return sseResponse(async function* networkFailure() {
-          yield { error: `upstream request failed: ${detail.slice(0, 512)}` };
+          yield { error: scrubRunText(claims.runId, `upstream request failed: ${detail.slice(0, 512)}`) };
         });
       }
 
       if (!upstream.ok || upstream.body === null) {
         const detail = await upstream.text().catch(() => '');
         return sseResponse(async function* relayError() {
-          yield { error: `upstream ${upstream.status}: ${detail.slice(0, 512)}` };
+          yield { error: scrubRunText(claims.runId, `upstream ${upstream.status}: ${detail.slice(0, 512)}`) };
         });
       }
 
@@ -515,9 +519,29 @@ export function createSelfhostLlmGateway(
       const body = (await request.json().catch(() => null)) as {
         prompt?: unknown;
         size?: unknown;
+        referencePaths?: unknown;
       } | null;
       if (body === null || typeof body.prompt !== 'string' || body.prompt.trim() === '') {
         return new Response('bad request', { status: 400 });
+      }
+      // Issue #33 P1-7: the image tool sends reference image paths, but the OpenAI
+      // `images/generations` protocol this gateway speaks has no reference-image input. Silently
+      // dropping them (the old behaviour) made a "generate from my logo" call invent an image
+      // with no logo and report success. Fail loudly with a clear, scrubbed degradation message
+      // instead, so the skill (and the operator) know the reference was not honoured.
+      const referencePaths = Array.isArray(body.referencePaths)
+        ? body.referencePaths.filter(
+            (value): value is string => typeof value === 'string' && value.trim() !== '',
+          )
+        : [];
+      if (referencePaths.length > 0) {
+        return imageFailure(
+          scrubRunText(
+            claims.runId,
+            '当前图像生成协议（images/generations）不支持参考图（referencePaths），无法按参考图生成；请移除参考图后重试。',
+          ),
+          501,
+        );
       }
       // Forwarded only when the caller named one: an explicit `size` the provider does not
       // support is a hard 400, while omitting it lets the provider use its own default.
@@ -544,7 +568,12 @@ export function createSelfhostLlmGateway(
 
       if (!upstream.ok) {
         const detail = await upstream.text().catch(() => '');
-        return imageFailure(`image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`);
+        return imageFailure(
+          scrubRunText(
+            claims.runId,
+            `image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`,
+          ),
+        );
       }
 
       const payload = (await upstream.json().catch(() => null)) as {
@@ -571,9 +600,9 @@ export function createSelfhostLlmGateway(
   };
 }
 
-function imageFailure(message: string): Response {
+function imageFailure(message: string, status = 502): Response {
   return new Response(JSON.stringify({ error: { message } }), {
-    status: 502,
+    status,
     headers: { 'content-type': 'application/json' },
   });
 }

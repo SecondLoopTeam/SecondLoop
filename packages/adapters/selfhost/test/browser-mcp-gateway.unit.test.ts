@@ -1642,7 +1642,7 @@ describe('browser MCP gateway Issue #30 L1/L2 progressive disclosure', () => {
     expect(text).toContain("mode:'timeout'");
   });
 
-  it('publishes annotations on all 18 tools and the cards enum on browser_extract', async () => {
+  it('publishes annotations on all 19 tools and the cards enum on browser_extract', async () => {
     const response = await gateway.handleHttpRequest(
       new Request('http://gateway.local/mcp', {
         method: 'POST',
@@ -1661,7 +1661,7 @@ describe('browser MCP gateway Issue #30 L1/L2 progressive disclosure', () => {
       };
     };
     const tools = body.result?.tools ?? [];
-    expect(tools).toHaveLength(18);
+    expect(tools).toHaveLength(19);
     for (const tool of tools) {
       expect(tool.annotations, `${tool.name} annotations`).toBeTruthy();
       expect(typeof tool.annotations?.['readOnlyHint']).toBe('boolean');
