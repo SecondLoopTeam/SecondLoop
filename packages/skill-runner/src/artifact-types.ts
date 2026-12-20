@@ -9,10 +9,11 @@ import type { ArtifactType } from '@secondloop/core';
  * `output-manifest` still validated against a hand-kept whitelist a type shorter than
  * `ArtifactType`.
  *
- * It is a *local* declaration on purpose: the harness is bundled into the sandbox image with
- * `--packages=external`, so a runtime `import { ... } from '@secondloop/core'` here would be
- * left external and fail to resolve inside the image (only the pi-* packages are installed
- * there). Binding to the type keeps a single source of truth with no runtime dependency.
+ * It is a *local* declaration on purpose: the sandbox image keeps only the pi-* packages
+ * installed, so the harness bundle must never leave a bare `@secondloop/core` import
+ * external. The bundle build now inlines core and marks only the pi-* packages external
+ * (see apps/sandbox-image/package.json), so a runtime value import would *work*, but this
+ * exhaustive mirror stays as the compile-time drift guard and keeps the hot path small.
  *
  * The values are the canonical extension (with leading dot) for each media kind.
  */
