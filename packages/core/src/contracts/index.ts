@@ -29,6 +29,7 @@ export type {
   PortSpec,
   ReservationReleaseReason,
   RerunScope,
+  RunItemState,
   SandboxResultStatus,
   SecretRef,
   SharedAssetMeta,
@@ -38,6 +39,8 @@ export type {
   SourceAttachment,
   SourceInput,
   StepNode,
+  TrialScope,
+  TrialScopeMode,
   UsageReport,
 } from './graph.js';
 

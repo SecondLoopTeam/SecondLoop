@@ -5,7 +5,9 @@ import {
   activeJobs,
   approvals,
   artifacts as artifactsTable,
+  frozenLists,
   nodeExecutions,
+  runItems,
   runs,
   sandboxResults,
 } from '@secondloop/db/schema';
@@ -25,8 +27,14 @@ import type {
   ApprovalPayload,
   ArtifactEnvelope,
   CanvasStreamEvent,
+  FreezeListResponse,
   MediaKind,
   GraphIR,
+  NodeItemsResponse,
+  RunItemState,
+  RunNodeItemView,
+  SampleTrialResponse,
+  TrialScope,
   GraphMutation,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
@@ -679,6 +687,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
 
     const body = (await c.req.json().catch(() => ({}))) as StartRunRequest;
+    const trialValidation = validateTrialScope(body.trialScope);
+    if (!trialValidation.ok) return c.json({ error: trialValidation.error }, 400);
+    const trialScope = trialValidation.value;
+    const frozenListsBody = validateFrozenListRefs(body.frozenLists);
+    if (!frozenListsBody.ok) return c.json({ error: frozenListsBody.error }, 400);
 
     const draft = await loadDraft(deps, body.graphId);
 
@@ -752,6 +765,8 @@ export function createApiRoutes(deps: Dependencies): Hono {
       graphSnapshot,
       blackboardSnapshot: draft.blackboard,
       ...(startNodeIds === undefined ? {} : { startNodeIds }),
+      ...(trialScope === undefined ? {} : { trialScope }),
+      ...(frozenListsBody.value === undefined ? {} : { frozenLists: frozenListsBody.value }),
     });
 
     const response: StartRunResponse = { runId, status: 'queued' };
@@ -1103,6 +1118,277 @@ export function createApiRoutes(deps: Dependencies): Hono {
   });
 
   /**
+   * Freeze one node's produced intermediate list as immutable test data (Issue #52 stage B).
+   *
+   * The row copies the list artifact (items + envelope) so a later downstream trial or a
+   * single-step sample trial can skip the producer and reuse the exact bytes.
+   */
+  api.post('/runs/:runId/freeze-list', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as { nodeId?: unknown };
+    if (typeof body.nodeId !== 'string' || body.nodeId === '') {
+      return c.json({ error: 'nodeId required' }, 400);
+    }
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+
+    const graph = runRow.graphSnapshot as GraphIR;
+    const addressed = graph.nodes.find((node) => node.id === body.nodeId);
+    if (addressed === undefined) return c.json({ error: 'unknown node' }, 404);
+    let artifactNodeId = addressed.id;
+    if (!isArtifactNode(addressed)) {
+      const produced = graph.edges.find(
+        (edge) =>
+          edge.source === addressed.id &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      );
+      if (produced === undefined) {
+        return c.json({ error: 'step produces no artifact to freeze' }, 400);
+      }
+      artifactNodeId = produced.target;
+    }
+
+    const rows = await deps.db
+      .select()
+      .from(artifactsTable)
+      .where(
+        and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, artifactNodeId)),
+      );
+    const envelopes = rows.map(toEnvelope);
+    const aggregate = pickArtifactRow(envelopes.filter((entry) => !entry.itemKey));
+    const artifact = aggregate ?? pickArtifactRow(envelopes);
+    if (artifact === undefined) return c.json({ error: 'no artifact to freeze' }, 404);
+
+    const frozenListId = randomUUID();
+    const count = artifact.items?.length ?? 0;
+    await deps.db.insert(frozenLists).values({
+      id: frozenListId,
+      workspaceId: deps.config.workspaceId,
+      sourceRunId: runId,
+      sourceNodeId: artifactNodeId,
+      artifact,
+      itemCount: count,
+    });
+    return c.json(
+      { frozenListId, nodeId: artifactNodeId, count } satisfies FreezeListResponse,
+      201,
+    );
+  });
+
+  /**
+   * Single-step sample trial for one item (Issue #52 stage B).
+   *
+   * Starts a `baseRunId` child run seeded at the addressed step with a single itemKey and an
+   * optional step patch, so an operator can compare a before/after edit on one sample without
+   * paying for the whole list. Upstream artifacts come from the base run; a frozen upstream
+   * list is preferred when one exists.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/sample-trial', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      itemKey?: unknown;
+      patch?: unknown;
+    };
+    if (typeof body.itemKey !== 'string' || body.itemKey === '') {
+      return c.json({ error: 'itemKey required' }, 400);
+    }
+    if (
+      body.patch !== undefined &&
+      (typeof body.patch !== 'object' || body.patch === null || Array.isArray(body.patch))
+    ) {
+      return c.json({ error: 'patch must be an object' }, 400);
+    }
+
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const addressed = graph.nodes.find((node) => node.id === nodeId);
+    if (addressed === undefined) return c.json({ error: 'unknown node' }, 404);
+    let stepId = addressed.id;
+    if (isArtifactNode(addressed)) {
+      const producer = graph.edges.find(
+        (edge) =>
+          edge.target === addressed.id &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+      if (producer === undefined) return c.json({ error: 'artifact has no producer step' }, 400);
+      stepId = producer;
+    }
+    const patchedGraph =
+      body.patch === undefined
+        ? graph
+        : applyStepPatch(graph, stepId, body.patch as Record<string, unknown>);
+
+    const elementEdge = graph.edges.find(
+      (edge) =>
+        edge.target === stepId &&
+        edge.direction === 'artifact_to_step' &&
+        edge.fanout === 'element',
+    );
+    let frozenRefs: Record<string, string> | undefined;
+    if (elementEdge !== undefined) {
+      const frozenRows = await deps.db
+        .select()
+        .from(frozenLists)
+        .where(
+          and(
+            eq(frozenLists.workspaceId, deps.config.workspaceId),
+            eq(frozenLists.sourceNodeId, elementEdge.source),
+          ),
+        )
+        .limit(1);
+      if (frozenRows[0] !== undefined) {
+        frozenRefs = { [elementEdge.source]: frozenRows[0].id };
+      }
+    }
+
+    const newRunId = randomUUID();
+    await deps.durableRunner.runner.triggerRun({
+      runId: newRunId,
+      graphSnapshot: patchedGraph,
+      blackboardSnapshot: runRow.blackboardSnapshot as WorkbenchState['blackboard'],
+      startNodeIds: [stepId],
+      scope: 'single',
+      baseRunId: runId,
+      trialScope: { mode: 'specific', itemKeys: [body.itemKey] },
+      itemSeedKeys: [body.itemKey],
+      ...(frozenRefs === undefined ? {} : { frozenLists: frozenRefs }),
+    });
+    return c.json({ runId: newRunId } satisfies SampleTrialResponse, 201);
+  });
+
+  /**
+   * Per-item state for one node's progress matrix / review console (Issue #52 stage B).
+   *
+   * Reads `run_items` (latest attempt per itemKey) joined with the node's item artifacts and
+   * event usage so the client gets state, attempt, duration, tokens, variant hash, error and
+   * a preview pointer in one call. Approval actions themselves live in B3's routes.
+   */
+  api.get('/runs/:runId/nodes/:nodeId/items', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const addressed = graph.nodes.find((node) => node.id === nodeId);
+    if (addressed === undefined) return c.json({ error: 'unknown node' }, 404);
+    let stepId = addressed.id;
+    if (isArtifactNode(addressed)) {
+      const producer = graph.edges.find(
+        (edge) =>
+          edge.target === addressed.id &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+      if (producer !== undefined) stepId = producer;
+    }
+    const outputArtifactId = isArtifactNode(addressed)
+      ? addressed.id
+      : graph.edges.find(
+          (edge) =>
+            edge.source === stepId &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        )?.target;
+    const outputNode = graph.nodes.find((node) => node.id === outputArtifactId);
+    const autoRelease =
+      !(outputNode !== undefined && isArtifactNode(outputNode) && outputNode.requiresApproval === true) ||
+      (graph.nodes.find((node) => node.id === stepId) as { config?: Record<string, unknown> } | undefined)
+        ?.config?.['autoRelease'] === true;
+
+    const rows = await deps.db
+      .select()
+      .from(runItems)
+      .where(and(eq(runItems.runId, runId), eq(runItems.nodeId, stepId)));
+    const latest = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      const previous = latest.get(row.itemKey);
+      if (previous === undefined || row.attempt >= previous.attempt) latest.set(row.itemKey, row);
+    }
+
+    const artifactRows =
+      outputArtifactId === undefined
+        ? []
+        : await deps.db
+            .select()
+            .from(artifactsTable)
+            .where(
+              and(
+                eq(artifactsTable.runId, runId),
+                eq(artifactsTable.nodeId, outputArtifactId),
+              ),
+            );
+    const artifactsByItem = new Map<string, ArtifactEnvelope>();
+    for (const row of artifactRows) {
+      if (row.itemKey !== '') artifactsByItem.set(row.itemKey, toEnvelope(row));
+    }
+    const events = await deps.eventBus.replayAfterSeq(runId, 0);
+
+    const items: RunNodeItemView[] = await Promise.all(
+      [...latest.values()]
+        .filter((row) => row.itemKey !== '')
+        .sort((left, right) => left.itemKey.localeCompare(right.itemKey))
+        .map(async (row) => {
+          const artifact = artifactsByItem.get(row.itemKey);
+          const itemEvents = events.filter(
+            (event) => event.itemKey === row.itemKey || event.payload?.['itemKey'] === row.itemKey,
+          );
+          const usage = usageFromEvents(
+            itemEvents,
+            stepId,
+            outputArtifactId === undefined ? [] : [outputArtifactId],
+          );
+          const preview = artifact === undefined ? undefined : await itemPreviewOf(deps, artifact);
+          const title =
+            artifact?.items?.[0]?.title ?? (artifact?.summary === '' ? undefined : artifact?.summary);
+          return {
+            itemKey: row.itemKey,
+            elementId: row.itemKey,
+            ...(title === undefined ? {} : { title }),
+            state: row.state as RunItemState,
+            attempt: row.attempt,
+            ...(usage?.durationMs === undefined ? {} : { durationMs: usage.durationMs }),
+            ...(usage === undefined
+              ? {}
+              : { tokens: usage.promptTokens + usage.completionTokens }),
+            ...(row.variantHash === null ? {} : { variantHash: row.variantHash }),
+            ...(row.error === null ? {} : { error: row.error }),
+            ...(preview === undefined ? {} : { preview }),
+          };
+        }),
+    );
+
+    return c.json({ nodeId: stepId, autoRelease, items } satisfies NodeItemsResponse);
+  });
+
+  /**
    * Skip a failed step and continue its downstream from an operator-supplied artifact.
    *
    * The step that would produce `targetArtifactNodeId` deliberately does not run: the
@@ -1409,6 +1695,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         runId,
         nodeId: live.nodeId,
         attempt: live.attempt,
+        ...(live.itemKey === '' ? {} : { itemKey: live.itemKey }),
         reason: 'run_aborted',
         error: 'run aborted',
         releaseReason: 'run_aborted',
@@ -1467,6 +1754,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
+    const abortBody = (await c.req.json().catch(() => ({}))) as { itemKey?: unknown };
+    const rawItemKey =
+      typeof abortBody.itemKey === 'string' && abortBody.itemKey !== ''
+        ? abortBody.itemKey
+        : c.req.query('itemKey');
+    const itemKey =
+      rawItemKey !== undefined && rawItemKey !== '' ? rawItemKey : undefined;
 
     // A missing run is a 404, not a 409: "there is no such run" and "this node is not
     // running" are different answers, and only the second one is worth retrying.
@@ -1489,8 +1783,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .select()
       .from(activeJobs)
       .where(eq(activeJobs.runId, runId));
-    const active = activeRows.find((row) => row.nodeId === nodeId);
-    const nodeEvents = priorEvents.filter((event) => event.nodeId === nodeId);
+    const active = activeRows.find(
+      (row) =>
+        row.nodeId === nodeId && (itemKey === undefined || row.itemKey === itemKey),
+    );
+    const nodeEvents = priorEvents.filter(
+      (event) =>
+        event.nodeId === nodeId &&
+        (itemKey === undefined ||
+          event.itemKey === itemKey ||
+          event.payload?.['itemKey'] === itemKey),
+    );
     // The active row knows the live attempt even when the event log lags it.
     const attempt =
       active?.attempt ??
@@ -1499,12 +1802,18 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A step that already reached a terminal state — including `artifact_ready` emitted on
     // the artifact node named by its `step_to_artifact` edge — must never be overwritten
-    // with `node_aborted` (Issue #25 P0 #2).
-    if (nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) {
+    // with `node_aborted` (Issue #25 P0 #2). Per-item abort checks only that item's events.
+    if (
+      itemKey === undefined &&
+      nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)
+    ) {
       return c.json({ ok: true });
     }
 
-    const otherLiveJobs = activeRows.filter((row) => row.nodeId !== nodeId);
+    const otherLiveJobs = activeRows.filter(
+      (row) =>
+        !(row.nodeId === nodeId && (itemKey === undefined || row.itemKey === itemKey)),
+    );
     const inFlight = inFlightNodesFromEvents(priorEvents, graph);
     const otherInFlight = [...inFlight].filter(
       (candidate) =>
@@ -1517,8 +1826,8 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // `runs.status` to `aborted` or sending the run-level cancel event would orphan their
     // containers and lock the run terminal so they could never be stopped afterwards
     // (Issue #25 P0 #2). Only when this was the last live node does it collapse into a
-    // run-level stop.
-    if (!hasOtherLiveNodes) {
+    // run-level stop. A single-item abort never stops the whole run.
+    if (itemKey === undefined && !hasOtherLiveNodes) {
       const claimed = await claimRunAborted(deps, runId);
       if (!claimed) return c.json({ ok: true });
     }
@@ -1529,6 +1838,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       runId,
       nodeId,
       attempt,
+      ...(itemKey === undefined ? {} : { itemKey }),
       reason: 'operator_aborted',
       error: 'operator aborted',
       releaseReason: 'node_aborted',
@@ -1538,7 +1848,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       ...(startedAtMs === undefined ? {} : { startedAtMs }),
     });
 
-    if (!hasOtherLiveNodes) {
+    if (itemKey === undefined && !hasOtherLiveNodes) {
       // Interrupt the orchestration itself. Without this `cancelOn` never fires and
       // `awaitSandboxResult` spins to the node's whole budget before reporting `timed_out`.
       await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
@@ -1866,6 +2176,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       runId: string;
       nodeId: string;
       attempt: number;
+      itemKey?: string;
       idempotencyKey: string;
       status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
       logs?: string;
@@ -1884,7 +2195,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // The secret is derived here, from the same inputs the dispatcher derived it from,
     // rather than read out of the body: the dispatcher signs with it but never ships it,
     // and trusting a body-supplied secret would let any caller sign its own request.
-    const callbackSecret = `${deps.config.signingSecret}:${body.runId}:${body.nodeId}:${String(body.attempt)}`;
+    const callbackSecret =
+      body.itemKey === undefined || body.itemKey === ''
+        ? `${deps.config.signingSecret}:${body.runId}:${body.nodeId}:${String(body.attempt)}`
+        : `${deps.config.signingSecret}:${body.runId}:${body.nodeId}:${body.itemKey}:${String(body.attempt)}`;
     const expected = `sha256=${hmacSha256Hex(callbackSecret, raw)}`;
     // Constant-time compare: a byte-by-byte early return would leak the expected digest
     // to a caller that can time the endpoint.
@@ -1912,6 +2226,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
       runId: body.runId,
       nodeId: body.nodeId,
       attempt: body.attempt,
+      ...(body.itemKey === undefined || body.itemKey === ''
+        ? {}
+        : { itemKey: body.itemKey }),
       idempotencyKey: body.idempotencyKey,
       status: body.status,
       artifacts: (reported ?? []) as ArtifactEnvelope[],
@@ -2725,6 +3042,8 @@ export interface FinalizeAbortParams {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item abort identity (Issue #52 stage B); absent for a whole-step abort. */
+  itemKey?: string;
   reason: string;
   error: string;
   releaseReason: string;
@@ -2757,7 +3076,7 @@ export async function finalizeAbortedNode(
   // Coalesce concurrent close-outs for the same step: with parallel steps a single-node
   // abort does not take the run-level CAS, so two clicks would otherwise both stop the
   // container and publish a duplicate `node_aborted`.
-  const key = `${params.runId}\u0000${params.nodeId}\u0000${String(params.attempt)}`;
+  const key = `${params.runId}\u0000${params.nodeId}\u0000${params.itemKey ?? ''}\u0000${String(params.attempt)}`;
   let inFlight = abortFinalizations.get(deps);
   if (inFlight === undefined) {
     inFlight = new Map();
@@ -2780,7 +3099,12 @@ async function finalizeAbortedNodeOnce(
   const { runId, nodeId, attempt, priorEvents, producedIds } = params;
   const now = params.now ?? Date.now();
   const nodeEvents = priorEvents.filter(
-    (event) => event.nodeId === nodeId && event.attempt === attempt,
+    (event) =>
+      event.nodeId === nodeId &&
+      event.attempt === attempt &&
+      (params.itemKey === undefined ||
+        event.itemKey === params.itemKey ||
+        event.payload?.['itemKey'] === params.itemKey),
   );
   const startedTs =
     nodeEvents.filter((event) => event.kind === 'node_started').at(-1)?.ts ??
@@ -2824,7 +3148,11 @@ async function finalizeAbortedNodeOnce(
       runId,
       nodeId,
       attempt,
-      idempotencyKey: `sandbox-result:abort:${runId}:${nodeId}:${attempt}`,
+      ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
+      idempotencyKey:
+        params.itemKey === undefined
+          ? `sandbox-result:abort:${runId}:${nodeId}:${attempt}`
+          : `sandbox-result:abort:${runId}:${nodeId}:${params.itemKey}:${attempt}`,
       status: 'aborted',
       artifacts: [],
       ...(usage === undefined ? {} : { usage }),
@@ -2858,7 +3186,13 @@ async function finalizeAbortedNodeOnce(
   // Only this attempt's events decide whether to publish. A retried step keeps attempt 1's
   // terminal events in the log, and `usageFromEvents` does not filter by attempt: judging the
   // current attempt against them would suppress its abort (and its real usage) entirely.
-  const attemptEvents = latestEvents.filter((event) => event.attempt === attempt);
+  const attemptEvents = latestEvents.filter(
+    (event) =>
+      event.attempt === attempt &&
+      (params.itemKey === undefined ||
+        event.itemKey === params.itemKey ||
+        event.payload?.['itemKey'] === params.itemKey),
+  );
   // `node_aborted` is deliberately not a protected terminal here: during the grace window
   // `awaitSandboxResult` may already have emitted a usage-less `node_aborted`, and refusing
   // to publish over it would leave the run view showing zero.
@@ -2884,10 +3218,12 @@ async function finalizeAbortedNodeOnce(
         runId,
         nodeId,
         attempt,
+        ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
         seq: 0,
         ts: now,
         kind: 'node_aborted',
         payload: {
+          ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
           reason: params.reason,
           ...(recentActions.length === 0 ? {} : { recentActions }),
           ...(usage === undefined ? {} : { usage }),
@@ -2899,7 +3235,7 @@ async function finalizeAbortedNodeOnce(
   }
 
   try {
-    await deps.repository.clearActiveJob?.(runId, nodeId);
+    await deps.repository.clearActiveJob?.(runId, nodeId, params.itemKey);
   } catch {
     // Best effort: a stale marker must not fail the abort response.
   }
@@ -3393,7 +3729,142 @@ function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
     ...(row.previewMeta === null
       ? {}
       : { previewMeta: row.previewMeta as Record<string, unknown> }),
+    ...(row.itemKey === undefined || row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+    ...(row.items === null || row.items === undefined ? {} : { items: row.items }),
+    ...(row.partial ? { partial: true } : {}),
   };
+}
+
+/** Validate the optional `trialScope` body of `POST /runs` (Issue #52 stage B). */
+function validateTrialScope(
+  raw: unknown,
+): { ok: true; value?: TrialScope } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'trialScope must be an object' };
+  }
+  const candidate = raw as { mode?: unknown; n?: unknown; itemKeys?: unknown };
+  if (candidate.mode === 'all') return { ok: true };
+  if (
+    candidate.mode !== 'firstN' &&
+    candidate.mode !== 'sample' &&
+    candidate.mode !== 'specific' &&
+    candidate.mode !== 'single' &&
+    candidate.mode !== 'first_n' &&
+    candidate.mode !== 'selected'
+  ) {
+    return { ok: false, error: 'trialScope.mode must be firstN, sample or specific' };
+  }
+  if (candidate.n !== undefined) {
+    if (
+      typeof candidate.n !== 'number' ||
+      !Number.isInteger(candidate.n) ||
+      candidate.n < 1
+    ) {
+      return { ok: false, error: 'trialScope.n must be a positive integer' };
+    }
+  }
+  if (candidate.itemKeys !== undefined) {
+    if (
+      !Array.isArray(candidate.itemKeys) ||
+      candidate.itemKeys.some((key) => typeof key !== 'string' || key === '')
+    ) {
+      return { ok: false, error: 'trialScope.itemKeys must be a string array' };
+    }
+  }
+  const canonical =
+    candidate.mode === 'first_n' || candidate.mode === 'single'
+      ? 'firstN'
+      : candidate.mode === 'selected'
+        ? 'specific'
+        : candidate.mode;
+  if (
+    canonical === 'specific' &&
+    (!Array.isArray(candidate.itemKeys) || candidate.itemKeys.length === 0)
+  ) {
+    return { ok: false, error: 'trialScope.itemKeys required for specific mode' };
+  }
+  if (
+    (canonical === 'firstN' || canonical === 'sample') &&
+    candidate.n === undefined &&
+    candidate.mode !== 'single'
+  ) {
+    return { ok: false, error: 'trialScope.n required for firstN/sample mode' };
+  }
+  const n = candidate.mode === 'single' ? 1 : (candidate.n as number | undefined);
+  return {
+    ok: true,
+    value: {
+      mode: canonical as TrialScope['mode'],
+      ...(n === undefined ? {} : { n }),
+      ...(candidate.itemKeys === undefined ? {} : { itemKeys: candidate.itemKeys as string[] }),
+    },
+  };
+}
+
+/** Validate optional `frozenLists` refs on `POST /runs` (artifact node id -> frozen list id). */
+function validateFrozenListRefs(
+  raw: unknown,
+): { ok: true; value?: Record<string, string> } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'frozenLists must be an object' };
+  }
+  const out: Record<string, string> = {};
+  for (const [nodeId, frozenId] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof frozenId !== 'string' || frozenId === '') {
+      return { ok: false, error: 'frozenLists values must be frozen list ids' };
+    }
+    out[nodeId] = frozenId;
+  }
+  return { ok: true, value: out };
+}
+
+/** Apply a partial step patch to a copied graph snapshot for a sample trial only. */
+function applyStepPatch(
+  graph: GraphIR,
+  stepId: string,
+  patch: Record<string, unknown>,
+): GraphIR {
+  const nodes = graph.nodes.map((node) => {
+    if (node.id !== stepId || node.nodeType !== 'step') return node;
+    const baseConfig = node.config ?? {};
+    const patchConfig =
+      patch['config'] !== undefined &&
+      typeof patch['config'] === 'object' &&
+      patch['config'] !== null &&
+      !Array.isArray(patch['config'])
+        ? (patch['config'] as Record<string, unknown>)
+        : {};
+    const rest = { ...patch };
+    delete rest['id'];
+    delete rest['nodeType'];
+    delete rest['config'];
+    return {
+      ...node,
+      ...rest,
+      config: { ...baseConfig, ...patchConfig },
+    } as typeof node;
+  });
+  return { ...graph, nodes };
+}
+
+/** Build the small preview pointer for one item row (Issue #52 stage B). */
+async function itemPreviewOf(
+  deps: Dependencies,
+  artifact: ArtifactEnvelope,
+): Promise<RunNodeItemView['preview']> {
+  const kind = artifact.type;
+  if (kind === 'markdown' || kind === 'text' || kind === 'json') {
+    const text = (artifact.previewMeta as Record<string, unknown> | undefined)?.['text'];
+    if (typeof text === 'string') return { kind, text };
+    return { kind };
+  }
+  const url = await deps.storage
+    .getDownloadUrl(artifact.storageUri.slice('sl://local/'.length))
+    .then((signed) => new URL(signed).pathname + new URL(signed).search)
+    .catch(() => undefined);
+  return { kind, ...(url === undefined ? {} : { url }) };
 }
 
 /**

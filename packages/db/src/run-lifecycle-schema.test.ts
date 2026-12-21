@@ -89,6 +89,6 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
-    expect(journal.entries.at(-1)?.tag).toBe('0015_item_dimension');
+    expect(journal.entries.at(-1)?.tag).toBe('0016_item_pipeline_trial_freeze');
   });
 });

@@ -1,19 +1,48 @@
 import type {
   ApprovalPayload,
   ArtifactEnvelope,
+  ArtifactItem,
   ArtifactNode,
   BlackboardSnapshot,
   CanvasStreamEvent,
   CanvasStreamEventKind,
   GraphIR,
+  PartialFailurePolicy,
   RerunScope,
+  RunItemState,
   StepNode,
+  TrialScope,
   UsageReport,
 } from '../contracts/graph.js';
-import type { EventBusPort, RepositoryPort, SandboxPort } from '../ports/index.js';
-import { computeBlackboardContentHash } from './input-hash.js';
+import type {
+  EventBusPort,
+  RecordRunItemParams,
+  RepositoryPort,
+  RunItemRecord,
+  SandboxPort,
+} from '../ports/index.js';
+import {
+  actualVariantHash,
+  computeBlackboardContentHash,
+  computeInputHash,
+  effectiveNodeConfig,
+  stepSourceIdentity,
+} from './input-hash.js';
+import {
+  applyTrialScope,
+  deriveLineageId,
+  elementSourceEdge,
+  itemArtifactKey,
+  itemsOfArtifact,
+  lineageMetaOf,
+  resolveElementSourceArtifact,
+  sliceArtifactToItem,
+  splitVirtualNodeId,
+  virtualNodeId,
+} from './item-dimension.js';
+import { validateLineageOutput } from './lineage.js';
 import { planExecution, type ExecutionPlan, type PlannedStep } from './plan.js';
-import { isArtifactNode } from './topology.js';
+import { entryArtifactIds, isArtifactNode } from './topology.js';
 
 /**
  * The deterministic bipartite-graph interpreter.
@@ -46,6 +75,18 @@ export interface NodeExecutionContext {
   revisionInstructions: readonly string[];
   /** 1-based attempt number; a rejection re-runs the step as the next attempt. */
   attempt: number;
+  /** Element item identity (Issue #52 stage B); absent for a whole-step execution. */
+  itemKey?: string;
+  /** Runtime-derived lineage grouping for an element item. */
+  lineageId?: string;
+  /** Runtime-only virtual node id (`<nodeId>#<itemKey>`). Never on the canvas. */
+  virtualNodeId?: string;
+  /** The source item this per-item execution consumes. */
+  element?: ArtifactItem;
+  /** True when the artifact covers only part of its source list (trial / partial failure). */
+  partial?: boolean;
+  /** Source elementIds injected for a `lineageInherit` main-line step. */
+  sourceElementIds?: string[];
 }
 
 /**
@@ -61,6 +102,9 @@ export interface ApprovalRequest {
   attempt: number;
   planned: PlannedStep;
   artifact: ArtifactEnvelope;
+  /** Per-item checkpoint identity (Issue #52 stage B), when the artifact is one item. */
+  itemKey?: string;
+  lineageId?: string;
 }
 
 /**
@@ -132,6 +176,14 @@ export interface RunGraphParams {
    * transition and must still flow.
    */
   alreadyEmitted?: ReadonlySet<string>;
+  /** Trial slice applied when an element edge fans a list out (Issue #52 stage B). */
+  trialScope?: TrialScope;
+  /** Retry seed: only these item keys execute fresh (the rest come from the base run). */
+  itemSeedKeys?: readonly string[];
+  /** Frozen intermediate lists, keyed by artifact node id (or producer step id). */
+  frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
+  /** Light-step concurrency for item pipelining; defaults to `SECONDLOOP_ITEM_CONCURRENCY`. */
+  itemConcurrency?: number;
 }
 
 export interface RunGraphResult {
@@ -146,14 +198,23 @@ export interface RunGraphResult {
   skipped: ExecutionPlan['skipped'];
   usage: UsageReport;
   errors: Array<{ nodeId: string; error: string }>;
-  /** Highest attempt number used per artifact node, so a resume continues from there. */
+  /** Highest attempt number used per artifact node (and per item), so a resume continues. */
   attemptsByNode: Map<string, number>;
+  /** Persisted item-dimension rows observed during the run (Issue #52 stage B). */
+  runItems?: RunItemRecord[];
+  /** Per-item artifact envelopes, keyed by `<artifactNodeId>#<itemKey>`. */
+  itemArtifacts?: Map<string, ArtifactEnvelope>;
 }
 
 export interface GraphInterpreterDeps {
   sandbox: SandboxPort;
   eventBus: EventBusPort;
   repository: RepositoryPort;
+  /**
+   * Persist an interpreter-synthesised artifact (the fan-in aggregate list of an element
+   * step). Optional so in-memory tests that only inspect the returned maps keep working.
+   */
+  recordArtifact?: (artifact: ArtifactEnvelope) => Promise<void>;
 }
 
 /**
@@ -171,9 +232,12 @@ export function onceOnlyEventKey(
   nodeId: string,
   attempt: number,
   kind: CanvasStreamEventKind,
+  itemKey?: string,
 ): string | undefined {
   if (kind === 'node_queued' || kind === 'node_started') {
-    return `${nodeId}:${attempt}:${kind}`;
+    return itemKey === undefined || itemKey === ''
+      ? `${nodeId}:${attempt}:${kind}`
+      : `${nodeId}#${itemKey}:${attempt}:${kind}`;
   }
   return undefined;
 }
@@ -193,6 +257,18 @@ export class GraphInterpreter {
    * against a missing input and produce a plausible-looking artifact built on nothing.
    */
   async run(params: RunGraphParams): Promise<RunGraphResult> {
+    const { graph } = params;
+    const itemAware =
+      graph.edges.some((edge) => edge.fanout === 'element') ||
+      graph.edges.some((edge) => edge.lineageInherit === true) ||
+      params.trialScope !== undefined ||
+      (params.itemSeedKeys?.length ?? 0) > 0 ||
+      (params.frozenLists?.size ?? 0) > 0;
+    if (!itemAware) return this.runWaveBased(params);
+    return this.runItemPipeline(params);
+  }
+
+  private async runWaveBased(params: RunGraphParams): Promise<RunGraphResult> {
     const { runId, graph, blackboard, executeNode } = params;
 
     // The frozen snapshot is authoritative. If a caller mutated `entries` without
@@ -201,6 +277,9 @@ export class GraphInterpreter {
     const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
 
     const artifactsByNode = new Map<string, ArtifactEnvelope>(params.seedArtifacts ?? []);
+    for (const [key, artifact] of params.frozenLists ?? []) {
+      artifactsByNode.set(key, artifact);
+    }
     const cacheHits: string[] = [];
     const executed: string[] = [];
     const errors: Array<{ nodeId: string; error: string }> = [];
@@ -221,12 +300,13 @@ export class GraphInterpreter {
       attempt: number,
       kind: CanvasStreamEventKind,
       payload: Record<string, unknown>,
+      itemKey?: string,
     ): Promise<void> => {
       // A replay must not re-open a pair the run already published. Skipping before the
       // seq increment keeps the numbering contiguous: the next real event takes the next
       // integer rather than leaving a hole where the suppressed one would have been.
       if (alreadyEmitted !== undefined) {
-        const key = onceOnlyEventKey(nodeId, attempt, kind);
+        const key = onceOnlyEventKey(nodeId, attempt, kind, itemKey);
         if (key !== undefined && alreadyEmitted.has(key)) return;
       }
       seq += 1;
@@ -234,10 +314,11 @@ export class GraphInterpreter {
         runId,
         nodeId,
         attempt,
+        ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
         seq,
         ts: Date.now(),
         kind,
-        payload,
+        payload: itemKey === undefined || itemKey === '' ? payload : { ...payload, itemKey },
       };
       await this.deps.eventBus.publish(runId, event);
     };
@@ -263,6 +344,9 @@ export class GraphInterpreter {
           ? { revisionInstructionsByNode: revisionInstructions }
           : {}),
         ...(loopIterations.size > 0 ? { loopIterationsByNode: loopIterations } : {}),
+        ...(params.trialScope === undefined ? {} : { trialScope: params.trialScope }),
+        ...(params.itemSeedKeys === undefined ? {} : { itemSeedKeys: params.itemSeedKeys }),
+        ...(params.frozenLists === undefined ? {} : { frozenLists: params.frozenLists }),
       });
 
     /** Steps already entered. A rebuild must never re-enter one. */
@@ -494,7 +578,7 @@ export class GraphInterpreter {
         const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
         const decision = await runOne(planned, attempt);
         if (isBranchSelection(decision)) selectedBranchNodeId = decision.selectedBranchNodeId;
-        if (decision !== null && decision.decision === 'reject') {
+        if (decision != null && decision.decision === 'reject') {
           // A rejection means "redo this step with the instruction". The instruction is
           // folded into the input hash so the retry misses the cache, and the step is
           // re-entered as the next attempt.
@@ -541,6 +625,914 @@ export class GraphInterpreter {
       usage,
       errors,
       attemptsByNode,
+    };
+  }
+
+  /**
+   * The item-dimension pipeline scheduler (Issue #52 stage B).
+   *
+   * Unlike the wave walk, this does not barrier a whole layer: every element item is an
+   * independent task, so item #1 can enter step B as soon as it finishes step A while item #2
+   * is still running A. Tasks are driven by a bounded in-process pool (no per-layer
+   * `Promise.all` expansion and no parallel `waitForEvent`), with `run_items` persisted as the
+   * durable per-item state. Whole steps and fan-in aggregates are tasks too, so one scheduler
+   * handles both shapes without changing the pre-stage-B wave walk for plain graphs.
+   */
+  private async runItemPipeline(params: RunGraphParams): Promise<RunGraphResult> {
+    const { runId, graph, blackboard, executeNode } = params;
+    const workspaceId = params.workspaceId;
+    const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
+
+    const artifactsByNode = new Map<string, ArtifactEnvelope>();
+    const itemArtifacts = new Map<string, ArtifactEnvelope>();
+    for (const [key, artifact] of params.seedArtifacts ?? []) {
+      if (key.includes('#')) itemArtifacts.set(key, artifact);
+      else artifactsByNode.set(key, artifact);
+    }
+    for (const [key, artifact] of params.frozenLists ?? []) {
+      const addressed = graph.nodes.find((candidate) => candidate.id === key);
+      if (addressed !== undefined && addressed.nodeType === 'step') {
+        const produced = graph.edges.find(
+          (edge) =>
+            edge.source === key &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        );
+        const target = produced?.target ?? key;
+        artifactsByNode.set(target, { ...artifact, nodeId: target });
+      } else {
+        artifactsByNode.set(key, { ...artifact, nodeId: key });
+      }
+    }
+
+    const cacheHits: string[] = [];
+    const executed: string[] = [];
+    const errors: Array<{ nodeId: string; error: string }> = [];
+    const usage: UsageReport = {
+      promptTokens: 0,
+      completionTokens: 0,
+      sandboxSeconds: 0,
+      modelCalls: 0,
+    };
+    const attemptsByNode = new Map<string, number>(params.nextAttemptByNode ?? []);
+    const revisionInstructions = new Map(params.revisionInstructionsByNode ?? []);
+    const loopIterations = new Map(params.loopIterationsByNode ?? []);
+    const runItems = new Map<string, RunItemRecord>();
+
+    const recordItem = async (entry: RecordRunItemParams): Promise<void> => {
+      runItems.set(`${entry.nodeId}#${entry.itemKey}`, {
+        runId: entry.runId,
+        nodeId: entry.nodeId,
+        itemKey: entry.itemKey,
+        lineageId: entry.lineageId ?? null,
+        attempt: entry.attempt,
+        state: entry.state,
+        variantHash: entry.variantHash ?? null,
+        inputHash: entry.inputHash ?? null,
+        error: entry.error ?? null,
+      });
+      await this.deps.repository.recordRunItem?.(entry);
+    };
+
+    let seq = params.startSeq ?? 0;
+    const alreadyEmitted = params.alreadyEmitted;
+    const emit = async (
+      nodeId: string,
+      attempt: number,
+      kind: CanvasStreamEventKind,
+      payload: Record<string, unknown>,
+      itemKey?: string,
+    ): Promise<void> => {
+      if (alreadyEmitted !== undefined) {
+        const key = onceOnlyEventKey(nodeId, attempt, kind, itemKey);
+        if (key !== undefined && alreadyEmitted.has(key)) return;
+      }
+      seq += 1;
+      const event: CanvasStreamEvent = {
+        runId,
+        nodeId,
+        attempt,
+        ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
+        seq,
+        ts: Date.now(),
+        kind,
+        payload: itemKey === undefined || itemKey === '' ? payload : { ...payload, itemKey },
+      };
+      await this.deps.eventBus.publish(runId, event);
+    };
+
+    let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    const buildPlan = (selection: string | null): ExecutionPlan =>
+      planExecution({
+        graph,
+        blackboardContentHash: contentHash,
+        artifactsByNode,
+        ...(params.startNodeIds ? { startNodeIds: params.startNodeIds } : {}),
+        ...(params.scope === undefined ? {} : { scope: params.scope }),
+        ...(selection === null ? {} : { selectedBranchNodeId: selection }),
+        ...(params.configDefaultsBySkill
+          ? { configDefaultsBySkill: params.configDefaultsBySkill }
+          : {}),
+        ...(revisionInstructions.size > 0
+          ? { revisionInstructionsByNode: revisionInstructions }
+          : {}),
+        ...(loopIterations.size > 0 ? { loopIterationsByNode: loopIterations } : {}),
+        ...(params.trialScope === undefined ? {} : { trialScope: params.trialScope }),
+        ...(params.itemSeedKeys === undefined ? {} : { itemSeedKeys: params.itemSeedKeys }),
+        ...(params.frozenLists === undefined ? {} : { frozenLists: params.frozenLists }),
+      });
+
+    const outputArtifactOf = (step: StepNode): ArtifactNode | undefined => {
+      const edge = graph.edges.find(
+        (candidate) => candidate.source === step.id && candidate.direction === 'step_to_artifact',
+      );
+      if (edge === undefined) return undefined;
+      const node = graph.nodes.find((candidate) => candidate.id === edge.target);
+      return node !== undefined && isArtifactNode(node) ? node : undefined;
+    };
+
+    const producerStepOfArtifactNode = (artifactId: string): string | undefined =>
+      graph.edges.find(
+        (edge) =>
+          edge.target === artifactId &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+
+    const entryIds = new Set(entryArtifactIds(graph));
+    const attempted = new Set<string>();
+    const aggregated = new Set<string>();
+    const failedSteps = new Set<string>();
+    const blockedWhole = new Set<string>();
+    const queuedKeys = new Set<string>();
+    const running = new Map<Promise<void>, { stepId: string; itemKey?: string }>();
+    const concurrency = Math.max(1, Math.min(64, params.itemConcurrency ?? 6));
+    const failedItemStates = new Set<RunItemState>([
+      'failed',
+      'rejected',
+      'aborted',
+      'excluded',
+    ]);
+    const itemFailed = (stepId: string, itemKey: string): boolean => {
+      const record = runItems.get(`${stepId}#${itemKey}`);
+      return record !== undefined && failedItemStates.has(record.state);
+    };
+
+    const lineageEdgeOf = (stepId: string) =>
+      graph.edges.find((edge) => edge.target === stepId && edge.lineageInherit === true);
+
+    const validateLineage = (
+      stepId: string,
+      artifact: ArtifactEnvelope,
+      sourceIds: readonly string[],
+      forceSubset: boolean,
+    ): string | undefined => {
+      const meta = lineageMetaOf(artifact);
+      const mode = forceSubset ? 'subset' : meta.mode;
+      const validation = validateLineageOutput({
+        sourceIds,
+        outputItems: artifact.items ?? [],
+        mode,
+        ...(meta.filteredCount === undefined ? {} : { filteredCount: meta.filteredCount }),
+        ...(meta.totalCount === undefined ? {} : { totalCount: meta.totalCount }),
+      });
+      if (validation.ok) return undefined;
+      return `lineage validation failed for ${stepId}: ${validation.errors
+        .map((error) => error.code)
+        .join(',')}`;
+    };
+
+    const runItemTask = async (planned: PlannedStep, attempt: number): Promise<void> => {
+      const step = planned.node;
+      const itemKey = planned.itemKey ?? '';
+      const taskKey = `${step.id}#${itemKey}`;
+      const outputArtifact = outputArtifactOf(step);
+      if (outputArtifact === undefined) {
+        errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
+        await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' }, itemKey);
+        return;
+      }
+      const variantHash = actualVariantHash(step) ?? null;
+      const lineageId = planned.lineageId ?? null;
+      const cacheKey = itemArtifactKey(outputArtifact.id, itemKey);
+
+      // Pipeline correctness: when this item's upstream is another element step, use that
+      // item's concrete artifact (not the root list slice the planner could see before the
+      // upstream aggregate existed) so the hash/cache key tracks the real upstream bytes.
+      const elementEdge = elementSourceEdge(graph, step.id);
+      if (elementEdge !== undefined) {
+        const upstreamItem = itemArtifacts.get(itemArtifactKey(elementEdge.source, itemKey));
+        if (upstreamItem !== undefined) {
+          const upstreamBySlot = new Map(planned.upstreamBySlot);
+          upstreamBySlot.set(elementEdge.slot, [upstreamItem]);
+          const upstreamArtifacts: ArtifactEnvelope[] = [];
+          for (const slot of [...upstreamBySlot.keys()].sort()) {
+            for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
+          }
+          const inputHash = computeInputHash({
+            upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
+            sourceIdentity: stepSourceIdentity(step),
+            nodeConfig: planned.effectiveConfig,
+            blackboardContentHash: contentHash,
+            humanRevisionInstructions: revisionInstructions.get(step.id) ?? [],
+            loopIteration: planned.loopIteration,
+            ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+            itemKey,
+            actualVariantHash: actualVariantHash(step),
+          });
+          planned = {
+            ...planned,
+            inputHash,
+            upstreamBySlot,
+            upstreamArtifacts,
+            partial:
+              planned.partial === true ||
+              upstreamArtifacts.some((artifact) => artifact.partial === true),
+          };
+        }
+      }
+
+      const cached = await this.deps.repository.findCachedArtifactByInputHash(
+        workspaceId,
+        planned.inputHash,
+      );
+      // Strict node identity check: an item cache hit for another artifact node is cross-talk.
+      if (
+        cached !== null &&
+        cached.nodeId === outputArtifact.id &&
+        (cached.itemKey === undefined || cached.itemKey === '' || cached.itemKey === itemKey)
+      ) {
+        itemArtifacts.set(cacheKey, { ...cached, nodeId: outputArtifact.id, itemKey });
+        attemptsByNode.set(cacheKey, cached.attempt);
+        await recordItem({
+          runId,
+          nodeId: step.id,
+          itemKey,
+          lineageId,
+          attempt: cached.attempt,
+          state: 'succeeded',
+          variantHash,
+          inputHash: planned.inputHash,
+        });
+        cacheHits.push(cacheKey);
+        await emit(
+          outputArtifact.id,
+          cached.attempt,
+          'artifact_ready',
+          { artifactId: cached.artifactId, fromCache: true },
+          itemKey,
+        );
+        return;
+      }
+
+      await recordItem({
+        runId,
+        nodeId: step.id,
+        itemKey,
+        lineageId,
+        attempt,
+        state: 'running',
+        variantHash,
+        inputHash: planned.inputHash,
+      });
+      await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash }, itemKey);
+
+      const outcome = await executeNode({
+        runId,
+        graph,
+        blackboard,
+        planned,
+        outputArtifact,
+        emit: (kind, payload) => emit(step.id, attempt, kind, payload, itemKey),
+        revisionInstructions: revisionInstructions.get(step.id) ?? [],
+        attempt,
+        itemKey,
+        ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+        virtualNodeId: planned.virtualNodeId ?? virtualNodeId(step.id, itemKey),
+        ...(planned.element === undefined ? {} : { element: planned.element }),
+        ...(planned.partial === undefined ? {} : { partial: planned.partial }),
+        ...(planned.sourceElementIds === undefined
+          ? {}
+          : { sourceElementIds: planned.sourceElementIds }),
+      });
+      if (outcome.usage) accumulateUsage(usage, outcome.usage);
+
+      if (outcome.status === 'succeeded') {
+        const envelope: ArtifactEnvelope = {
+          ...outcome.artifact,
+          nodeId: outputArtifact.id,
+          attempt,
+          inputHash: planned.inputHash,
+          itemKey,
+          ...(planned.partial ? { partial: true } : {}),
+        };
+        itemArtifacts.set(cacheKey, envelope);
+        attemptsByNode.set(cacheKey, attempt);
+        executed.push(taskKey);
+        await emit(
+          outputArtifact.id,
+          attempt,
+          'artifact_ready',
+          {
+            artifactId: envelope.artifactId,
+            fromCache: false,
+            ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+          },
+          itemKey,
+        );
+        if (outputArtifact.requiresApproval === true) {
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt,
+            state: 'awaiting_approval',
+            variantHash,
+            inputHash: planned.inputHash,
+          });
+          await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {}, itemKey);
+          const decision = await params.requestApproval?.({
+            runId,
+            nodeId: outputArtifact.id,
+            attempt,
+            planned,
+            artifact: envelope,
+            itemKey,
+            ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+          });
+          if (decision && decision.decision === 'reject') {
+            itemArtifacts.delete(cacheKey);
+            await recordItem({
+              runId,
+              nodeId: step.id,
+              itemKey,
+              lineageId,
+              attempt,
+              state: 'rejected',
+              variantHash,
+              inputHash: planned.inputHash,
+              error: `rejected by ${decision.actorId}`,
+            });
+            await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' }, itemKey);
+            return;
+          }
+          if (decision?.artifact !== undefined) {
+            itemArtifacts.set(cacheKey, {
+              ...decision.artifact,
+              nodeId: outputArtifact.id,
+              attempt,
+              inputHash: planned.inputHash,
+              itemKey,
+            });
+          }
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt,
+            state: decision === null ? 'succeeded' : 'approved',
+            variantHash,
+            inputHash: planned.inputHash,
+          });
+          return;
+        }
+        await recordItem({
+          runId,
+          nodeId: step.id,
+          itemKey,
+          lineageId,
+          attempt,
+          state: 'succeeded',
+          variantHash,
+          inputHash: planned.inputHash,
+        });
+        return;
+      }
+
+      await recordItem({
+        runId,
+        nodeId: step.id,
+        itemKey,
+        lineageId,
+        attempt,
+        state: outcome.status === 'aborted' ? 'aborted' : 'failed',
+        variantHash,
+        inputHash: planned.inputHash,
+        error: outcome.error,
+      });
+      await emit(
+        step.id,
+        attempt,
+        outcome.status === 'aborted' ? 'node_aborted' : 'node_failed',
+        {
+          error: outcome.error,
+          ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+        },
+        itemKey,
+      );
+    };
+
+    const runWholeTask = async (planned: PlannedStep, attempt: number): Promise<void> => {
+      const step = planned.node;
+      const outputArtifact = outputArtifactOf(step);
+      if (outputArtifact === undefined) {
+        errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
+        await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' });
+        return;
+      }
+      // Human relay (same rule as the wave walk): a relay row written by this run skips the
+      // step and lets downstream consume the substitute.
+      const seeded = artifactsByNode.get(outputArtifact.id);
+      if (seeded?.origin === 'human_relay' && seeded.runId === runId) {
+        await emit(outputArtifact.id, seeded.attempt, 'artifact_ready', {
+          artifactId: seeded.artifactId,
+          fromCache: false,
+        });
+        await emit(step.id, attempt, 'node_skipped', { reason: 'relayed' });
+        return;
+      }
+
+      const cached = await this.deps.repository.findCachedArtifactByInputHash(
+        workspaceId,
+        planned.inputHash,
+      );
+      if (cached !== null && cached.nodeId === outputArtifact.id) {
+        const existing = artifactsByNode.get(outputArtifact.id);
+        if (existing?.origin === 'manual') {
+          cacheHits.push(outputArtifact.id);
+          await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
+            artifactId: existing.artifactId,
+            fromCache: true,
+          });
+          return;
+        }
+        artifactsByNode.set(outputArtifact.id, cached);
+        cacheHits.push(outputArtifact.id);
+        await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
+          artifactId: cached.artifactId,
+          fromCache: true,
+        });
+        return;
+      }
+
+      await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash });
+      const outcome = await executeNode({
+        runId,
+        graph,
+        blackboard,
+        planned,
+        outputArtifact,
+        emit: (kind, payload) => emit(step.id, attempt, kind, payload),
+        revisionInstructions: revisionInstructions.get(step.id) ?? [],
+        attempt,
+        ...(planned.partial === undefined ? {} : { partial: planned.partial }),
+        ...(planned.sourceElementIds === undefined
+          ? {}
+          : { sourceElementIds: planned.sourceElementIds }),
+      });
+      if (outcome.usage) accumulateUsage(usage, outcome.usage);
+
+      if (outcome.status === 'succeeded') {
+        const lineageEdge = lineageEdgeOf(step.id);
+        if (lineageEdge !== undefined) {
+          const sourceArtifact = artifactsByNode.get(lineageEdge.source);
+          const sourceIds = itemsOfArtifact(sourceArtifact).map((item) => item.elementId);
+          const problem = validateLineage(
+            step.id,
+            outcome.artifact,
+            sourceIds,
+            params.trialScope !== undefined || (params.itemSeedKeys?.length ?? 0) > 0,
+          );
+          if (problem !== undefined) {
+            errors.push({ nodeId: step.id, error: problem });
+            failedSteps.add(step.id);
+            await emit(step.id, attempt, 'node_failed', { error: problem });
+            return;
+          }
+        }
+        const envelope: ArtifactEnvelope = {
+          ...outcome.artifact,
+          nodeId: outputArtifact.id,
+          attempt,
+          ...(planned.partial ? { partial: true } : {}),
+        };
+        artifactsByNode.set(outputArtifact.id, envelope);
+        attemptsByNode.set(outputArtifact.id, attempt);
+        executed.push(step.id);
+        await emit(outputArtifact.id, attempt, 'artifact_ready', {
+          artifactId: envelope.artifactId,
+          fromCache: false,
+          ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+        });
+        if (outputArtifact.requiresApproval === true) {
+          await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
+          const decision = await params.requestApproval?.({
+            runId,
+            nodeId: outputArtifact.id,
+            attempt,
+            planned,
+            artifact: envelope,
+          });
+          if (decision && decision.decision === 'reject') {
+            errors.push({
+              nodeId: outputArtifact.id,
+              error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
+            });
+            await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
+            return;
+          }
+          if (decision?.artifact !== undefined) {
+            artifactsByNode.set(outputArtifact.id, {
+              ...decision.artifact,
+              nodeId: outputArtifact.id,
+              attempt,
+            });
+          }
+          if (decision != null && decision.decision === 'branch_select' && decision.selectedBranchNodeId !== undefined) {
+            selectedBranchNodeId = decision.selectedBranchNodeId;
+          }
+          if (decision != null && decision.decision === 'reject') {
+            if (decision.revisionInstruction !== undefined) {
+              revisionInstructions.set(step.id, [
+                ...(revisionInstructions.get(step.id) ?? []),
+                decision.revisionInstruction,
+              ]);
+            }
+            attempted.delete(step.id);
+          }
+        }
+        return;
+      }
+
+      errors.push({ nodeId: step.id, error: outcome.error });
+      failedSteps.add(step.id);
+      await emit(
+        step.id,
+        attempt,
+        outcome.status === 'aborted' ? 'node_aborted' : 'node_failed',
+        {
+          error: outcome.error,
+          ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
+        },
+      );
+    };
+
+    const aggregateElementStep = async (
+      step: StepNode,
+      plannedItems: readonly PlannedStep[],
+    ): Promise<boolean> => {
+      const outputArtifact = outputArtifactOf(step);
+      if (outputArtifact === undefined) return false;
+      const elementEdge = elementSourceEdge(graph, step.id);
+      if (elementEdge === undefined) return false;
+      const sourceArtifact = artifactsByNode.get(elementEdge.source);
+      const resolved = resolveElementSourceArtifact(
+        graph,
+        elementEdge.source,
+        artifactsByNode,
+      );
+      const sourceItems = itemsOfArtifact(resolved?.artifact ?? sourceArtifact);
+      const trialScoped =
+        params.trialScope === undefined
+          ? { items: sourceItems, truncated: false }
+          : applyTrialScope(sourceItems, params.trialScope);
+      const expectedItems = trialScoped.items;
+      const trialTruncated = trialScoped.truncated;
+
+      const failedKeys: string[] = [];
+      for (const item of expectedItems) {
+        const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
+        if (stateRecord !== undefined && failedItemStates.has(stateRecord.state)) {
+          failedKeys.push(item.elementId);
+        }
+      }
+      const policy: PartialFailurePolicy | undefined = step.partialFailurePolicy;
+      if (failedKeys.length > 0) {
+        if (policy === undefined || policy === 'pause_for_retry') {
+          const error =
+            policy === 'pause_for_retry'
+              ? `partial_failure_pause_for_retry: ${failedKeys.join(',')}`
+              : `element items failed: ${failedKeys.join(',')}`;
+          errors.push({ nodeId: step.id, error });
+          await emit(step.id, 1, 'node_failed', { error });
+          return false;
+        }
+      }
+
+      const outputItems: ArtifactItem[] = [];
+      let partialFailure = failedKeys.length > 0;
+      for (const item of expectedItems) {
+        const key = itemArtifactKey(outputArtifact.id, item.elementId);
+        const artifact = itemArtifacts.get(key);
+        const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
+        const failed =
+          (stateRecord !== undefined && failedItemStates.has(stateRecord.state)) ||
+          artifact === undefined;
+        if (!failed && artifact !== undefined) {
+          if (artifact.items !== undefined && artifact.items.length > 0) {
+            outputItems.push(...artifact.items);
+          } else {
+            const inline = (artifact.previewMeta as Record<string, unknown> | undefined)?.[
+              'inline'
+            ];
+            outputItems.push({
+              elementId: item.elementId,
+              ...(artifact.summary === '' ? {} : { title: artifact.summary }),
+              payloadRef: artifact.storageUri,
+              ...(inline === undefined ? {} : { inline }),
+            });
+          }
+          continue;
+        }
+        if (policy === 'keep_null') {
+          outputItems.push({ elementId: item.elementId, inline: null });
+        } else if (policy === 'skip_failed') {
+          // dropped from the output list
+        } else {
+          // default fail-closed / pause handled above when failedKeys non-empty; a missing
+          // artifact with no recorded failure is also a failure.
+          if (failedKeys.length === 0) {
+            const error = `element item ${item.elementId} produced no artifact`;
+            errors.push({ nodeId: step.id, error });
+            await emit(step.id, 1, 'node_failed', { error });
+            return false;
+          }
+        }
+      }
+
+      const lineageEdge = lineageEdgeOf(step.id);
+      if (lineageEdge !== undefined) {
+        const sourceIds = sourceItems.map((item) => item.elementId);
+        const lastArtifact = [...itemArtifacts.entries()]
+          .filter(([key]) => key.startsWith(`${outputArtifact.id}#`))
+          .map(([, artifact]) => artifact)
+          .at(-1);
+        const meta = lineageMetaOf(lastArtifact);
+        const validation = validateLineageOutput({
+          sourceIds,
+          outputItems,
+          mode: trialTruncated || partialFailure ? 'subset' : meta.mode,
+          ...(meta.filteredCount === undefined ? {} : { filteredCount: meta.filteredCount }),
+          ...(meta.totalCount === undefined ? {} : { totalCount: meta.totalCount }),
+        });
+        if (!validation.ok) {
+          const error = `lineage validation failed for ${step.id}: ${validation.errors
+            .map((entry) => entry.code)
+            .join(',')}`;
+          errors.push({ nodeId: step.id, error });
+          await emit(step.id, 1, 'node_failed', { error });
+          return false;
+        }
+      }
+
+      const itemHashes = expectedItems
+        .map(
+          (item) =>
+            itemArtifacts.get(itemArtifactKey(outputArtifact.id, item.elementId))?.inputHash ??
+            '',
+        )
+        .filter((hash) => hash !== '');
+      const skillId = step.skillRef?.variant?.baseSkillId ?? step.skillRef?.skillId;
+      const defaults =
+        (skillId === undefined ? undefined : params.configDefaultsBySkill?.get(skillId)) ?? {};
+      const effectiveConfig = effectiveNodeConfig(step, defaults);
+      const aggregateHash = computeInputHash({
+        upstreamArtifactHashes: itemHashes,
+        sourceIdentity: stepSourceIdentity(step),
+        nodeConfig: effectiveConfig,
+        blackboardContentHash: contentHash,
+        humanRevisionInstructions: revisionInstructions.get(step.id) ?? [],
+        loopIteration: loopIterations.get(step.id) ?? 0,
+        lineageId: deriveLineageId(graph, elementEdge.source),
+        ...(trialTruncated ? { trialNamespace: 'trial' } : {}),
+        actualVariantHash: actualVariantHash(step),
+      });
+      const cachedAggregate = await this.deps.repository.findCachedArtifactByInputHash(
+        workspaceId,
+        aggregateHash,
+      );
+      let aggregate: ArtifactEnvelope;
+      if (cachedAggregate !== null && cachedAggregate.nodeId === outputArtifact.id) {
+        aggregate = cachedAggregate;
+        cacheHits.push(outputArtifact.id);
+      } else {
+        const itemArtifactList = expectedItems
+          .map((item) => itemArtifacts.get(itemArtifactKey(outputArtifact.id, item.elementId)))
+          .filter((artifact): artifact is ArtifactEnvelope => artifact !== undefined);
+        const sizeBytes = itemArtifactList.reduce((sum, artifact) => sum + artifact.sizeBytes, 0);
+        const attempt = expectedItems.reduce((max, item) => {
+          const value =
+            attemptsByNode.get(itemArtifactKey(outputArtifact.id, item.elementId)) ?? 0;
+          return Math.max(max, value);
+        }, 1);
+        const partial = trialTruncated || partialFailure || plannedItems.some((p) => p.partial === true);
+        aggregate = {
+          artifactId: `aggregate:${runId}:${outputArtifact.id}:${aggregateHash.slice(0, 8)}`,
+          runId,
+          nodeId: outputArtifact.id,
+          attempt,
+          inputHash: aggregateHash,
+          type: outputArtifact.dataType.media,
+          summary: `${outputItems.length}/${sourceItems.length} items`,
+          storageUri: itemArtifactList[0]?.storageUri ?? `artifact://aggregate/${runId}/${outputArtifact.id}`,
+          sizeBytes,
+          items: outputItems,
+          origin: 'run',
+          ...(partial ? { partial: true } : {}),
+        };
+        await this.deps.recordArtifact?.(aggregate);
+      }
+      artifactsByNode.set(outputArtifact.id, aggregate);
+      attemptsByNode.set(outputArtifact.id, aggregate.attempt);
+      await emit(outputArtifact.id, aggregate.attempt, 'artifact_ready', {
+        artifactId: aggregate.artifactId,
+        fromCache: cachedAggregate !== null,
+        ...(aggregate.items === undefined ? {} : { itemCount: aggregate.items.length }),
+        ...(aggregate.partial ? { partial: true } : {}),
+      });
+      return true;
+    };
+
+    for (;;) {
+      const plan = buildPlan(selectedBranchNodeId);
+      const allPlanned = plan.waves.flatMap((wave) => wave.steps);
+      const plannedByStep = new Map<string, PlannedStep[]>();
+      for (const planned of allPlanned) {
+        const list = plannedByStep.get(planned.node.id) ?? [];
+        list.push(planned);
+        plannedByStep.set(planned.node.id, list);
+      }
+
+      // Aggregate an element step once every one of its planned items has been attempted and
+      // none of them is still in flight.
+      let progressed = false;
+      for (const [stepId, plannedItems] of plannedByStep) {
+        if (aggregated.has(stepId)) continue;
+        if (plannedItems.length === 0 || plannedItems.some((p) => p.itemKey === undefined)) {
+          continue;
+        }
+        const keys = plannedItems.map((p) => `${stepId}#${p.itemKey ?? ''}`);
+        if (!keys.every((key) => attempted.has(key))) continue;
+        if ([...running.values()].some((task) => task.stepId === stepId)) continue;
+        aggregated.add(stepId);
+        const ok = await aggregateElementStep(plannedItems[0]!.node, plannedItems);
+        if (!ok) failedSteps.add(stepId);
+        progressed = true;
+      }
+      if (progressed) continue;
+
+      const pending: Array<{ planned: PlannedStep; key: string; itemKey?: string; stepId: string }> = [];
+      for (const planned of allPlanned) {
+        const stepId = planned.node.id;
+        const key = planned.itemKey === undefined ? stepId : `${stepId}#${planned.itemKey}`;
+        if (attempted.has(key)) continue;
+        if (blockedWhole.has(stepId)) continue;
+        pending.push({
+          planned,
+          key,
+          stepId,
+          ...(planned.itemKey === undefined ? {} : { itemKey: planned.itemKey }),
+        });
+      }
+
+      const artifactStatus = (
+        artifactId: string,
+        itemKey?: string,
+      ): 'ready' | 'waiting' | 'blocked' => {
+        if (artifactsByNode.has(artifactId)) return 'ready';
+        if (entryIds.has(artifactId)) return 'ready';
+        const producer = producerStepOfArtifactNode(artifactId);
+        if (producer === undefined) return 'ready';
+        if (failedSteps.has(producer)) return 'blocked';
+        if (itemKey !== undefined) {
+          if (itemArtifacts.has(itemArtifactKey(artifactId, itemKey))) return 'ready';
+          if (itemFailed(producer, itemKey)) return 'blocked';
+        }
+        return 'waiting';
+      };
+
+      const taskStatus = (
+        task: { planned: PlannedStep; itemKey?: string; stepId: string },
+      ): 'ready' | 'waiting' | 'blocked' => {
+        const stepId = task.stepId;
+        const upstreamEdges = graph.edges.filter(
+          (edge) =>
+            edge.target === stepId &&
+            edge.direction === 'artifact_to_step' &&
+            (edge.kind === 'data' || edge.kind === 'branch'),
+        );
+        const elementEdge = elementSourceEdge(graph, stepId);
+        let status: 'ready' | 'waiting' | 'blocked' = 'ready';
+        for (const edge of upstreamEdges) {
+          if (elementEdge !== undefined && edge.id === elementEdge.id) {
+            if (task.itemKey === undefined) continue;
+            const producer = producerStepOfArtifactNode(edge.source);
+            if (producer !== undefined && elementSourceEdge(graph, producer) !== undefined) {
+              if (itemArtifacts.has(itemArtifactKey(edge.source, task.itemKey))) continue;
+              if (itemFailed(producer, task.itemKey)) return 'blocked';
+              const aggregate = artifactsByNode.get(edge.source);
+              if (aggregate !== undefined) {
+                const hasItem =
+                  aggregate.items === undefined ||
+                  aggregate.items.some((item) => item.elementId === task.itemKey);
+                if (hasItem) continue;
+                return 'blocked';
+              }
+              status = 'waiting';
+              continue;
+            }
+          }
+          const current = artifactStatus(edge.source, task.itemKey);
+          if (current === 'blocked') return 'blocked';
+          if (current === 'waiting') status = 'waiting';
+        }
+        return status;
+      };
+
+      const ready: typeof pending = [];
+      for (const task of pending) {
+        const status = taskStatus(task);
+        if (status === 'blocked') {
+          attempted.add(task.key);
+          if (task.itemKey !== undefined) {
+            await recordItem({
+              runId,
+              nodeId: task.stepId,
+              itemKey: task.itemKey,
+              lineageId: task.planned.lineageId ?? null,
+              attempt: 1,
+              state: 'excluded',
+              variantHash: actualVariantHash(task.planned.node) ?? null,
+              inputHash: task.planned.inputHash,
+            });
+            await emit(task.stepId, 1, 'node_skipped', { reason: 'upstream_failed' }, task.itemKey);
+          } else if (!blockedWhole.has(task.stepId)) {
+            blockedWhole.add(task.stepId);
+            errors.push({ nodeId: task.stepId, error: 'upstream step failed' });
+            await emit(task.stepId, 1, 'node_skipped', { reason: 'upstream_failed' });
+          }
+          progressed = true;
+        } else if (status === 'ready') {
+          ready.push(task);
+        }
+      }
+      if (progressed) continue;
+
+      for (const task of ready) {
+        if (running.size >= concurrency) break;
+        attempted.add(task.key);
+        if (!queuedKeys.has(task.key)) {
+          queuedKeys.add(task.key);
+          await emit(task.stepId, 1, 'node_queued', {}, task.itemKey);
+        }
+        const outputArtifact = outputArtifactOf(task.planned.node);
+        const artifactId = outputArtifact?.id ?? task.stepId;
+        const attemptKey =
+          task.itemKey === undefined ? artifactId : itemArtifactKey(artifactId, task.itemKey);
+        const attempt = (attemptsByNode.get(attemptKey) ?? 0) + 1;
+        const promise =
+          task.itemKey === undefined
+            ? runWholeTask(task.planned, attempt)
+            : runItemTask(task.planned, attempt);
+        let tracked: Promise<void>;
+        tracked = promise.finally(() => {
+          running.delete(tracked);
+        });
+        running.set(tracked, {
+          stepId: task.stepId,
+          ...(task.itemKey === undefined ? {} : { itemKey: task.itemKey }),
+        });
+      }
+
+      if (running.size > 0) {
+        await Promise.race([...running.keys()]);
+        continue;
+      }
+      // Nothing is running and nothing more is ready: if tasks remain, their upstream failed
+      // or is out of scope, so stop rather than spin.
+      if (pending.length === 0) break;
+      break;
+    }
+
+    const finalPlan = buildPlan(selectedBranchNodeId);
+    for (const skipped of finalPlan.skipped) {
+      await emit(skipped.nodeId, 1, 'node_skipped', { reason: skipped.reason });
+    }
+
+    return {
+      runId,
+      status: errors.length === 0 ? 'succeeded' : 'failed',
+      artifactsByNode,
+      cacheHits,
+      executed,
+      skipped: finalPlan.skipped,
+      usage,
+      errors,
+      attemptsByNode,
+      runItems: [...runItems.values()],
+      itemArtifacts,
     };
   }
 

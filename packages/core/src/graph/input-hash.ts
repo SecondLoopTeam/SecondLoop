@@ -50,6 +50,12 @@ export interface InputHashComponents {
   itemKey?: string;
   /** Hash of the concrete skill variant that actually ran, when one was used. */
   actualVariantHash?: string;
+  /**
+   * Cache namespace for trial/partial aggregates (Issue #52 stage B). Present only on a
+   * trial aggregate so its bytes never satisfy a formal full-list cache lookup; omitted
+   * everywhere else keeps existing hashes byte-identical.
+   */
+  trialNamespace?: string;
 }
 
 export function computeInputHash(components: InputHashComponents): string {
@@ -67,6 +73,27 @@ export function computeInputHash(components: InputHashComponents): string {
       lineageId: components.lineageId,
       itemKey: components.itemKey,
       actualVariantHash: components.actualVariantHash,
+      trialNamespace: components.trialNamespace,
+    }),
+  );
+}
+
+/**
+ * The hash of a draft-private skill variant that actually ran, or `undefined` for a public
+ * skill / light step. Folded into an item's `inputHash` so two variants of the same item never
+ * share a cache entry even when the node identity and config are identical.
+ */
+export function actualVariantHash(node: StepNode): string | undefined {
+  const variant = node.skillRef?.variant;
+  if (variant === undefined) return undefined;
+  const scripts = variant.scripts;
+  const hasScripts = scripts !== undefined && Object.keys(scripts).length > 0;
+  return sha256Hex(
+    canonicalJson({
+      body: variant.skillMarkdown,
+      ...(hasScripts ? { scripts } : {}),
+      inputs: variant.inputs,
+      outputs: variant.outputs,
     }),
   );
 }

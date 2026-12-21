@@ -97,6 +97,25 @@ export type {
 } from './lineage.js';
 export { validateLineageOutput } from './lineage.js';
 
+export {
+  WHOLE_ITEM_KEY,
+  applyItemSeed,
+  applyTrialScope,
+  deriveLineageId,
+  elementSourceEdge,
+  isElementStep,
+  isVirtualNodeId,
+  itemArtifactKey,
+  itemKeyOf,
+  itemsOfArtifact,
+  lineageMetaOf,
+  lineageRootArtifactNode,
+  resolveElementSourceArtifact,
+  sliceArtifactToItem,
+  splitVirtualNodeId,
+  virtualNodeId,
+} from './item-dimension.js';
+
 export type {
   ExecutionPlan,
   NodeDisposition,

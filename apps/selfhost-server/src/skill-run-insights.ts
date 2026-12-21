@@ -42,6 +42,8 @@ export interface BuildSkillRunInsightsInput {
   workspaceId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for whole-step attempts. */
+  itemKey?: string;
   skillId: string;
   skillVersion: string;
   variantId: string | null;
@@ -60,7 +62,7 @@ export interface BuildSkillRunInsightsInput {
 }
 
 /** A ready-to-persist insights row (before the database stamps `createdAt`). */
-export type SkillRunInsightsDraft = Omit<SkillRunInsights, 'createdAt'>;
+export type SkillRunInsightsDraft = Omit<SkillRunInsights, 'createdAt'> & { itemKey?: string };
 
 export interface SandboxAttemptEvidence {
   status: string | null;
@@ -69,8 +71,15 @@ export interface SandboxAttemptEvidence {
 }
 
 /** Deterministic row id: the unique `(runId,nodeId,attempt)` tuple is the identity. */
-export function skillRunInsightsId(runId: string, nodeId: string, attempt: number): string {
-  return `sri:${runId}:${nodeId}:${attempt}`;
+export function skillRunInsightsId(
+  runId: string,
+  nodeId: string,
+  attempt: number,
+  itemKey?: string,
+): string {
+  return itemKey === undefined || itemKey === ''
+    ? `sri:${runId}:${nodeId}:${attempt}`
+    : `sri:${runId}:${nodeId}:${itemKey}:${attempt}`;
 }
 
 /** Deterministic Inngest event id for the evolution request of one attempt. */
@@ -310,7 +319,12 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
   const scrub = makeScrub(params.runId);
   const scrubShape = makeShapeScrub(params.runId);
   const attemptEvents = (params.events ?? []).filter(
-    (event) => event.nodeId === params.nodeId && event.attempt === params.attempt,
+    (event) =>
+      event.nodeId === params.nodeId &&
+      event.attempt === params.attempt &&
+      (params.itemKey === undefined ||
+        params.itemKey === '' ||
+        (event as { itemKey?: string }).itemKey === params.itemKey),
   );
   const normalized = normalizeProcessSummary(params.processSummary);
   const baseSteps: SkillProcessSummaryStep[] = (normalized?.steps ?? []).map((step) =>
@@ -492,11 +506,12 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
   };
 
   return {
-    id: skillRunInsightsId(params.runId, params.nodeId, params.attempt),
+    id: skillRunInsightsId(params.runId, params.nodeId, params.attempt, params.itemKey),
     workspaceId: params.workspaceId,
     runId: params.runId,
     nodeId: params.nodeId,
     attempt: params.attempt,
+    ...(params.itemKey === undefined || params.itemKey === '' ? {} : { itemKey: params.itemKey }),
     skillId: params.skillId,
     skillVersion: params.skillVersion,
     variantId: params.variantId,
@@ -516,6 +531,7 @@ export async function loadSandboxAttemptEvidence(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<SandboxAttemptEvidence | null> {
   const rows = await db
     .select({
@@ -528,6 +544,7 @@ export async function loadSandboxAttemptEvidence(
       and(
         eq(sandboxResults.runId, runId),
         eq(sandboxResults.nodeId, nodeId),
+        eq(sandboxResults.itemKey, itemKey ?? ''),
         eq(sandboxResults.attempt, attempt),
       ),
     )
@@ -547,6 +564,7 @@ export async function loadAttemptCanvasEvents(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<CanvasStreamEvent[]> {
   const rows = await db
     .select()
@@ -556,6 +574,9 @@ export async function loadAttemptCanvasEvents(
         eq(canvasEvents.runId, runId),
         eq(canvasEvents.nodeId, nodeId),
         eq(canvasEvents.attempt, attempt),
+        ...(itemKey === undefined || itemKey === ''
+          ? []
+          : [eq(canvasEvents.itemKey, itemKey)]),
       ),
     )
     .orderBy(canvasEvents.seq);
@@ -563,6 +584,7 @@ export async function loadAttemptCanvasEvents(
     runId: row.runId,
     nodeId: row.nodeId,
     attempt: row.attempt,
+    ...(row.itemKey === null || row.itemKey === undefined ? {} : { itemKey: row.itemKey }),
     seq: row.seq,
     ts: row.ts,
     kind: row.kind as CanvasStreamEvent['kind'],
@@ -587,6 +609,7 @@ export async function upsertSkillRunInsights(
       workspaceId: draft.workspaceId,
       runId: draft.runId,
       nodeId: draft.nodeId,
+      itemKey: draft.itemKey ?? '',
       attempt: draft.attempt,
       skillId: draft.skillId,
       skillVersion: draft.skillVersion,
@@ -623,6 +646,7 @@ export interface RecordNodeInsightsInput {
   workspaceId: string;
   nodeId: string;
   attempt: number;
+  itemKey?: string;
   skillId: string;
   skillVersion: string;
   variantId: string | null;
@@ -641,8 +665,8 @@ export async function recordSkillRunInsightsAtNodeEnd(
 ): Promise<SkillRunInsightsDraft | null> {
   try {
     const [sandbox, events] = await Promise.all([
-      loadSandboxAttemptEvidence(db, input.runId, input.nodeId, input.attempt),
-      loadAttemptCanvasEvents(db, input.runId, input.nodeId, input.attempt),
+      loadSandboxAttemptEvidence(db, input.runId, input.nodeId, input.attempt, input.itemKey),
+      loadAttemptCanvasEvents(db, input.runId, input.nodeId, input.attempt, input.itemKey),
     ]);
     const draft = buildSkillRunInsights({
       ...input,

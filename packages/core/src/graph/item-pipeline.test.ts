@@ -1,0 +1,765 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  ArtifactEnvelope,
+  ArtifactItem,
+  ArtifactNode,
+  BipartiteEdge,
+  BlackboardSnapshot,
+  CanvasStreamEvent,
+  DataTypeSpec,
+  EventBusPort,
+  GraphIR,
+  GraphNode,
+  NodeExecutor,
+  PortSpec,
+  RecordRunItemParams,
+  RepositoryPort,
+  RunItemRecord,
+  SandboxPort,
+  StepNode,
+  TrialScope,
+} from '../index.js';
+import { GraphInterpreter } from './interpreter.js';
+import { itemArtifactKey } from './item-dimension.js';
+import { planExecution } from './plan.js';
+
+/**
+ * Issue #52 stage B: item dimension, pipelining scheduler, per-item cache, partial failure
+ * policies, trial scope, frozen lists and lineage validation — exercised through the
+ * in-memory repository seam so the interpreter's scheduling and cache rules are real.
+ */
+
+const JSON_SINGLE: DataTypeSpec = { media: 'json', cardinality: 'single' };
+const JSON_LIST: DataTypeSpec = {
+  media: 'json',
+  cardinality: 'list',
+  elementType: JSON_SINGLE,
+};
+
+function port(slot: string, dataType: DataTypeSpec): PortSpec {
+  return { slot, label: slot, required: true, dataType };
+}
+
+function artifactNode(id: string, dataType: DataTypeSpec, extra: Partial<ArtifactNode> = {}): ArtifactNode {
+  return { id, nodeType: 'artifact', label: id, dataType, ...extra };
+}
+
+function stepNode(
+  id: string,
+  params: {
+    inputs?: PortSpec[];
+    outputs?: PortSpec[];
+    policy?: StepNode['partialFailurePolicy'];
+  } = {},
+): StepNode {
+  return {
+    id,
+    nodeType: 'step',
+    label: id,
+    kind: 'skill',
+    executionTier: 'fast',
+    skillRef: { skillId: `skill-${id}`, skillVersion: '1.0.0' },
+    inputs: params.inputs ?? [port('item', JSON_SINGLE)],
+    outputs: params.outputs ?? [port('out', JSON_LIST)],
+    config: {},
+    ...(params.policy === undefined ? {} : { partialFailurePolicy: params.policy }),
+  };
+}
+
+function listArtifact(nodeId: string, elementIds: string[], inputHash = 'src-hash'): ArtifactEnvelope {
+  const items: ArtifactItem[] = elementIds.map((elementId) => ({
+    elementId,
+    title: `title-${elementId}`,
+    inline: { elementId, content: `content-${elementId}` },
+  }));
+  return {
+    artifactId: `artifact-${nodeId}`,
+    runId: 'seed-run',
+    nodeId,
+    attempt: 1,
+    inputHash,
+    type: 'json',
+    summary: `${elementIds.length} items`,
+    storageUri: `artifacts/${nodeId}.json`,
+    sizeBytes: 10,
+    items,
+  };
+}
+
+function itemEnvelope(nodeId: string, itemKey: string, inputHash: string): ArtifactEnvelope {
+  return {
+    artifactId: `item-${nodeId}-${itemKey}`,
+    runId: 'run-item',
+    nodeId,
+    attempt: 1,
+    inputHash,
+    type: 'json',
+    summary: `result-${itemKey}`,
+    storageUri: `artifacts/${nodeId}/${itemKey}.json`,
+    sizeBytes: 5,
+    itemKey,
+  };
+}
+
+function blackboard(): BlackboardSnapshot {
+  return { version: 1, contentHash: 'bb', entries: {}, assetUris: {} };
+}
+
+/** Element chain: entry list -> A -> mid list -> B -> out list. */
+function chainGraph(policy?: StepNode['partialFailurePolicy']): GraphIR {
+  const nodes: GraphNode[] = [
+    artifactNode('a-src', JSON_LIST),
+    stepNode('s-a', { policy }),
+    artifactNode('a-mid', JSON_LIST),
+    stepNode('s-b'),
+    artifactNode('a-out', JSON_LIST, { deliverable: true }),
+  ];
+  const edges: BipartiteEdge[] = [
+    {
+      id: 'e-src-a',
+      source: 'a-src',
+      target: 's-a',
+      direction: 'artifact_to_step',
+      slot: 'item',
+      kind: 'data',
+      fanout: 'element',
+    },
+    {
+      id: 'e-a-mid',
+      source: 's-a',
+      target: 'a-mid',
+      direction: 'step_to_artifact',
+      slot: 'out',
+      kind: 'data',
+    },
+    {
+      id: 'e-mid-b',
+      source: 'a-mid',
+      target: 's-b',
+      direction: 'artifact_to_step',
+      slot: 'item',
+      kind: 'data',
+      fanout: 'element',
+    },
+    {
+      id: 'e-b-out',
+      source: 's-b',
+      target: 'a-out',
+      direction: 'step_to_artifact',
+      slot: 'out',
+      kind: 'data',
+    },
+  ];
+  return { graphId: 'g-chain', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+}
+
+function singleStepGraph(policy?: StepNode['partialFailurePolicy']): GraphIR {
+  const nodes: GraphNode[] = [
+    artifactNode('a-src', JSON_LIST),
+    stepNode('s-a', { policy }),
+    artifactNode('a-mid', JSON_LIST),
+  ];
+  const edges: BipartiteEdge[] = [
+    {
+      id: 'e-src-a',
+      source: 'a-src',
+      target: 's-a',
+      direction: 'artifact_to_step',
+      slot: 'item',
+      kind: 'data',
+      fanout: 'element',
+    },
+    {
+      id: 'e-a-mid',
+      source: 's-a',
+      target: 'a-mid',
+      direction: 'step_to_artifact',
+      slot: 'out',
+      kind: 'data',
+    },
+  ];
+  return { graphId: 'g-single', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+}
+
+function createItemRepo(): RepositoryPort & {
+  cache: Map<string, ArtifactEnvelope>;
+  items: Map<string, RunItemRecord>;
+} {
+  const cache = new Map<string, ArtifactEnvelope>();
+  const items = new Map<string, RunItemRecord>();
+  return {
+    cache,
+    items,
+    async transitionNodeStateCas() {
+      return true;
+    },
+    async saveRunSnapshot() {},
+    async findCachedArtifactByInputHash(_workspaceId, inputHash) {
+      return cache.get(inputHash) ?? null;
+    },
+    async recordActiveJob() {},
+    async getActiveJobId() {
+      return null;
+    },
+    async recordRunItem(params: RecordRunItemParams) {
+      items.set(`${params.nodeId}#${params.itemKey}#${params.attempt}`, {
+        runId: params.runId,
+        nodeId: params.nodeId,
+        itemKey: params.itemKey,
+        lineageId: params.lineageId ?? null,
+        attempt: params.attempt,
+        state: params.state,
+        variantHash: params.variantHash ?? null,
+        inputHash: params.inputHash ?? null,
+        error: params.error ?? null,
+      });
+    },
+    async listRunItems(runId, nodeId) {
+      return [...items.values()].filter(
+        (entry) => entry.runId === runId && (nodeId === undefined || entry.nodeId === nodeId),
+      );
+    },
+  };
+}
+
+function createEventBus(): EventBusPort & { events: CanvasStreamEvent[] } {
+  const events: CanvasStreamEvent[] = [];
+  return {
+    events,
+    async publish(_runId, event) {
+      events.push(event);
+    },
+    async replayAfterSeq(_runId, afterSeq) {
+      return events.filter((event) => event.seq > afterSeq);
+    },
+    async subscribe() {
+      return () => {};
+    },
+  };
+}
+
+const noopSandbox: SandboxPort = {
+  async dispatchSkillJob() {
+    return { jobId: 'unused' };
+  },
+  async steerRunningJob() {},
+  async abortJob() {},
+  async killJob() {},
+};
+
+function harness() {
+  const repository = createItemRepo();
+  const eventBus = createEventBus();
+  const interpreter = new GraphInterpreter({
+    sandbox: noopSandbox,
+    eventBus,
+    repository,
+    recordArtifact: async (artifact) => {
+      repository.cache.set(artifact.inputHash, artifact);
+    },
+  });
+  return { interpreter, repository, eventBus };
+}
+
+function seedCache(
+  repository: { cache: Map<string, ArtifactEnvelope> },
+  result: {
+    artifactsByNode: Map<string, ArtifactEnvelope>;
+    itemArtifacts?: Map<string, ArtifactEnvelope>;
+  },
+): void {
+  for (const artifact of result.itemArtifacts?.values() ?? []) {
+    repository.cache.set(artifact.inputHash, artifact);
+  }
+  for (const artifact of result.artifactsByNode.values()) {
+    repository.cache.set(artifact.inputHash, artifact);
+  }
+}
+
+const succeedItems =
+  (counter?: { calls: string[] }): NodeExecutor =>
+  async (context) => {
+    const itemKey = context.itemKey ?? '';
+    counter?.calls.push(`${context.planned.node.id}#${itemKey}`);
+    return {
+      status: 'succeeded',
+      artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+    };
+  };
+
+describe('plan item expansion', () => {
+  it('expands an element edge into N planned items with independent itemKey/lineage/hash', () => {
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const plan = planExecution({
+      graph,
+      blackboardContentHash: 'bb',
+      artifactsByNode: new Map([['a-src', source]]),
+    });
+    const steps = plan.waves.flatMap((wave) => wave.steps);
+    expect(steps.map((step) => step.itemKey)).toEqual(['e1', 'e2', 'e3']);
+    expect(steps.map((step) => step.virtualNodeId)).toEqual([
+      's-a#e1',
+      's-a#e2',
+      's-a#e3',
+    ]);
+    expect(new Set(steps.map((step) => step.inputHash)).size).toBe(3);
+    expect(new Set(steps.map((step) => step.lineageId)).size).toBe(1);
+    expect(steps[0]?.lineageId).toBe('lineage:a-src');
+  });
+
+  it('does not collide cache keys for identical item content under different itemKeys', () => {
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    source.items = source.items?.map((item) => ({
+      elementId: item.elementId,
+      title: 'same',
+      inline: { content: 'same' },
+    }));
+    const plan = planExecution({
+      graph,
+      blackboardContentHash: 'bb',
+      artifactsByNode: new Map([['a-src', source]]),
+    });
+    const hashes = plan.waves
+      .flatMap((wave) => wave.steps)
+      .map((step) => step.inputHash);
+    expect(new Set(hashes).size).toBe(2);
+  });
+});
+
+describe('item pipelining scheduler', () => {
+  it('lets item #1 enter step B as soon as it finishes A without waiting for item #2', async () => {
+    const { interpreter, repository } = harness();
+    const graph = chainGraph();
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const timeline: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-pipeline',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        const nodeId = context.planned.node.id;
+        timeline.push(`start:${nodeId}#${itemKey}`);
+        if (nodeId === 's-a' && itemKey === 'e2') {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        timeline.push(`end:${nodeId}#${itemKey}`);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    // B#e1 starts before A#e2 finishes: real item-level pipelining, not a layer barrier.
+    expect(timeline.indexOf('start:s-b#e1')).toBeLessThan(timeline.indexOf('end:s-a#e2'));
+    expect(timeline.indexOf('end:s-a#e1')).toBeLessThan(timeline.indexOf('start:s-b#e1'));
+    expect(result.executed).toEqual(
+      expect.arrayContaining(['s-a#e1', 's-a#e2', 's-b#e1', 's-b#e2']),
+    );
+    // Per-item events carry itemKey so streams cannot cross-talk.
+    expect(
+      result.itemArtifacts?.get(itemArtifactKey('a-mid', 'e1'))?.itemKey,
+    ).toBe('e1');
+    const itemEvents = repository.items;
+    expect(itemEvents.get('s-a#e1#1')?.state).toBe('succeeded');
+    expect(itemEvents.get('s-b#e2#1')?.state).toBe('succeeded');
+    expect(repository.items.size).toBe(4);
+  });
+
+  it('runs 18 cached items as hits and only executes the 2 changed items', async () => {
+    const { interpreter, repository } = harness();
+    const graph = singleStepGraph();
+    const ids = Array.from({ length: 20 }, (_, index) => `e${String(index + 1)}`);
+    const source = listArtifact('a-src', ids);
+
+    const first = await interpreter.run({
+      runId: 'run-cache-1',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: succeedItems(),
+    });
+    seedCache(repository, first);
+    expect(first.executed).toHaveLength(20);
+
+    // Two items' content changed: their per-item hashes change, the other 18 stay hits.
+    const changed = listArtifact('a-src', ids);
+    changed.items = changed.items?.map((item) =>
+      item.elementId === 'e3' || item.elementId === 'e17'
+        ? { ...item, title: 'changed', inline: { changed: true } }
+        : item,
+    );
+    const calls: string[] = [];
+    const second = await interpreter.run({
+      runId: 'run-cache-2',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', changed]]),
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(calls.sort()).toEqual(['s-a#e17', 's-a#e3']);
+    expect(second.executed.sort()).toEqual(['s-a#e17', 's-a#e3']);
+    expect(second.cacheHits.filter((key) => key.startsWith('a-mid#'))).toHaveLength(18);
+  });
+});
+
+describe('partialFailurePolicy', () => {
+  const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+
+  const failingExecutor = (): NodeExecutor => async (context) => {
+    const itemKey = context.itemKey ?? '';
+    if (itemKey === 'e2') {
+      return { status: 'failed', error: 'boom e2' };
+    }
+    return {
+      status: 'succeeded',
+      artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+    };
+  };
+
+  it('skip_failed drops the failed item and marks the aggregate partial', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-skip',
+      graph: singleStepGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: failingExecutor(),
+    });
+    expect(result.status).toBe('succeeded');
+    const aggregate = result.artifactsByNode.get('a-mid');
+    expect(aggregate?.items?.map((item) => item.elementId)).toEqual(['e1', 'e3']);
+    expect(aggregate?.partial).toBe(true);
+    expect(result.runItems?.find((entry) => entry.itemKey === 'e2')?.state).toBe('failed');
+  });
+
+  it('keep_null keeps the failed slot with a null result', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-keep',
+      graph: singleStepGraph('keep_null'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: failingExecutor(),
+    });
+    expect(result.status).toBe('succeeded');
+    const aggregate = result.artifactsByNode.get('a-mid');
+    expect(aggregate?.items?.map((item) => item.elementId)).toEqual(['e1', 'e2', 'e3']);
+    expect(aggregate?.items?.[1]?.inline).toBeNull();
+    expect(aggregate?.partial).toBe(true);
+  });
+
+  it('pause_for_retry parks without an aggregate so failed items can be retried', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-pause',
+      graph: singleStepGraph('pause_for_retry'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: failingExecutor(),
+    });
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-mid')).toBe(false);
+    expect(result.errors.some((entry) => entry.error.includes('partial_failure_pause_for_retry'))).toBe(
+      true,
+    );
+    const states = new Map(result.runItems?.map((entry) => [entry.itemKey, entry.state]));
+    expect(states.get('e1')).toBe('succeeded');
+    expect(states.get('e2')).toBe('failed');
+  });
+});
+
+describe('retry only failed items', () => {
+  it('seeds successful items from the base run and executes only the failed seed key', async () => {
+    const { interpreter } = harness();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const first = await interpreter.run({
+      runId: 'run-retry-1',
+      graph: singleStepGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        if (itemKey === 'e2') return { status: 'failed', error: 'boom e2' };
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+    expect(first.status).toBe('succeeded');
+
+    const seed = new Map<string, ArtifactEnvelope>([['a-src', source]]);
+    for (const [key, artifact] of first.itemArtifacts ?? []) seed.set(key, artifact);
+
+    const calls: string[] = [];
+    const retry = await interpreter.run({
+      runId: 'run-retry-2',
+      graph: singleStepGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: seed,
+      itemSeedKeys: ['e2'],
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(calls).toEqual(['s-a#e2']);
+    const aggregate = retry.artifactsByNode.get('a-mid');
+    expect(aggregate?.items?.map((item) => item.elementId)).toEqual(['e1', 'e2', 'e3']);
+    expect(aggregate?.partial).toBeUndefined();
+  });
+});
+
+describe('trial scope', () => {
+  it('truncates at fan-out, marks the aggregate partial, keeps trial out of formal cache, and reuses item hits on full run', async () => {
+    const { interpreter, repository } = harness();
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3', 'e4']);
+    const trialScope: TrialScope = { mode: 'firstN', n: 2 };
+
+    const calls: string[] = [];
+    const trial = await interpreter.run({
+      runId: 'run-trial',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      trialScope,
+      executeNode: succeedItems({ calls }),
+    });
+    expect(calls).toEqual(['s-a#e1', 's-a#e2']);
+    const trialAggregate = trial.artifactsByNode.get('a-mid');
+    expect(trialAggregate?.partial).toBe(true);
+    expect(trialAggregate?.items?.map((item) => item.elementId)).toEqual(['e1', 'e2']);
+    // Only the two per-item artifacts are reused; the trial aggregate lives under the
+    // independent trial namespace, so a formal full run can never reuse it.
+    for (const artifact of trial.itemArtifacts?.values() ?? []) {
+      repository.cache.set(artifact.inputHash, artifact);
+    }
+
+    // Switching to full: the two trial items hit their item cache; the other two run; the
+    // full aggregate does not reuse the trial aggregate.
+    const fullCalls: string[] = [];
+    const full = await interpreter.run({
+      runId: 'run-full',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: succeedItems({ calls: fullCalls }),
+    });
+    expect(fullCalls.sort()).toEqual(['s-a#e3', 's-a#e4']);
+    expect(full.cacheHits.filter((key) => key.startsWith('a-mid#'))).toHaveLength(2);
+    const fullAggregate = full.artifactsByNode.get('a-mid');
+    expect(fullAggregate?.partial).toBeUndefined();
+    expect(fullAggregate?.inputHash).not.toBe(trialAggregate?.inputHash);
+    expect(fullAggregate?.items?.map((item) => item.elementId)).toEqual([
+      'e1',
+      'e2',
+      'e3',
+      'e4',
+    ]);
+  });
+
+  it('supports deterministic sample and specific selection', async () => {
+    const { interpreter } = harness();
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3', 'e4', 'e5']);
+    const calls: string[] = [];
+    await interpreter.run({
+      runId: 'run-sample',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      trialScope: { mode: 'sample', n: 2 },
+      executeNode: succeedItems({ calls }),
+    });
+    expect(calls).toHaveLength(2);
+
+    const specificCalls: string[] = [];
+    await interpreter.run({
+      runId: 'run-specific',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      trialScope: { mode: 'specific', itemKeys: ['e4', 'e2'] },
+      executeNode: succeedItems({ calls: specificCalls }),
+    });
+    expect(specificCalls).toEqual(['s-a#e2', 's-a#e4']);
+  });
+});
+
+describe('frozen intermediate lists', () => {
+  it('skips the frozen producer step and reuses the frozen list downstream', async () => {
+    const { interpreter } = harness();
+    const graph = chainGraph();
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const frozen = listArtifact('a-mid', ['e1', 'e2'], 'frozen-hash');
+    const calls: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-frozen',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      frozenLists: new Map([['a-mid', frozen]]),
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(calls.some((call) => call.startsWith('s-a#'))).toBe(false);
+    expect(calls.sort()).toEqual(['s-b#e1', 's-b#e2']);
+    expect(result.skipped).toEqual(
+      expect.arrayContaining([expect.objectContaining({ nodeId: 's-a', reason: 'frozen' })]),
+    );
+  });
+});
+
+describe('same-source lineage validation', () => {
+  function lineageGraph(): GraphIR {
+    const nodes: GraphNode[] = [
+      artifactNode('a-src', JSON_LIST),
+      stepNode('s-main', {
+        inputs: [port('list', JSON_LIST)],
+        outputs: [port('out', JSON_LIST)],
+      }),
+      artifactNode('a-out', JSON_LIST),
+    ];
+    const edges: BipartiteEdge[] = [
+      {
+        id: 'e-src-main',
+        source: 'a-src',
+        target: 's-main',
+        direction: 'artifact_to_step',
+        slot: 'list',
+        kind: 'data',
+        lineageInherit: true,
+      },
+      {
+        id: 'e-main-out',
+        source: 's-main',
+        target: 'a-out',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ];
+    return { graphId: 'g-lineage', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+  }
+
+  const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+
+  it('injects sourceElementIds and accepts a reordered one-to-one output', async () => {
+    const { interpreter } = harness();
+    let injected: string[] | undefined;
+    const result = await interpreter.run({
+      runId: 'run-lineage-reorder',
+      graph: lineageGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => {
+        injected = context.planned.sourceElementIds;
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...itemEnvelope('a-out', 'all', context.planned.inputHash),
+            items: [{ elementId: 'e3' }, { elementId: 'e1' }, { elementId: 'e2' }],
+          },
+        };
+      },
+    });
+    expect(injected).toEqual(['e1', 'e2', 'e3']);
+    expect(result.status).toBe('succeeded');
+    expect(result.artifactsByNode.get('a-out')?.items?.map((item) => item.elementId)).toEqual([
+      'e3',
+      'e1',
+      'e2',
+    ]);
+  });
+
+  it('accepts a declared filtered subset and passes filteredCount/totalCount through', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-lineage-subset',
+      graph: lineageGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: {
+          ...itemEnvelope('a-out', 'all', context.planned.inputHash),
+          items: [{ elementId: 'e3' }, { elementId: 'e1' }],
+          previewMeta: { lineageMode: 'subset', filteredCount: 2, totalCount: 3 },
+        },
+      }),
+    });
+    expect(result.status).toBe('succeeded');
+    expect(result.artifactsByNode.get('a-out')?.items?.map((item) => item.elementId)).toEqual([
+      'e3',
+      'e1',
+    ]);
+  });
+
+  it('fails closed on a hallucinated elementId', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-lineage-hallucinated',
+      graph: lineageGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: {
+          ...itemEnvelope('a-out', 'all', context.planned.inputHash),
+          items: [{ elementId: 'e1' }, { elementId: 'ghost' }, { elementId: 'e2' }],
+        },
+      }),
+    });
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-out')).toBe(false);
+    expect(result.errors.some((entry) => entry.error.includes('lineage validation failed'))).toBe(
+      true,
+    );
+  });
+
+  it('fails closed when a one-to-one output drops a source item', async () => {
+    const { interpreter } = harness();
+    const result = await interpreter.run({
+      runId: 'run-lineage-missing',
+      graph: lineageGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: {
+          ...itemEnvelope('a-out', 'all', context.planned.inputHash),
+          items: [{ elementId: 'e1' }, { elementId: 'e2' }],
+        },
+      }),
+    });
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-out')).toBe(false);
+  });
+});

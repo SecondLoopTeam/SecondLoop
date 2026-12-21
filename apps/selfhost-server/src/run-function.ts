@@ -1,5 +1,11 @@
 import { and, eq, inArray, ne } from 'drizzle-orm';
-import { approvals, artifacts as artifactsTable, runs, sandboxResults } from '@secondloop/db/schema';
+import {
+  approvals,
+  artifacts as artifactsTable,
+  frozenLists,
+  runs,
+  sandboxResults,
+} from '@secondloop/db/schema';
 import {
   APPROVAL_SUBMITTED_EVENT,
   RUN_ABORTED_EVENT,
@@ -24,6 +30,7 @@ import {
   type GraphIR,
   type NodeExecutionContext,
   type NodeOutcome,
+  type TrialScope,
   type UsageReport,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
@@ -140,6 +147,28 @@ export function createRunFunction(deps: Dependencies) {
         const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
         const run = found[0];
         if (run === undefined) throw new Error(`run ${runId} disappeared`);
+        const frozenMap = (run.frozenLists ?? {}) as Record<string, string>;
+        const frozenIds = [...new Set(Object.values(frozenMap))];
+        const frozenRows =
+          frozenIds.length === 0
+            ? []
+            : await deps.db
+                .select()
+                .from(frozenLists)
+                .where(
+                  and(
+                    eq(frozenLists.workspaceId, run.workspaceId),
+                    inArray(frozenLists.id, frozenIds),
+                  ),
+                );
+        const frozenByRow = new Map(frozenRows.map((frozen) => [frozen.id, frozen]));
+        const frozenArtifacts: Record<string, ArtifactEnvelope> = {};
+        for (const [nodeId, frozenId] of Object.entries(frozenMap)) {
+          const frozen = frozenByRow.get(frozenId);
+          if (frozen !== undefined) {
+            frozenArtifacts[nodeId] = frozen.artifact as ArtifactEnvelope;
+          }
+        }
         return {
           graph: run.graphSnapshot,
           blackboard: run.blackboardSnapshot,
@@ -148,6 +177,9 @@ export function createRunFunction(deps: Dependencies) {
           // start set on the run, and reading it from the event would lose it on replay.
           startNodeIds: run.startNodeIds ?? data.startNodeIds,
           baseRunId: run.baseRunId ?? data.baseRunId ?? undefined,
+          trialScope: (run.trialScope ?? undefined) as TrialScope | undefined,
+          retryItemKeys: (run.retryItemKeys ?? undefined) as string[] | undefined,
+          frozenArtifacts,
         };
       });
 
@@ -207,16 +239,33 @@ export function createRunFunction(deps: Dependencies) {
         sandbox: deps.sandbox,
         eventBus: deps.eventBus,
         repository: deps.repository,
+        recordArtifact: (artifact) => deps.recordArtifact(artifact),
       });
 
       const executeNodeCore = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
         const path = stepPath(context.planned.node);
+        const itemKey = context.itemKey;
+        const itemPart = itemKey === undefined || itemKey === '' ? '' : `:${itemKey}`;
+        const recordId = (artifactNodeId: string, attempt?: number): string =>
+          attempt === undefined
+            ? `record:${artifactNodeId}${itemPart}`
+            : `record:${artifactNodeId}${itemPart}:${attempt}`;
+
+        const stampedForRecord = (artifact: ArtifactEnvelope): ArtifactEnvelope => ({
+          ...artifact,
+          nodeId: context.outputArtifact.id,
+          attempt: context.attempt,
+          inputHash: context.planned.inputHash,
+          ...(context.itemKey === undefined || context.itemKey === ''
+            ? {}
+            : { itemKey: context.itemKey }),
+        });
 
         if (path === 'builtin_transform') {
           const outcome = await executeBuiltinTransform(deps, context);
           if (outcome.status === 'succeeded') {
-            await step.run(`record:${context.outputArtifact.id}`, async () => {
-              await recordScrubbedArtifact(deps, context.runId, outcome.artifact);
+            await step.run(recordId(context.outputArtifact.id), async () => {
+              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
             });
           }
           return outcome;
@@ -228,20 +277,23 @@ export function createRunFunction(deps: Dependencies) {
           // fast step, and the "unchanged input is a 100% cache hit" criterion can never
           // hold no matter how correct the input hash is.
           if (outcome.status === 'succeeded') {
-            await step.run(`record:${context.outputArtifact.id}`, async () => {
-              await recordScrubbedArtifact(deps, context.runId, outcome.artifact);
+            await step.run(recordId(context.outputArtifact.id), async () => {
+              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
             });
           }
           return outcome;
         }
 
         // Dispatch is the expensive, non-idempotent unit, so it is memoized on
-        // (run, node, attempt): a replay after a crash reuses the same job instead of
+        // (run, node, item, attempt): a replay after a crash reuses the same job instead of
         // starting a second container. The attempt is part of the id because a rejection
-        // legitimately starts a new job for the same node.
-        await step.run(`dispatch:${context.planned.node.id}:${context.attempt}`, async () =>
-          startSandboxStep(deps, context),
-        );
+        // legitimately starts a new job for the same node, and the item key keeps items of
+        // the same node from colliding in the step memo table.
+        const dispatchId =
+          itemPart === ''
+            ? `dispatch:${context.planned.node.id}:${context.attempt}`
+            : `dispatch:${context.planned.node.id}${itemPart}:${context.attempt}`;
+        await step.run(dispatchId, async () => startSandboxStep(deps, context));
 
         // The container reports over the signed callback, which records the row and emits
         // `secondloop/sandbox.result`.
@@ -262,34 +314,47 @@ export function createRunFunction(deps: Dependencies) {
         // re-enters this node to execute a later step cannot observe a half-finished node.
         const clearActive = async (): Promise<void> => {
           try {
-            await deps.repository.clearActiveJob?.(context.runId, context.planned.node.id);
+            await deps.repository.clearActiveJob?.(
+              context.runId,
+              context.planned.node.id,
+              context.itemKey,
+            );
           } catch {
             // Best effort: a stale marker must never fail the node's outcome.
           }
         };
         const clearActiveInStep = async (): Promise<void> => {
-          await step.run(`clear-active:${context.planned.node.id}:${context.attempt}`, clearActive);
+          await step.run(
+            `clear-active:${context.planned.node.id}${itemPart}:${context.attempt}`,
+            clearActive,
+          );
         };
+        const sandboxWaitIf =
+          `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}` +
+          (itemPart === '' ? '' : ` && async.data.itemKey == "${itemKey ?? ''}"`);
         const reported = await awaitSandboxResult({
-          stepIdPrefix: `${context.planned.node.id}:${context.attempt}`,
+          stepIdPrefix: `${context.planned.node.id}${itemPart}:${context.attempt}`,
           // The row read *and* the abort probe share one memoized step. When Inngest replays
           // the function body to execute a later step (e.g. `record`), this step returns its
           // recorded value instead of re-probing live state — the probe can no longer see an
           // already-cleared `active_jobs` row and turn a succeeded step into `aborted`.
           loadRecorded: (iteration) =>
-            step.run(`sandbox-replay:${context.planned.node.id}:${context.attempt}:${iteration}`, () =>
-              loadOrProbeSandboxResult(
-                deps,
-                context.runId,
-                context.planned.node.id,
-                context.attempt,
-              ),
+            step.run(
+              `sandbox-replay:${context.planned.node.id}${itemPart}:${context.attempt}:${iteration}`,
+              () =>
+                loadOrProbeSandboxResult(
+                  deps,
+                  context.runId,
+                  context.planned.node.id,
+                  context.attempt,
+                  context.itemKey,
+                ),
             ),
           waitForSlice: async (stepId, seconds) => {
             const delivered = await step.waitForEvent(stepId, {
               event: SANDBOX_RESULT_EVENT,
               timeout: `${seconds}s`,
-              if: `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}`,
+              if: sandboxWaitIf,
             });
             return delivered === null ? null : (delivered.data as RecordedSandboxResult);
           },
@@ -305,15 +370,22 @@ export function createRunFunction(deps: Dependencies) {
             context.planned.node.id,
             context.attempt,
             reported,
+            context.itemKey,
           );
         }
 
         // The callback only records the row; the artifacts are read back from it so a
         // replayed step sees the same envelope rather than a fresh one.
         const collected = await step.run(
-          `collect:${context.planned.node.id}:${context.attempt}`,
+          `collect:${context.planned.node.id}${itemPart}:${context.attempt}`,
           async () =>
-            loadSandboxResult(deps, context.runId, context.planned.node.id, context.attempt),
+            loadSandboxResult(
+              deps,
+              context.runId,
+              context.planned.node.id,
+              context.attempt,
+              context.itemKey,
+            ),
         );
         const artifact = collected.artifact;
         if (artifact === null) {
@@ -329,8 +401,9 @@ export function createRunFunction(deps: Dependencies) {
           nodeId: context.outputArtifact.id,
           attempt: context.attempt,
           inputHash: context.planned.inputHash,
+          ...(itemPart === '' ? {} : { itemKey }),
         };
-        await step.run(`record:${context.outputArtifact.id}:${context.attempt}`, async () => {
+        await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
           await recordScrubbedArtifact(deps, runId, stamped);
           // Terminal marker cleanup belongs after the artifact row is durable, in the same
           // memoized step: a replay that executes this step recreates the success path
@@ -367,13 +440,22 @@ export function createRunFunction(deps: Dependencies) {
         }
         const skillRef = stepNode.skillRef;
         try {
-          await step.run(`insights:${stepNode.id}:${context.attempt}`, async () => {
+          const insightItemPart =
+            context.itemKey === undefined || context.itemKey === ''
+              ? ''
+              : `:${context.itemKey}`;
+          await step.run(
+            `insights:${stepNode.id}${insightItemPart}:${context.attempt}`,
+            async () => {
             try {
               const insights = await recordSkillRunInsightsAtNodeEnd(deps.db, {
                 runId: context.runId,
                 workspaceId: row.workspaceId,
                 nodeId: stepNode.id,
                 attempt: context.attempt,
+                ...(context.itemKey === undefined || context.itemKey === ''
+                  ? {}
+                  : { itemKey: context.itemKey }),
                 skillId: skillRef.skillId,
                 skillVersion: skillRef.skillVersion,
                 variantId: skillRef.variant?.variantId ?? null,
@@ -396,7 +478,8 @@ export function createRunFunction(deps: Dependencies) {
               );
               return null;
             }
-          });
+          },
+          );
         } catch (error) {
           // Even a step-memoization failure must not break the run itself.
           console.error(
@@ -469,6 +552,7 @@ export function createRunFunction(deps: Dependencies) {
       // everything upstream of it is *not* being redone, so its bytes have to come from the
       // base run. Reading only this run's rows made the seed dispatch with an empty upstream.
       const seedArtifacts = await loadExistingArtifacts(deps, runId, row.baseRunId);
+      const itemConcurrency = parseItemConcurrency(process.env['SECONDLOOP_ITEM_CONCURRENCY']);
 
       const result = await interpreter.run({
         runId,
@@ -480,6 +564,16 @@ export function createRunFunction(deps: Dependencies) {
         alreadyEmitted,
         nextAttemptByNode: new Map(nextAttemptByNode),
         configDefaultsBySkill: await deps.skillConfigDefaults(),
+        ...(row.trialScope === null || row.trialScope === undefined
+          ? {}
+          : { trialScope: row.trialScope as TrialScope }),
+        ...(row.retryItemKeys === null || row.retryItemKeys === undefined
+          ? {}
+          : { itemSeedKeys: row.retryItemKeys as string[] }),
+        ...(Object.keys(row.frozenArtifacts).length === 0
+          ? {}
+          : { frozenLists: new Map(Object.entries(row.frozenArtifacts)) }),
+        ...(itemConcurrency === undefined ? {} : { itemConcurrency }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         // `single` keeps the walk at the seeded nodes; their dependants come back as
         // `stale` skips, which is how the canvas knows to show them out of date without
@@ -573,9 +667,10 @@ export async function outcomeForUnsuccessfulSandboxResult(
   nodeId: string,
   attempt: number,
   reported: RecordedSandboxResult,
+  itemKey?: string,
 ): Promise<NodeOutcome> {
   const usage: UsageReport | undefined =
-    reported.usage ?? (await loadSandboxResult(deps, runId, nodeId, attempt)).usage;
+    reported.usage ?? (await loadSandboxResult(deps, runId, nodeId, attempt, itemKey)).usage;
   return {
     status: reported.status === 'aborted' ? 'aborted' : 'failed',
     error: reported.error ?? `sandbox reported ${reported.status}`,
@@ -597,10 +692,11 @@ export async function loadOrProbeSandboxResult(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<RecordedSandboxResult | null> {
-  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt);
+  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt, itemKey);
   if (recorded !== null) return recorded;
-  if (await nodeWasAborted(deps, runId, nodeId, attempt)) {
+  if (await nodeWasAborted(deps, runId, nodeId, attempt, itemKey)) {
     return { status: 'aborted', error: 'aborted before the node reported a result' };
   }
   return null;
@@ -622,8 +718,9 @@ export async function nodeWasAborted(
   runId: string,
   nodeId: string,
   attempt = 1,
+  itemKey?: string,
 ): Promise<boolean> {
-  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt);
+  const recorded = await loadRecordedSandboxResult(deps, runId, nodeId, attempt, itemKey);
   if (recorded !== null) return false;
   const runRows = await deps.db
     .select({ status: runs.status })
@@ -631,7 +728,7 @@ export async function nodeWasAborted(
     .where(eq(runs.id, runId))
     .limit(1);
   if (runRows[0]?.status === 'aborted') return true;
-  const activeJobId = await deps.repository.getActiveJobId(runId, nodeId);
+  const activeJobId = await deps.repository.getActiveJobId(runId, nodeId, itemKey);
   return activeJobId === null;
 }
 
@@ -687,16 +784,22 @@ export async function loadExistingArtifacts(
     { current: ArtifactEnvelope[]; base: ArtifactEnvelope[] }
   >();
   for (const row of rows) {
-    const bucket = rowsByNode.get(row.nodeId) ?? { current: [], base: [] };
+    // Item-dimension rows are keyed per (node, itemKey) so one element step can seed N
+    // independent items; the aggregate row keeps the plain node id.
+    const key =
+      row.itemKey === undefined || row.itemKey === ''
+        ? row.nodeId
+        : `${row.nodeId}#${row.itemKey}`;
+    const bucket = rowsByNode.get(key) ?? { current: [], base: [] };
     if (row.runId === runId) bucket.current.push(toEnvelope(row));
     else bucket.base.push(toEnvelope(row));
-    rowsByNode.set(row.nodeId, bucket);
+    rowsByNode.set(key, bucket);
   }
 
   const byNode = new Map<string, ArtifactEnvelope>();
-  for (const [nodeId, { current, base }] of rowsByNode) {
+  for (const [key, { current, base }] of rowsByNode) {
     const chosen = pickArtifactRow(current.length > 0 ? current : base);
-    if (chosen !== undefined) byNode.set(nodeId, chosen);
+    if (chosen !== undefined) byNode.set(key, chosen);
   }
   return byNode;
 }
@@ -718,5 +821,15 @@ function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
       ? {}
       : { previewMeta: row.previewMeta as Record<string, unknown> }),
     origin: row.origin as ArtifactEnvelope['origin'],
+    ...(row.itemKey === undefined || row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+    ...(row.items === null || row.items === undefined ? {} : { items: row.items }),
+    ...(row.partial ? { partial: true } : {}),
   };
+}
+
+/** Parse `SECONDLOOP_ITEM_CONCURRENCY`; undefined when unset or invalid so the core default wins. */
+function parseItemConcurrency(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= 64 ? value : undefined;
 }

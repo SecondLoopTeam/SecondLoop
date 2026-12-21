@@ -1,19 +1,32 @@
 import type {
   ArtifactEnvelope,
+  ArtifactItem,
   ArtifactNode,
   BlackboardSnapshot,
   GraphIR,
   RerunScope,
   StepNode,
+  TrialScope,
 } from '../contracts/graph.js';
 import { projectLegacyBrowserConfig } from './config-compat.js';
 import {
+  actualVariantHash,
   computeInputHash,
   computeReferencedBlackboardHash,
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
   stepSourceIdentity,
 } from './input-hash.js';
+import {
+  applyItemSeed,
+  applyTrialScope,
+  deriveLineageId,
+  elementSourceEdge,
+  itemsOfArtifact,
+  resolveElementSourceArtifact,
+  sliceArtifactToItem,
+  virtualNodeId,
+} from './item-dimension.js';
 import { collectInterpolationReferences } from './interpolate.js';
 import {
   collectDownstream,
@@ -60,6 +73,18 @@ export interface PlannedStep {
   loopIteration: number;
   /** The effective config the step runs with, defaults already merged. */
   effectiveConfig: Record<string, unknown>;
+  /** Element item key (Issue #52 stage B); absent for a whole-step plan entry. */
+  itemKey?: string;
+  /** Runtime-derived lineage grouping; never stored on the graph or a draft. */
+  lineageId?: string;
+  /** Runtime-only virtual node id (`<nodeId>#<itemKey>`); never on the canvas. */
+  virtualNodeId?: string;
+  /** The source item this per-item execution consumes. */
+  element?: ArtifactItem;
+  /** True when this artifact covers only part of its source list (trial / partial failure). */
+  partial?: boolean;
+  /** Source elementIds injected for a `lineageInherit` main-line step (Issue #52 stage B). */
+  sourceElementIds?: string[];
 }
 
 export interface PlannedArtifact {
@@ -78,7 +103,7 @@ export interface PlannedArtifact {
  * the canvas has to be able to say so rather than implying the node was pruned by a branch
  * decision or was never in scope.
  */
-export type SkipReason = 'not_reachable' | 'pruned' | 'branch_not_selected' | 'stale' | 'relayed';
+export type SkipReason = 'not_reachable' | 'pruned' | 'branch_not_selected' | 'stale' | 'relayed' | 'frozen';
 
 export interface ExecutionPlan {
   /** Waves in execution order; nodes inside a wave may run in parallel. */
@@ -135,6 +160,12 @@ export interface PlanOptions {
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
   /** Per-node loop iteration counters, already resolved by the caller. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
+  /** Trial slice applied when an element edge fans a list out (Issue #52 stage B). */
+  trialScope?: TrialScope;
+  /** Retry seed: only these item keys execute; the rest are expected from the base run. */
+  itemSeedKeys?: readonly string[];
+  /** Frozen intermediate lists, keyed by the artifact node they replace. */
+  frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
 }
 
 function collectStepBlackboardReferences(
@@ -257,6 +288,33 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
     }
   }
 
+  // Frozen intermediate lists (Issue #52 stage B): a frozen artifact is seeded as if the
+  // producer had already run, and the producing step is skipped so its upstream work is not
+  // paid for again when a downstream trial reuses the frozen list.
+  const artifactsByNode = new Map<string, ArtifactEnvelope>(options.artifactsByNode);
+  const frozenProducerSteps = new Set<string>();
+  for (const [key, artifact] of options.frozenLists ?? []) {
+    let artifactNodeId = key;
+    const addressed = byId.get(key);
+    if (addressed !== undefined && isStepNode(addressed)) {
+      const producedEdge = graph.edges.find(
+        (edge) =>
+          edge.source === key &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      );
+      if (producedEdge !== undefined) artifactNodeId = producedEdge.target;
+    }
+    artifactsByNode.set(artifactNodeId, { ...artifact, nodeId: artifactNodeId });
+    const producerEdge = graph.edges.find(
+      (edge) =>
+        edge.target === artifactNodeId &&
+        edge.direction === 'step_to_artifact' &&
+        edge.kind === 'data',
+    );
+    if (producerEdge !== undefined) frozenProducerSteps.add(producerEdge.source);
+  }
+
   const waves = computeWaves(graph);
   const plannedWaves: ExecutionPlan['waves'] = [];
   const skipped: ExecutionPlan['skipped'] = [];
@@ -270,6 +328,8 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
       });
     } else if (pruned.has(node.id)) {
       skipped.push({ nodeId: node.id, reason: 'branch_not_selected' });
+    } else if (frozenProducerSteps.has(node.id)) {
+      skipped.push({ nodeId: node.id, reason: 'frozen' });
     }
   }
   const skippedIds = new Set(skipped.map((entry) => entry.nodeId));
@@ -295,23 +355,6 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         continue;
       }
 
-      const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, options.artifactsByNode);
-      const upstreamBySlot = new Map<string, ArtifactEnvelope[]>();
-      const dropRejected = downstreamOfCheckpoint.has(nodeId);
-      for (const [slot, artifacts] of rawBySlot) {
-        const kept = dropRejected
-          ? artifacts.filter((artifact) => !rejectedCandidateIds.has(artifact.nodeId))
-          : artifacts;
-        // A slot that only ever received a rejected candidate is not "empty input": the
-        // step must not run against a hole, so the whole slot disappears and the required-
-        // port check upstream is what reports it.
-        if (kept.length > 0) upstreamBySlot.set(slot, kept);
-      }
-      const upstreamArtifacts: ArtifactEnvelope[] = [];
-      for (const slot of [...upstreamBySlot.keys()].sort()) {
-        for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
-      }
-
       const loopIteration = options.loopIterationsByNode?.get(nodeId) ?? 0;
       // A private variant's config defaults come from the skill it was derived from, since
       // that is the declaration the operator started editing.
@@ -330,6 +373,86 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
               collectStepBlackboardReferences(node, effectiveConfig),
             );
 
+      const dropRejected = downstreamOfCheckpoint.has(nodeId);
+      const elementEdge = elementSourceEdge(graph, nodeId);
+      if (elementEdge !== undefined) {
+        const resolved = resolveElementSourceArtifact(graph, elementEdge.source, artifactsByNode);
+        // The source list may be produced later in this same run (a whole step upstream);
+        // the interpreter rebuilds the plan once it lands, so emitting nothing now is right.
+        if (resolved === undefined) continue;
+        const sourceItems = itemsOfArtifact(resolved.artifact);
+        const scoped = applyTrialScope(sourceItems, options.trialScope);
+        const selected = applyItemSeed(scoped.items, options.itemSeedKeys);
+        const truncated = scoped.truncated;
+        const lineageId = deriveLineageId(graph, elementEdge.source);
+        const variantHash = actualVariantHash(node);
+        const sourceElementIds = sourceItems.map((item) => item.elementId);
+        for (const item of selected) {
+          const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, artifactsByNode);
+          const upstreamBySlot = new Map<string, ArtifactEnvelope[]>();
+          for (const [slot, slotArtifacts] of rawBySlot) {
+            const kept = dropRejected
+              ? slotArtifacts.filter((artifact) => !rejectedCandidateIds.has(artifact.nodeId))
+              : slotArtifacts;
+            if (kept.length > 0) upstreamBySlot.set(slot, kept);
+          }
+          upstreamBySlot.set(elementEdge.slot, [
+            sliceArtifactToItem(resolved.artifact, item),
+          ]);
+          const upstreamArtifacts: ArtifactEnvelope[] = [];
+          for (const slot of [...upstreamBySlot.keys()].sort()) {
+            for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
+          }
+          const inputHash = computeInputHash({
+            upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
+            sourceIdentity: stepSourceIdentity(node),
+            nodeConfig: effectiveConfig,
+            blackboardContentHash: blackboardContributionHash,
+            humanRevisionInstructions: options.revisionInstructionsByNode?.get(nodeId) ?? [],
+            loopIteration,
+            lineageId,
+            itemKey: item.elementId,
+            actualVariantHash: variantHash,
+          });
+          const partial =
+            truncated || upstreamArtifacts.some((artifact) => artifact.partial === true);
+          steps.push({
+            node,
+            disposition: 'run',
+            inputHash,
+            upstreamBySlot,
+            upstreamArtifacts,
+            loopIteration,
+            effectiveConfig,
+            itemKey: item.elementId,
+            lineageId,
+            virtualNodeId: virtualNodeId(nodeId, item.elementId),
+            element: item,
+            ...(partial ? { partial: true } : {}),
+            ...(graph.edges.some((edge) => edge.target === nodeId && edge.lineageInherit === true)
+              ? { sourceElementIds }
+              : {}),
+          });
+        }
+        continue;
+      }
+
+      const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, artifactsByNode);
+      const upstreamBySlot = new Map<string, ArtifactEnvelope[]>();
+      for (const [slot, slotArtifacts] of rawBySlot) {
+        const kept = dropRejected
+          ? slotArtifacts.filter((artifact) => !rejectedCandidateIds.has(artifact.nodeId))
+          : slotArtifacts;
+        // A slot that only ever received a rejected candidate is not "empty input": the
+        // step must not run against a hole, so the whole slot disappears and the required-
+        // port check upstream is what reports it.
+        if (kept.length > 0) upstreamBySlot.set(slot, kept);
+      }
+      const upstreamArtifacts: ArtifactEnvelope[] = [];
+      for (const slot of [...upstreamBySlot.keys()].sort()) {
+        for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
+      }
+
       const inputHash = computeInputHash({
         upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
         sourceIdentity: stepSourceIdentity(node),
@@ -339,6 +462,18 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         loopIteration,
       });
 
+      const partial = upstreamArtifacts.some((artifact) => artifact.partial === true);
+      const lineageEdge = graph.edges.find(
+        (edge) => edge.target === nodeId && edge.lineageInherit === true,
+      );
+      const lineageSource =
+        lineageEdge === undefined
+          ? undefined
+          : resolveElementSourceArtifact(graph, lineageEdge.source, artifactsByNode);
+      const sourceElementIds =
+        lineageSource === undefined
+          ? undefined
+          : itemsOfArtifact(lineageSource.artifact).map((item) => item.elementId);
       steps.push({
         node,
         disposition: 'run',
@@ -347,6 +482,8 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         upstreamArtifacts,
         loopIteration,
         effectiveConfig,
+        ...(partial ? { partial: true } : {}),
+        ...(sourceElementIds === undefined ? {} : { sourceElementIds }),
       });
     }
 

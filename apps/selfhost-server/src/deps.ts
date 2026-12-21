@@ -1052,6 +1052,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         origin: row.origin as ArtifactEnvelope['origin'],
         ...(row.manifestUri === null ? {} : { manifestUri: row.manifestUri }),
         ...(row.previewMeta === null ? {} : { previewMeta: row.previewMeta as Record<string, unknown> }),
+        ...(row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+        ...(row.items === null || row.items === undefined ? {} : { items: row.items }),
+        ...(row.partial ? { partial: true } : {}),
       };
     },
     writeSkillPackage: async (nodeId: string, targetSkillId: string, graph: GraphIR) => {

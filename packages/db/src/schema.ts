@@ -11,11 +11,13 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type {
+  ArtifactItem,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
   SkillRunOutcome,
   SkillRunSignals,
   SkillVariantPackage,
+  TrialScope,
 } from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
@@ -49,6 +51,21 @@ export const runs = pgTable(
      * artifact set, so the seeded step dispatched with an empty `/workspace/input`.
      */
     baseRunId: text('base_run_id'),
+    /**
+     * Trial-run scope frozen at trigger time (Issue #52 stage B). Applied when a list fans
+     * out into per-element work; null for a formal full run.
+     */
+    trialScope: jsonb('trial_scope').$type<TrialScope | null>(),
+    /**
+     * Retry seed (Issue #52 stage B): only these item keys execute fresh, the successful
+     * items of `baseRunId` are reused from cache. Null means every item is in scope.
+     */
+    retryItemKeys: jsonb('retry_item_keys').$type<string[] | null>(),
+    /**
+     * Frozen intermediate lists (Issue #52 stage B), keyed by artifact node id -> frozen list
+     * row id. A run carrying one skips that upstream producer and reuses the frozen list.
+     */
+    frozenLists: jsonb('frozen_lists').$type<Record<string, string> | null>(),
     status: text('status').notNull(),
     /**
      * Operator bookmark (Issue #52 milestone 1). A favourite run is never pruned by the
@@ -115,11 +132,18 @@ export const artifacts = pgTable(
     previewMeta: jsonb('preview_meta'),
     /** `manual` marks a human-edited or human-adopted artifact; `run` a step's output. */
     origin: text('origin').notNull().default('run'),
+    /** Per-item identity (Issue #52 stage B); `''` is the whole-step / aggregate row. */
+    itemKey: text('item_key').notNull().default(''),
+    /** Structured per-element rows of a list artifact (Issue #52 stage B). */
+    items: jsonb('items').$type<ArtifactItem[] | null>(),
+    /** True when the artifact covers only part of its source list (trial / partial failure). */
+    partial: boolean('partial').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     uniqueIndex('artifacts_cache_idx').on(table.workspaceId, table.inputHash),
     index('artifacts_run_idx').on(table.runId, table.nodeId),
+    index('artifacts_run_node_item_idx').on(table.runId, table.nodeId, table.itemKey),
   ],
 );
 
@@ -281,6 +305,36 @@ export const runItems = pgTable(
     primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
     index('run_items_run_node_idx').on(table.runId, table.nodeId),
     index('run_items_state_idx').on(table.runId, table.state),
+  ],
+);
+
+/**
+ * A frozen intermediate list used as test data (Issue #52 stage B).
+ *
+ * Freezing copies one step's produced list artifact (its `items[]` and envelope) into an
+ * immutable row so a downstream trial or a single-step sample trial can skip that upstream
+ * step and reuse the exact bytes. Keyed by `(workspace, id)`; never updated after insert.
+ */
+export const frozenLists = pgTable(
+  'frozen_lists',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    sourceRunId: text('source_run_id').notNull(),
+    /** The artifact node whose produced list was frozen. */
+    sourceNodeId: text('source_node_id').notNull(),
+    /** The frozen envelope (type, summary, storageUri, sizeBytes, items, inputHash, ...). */
+    artifact: jsonb('artifact').notNull(),
+    /** How many list items the frozen artifact carries. */
+    itemCount: integer('item_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('frozen_lists_workspace_source_idx').on(
+      table.workspaceId,
+      table.sourceNodeId,
+      table.createdAt,
+    ),
   ],
 );
 

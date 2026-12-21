@@ -8,7 +8,9 @@ import type {
   NodeBudget,
   ReservationReleaseReason,
   RerunScope,
+  RunItemState,
   SandboxResultStatus,
+  TrialScope,
   UsageReport,
 } from '../contracts/graph.js';
 import type { SkillProcessSummary } from '../contracts/skill-evolution.js';
@@ -44,12 +46,20 @@ export interface TriggerRunParams {
   revisionInstruction?: string;
   /** 人工接力：以人工产物替代某个步骤的产出产物。 */
   humanRelay?: { nodeId: string; artifact: ArtifactEnvelope };
+  /** 试跑抽样范围（Issue #52 stage B），冻结在 runs.trial_scope。 */
+  trialScope?: TrialScope;
+  /** 仅重试失败项：新 Run 的 itemKeys 种子。 */
+  itemSeedKeys?: string[];
+  /** 冻结的中间列表：artifact 节点 id -> frozenListId 映射，冻结在 runs.frozen_lists。 */
+  frozenLists?: Record<string, string>;
 }
 
 export interface SendSandboxResultParams {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); ''/absent is the whole-step case. */
+  itemKey?: string;
   idempotencyKey: string;
   status: SandboxResultStatus;
   artifacts?: ArtifactEnvelope[];
@@ -90,6 +100,8 @@ export interface DispatchSkillJobParams {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for whole-step dispatches. */
+  itemKey?: string;
   skillUri: string;
   /**
    * A draft-private variant's SKILL.md body. When present it replaces the file under
@@ -315,6 +327,30 @@ export interface TransitionNodeStateCasParams {
   patch?: Record<string, unknown>;
 }
 
+export interface RunItemRecord {
+  runId: string;
+  nodeId: string;
+  itemKey: string;
+  lineageId: string | null;
+  attempt: number;
+  state: RunItemState;
+  variantHash: string | null;
+  inputHash: string | null;
+  error: string | null;
+}
+
+export interface RecordRunItemParams {
+  runId: string;
+  nodeId: string;
+  itemKey: string;
+  lineageId?: string | null;
+  attempt: number;
+  state: RunItemState;
+  variantHash?: string | null;
+  inputHash?: string | null;
+  error?: string | null;
+}
+
 export interface RepositoryPort {
   /** Returns false when the CAS lost the race — never throws for a lost race. */
   transitionNodeStateCas(params: TransitionNodeStateCasParams): Promise<boolean>;
@@ -323,16 +359,28 @@ export interface RepositoryPort {
     workspaceId: string,
     inputHash: string,
   ): Promise<ArtifactEnvelope | null>;
-  recordActiveJob(runId: string, nodeId: string, attempt: number, jobId: string): Promise<void>;
-  getActiveJobId(runId: string, nodeId: string): Promise<string | null>;
+  recordActiveJob(
+    runId: string,
+    nodeId: string,
+    attempt: number,
+    jobId: string,
+    itemKey?: string,
+  ): Promise<void>;
+  getActiveJobId(runId: string, nodeId: string, itemKey?: string): Promise<string | null>;
   /**
-   * Drop the active-job marker for one node of a run.
+   * Drop the active-job marker for one node (or one item) of a run.
    *
    * Optional only so existing in-memory/test implementations of the port stay valid; the
    * selfhost repository always provides it, and every terminal/abort path clears through
    * this port rather than reaching into `@secondloop/db` directly.
    */
-  clearActiveJob?(runId: string, nodeId: string): Promise<void>;
+  clearActiveJob?(runId: string, nodeId: string, itemKey?: string): Promise<void>;
+  /**
+   * Item-dimension persistence (Issue #52 stage B). Optional so pre-stage-B in-memory
+   * doubles keep compiling; the selfhost repository implements both.
+   */
+  recordRunItem?(params: RecordRunItemParams): Promise<void>;
+  listRunItems?(runId: string, nodeId?: string): Promise<RunItemRecord[]>;
 }
 
 export interface InvokeFastNodeParams {

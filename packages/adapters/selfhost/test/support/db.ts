@@ -43,6 +43,8 @@ const MIGRATIONS = [
   // Issue #52 stage B: item dimension (run_items + item_key on the run/result/approval/job/
   // insight/event tables). The runtime insert references item_key, so the harness must apply it.
   '0015_item_dimension.sql',
+  // Issue #52 stage B: trial scope, frozen lists and the item-dimension artifact columns.
+  '0016_item_pipeline_trial_freeze.sql',
 ];
 
 export interface TestDatabase {
@@ -140,6 +142,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0015 creates `run_items` and adds `item_key` to several tables. Guard on the
   // `sandbox_results.item_key` column it adds so a re-run of the whole file is a no-op.
   '0015_item_dimension.sql': { table: 'sandbox_results', column: 'item_key' },
+  // 0016 adds trial/frozen-list columns, `frozen_lists` and the item-dimension artifact
+  // columns. Guard on `artifacts.item_key` so a re-run of the whole file is a no-op.
+  '0016_item_pipeline_trial_freeze.sql': { table: 'artifacts', column: 'item_key' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

@@ -1262,8 +1262,20 @@ export async function startSandboxStep(
   // (Issue #30 rework P1-4): the gateways check `isJobActive` unconditionally, so waiting
   // until dispatch returns would race the first request into a spurious 401. The row is
   // re-keyed to the real job id below, or rolled back when dispatch fails.
-  const provisionalJobId = `pending:${context.runId}:${step.id}:${String(attempt)}`;
-  await deps.repository.recordActiveJob(context.runId, step.id, attempt, provisionalJobId);
+  const itemPart =
+    context.itemKey === undefined || context.itemKey === '' ? '' : `:${context.itemKey}`;
+  const provisionalJobId = `pending:${context.runId}:${step.id}${itemPart}:${String(attempt)}`;
+  if (context.itemKey === undefined || context.itemKey === '') {
+    await deps.repository.recordActiveJob(context.runId, step.id, attempt, provisionalJobId);
+  } else {
+    await deps.repository.recordActiveJob(
+      context.runId,
+      step.id,
+      attempt,
+      provisionalJobId,
+      context.itemKey,
+    );
+  }
 
   // A browser-capable skill gets a short-lived, job-scoped MCP token instead of any Cookie
   // or CDP endpoint. Non-browser steps get nothing and their container env is unchanged.
@@ -1271,6 +1283,9 @@ export async function startSandboxStep(
     runId: context.runId,
     nodeId: step.id,
     attempt,
+    ...(context.itemKey === undefined || context.itemKey === ''
+      ? {}
+      : { itemKey: context.itemKey }),
     // A draft variant lives under its base skill's id on disk (`plan.ts` resolves the same
     // way), so references/ must be looked up via baseSkillId when it differs.
     skillUri: `skill://${step.skillRef?.variant?.baseSkillId ?? step.skillRef?.skillId ?? step.id}`,
@@ -1302,7 +1317,10 @@ export async function startSandboxStep(
     callbackUrl: `${deps.config.controlBaseUrl}/api/internal/sandbox-callback`,
     // Derived, not random: a replayed dispatch of the same attempt must present the same
     // secret, or the callback from the first container would fail verification.
-    callbackSecret: `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`,
+    callbackSecret:
+      context.itemKey === undefined || context.itemKey === ''
+        ? `${deps.config.signingSecret}:${context.runId}:${step.id}:${attempt}`
+        : `${deps.config.signingSecret}:${context.runId}:${step.id}:${context.itemKey}:${attempt}`,
     lifecycleMode: 'ephemeral',
     // Carry the operator's correction notes onto the dispatch payload. The fast tier folds
     // them into its prompt; the sandbox tier receives them here so a "retry with a revision
@@ -1318,11 +1336,24 @@ export async function startSandboxStep(
   const dispatched = await deps.sandbox
     .dispatchSkillJob(dispatchPayload)
     .catch(async (error: unknown) => {
-      await deps.repository.clearActiveJob?.(context.runId, step.id).catch(() => undefined);
+      await (context.itemKey === undefined || context.itemKey === ''
+        ? deps.repository.clearActiveJob?.(context.runId, step.id)
+        : deps.repository.clearActiveJob?.(context.runId, step.id, context.itemKey)
+      )?.catch(() => undefined);
       throw error;
     });
 
-  await deps.repository.recordActiveJob(context.runId, step.id, attempt, dispatched.jobId);
+  if (context.itemKey === undefined || context.itemKey === '') {
+    await deps.repository.recordActiveJob(context.runId, step.id, attempt, dispatched.jobId);
+  } else {
+    await deps.repository.recordActiveJob(
+      context.runId,
+      step.id,
+      attempt,
+      dispatched.jobId,
+      context.itemKey,
+    );
+  }
 
   return {
     jobId: dispatched.jobId,

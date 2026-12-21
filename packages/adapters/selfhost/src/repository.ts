@@ -45,10 +45,12 @@ export function createSelfhostRepository(
       cas.saveRunSnapshot(runId, graph, blackboard),
     findCachedArtifactByInputHash: (workspaceId, inputHash) =>
       cas.findCachedArtifactByInputHash(workspaceId, inputHash),
-    recordActiveJob: (runId, nodeId, attempt, jobId) =>
-      cas.recordActiveJob(runId, nodeId, attempt, jobId),
-    getActiveJobId: (runId, nodeId) => cas.getActiveJobId(runId, nodeId),
-    clearActiveJob: (runId, nodeId) => cas.clearActiveJob(runId, nodeId),
+    recordActiveJob: (runId, nodeId, attempt, jobId, itemKey) =>
+      cas.recordActiveJob(runId, nodeId, attempt, jobId, itemKey),
+    getActiveJobId: (runId, nodeId, itemKey) => cas.getActiveJobId(runId, nodeId, itemKey),
+    clearActiveJob: (runId, nodeId, itemKey) => cas.clearActiveJob(runId, nodeId, itemKey),
+    recordRunItem: (params) => cas.recordRunItem(params),
+    listRunItems: (runId, nodeId) => cas.listRunItems(runId, nodeId),
   };
 
   const seed: RepositorySeed = {
@@ -108,6 +110,9 @@ export function createSelfhostRepository(
           manifestUri: artifact.manifestUri ?? null,
           previewMeta: artifact.previewMeta ?? null,
           origin: artifact.origin ?? 'run',
+          itemKey: artifact.itemKey ?? '',
+          items: artifact.items ?? null,
+          partial: artifact.partial === true,
         })
         .onConflictDoUpdate({
           target: [artifacts.workspaceId, artifacts.inputHash],
@@ -123,6 +128,9 @@ export function createSelfhostRepository(
             manifestUri: artifact.manifestUri ?? null,
             previewMeta: artifact.previewMeta ?? null,
             origin: artifact.origin ?? 'run',
+            itemKey: artifact.itemKey ?? '',
+            items: artifact.items ?? null,
+            partial: artifact.partial === true,
           },
         });
     },

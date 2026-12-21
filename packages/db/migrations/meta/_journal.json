@@ -113,6 +113,13 @@
 			"when": 1796256800000,
 			"tag": "0015_item_dimension",
 			"breakpoints": true
+		},
+		{
+			"idx": 16,
+			"version": "7",
+			"when": 1796260400000,
+			"tag": "0016_item_pipeline_trial_freeze",
+			"breakpoints": true
 		}
 	]
 }

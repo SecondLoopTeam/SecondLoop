@@ -40,6 +40,9 @@ const DDL = [
     "blackboard_snapshot" jsonb NOT NULL,
     "start_node_ids" jsonb,
     "base_run_id" text,
+    "trial_scope" jsonb,
+    "retry_item_keys" jsonb,
+    "frozen_lists" jsonb,
     "status" text NOT NULL,
     "favorite" boolean DEFAULT false NOT NULL,
     "locked_at" timestamp with time zone,
@@ -56,7 +59,11 @@ const DDL = [
     "node_id" text NOT NULL, "attempt" integer NOT NULL, "input_hash" text NOT NULL,
     "type" text NOT NULL, "summary" text NOT NULL, "storage_uri" text NOT NULL,
     "size_bytes" bigint NOT NULL, "manifest_uri" text, "preview_meta" jsonb,
-    "origin" text DEFAULT 'run' NOT NULL, "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    "origin" text DEFAULT 'run' NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
+    "items" jsonb,
+    "partial" boolean DEFAULT false NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "sandbox_results" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,

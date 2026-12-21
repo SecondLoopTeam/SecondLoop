@@ -17,8 +17,9 @@ export async function loadSandboxArtifact(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<ArtifactEnvelope | null> {
-  return (await loadSandboxResult(deps, runId, nodeId, attempt)).artifact;
+  return (await loadSandboxResult(deps, runId, nodeId, attempt, itemKey)).artifact;
 }
 
 /**
@@ -34,16 +35,18 @@ export async function loadSandboxResult(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<{ artifact: ArtifactEnvelope | null; usage?: UsageReport }> {
   const rows = await deps.db
     .select()
     .from(sandboxResults)
-    // Pinned to one attempt: an earlier timed-out attempt for the same node also has a
-    // row, and reading it would hand the run an artifact the operator already rejected.
+    // Pinned to one attempt (and item): an earlier timed-out attempt or a sibling item also
+    // has a row, and reading it would hand the run bytes it did not ask for.
     .where(
       and(
         eq(sandboxResults.runId, runId),
         eq(sandboxResults.nodeId, nodeId),
+        eq(sandboxResults.itemKey, itemKey ?? ''),
         eq(sandboxResults.attempt, attempt),
       ),
     )
@@ -81,6 +84,7 @@ export async function loadRecordedSandboxResult(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<RecordedSandboxResult | null> {
   const rows = await deps.db
     .select()
@@ -89,6 +93,7 @@ export async function loadRecordedSandboxResult(
       and(
         eq(sandboxResults.runId, runId),
         eq(sandboxResults.nodeId, nodeId),
+        eq(sandboxResults.itemKey, itemKey ?? ''),
         eq(sandboxResults.attempt, attempt),
       ),
     )

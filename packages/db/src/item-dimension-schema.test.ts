@@ -90,7 +90,7 @@ describe('item-dimension schema (Issue #52 stage B)', () => {
     );
   });
 
-  it('registers the migration in the drizzle journal as the newest (idx 15)', () => {
+  it('registers the migrations in the drizzle journal with contiguous indices', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string }> };
@@ -98,10 +98,15 @@ describe('item-dimension schema (Issue #52 stage B)', () => {
       idx: 15,
       tag: '0015_item_dimension',
     });
+    expect(
+      journal.entries.find((entry) => entry.tag === '0016_item_pipeline_trial_freeze'),
+    ).toMatchObject({
+      idx: 16,
+      tag: '0016_item_pipeline_trial_freeze',
+    });
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
-    expect(journal.entries.at(-1)?.tag).toBe('0015_item_dimension');
   });
 });
 
@@ -155,7 +160,15 @@ describe('item-dimension migration on a fresh empty database', () => {
         where table_schema = 'public' and column_name = 'item_key'
       `;
       expect(itemKeyTables.map((row) => row.table_name).sort()).toEqual(
-        ['active_jobs', 'approvals', 'canvas_events', 'run_items', 'sandbox_results', 'skill_run_insights'],
+        [
+          'active_jobs',
+          'approvals',
+          'artifacts',
+          'canvas_events',
+          'run_items',
+          'sandbox_results',
+          'skill_run_insights',
+        ],
       );
 
       const canvasItemKey = await sql<{ is_nullable: string }[]>`
@@ -163,6 +176,37 @@ describe('item-dimension migration on a fresh empty database', () => {
         where table_schema = 'public' and table_name = 'canvas_events' and column_name = 'item_key'
       `;
       expect(canvasItemKey[0]?.is_nullable).toBe('YES');
+
+      // Issue #52 stage B migration 0016: trial/frozen-list persistence + artifact item cols.
+      const runColumns = await sql<{ column_name: string }[]>`
+        select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'runs'
+      `;
+      expect(runColumns.map((row) => row.column_name)).toEqual(
+        expect.arrayContaining(['trial_scope', 'retry_item_keys', 'frozen_lists']),
+      );
+      const artifactColumns = await sql<{ column_name: string }[]>`
+        select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'artifacts'
+      `;
+      expect(artifactColumns.map((row) => row.column_name)).toEqual(
+        expect.arrayContaining(['item_key', 'items', 'partial']),
+      );
+      const frozenLists = await sql<{ column_name: string }[]>`
+        select column_name from information_schema.columns
+        where table_schema = 'public' and table_name = 'frozen_lists'
+      `;
+      expect(frozenLists.map((row) => row.column_name)).toEqual(
+        expect.arrayContaining([
+          'id',
+          'workspace_id',
+          'source_run_id',
+          'source_node_id',
+          'artifact',
+          'item_count',
+          'created_at',
+        ]),
+      );
 
       const indexes = await sql<{ indexname: string; indexdef: string }[]>`
         select indexname, indexdef from pg_indexes

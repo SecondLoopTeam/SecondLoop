@@ -90,6 +90,9 @@ export function createSelfhostDurableRunner(
         baseRunId,
         revisionInstruction,
         humanRelay,
+        trialScope,
+        itemSeedKeys,
+        frozenLists,
       } = params;
 
       const inserted = await insertOnce(() =>
@@ -111,6 +114,9 @@ export function createSelfhostDurableRunner(
             // artifacts were never carried into the new run.
             ...(startNodeIds === undefined ? {} : { startNodeIds }),
             ...(baseRunId === undefined ? {} : { baseRunId }),
+            ...(trialScope === undefined ? {} : { trialScope }),
+            ...(itemSeedKeys === undefined ? {} : { retryItemKeys: itemSeedKeys }),
+            ...(frozenLists === undefined ? {} : { frozenLists }),
             status: 'queued',
           })
           .onConflictDoNothing()
@@ -136,6 +142,9 @@ export function createSelfhostDurableRunner(
           // without a migration for a value that never changes after trigger.
           ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
           ...(humanRelay === undefined ? {} : { humanRelay }),
+          ...(trialScope === undefined ? {} : { trialScope }),
+          ...(itemSeedKeys === undefined ? {} : { itemSeedKeys }),
+          ...(frozenLists === undefined ? {} : { frozenLists }),
         },
       });
     },
@@ -190,7 +199,7 @@ export function createSelfhostDurableRunner(
     },
 
     async sendSandboxResult(params: SendSandboxResultParams): Promise<void> {
-      const { runId, nodeId, attempt, idempotencyKey, status } = params;
+      const { runId, nodeId, attempt, idempotencyKey, status, itemKey } = params;
 
       // Issue #33 WP5: the container's reported error and each artifact's summary are output
       // text that may echo a sensitive value. Scrub them against the run's known secrets here,
@@ -224,6 +233,7 @@ export function createSelfhostDurableRunner(
             runId,
             nodeId,
             attempt,
+            itemKey: itemKey ?? '',
             idempotencyKey,
             status,
             artifacts,
@@ -248,6 +258,7 @@ export function createSelfhostDurableRunner(
           runId,
           nodeId,
           attempt,
+          ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
           idempotencyKey,
           status,
           ...(error === undefined ? {} : { error }),

@@ -66,6 +66,8 @@ export interface SandboxJobCallbackBody {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for whole-step jobs. */
+  itemKey?: string;
   idempotencyKey: string;
   status: SandboxResultStatus;
   artifacts: ArtifactEnvelope[];
@@ -594,6 +596,9 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       runId: record.params.runId,
       nodeId: record.params.nodeId,
       attempt: record.params.attempt,
+      ...(record.params.itemKey === undefined || record.params.itemKey === ''
+        ? {}
+        : { itemKey: record.params.itemKey }),
       // Stable for the life of the job, so a duplicate POST is idempotent at the receiver.
       idempotencyKey: `sandbox-result:${record.jobId}`,
       status,

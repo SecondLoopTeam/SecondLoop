@@ -494,6 +494,16 @@ export interface ArtifactEnvelope {
   /** `manual` marks an artifact a human edited or adopted instead of a step output;
    * `human_relay` marks an artifact a human supplied in place of a failed step's output. */
   origin?: 'run' | 'manual' | 'human_relay';
+  /**
+   * Per-item identity of an element-fanout artifact (Issue #52 stage B). `''`/absent is the
+   * whole-step (or aggregated list) case. Runtime-derived; never on the canvas.
+   */
+  itemKey?: string;
+  /**
+   * True when the artifact covers only part of its source list (a trial scope or a partial
+   * failure policy dropped some items). Marked so it is never mistaken for a complete result.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -534,12 +544,54 @@ export interface CanvasStreamEvent {
   runId: string;
   nodeId: string;
   attempt: number;
+  /**
+   * Per-item annotation for element-fanout work (Issue #52 stage B). Absent on whole-step
+   * events; carried so the progress matrix and review console can match one item's stream.
+   */
+  itemKey?: string;
   /** Monotonic per Run; lets a reconnecting client replay with afterSeq. */
   seq: number;
   ts: number;
   kind: CanvasStreamEventKind;
   payload: Record<string, unknown>;
 }
+
+/**
+ * Trial-run scope (Issue #52 stage B). Frozen onto `runs.trial_scope` at trigger time and
+ * applied when a list fans out into per-element work, so a trial only pays for a slice.
+ */
+export type TrialScopeMode =
+  | 'firstN'
+  | 'sample'
+  | 'specific'
+  // Compatibility aliases the stage-B UI may send; normalised by the server before freezing.
+  | 'single'
+  | 'first_n'
+  | 'selected'
+  | 'all';
+
+export interface TrialScope {
+  mode: TrialScopeMode;
+  /** `firstN` / `sample`: how many items to take. */
+  n?: number;
+  /** `specific`: the exact source item keys to run. */
+  itemKeys?: string[];
+}
+
+/**
+ * Per-item lifecycle state (Issue #52 stage B), matching the closed set persisted in
+ * `run_items.state`. `awaiting_approval`/`approved`/`rejected` are the human-checkpoint states.
+ */
+export type RunItemState =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'excluded'
+  | 'aborted';
 
 /**
  * Payload of a `browser_pointer` canvas event (Issue #26).

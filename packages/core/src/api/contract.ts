@@ -8,9 +8,11 @@ import type {
   MediaKind,
   PortSpec,
   RerunScope,
+  RunItemState,
   SourceAttachment,
   SourceInput,
   StepNode,
+  TrialScope,
   UsageReport,
 } from '../contracts/graph.js';
 import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contracts/browser.js';
@@ -353,11 +355,66 @@ export interface StartRunRequest {
    * with a readable 400 rather than failing later inside the browser step.
    */
   accountSelections?: Record<string, string>;
+  /**
+   * Trial-run scope (Issue #52 stage B). Frozen onto `runs.trial_scope` and applied when an
+   * element edge fans a list out; absent means a formal full run.
+   */
+  trialScope?: TrialScope;
+  /**
+   * Frozen intermediate lists to reuse (Issue #52 stage B), keyed by artifact node id ->
+   * frozen list id. Downstream trial runs skip the frozen producer and consume these bytes.
+   */
+  frozenLists?: Record<string, string>;
 }
 
 export interface StartRunResponse {
   runId: string;
   status: RunView['status'];
+}
+
+/** Freeze one node's produced list as immutable test data (Issue #52 stage B). */
+export interface FreezeListRequest {
+  /** Step or produced artifact node id; resolved to the artifact node it produces. */
+  nodeId: string;
+}
+
+export interface FreezeListResponse {
+  frozenListId: string;
+  /** The resolved artifact node whose list was frozen. */
+  nodeId: string;
+  count: number;
+}
+
+/** Single-step sample trial for one item (Issue #52 stage B). */
+export interface SampleTrialRequest {
+  itemKey: string;
+  /** Optional partial StepNode patch applied only to this trial's frozen snapshot. */
+  patch?: Partial<StepNode>;
+}
+
+export interface SampleTrialResponse {
+  runId: string;
+}
+
+/** One row of the per-node item progress matrix (Issue #52 stage B). */
+export interface RunNodeItemView {
+  itemKey: string;
+  elementId?: string;
+  title?: string;
+  state: RunItemState;
+  attempt: number;
+  durationMs?: number;
+  tokens?: number;
+  variantHash?: string;
+  error?: string;
+  preview?: { kind: MediaKind; url?: string; text?: string };
+}
+
+export interface NodeItemsResponse {
+  nodeId: string;
+  /** True when the node's items release without a per-item human checkpoint. */
+  autoRelease: boolean;
+  items: RunNodeItemView[];
 }
 
 /** The new run a single-node rerun started. */
