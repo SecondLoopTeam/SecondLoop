@@ -202,7 +202,7 @@ describe('pending approval button classes', () => {
   it('hides the pending button when nothing is pending and pulses it when there is', () => {
     // A zero-count button rendered as an empty gray dot; it is omitted entirely now, so no
     // blank control sits in the bar, and the dot pulses only when it counts something.
-    expect(topBar).toContain('props.pendingApprovals > 0 || props.pendingLogins > 0 ? (');
+    expect(topBar).toContain("primaryPendingLabel(props) === '' ? null : (");
     expect(topBar).toContain('animate-pulse');
     expect(topBar).not.toContain('opacity-40');
   });

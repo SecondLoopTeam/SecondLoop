@@ -13,6 +13,9 @@ import {
   laneCounts,
   laneFanoutLabel,
   laneForStep,
+  lineageFamilyKey,
+  lineageFamilyLaneIds,
+  lineageFamilySourceIds,
   normalizeItemState,
   parallelTrackLines,
   progressSegments,
@@ -194,5 +197,39 @@ describe('item state normalisation + aggregate progress', () => {
     expect(isRuntimeCount(undefined)).toBe(false);
     expect(itemCountBadge([{ state: 'pending' }, { state: 'pending' }])).toBe('×2');
     expect(isRuntimeCount([{ state: 'pending' }])).toBe(true);
+  });
+});
+
+describe('lineage families', () => {
+  function familyGraph(): GraphIR {
+    const base = graph();
+    return {
+      ...base,
+      edges: [
+        ...base.edges,
+        // A second independent lane over a *different* source: not the same family.
+        edge({
+          id: 'e-indep-2',
+          source: 'out-outline',
+          target: 's-scripts',
+          fanout: 'element',
+        }),
+      ],
+    };
+  }
+
+  it('groups every lane that resumes the same source list the same way', () => {
+    const g = familyGraph();
+    const family = lineageFamilyLaneIds(g, 'lane:e-same');
+    expect([...family]).toEqual(['lane:e-same']);
+    expect(lineageFamilyKey(deriveConcurrencyLanes(g)[0]!)).toBe('same-source:list-videos');
+    expect([...lineageFamilySourceIds(g, 'lane:e-same')]).toEqual(['list-videos']);
+  });
+
+  it('does not light an independent lane when a same-source lane is hovered', () => {
+    const g = familyGraph();
+    expect(lineageFamilyLaneIds(g, 'lane:e-same').has('lane:e-indep')).toBe(false);
+    expect(lineageFamilyLaneIds(g, 'lane:e-indep').has('lane:e-indep-2')).toBe(false);
+    expect(lineageFamilyLaneIds(g, null).size).toBe(0);
   });
 });

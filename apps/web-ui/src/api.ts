@@ -760,6 +760,18 @@ export function freezeList(runId: string, nodeId: string): Promise<FreezeListRes
 }
 
 /**
+ * `GET /workflows/:graphId/frozen-lists` — the frozen lists this workflow already has.
+ *
+ * The body shape is left to `parseFrozenLists`, because the route is shared with the control
+ * plane's own implementation and a page load must not break just because the envelope is an
+ * array rather than `{ frozenLists: [...] }`. A failure here is tolerated by the caller: the
+ * badge simply stays off.
+ */
+export function getWorkflowFrozenLists(graphId: string): Promise<unknown> {
+  return sendJson<unknown>(`/workflows/${encodeURIComponent(graphId)}/frozen-lists`, 'GET');
+}
+
+/**
  * What a sample trial returns.
  *
  * The B1 route starts a child run seeded with one item and answers `{ runId }`; the UI

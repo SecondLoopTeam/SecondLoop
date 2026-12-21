@@ -106,7 +106,8 @@ describe('BatchReviewConsole static markup', () => {
     // P2 contrast: the excluded row is struck through on the ≥3:1 ink token.
     expect(html).toContain('text-excluded-ink line-through');
     // The filter bar is horizontally compact/scrollable at narrow widths.
-    expect(html).toContain('overflow-x-auto whitespace-nowrap');
+    expect(html).toContain('flex-wrap items-center gap-1');
+    expect(html).not.toContain('overflow-x-auto whitespace-nowrap');
   });
 });
 
@@ -181,6 +182,63 @@ describe('BatchReviewConsole interactions', () => {
     expect(handlers.onRetryFailed).toHaveBeenLastCalledWith();
     click(container, '[data-matrix-retry="k4"]');
     expect(handlers.onRetryFailed).toHaveBeenCalledWith(['k4']);
+  });
+
+  it('selects a row without nesting a button in a button', () => {
+    const { container } = mount();
+    const row = container.querySelector('[data-review-row="k4"]');
+    expect(row).not.toBeNull();
+    expect(row?.tagName).toBe('DIV');
+    expect(row?.getAttribute('role')).toBe('button');
+    expect(row?.getAttribute('tabindex')).toBe('0');
+    // The retry control is a real button *inside* the row: valid HTML once the row is a div.
+    expect(row?.querySelector('button[data-row-retry]')?.tagName).toBe('BUTTON');
+    click(container, '[data-review-row="k2"]');
+    expect(container.querySelector('[data-review-row="k2"]')?.getAttribute('aria-current')).toBe('true');
+  });
+
+  it('shows 正在重试失败项… while the retry child run is still queued', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    let finishRetry: () => void = () => undefined;
+    const retry = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRetry = resolve;
+        }),
+    );
+    const base = {
+      nodeId: 's-comments',
+      nodeLabel: '20份评论',
+      runId: 'run-1',
+      onClose: () => undefined,
+      onItemApproval: () => undefined,
+      onBatchApproval: () => undefined,
+      onSetAutoRelease: () => undefined,
+      onOpenAgent: () => undefined,
+      onRetryFailed: retry,
+    };
+    act(() => {
+      root.render(<BatchReviewConsole {...base} response={response()} runStatus="succeeded" />);
+    });
+    act(() => {
+      container
+        .querySelector('[data-retry-failed="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(retry).toHaveBeenCalled();
+    // The shell followed the new child run: its item list is empty and the run is queued.
+    act(() => {
+      root.render(<BatchReviewConsole {...base} response={undefined} runStatus="queued" />);
+    });
+    expect(container.querySelector('[data-review-retrying="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('正在重试失败项…');
+    expect(container.textContent).not.toContain('这个节点还没有产出条目。');
+    await act(async () => {
+      finishRetry();
+    });
   });
 
   it('toggles readable layout vs raw editor', () => {

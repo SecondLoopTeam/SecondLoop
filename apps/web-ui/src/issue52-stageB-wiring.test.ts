@@ -29,6 +29,10 @@ const artifactCard = readFileSync(
   new URL('../../../packages/ui-canvas/src/ArtifactCard.tsx', import.meta.url),
   'utf8',
 );
+const stepCard = readFileSync(
+  new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
+  'utf8',
+);
 
 describe('stage B API contract', () => {
   it('wires the items + approval + auto-release + retry routes', () => {
@@ -122,10 +126,16 @@ describe('canvas flat-tiled concurrency visuals', () => {
     expect(overlay).toContain('fanoutStrandPaths');
     expect(overlay).toContain('parallelTrackLines');
     expect(overlay).toContain('convergenceStrandPaths');
-    expect(overlay).toContain('progressSummary');
+    expect(overlay).toContain('itemCountBadge');
     expect(overlay).toContain('data-fanout-badge');
-    expect(overlay).toContain('data-concurrency-progress');
     expect(overlay).toContain('border-dashed');
+    // The progress line lives inside the step card now, so the layout sizes can contain it.
+    expect(stepCard).toContain('data-concurrency-progress');
+    expect(stepCard).toContain('progressSummary');
+    expect(overlay).not.toContain('data-concurrency-progress');
+    // The swimlanes are painted inside the flow viewport, not under its opaque canvas layer.
+    expect(canvas).toContain('ViewportPortal');
+    expect(canvas).toContain('space="flow"');
   });
 });
 
@@ -187,7 +197,9 @@ describe('full-screen batch review console + progress matrix', () => {
     expect(console_).toContain('一键仅重试失败项');
     expect(console_).toContain('onRetryFailed([itemKey])');
     expect(console_).toContain('text-excluded-ink line-through');
-    expect(console_).toContain('overflow-x-auto whitespace-nowrap');
+    // Six filters wrap inside the 300px column instead of scrolling off its right edge.
+    expect(console_).toContain('flex shrink-0 flex-wrap items-center gap-1');
+    expect(console_).not.toContain('overflow-x-auto whitespace-nowrap');
   });
 
   it('is mounted and wired by the shell', () => {
@@ -197,27 +209,30 @@ describe('full-screen batch review console + progress matrix', () => {
     expect(app).toContain('handleSetAutoRelease');
     expect(app).toContain('handleRetryFailedItems');
     expect(app).toContain('handleSampleTrial');
-    expect(app).toContain('pendingReviewText');
-    expect(app).toContain('data-pending-review-entry');
+    expect(app).toContain('pendingReviewEntry');
+    expect(topBar).toContain('data-pending-review-entry');
   });
 });
 
 describe('trial-run three tiers + freeze list', () => {
   it('sits beside the run button and posts trialScope', () => {
     expect(topBar).toContain('trialSlot');
-    expect(topBar).toContain('concurrencyReviewSlot');
+    expect(topBar).toContain('pendingReview');
     expect(app).toContain('<TrialRunControls');
     expect(app).toContain('buildTrialScope(trialState)');
     expect(app).toContain('...(trialScope === undefined ? {} : { trialScope })');
     expect(app).toContain('setTrialRunIds');
     expect(app).toContain('trialRun={trialRun}');
     expect(app).toContain('handleTrialToFull');
-    expect(trial).toContain('试跑 1 条');
-    expect(trial).toContain('前 N 条');
-    expect(trial).toContain('手选');
+    expect(trial).toContain('试跑1条');
+    expect(trial).toContain('前N条');
+    expect(trial).toContain('手选指定条目');
     expect(trial).toContain('全量');
-    expect(trial).toContain('冻结当前列表为测试数据');
-    expect(app).toContain('freezeList(targetRunId, activeFreezeNodeId)');
+    // The freeze control moved to the list artifact cards, reachable from any list.
+    expect(trial).not.toContain('data-freeze-list');
+    expect(trial).not.toContain('data-freeze-node-select');
+    expect(artifactCard).toContain('冻结为测试数据');
+    expect(app).toContain('freezeList(targetRunId, nodeId)');
     expect(app).toContain('freezeCandidates');
   });
 });

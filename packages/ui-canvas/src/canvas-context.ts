@@ -135,6 +135,11 @@ export interface CanvasActions {
   onOpenEvolution?(nodeId: string): void;
   /** Restore this node to the variant snapshot before its applied evolution proposal. */
   onRestoreEvolution?(nodeId: string): void;
+  /**
+   * Freeze this list artifact's produced items as immutable test data (Issue #52 stage B).
+   * Offered from the artifact card: the top bar no longer carries a permanent freeze button.
+   */
+  onFreezeList?(nodeId: string): void;
 }
 
 export interface CanvasRuntimeValue extends CanvasActions {
@@ -165,6 +170,13 @@ export interface CanvasRuntimeValue extends CanvasActions {
   readOnly?: boolean;
   /** True while the selected run was started with a trial scope (Issue #52 stage B). */
   trialRun?: boolean;
+  /**
+   * Per-node item lists for the concurrent steps, so a step card can carry its own aggregate
+   * progress line instead of having a separate floating box straddle the neighbouring card.
+   */
+  nodeItems?: Readonly<Record<string, readonly { state: string }[]>>;
+  /** Frozen list ids by artifact node id, for the 「已冻结」 card badge. */
+  frozenListIds?: Readonly<Record<string, string>>;
   /** Diagnostics of the last applied mutation batch, shown under the canvas. */
   diagnostics: readonly TypeDiagnostic[];
 }

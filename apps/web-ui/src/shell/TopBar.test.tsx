@@ -1,0 +1,89 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { TopBar } from './TopBar.js';
+import type { TopBarProps } from './TopBar.js';
+
+/**
+ * One 待拍板 badge, not two.
+ *
+ * The bar used to render the step approvals (`3 处待拍板`) and the batch-review aggregate
+ * (`1 处待拍板（待审 3/20）`) as separate buttons, so the same decision was announced twice
+ * — and the second copy is part of what pushed the bar into overflow at 1280.
+ */
+
+const noop = (): void => undefined;
+
+function props(over: Partial<TopBarProps> = {}): TopBarProps {
+  return {
+    workflowName: 'P1 验收工作台',
+    runLabel: '第 2 次',
+    runTone: 'idle',
+    warnings: 0,
+    errors: 0,
+    pendingApprovals: 0,
+    pendingLogins: 0,
+    deliverableCount: 0,
+    canRun: true,
+    isRunning: false,
+    isDark: false,
+    onOpenWorkflowMenu: noop,
+    onOpenRunMenu: noop,
+    onRun: noop,
+    onStop: noop,
+    onFocusApprovals: noop,
+    onTidy: noop,
+    onUndo: noop,
+    onRedo: noop,
+    canUndo: false,
+    canRedo: false,
+    onOpenDeliverables: noop,
+    onToggleTheme: noop,
+    onOpenSettings: noop,
+    ...over,
+  };
+}
+
+describe('TopBar merged pending entry', () => {
+  it('shows one 待拍板 badge when step approvals and a batch review are both waiting', () => {
+    const html = renderToStaticMarkup(
+      <TopBar {...props({ pendingApprovals: 3, pendingReview: { pending: 3, total: 20 } })} />,
+    );
+    // The batch review aggregate is the one entry; the plain 「3 处待拍板」 copy is gone.
+    // (The same one button carries a compact label for narrow bars, switched by CSS.)
+    // The detail is a nested span (hidden below 1440); the concatenated text is one phrase.
+    expect(html.replace(/<[^>]+>/g, '')).toContain('1 处待拍板（待审 3/20）');
+    expect(html).not.toContain('3 处待拍板');
+    expect(html.split('data-pending-review-entry').length - 1).toBe(1);
+  });
+
+  it('prints the review aggregate alone when no step approval is open', () => {
+    const html = renderToStaticMarkup(
+      <TopBar {...props({ pendingReview: { pending: 3, total: 20 } })} />,
+    );
+    expect(html.replace(/<[^>]+>/g, '')).toContain('1 处待拍板（待审 3/20）');
+    expect(html.split('data-pending-review-entry').length - 1).toBe(1);
+  });
+
+  it('falls back to the approval count when no review is waiting', () => {
+    const html = renderToStaticMarkup(
+      <TopBar {...props({ pendingApprovals: 1, pendingLogins: 2, pendingReview: null })} />,
+    );
+    // Other kinds sit in the detail span; the primary phrase stays a single badge.
+    expect(html.replace(/<[^>]+>/g, '')).toContain('1 处待拍板2 处待登录');
+  });
+
+  it('keeps other pending kinds beside the review entry', () => {
+    const html = renderToStaticMarkup(
+      <TopBar {...props({ pendingApprovals: 3, pendingLogins: 2, pendingReview: { pending: 3, total: 20 } })} />,
+    );
+    expect(html.replace(/<[^>]+>/g, '')).toContain('1 处待拍板（待审 3/20） · 2 处待登录');
+    expect(html).not.toContain('3 处待拍板');
+  });
+
+  it('renders no pending badge when nothing is pending', () => {
+    const html = renderToStaticMarkup(<TopBar {...props()} />);
+    expect(html).not.toContain('待拍板');
+    expect(html).not.toContain('data-pending-review-entry');
+  });
+});

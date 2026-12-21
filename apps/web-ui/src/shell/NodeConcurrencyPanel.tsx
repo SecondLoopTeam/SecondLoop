@@ -494,6 +494,19 @@ export function ConcurrencyStepPanel(props: ConcurrencyStepPanelProps) {
                 试跑失败：{trialError}
               </p>
             )}
+            {trialResult !== null &&
+            trialResult.state === 'running' &&
+            trialResult.after === undefined &&
+            trialResult.preview === undefined &&
+            trialResult.error === undefined ? (
+              <p
+                data-trial-running="true"
+                className="flex items-center gap-1.5 rounded-lg border border-accent/30 bg-accent-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm text-accent-ink"
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                试跑仍在进行中，完成后这里会显示改后结果。
+              </p>
+            ) : null}
             {compare === null ? null : (
               <div className="grid grid-cols-1 gap-1.5" data-trial-compare="true">
                 <div className="rounded-lg border border-danger/30 bg-danger-soft/30 p-2">

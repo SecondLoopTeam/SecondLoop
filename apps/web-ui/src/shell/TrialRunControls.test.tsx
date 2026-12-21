@@ -22,8 +22,6 @@ function mount(state: TrialState = DEFAULT_TRIAL_STATE, overrides: Partial<React
   const handlers = {
     onChange: vi.fn(),
     onSwitchToFull: vi.fn(),
-    onFreezeNodeChange: vi.fn(),
-    onFreeze: vi.fn(),
   };
   act(() => {
     root.render(
@@ -31,13 +29,6 @@ function mount(state: TrialState = DEFAULT_TRIAL_STATE, overrides: Partial<React
         state={state}
         onChange={handlers.onChange}
         onSwitchToFull={handlers.onSwitchToFull}
-        freezeCandidates={[
-          { id: 'a1', label: '20个视频' },
-          { id: 'a2', label: '15条定制策略' },
-        ]}
-        freezeNodeId="a1"
-        onFreezeNodeChange={handlers.onFreezeNodeChange}
-        onFreeze={handlers.onFreeze}
         itemCandidates={[{ key: 'k1', label: '办公室咖啡推荐' }]}
         {...overrides}
       />,
@@ -56,15 +47,18 @@ function click(container: HTMLElement, selector: string): void {
 }
 
 describe('TrialRunControls', () => {
-  it('renders the three tiers and the freeze-list action', () => {
+  it('renders the three compact tiers and no freeze control in the top bar', () => {
     const html = renderToStaticMarkup(
       <TrialRunControls state={DEFAULT_TRIAL_STATE} onChange={() => undefined} />,
     );
-    expect(html).toContain('试跑抽样');
-    expect(html).toContain('试跑 1 条');
-    expect(html).toContain('前 N 条');
+    expect(html).toContain('试跑1条');
+    expect(html).toContain('前N条');
     expect(html).toContain('全量');
-    expect(html).toContain('冻结当前列表为测试数据');
+    expect(html).toContain('手选指定条目');
+    // The freeze action moved to the list artifact cards; a permanent button here is what
+    // used to overflow the bar at 1280.
+    expect(html).not.toContain('冻结当前列表为测试数据');
+    expect(html).not.toContain('入口列表');
   });
 
   it('picks a trial tier and shows the N input for 前 N 条', () => {
@@ -92,12 +86,6 @@ describe('TrialRunControls', () => {
     click(container, '[data-trial-mode="all"]');
     expect(handlers.onSwitchToFull).toHaveBeenCalled();
     expect(handlers.onChange).toHaveBeenCalledWith({ mode: 'all', n: 5, itemKeys: [] });
-  });
-
-  it('freezes the selected upstream list', () => {
-    const { container, handlers } = mount();
-    click(container, '[data-freeze-list="true"]');
-    expect(handlers.onFreeze).toHaveBeenCalled();
   });
 
   it('opens the hand-pick list and toggles an item key', () => {

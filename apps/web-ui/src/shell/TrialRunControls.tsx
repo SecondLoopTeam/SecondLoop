@@ -4,18 +4,14 @@ import { normalizeTrialN, trialScopeSummary } from '../lib/trialScope.js';
 import { Icon } from '../icons/Icon.js';
 
 /**
- * Trial-run sampling + freeze-list controls beside the run button (Issue #52 stage B).
+ * Trial-run sampling controls beside the run button (Issue #52 stage B).
  *
- * Three tiers: one item, the first N (or a hand-picked subset), and the full list. The
- * freeze action turns any upstream list into frozen test data so a trial run can be repeated
- * against exactly the same inputs. Rendered as a slot inside `TopBar` so the bar's own
- * layout and contrast-tested classes stay untouched.
+ * Three tiers: one item, the first N (or a hand-picked subset), and the full list. Rendered
+ * as a slot inside `TopBar`, deliberately compact: the freeze-list action moved to the list
+ * artifact cards, because a permanent 「入口列表」 selector plus 「冻结当前列表为测试数据」
+ * button in the bar was 300px of controls for an action an operator performs on a *list*,
+ * not on every run — and that width is what pushed the bar into overflow at 1280/1440.
  */
-
-export interface FreezeCandidate {
-  id: string;
-  label: string;
-}
 
 export interface TrialItemCandidate {
   key: string;
@@ -27,32 +23,24 @@ export interface TrialRunControlsProps {
   onChange(next: TrialState): void;
   /** Called when the operator moves from a trial tier back to 全量, for the cache hint. */
   onSwitchToFull?(): void;
-  freezeCandidates?: readonly FreezeCandidate[];
-  freezeNodeId?: string | null;
-  onFreezeNodeChange?(nodeId: string): void;
-  onFreeze?(): void;
-  freezing?: boolean;
-  freezeNotice?: string | null;
   itemCandidates?: readonly TrialItemCandidate[];
   disabled?: boolean;
 }
 
 const SEGMENT_BASE =
-  'h-6 whitespace-nowrap rounded px-2 font-label-sm text-label-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50';
+  'h-6 whitespace-nowrap rounded px-1.5 font-label-sm text-label-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50';
 
-/** The three design tiers beside the run button; hand-pick is the extra fourth control. */
+/** The three design tiers beside the run button; hand-pick is a compact icon beside them. */
 const TIER_BUTTONS: readonly { id: TrialMode; label: string }[] = [
-  { id: 'single', label: '试跑 1 条' },
-  { id: 'first_n', label: '前 N 条' },
+  { id: 'single', label: '试跑1条' },
+  { id: 'first_n', label: '前N条' },
   { id: 'all', label: '全量' },
 ];
 
 export function TrialRunControls(props: TrialRunControlsProps) {
   const { state, onChange, disabled = false } = props;
   const [picking, setPicking] = useState(false);
-  const candidates = props.freezeCandidates ?? [];
   const items = props.itemCandidates ?? [];
-  const selectedNodeId = props.freezeNodeId ?? candidates[0]?.id ?? '';
   const scopeSummary = trialScopeSummary(state);
 
   const chooseMode = (mode: TrialState['mode']): void => {
@@ -74,7 +62,7 @@ export function TrialRunControls(props: TrialRunControlsProps) {
   return (
     <div
       data-trial-controls="true"
-      className="flex shrink-0 flex-wrap items-center gap-1.5"
+      className="flex shrink-0 flex-wrap items-center gap-1"
       title={scopeSummary}
     >
       <div
@@ -82,9 +70,6 @@ export function TrialRunControls(props: TrialRunControlsProps) {
         aria-label="试跑抽样"
         className="flex items-center gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
       >
-        <span className="hidden px-1.5 font-label-sm text-label-sm text-text-secondary xl:inline">
-          试跑抽样
-        </span>
         {TIER_BUTTONS.map((mode) => {
           const active = state.mode === mode.id;
           return (
@@ -110,18 +95,20 @@ export function TrialRunControls(props: TrialRunControlsProps) {
           data-trial-mode="selected"
           aria-pressed={state.mode === 'selected'}
           aria-label="手选指定条目"
+          title={`手选指定条目${state.itemKeys.length > 0 ? `（已选 ${String(state.itemKeys.length)} 条）` : ''}`}
           disabled={disabled}
           onClick={() => {
             chooseMode('selected');
             setPicking((open) => !open);
           }}
-          className={`${SEGMENT_BASE} ${
+          className={`${SEGMENT_BASE} flex items-center gap-0.5 ${
             state.mode === 'selected'
               ? 'border border-border bg-surface font-semibold text-accent-ink'
               : 'text-text-secondary hover:text-text-primary'
           }`}
         >
-          手选{state.itemKeys.length > 0 ? ` (${String(state.itemKeys.length)})` : ''}
+          <Icon name="fact_check" size={12} />
+          {state.itemKeys.length > 0 ? String(state.itemKeys.length) : ''}
         </button>
       </div>
 
@@ -175,44 +162,6 @@ export function TrialRunControls(props: TrialRunControlsProps) {
         </div>
       ) : null}
 
-      <div className="flex items-center gap-1">
-        {candidates.length === 0 ? null : (
-          <select
-            aria-label="冻结列表来源节点"
-            data-freeze-node-select="true"
-            value={selectedNodeId}
-            disabled={disabled || props.onFreeze === undefined}
-            onChange={(event) => props.onFreezeNodeChange?.(event.target.value)}
-            className="h-6 max-w-[140px] rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-primary outline-none disabled:opacity-50"
-          >
-            {candidates.map((candidate) => (
-              <option key={candidate.id} value={candidate.id}>
-                {candidate.label}
-              </option>
-            ))}
-          </select>
-        )}
-        <button
-          type="button"
-          data-freeze-list="true"
-          disabled={disabled || props.onFreeze === undefined || selectedNodeId === '' || props.freezing === true}
-          onClick={() => props.onFreeze?.()}
-          title="把当前上游列表冻结为测试数据，后续试跑可重复使用同一批条目"
-          className="flex h-6 items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary transition-colors hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Icon name="data_object" size={13} className="text-text-secondary" />
-          <span>{props.freezing === true ? '冻结中…' : '冻结当前列表为测试数据'}</span>
-        </button>
-      </div>
-
-      {props.freezeNotice === null || props.freezeNotice === undefined ? null : (
-        <span
-          data-freeze-notice="true"
-          className="whitespace-nowrap font-label-sm text-label-sm text-success-ink"
-        >
-          {props.freezeNotice}
-        </span>
-      )}
     </div>
   );
 }

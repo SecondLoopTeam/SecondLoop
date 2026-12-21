@@ -95,6 +95,17 @@ describe('item labels + helpers', () => {
     expect(sampleLabel(items[4]!, 4)).toContain('上次超时失败');
   });
 
+  it('does not repeat the item id when it is also the whole title', () => {
+    const untitled = item({ itemKey: 'v17', elementId: 'v17', title: '#v17', state: 'failed' });
+    const label = sampleLabel(untitled, 0);
+    expect(label).toBe('⚠ 视频 #v17（上次超时失败）');
+    expect(label).not.toContain('#v17 · #v17');
+  });
+
+  it('keeps a real title after the id', () => {
+    expect(sampleLabel(items[0]!, 0)).toBe('视频 #1 · 早八冰拿铁实测（已成功）');
+  });
+
   it('lists ready and failed keys', () => {
     expect(readyItemKeys(items)).toEqual(['k2', 'k6']);
     expect(failedItemKeys(items)).toEqual(['k5']);
@@ -127,6 +138,10 @@ describe('trialCompare', () => {
     const compare = trialCompare(items[4], { error: '仍超时' });
     expect(compare?.ok).toBe(false);
     expect(compare?.afterLabel).toBe('改后（本次试跑 · 失败）');
+  });
+
+  it('shows no 改后 card while the tuned child run is still working', () => {
+    expect(trialCompare(items[4], { runId: 'child-1', state: 'running' })).toBeNull();
   });
 });
 

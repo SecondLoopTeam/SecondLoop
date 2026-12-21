@@ -5,6 +5,7 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  ViewportPortal,
   useEdgesState,
   useNodesState,
   useReactFlow,
@@ -183,6 +184,14 @@ export interface CanvasProps extends CanvasActions {
   trialRun?: boolean;
   /** Opens the full-screen batch review console for a concurrent step. */
   onOpenConcurrency?(nodeId: string): void;
+  /**
+   * Freezes a list artifact's produced items as immutable test data (Issue #52 stage B).
+   * Offered from the artifact card itself, because the top bar is not where an operator
+   * looks for a list they have just watched being produced.
+   */
+  onFreezeList?(nodeId: string): void;
+  /** Frozen list ids by artifact node id, so a card can mark itself as reusable test data. */
+  frozenListIds?: Readonly<Record<string, string>>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -291,6 +300,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     nodeItems,
     trialRun,
     onOpenConcurrency,
+    onFreezeList,
+    frozenListIds,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -899,7 +910,12 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onRestoreOriginal,
       onOpenBranchCompare,
       onReplaceArtifact,
+      onFreezeList,
       graph,
+      // The in-card concurrency progress panel reads the same per-item lists the overlay
+      // badges do, so a step card and its ×N badge can never disagree.
+      ...(nodeItems === undefined ? {} : { nodeItems }),
+      ...(frozenListIds === undefined ? {} : { frozenListIds }),
       runId: run?.runId ?? null,
       runStatus: run?.status,
       lod,
@@ -953,21 +969,15 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       trialRun,
       highlight,
       diagnostics,
+      nodeItems,
+      frozenListIds,
+      onFreezeList,
     ],
   );
 
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
       <div ref={flowWrapRef} className="relative h-full w-full">
-      <ConcurrencyOverlay
-        layer="background"
-        graph={graph}
-        boxes={flowBoxes}
-        viewport={viewport}
-        nodeItems={nodeItems}
-        hoveredLaneId={hoveredLaneId}
-        onHoverLane={setHoveredLaneId}
-      />
       <div className="relative z-10 h-full w-full">
       <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
       <ReactFlow
@@ -1005,6 +1015,25 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       >
         <Background gap={16} size={1} color="var(--sl-canvas-dot)" />
         {/*
+         * The concurrency swimlanes live *inside* the viewport: above the dot grid the
+         * library paints, below the node cards, and in flow coordinates so React Flow's own
+         * pan/zoom transform moves them with the cards. Outside the viewport the lane band
+         * was painted under React Flow's opaque canvas colour, which is why the audit saw
+         * plain canvas background where the lane should have been.
+         */}
+        <ViewportPortal>
+          <ConcurrencyOverlay
+            layer="background"
+            space="flow"
+            graph={graph}
+            boxes={flowBoxes}
+            viewport={viewport}
+            nodeItems={nodeItems}
+            hoveredLaneId={hoveredLaneId}
+            onHoverLane={setHoveredLaneId}
+          />
+        </ViewportPortal>
+        {/*
          * No `<Controls>`: the app's own `ZoomCluster` already offers zoom out, the current
          * percentage, zoom in and fit. Two sets of the same four actions is the duplicate
          * control the plan forbids, and React Flow's default styling is a fixed dark button
@@ -1021,6 +1050,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         viewport={viewport}
         nodeItems={nodeItems}
         hoveredLaneId={hoveredLaneId}
+        onHoverLane={setHoveredLaneId}
         onOpenConcurrency={onOpenConcurrency}
       />
       {pendingCreate === null ? null : (

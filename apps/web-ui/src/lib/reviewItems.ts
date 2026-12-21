@@ -97,12 +97,33 @@ export function reviewAggregate(items: readonly RunNodeItem[]): ReviewAggregateL
 
 /** The top-bar aggregate pending entry text: `1 处待拍板（待审 12/20）`. */
 export function pendingReviewEntryText(items: readonly RunNodeItem[]): string | null {
+  const entry = pendingReviewEntry(items);
+  return entry === null ? null : entry.text;
+}
+
+export interface PendingReviewEntry {
+  pending: number;
+  total: number;
+  text: string;
+}
+
+/**
+ * The aggregate review entry as data, not only a string.
+ *
+ * The top bar merges this with the plain step approvals into *one* badge, so it needs the
+ * numbers rather than a finished sentence it would have to parse back apart.
+ */
+export function pendingReviewEntry(items: readonly RunNodeItem[]): PendingReviewEntry | null {
   const progress = aggregateItemProgress(items);
   // 待审 counts the items still awaiting a decision; a takeover row is a separate state and
   // is reported inside the console, not folded into the 待审 numerator.
   const pending = progress.pending;
   if (pending <= 0) return null;
-  return `1 处待拍板（待审 ${String(pending)}/${String(progress.total)}）`;
+  return {
+    pending,
+    total: progress.total,
+    text: `1 处待拍板（待审 ${String(pending)}/${String(progress.total)}）`,
+  };
 }
 
 /** The state pill label for one row. */
@@ -186,10 +207,14 @@ export function itemPreviewText(item: RunNodeItem): string {
 /** The upstream sample label for the drawer's trial picker. */
 export function sampleLabel(item: RunNodeItem, index: number): string {
   const state = itemUiState(item);
-  const base = `视频 #${item.elementId ?? String(index + 1)} · ${itemTitle(item, index)}`;
-  if (state === 'failed') return `⚠ ${base}（上次超时失败）`;
-  if (state === 'approved') return `${base}（已成功）`;
-  return base;
+  const id = item.elementId ?? String(index + 1);
+  const title = itemTitle(item, index);
+  // An item with no title of its own falls back to its own `#id`, which used to be printed
+  // twice: `视频 #v17 · #v17`. When the title is that fallback, the id is the whole name.
+  const name = title === `#${id}` ? `视频 #${id}` : `视频 #${id} · ${title}`;
+  if (state === 'failed') return `⚠ ${name}（上次超时失败）`;
+  if (state === 'approved') return `${name}（已成功）`;
+  return name;
 }
 
 export interface TrialCompareView {
@@ -206,6 +231,17 @@ export function trialCompare(
   result: SampleTrialResponse | null,
 ): TrialCompareView | null {
   if (result === null) return null;
+  // A trial that is still working has no 改后 to show yet. Rendering the empty compare card
+  // anyway is what printed 「改后（本次试跑 · 成功）（本次试跑没有返回预览）」 for a child run
+  // that had merely been created.
+  if (
+    result.state === 'running' &&
+    result.after === undefined &&
+    result.preview === undefined &&
+    result.error === undefined
+  ) {
+    return null;
+  }
   const beforeText =
     result.before?.text ??
     result.before?.error ??

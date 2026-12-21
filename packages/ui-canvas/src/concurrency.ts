@@ -86,6 +86,42 @@ export function laneForStep(graph: GraphIR, stepId: string): ConcurrencyLane | u
   return deriveConcurrencyLanes(graph).find((lane) => lane.stepId === stepId);
 }
 
+/**
+ * The lineage family a lane belongs to.
+ *
+ * Two lanes are one family when they resume the *same* source list the same way — the same
+ * upstream list plus the same lineage switch. That is what makes 并发1/并发2 light together on
+ * hover while a freshly split independent lane (a different source list) stays dark.
+ */
+export function lineageFamilyKey(
+  lane: Pick<ConcurrencyLane, 'kind' | 'sourceArtifactId'>,
+): string {
+  return `${lane.kind}:${lane.sourceArtifactId}`;
+}
+
+/** Every lane id in the same lineage family as the given lane, itself included. */
+export function lineageFamilyLaneIds(graph: GraphIR, laneId: string | null): Set<string> {
+  const lanes = deriveConcurrencyLanes(graph);
+  const anchor = lanes.find((lane) => lane.id === laneId);
+  if (anchor === undefined) return new Set<string>();
+  const key = lineageFamilyKey(anchor);
+  return new Set(lanes.filter((lane) => lineageFamilyKey(lane) === key).map((lane) => lane.id));
+}
+
+/** The source list cards of a lineage family, for the coordinated source highlight. */
+export function lineageFamilySourceIds(
+  graph: GraphIR,
+  laneId: string | null,
+): Set<string> {
+  const lanes = deriveConcurrencyLanes(graph);
+  const anchor = lanes.find((lane) => lane.id === laneId);
+  if (anchor === undefined) return new Set<string>();
+  const key = lineageFamilyKey(anchor);
+  return new Set(
+    lanes.filter((lane) => lineageFamilyKey(lane) === key).map((lane) => lane.sourceArtifactId),
+  );
+}
+
 /** The swimlane label: same-source keeps the source's identity, independent names its origin. */
 export function laneBadgeLabel(lane: Pick<ConcurrencyLane, 'kind' | 'sourceLabel'>): string {
   return lane.kind === 'same-source'

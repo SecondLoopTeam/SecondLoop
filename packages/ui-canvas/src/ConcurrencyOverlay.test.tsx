@@ -86,7 +86,44 @@ describe('ConcurrencyOverlay background', () => {
         hoveredLaneId="lane:e-same"
       />,
     );
-    expect(html).toContain('ring-accent/30');
+    expect(html).toContain('data-lane-family-lit="true"');
+    expect(html).toContain('ring-accent/40');
+    expect(html).toContain('data-connector-lit="true"');
+  });
+
+  it('lights the whole lineage family and its source card, not an independent sibling lane', () => {
+    const familyGraph: GraphIR = {
+      ...graph,
+      nodes: [
+        ...graph.nodes,
+        artifact('list-topics-2', '20个视频（续）'),
+        step('s-outline-2', '再抓一次评论'),
+        artifact('out-outline-2', '第二份评论'),
+      ],
+      edges: [
+        ...graph.edges,
+        // A second lane resuming the *same* source list the same way: same family.
+        edge({ id: 'e-same-2', source: 'list-videos', target: 's-outline-2', fanout: 'element', lineageInherit: true }),
+        edge({ id: 'e-out-3', source: 's-outline-2', target: 'out-outline-2', direction: 'step_to_artifact', slot: 'out' }),
+      ],
+    };
+    const familyBoxes: Record<string, FlowBox> = {
+      ...boxes,
+      's-outline-2': { id: 's-outline-2', x: 200, y: 400, width: 180, height: 72 },
+      'out-outline-2': { id: 'out-outline-2', x: 440, y: 400, width: 120, height: 100 },
+    };
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay
+        layer="background"
+        graph={familyGraph}
+        boxes={familyBoxes}
+        viewport={{ x: 0, y: 0, zoom: 1 }}
+        hoveredLaneId="lane:e-same"
+      />,
+    );
+    expect(html).toContain('data-lane-id="lane:e-same-2" data-lane-family-lit="true"');
+    expect(html).toContain('data-lane-id="lane:e-indep"');
+    expect(html).not.toContain('data-lane-id="lane:e-indep" data-lane-family-lit');
   });
 });
 
@@ -117,8 +154,10 @@ describe('ConcurrencyOverlay foreground', () => {
     );
     expect(runtime).toContain('data-fanout-badge="×20"');
     expect(runtime).toContain('data-fanout-badge-mode="runtime"');
-    expect(runtime).toContain('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
-    expect(runtime).toContain('data-concurrency-progress="lane:e-same"');
+    // The aggregate progress line is no longer a floating box over the canvas: it is inside
+    // the step card (see StepCard.concurrency.test), so the overlay draws badges only.
+    expect(runtime).not.toContain('data-concurrency-progress');
+    expect(design).not.toContain('data-source-highlight');
     // The independent lane has no items yet, so it keeps the design-mode ×N.
     expect(runtime).toContain('data-fanout-badge="×N"');
   });

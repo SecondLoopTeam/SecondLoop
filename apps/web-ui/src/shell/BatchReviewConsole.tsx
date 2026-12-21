@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NodeItemsResponse, ItemApprovalBody, RunNodeItem } from '../api.js';
+
+type PropsResponse = NodeItemsResponse | undefined;
 import {
   REVIEW_FILTERS,
   autoReleaseOf,
@@ -39,6 +41,8 @@ export interface BatchReviewConsoleProps {
   response: NodeItemsResponse | undefined;
   loading?: boolean;
   error?: string | null;
+  /** The selected run's status, so a retry that started a fresh child run reads as loading. */
+  runStatus?: string | null;
   onClose(): void;
   onReload?(): void;
   onItemApproval(itemKey: string, body: ItemApprovalBody): Promise<void> | void;
@@ -109,6 +113,16 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const [matrixOpen, setMatrixOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  /*
+   * 「一键仅重试失败项」starts a fresh child run and the shell follows it, so for a moment the
+   * selected run's item list is legitimately empty. Calling that 「还没有产出条目」 is wrong —
+   * the work is queued — and it was the false-empty state the audit caught. The flag keeps
+   * the loading copy up until the child run either writes items or settles.
+   */
+  const [retrying, setRetrying] = useState(false);
+  const sawActiveRunRef = useRef(false);
+  /** The response the retry was started against, so its own list cannot clear the state. */
+  const retryResponseRef = useRef<PropsResponse>(undefined);
   const rejectInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Sync from the server response whenever it changes; optimistic local updates are
@@ -117,6 +131,28 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     setItems(itemsOf(props.response));
     setAutoRelease(autoReleaseOf(props.response));
   }, [props.response]);
+
+  const runActive =
+    props.runStatus === 'queued' ||
+    props.runStatus === 'running' ||
+    props.runStatus === 'waiting_approval';
+  const liveItemCount = itemsOf(props.response).length;
+  useEffect(() => {
+    if (!retrying) {
+      sawActiveRunRef.current = false;
+      return;
+    }
+    // The run switch has not happened yet: this is still the list the retry was started from.
+    if (props.response === retryResponseRef.current) return;
+    if (runActive) sawActiveRunRef.current = true;
+    if (liveItemCount > 0 || (props.error !== null && props.error !== undefined)) {
+      setRetrying(false);
+      return;
+    }
+    // The child run finished without producing a single item: the honest answer is the real
+    // empty state, not a retry spinner that never ends.
+    if (sawActiveRunRef.current && props.loading !== true && !runActive) setRetrying(false);
+  }, [retrying, props.response, liveItemCount, runActive, props.loading, props.error]);
 
   const counts = useMemo(() => reviewFilterCounts(items), [items]);
   const visible = useMemo(() => filterReviewItems(items, filter), [items, filter]);
@@ -241,9 +277,12 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const retryFailed = useCallback(async () => {
     if (failedCount === 0) return;
     setActionError(null);
+    retryResponseRef.current = props.response;
+    setRetrying(true);
     try {
       await props.onRetryFailed();
     } catch (cause) {
+      setRetrying(false);
       report(cause);
     }
   }, [failedCount, props, report]);
@@ -398,10 +437,11 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               type="button"
               data-retry-failed="true"
               onClick={() => void retryFailed()}
-              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+              disabled={retrying}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
             >
               <Icon name="refresh" size={14} />
-              一键仅重试失败的 {failedCount} 条
+              {retrying ? '正在重试失败项…' : `一键仅重试失败的 ${String(failedCount)} 条`}
             </button>
           ) : null}
           <button
@@ -439,7 +479,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
         <aside className="flex w-[300px] shrink-0 flex-col border-r border-border bg-surface-sunken/40">
           <div
             data-review-filters="true"
-            className="flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-border px-2 py-1.5"
+            className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5"
           >
             {REVIEW_FILTERS.map((def) => {
               const active = filter === def.id;
@@ -450,7 +490,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                   data-review-filter={def.id}
                   aria-pressed={active}
                   onClick={() => setFilter(def.id)}
-                  className={`h-6 shrink-0 rounded-full px-2 font-label-sm text-label-sm transition-colors ${
+                  className={`h-6 rounded-full px-1.5 font-label-sm text-label-sm transition-colors ${
                     active
                       ? 'bg-selected-bg font-semibold text-selected-ink'
                       : 'text-text-secondary hover:text-text-primary'
@@ -465,6 +505,14 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
             {props.loading === true && items.length === 0 ? (
               <li className="px-2 py-3 font-body-sm text-body-sm text-text-muted">
                 正在读取条目清单…
+              </li>
+            ) : retrying && items.length === 0 ? (
+              <li
+                data-review-retrying="true"
+                className="flex items-center gap-1.5 px-2 py-3 font-body-sm text-body-sm text-accent-ink"
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                正在重试失败项…
               </li>
             ) : visible.length === 0 ? (
               <li
@@ -481,13 +529,25 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                 const meta = itemMetaLine(item);
                 return (
                   <li key={item.itemKey}>
-                    <button
-                      type="button"
+                    {/*
+                     * A row is a selectable surface, not a button: it contains its own retry
+                     * button, and a <button> inside a <button> is invalid HTML that React
+                     * reports as a hydration error on every open. `role="button"` with the
+                     * two keys a button answers keeps the row fully keyboard-operable.
+                     */}
+                    <div
+                      role="button"
+                      tabIndex={0}
                       data-review-row={item.itemKey}
                       data-row-state={state}
                       aria-current={active ? 'true' : undefined}
                       onClick={() => setSelectedKey(item.itemKey)}
-                      className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        setSelectedKey(item.itemKey);
+                      }}
+                      className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
                         active ? 'bg-selected-bg' : 'hover:bg-surface-sunken'
                       }`}
                     >
@@ -532,7 +592,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                         </span>
                       </span>
                       <StatePill item={item} />
-                    </button>
+                    </div>
                   </li>
                 );
               })
@@ -780,11 +840,12 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                   <button
                     type="button"
                     data-matrix-retry-failed="true"
+                    disabled={retrying}
                     onClick={() => void retryFailed()}
                     className="flex h-6 items-center gap-1 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
                   >
                     <Icon name="refresh" size={12} />
-                    一键仅重试失败项
+                    {retrying ? '正在重试失败项…' : '一键仅重试失败项'}
                   </button>
                 ) : null}
                 <button
@@ -866,8 +927,11 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                 </tbody>
               </table>
               {items.length === 0 ? (
-                <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">
-                  还没有可展示的进度条目。
+                <p
+                  {...(retrying ? { 'data-review-retrying': 'true' } : {})}
+                  className={`px-2 py-3 font-body-sm text-body-sm ${retrying ? 'text-accent-ink' : 'text-text-muted'}`}
+                >
+                  {retrying ? '正在重试失败项…' : '还没有可展示的进度条目。'}
                 </p>
               ) : null}
             </div>

@@ -114,6 +114,8 @@ import {
   getNodeItems,
   getSettings,
   getSkillEvolutionState,
+  getRun,
+  getWorkflowFrozenLists,
   getWorkbench,
   getRunGraph,
   listActiveBuildJobs,
@@ -160,6 +162,7 @@ import type {
   NodeItemsResponse,
   RetryFailedItemsResponse,
   RunNodeEvolutionStatusResponse,
+  RunNodeItem,
   SampleTrialResponse,
 } from './api.js';
 import type { RelayPayload } from './lib/useRelay.js';
@@ -172,7 +175,13 @@ import {
   trialToFullCacheHint,
 } from './lib/trialScope.js';
 import type { TrialState } from './lib/trialScope.js';
-import { pendingReviewEntryText, itemsOf } from './lib/reviewItems.js';
+import { pendingReviewEntry, itemsOf } from './lib/reviewItems.js';
+import { frozenListIdsOf } from './lib/frozenLists.js';
+import {
+  SAMPLE_TRIAL_MAX_POLLS,
+  SAMPLE_TRIAL_POLL_MS,
+  sampleTrialOutcome,
+} from './lib/sampleTrial.js';
 import { TrialRunControls } from './shell/TrialRunControls.js';
 import { BatchReviewConsole } from './shell/BatchReviewConsole.js';
 import type { HotInheritView } from './shell/NodeConcurrencyPanel.js';
@@ -656,9 +665,8 @@ export function App() {
     Record<string, RunNodeEvolutionStatusResponse | null>
   >({});
   const [reviewConsoleNodeId, setReviewConsoleNodeId] = useState<string | null>(null);
-  const [freezeNodeId, setFreezeNodeId] = useState<string | null>(null);
-  const [freezing, setFreezing] = useState(false);
-  const [freezeNotice, setFreezeNotice] = useState<string | null>(null);
+  /** Per-card freeze in flight, keyed by artifact node id, so only that card shows 冻结中. */
+  const [freezingNodeId, setFreezingNodeId] = useState<string | null>(null);
   /** Frozen upstream lists (artifact node id -> frozenListId) reused by later trial runs. */
   const [frozenLists, setFrozenLists] = useState<Record<string, string>>({});
   /** Whether the bottom run-data panel is expanded. */
@@ -1522,7 +1530,7 @@ export function App() {
     const all = laneStepIds.flatMap((id) => itemsOf(itemsByNode[id]));
     return all;
   }, [itemsByNode, laneStepIds]);
-  const pendingReviewText = useMemo(() => pendingReviewEntryText(reviewItems), [reviewItems]);
+  const pendingReview = useMemo(() => pendingReviewEntry(reviewItems), [reviewItems]);
   const defaultReviewNodeId = useMemo(() => {
     const withPending = laneStepIds.find((id) => {
       const items = itemsOf(itemsByNode[id]);
@@ -1578,21 +1586,42 @@ export function App() {
     return out;
   }, [evolutionStatusByNode, itemsByNode, laneStepIds]);
 
-  /** The list artifacts the freeze-list action can target. */
+  /**
+   * The list artifacts a freeze action can target, with their labels.
+   *
+   * Any list artifact qualifies — an intermediate list is exactly what a downstream trial
+   * wants to pin — and the action now sits on each card rather than behind a top-bar
+   * selector, so there is no "active" target to keep in state.
+   */
   const freezeCandidates = useMemo(() => {
     if (concurrencyGraph === null) return [];
     return concurrencyGraph.nodes
       .filter((node) => node.nodeType === 'artifact' && node.dataType.cardinality === 'list')
       .map((node) => ({ id: node.id, label: node.label }));
   }, [concurrencyGraph]);
-  const activeFreezeNodeId = useMemo(() => {
-    if (freezeNodeId !== null && freezeCandidates.some((item) => item.id === freezeNodeId)) {
-      return freezeNodeId;
-    }
-    const selected = selectedNodeId;
-    if (selected !== null && freezeCandidates.some((item) => item.id === selected)) return selected;
-    return freezeCandidates[0]?.id ?? null;
-  }, [freezeCandidates, freezeNodeId, selectedNodeId]);
+
+  /**
+   * Re-echo the workflow's existing frozen lists on load (Issue #52 stage B).
+   *
+   * Freezing copies a list into an immutable row, so a reload used to lose the fact that a
+   * usable test list already existed. The read is best-effort: a control plane that has not
+   * shipped the route yet simply yields no badges, and the in-session map is untouched.
+   */
+  const frozenListsGraphId = concurrencyGraph?.graphId ?? null;
+  useEffect(() => {
+    if (frozenListsGraphId === null) return;
+    let cancelled = false;
+    void getWorkflowFrozenLists(frozenListsGraphId)
+      .then((body) => {
+        if (!cancelled) setFrozenLists(frozenListIdsOf(body));
+      })
+      .catch(() => {
+        // Tolerated: no endpoint yet, or a transient read failure. Nothing to surface.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [frozenListsGraphId]);
 
   const trialRun = isTrialPreviewRun({
     selectedRunId,
@@ -2148,35 +2177,48 @@ export function App() {
     ): Promise<SampleTrialResponse | null> => {
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null || body.itemKey === undefined) return null;
-      // The B1 route starts a child run for one item and answers `{ runId }`; poll its item
-      // list briefly so the drawer's 改前/改后 card can show the fresh result when it lands.
-      const started = await sampleTrial(targetRunId, nodeId, { itemKey: body.itemKey });
+      const itemKey = body.itemKey;
+      // The route starts a child run for one item and answers `{ runId }`. From here the child
+      // run is followed to its real terminal status — the drawer stays on 试跑中… while it
+      // runs, and shows the step's own error or the produced preview when it settles. There is
+      // no "it was created, therefore it worked" shortcut and no fixed timeout that could
+      // turn a still-running trial into a success.
+      const started = await sampleTrial(targetRunId, nodeId, { itemKey });
       if (started.after !== undefined || started.preview !== undefined) return started;
       if (started.runId === undefined) return started;
       const childRunId = started.runId;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 600));
+      let lastPollError: unknown = null;
+      for (let attempt = 0; attempt < SAMPLE_TRIAL_MAX_POLLS; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SAMPLE_TRIAL_POLL_MS));
+        let view: RunView;
         try {
-          const childItems = await getNodeItems(childRunId, nodeId);
-          const found = childItems.items.find((item) => item.itemKey === body.itemKey);
-          if (found !== undefined && found.state !== 'queued' && found.state !== 'running') {
-            return {
-              runId: childRunId,
-              itemKey: found.itemKey,
-              state: found.state,
-              after: {
-                ...(found.preview?.kind === undefined ? {} : { kind: found.preview.kind }),
-                ...(found.preview?.url === undefined ? {} : { url: found.preview.url }),
-                ...(found.preview?.text === undefined ? {} : { text: found.preview.text }),
-                ...(found.error === undefined ? {} : { error: found.error }),
-              },
-            };
-          }
-        } catch {
-          // The child run may not have written items yet; keep polling within the window.
+          view = await getRun(childRunId);
+        } catch (cause) {
+          lastPollError = cause;
+          continue;
         }
+        if (!isTerminalRunStatus(view.status)) continue;
+        let items: readonly RunNodeItem[] = [];
+        try {
+          items = (await getNodeItems(childRunId, nodeId)).items;
+        } catch {
+          // A terminal run whose item read failed still tells us the status; the outcome below
+          // reports the missing item honestly instead of claiming a preview.
+        }
+        const nodeError = view.nodes.find((node) => node.nodeId === nodeId)?.error;
+        return sampleTrialOutcome(childRunId, itemKey, {
+          status: view.status,
+          items,
+          ...(nodeError === undefined ? {} : { nodeError }),
+        });
       }
-      return started;
+      if (lastPollError !== null) {
+        throw lastPollError instanceof Error
+          ? lastPollError
+          : new Error(String(lastPollError));
+      }
+      // The loop ran out while the child was still working: report that, never success.
+      return { runId: childRunId, itemKey, state: 'running' };
     },
     [],
   );
@@ -2219,31 +2261,33 @@ export function App() {
     [applyMutationsDirect, graph],
   );
 
-  const handleFreezeList = useCallback(async (): Promise<void> => {
-    const targetRunId = selectedRunIdRef.current;
-    if (targetRunId === null || activeFreezeNodeId === null) return;
-    setFreezing(true);
-    setFreezeNotice(null);
-    try {
-      const result = await freezeList(targetRunId, activeFreezeNodeId);
-      const count = result.count ?? result.frozenCount ?? result.itemKeys?.length;
-      const frozenNodeId = result.nodeId ?? activeFreezeNodeId;
-      if (result.frozenListId !== undefined) {
-        setFrozenLists((current) => ({ ...current, [frozenNodeId]: result.frozenListId as string }));
+  const handleFreezeList = useCallback(
+    async (nodeId: string): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      setFreezingNodeId(nodeId);
+      try {
+        const result = await freezeList(targetRunId, nodeId);
+        const count = result.count ?? result.frozenCount ?? result.itemKeys?.length;
+        const frozenNodeId = result.nodeId ?? nodeId;
+        if (result.frozenListId !== undefined) {
+          setFrozenLists((current) => ({ ...current, [frozenNodeId]: result.frozenListId as string }));
+        }
+        const label =
+          freezeCandidates.find((item) => item.id === frozenNodeId)?.label ?? '当前列表';
+        setToast(
+          count === undefined
+            ? `已冻结「${label}」为测试数据`
+            : `已冻结「${label}」${String(count)} 条为测试数据`,
+        );
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setFreezingNodeId(null);
       }
-      const label =
-        freezeCandidates.find((item) => item.id === frozenNodeId)?.label ?? '当前列表';
-      setFreezeNotice(
-        count === undefined
-          ? `已冻结「${label}」为测试数据`
-          : `已冻结「${label}」${String(count)} 条为测试数据`,
-      );
-    } catch (cause) {
-      reportError(cause);
-    } finally {
-      setFreezing(false);
-    }
-  }, [activeFreezeNodeId, freezeCandidates, reportError]);
+    },
+    [freezeCandidates, reportError],
+  );
 
   const handleTrialToFull = useCallback(() => {
     setToast(trialToFullCacheHint());
@@ -5481,27 +5525,14 @@ export function App() {
             state={trialState}
             onChange={setTrialState}
             onSwitchToFull={handleTrialToFull}
-            freezeCandidates={freezeCandidates}
-            freezeNodeId={activeFreezeNodeId}
-            onFreezeNodeChange={setFreezeNodeId}
-            onFreeze={() => void handleFreezeList()}
-            freezing={freezing}
-            freezeNotice={freezeNotice}
             itemCandidates={trialItemCandidates}
           />
         }
-        concurrencyReviewSlot={
-          pendingReviewText === null || defaultReviewNodeId === null ? undefined : (
-            <button
-              type="button"
-              data-pending-review-entry="true"
-              onClick={() => setReviewConsoleNodeId(defaultReviewNodeId)}
-              className="flex h-11 min-w-11 shrink-0 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 font-label-sm text-label-sm text-warning-ink transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0"
-            >
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
-              <span>{pendingReviewText}</span>
-            </button>
-          )
+        pendingReview={pendingReview}
+        onOpenPendingReview={
+          defaultReviewNodeId === null
+            ? undefined
+            : () => setReviewConsoleNodeId(defaultReviewNodeId)
         }
         buildSlot={
           <div className="flex min-w-0 items-center gap-1.5">
@@ -5766,6 +5797,10 @@ export function App() {
                 trialRun={trialRun}
                 nodeItems={canvasNodeItems}
                 onOpenConcurrency={(nodeId) => setReviewConsoleNodeId(nodeId)}
+                onFreezeList={(nodeId) => {
+                  void handleFreezeList(nodeId);
+                }}
+                frozenListIds={frozenLists}
                 events={displayEvents}
                 previews={previews}
                 previewErrors={previewErrors}
@@ -6122,6 +6157,7 @@ export function App() {
                 response={itemsByNode[reviewConsoleNodeId]}
                 loading={itemsLoading[reviewConsoleNodeId] === true}
                 error={itemsError[reviewConsoleNodeId] ?? null}
+                runStatus={run?.status ?? null}
                 onClose={() => setReviewConsoleNodeId(null)}
                 onReload={() => void reloadNodeItems(reviewConsoleNodeId)}
                 onItemApproval={(itemKey, body) =>
