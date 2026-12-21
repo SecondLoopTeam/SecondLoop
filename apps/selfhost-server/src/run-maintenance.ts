@@ -41,14 +41,21 @@ interface ResolvedPolicy {
   keepLastN: number | null;
   keepDays: number | null;
   permanent: boolean;
+  autoPruneEnabled: boolean;
   workdirSuccessTtlHours: number;
   workdirFailTtlHours: number;
 }
 
+/**
+ * The effective policy when nothing has been saved. Deliberately **non-destructive**: the
+ * sweep is disabled (`autoPruneEnabled: false`) and the scope is pinned (`permanent: true`),
+ * so a workspace that never configured retention keeps every run, artifact and workdir.
+ */
 const BUILT_IN_POLICY: ResolvedPolicy = {
   keepLastN: DEFAULT_KEEP_LAST_N,
   keepDays: DEFAULT_KEEP_DAYS,
-  permanent: false,
+  permanent: true,
+  autoPruneEnabled: false,
   workdirSuccessTtlHours: DEFAULT_WORKDIR_SUCCESS_TTL_HOURS,
   workdirFailTtlHours: DEFAULT_WORKDIR_FAIL_TTL_HOURS,
 };
@@ -62,6 +69,7 @@ function rowToPolicy(row: RetentionRow): RetentionPolicy {
     keepLastN: row.keepLastN ?? null,
     keepDays: row.keepDays ?? null,
     permanent: row.permanent,
+    autoPruneEnabled: row.autoPruneEnabled,
     workdirSuccessTtlHours: row.workdirSuccessTtlHours,
     workdirFailTtlHours: row.workdirFailTtlHours,
     updatedAt: row.updatedAt,
@@ -73,6 +81,7 @@ function rowToResolved(row: RetentionRow): ResolvedPolicy {
     keepLastN: row.keepLastN ?? null,
     keepDays: row.keepDays ?? null,
     permanent: row.permanent,
+    autoPruneEnabled: row.autoPruneEnabled,
     workdirSuccessTtlHours: row.workdirSuccessTtlHours,
     workdirFailTtlHours: row.workdirFailTtlHours,
   };
@@ -85,6 +94,7 @@ export function defaultRetentionPolicy(workspaceId: string): RetentionPolicy {
     keepLastN: BUILT_IN_POLICY.keepLastN,
     keepDays: BUILT_IN_POLICY.keepDays,
     permanent: BUILT_IN_POLICY.permanent,
+    autoPruneEnabled: BUILT_IN_POLICY.autoPruneEnabled,
     workdirSuccessTtlHours: BUILT_IN_POLICY.workdirSuccessTtlHours,
     workdirFailTtlHours: BUILT_IN_POLICY.workdirFailTtlHours,
     updatedAt: new Date(0),
@@ -217,6 +227,9 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
     if (params.keepLastN !== undefined) updateSet['keepLastN'] = params.keepLastN;
     if (params.keepDays !== undefined) updateSet['keepDays'] = params.keepDays;
     if (params.permanent !== undefined) updateSet['permanent'] = params.permanent;
+    if (params.autoPruneEnabled !== undefined) {
+      updateSet['autoPruneEnabled'] = params.autoPruneEnabled;
+    }
     if (params.workdirSuccessTtlHours !== undefined) {
       updateSet['workdirSuccessTtlHours'] = params.workdirSuccessTtlHours;
     }
@@ -232,6 +245,10 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
         keepLastN: params.keepLastN ?? null,
         keepDays: params.keepDays ?? null,
         permanent: params.permanent ?? false,
+        // Non-destructive by default: a saved policy does not enable the sweep unless the
+        // caller explicitly opts in. A fresh row (e.g. a preset save that omits the flag) thus
+        // leaves the boot/hourly prune a no-op.
+        autoPruneEnabled: params.autoPruneEnabled ?? false,
         workdirSuccessTtlHours:
           params.workdirSuccessTtlHours ?? DEFAULT_WORKDIR_SUCCESS_TTL_HOURS,
         workdirFailTtlHours: params.workdirFailTtlHours ?? DEFAULT_WORKDIR_FAIL_TTL_HOURS,
@@ -293,6 +310,10 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
       const groupWorkspace = key.split('\u0000')[0] as string;
       const policy =
         byGraph.get(key) ?? byWorkspace.get(groupWorkspace) ?? BUILT_IN_POLICY;
+      // Non-destructive default: without an explicit opt-in (a saved policy with
+      // `auto_prune_enabled`), the sweep leaves this scope untouched. `permanent` is a second
+      // pin. The built-in (no-row) policy has both set, so an unconfigured workspace is safe.
+      if (!policy.autoPruneEnabled) continue;
       if (policy.permanent) continue;
 
       // Newest first; `id` descending ties a shared created_at deterministically.
@@ -349,6 +370,9 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
       if (row.lockedAt !== null) continue;
       const key = `${row.workspaceId}\u0000${row.graphId}`;
       const policy = byGraph.get(key) ?? byWorkspace.get(row.workspaceId) ?? BUILT_IN_POLICY;
+      // Workdir auto-recycle is part of the same explicit opt-in: with no saved policy
+      // (built-in has `autoPruneEnabled: false`), nothing is reaped.
+      if (!policy.autoPruneEnabled) continue;
       const ttlHours =
         row.status === 'succeeded'
           ? policy.workdirSuccessTtlHours

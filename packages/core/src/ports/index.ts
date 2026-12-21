@@ -244,6 +244,10 @@ export interface StoragePort {
  * `graphId` is `undefined` on the returned object when the policy is the workspace-global
  * default; a concrete value means it is a per-workflow override. `keepLastN` / `keepDays`
  * are `null` when that dimension is unset, and `permanent` pins every run in scope.
+ *
+ * `autoPruneEnabled` is the master switch for the automatic sweep. It defaults to `false`,
+ * so a workspace that has never saved a policy keeps every run, artifact and temp workdir;
+ * `runMaintenance.prune` is a no-op until it is `true`.
  */
 export interface RetentionPolicy {
   workspaceId: string;
@@ -251,6 +255,8 @@ export interface RetentionPolicy {
   keepLastN: number | null;
   keepDays: number | null;
   permanent: boolean;
+  /** Master opt-in for the boot/hourly sweep. `false` (default) = non-destructive no-op. */
+  autoPruneEnabled: boolean;
   workdirSuccessTtlHours: number;
   workdirFailTtlHours: number;
   updatedAt: Date;
@@ -264,6 +270,8 @@ export interface SetRetentionParams {
   keepLastN?: number | null;
   keepDays?: number | null;
   permanent?: boolean;
+  /** Turning this on is what lets the automatic sweep delete anything from this scope. */
+  autoPruneEnabled?: boolean;
   workdirSuccessTtlHours?: number;
   workdirFailTtlHours?: number;
 }

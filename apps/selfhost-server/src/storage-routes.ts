@@ -82,6 +82,7 @@ export function registerStorageRoutes(api: Hono, deps: Dependencies): void {
     const workdirSuccessTtlHours = readOptionalInt(body, 'workdirSuccessTtlHours');
     const workdirFailTtlHours = readOptionalInt(body, 'workdirFailTtlHours');
     const permanent = readOptionalBool(body, 'permanent');
+    const autoPruneEnabled = readOptionalBool(body, 'autoPruneEnabled');
 
     const params: SetRetentionParams = {
       workspaceId: deps.config.workspaceId,
@@ -97,6 +98,7 @@ export function registerStorageRoutes(api: Hono, deps: Dependencies): void {
         ? {}
         : { workdirFailTtlHours }),
       ...(permanent === undefined ? {} : { permanent }),
+      ...(autoPruneEnabled === undefined ? {} : { autoPruneEnabled }),
     };
     const policy = await deps.runMaintenance.retention.setRetention(params);
     return c.json(policy satisfies RetentionPolicy);

@@ -14,6 +14,10 @@ const migrationSql = readFileSync(
   new URL('../migrations/0013_run_lifecycle.sql', import.meta.url),
   'utf8',
 );
+const autoPruneMigrationSql = readFileSync(
+  new URL('../migrations/0014_run_retention_auto_prune.sql', import.meta.url),
+  'utf8',
+);
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -50,13 +54,14 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
         'keep_last_n',
         'keep_days',
         'permanent',
+        'auto_prune_enabled',
         'workdir_success_ttl_hours',
         'workdir_fail_ttl_hours',
         'updated_at',
       ]),
     );
     for (const name of names) {
-      expect(migrationSql).toContain(`"${name}"`);
+      expect(`${migrationSql}\n${autoPruneMigrationSql}`).toContain(`"${name}"`);
     }
     expect(migrationSql).toContain('CREATE TABLE IF NOT EXISTS "run_retention_settings"');
     expect(migrationSql).toContain('PRIMARY KEY("workspace_id","graph_id")');
@@ -64,6 +69,13 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(migrationSql).toContain('"workdir_success_ttl_hours" integer DEFAULT 24 NOT NULL');
     expect(migrationSql).toContain('"workdir_fail_ttl_hours" integer DEFAULT 168 NOT NULL');
     expect(migrationSql).toContain('"permanent" boolean DEFAULT false NOT NULL');
+  });
+
+  it('adds the non-destructive auto_prune_enabled opt-in (default false)', () => {
+    expect(runRetentionSettings.autoPruneEnabled.name).toBe('auto_prune_enabled');
+    expect(autoPruneMigrationSql).toContain(
+      'ALTER TABLE "run_retention_settings" ADD COLUMN IF NOT EXISTS "auto_prune_enabled" boolean DEFAULT false NOT NULL;',
+    );
   });
 
   it('registers the migration in the drizzle journal as the newest (idx 13)', () => {
@@ -77,6 +89,6 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
-    expect(journal.entries.at(-1)?.tag).toBe('0013_run_lifecycle');
+    expect(journal.entries.at(-1)?.tag).toBe('0014_run_retention_auto_prune');
   });
 });

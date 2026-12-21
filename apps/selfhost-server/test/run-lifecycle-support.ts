@@ -90,6 +90,7 @@ export const DDL = [
     "keep_last_n" integer,
     "keep_days" integer,
     "permanent" boolean DEFAULT false NOT NULL,
+    "auto_prune_enabled" boolean DEFAULT false NOT NULL,
     "workdir_success_ttl_hours" integer DEFAULT 24 NOT NULL,
     "workdir_fail_ttl_hours" integer DEFAULT 168 NOT NULL,
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,

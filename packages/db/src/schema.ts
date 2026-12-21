@@ -792,6 +792,13 @@ export const runRetentionSettings = pgTable(
     keepLastN: integer('keep_last_n'),
     keepDays: integer('keep_days'),
     permanent: boolean('permanent').notNull().default(false),
+    /**
+     * Explicit opt-in for the automatic sweep (Issue #52 follow-up). Defaults to false so an
+     * unconfigured workspace never has its run history, artifacts or workdirs deleted by the
+     * boot/hourly `runMaintenance.prune`: the sweep does nothing until the operator saves a
+     * policy with this flag on. See {@link RetentionPolicy.autoPruneEnabled}.
+     */
+    autoPruneEnabled: boolean('auto_prune_enabled').notNull().default(false),
     workdirSuccessTtlHours: integer('workdir_success_ttl_hours').notNull().default(24),
     workdirFailTtlHours: integer('workdir_fail_ttl_hours').notNull().default(168),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

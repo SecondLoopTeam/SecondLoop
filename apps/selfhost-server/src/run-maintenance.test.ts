@@ -113,12 +113,56 @@ describe('retention policy get/set', () => {
   });
 });
 
+describe('non-destructive default', () => {
+  it('boot prune deletes zero runs and zero workdirs when nothing is configured', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      // Old runs well past any default window, plus workdirs, and no saved policy at all.
+      await insertRun(sql, { id: 'ancient-1', ageMs: 400 * 24 * 60 * 60 * 1000, updatedAgeMs: 400 * 24 * 60 * 60 * 1000 });
+      await insertRun(sql, { id: 'ancient-2', ageMs: 400 * 24 * 60 * 60 * 1000, updatedAgeMs: 400 * 24 * 60 * 60 * 1000 });
+      await makeWorkdir(dirs, 'ancient-1');
+      await makeWorkdir(dirs, 'ancient-2');
+
+      const result = await m.prune(new Date());
+
+      expect(result).toEqual({ runsDeleted: 0, objectsDeleted: 0, bytesFreed: 0 });
+      expect(await countRows(sql, 'runs', 'ancient-1')).toBe(1);
+      expect(await countRows(sql, 'runs', 'ancient-2')).toBe(1);
+      const { stat } = await import('node:fs/promises');
+      expect(await stat(join(dirs.workdirRoot, 'ancient-1-n1-1-abc')).then(() => true).catch(() => false)).toBe(true);
+      expect(await stat(join(dirs.workdirRoot, 'ancient-2-n1-1-abc')).then(() => true).catch(() => false)).toBe(true);
+    });
+  });
+
+  it('does nothing until a saved policy opts in with autoPruneEnabled', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      // A saved policy that has NOT opted into auto-prune still leaves the sweep inert.
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 1, keepDays: null });
+      await insertRun(sql, { id: 'r-old', ageMs: 30 * 24 * 60 * 60 * 1000 });
+      await insertRun(sql, { id: 'r-new', ageMs: 0 });
+
+      const inert = await m.pruneExpiredRuns(new Date());
+      expect(inert.runsDeleted).toBe(0);
+
+      // Opting in turns the same policy on.
+      await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
+      const active = await m.pruneExpiredRuns(new Date());
+      expect(active.runsDeleted).toBe(1);
+      expect(await countRows(sql, 'runs', 'r-old')).toBe(0);
+      expect(await countRows(sql, 'runs', 'r-new')).toBe(1);
+    });
+  });
+});
+
 describe('pruneExpiredRuns', () => {
   it('keeps the newest N per workflow and exempts favorite/locked runs', async () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
-      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 2, keepDays: null });
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 2, keepDays: null, autoPruneEnabled: true });
 
       // Five runs, oldest to newest by age; r-0 is oldest.
       for (let age = 4; age >= 0; age -= 1) {
@@ -144,7 +188,7 @@ describe('pruneExpiredRuns', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
-      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: null, keepDays: 2 });
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: null, keepDays: 2, autoPruneEnabled: true });
 
       await insertRun(sql, { id: 'old', ageMs: 5 * 24 * 60 * 60 * 1000 });
       await insertRun(sql, { id: 'recent', ageMs: 1 * 24 * 60 * 60 * 1000 });
@@ -160,7 +204,7 @@ describe('pruneExpiredRuns', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
-      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 1, permanent: true });
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 1, permanent: true, autoPruneEnabled: true });
       for (let i = 0; i < 4; i += 1) {
         await insertRun(sql, { id: `p-${i}`, ageMs: i * 24 * 60 * 60 * 1000 });
       }
@@ -176,6 +220,8 @@ describe('pruneTempDirs', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
+      // Opt the workspace into the sweep with the default workdir TTLs (24h success / 168h fail).
+      await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
 
       const day = 24 * 60 * 60 * 1000;
       await insertRun(sql, { id: 'ok-old', status: 'succeeded', updatedAgeMs: 25 * 60 * 60 * 1000 });
@@ -252,9 +298,17 @@ describe('storage routes', () => {
       const m = maintenance(db, dirs);
       const response = await app(db, dirs, m).request(new Request('http://127.0.0.1/storage/retention'));
       expect(response.status).toBe(200);
-      const body = (await response.json()) as { keepLastN: number; keepDays: number };
+      const body = (await response.json()) as {
+        keepLastN: number;
+        keepDays: number;
+        permanent: boolean;
+        autoPruneEnabled: boolean;
+      };
       expect(body.keepLastN).toBe(50);
       expect(body.keepDays).toBe(30);
+      // Default is non-destructive: no auto-prune, effectively pinned.
+      expect(body.autoPruneEnabled).toBe(false);
+      expect(body.permanent).toBe(true);
     });
   });
 
@@ -266,13 +320,18 @@ describe('storage routes', () => {
         new Request('http://127.0.0.1/storage/retention', {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ keepLastN: 3, keepDays: 7 }),
+          body: JSON.stringify({ keepLastN: 3, keepDays: 7, autoPruneEnabled: true }),
         }),
       );
       expect(response.status).toBe(200);
-      const body = (await response.json()) as { keepLastN: number; keepDays: number };
+      const body = (await response.json()) as {
+        keepLastN: number;
+        keepDays: number;
+        autoPruneEnabled: boolean;
+      };
       expect(body.keepLastN).toBe(3);
       expect(body.keepDays).toBe(7);
+      expect(body.autoPruneEnabled).toBe(true);
     });
   });
 
@@ -280,6 +339,7 @@ describe('storage routes', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
+      await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
       await insertRun(sql, { id: 'c1', status: 'succeeded', updatedAgeMs: 48 * 60 * 60 * 1000 });
       await makeWorkdir(dirs, 'c1');
       const route = app(db, dirs, m);
