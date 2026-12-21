@@ -286,6 +286,28 @@ function harness(options: {
       },
     },
     browserProvider: {
+      maxConcurrency: 2,
+      listSuspendedSessions: () => [
+        {
+          sessionId: 'sess-1',
+          workspaceId: WORKSPACE,
+          ownerActorId: 'actor-1',
+          mode: 'automation',
+          status: 'awaiting_human_login',
+          runContext: { runId: 'run-1', nodeId: 'step-1', attempt: 1 },
+          createdAt: '2026-12-19T00:00:00.000Z',
+          suspendedAt: '2026-12-19T00:00:01.000Z',
+        },
+        {
+          sessionId: 'sess-other',
+          workspaceId: 'ws-other',
+          ownerActorId: 'actor-1',
+          mode: 'automation',
+          status: 'awaiting_human_login',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          suspendedAt: '2026-12-19T00:00:02.000Z',
+        },
+      ],
       createSession: async (params: Record<string, unknown>) => {
         createdSessions.push(params);
         return {
@@ -577,6 +599,26 @@ describe('POST /sessions/:id/complete-login', () => {
     );
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ code: 'profile_mismatch' });
+  });
+});
+
+describe('GET /sessions/suspended — suspended-takeover queue (Issue #52 B-2)', () => {
+  it('returns only the caller workspace/actor entries parked in awaiting_human_login', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/sessions/suspended'),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      sessions: Array<{ sessionId: string; status: string }>;
+      count: number;
+      maxConcurrency: number;
+    };
+    expect(body.count).toBe(1);
+    expect(body.sessions.map((entry) => entry.sessionId)).toEqual(['sess-1']);
+    expect(body.sessions[0]?.status).toBe('awaiting_human_login');
+    expect(body.maxConcurrency).toBe(2);
   });
 });
 

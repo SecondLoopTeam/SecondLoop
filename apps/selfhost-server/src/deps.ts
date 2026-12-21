@@ -561,6 +561,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     image: config.browserImage,
     signingSecret: config.signingSecret,
     maxConcurrency: config.browserMaxConcurrency,
+    memoryMb: config.browserLimits.memoryMb,
+    cpus: config.browserLimits.cpus,
+    pidsLimit: config.browserLimits.pidsLimit,
+    shmSizeMb: config.browserLimits.shmSizeMb,
     ...(config.browserNetwork === '' ? {} : { network: config.browserNetwork }),
     db,
     // Self-hosted local mode: loopback/LAN targets pause for an explicit operator grant.

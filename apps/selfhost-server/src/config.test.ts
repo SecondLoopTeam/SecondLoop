@@ -26,6 +26,14 @@ const MODEL_VARS = [
   'SECONDLOOP_IMAGE_MODEL',
 ] as const;
 
+const BROWSER_VARS = [
+  'SECONDLOOP_BROWSER_MAX_CONCURRENCY',
+  'SECONDLOOP_BROWSER_MEMORY_MB',
+  'SECONDLOOP_BROWSER_CPUS',
+  'SECONDLOOP_BROWSER_PIDS_LIMIT',
+  'SECONDLOOP_BROWSER_SHM_SIZE_MB',
+] as const;
+
 const saved: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -33,14 +41,14 @@ beforeEach(() => {
     saved[key] = process.env[key];
     process.env[key] = value;
   }
-  for (const key of MODEL_VARS) {
+  for (const key of [...MODEL_VARS, ...BROWSER_VARS]) {
     saved[key] = process.env[key];
     delete process.env[key];
   }
 });
 
 afterEach(() => {
-  for (const key of [...Object.keys(REQUIRED), ...MODEL_VARS]) {
+  for (const key of [...Object.keys(REQUIRED), ...MODEL_VARS, ...BROWSER_VARS]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -99,6 +107,43 @@ describe('loadConfig', () => {
       expect(config.inngest.serveUrl).toContain('/inngest');
     } finally {
       delete process.env['SECONDLOOP_PUBLIC_BASE_URL'];
+    }
+  });
+});
+
+describe('browser concurrency and container resource config (Issue #52 B-2)', () => {
+  it('defaults to 2 concurrent sessions and the unchanged container resources', () => {
+    const config = loadConfig();
+    expect(config.browserMaxConcurrency).toBe(2);
+    expect(config.browserLimits).toEqual({
+      memoryMb: 1024,
+      cpus: 1,
+      pidsLimit: 256,
+      shmSizeMb: 512,
+    });
+  });
+
+  it('reads the concurrency ceiling and container resources from the environment', () => {
+    process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'] = '4';
+    process.env['SECONDLOOP_BROWSER_MEMORY_MB'] = '2048';
+    process.env['SECONDLOOP_BROWSER_CPUS'] = '2';
+    process.env['SECONDLOOP_BROWSER_PIDS_LIMIT'] = '512';
+    process.env['SECONDLOOP_BROWSER_SHM_SIZE_MB'] = '1024';
+
+    const config = loadConfig();
+    expect(config.browserMaxConcurrency).toBe(4);
+    expect(config.browserLimits).toEqual({
+      memoryMb: 2048,
+      cpus: 2,
+      pidsLimit: 512,
+      shmSizeMb: 1024,
+    });
+  });
+
+  it('rejects a concurrency ceiling outside 1..8 or not an integer, naming the variable', () => {
+    for (const raw of ['0', '9', '2.5', '-1', 'many']) {
+      process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'] = raw;
+      expect(() => loadConfig(), raw).toThrow(/SECONDLOOP_BROWSER_MAX_CONCURRENCY/u);
     }
   });
 });

@@ -47,6 +47,14 @@ function optionalNumber(name: string, fallback: number): number {
   return parsed;
 }
 
+export interface BrowserLimits {
+  memoryMb: number;
+  cpus: number;
+  pidsLimit: number;
+  /** `/dev/shm` size in MiB for the browser container. */
+  shmSizeMb: number;
+}
+
 export interface ServerConfig extends SelfhostConfig {
   /** Port the HTTP server listens on. */
   port: number;
@@ -64,8 +72,10 @@ export interface ServerConfig extends SelfhostConfig {
   dockerSocketPath: string;
   /** Browser runtime image tag (built from apps/browser-image). */
   browserImage: string;
-  /** Global concurrent browser-session ceiling. */
+  /** Global concurrent browser-session ceiling (1..8). */
   browserMaxConcurrency: number;
+  /** Browser container resource limits (env-configurable; defaults unchanged). */
+  browserLimits: BrowserLimits;
   /** Dedicated Docker network the browser container lives on (isolates it from Skill sandboxes). */
   browserNetwork: string;
   /** Lifetime of one sandbox job's model-proxy token (fallback when no active job is found). */
@@ -88,6 +98,16 @@ export function loadConfig(): ServerConfig {
   const port = optionalNumber('SECONDLOOP_PORT', 3000);
   const controlBaseUrl =
     process.env.SECONDLOOP_CONTROL_BASE_URL ?? `http://127.0.0.1:${String(port)}`;
+  const browserMaxConcurrency = optionalNumber('SECONDLOOP_BROWSER_MAX_CONCURRENCY', 2);
+  if (
+    !Number.isInteger(browserMaxConcurrency) ||
+    browserMaxConcurrency < 1 ||
+    browserMaxConcurrency > 8
+  ) {
+    throw new Error(
+      `environment variable SECONDLOOP_BROWSER_MAX_CONCURRENCY must be an integer between 1 and 8, got ${JSON.stringify(process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'])}`,
+    );
+  }
 
   return {
     databaseUrl: required('SECONDLOOP_DATABASE_URL'),
@@ -131,7 +151,13 @@ export function loadConfig(): ServerConfig {
     sandboxNetwork: process.env.SECONDLOOP_SANDBOX_NETWORK ?? '',
     dockerSocketPath: process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock',
     browserImage: process.env.SECONDLOOP_BROWSER_IMAGE ?? 'secondloop-browser-image:dev',
-    browserMaxConcurrency: optionalNumber('SECONDLOOP_BROWSER_MAX_CONCURRENCY', 2),
+    browserMaxConcurrency,
+    browserLimits: {
+      memoryMb: optionalNumber('SECONDLOOP_BROWSER_MEMORY_MB', 1024),
+      cpus: optionalNumber('SECONDLOOP_BROWSER_CPUS', 1),
+      pidsLimit: optionalNumber('SECONDLOOP_BROWSER_PIDS_LIMIT', 256),
+      shmSizeMb: optionalNumber('SECONDLOOP_BROWSER_SHM_SIZE_MB', 512),
+    },
     // A dedicated network keeps the browser off the Skill sandbox's network. Empty falls back
     // to the engine default (bridge), which is fine for a single-operator dev box but shared
     // with sandbox containers — production should leave this set so the two never touch.

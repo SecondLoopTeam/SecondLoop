@@ -10,7 +10,9 @@ import type {
   BrowserLoginCheckpoint,
   BrowserProfileStorePort,
   BrowserProviderPort,
+  BrowserSessionHandle,
   BrowserToolContentBlock,
+  CreateBrowserSessionParams,
   LocalNetworkAccessCheckpoint,
   OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
@@ -1410,6 +1412,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
+  /** Cancels a create still queued for a concurrency slot when its job is released/aborted. */
+  const creatingAborts = new Map<string, AbortController>();
   /**
    * Step-scoped plain env vars kept in control-plane memory (P1-5), keyed by the same
    * (workspace, run, node, attempt) identity as the session. Never serialized into the token
@@ -1507,8 +1511,14 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         }
       }
       creatingClaims.set(identity, claims);
+      const abortController = new AbortController();
+      creatingAborts.set(identity, abortController);
       try {
-        const handle = await provider.createSession({
+        const createSessionWithSignal = provider.createSession as (
+          params: CreateBrowserSessionParams,
+          options?: { signal?: AbortSignal },
+        ) => Promise<BrowserSessionHandle>;
+        const handle = await createSessionWithSignal.call(provider, {
           workspaceId: claims.workspaceId,
           ownerActorId: claims.actorId,
           mode: 'automation',
@@ -1526,7 +1536,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           // live session by wall-clock or idle timer (Issue #30 §1.1.1-F).
           maxDurationSec: 31_536_000,
           idleTimeoutSec: 31_536_000,
-        });
+        }, { signal: abortController.signal });
         const session: GatewaySession = {
           sessionId: handle.sessionId,
           claims,
@@ -1561,6 +1571,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         return session;
       } finally {
         creatingClaims.delete(identity);
+        creatingAborts.delete(identity);
       }
     })();
 
@@ -1824,8 +1835,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         pendingInterruptions.delete(key);
         session.operatorWaitActive = false;
         session.pauseRequested = false;
-        void provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
-        resolve(outcome);
+        void provider
+          .setSessionStatus(session.sessionId, 'active')
+          .catch(() => undefined)
+          .finally(() => resolve(outcome));
       };
       const pending: PendingInterruption = {
         kind: 'operator_takeover',
@@ -3278,6 +3291,14 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (attempt > 0 && identity.slice(envKeyPrefix.length) !== String(attempt)) continue;
         plainEnvByJob.delete(identity);
       }
+      // A create still waiting in the concurrency queue for this job must stop instead of
+      // starting a container after the job has already ended.
+      for (const [identity, controller] of [...creatingAborts.entries()]) {
+        if (!identity.startsWith(envKeyPrefix)) continue;
+        if (attempt > 0 && identity.slice(envKeyPrefix.length) !== String(attempt)) continue;
+        creatingAborts.delete(identity);
+        controller.abort();
+      }
       for (const [identity, session] of [...sessions.entries()]) {
         if (session.claims.workspaceId !== workspaceId) continue;
         if (session.claims.runId !== runId) continue;
@@ -3346,6 +3367,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         });
       }
       pendingInterruptions.clear();
+      for (const controller of creatingAborts.values()) controller.abort();
+      creatingAborts.clear();
       for (const session of [...sessions.values()]) {
         await provider.releaseSession(session.sessionId, 'gateway_cleanup').catch(() => undefined);
       }

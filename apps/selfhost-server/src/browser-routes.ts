@@ -1067,6 +1067,28 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     }
   });
 
+  // --- Suspended-takeover queue (Issue #52 B-2) ---
+  // Sessions parked in `awaiting_human_login` release their concurrency slot and wait here
+  // for a human in Live View. Completing the existing Live View completion routes
+  // (`/sessions/:id/complete-login` / `/interruption-decision`) resumes that same session in
+  // place without creating a new container.
+  api.get('/sessions/suspended', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessions = (provider.listSuspendedSessions?.() ?? []).filter(
+      (entry) =>
+        entry.workspaceId === identity.workspaceId &&
+        entry.ownerActorId === identity.actorId,
+    );
+    return c.json({
+      sessions,
+      count: sessions.length,
+      maxConcurrency: provider.maxConcurrency,
+    });
+  });
+
   // --- Issue a Live View ticket for an already-open session (path A: online in-place login) ---
   api.post('/sessions/:id/live-view-ticket', async (c) => {
     const guard = await requireIdentity(c);
