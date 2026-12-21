@@ -297,7 +297,13 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
     if (guard.response !== null) return guard.response;
 
     const runId = c.req.param('runId');
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    // Scope by workspace: a guessed id from another tenant reads as "not found", matching
+    // the run subresource routes in `routes.ts`, so it cannot list their deliverables.
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -357,7 +363,12 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
     if (guard.response !== null) return guard.response;
 
     const runId = c.req.param('runId');
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    // Same workspace scoping as the JSON listing above: never pack another tenant's run.
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
 

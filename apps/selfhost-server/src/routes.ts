@@ -958,8 +958,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A decision for a run that does not exist must not reach the durable layer: the
     // approvals table has no foreign key back to `runs`, so an unguarded signal inserts an
-    // orphan row and answers 200 for a run nobody can see.
-    if ((await buildRunView(deps, runId)) === null) {
+    // orphan row and answers 200 for a run nobody can see. `runInWorkspace` is the lightweight
+    // existence+ownership check (a full run view would also list storage for nothing).
+    if (!(await runInWorkspace(runId))) {
       return c.json({ error: 'not found' }, 404);
     }
 
@@ -1830,7 +1831,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
-    if ((await buildRunView(deps, runId)) === null) return c.json({ error: 'not found' }, 404);
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
 
     const body = (await c.req.json().catch(() => ({}))) as {
       decision?: unknown;

@@ -437,6 +437,9 @@ describe('cross-workspace run subresource scoping', () => {
       expect((await get('/runs/foreign-run/events?afterSeq=0')).status).toBe(404);
       expect((await get('/runs/foreign-run/stream?token=x&afterSeq=0')).status).toBe(404);
       expect((await get('/runs/foreign-run/nodes/n1/trace')).status).toBe(404);
+      // Deliverables live in `artifact-routes.ts`, not `routes.ts`; both must be scoped too.
+      expect((await get('/runs/foreign-run/deliverables')).status).toBe(404);
+      expect((await get('/runs/foreign-run/deliverables.zip')).status).toBe(404);
 
       const favorite = await app.request(
         new Request('http://127.0.0.1/runs/foreign-run/favorite', {
