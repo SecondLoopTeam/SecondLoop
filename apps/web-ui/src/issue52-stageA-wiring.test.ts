@@ -44,7 +44,11 @@ describe('historical snapshot replay', () => {
   it('renders the snapshot read-only with a banner', () => {
     expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
     expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
-    expect(app).toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
+    // Stage B P2: the banner text is deduped — a single 「正在查看历史运行快照」 label and
+    // one 「切回编辑草稿」 button, never the old joined string.
+    expect(app).toMatch(/正在查看历史运行快照/u);
+    expect(app).toMatch(/切回编辑草稿/u);
+    expect(app).not.toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
   });
 
   it('resolves the selected node from the snapshot graph, not the draft', () => {

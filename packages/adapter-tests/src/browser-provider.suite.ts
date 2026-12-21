@@ -281,27 +281,46 @@ export function describeBrowserProviderContract(
       }
     });
 
-    it('refuses the (maxConcurrency + 1)th session instead of silently replacing another', async () => {
+    it('queues the (maxConcurrency + 1)th session until a slot is released instead of replacing another', async () => {
       const fixture = await factory();
       const opened: string[] = [];
+      let queuedPromise: Promise<BrowserSessionHandle> | undefined;
       try {
         for (let index = 0; index < maxConcurrency; index += 1) {
           const handle = await fixture.provider.createSession(makeCreateParams(fixture));
           opened.push(handle.sessionId);
         }
 
-        await expect(
-          fixture.provider.createSession(makeCreateParams(fixture)),
-          'a session beyond the concurrency ceiling must back-pressure',
-        ).rejects.toThrow(/concurren|capacity|limit|quota|busy|429|maximum/i);
+        let queuedResolved = false;
+        queuedPromise = fixture.provider.createSession(makeCreateParams(fixture)).then((handle) => {
+          queuedResolved = true;
+          return handle;
+        });
+        // A short observation window: the queued create must wait rather than fail immediately.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(queuedResolved, 'a session beyond the ceiling must wait for a free slot').toBe(false);
 
         // The earlier sessions are still alive: back-pressure must not evict them.
         for (const sessionId of opened) {
           await expect(fixture.provider.getSession(sessionId)).resolves.not.toBeNull();
         }
+
+        // Releasing one slot lets the queued create proceed.
+        const released = opened.shift();
+        if (released !== undefined) {
+          await fixture.provider.releaseSession(released, 'cleanup').catch(() => undefined);
+        }
+        const queuedHandle = await queuedPromise;
+        opened.push(queuedHandle.sessionId);
       } finally {
         for (const sessionId of opened) {
           await fixture.provider.releaseSession(sessionId, 'cleanup').catch(() => undefined);
+        }
+        if (queuedPromise !== undefined) {
+          const queuedHandle = await queuedPromise.catch(() => null);
+          if (queuedHandle !== null && !opened.includes(queuedHandle.sessionId)) {
+            await fixture.provider.releaseSession(queuedHandle.sessionId, 'cleanup').catch(() => undefined);
+          }
         }
         await cleanup?.();
       }

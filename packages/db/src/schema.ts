@@ -11,11 +11,14 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type {
+  ArtifactItem,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
   SkillRunOutcome,
   SkillRunSignals,
+  SkillVariantOverride,
   SkillVariantPackage,
+  TrialScope,
 } from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
@@ -49,6 +52,21 @@ export const runs = pgTable(
      * artifact set, so the seeded step dispatched with an empty `/workspace/input`.
      */
     baseRunId: text('base_run_id'),
+    /**
+     * Trial-run scope frozen at trigger time (Issue #52 stage B). Applied when a list fans
+     * out into per-element work; null for a formal full run.
+     */
+    trialScope: jsonb('trial_scope').$type<TrialScope | null>(),
+    /**
+     * Retry seed (Issue #52 stage B): only these item keys execute fresh, the successful
+     * items of `baseRunId` are reused from cache. Null means every item is in scope.
+     */
+    retryItemKeys: jsonb('retry_item_keys').$type<string[] | null>(),
+    /**
+     * Frozen intermediate lists (Issue #52 stage B), keyed by artifact node id -> frozen list
+     * row id. A run carrying one skips that upstream producer and reuses the frozen list.
+     */
+    frozenLists: jsonb('frozen_lists').$type<Record<string, string> | null>(),
     status: text('status').notNull(),
     /**
      * Operator bookmark (Issue #52 milestone 1). A favourite run is never pruned by the
@@ -115,11 +133,18 @@ export const artifacts = pgTable(
     previewMeta: jsonb('preview_meta'),
     /** `manual` marks a human-edited or human-adopted artifact; `run` a step's output. */
     origin: text('origin').notNull().default('run'),
+    /** Per-item identity (Issue #52 stage B); `''` is the whole-step / aggregate row. */
+    itemKey: text('item_key').notNull().default(''),
+    /** Structured per-element rows of a list artifact (Issue #52 stage B). */
+    items: jsonb('items').$type<ArtifactItem[] | null>(),
+    /** True when the artifact covers only part of its source list (trial / partial failure). */
+    partial: boolean('partial').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     uniqueIndex('artifacts_cache_idx').on(table.workspaceId, table.inputHash),
     index('artifacts_run_idx').on(table.runId, table.nodeId),
+    index('artifacts_run_node_item_idx').on(table.runId, table.nodeId, table.itemKey),
   ],
 );
 
@@ -128,11 +153,16 @@ export const activeJobs = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /**
+     * Per-item identity (Issue #52 stage B). `''` is the whole-step case, so every existing
+     * (run, node) key is preserved unchanged; a real itemKey adds a distinct per-item row.
+     */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     jobId: text('job_id').notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId, table.itemKey] })],
 );
 
 export const approvals = pgTable(
@@ -140,6 +170,8 @@ export const approvals = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item approval (Issue #52 stage B); `''` keeps every whole-step key unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     decision: text('decision').notNull(),
     selectedBranchNodeId: text('selected_branch_node_id'),
@@ -151,7 +183,7 @@ export const approvals = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    primaryKey({ columns: [table.runId, table.nodeId, table.attempt] }),
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
     uniqueIndex('approvals_idempotency_idx').on(table.idempotencyKey),
   ],
 );
@@ -188,6 +220,9 @@ export const canvasEvents = pgTable(
     seq: integer('seq').notNull(),
     nodeId: text('node_id').notNull(),
     attempt: integer('attempt').notNull(),
+    /** Per-item annotation (Issue #52 stage B). Nullable and outside the key: an event may
+     * belong to a whole-step node (`null`) or to one item of an element-fanout step. */
+    itemKey: text('item_key'),
     ts: bigint('ts', { mode: 'number' }).notNull(),
     kind: text('kind').notNull(),
     payload: jsonb('payload').notNull(),
@@ -200,6 +235,8 @@ export const sandboxResults = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item result (Issue #52 stage B); `''` is the whole-step case, old keys unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     /** A replayed callback carries the same key and must not apply twice. */
     idempotencyKey: text('idempotency_key').notNull(),
@@ -224,11 +261,103 @@ export const sandboxResults = pgTable(
     appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    // One delivery per (run, node, attempt): a node that timed out and was retried
-    // gets a fresh attempt number, so this never swallows a legitimate second result.
-    uniqueIndex('sandbox_results_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    // One delivery per (run, node, item, attempt): a whole-step callback carries itemKey '',
+    // so this reduces to the old (run, node, attempt) key for every pre-stage-B row.
+    uniqueIndex('sandbox_results_attempt_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.attempt,
+    ),
     uniqueIndex('sandbox_results_idempotency_idx').on(table.idempotencyKey),
     index('sandbox_results_run_idx').on(table.runId),
+  ],
+);
+
+/**
+ * One row per (run, node, item, attempt): the item-dimension execution state (Issue #52 stage B).
+ *
+ * A whole-step node writes a single row with `itemKey = ''`; an element-fanout node writes one
+ * row per source item. `lineageId` groups the items derived from the same source lineage and is
+ * **derived at runtime** — it never appears on the canvas or in a mutation. `state` is a closed
+ * per-item lifecycle string; `variantHash`/`inputHash` record what actually ran so a replayed
+ * item is reproducible and cache-checkable. No foreign keys, matching the rest of this schema.
+ */
+export const runItems = pgTable(
+  'run_items',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /** Derived key of the source item; `''` is the whole-step case. */
+    itemKey: text('item_key').notNull(),
+    /** Derived lineage grouping; null when the item has no source lineage. */
+    lineageId: text('lineage_id'),
+    attempt: integer('attempt').notNull().default(0),
+    state: text('state').notNull(),
+    /** Hash of the concrete skill variant that ran, when a variant was used. */
+    variantHash: text('variant_hash'),
+    /** Per-item input hash (folds itemKey/lineageId so items never share a cache entry). */
+    inputHash: text('input_hash'),
+    error: text('error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
+    index('run_items_run_node_idx').on(table.runId, table.nodeId),
+    index('run_items_state_idx').on(table.runId, table.state),
+  ],
+);
+
+/**
+ * Persisted per-node auto-release gate (Issue #52 stage B, WP-B3).
+ *
+ * `GET .../items` derives `autoRelease` from whether the output artifact requires approval;
+ * this row is the operator's explicit override. When `enabled` is set for a `(run, node)` every
+ * item the node produces from then on releases without a per-item checkpoint (the whole-step
+ * key uses `node_id` with an empty `item_key` so it never collides with an item row).
+ *
+ * Keyed by `(run_id, node_id)` and upserted in one statement (no transaction, matching the
+ * rest of the schema); never updated outside the `PUT .../auto-release` route.
+ */
+export const runNodeAutoRelease = pgTable(
+  'run_node_auto_release',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    enabled: boolean('enabled').notNull().default(false),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+);
+
+/**
+ * A frozen intermediate list used as test data (Issue #52 stage B).
+ *
+ * Freezing copies one step's produced list artifact (its `items[]` and envelope) into an
+ * immutable row so a downstream trial or a single-step sample trial can skip that upstream
+ * step and reuse the exact bytes. Keyed by `(workspace, id)`; never updated after insert.
+ */
+export const frozenLists = pgTable(
+  'frozen_lists',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    sourceRunId: text('source_run_id').notNull(),
+    /** The artifact node whose produced list was frozen. */
+    sourceNodeId: text('source_node_id').notNull(),
+    /** The frozen envelope (type, summary, storageUri, sizeBytes, items, inputHash, ...). */
+    artifact: jsonb('artifact').notNull(),
+    /** How many list items the frozen artifact carries. */
+    itemCount: integer('item_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('frozen_lists_workspace_source_idx').on(
+      table.workspaceId,
+      table.sourceNodeId,
+      table.createdAt,
+    ),
   ],
 );
 
@@ -563,6 +692,8 @@ export const skillRunInsights = pgTable(
     workspaceId: text('workspace_id').notNull(),
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item insight (Issue #52 stage B); `''` keeps every whole-step key unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     skillId: text('skill_id').notNull(),
     skillVersion: text('skill_version').notNull(),
@@ -577,8 +708,14 @@ export const skillRunInsights = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    // One recorded attempt; a replayed callback lands on the same key instead of double-counting.
-    uniqueIndex('skill_run_insights_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    // One recorded attempt per item; a replayed callback lands on the same key instead of
+    // double-counting. `itemKey=''` reduces to the old (run, node, attempt) key.
+    uniqueIndex('skill_run_insights_attempt_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.attempt,
+    ),
     // Insights are read one run at a time when a run finishes.
     index('skill_run_insights_run_idx').on(table.runId),
   ],
@@ -633,6 +770,14 @@ export const skillEvolutionProposals = pgTable(
     proposedVariant: jsonb('proposed_variant').$type<SkillVariantPackage>().notNull(),
     /** Operator-facing one-line Chinese explanation of the proposal. */
     summary: text('summary').notNull(),
+    /**
+     * Fingerprint of the run evidence that asked for this evolution (Issue #52 stage B).
+     *
+     * The absorb queue deduplicates on it: an attempt whose evidence matches an already
+     * `applied` proposal for the same node is the same problem revisiting the same version,
+     * so it is skipped instead of producing a second, near-identical evolution.
+     */
+    insightFingerprint: text('insight_fingerprint'),
     status: text('status').$type<SkillEvolutionProposalStatus>().notNull().default('pending'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -641,6 +786,107 @@ export const skillEvolutionProposals = pgTable(
     index('skill_evolution_proposals_node_status_idx').on(
       table.graphId,
       table.nodeId,
+      table.status,
+    ),
+  ],
+);
+
+/**
+ * The runtime-effective variant of one node in one run (Issue #52 stage B, strategy B).
+ *
+ * `runs.graph_snapshot` is frozen at trigger time and is never rewritten, so the "newest
+ * applied variant" a queued item should inherit lives here instead: one row per
+ * `(run_id, node_id)`, written when an evolution lands while the run is still going. The
+ * scheduler reads it at the instant a task starts and folds `variant_hash` into that item's
+ * `input_hash`; an item that already started never re-reads it.
+ *
+ * `applied_revision` is the draft revision the variant was written at, and the upsert only
+ * moves forward on it (`ON CONFLICT ... DO UPDATE ... WHERE applied_revision < excluded`),
+ * which makes an out-of-order or replayed write a no-op without a transaction.
+ */
+export const runNodeVariantOverrides = pgTable(
+  'run_node_variant_overrides',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    /** The evolution proposal whose application produced this variant. */
+    proposalId: text('proposal_id'),
+    /** `skillVariantHash` of `variant`: the same number `run_items.variant_hash` records. */
+    variantHash: text('variant_hash').notNull(),
+    /** The complete `SkillVariantOverride` the queued items should run. */
+    variant: jsonb('variant').$type<SkillVariantOverride>().notNull(),
+    /** Draft revision at which the variant was applied; the order key of the upsert. */
+    appliedRevision: integer('applied_revision').notNull().default(0),
+    appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId] }),
+    index('run_node_variant_overrides_graph_idx').on(table.graphId, table.nodeId),
+  ],
+);
+
+/**
+ * The single-writer gate for one `(run, node)`'s evolution (Issue #52 stage B).
+ *
+ * Two items of the same node can finish at nearly the same moment and each request an
+ * evolution. Exactly one may execute and write; the others are parked in the absorb queue.
+ * The lease is acquired by a single `INSERT ... ON CONFLICT DO UPDATE ... WHERE holder IS NULL
+ * OR expired` and released by a holder-checked update, so a crashed writer self-heals after
+ * the lease instead of wedging the node forever. No transaction is involved.
+ */
+export const skillEvolutionClaims = pgTable(
+  'skill_evolution_claims',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /** Holder token of the in-flight writer; `null` means the slot is free. */
+    holder: text('holder'),
+    acquiredAt: timestamp('acquired_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+);
+
+/**
+ * The absorb queue for one `(run, node)` (Issue #52 stage B).
+ *
+ * An evolution request that arrives while another one holds the claim is recorded here
+ * instead of racing it; when the active writer lands, it drains the queue in order: an
+ * attempt whose evidence fingerprint an applied proposal already recorded is marked `deduped`
+ * (the same old problem revisiting the fixed version), and anything still open is evolved
+ * incrementally on top of the newest variant. `(run_id, node_id, attempt)` is the idempotency
+ * key, so a replayed request cannot enqueue twice.
+ */
+export const skillEvolutionAbsorbPool = pgTable(
+  'skill_evolution_absorb_pool',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /**
+     * Per-item identity (Issue #52 stage B review P0-3); `''` keeps the whole-step key.
+     *
+     * Two items of one node run the same attempt number, so without this column their parked
+     * evolution requests collided on the primary key and the second was dropped.
+     */
+    itemKey: text('item_key').notNull().default(''),
+    attempt: integer('attempt').notNull(),
+    /** pending | absorbing | absorbed | deduped | skipped */
+    status: text('status').notNull().default('pending'),
+    /** `insightFingerprint` of the attempt's evidence; the dedupe key. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Why a drained entry was skipped, for the operator-facing status line. */
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
+    index('skill_evolution_absorb_pool_pending_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
       table.status,
     ),
   ],

@@ -34,6 +34,8 @@ export type {
 
 export { checkConnection, connectionMutation, describeConnectionCheck, portDataType } from './edge-check.js';
 export type { ConnectionCheck, ConnectionRequest } from './edge-check.js';
+export { compareEdgeTypes, elementFanoutFor } from './edge-types.js';
+export type { EffectiveFanout } from './edge-types.js';
 
 export { AGENT_MODE_COPY, GRAPH_MODE_COPY, isApplicableReply, resolveAgentScope } from './agent-scope.js';
 export type { AgentMode, AgentTarget, AgentTargetKind, ScopeResolution } from './agent-scope.js';
@@ -202,6 +204,45 @@ export type {
   TextDiffSegment,
 } from './ArtifactDiffView.js';
 export { StepCard } from './StepCard.js';
+export {
+  STACK_LAYERS,
+  aggregateItemProgress,
+  convergenceStrandPaths,
+  deriveConcurrencyLanes,
+  fanoutStrandPaths,
+  isRuntimeCount,
+  isWholeListEdge,
+  itemCountBadge,
+  laneBadgeLabel,
+  laneConvergenceLabel,
+  laneCounts,
+  laneFanoutLabel,
+  laneForStep,
+  lineageFamilyKey,
+  lineageFamilyLaneIds,
+  lineageFamilySourceIds,
+  lineageIdsOfItems,
+  lineageRootOfSource,
+  normalizeItemState,
+  parallelTrackLines,
+  progressSegments,
+  progressSummary,
+  stackOffset,
+} from './concurrency.js';
+export type {
+  ConcurrencyLane,
+  ConcurrencyLaneKind,
+  ItemProgress,
+  ItemUiState,
+  LineageIdMap,
+} from './concurrency.js';
+export { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+export type {
+  ConcurrencyOverlayProps,
+  FlowBox,
+  ViewportLike,
+} from './ConcurrencyOverlay.js';
+
 export { Canvas } from './Canvas.js';
 export type { CanvasHandle, CanvasProps } from './Canvas.js';
 

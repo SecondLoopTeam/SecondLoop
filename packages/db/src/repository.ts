@@ -1,7 +1,13 @@
-import type { ArtifactEnvelope, BlackboardSnapshot, GraphIR } from '@secondloop/core';
+import type {
+  ArtifactEnvelope,
+  BlackboardSnapshot,
+  GraphIR,
+  RecordRunItemParams,
+  RunItemRecord,
+} from '@secondloop/core';
 import { and, eq, sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import { activeJobs, artifacts, nodeExecutions, runs } from './schema.js';
+import { activeJobs, artifacts, nodeExecutions, runItems, runs } from './schema.js';
 
 /**
  * Both postgres.js and neon-http return a PgDatabase, so typing against the base
@@ -22,10 +28,17 @@ export async function clearActiveJob(
   db: RepositoryDb,
   runId: string,
   nodeId: string,
+  itemKey?: string,
 ): Promise<void> {
   await db
     .delete(activeJobs)
-    .where(and(eq(activeJobs.runId, runId), eq(activeJobs.nodeId, nodeId)));
+    .where(
+      and(
+        eq(activeJobs.runId, runId),
+        eq(activeJobs.nodeId, nodeId),
+        ...(itemKey === undefined ? [] : [eq(activeJobs.itemKey, itemKey)]),
+      ),
+    );
 }
 
 export function createCasRepository(db: RepositoryDb) {
@@ -96,6 +109,9 @@ export function createCasRepository(db: RepositoryDb) {
         sizeBytes: row.sizeBytes,
         ...(row.manifestUri ? { manifestUri: row.manifestUri } : {}),
         ...(row.previewMeta ? { previewMeta: row.previewMeta } : {}),
+        ...(row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+        ...(row.items !== null && row.items !== undefined ? { items: row.items } : {}),
+        ...(row.partial ? { partial: true } : {}),
       } as ArtifactEnvelope;
     },
 
@@ -104,27 +120,95 @@ export function createCasRepository(db: RepositoryDb) {
       nodeId: string,
       attempt: number,
       jobId: string,
+      itemKey?: string,
     ): Promise<void> {
       await db
         .insert(activeJobs)
-        .values({ runId, nodeId, attempt, jobId, updatedAt: new Date() })
+        .values({ runId, nodeId, itemKey: itemKey ?? '', attempt, jobId, updatedAt: new Date() })
         .onConflictDoUpdate({
-          target: [activeJobs.runId, activeJobs.nodeId],
+          // Issue #52 stage B: the active_jobs primary key widened to include item_key (the
+          // whole-step case writes ''), so the conflict target must name it too.
+          target: [activeJobs.runId, activeJobs.nodeId, activeJobs.itemKey],
           set: { attempt, jobId, updatedAt: new Date() },
         });
     },
 
-    async getActiveJobId(runId: string, nodeId: string): Promise<string | null> {
+    async getActiveJobId(
+      runId: string,
+      nodeId: string,
+      itemKey?: string,
+    ): Promise<string | null> {
       const rows = await db
         .select({ jobId: activeJobs.jobId })
         .from(activeJobs)
-        .where(and(eq(activeJobs.runId, runId), eq(activeJobs.nodeId, nodeId)))
+        .where(
+          and(
+            eq(activeJobs.runId, runId),
+            eq(activeJobs.nodeId, nodeId),
+            eq(activeJobs.itemKey, itemKey ?? ''),
+          ),
+        )
         .limit(1);
       return rows[0]?.jobId ?? null;
     },
 
-    async clearActiveJob(runId: string, nodeId: string): Promise<void> {
-      await clearActiveJob(db, runId, nodeId);
+    async clearActiveJob(runId: string, nodeId: string, itemKey?: string): Promise<void> {
+      await clearActiveJob(db, runId, nodeId, itemKey);
+    },
+
+    async recordRunItem(params: RecordRunItemParams): Promise<void> {
+      await db
+        .insert(runItems)
+        .values({
+          runId: params.runId,
+          nodeId: params.nodeId,
+          itemKey: params.itemKey,
+          lineageId: params.lineageId ?? null,
+          attempt: params.attempt,
+          state: params.state,
+          variantHash: params.variantHash ?? null,
+          inputHash: params.inputHash ?? null,
+          error: params.error ?? null,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            runItems.runId,
+            runItems.nodeId,
+            runItems.itemKey,
+            runItems.attempt,
+          ],
+          set: {
+            lineageId: params.lineageId ?? null,
+            state: params.state,
+            variantHash: params.variantHash ?? null,
+            inputHash: params.inputHash ?? null,
+            error: params.error ?? null,
+            updatedAt: new Date(),
+          },
+        });
+    },
+
+    async listRunItems(runId: string, nodeId?: string): Promise<RunItemRecord[]> {
+      const rows = await db
+        .select()
+        .from(runItems)
+        .where(
+          nodeId === undefined
+            ? eq(runItems.runId, runId)
+            : and(eq(runItems.runId, runId), eq(runItems.nodeId, nodeId)),
+        );
+      return rows.map((row) => ({
+        runId: row.runId,
+        nodeId: row.nodeId,
+        itemKey: row.itemKey,
+        lineageId: row.lineageId,
+        attempt: row.attempt,
+        state: row.state as RunItemRecord['state'],
+        variantHash: row.variantHash,
+        inputHash: row.inputHash,
+        error: row.error,
+      }));
     },
   };
 }

@@ -25,13 +25,13 @@ import type { EdgeRuntimeView } from './edge-runtime.js';
 import { isSkillUnavailable } from './skill-variant.js';
 import type { SkillAvailability } from './skill-variant.js';
 import {
-  compareDataTypes,
   entryArtifactIds,
   isArtifactNode,
   isStepNode,
   nodeTypeState,
   worstState,
 } from '@secondloop/core';
+import { compareEdgeTypes } from './edge-types.js';
 
 /**
  * `GraphIR` is the orchestration contract; React Flow wants its own node and edge shapes.
@@ -241,7 +241,7 @@ export function edgeTypeState(
     };
   }
 
-  const compared = compareDataTypes(artifact.dataType, port.dataType);
+  const compared = compareEdgeTypes(artifact.dataType, port.dataType, edge.fanout);
   return {
     state: compared.state,
     diagnostics: compared.diagnostics.map((diagnostic) => diagnostic.message),

@@ -4,6 +4,7 @@ import { canonicalJson, sha256Hex } from '../crypto/index.js';
 import { normalizeBlackboard } from './blackboard.js';
 import {
   computeBlackboardContentHash,
+  computeInputHash,
   computeReferencedBlackboardHash,
   stepSourceIdentity,
 } from './input-hash.js';
@@ -251,5 +252,49 @@ describe('stepSourceIdentity with variant scripts (Issue #42)', () => {
         .find((planned) => planned.node.id === 's-draft')?.inputHash;
 
     expect(hashOf(base)).not.toBe(hashOf(bumped));
+  });
+});
+
+describe('computeInputHash item dimension (Issue #52 stage B)', () => {
+  const base: Parameters<typeof computeInputHash>[0] = {
+    upstreamArtifactHashes: ['h1', 'h2'],
+    sourceIdentity: 'skill:x@1.0.0',
+    nodeConfig: { tone: 'x' },
+    blackboardContentHash: 'bb',
+    humanRevisionInstructions: [],
+    loopIteration: 0,
+  };
+
+  it('keeps the whole-step hash byte-identical when no item fields are passed', () => {
+    // A pre-stage-B caller omits the new fields; canonicalJson drops undefined keys, so the
+    // hash must equal the old components with no item identity folded in.
+    const without = computeInputHash(base);
+    const withUndefined = computeInputHash({
+      ...base,
+      lineageId: undefined,
+      itemKey: undefined,
+      actualVariantHash: undefined,
+    });
+    expect(without).toBe(withUndefined);
+  });
+
+  it('does not collide for the same content under different itemKeys', () => {
+    const itemA = computeInputHash({ ...base, itemKey: 'item-a' });
+    const itemB = computeInputHash({ ...base, itemKey: 'item-b' });
+    expect(itemA).not.toBe(itemB);
+    expect(itemA).not.toBe(computeInputHash(base));
+  });
+
+  it('does not collide for the same content under different lineageIds', () => {
+    const lineageA = computeInputHash({ ...base, lineageId: 'lin-a' });
+    const lineageB = computeInputHash({ ...base, lineageId: 'lin-b' });
+    expect(lineageA).not.toBe(lineageB);
+    expect(lineageA).not.toBe(computeInputHash(base));
+  });
+
+  it('folds actualVariantHash so two variants of the same step do not share a cache entry', () => {
+    const v1 = computeInputHash({ ...base, actualVariantHash: 'vhash-1' });
+    const v2 = computeInputHash({ ...base, actualVariantHash: 'vhash-2' });
+    expect(v1).not.toBe(v2);
   });
 });

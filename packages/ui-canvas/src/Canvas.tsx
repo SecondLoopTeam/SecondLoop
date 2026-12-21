@@ -5,6 +5,7 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  ViewportPortal,
   useEdgesState,
   useNodesState,
   useReactFlow,
@@ -43,6 +44,8 @@ import type { FlowEdge, FlowHighlight, FlowNode } from './graph-to-flow.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasActions } from './canvas-context.js';
 import { ArtifactCard } from './ArtifactCard.js';
+import { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+import type { FlowBox } from './ConcurrencyOverlay.js';
 import { StepCard } from './StepCard.js';
 import { checkConnection, describeConnectionCheck } from './edge-check.js';
 import { deriveDragPortHints } from './drag-hints.js';
@@ -88,7 +91,7 @@ export interface CanvasProps extends CanvasActions {
    * Called when a connection is dropped *and* the local pre-check accepted it. The shell
    * still sends it as a `connect` mutation, which the server re-validates.
    */
-  onConnectEdge(source: string, target: string, slot: string): void;
+  onConnectEdge(source: string, target: string, slot: string, fanout: 'element' | 'whole'): void;
   /**
    * Called when a drag off a card is released on empty canvas instead of on a handle.
    *
@@ -171,6 +174,24 @@ export interface CanvasProps extends CanvasActions {
    * enabling/disabling the zoom buttons at the canvas range limits.
    */
   onViewportChange?(zoom: number): void;
+  /**
+   * Per-node item lists for the per-item concurrency lanes (Issue #52 stage B), keyed by
+   * the concurrent step's node id. The overlay derives `×N` / aggregate progress from it;
+   * absent keeps the design-mode `×N` badge.
+   */
+  nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
+  /** True while the selected run was started with a trial scope; artifacts get the badge. */
+  trialRun?: boolean;
+  /** Opens the full-screen batch review console for a concurrent step. */
+  onOpenConcurrency?(nodeId: string): void;
+  /**
+   * Freezes a list artifact's produced items as immutable test data (Issue #52 stage B).
+   * Offered from the artifact card itself, because the top bar is not where an operator
+   * looks for a list they have just watched being produced.
+   */
+  onFreezeList?(nodeId: string): void;
+  /** Frozen list ids by artifact node id, so a card can mark itself as reusable test data. */
+  frozenListIds?: Readonly<Record<string, string>>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -276,6 +297,11 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     renameRequest,
     onViewportChange,
     canvasHandleRef,
+    nodeItems,
+    trialRun,
+    onOpenConcurrency,
+    onFreezeList,
+    frozenListIds,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -324,8 +350,10 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>(derived.nodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState<FlowEdge>(derivedEdges);
 
-  const { zoom } = useViewport();
+  const viewport = useViewport();
+  const { zoom } = viewport;
   const lod = lodForZoom(zoom);
+  const [hoveredLaneId, setHoveredLaneId] = useState<string | null>(null);
 
   // Report the real viewport zoom up so the shell's percentage indicator and the zoom
   // buttons' disabled state are driven by what the canvas is actually showing. Non-finite
@@ -363,6 +391,24 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   );
   const measuredCount = useMemo(() => countMeasured(nodes), [nodes]);
   const dragging = useMemo(() => nodes.some((node) => node.dragging === true), [nodes]);
+  // Flow-coordinate boxes for the concurrency overlay. Measured sizes when React Flow has
+  // them, a sensible estimate on the first frame so swimlanes do not flash at zero size.
+  const flowBoxes = useMemo<Record<string, FlowBox>>(() => {
+    const boxes: Record<string, FlowBox> = {};
+    for (const node of nodes) {
+      const measured = node.measured;
+      const width = measured?.width ?? (node.type === ARTIFACT_NODE_TYPE ? 200 : 180);
+      const height = measured?.height ?? (node.type === ARTIFACT_NODE_TYPE ? 120 : 72);
+      boxes[node.id] = {
+        id: node.id,
+        x: node.position.x,
+        y: node.position.y,
+        width,
+        height,
+      };
+    }
+    return boxes;
+  }, [nodes]);
 
   /** The rendered node list, for the effects that must read it without depending on it. */
   const nodesRef = useRef(nodes);
@@ -458,7 +504,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         );
         return;
       }
-      onConnectEdge(connection.source, connection.target, check.slot);
+      onConnectEdge(connection.source, connection.target, check.slot, check.fanout);
     },
     [graph, onConnectEdge, onRejectConnection],
   );
@@ -864,7 +910,12 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onRestoreOriginal,
       onOpenBranchCompare,
       onReplaceArtifact,
+      onFreezeList,
       graph,
+      // The in-card concurrency progress panel reads the same per-item lists the overlay
+      // badges do, so a step card and its ×N badge can never disagree.
+      ...(nodeItems === undefined ? {} : { nodeItems }),
+      ...(frozenListIds === undefined ? {} : { frozenListIds }),
       runId: run?.runId ?? null,
       runStatus: run?.status,
       lod,
@@ -875,6 +926,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previewErrors,
       selectedNodeId,
       readOnly: readOnly === true,
+      trialRun: trialRun === true,
       highlight: highlight ?? emptyHighlight(),
       diagnostics: diagnostics ?? [],
     }),
@@ -914,14 +966,19 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previewErrors,
       selectedNodeId,
       readOnly,
+      trialRun,
       highlight,
       diagnostics,
+      nodeItems,
+      frozenListIds,
+      onFreezeList,
     ],
   );
 
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
-      <div ref={flowWrapRef} className="h-full w-full">
+      <div ref={flowWrapRef} className="relative h-full w-full">
+      <div className="relative z-10 h-full w-full">
       <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
       <ReactFlow
         className="slc-flow"
@@ -958,6 +1015,25 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       >
         <Background gap={16} size={1} color="var(--sl-canvas-dot)" />
         {/*
+         * The concurrency swimlanes live *inside* the viewport: above the dot grid the
+         * library paints, below the node cards, and in flow coordinates so React Flow's own
+         * pan/zoom transform moves them with the cards. Outside the viewport the lane band
+         * was painted under React Flow's opaque canvas colour, which is why the audit saw
+         * plain canvas background where the lane should have been.
+         */}
+        <ViewportPortal>
+          <ConcurrencyOverlay
+            layer="background"
+            space="flow"
+            graph={graph}
+            boxes={flowBoxes}
+            viewport={viewport}
+            nodeItems={nodeItems}
+            hoveredLaneId={hoveredLaneId}
+            onHoverLane={setHoveredLaneId}
+          />
+        </ViewportPortal>
+        {/*
          * No `<Controls>`: the app's own `ZoomCluster` already offers zoom out, the current
          * percentage, zoom in and fit. Two sets of the same four actions is the duplicate
          * control the plan forbids, and React Flow's default styling is a fixed dark button
@@ -967,6 +1043,16 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       </ReactFlow>
       </EdgeDisconnectContext.Provider>
       </div>
+      <ConcurrencyOverlay
+        layer="foreground"
+        graph={graph}
+        boxes={flowBoxes}
+        viewport={viewport}
+        nodeItems={nodeItems}
+        hoveredLaneId={hoveredLaneId}
+        onHoverLane={setHoveredLaneId}
+        onOpenConcurrency={onOpenConcurrency}
+      />
       {pendingCreate === null ? null : (
         <NodeCreatorPopover
           direction={pendingCreate.direction}
@@ -1009,6 +1095,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
           onCancel={() => setRenameEditor(null)}
         />
       )}
+      </div>
     </CanvasRuntimeContext.Provider>
   );
 }

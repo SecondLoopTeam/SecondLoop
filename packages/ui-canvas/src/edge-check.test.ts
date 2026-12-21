@@ -132,6 +132,37 @@ describe('checkConnection', () => {
     expect(check.accepted).toBe(true);
     expect(check.slot).toBe('card');
   });
+
+  it('accepts a list artifact feeding a single port as a per-item element edge', () => {
+    const g = graph([
+      artifact('videos', {
+        media: 'image',
+        cardinality: 'list',
+        elementType: { media: 'image', cardinality: 'single' },
+      }),
+      step('thumb', { inputs: [port('frame', { media: 'image', cardinality: 'single' })] }),
+    ]);
+    const check = checkConnection(g, { source: 'videos', target: 'thumb' });
+    expect(check.accepted).toBe(true);
+    expect(check.state).toBe('valid');
+    expect(check.fanout).toBe('element');
+    // The mutation carries the element intent, or the server would store a `whole` edge
+    // that fails the strict cardinality check on the next render.
+    expect(connectionMutation({ source: 'videos', target: 'thumb' }, check)).toEqual({
+      source: 'videos',
+      target: 'thumb',
+      slot: 'frame',
+      fanout: 'element',
+    });
+  });
+
+  it('still refuses an element edge whose element media does not match', () => {
+    const g = graph([
+      artifact('videos', { media: 'image', cardinality: 'list' }),
+      step('thumb', { inputs: [port('frame', { media: 'markdown', cardinality: 'single' })] }),
+    ]);
+    expect(checkConnection(g, { source: 'videos', target: 'thumb' }).accepted).toBe(false);
+  });
 });
 
 describe('describeConnectionCheck', () => {

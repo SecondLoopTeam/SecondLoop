@@ -64,6 +64,7 @@ async function deleteRunChildRows(db: RepositoryDb, runId: string): Promise<void
   await db.delete(skillRunInsights).where(eq(skillRunInsights.runId, runId));
   await db.delete(nodeExecutions).where(eq(nodeExecutions.runId, runId));
   await deleteRunItemsIfPresent(db, runId);
+  await deleteRunEvolutionRowsIfPresent(db, runId);
 }
 
 /** Postgres `undefined_table` — a relation that does not exist yet (e.g. pre-B0 `run_items`). */
@@ -86,6 +87,36 @@ async function deleteRunItemsIfPresent(db: RepositoryDb, runId: string): Promise
   } catch (error) {
     if (isUndefinedTable(error)) return;
     throw error;
+  }
+}
+
+/**
+ * Delete a run's evolution-side rows: its runtime variant overrides, its single-writer claim
+ * and its absorb queue (Issue #52 stage B, WP-B4).
+ *
+ * All three are keyed by `run_id` and hold nothing worth keeping once the run is gone — an
+ * override for a pruned run would resurrect a variant into a later run's lookup, and a stale
+ * claim holds a lease no one will release. Skipped when the tables do not exist yet (a
+ * database migrated up to 0017), like `run_items` above.
+ */
+async function deleteRunEvolutionRowsIfPresent(db: RepositoryDb, runId: string): Promise<void> {
+  for (const statement of [
+    sql`DELETE FROM run_node_variant_overrides WHERE run_id = ${runId}`,
+    sql`DELETE FROM skill_evolution_claims WHERE run_id = ${runId}`,
+    sql`DELETE FROM skill_evolution_absorb_pool WHERE run_id = ${runId}`,
+    // Issue #52 stage B review P2-2: the per-node auto-release toggle is run-owned too. Missing
+    // it left rows behind for a pruned run id and made the cascade test's table list a lie.
+    sql`DELETE FROM run_node_auto_release WHERE run_id = ${runId}`,
+  ]) {
+    try {
+      await db.execute(statement);
+    } catch (error) {
+      // Each statement is independent: a database migrated up to an earlier milestone is
+      // missing *some* of these tables, and bailing out on the first one would leave the run's
+      // rows in the tables it does have.
+      if (isUndefinedTable(error)) continue;
+      throw error;
+    }
   }
 }
 

@@ -37,6 +37,16 @@ export interface TopBarProps {
   isDark: boolean;
   /** The build status pill + resume badge, when a build job is live (Issue #35). */
   buildSlot?: ReactNode;
+  /** Compact trial-run sampling controls beside the run button (Issue #52 stage B). */
+  trialSlot?: ReactNode;
+  /**
+   * The batch-review aggregate (`待审 n/total`), merged with the step approvals into *one*
+   * 「N 处待拍板」 entry. Two badges both saying 待拍板 is what pushed the bar into overflow
+   * and told the operator there were two unrelated kinds of decision to make.
+   */
+  pendingReview?: { pending: number; total: number } | null;
+  /** Opens the batch review console from the merged pending entry. */
+  onOpenPendingReview?(): void;
   /** A draft edit that no in-flight run will see; the banner names it. */
   onOpenWorkflowMenu(): void;
   onOpenRunMenu(): void;
@@ -84,28 +94,62 @@ function BarButton(props: {
   );
 }
 
-/** One Chinese count phrase per pending kind, joined without stray separators. */
-function pendingLabels(props: TopBarProps): string {
+/**
+ * Every pending item as one sentence, with exactly one 待拍板 token.
+ *
+ * The batch-review aggregate and the plain step approvals are two views of the same
+ * 「待拍板」 queue, and the bar used to print both (`3 处待拍板` beside `1 处待拍板（待审
+ * 3/20）`). One entry wins: when a batch review is waiting, it carries the decision with its
+ * 待审 n/total detail; otherwise the step approvals count stands alone. Logins, grants and
+ * confirmations keep their own phrases because they are different actions.
+ */
+function primaryPendingLabel(props: TopBarProps): string {
+  const review = props.pendingReview ?? null;
+  if (review !== null) return '1 处待拍板';
+  if (props.pendingApprovals > 0) return `${String(props.pendingApprovals)} 处待拍板`;
+  return '';
+}
+
+/**
+ * The detail that follows the primary 待拍板 phrase: the 待审 n/total counts of a batch
+ * review, then any other kind of pending action.
+ *
+ * Rendered behind `min-[1440px]:inline` so a 1280 bar keeps a compact `1 处待拍板` badge
+ * and its controls fit, while the full sentence still appears where there is room.
+ */
+function pendingLabelDetail(props: TopBarProps): string {
+  const review = props.pendingReview ?? null;
   const parts: string[] = [];
-  if (props.pendingApprovals > 0) parts.push(`${props.pendingApprovals} 处待拍板`);
-  if (props.pendingLogins > 0) parts.push(`${props.pendingLogins} 处待登录`);
-  if ((props.pendingLocalAccess ?? 0) > 0) parts.push(`${props.pendingLocalAccess} 处待授权`);
+  if (review !== null) parts.push(`（待审 ${String(review.pending)}/${String(review.total)}）`);
+  if (props.pendingLogins > 0) parts.push(`${String(props.pendingLogins)} 处待登录`);
+  if ((props.pendingLocalAccess ?? 0) > 0) parts.push(`${String(props.pendingLocalAccess)} 处待授权`);
   if ((props.pendingSensitiveActions ?? 0) > 0) {
-    parts.push(`${props.pendingSensitiveActions} 处待确认`);
+    parts.push(`${String(props.pendingSensitiveActions)} 处待确认`);
   }
   return parts.join(' · ');
 }
 
-function PendingButton(props: { labels: string; onFocusApprovals(): void }) {
+function PendingButton(props: {
+  primary: string;
+  detail: string;
+  review: boolean;
+  onPress(): void;
+}) {
   return (
     <button
       type="button"
-      onClick={props.onFocusApprovals}
-      title="跳转到下一处待处理事项"
+      {...(props.review ? { 'data-pending-review-entry': 'true' } : {})}
+      onClick={props.onPress}
+      title={props.review ? '打开批量审校台' : '跳转到下一处待处理事项'}
       className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
     >
       <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-warning" />
-      <span className="hidden sm:inline">{props.labels}</span>
+      <span className="hidden whitespace-nowrap sm:inline">
+        {props.primary}
+        {props.detail === '' ? null : (
+          <span className="hidden min-[1440px]:inline">{props.detail}</span>
+        )}
+      </span>
     </button>
   );
 }
@@ -138,7 +182,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenRunMenu}
-          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[168px] md:min-w-[72px] md:shrink-0"
+          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[128px] md:min-w-[72px] md:shrink-0"
         >
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_TONE_DOT[props.runTone]}`} />
           <span className="min-w-0 truncate whitespace-nowrap font-mono-md text-xs" title={props.runLabel}>
@@ -149,7 +193,7 @@ export function TopBar(props: TopBarProps) {
       </div>
 
       <div className="flex w-full flex-wrap items-center justify-end gap-1.5 md:ml-auto md:w-auto md:flex-nowrap md:shrink-0">
-        <div className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm md:flex">
+        <div className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm min-[1600px]:flex">
           <span className="flex items-center gap-1 whitespace-nowrap text-warning">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span>{props.warnings} 告警</span>
@@ -161,6 +205,7 @@ export function TopBar(props: TopBarProps) {
           </span>
         </div>
 
+        {props.trialSlot ?? null}
         <BarButton
           onClick={props.onRun}
           primary
@@ -175,17 +220,18 @@ export function TopBar(props: TopBarProps) {
           <span className="hidden sm:inline">停止</span>
         </BarButton>
 
-        {props.pendingApprovals > 0 || props.pendingLogins > 0 ? (
+        {primaryPendingLabel(props) === '' ? null : (
           <PendingButton
-            labels={pendingLabels(props)}
-            onFocusApprovals={props.onFocusApprovals}
+            primary={primaryPendingLabel(props)}
+            detail={pendingLabelDetail(props)}
+            review={props.pendingReview !== null && props.pendingReview !== undefined}
+            onPress={
+              props.pendingReview !== null && props.pendingReview !== undefined
+                ? () => props.onOpenPendingReview?.()
+                : props.onFocusApprovals
+            }
           />
-        ) : (props.pendingLocalAccess ?? 0) > 0 || (props.pendingSensitiveActions ?? 0) > 0 ? (
-          <PendingButton
-            labels={pendingLabels(props)}
-            onFocusApprovals={props.onFocusApprovals}
-          />
-        ) : null}
+        )}
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 
@@ -195,11 +241,11 @@ export function TopBar(props: TopBarProps) {
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />
-          <span className="hidden min-[1440px]:inline">撤销</span>
+          <span className="hidden min-[1600px]:inline">撤销</span>
         </BarButton>
         <BarButton onClick={props.onRedo} disabled={!props.canRedo} title="重做">
           <Icon name="redo" size={14} className="text-text-secondary" />
-          <span className="hidden min-[1440px]:inline">重做</span>
+          <span className="hidden min-[1600px]:inline">重做</span>
         </BarButton>
         <BarButton onClick={props.onOpenDeliverables} title="交付物清单与一键下载">
           {/* The design gives this button `inventory_2`; `download` was a stand-in before that

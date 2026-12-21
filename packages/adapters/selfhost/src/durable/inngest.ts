@@ -1,5 +1,5 @@
 import { Inngest } from 'inngest';
-import type { ArtifactEnvelope } from '@secondloop/core';
+import type { ArtifactEnvelope, TrialScope } from '@secondloop/core';
 import type { InngestConfig } from '../config.js';
 
 /**
@@ -38,13 +38,21 @@ export interface RunRequestedData {
   revisionInstruction?: string;
   /** 镜像 `TriggerRunParams.humanRelay`；人工接力替代产物。 */
   humanRelay?: { nodeId: string; artifact: ArtifactEnvelope };
+  /** 镜像 `TriggerRunParams.trialScope`；试跑抽样范围。 */
+  trialScope?: TrialScope;
+  /** 镜像 `TriggerRunParams.itemSeedKeys`；仅重试失败项种子。 */
+  itemSeedKeys?: string[];
+  /** 镜像 `TriggerRunParams.frozenLists`；冻结列表引用。 */
+  frozenLists?: Record<string, string>;
 }
 
 export interface ApprovalSubmittedData {
   runId: string;
   nodeId: string;
+  /** Per-item checkpoint identity (Issue #52 stage B); absent for whole-step signals. */
+  itemKey?: string;
   attempt: number;
-  decision: 'approve' | 'reject' | 'branch_select';
+  decision: 'approve' | 'reject' | 'branch_select' | 'exclude';
   actorId: string;
   idempotencyKey: string;
   selectedBranchNodeId?: string;
@@ -56,6 +64,8 @@ export interface SandboxResultData {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for whole-step callbacks. */
+  itemKey?: string;
   idempotencyKey: string;
   status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
   error?: string;
@@ -83,6 +93,7 @@ export function createInngestClient(config: InngestConfig): Inngest {
 export function toApprovalEventData(params: {
   runId: string;
   nodeId: string;
+  itemKey?: string;
   attempt: number;
   decision: ApprovalSubmittedData['decision'];
   actorId: string;
@@ -94,6 +105,7 @@ export function toApprovalEventData(params: {
   return {
     runId: params.runId,
     nodeId: params.nodeId,
+    ...(params.itemKey === undefined || params.itemKey === '' ? {} : { itemKey: params.itemKey }),
     attempt: params.attempt,
     decision: params.decision,
     actorId: params.actorId,

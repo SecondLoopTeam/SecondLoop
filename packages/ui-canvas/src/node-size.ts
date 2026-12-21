@@ -43,6 +43,8 @@ const STEP_FAILED_HEIGHT = 196;
 const STEP_BRANCH_HEIGHT = 168;
 /** One extra named-handle row, matching the 22px pill plus its 8px gap. */
 const BRANCH_ROW_HEIGHT = 30;
+/** The in-card item progress line: bar, its gap and the summary row. */
+const ITEM_PROGRESS_HEIGHT = 42;
 
 const ARTIFACT_TEXT_HEIGHT = 188;
 const ARTIFACT_MEDIA_HEIGHT = 252;
@@ -72,6 +74,13 @@ export interface NodeSizeRuntime {
    * behind the card below it.
    */
   branchCount?: number;
+  /**
+   * The step carries its per-item concurrency progress line inside the card (Issue #52
+   * stage B). The line is ~32px tall plus the card's gap, so the layout has to reserve it —
+   * otherwise the grown card overlaps the artifact card beside it, which is exactly the
+   * piercing the audit found when the bar was a separate floating box.
+   */
+  itemProgress?: boolean;
 }
 
 /** The folded shape, as `ArtifactCard` decides it: a rejected candidate or a pruned node. */
@@ -127,10 +136,11 @@ export function estimateNodeSize(node: GraphNode, runtime?: NodeSizeRuntime): No
         ? STEP_FAILED_HEIGHT
         : STEP_IDLE_HEIGHT;
   const branches = runtime?.branchCount ?? 0;
+  const progress = runtime?.itemProgress === true ? ITEM_PROGRESS_HEIGHT : 0;
   const height =
     branches < 2
-      ? base
-      : Math.max(base, STEP_BRANCH_HEIGHT) + (branches - 2) * BRANCH_ROW_HEIGHT;
+      ? base + progress
+      : Math.max(base, STEP_BRANCH_HEIGHT) + (branches - 2) * BRANCH_ROW_HEIGHT + progress;
   return { width: STEP_NODE_SIZE.width, height };
 }
 

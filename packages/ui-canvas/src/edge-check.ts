@@ -9,11 +9,12 @@ import type {
 } from '@secondloop/core';
 import {
   MEDIA_LABEL_ZH,
-  compareDataTypes,
   defaultEdgeId,
   isArtifactNode,
   isStepNode,
 } from '@secondloop/core';
+import type { EffectiveFanout } from './edge-types.js';
+import { compareEdgeTypes, elementFanoutFor } from './edge-types.js';
 
 /**
  * Local pre-validation of a dragged connection.
@@ -39,6 +40,8 @@ export interface ConnectionCheck {
   state: TypeMatchState;
   /** The port the edge would bind, or `null` when the connection cannot bind one. */
   slot: string | null;
+  /** The fan-out the edge would land as: `element` for a genuine `list -> single` wire. */
+  fanout: EffectiveFanout;
   diagnostics: TypeDiagnostic[];
   message: string;
 }
@@ -46,18 +49,32 @@ export interface ConnectionCheck {
 const SEVERITY: Record<TypeMatchState, number> = { incompatible: 0, warning: 1, valid: 2 };
 
 function rejected(message: string): ConnectionCheck {
-  return { accepted: false, state: 'incompatible', slot: null, diagnostics: [], message };
+  return {
+    accepted: false,
+    state: 'incompatible',
+    slot: null,
+    fanout: 'whole',
+    diagnostics: [],
+    message,
+  };
 }
 
 function bestPort(
   artifact: ArtifactNode,
   ports: readonly PortSpec[],
-): { port: PortSpec; state: TypeMatchState; diagnostics: TypeDiagnostic[] } | null {
-  let best: { port: PortSpec; state: TypeMatchState; diagnostics: TypeDiagnostic[] } | null = null;
+  artifactIsSource: boolean,
+): { port: PortSpec; state: TypeMatchState; diagnostics: TypeDiagnostic[]; fanout: EffectiveFanout } | null {
+  let best: {
+    port: PortSpec;
+    state: TypeMatchState;
+    diagnostics: TypeDiagnostic[];
+    fanout: EffectiveFanout;
+  } | null = null;
   for (const port of ports) {
-    const compared = compareDataTypes(artifact.dataType, port.dataType);
+    const fanout = elementFanoutFor(artifact.dataType, port.dataType, artifactIsSource);
+    const compared = compareEdgeTypes(artifact.dataType, port.dataType, fanout);
     if (best === null || SEVERITY[compared.state] > SEVERITY[best.state]) {
-      best = { port, state: compared.state, diagnostics: compared.diagnostics };
+      best = { port, state: compared.state, diagnostics: compared.diagnostics, fanout };
     }
   }
   return best;
@@ -86,7 +103,7 @@ export function checkConnection(graph: GraphIR, request: ConnectionRequest): Con
     );
   }
 
-  const best = bestPort(artifact, ports);
+  const best = bestPort(artifact, ports, sourceIsArtifact);
   if (best === null) return rejected(`step "${step.id}" declares no usable port`);
 
   const edgeId = defaultEdgeId(request.source, request.target, best.port.slot);
@@ -100,6 +117,7 @@ export function checkConnection(graph: GraphIR, request: ConnectionRequest): Con
       accepted: false,
       state: 'incompatible',
       slot: best.port.slot,
+      fanout: best.fanout,
       diagnostics: best.diagnostics,
       message: `${reason} — the connection was refused`,
     };
@@ -109,6 +127,7 @@ export function checkConnection(graph: GraphIR, request: ConnectionRequest): Con
     accepted: true,
     state: best.state,
     slot: best.port.slot,
+    fanout: best.fanout,
     diagnostics: best.diagnostics,
     message:
       best.state === 'warning'
@@ -121,9 +140,14 @@ export function checkConnection(graph: GraphIR, request: ConnectionRequest): Con
 export function connectionMutation(
   request: ConnectionRequest,
   check: ConnectionCheck,
-): { source: string; target: string; slot: string } | null {
+): { source: string; target: string; slot: string; fanout?: 'element' } | null {
   if (!check.accepted || check.slot === null) return null;
-  return { source: request.source, target: request.target, slot: check.slot };
+  return {
+    source: request.source,
+    target: request.target,
+    slot: check.slot,
+    ...(check.fanout === 'element' ? { fanout: 'element' as const } : {}),
+  };
 }
 
 /** Unused by the canvas today; exported so a caller can state the expected type of a port. */

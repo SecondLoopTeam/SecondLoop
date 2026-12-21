@@ -29,6 +29,8 @@ function setup(options: SetupOptions = {}) {
   const waitingPayloads: Array<Record<string, unknown>> = [];
   let browserSessions = options.browserSessions ?? [];
 
+  /** Every hard stop, with the location it was scoped to (review P0-4 per-item assertion). */
+  const stopCalls: Array<{ location: StepLocation; reason: string }> = [];
   const deps: StepControlHubDeps = {
     pauseClock: () => events.push('pauseClock'),
     resumeClock: () => events.push('resumeClock'),
@@ -39,7 +41,8 @@ function setup(options: SetupOptions = {}) {
     publishCheckpointResolved: async (params) => {
       events.push(`resolved:${params.decision}`);
     },
-    stopStep: async (_location, reason) => {
+    stopStep: async (location, reason) => {
+      stopCalls.push({ location, reason });
       events.push(`stopStep:${reason}`);
     },
     listBrowserSessions: () => browserSessions,
@@ -55,6 +58,7 @@ function setup(options: SetupOptions = {}) {
     events,
     statusCalls,
     waitingPayloads,
+    stopCalls,
     setBrowserSessions(next: BrowserSessionRef[]) {
       browserSessions = next;
     },
@@ -250,5 +254,95 @@ describe('StepControlHub — attended operator takeover (P0-1/P0-2)', () => {
     const reopened = await env.report('再次卡死');
     expect(reopened.checkpointId).toMatch(/.+/u);
     expect(env.hub.stalledFor(LOCATION)?.stallReason).toBe('再次卡死');
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-4: an element step runs one container per item, all at the same
+ * attempt number. A stop keyed on `(run, node, attempt)` alone released a sibling item's
+ * container — and with two items parked at once, the operator's decision could not even say
+ * which checkpoint it answered.
+ */
+describe('StepControlHub — per-item stops', () => {
+  const ITEM_A: StepLocation = { runId: 'run-1', nodeId: 'node-1', itemKey: 'e1', attempt: 1 };
+  const ITEM_B: StepLocation = { runId: 'run-1', nodeId: 'node-1', itemKey: 'e2', attempt: 1 };
+
+  async function parkBoth(hub: StepControlHub): Promise<void> {
+    for (const location of [ITEM_A, ITEM_B]) {
+      await hub.reportStall(
+        { stallReason: '连续 8 次滚动没有变化', recentActions: ['browser_scroll'] },
+        location,
+      );
+    }
+  }
+
+  it('keeps two items of one attempt in separate checkpoints', async () => {
+    const { hub, waitingPayloads } = setup();
+    await parkBoth(hub);
+
+    expect(hub.stalledFor(ITEM_A)?.location.itemKey).toBe('e1');
+    expect(hub.stalledFor(ITEM_B)?.location.itemKey).toBe('e2');
+    expect(waitingPayloads.map((payload) => (payload['location'] as StepLocation).itemKey)).toEqual([
+      'e1',
+      'e2',
+    ]);
+  });
+
+  it('stops only the addressed item and leaves its sibling working', async () => {
+    const { hub, stopCalls, events } = setup();
+    await parkBoth(hub);
+
+    await expect(hub.decide(ITEM_A, 'stop')).resolves.toBe(true);
+
+    expect(stopCalls).toHaveLength(1);
+    expect(stopCalls[0]?.location).toMatchObject({ nodeId: 'node-1', itemKey: 'e1', attempt: 1 });
+    // The sibling is untouched: its checkpoint and its command queue survive.
+    expect(hub.stalledFor(ITEM_A)).toBeUndefined();
+    expect(hub.stalledFor(ITEM_B)?.location.itemKey).toBe('e2');
+    expect(hub.drainCommands(ITEM_B)).toEqual([]);
+    expect(events.filter((event) => event === 'stopStep:用户已停止')).toHaveLength(1);
+  });
+
+  it('resolves a decision that names no item to the single live checkpoint', async () => {
+    const { hub, stopCalls } = setup();
+    await hub.reportStall(
+      { stallReason: '卡住', recentActions: ['browser_scroll'] },
+      ITEM_B,
+    );
+
+    // The operator's stall-decision route carries (run, node, attempt) but not the item.
+    await expect(
+      hub.decide({ runId: 'run-1', nodeId: 'node-1', attempt: 1 }, 'stop'),
+    ).resolves.toBe(true);
+    expect(stopCalls[0]?.location.itemKey).toBe('e2');
+  });
+
+  it('refuses an item-less decision when two items are parked, instead of taking one down', async () => {
+    const { hub, stopCalls } = setup();
+    await parkBoth(hub);
+
+    await expect(
+      hub.decide({ runId: 'run-1', nodeId: 'node-1', attempt: 1 }, 'stop'),
+    ).resolves.toBe(false);
+    expect(stopCalls).toHaveLength(0);
+    expect(hub.stalledFor(ITEM_A)).toBeDefined();
+    expect(hub.stalledFor(ITEM_B)).toBeDefined();
+  });
+
+  it('scopes a takeover stop to the item that owns the browser session', async () => {
+    const { hub, stopCalls, statusCalls } = setup({
+      browserSessions: [
+        { sessionId: 'sess-e1', runId: 'run-1', nodeId: 'node-1', itemKey: 'e1', attempt: 1 },
+        { sessionId: 'sess-e2', runId: 'run-1', nodeId: 'node-1', itemKey: 'e2', attempt: 1 },
+      ],
+    });
+    await hub.beginOperatorTakeover({ location: ITEM_A, reason: '请求接管' });
+    // The takeover parked the item's own session, not the node's first row.
+    expect(statusCalls.map((call) => call.sessionId)).toEqual(['sess-e1']);
+
+    await hub.decide(ITEM_A, 'stop');
+    expect(stopCalls[0]?.location.itemKey).toBe('e1');
+    // Only the addressed item's checkpoint was cleared.
+    expect(hub.stalledFor(ITEM_B)).toBeUndefined();
   });
 });

@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import type { Hono } from 'hono';
-import { runs } from '@secondloop/db/schema';
+import { frozenLists, runs } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
   CreateWorkflowRequest,
   CreateWorkflowResponse,
+  FrozenListSummary,
   GraphIR,
+  ListFrozenListsResponse,
   ListWorkflowsResponse,
   ListWorkflowTemplatesResponse,
   WorkflowSummary,
@@ -160,6 +162,50 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       },
     };
     return c.json(response, 201);
+  });
+
+  /**
+   * Frozen intermediate lists of one workflow, newest first (Issue #52 stage B R1).
+   *
+   * The frozen_lists row has no graphId of its own: it belongs to the workflow of the run it
+   * was frozen from. Joining runs keeps the endpoint workspace-scoped and makes a deleted
+   * source run's lists disappear with it.
+   */
+  api.get('/workflows/:graphId/frozen-lists', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const graphId = c.req.param('graphId');
+    const rows = await deps.db
+      .select({
+        id: frozenLists.id,
+        graphId: runs.graphId,
+        nodeId: frozenLists.sourceNodeId,
+        count: frozenLists.itemCount,
+        sourceRunId: frozenLists.sourceRunId,
+        createdAt: frozenLists.createdAt,
+      })
+      .from(frozenLists)
+      .innerJoin(runs, eq(frozenLists.sourceRunId, runs.id))
+      .where(
+        and(
+          eq(frozenLists.workspaceId, deps.config.workspaceId),
+          eq(runs.workspaceId, deps.config.workspaceId),
+          eq(runs.graphId, graphId),
+        ),
+      )
+      .orderBy(desc(frozenLists.createdAt));
+
+    const lists: FrozenListSummary[] = rows.map((row) => ({
+      id: row.id,
+      frozenListId: row.id,
+      graphId: row.graphId,
+      nodeId: row.nodeId,
+      count: row.count,
+      sourceRunId: row.sourceRunId,
+      createdAt: row.createdAt.toISOString(),
+    }));
+    return c.json({ lists } satisfies ListFrozenListsResponse);
   });
 
   api.put('/workflows/:graphId', async (c) => {

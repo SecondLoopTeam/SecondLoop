@@ -9,6 +9,11 @@ import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
+import {
+  aggregateItemProgress,
+  progressSegments,
+  progressSummary,
+} from './concurrency.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
 
@@ -188,6 +193,16 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     evolutionPending;
 
   /*
+   * The per-item progress line belongs *inside* the card it describes (Issue #52 stage B).
+   * While it was an absolutely positioned box below the step, a wide fan-out step pushed a
+   * 190px+ bar across the gap into the artifact card next to it; contained here, the card
+   * grows and the layout's measured/estimated size grows with it.
+   */
+  const itemProgress = aggregateItemProgress(runtime.nodeItems?.[id]);
+  const showItemProgress = itemProgress.total > 0;
+  const stacked = expandedCard || showItemProgress;
+
+  /*
    * The single line under the title. It answers "where does this definition live, and what is
    * it doing" in one breath — the source badge and the runtime micro-state fused, so the card
    * no longer needs the corner badge that used to collide with the artifact head.
@@ -231,7 +246,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    * capsule ground so the failure reads from the fill, not a hairline. Exactly one border
    * utility is emitted per state, so no two `border`/`border-2` rules fight over the sides.
    */
-  const rounding = expandedCard ? 'rounded-[20px]' : 'rounded-[24px]';
+  const rounding = stacked ? 'rounded-[20px]' : 'rounded-[24px]';
   const bgClass = status === 'bad' ? 'bg-step-fail-bg' : 'bg-card-step';
   const borderClass = selected
     ? 'border-2 border-accent'
@@ -303,7 +318,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         bgClass,
         borderClass,
         ringClass,
-        expandedCard ? 'flex flex-col gap-2.5 p-3.5' : 'flex min-h-[68px] items-center gap-3 px-3.5 py-2.5',
+        stacked ? 'flex flex-col gap-2.5 p-3.5' : 'flex min-h-[68px] items-center gap-3 px-3.5 py-2.5',
         pruned ? 'slc-node--pruned' : '',
         data.ghost ? 'slc-node--ghost' : '',
         portHint === 'incompatible' ? 'opacity-60' : '',
@@ -374,7 +389,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       ) : null}
 
       {/* Head: the fixed 36px solid action disc, then two compact lines. */}
-      <div className={`flex w-full gap-3 ${expandedCard ? 'items-start' : 'items-center'}`}>
+      <div className={`flex w-full gap-3 ${stacked ? 'items-start' : 'items-center'}`}>
         <div
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
             status === 'aborted' ? 'bg-warning-soft text-warning-ink' : `text-white ${iconBg}`
@@ -714,6 +729,36 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         <p className="rounded-[4px] border border-dashed border-border-step px-2 py-1 font-body-sm text-body-sm text-text-secondary">
           已跳过：{describeSkipReason(node?.skipReason ?? '')}
         </p>
+      ) : null}
+
+      {showItemProgress ? (
+        <div
+          data-concurrency-progress={id}
+          data-concurrency-progress-total={itemProgress.total}
+          className="nodrag nopan w-full min-w-0 rounded-[8px] border border-border-step bg-card-artifact px-2 py-1.5"
+        >
+          <div className="mb-1 flex h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken">
+            <div
+              className="h-full bg-success"
+              style={{ width: `${String(progressSegments(itemProgress).approved)}%` }}
+            />
+            <div
+              className="h-full bg-accent-solid"
+              style={{ width: `${String(progressSegments(itemProgress).running)}%` }}
+            />
+            <div
+              className="h-full bg-danger"
+              style={{ width: `${String(progressSegments(itemProgress).failed)}%` }}
+            />
+            <div
+              className="h-full bg-warning"
+              style={{ width: `${String(progressSegments(itemProgress).takeover)}%` }}
+            />
+          </div>
+          <p className="whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary">
+            {progressSummary(itemProgress)}
+          </p>
+        </div>
       ) : null}
 
       {/*

@@ -57,12 +57,14 @@ export function BuildResumeBadge(props: {
       data-build-resume-badge="true"
     >
       <span className="h-1.5 w-1.5 shrink-0 animate-pulse-dot rounded-full bg-warning" />
-      {/* Full sentence from 1440px up; a compact 后台建流 (N) below it so a max-length name
-          plus this badge cannot squeeze the workflow switcher on a 1280 bar. */}
-      <span className="hidden min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1440px]:inline">
+      {/* Full sentence only where the bar has room for it; below that a compact 后台建流 (N)
+          so a max-length name plus this badge cannot squeeze the workflow switcher. The
+          measured bar at 1440 leaves roughly one badge-width of slack, and the full sentence
+          is wider than that, so the switch to the long form sits at 1600. */}
+      <span className="hidden min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1600px]:inline">
         {label}
       </span>
-      <span className="min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1440px]:hidden">
+      <span className="min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1600px]:hidden">
         {compact}
       </span>
       <Icon name="arrow_forward" size={14} className="shrink-0 text-warning-ink" />

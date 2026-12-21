@@ -9,6 +9,7 @@ export {
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
   producerOf,
+  skillVariantHash,
   stepInputMedia,
   stepNodes,
   stepOutputMedia,
@@ -58,7 +59,7 @@ export {
   shortHash,
 } from './shared-path.js';
 
-export { cardinalityMatches, compareDataTypes, mediaMatches, worstState } from './data-type.js';
+export { cardinalityMatches, compareDataTypes, elementTypeOf, mediaMatches, worstState } from './data-type.js';
 
 export type {
   ExecutionWave,
@@ -88,6 +89,35 @@ export {
 export { manualInputHash, pickArtifactRow, relayInputHash } from './artifact-selection.js';
 
 export type {
+  LineageOutputError,
+  LineageOutputErrorCode,
+  LineageOutputItem,
+  LineageOutputMode,
+  LineageOutputValidation,
+  ValidateLineageOutputParams,
+} from './lineage.js';
+export { validateLineageOutput } from './lineage.js';
+
+export {
+  WHOLE_ITEM_KEY,
+  applyItemSeed,
+  applyTrialScope,
+  deriveLineageId,
+  elementSourceEdge,
+  isElementStep,
+  isVirtualNodeId,
+  itemArtifactKey,
+  itemKeyOf,
+  itemsOfArtifact,
+  lineageMetaOf,
+  lineageRootArtifactNode,
+  resolveElementSourceArtifact,
+  sliceArtifactToItem,
+  splitVirtualNodeId,
+  virtualNodeId,
+} from './item-dimension.js';
+
+export type {
   ExecutionPlan,
   NodeDisposition,
   PlanOptions,
@@ -103,10 +133,16 @@ export {
   producerStepOf,
 } from './plan.js';
 
+export {
+  nodeWithRuntimeVariant,
+  rehashPlannedStepForVariant,
+} from './runtime-variant.js';
+
 export type {
   ApprovalRequest,
   ApprovalRequester,
   GraphInterpreterDeps,
+  ItemRevisionFold,
   NodeExecutionContext,
   NodeExecutor,
   NodeOutcome,

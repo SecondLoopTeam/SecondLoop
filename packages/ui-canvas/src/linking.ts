@@ -9,12 +9,12 @@ import type {
   TypeDiagnostic,
 } from '@secondloop/core';
 import {
-  compareDataTypes,
   isArtifactNode,
   isStepNode,
   producerOf,
   stepSupportsOutput,
 } from '@secondloop/core';
+import { compareEdgeTypes } from './edge-types.js';
 
 /**
  * The bidirectional-linking state machine.
@@ -241,7 +241,7 @@ export function analyzeLinking(graph: GraphIR, changedNodeId: string): LinkingRe
         continue;
       }
 
-      const compared = compareDataTypes(node.dataType, port.dataType);
+      const compared = compareEdgeTypes(node.dataType, port.dataType, edge.fanout);
       if (compared.state === 'valid') continue;
       broken.push({
         edgeId: edge.id,
@@ -298,7 +298,7 @@ export function analyzeLinking(graph: GraphIR, changedNodeId: string): LinkingRe
       continue;
     }
 
-    const compared = compareDataTypes(artifact.dataType, port.dataType);
+    const compared = compareEdgeTypes(artifact.dataType, port.dataType, edge.fanout);
     if (compared.state === 'valid') continue;
     broken.push({
       edgeId: edge.id,

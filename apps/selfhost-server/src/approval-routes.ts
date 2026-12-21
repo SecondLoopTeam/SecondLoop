@@ -186,18 +186,24 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
             if (event.seq > previous) resolvedByNodeAttemptKind.set(resolvedKey, event.seq);
           }
         } else if (event.kind === 'checkpoint_waiting') {
-          const key = `${event.nodeId}#${event.attempt}`;
+          // Key by (node, item, attempt): one node can park several items at once, and a
+          // decision for one item must not mark a sibling as answered.
+          const key = `${event.nodeId}\u0000${event.itemKey ?? ''}\u0000${event.attempt}`;
           waiting.set(key, { attempt: event.attempt, seq: event.seq, payload: event.payload });
         } else if (TERMINAL_EVENT_KINDS.has(event.kind)) {
           const current = terminalSeqByNode.get(event.nodeId) ?? 0;
           if (event.seq > current) terminalSeqByNode.set(event.nodeId, event.seq);
         }
       }
-      const decidedKeys = new Set(decided.map((row) => `${row.nodeId}#${row.attempt}`));
+      const decidedKeys = new Set(
+        decided.map((row) => `${row.nodeId}\u0000${row.itemKey ?? ''}\u0000${row.attempt}`),
+      );
 
       const graph = run.graphSnapshot as GraphIR;
       for (const [key, mark] of waiting) {
-        const nodeId = key.slice(0, key.lastIndexOf('#'));
+        const parts = key.split('\u0000');
+        const nodeId = parts[0] ?? key;
+        const waitingItemKey = parts[1] === undefined || parts[1] === '' ? undefined : parts[1];
         const node = graph.nodes.find((candidate) => candidate.id === nodeId);
         if (node === undefined) continue;
         const answered = decidedKeys.has(key);
@@ -249,6 +255,7 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
             nodeId,
             attempt: mark.attempt,
             artifactNodeId: nodeId,
+            ...(waitingItemKey === undefined ? {} : { itemKey: waitingItemKey }),
             ...browserPendingFields(browserKind, mark.payload),
           });
           continue;
@@ -262,6 +269,7 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
           nodeId,
           attempt: mark.attempt,
           artifactNodeId: node.id,
+          ...(waitingItemKey === undefined ? {} : { itemKey: waitingItemKey }),
         });
       }
     }

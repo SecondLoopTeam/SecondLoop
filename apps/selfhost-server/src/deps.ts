@@ -57,6 +57,7 @@ import type {
   GraphIR,
   LlmGatewayPort,
   RepositoryPort,
+  RuntimeVariantOverride,
   SerializedBrowserState,
   SecretVaultPort,
   StallReport,
@@ -70,6 +71,7 @@ import { writeSkillPackageFromNode } from './skill-package.js';
 import { StepControlHub, type StepLocation } from './step-control.js';
 import type { AgentEventRateLimits } from './routes.js';
 import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
+import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
 
 /**
  * One wiring point, created once at startup.
@@ -156,6 +158,18 @@ export interface Dependencies {
    * thousands of events.
    */
   agentEventLimits?: AgentEventRateLimits;
+  /**
+   * The runtime-effective variant of one node in one run, read by the interpreter at the
+   * moment an item starts (Issue #52 stage B, strategy B).
+   *
+   * A queued item inherits the newest applied variant from here; the run's frozen
+   * `graphSnapshot` is never rewritten. Optional only so hand-built test deps stay valid — an
+   * absent resolver means "always the snapshot's variant", the pre-stage-B behaviour.
+   */
+  resolveRunNodeVariantOverride?: (
+    runId: string,
+    nodeId: string,
+  ) => Promise<RuntimeVariantOverride | null>;
   /** Take and clear the steering instructions queued for one node. */
   drainSteering: (runId: string, nodeId: string) => string[];
   /** Queue an instruction for the container to pick up on its next poll. */
@@ -318,6 +332,8 @@ export interface CheckpointResolutionContext {
   checkpointId?: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity (Issue #52 stage B review P0-4); absent for a whole-step checkpoint. */
+  itemKey?: string;
   attempt: number;
   checkpointKind: BrowserCheckpointKind;
 }
@@ -367,6 +383,7 @@ export function createCheckpointResolutionPublisher(
         runId: context.runId,
         nodeId: context.nodeId,
         attempt: context.attempt,
+        ...(context.itemKey === undefined ? {} : { itemKey: context.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_resolved',
@@ -376,6 +393,7 @@ export function createCheckpointResolutionPublisher(
           decision,
           nodeId: context.nodeId,
           attempt: context.attempt,
+          ...(context.itemKey === undefined ? {} : { itemKey: context.itemKey }),
         },
       } as unknown as CanvasStreamEvent;
       try {
@@ -446,11 +464,22 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     runId: string;
     nodeId: string;
     attempt: number;
+    itemKey?: string;
   }): Promise<boolean> => {
+    // The item is part of the identity (Issue #52 stage B review P0-4). Two items of one node
+    // both run attempt 1, so a node-wide `limit(1)` read answered about whichever row came
+    // first: a live item's token was rejected 401 while a finished sibling's was still accepted.
+    // `active_jobs` is keyed `(run, node, item)`, and a whole-step job's item key is `''`.
     const rows = await db
       .select({ attempt: activeJobs.attempt })
       .from(activeJobs)
-      .where(and(eq(activeJobs.runId, claims.runId), eq(activeJobs.nodeId, claims.nodeId)))
+      .where(
+        and(
+          eq(activeJobs.runId, claims.runId),
+          eq(activeJobs.nodeId, claims.nodeId),
+          eq(activeJobs.itemKey, claims.itemKey ?? ''),
+        ),
+      )
       .limit(1);
     const row = rows[0];
     return row !== undefined && row.attempt === claims.attempt;
@@ -561,6 +590,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     image: config.browserImage,
     signingSecret: config.signingSecret,
     maxConcurrency: config.browserMaxConcurrency,
+    memoryMb: config.browserLimits.memoryMb,
+    cpus: config.browserLimits.cpus,
+    pidsLimit: config.browserLimits.pidsLimit,
+    shmSizeMb: config.browserLimits.shmSizeMb,
     ...(config.browserNetwork === '' ? {} : { network: config.browserNetwork }),
     db,
     // Self-hosted local mode: loopback/LAN targets pause for an explicit operator grant.
@@ -723,6 +756,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           : { checkpointId: checkpoint.checkpointId }),
         runId: checkpoint.runId,
         nodeId: checkpoint.nodeId,
+        ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
         attempt: checkpoint.attempt,
         checkpointKind: checkpoint.checkpointKind,
       });
@@ -803,11 +837,13 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           runId: checkpoint.runId,
           nodeId: stepNodeId,
           attempt: checkpoint.attempt,
+          ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
           seq,
           ts: Date.now(),
           kind: 'checkpoint_waiting',
           payload: {
             checkpointKind: checkpoint.checkpointKind,
+            ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
             ...(checkpoint.checkpointId === undefined
               ? {}
               : { checkpointId: checkpoint.checkpointId }),
@@ -889,6 +925,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
             location: {
               runId: checkpoint.runId,
               nodeId: checkpoint.nodeId,
+              ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
               attempt: checkpoint.attempt,
             },
             browserSessionId: checkpoint.browserSessionId,
@@ -929,11 +966,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         runId: params.location.runId,
         nodeId: params.location.nodeId,
         attempt: params.location.attempt,
+        ...(params.location.itemKey === undefined
+          ? {}
+          : { itemKey: params.location.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_waiting',
         payload: {
           checkpointKind: params.checkpointKind,
+          ...(params.location.itemKey === undefined
+            ? {}
+            : { itemKey: params.location.itemKey }),
           checkpointId: params.checkpointId,
           reason: params.stallReason,
           stallReason: params.stallReason,
@@ -953,6 +996,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         runId: params.location.runId,
         nodeId: params.location.nodeId,
         attempt: params.location.attempt,
+        ...(params.location.itemKey === undefined
+          ? {}
+          : { itemKey: params.location.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_resolved',
@@ -962,6 +1008,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           decision: params.decision,
           nodeId: params.location.nodeId,
           attempt: params.location.attempt,
+          ...(params.location.itemKey === undefined
+            ? {}
+            : { itemKey: params.location.itemKey }),
         },
       });
     },
@@ -969,22 +1018,30 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       // Issue #52 P1-6a: a stalled/timed-out or operator-stopped step is a failure outcome, so
       // grab the page while the browser session is still alive and persist a `failure` frame
       // before anything below tears the container down. Best-effort; never blocks the stop.
+      //
+      // Every call below is item-scoped (review P0-4): an element step runs one container per
+      // item at the same attempt number, so a node-wide release here killed the containers of
+      // sibling items that were still working.
+      const itemKey = location.itemKey;
       await browserGateway
         ?.captureStepShots({
           workspaceId: config.workspaceId,
           runId: location.runId,
           nodeId: location.nodeId,
           attempt: location.attempt,
+          ...(itemKey === undefined ? {} : { itemKey }),
           status: 'timed_out',
         })
         .catch(() => undefined);
       const jobId = await repository
-        .getActiveJobId(location.runId, location.nodeId)
+        .getActiveJobId(location.runId, location.nodeId, itemKey)
         .catch(() => null);
       if (jobId !== null) await sandbox.abortJob(jobId).catch(() => undefined);
       // Stopping a stalled step ends its run attempt: drop the active marker so nothing
       // aims at the dead container again.
-      await repository.clearActiveJob?.(location.runId, location.nodeId).catch(() => undefined);
+      await repository
+        .clearActiveJob?.(location.runId, location.nodeId, itemKey)
+        .catch(() => undefined);
       await browserGateway
         ?.releaseJobSession(
           config.workspaceId,
@@ -992,6 +1049,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           location.nodeId,
           location.attempt,
           reason.trim() === '' ? 'stalled_timeout' : 'stalled_stop',
+          itemKey,
         )
         .catch(() => undefined);
     },
@@ -1048,6 +1106,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         origin: row.origin as ArtifactEnvelope['origin'],
         ...(row.manifestUri === null ? {} : { manifestUri: row.manifestUri }),
         ...(row.previewMeta === null ? {} : { previewMeta: row.previewMeta as Record<string, unknown> }),
+        ...(row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+        ...(row.items === null || row.items === undefined ? {} : { items: row.items }),
+        ...(row.partial ? { partial: true } : {}),
       };
     },
     writeSkillPackage: async (nodeId: string, targetSkillId: string, graph: GraphIR) => {
@@ -1096,6 +1157,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     runMaintenance,
     retention: runMaintenance.retention,
     repository,
+    // Hot inheritance: one row read per item start, validated against the current draft so a
+    // rollback or hand edit makes a queued item fall back to the frozen snapshot.
+    resolveRunNodeVariantOverride: createRunNodeVariantResolver({ db, workbench }),
     recordArtifact: (artifact: ArtifactEnvelope) =>
       seed.seedArtifact(config.workspaceId, artifact),
     storage,

@@ -618,6 +618,9 @@ const DDL = [
     "blackboard_snapshot" jsonb NOT NULL,
     "start_node_ids" jsonb,
     "base_run_id" text,
+    "trial_scope" jsonb,
+    "retry_item_keys" jsonb,
+    "frozen_lists" jsonb,
     "status" text NOT NULL,
     "favorite" boolean DEFAULT false NOT NULL,
     "locked_at" timestamp with time zone,
@@ -627,6 +630,7 @@ const DDL = [
   `CREATE TABLE "approvals" (
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "decision" text NOT NULL,
     "selected_branch_node_id" text,
@@ -635,7 +639,7 @@ const DDL = [
     "actor_id" text NOT NULL,
     "idempotency_key" text NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT "approvals_run_id_node_id_attempt_pk" PRIMARY KEY("run_id","node_id","attempt")
+    CONSTRAINT "approvals_run_id_node_id_item_key_attempt_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
   )`,
 ];
 

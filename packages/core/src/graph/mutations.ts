@@ -1,6 +1,7 @@
 import type {
   ArtifactNode,
   BipartiteEdge,
+  DataTypeSpec,
   GraphIR,
   GraphNode,
   LightTransformOp,
@@ -460,6 +461,7 @@ function applyOne(
         throw new MutationError(mutation, `edge "${id}" already exists`);
       }
 
+      const fanout = resolveConnectFanout(request, source, target);
       const edge: BipartiteEdge = {
         id,
         source: request.source,
@@ -469,6 +471,10 @@ function applyOne(
         kind: request.kind ?? 'data',
         ...(request.condition === undefined ? {} : { condition: request.condition }),
         ...(request.maxIterations === undefined ? {} : { maxIterations: request.maxIterations }),
+        // `whole` is the omitted default, so only an actual element fan-out is written; this
+        // keeps every pre-stage-B edge byte-identical to what it was.
+        ...(fanout === 'element' ? { fanout } : {}),
+        ...(request.lineageInherit === true ? { lineageInherit: true } : {}),
       };
       return {
         nodes,
@@ -654,6 +660,43 @@ function resolvedScripts(
 /** Stable edge id, so the same connection drawn twice resolves to the same edge. */
 export function defaultEdgeId(source: string, target: string, slot: string): string {
   return `e-${source}-${target}-${slot}`;
+}
+
+/**
+ * Resolve a `connect`'s requested fan-out intent into the stored `fanout` (Issue #52 stage B).
+ *
+ * The UI/model only expresses *intent* (`fanout: 'element'` means "process each item"); the
+ * actual element fan-out is only valid for a genuine `list -> single` wire, so anything else
+ * is downgraded to `whole`. This keeps a mistaken intent from producing a structurally odd
+ * edge rather than failing the whole batch.
+ */
+function resolveConnectFanout(
+  request: Extract<GraphMutation, { kind: 'connect' }>['edge'],
+  source: GraphNode,
+  target: GraphNode,
+): 'element' | 'whole' {
+  if (request.fanout !== 'element') return 'whole';
+
+  const cardinalityOf = (spec: DataTypeSpec | undefined): DataTypeSpec['cardinality'] | undefined =>
+    spec?.cardinality;
+
+  let sourceCardinality: DataTypeSpec['cardinality'] | undefined;
+  let targetCardinality: DataTypeSpec['cardinality'] | undefined;
+  if (isArtifactNode(source)) {
+    sourceCardinality = cardinalityOf(source.dataType);
+    const step = target as StepNode;
+    targetCardinality = cardinalityOf(
+      step.inputs.find((port) => port.slot === request.slot)?.dataType,
+    );
+  } else {
+    const step = source as StepNode;
+    sourceCardinality = cardinalityOf(
+      step.outputs.find((port) => port.slot === request.slot)?.dataType,
+    );
+    targetCardinality = cardinalityOf((target as ArtifactNode).dataType);
+  }
+
+  return sourceCardinality === 'list' && targetCardinality === 'single' ? 'element' : 'whole';
 }
 
 function buildDiff(

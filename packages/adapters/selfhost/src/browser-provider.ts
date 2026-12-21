@@ -27,6 +27,7 @@ import type {
   BrowserProviderPort,
   BrowserScreenshotMetadata,
   BrowserSessionHandle,
+  BrowserSessionMode,
   BrowserSessionStatus,
   BrowserSnapshotCard as CoreBrowserSnapshotCard,
   CreateBrowserSessionParams,
@@ -275,14 +276,23 @@ export interface SelfhostBrowserProviderOptions {
   image: string;
   /** Root secret for Live View ticket HMACs. */
   signingSecret: string;
-  /** Global concurrent browser-session ceiling. Back-pressures past it; never evicts. */
+  /** Global concurrent browser-session ceiling (1..8; default 2). Queues past it; never evicts. */
   maxConcurrency?: number;
+  /** How long a queued `createSession` waits for a slot before failing (default 120s). */
+  queueTimeoutMs?: number;
   /** Docker network for the browser container (default: engine bridge). */
   network?: string;
   containerUser?: string;
   memoryMb?: number;
   cpus?: number;
   pidsLimit?: number;
+  /** `/dev/shm` size in MiB for the browser container (default 512). */
+  shmSizeMb?: number;
+  /**
+   * CDP connection factory. Defaults to `chromium.connectOverCDP`.
+   * Overridable only so a unit test can exercise the slot/queue without a real container.
+   */
+  connectOverCDP?: (wsUrl: string) => Promise<Browser>;
   /**
    * Hosts that are normally SSRF-blocked but must be reachable for a controlled test/deploy
    * (e.g. `host.docker.internal`). Production leaves this empty so internal names stay blocked.
@@ -350,6 +360,28 @@ export interface SelfhostBrowserProviderOptions {
   ) => void | Promise<void>;
 }
 
+/** Optional per-call controls for `createSession` (slot queue cancellation/timeout). */
+export interface CreateBrowserSessionOptions {
+  /** Cancels a queued create while it is waiting for a free slot. */
+  signal?: AbortSignal;
+  /** Overrides the provider's `queueTimeoutMs` for this call. */
+  timeoutMs?: number;
+}
+
+/** One entry in the suspended-takeover queue: a live session parked on a human. */
+export interface SuspendedBrowserSession {
+  sessionId: string;
+  workspaceId: string;
+  ownerActorId: string;
+  mode: BrowserSessionMode;
+  status: 'awaiting_human_login';
+  profileId?: string;
+  runContext?: { runId: string; nodeId: string; attempt: number; itemKey?: string };
+  createdAt: string;
+  suspendedAt: string;
+  currentUrl?: string;
+}
+
 interface SessionRecord {
   handle: BrowserSessionHandle;
   containerId: string;
@@ -365,6 +397,8 @@ interface SessionRecord {
   tabCounter: number;
   createdAtMs: number;
   lastActivityMs: number;
+  /** Set while the session is parked in `awaiting_human_login` (suspended-takeover queue). */
+  suspendedAtMs?: number;
   closing: boolean;
   runContext?: CreateBrowserSessionParams['runContext'];
   /** The profile/start URL the session was opened for, when one was given. */
@@ -1001,10 +1035,21 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /** Verify a Live View ticket's signature/expiry/binding without consuming it (embed GET). */
   verifyLiveViewTicket(ticket: string, sessionId: string): void;
   /**
-   * Mark a live session's status. `awaiting_human_login` suspends the idle reaper so a
-   * five-minute in-place login wait is not killed at the two-minute mark.
+   * Mark a live session's status. `awaiting_human_login` immediately releases its concurrency
+   * slot and parks the session in the suspended-takeover queue; returning to `active` reacquires
+   * a slot (waiting in queue if necessary) so the session resumes in place.
    */
   setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void>;
+  /**
+   * The suspended-takeover queue: live sessions parked in `awaiting_human_login`. They keep
+   * their container but hold no running slot; the Live View completion routes resume them.
+   */
+  listSuspendedSessions(): SuspendedBrowserSession[];
+  /** Create a session, waiting in the concurrency queue instead of failing when the pool is full. */
+  createSession(
+    params: CreateBrowserSessionParams,
+    options?: CreateBrowserSessionOptions,
+  ): Promise<BrowserSessionHandle>;
   /** Observe sessions that were released, so an open Live View WebSocket can be closed. */
   onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void;
   /**
@@ -1648,14 +1693,140 @@ export function createSelfhostBrowserProvider(
   /** In-flight container teardowns, so `cleanup`/`dispose` never return before removal. */
   const releasing = new Map<string, Promise<void>>();
   /**
-   * Container creations that have started but not yet registered a session.
+   * Running-session semaphore (Issue #52 B-2).
    *
-   * The concurrency ceiling used to be checked against `activeCount()` alone, which is zero
-   * for the 2–3 seconds a container spends being created — four parallel first tool calls all
-   * saw zero and started four containers against a limit of two. The counter is incremented
-   * synchronously before the first `await`, so it closes that window.
+   * A live session holds one slot from creation until release, except while parked in
+   * `awaiting_human_login`: that state immediately releases the slot so a human wait cannot
+   * deadlock work queued behind it. Callers past the ceiling wait in FIFO order (resumes are
+   * prioritised over new creations) instead of throwing on the spot.
    */
-  let inFlightCreates = 0;
+  interface SlotLease {
+    id: string;
+    released: boolean;
+  }
+  interface SlotWaiter {
+    settled: boolean;
+    priority: boolean;
+    resolve: (lease: SlotLease) => void;
+    reject: (error: Error) => void;
+    timer?: ReturnType<typeof setTimeout>;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }
+  const heldSlots = new Set<string>();
+  const slotWaiters: SlotWaiter[] = [];
+  const sessionLeases = new Map<string, SlotLease>();
+  const resumingSessions = new Map<string, Promise<void>>();
+  const resumeAbortControllers = new Map<string, AbortController>();
+  let nextSlotId = 0;
+
+  function makeLease(): SlotLease {
+    nextSlotId += 1;
+    const lease: SlotLease = { id: `slot-${String(nextSlotId)}`, released: false };
+    heldSlots.add(lease.id);
+    return lease;
+  }
+
+  function cleanupWaiter(waiter: SlotWaiter): void {
+    if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+    if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+    }
+  }
+
+  function pumpSlotWaiters(): void {
+    while (heldSlots.size < maxConcurrency && slotWaiters.length > 0) {
+      const waiter = slotWaiters.shift();
+      if (waiter === undefined) break;
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      cleanupWaiter(waiter);
+      waiter.resolve(makeLease());
+    }
+  }
+
+  function acquireSlot(
+    params: { priority?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<SlotLease> {
+    if (params.signal?.aborted === true) {
+      return Promise.reject(new Error('browser session slot wait aborted'));
+    }
+    if (heldSlots.size < maxConcurrency && slotWaiters.length === 0) {
+      return Promise.resolve(makeLease());
+    }
+    return new Promise<SlotLease>((resolve, reject) => {
+      const waiter: SlotWaiter = {
+        settled: false,
+        priority: params.priority === true,
+        resolve,
+        reject,
+        ...(params.signal === undefined ? {} : { signal: params.signal }),
+      };
+      const timeoutMs = params.timeoutMs;
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          cleanupWaiter(waiter);
+          const index = slotWaiters.indexOf(waiter);
+          if (index >= 0) slotWaiters.splice(index, 1);
+          reject(
+            new Error(
+              `browser session concurrency limit reached (max ${String(maxConcurrency)}); queued ${String(timeoutMs)}ms without a free slot`,
+            ),
+          );
+        }, timeoutMs);
+      }
+      if (params.signal !== undefined) {
+        waiter.onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          cleanupWaiter(waiter);
+          const index = slotWaiters.indexOf(waiter);
+          if (index >= 0) slotWaiters.splice(index, 1);
+          reject(new Error('browser session slot wait aborted'));
+        };
+        params.signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      if (waiter.priority) {
+        const firstNormal = slotWaiters.findIndex((entry) => !entry.priority);
+        if (firstNormal === -1) slotWaiters.push(waiter);
+        else slotWaiters.splice(firstNormal, 0, waiter);
+      } else {
+        slotWaiters.push(waiter);
+      }
+    });
+  }
+
+  function releaseLease(lease: SlotLease): void {
+    if (lease.released) return;
+    lease.released = true;
+    heldSlots.delete(lease.id);
+    for (const [sessionId, current] of sessionLeases) {
+      if (current === lease) sessionLeases.delete(sessionId);
+    }
+    pumpSlotWaiters();
+  }
+
+  function attachLease(sessionId: string, lease: SlotLease): void {
+    if (!lease.released) sessionLeases.set(sessionId, lease);
+  }
+
+  function releaseSessionLease(sessionId: string): void {
+    const lease = sessionLeases.get(sessionId);
+    if (lease === undefined) return;
+    sessionLeases.delete(sessionId);
+    releaseLease(lease);
+  }
+
+  function cancelAllSlotWaiters(reason: string): void {
+    for (const waiter of slotWaiters.splice(0)) {
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      cleanupWaiter(waiter);
+      waiter.reject(new Error(reason));
+    }
+  }
   /** Normalised host roots `browser_file_upload` may read from (Issue #33). */
   const allowedUploadDirs = (options.allowedUploadDirs ?? [])
     .filter((dir): dir is string => typeof dir === 'string' && dir !== '')
@@ -1683,7 +1854,10 @@ export function createSelfhostBrowserProvider(
       }
     }
   }
-  const maxConcurrency = Math.max(1, options.maxConcurrency ?? 2);
+  const maxConcurrency = Math.min(8, Math.max(1, Math.floor(options.maxConcurrency ?? 2)));
+  const queueTimeoutMs = Math.max(1, options.queueTimeoutMs ?? 120_000);
+  const connectOverCDP =
+    options.connectOverCDP ?? ((wsUrl: string) => chromium.connectOverCDP(wsUrl));
   const snapshotElementCap = Math.max(1, Math.floor(options.snapshotElementCap ?? 300));
   const axSummaryMaxChars = Math.max(200, Math.floor(options.axSummaryMaxChars ?? 3_000));
   const cdpReadyTimeoutMs = options.cdpReadyTimeoutMs ?? 20_000;
@@ -2134,12 +2308,6 @@ export function createSelfhostBrowserProvider(
     throw new Error(`navigation rejected (${decision.reason}): ${action} 后页面落入禁止访问的地址：${decision.message}`);
   }
 
-  function activeCount(): number {
-    let count = 0;
-    for (const record of sessions.values()) if (!record.closing) count += 1;
-    return count;
-  }
-
   function require(sessionId: string): SessionRecord {
     const record = sessions.get(sessionId);
     if (record === undefined) throw new Error(`browser session ${sessionId} not found`);
@@ -2421,6 +2589,10 @@ export function createSelfhostBrowserProvider(
     }
     record.closing = true;
     sessions.delete(sessionId);
+    // Free the running slot immediately (before container teardown) so queued work proceeds.
+    releaseSessionLease(sessionId);
+    resumeAbortControllers.get(sessionId)?.abort();
+    resumeAbortControllers.delete(sessionId);
     localAccess.forgetSession(sessionId);
     // Notify before the (slower) container teardown so an open Live View WebSocket stops
     // streaming a page that is about to disappear.
@@ -2671,6 +2843,7 @@ export function createSelfhostBrowserProvider(
 
   async function createSessionInternal(
     params: CreateBrowserSessionParams,
+    lease: SlotLease,
   ): Promise<BrowserSessionHandle> {
     const sessionId = randomUUID();
     const now = Date.now();
@@ -2694,7 +2867,7 @@ export function createSelfhostBrowserProvider(
       pidsLimit: options.pidsLimit ?? 256,
       mounts: [],
       ...(networkName === undefined ? {} : { network: networkName }),
-      shmSizeMb: 512,
+      shmSizeMb: options.shmSizeMb ?? 512,
       exposedPorts: ['9223/tcp'],
       // The browser's CDP is reachable only from host loopback; a Skill container cannot
       // route to 127.0.0.1 on the host, so it cannot speak CDP directly.
@@ -2712,7 +2885,7 @@ export function createSelfhostBrowserProvider(
       const hostPort = runtime;
       const wsUrl = await waitForCdp(hostPort, cdpToken, Date.now() + cdpReadyTimeoutMs);
       try {
-        browser = await chromium.connectOverCDP(wsUrl);
+        browser = await connectOverCDP(wsUrl);
       } catch (error) {
         // Playwright echoes the endpoint URL on a connection failure, and that URL carries
         // the per-session CDP token. Strip it before the message can reach a log.
@@ -2773,6 +2946,7 @@ export function createSelfhostBrowserProvider(
       };
       await installRouteGuard(record);
       sessions.set(sessionId, record);
+      attachLease(sessionId, lease);
 
       if (params.initialUrl !== undefined && params.initialUrl !== '') {
         await navigate(record, params.initialUrl);
@@ -2783,6 +2957,7 @@ export function createSelfhostBrowserProvider(
       if (browser !== undefined) await browser.close().catch(() => undefined);
       await options.docker.removeContainer(containerId).catch(() => undefined);
       sessions.delete(sessionId);
+      releaseSessionLease(sessionId);
       throw error;
     }
 
@@ -3547,19 +3722,19 @@ export function createSelfhostBrowserProvider(
       localAccess.setRequestHandler(handler);
     },
 
-    async createSession(params: CreateBrowserSessionParams): Promise<BrowserSessionHandle> {
-      if (activeCount() + inFlightCreates >= maxConcurrency) {
-        throw new Error(
-          `browser session concurrency limit reached (max ${maxConcurrency}); retry after an in-flight session finishes`,
-        );
-      }
-      // Reserve the slot synchronously, before the first `await` below. Two concurrent
-      // callers can no longer both observe a free slot during container creation.
-      inFlightCreates += 1;
+    async createSession(
+      params: CreateBrowserSessionParams,
+      createOptions?: CreateBrowserSessionOptions,
+    ): Promise<BrowserSessionHandle> {
+      const lease = await acquireSlot({
+        ...(createOptions?.signal === undefined ? {} : { signal: createOptions.signal }),
+        timeoutMs: createOptions?.timeoutMs ?? queueTimeoutMs,
+      });
       try {
-        return await createSessionInternal(params);
-      } finally {
-        inFlightCreates -= 1;
+        return await createSessionInternal(params, lease);
+      } catch (error) {
+        releaseLease(lease);
+        throw error;
       }
     },
 
@@ -3573,9 +3748,92 @@ export function createSelfhostBrowserProvider(
     async setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void> {
       const record = sessions.get(sessionId);
       if (record === undefined || record.closing) return;
+      const previous = record.handle.status;
+      if (status === 'awaiting_human_login') {
+        if (previous !== 'awaiting_human_login') {
+          record.suspendedAtMs = Date.now();
+          // A human wait must never hold a running slot: release it synchronously so queued
+          // creations can proceed while the operator works in Live View.
+          releaseSessionLease(sessionId);
+        }
+        resumeAbortControllers.get(sessionId)?.abort();
+        resumeAbortControllers.delete(sessionId);
+        record.handle.status = status;
+        touch(record);
+        await persistStatus(sessionId, status, false);
+        return;
+      }
+      if (previous === 'awaiting_human_login' && status === 'active') {
+        for (;;) {
+          const pending = resumingSessions.get(sessionId);
+          if (pending === undefined) break;
+          await pending;
+          const latest = sessions.get(sessionId);
+          if (latest === undefined || latest.closing || latest.handle.status === 'active') return;
+          if (latest.handle.status !== 'awaiting_human_login') return;
+        }
+        const controller = new AbortController();
+        resumeAbortControllers.set(sessionId, controller);
+        const task = (async () => {
+          let lease: SlotLease;
+          try {
+            lease = await acquireSlot({ priority: true, signal: controller.signal });
+          } catch {
+            return;
+          }
+          if (sessions.get(sessionId) !== record || record.closing) {
+            releaseLease(lease);
+            return;
+          }
+          attachLease(sessionId, lease);
+          record.suspendedAtMs = undefined;
+          record.handle.status = 'active';
+          touch(record);
+          await persistStatus(sessionId, 'active', false);
+        })();
+        resumingSessions.set(sessionId, task);
+        try {
+          await task;
+        } finally {
+          resumingSessions.delete(sessionId);
+          resumeAbortControllers.delete(sessionId);
+        }
+        return;
+      }
+      record.suspendedAtMs = undefined;
       record.handle.status = status;
       touch(record);
       await persistStatus(sessionId, status, false);
+    },
+
+    listSuspendedSessions(): SuspendedBrowserSession[] {
+      const entries: SuspendedBrowserSession[] = [];
+      for (const record of sessions.values()) {
+        if (record.closing || record.handle.status !== 'awaiting_human_login') continue;
+        let currentUrl: string | undefined;
+        try {
+          const url = record.page.url();
+          if (url !== '' && url !== 'about:blank') currentUrl = url;
+        } catch {
+          currentUrl = undefined;
+        }
+        entries.push({
+          sessionId: record.handle.sessionId,
+          workspaceId: record.handle.workspaceId,
+          ownerActorId: record.handle.ownerActorId,
+          mode: record.handle.mode,
+          status: 'awaiting_human_login',
+          ...(record.handle.profileId === undefined ? {} : { profileId: record.handle.profileId }),
+          ...(record.runContext === undefined ? {} : { runContext: record.runContext }),
+          createdAt: record.handle.createdAt,
+          suspendedAt: iso(record.suspendedAtMs ?? record.lastActivityMs),
+          ...(currentUrl === undefined ? {} : { currentUrl }),
+        });
+      }
+      entries.sort(
+        (a, b) => a.suspendedAt.localeCompare(b.suspendedAt) || a.sessionId.localeCompare(b.sessionId),
+      );
+      return entries;
     },
 
     onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void {
@@ -4518,6 +4776,9 @@ export function createSelfhostBrowserProvider(
     },
 
     async dispose(): Promise<void> {
+      cancelAllSlotWaiters('browser provider disposed');
+      for (const controller of resumeAbortControllers.values()) controller.abort();
+      resumeAbortControllers.clear();
       await this.cleanup();
     },
 

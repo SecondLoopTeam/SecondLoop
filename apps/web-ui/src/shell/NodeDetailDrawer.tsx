@@ -24,6 +24,7 @@ import {
 import {
   SOURCE_BADGE,
   artifactPreviewView,
+  laneForStep,
   canPublish,
   configFields,
   describeRunError,
@@ -35,11 +36,14 @@ import {
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
+import type { ItemApprovalBody, NodeItemsResponse, SampleTrialResponse } from '../api.js';
 import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
+import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
+import type { HotInheritView } from './NodeConcurrencyPanel.js';
 import { SkillEvolutionPanel } from './SkillEvolutionPanel.js';
 import {
   ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
@@ -158,6 +162,22 @@ export interface NodeDetailDrawerProps {
    */
   readOnly?: boolean;
   secretParamKeys?: readonly string[];
+  /** Issue #52 stage B: per-item lists for the concurrency steps, keyed by step node id. */
+  itemsByNode?: Readonly<Record<string, NodeItemsResponse>>;
+  itemsLoading?: Readonly<Record<string, boolean>>;
+  itemsError?: Readonly<Record<string, string | null>>;
+  hotInheritByNode?: Readonly<Record<string, HotInheritView>>;
+  onItemApproval?: (nodeId: string, itemKey: string, body: ItemApprovalBody) => Promise<void> | void;
+  onSampleTrial?: (
+    nodeId: string,
+    body: { itemKey?: string; elementId?: string },
+  ) => Promise<SampleTrialResponse | null> | void;
+  onSetLineage?: (nodeId: string, edgeId: string, lineageInherit: boolean) => Promise<void> | void;
+  onRetryFailedItems?: (nodeId: string) => Promise<unknown> | void;
+  onOpenBatchReview?: (nodeId: string) => void;
+  onReloadItems?: (nodeId: string) => void;
+  /** Drops back to the editable draft from the read-only historical snapshot banner. */
+  onExitSnapshot?: () => void;
 }
 
 export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
@@ -176,7 +196,15 @@ export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
           className="flex items-center gap-1.5 border-b border-warning/30 bg-warning-soft/60 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink"
         >
           <Icon name="history" size={14} className="shrink-0" />
-          历史回看：当前为只读状态，无法修改草稿
+          <span className="min-w-0 flex-1 truncate">正在查看历史运行快照</span>
+          <button
+            type="button"
+            data-exit-snapshot="true"
+            onClick={() => props.onExitSnapshot?.()}
+            className="shrink-0 underline"
+          >
+            切回编辑草稿
+          </button>
         </div>
       ) : null}
       {node.nodeType === 'step' ? (
@@ -582,11 +610,52 @@ function StepOverview(
     setSteer('');
   };
 
+  const concurrencyLane = laneForStep(graph, node.id);
+  const itemsResponse = props.itemsByNode?.[node.id];
+
   return (
     <div className="space-y-space-lg">
       <p className="font-body-md text-body-md leading-relaxed text-text-secondary">
         {stepPurpose(node, skill)}
       </p>
+
+      {concurrencyLane === undefined ? null : (
+        <ConcurrencyStepPanel
+          graph={graph}
+          node={node}
+          lane={concurrencyLane}
+          runId={props.run?.runId ?? null}
+          items={itemsResponse?.items ?? []}
+          autoRelease={itemsResponse?.autoRelease === true}
+          loading={props.itemsLoading?.[node.id] === true}
+          error={props.itemsError?.[node.id] ?? null}
+          readOnly={props.readOnly === true}
+          {...(props.evolutionState === undefined ? {} : { evolutionState: props.evolutionState })}
+          {...(props.hotInheritByNode?.[node.id] === undefined
+            ? {}
+            : { hotInherit: props.hotInheritByNode[node.id] })}
+          onPropose={props.onPropose}
+          {...(props.onItemApproval === undefined
+            ? {}
+            : { onItemApproval: (itemKey: string, body: ItemApprovalBody) => props.onItemApproval?.(node.id, itemKey, body) })}
+          {...(props.onSampleTrial === undefined
+            ? {}
+            : { onSampleTrial: (body: { itemKey?: string; elementId?: string }) => props.onSampleTrial?.(node.id, body) })}
+          {...(props.onSetLineage === undefined
+            ? {}
+            : { onSetLineage: (edgeId: string, lineageInherit: boolean) => props.onSetLineage?.(node.id, edgeId, lineageInherit) })}
+          {...(props.onRetryFailedItems === undefined
+            ? {}
+            : { onRetryFailed: () => props.onRetryFailedItems?.(node.id) })}
+          {...(props.onOpenBatchReview === undefined
+            ? {}
+            : { onOpenBatchReview: () => props.onOpenBatchReview?.(node.id) })}
+          {...(props.onReloadItems === undefined
+            ? {}
+            : { onReload: () => props.onReloadItems?.(node.id) })}
+          onViewVersions={() => props.onSelectNode(node.id, 'settings')}
+        />
+      )}
 
       {status === 'running' &&
       stream?.browserSessionId !== undefined &&

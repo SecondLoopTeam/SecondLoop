@@ -9,7 +9,7 @@ import type {
   StepNode,
 } from '../contracts/graph.js';
 import type { TypeDiagnostic, TypeMatchState } from '../contracts/mutation.js';
-import { compareDataTypes, worstState } from './data-type.js';
+import { compareDataTypes, elementTypeOf, worstState } from './data-type.js';
 
 /**
  * Structural validation of the bipartite graph, plus the two derived facts the canvas and
@@ -37,7 +37,9 @@ export type GraphIssueCode =
   | 'invalid_budget'
   | 'light_step_without_spec'
   | 'skill_step_without_ref'
-  | 'step_without_output_contract';
+  | 'step_without_output_contract'
+  | 'element_fanout_requires_list_source'
+  | 'mixed_lineage_element_inputs';
 
 export interface GraphIssue {
   code: GraphIssueCode;
@@ -156,6 +158,7 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
     }
 
     issues.push(...validateEdgeBipartite(edge, source, target));
+    issues.push(...validateElementFanout(edge, source));
 
     if (edge.kind === 'loop' && edge.maxIterations !== undefined) {
       if (edge.maxIterations < 1) {
@@ -167,6 +170,8 @@ export function validateGraph(graph: GraphIR): GraphIssue[] {
       }
     }
   }
+
+  issues.push(...validateMixedLineageElementInputs(graph, byId));
 
   if (graph.nodes.length > 0 && entryArtifactIds(graph).length === 0) {
     issues.push({
@@ -321,6 +326,65 @@ function isSafeSlot(slot: string): boolean {
 }
 
 /**
+ * An `element`-fanout edge must originate at a *list* artifact (Issue #52 stage B): the
+ * whole point is to feed each element of a list to a per-item consumer. A `whole` edge (or
+ * an omitted `fanout`) is the old semantics and is never checked here.
+ */
+function validateElementFanout(edge: BipartiteEdge, source: GraphNode): GraphIssue[] {
+  if (edge.fanout !== 'element') return [];
+  if (isArtifactNode(source) && source.dataType.cardinality === 'list') return [];
+  return [
+    {
+      code: 'element_fanout_requires_list_source',
+      message: `edge "${edge.id}" 声明 fanout=element，但源产物「${source.id}」不是列表（按元素展开要求源 cardinality=list）`,
+      edgeId: edge.id,
+    },
+  ];
+}
+
+/**
+ * A step must not be fed per-element from two different sources (Issue #52 stage B).
+ *
+ * The runtime keeps one current item per lineage; two element inputs from different source
+ * artifacts have no shared iteration to align on, so the pairing would be ambiguous. "Same
+ * source artifact, multiple slots" is fine — that is still one lineage. The actual
+ * `lineageId` is derived at runtime and never stored on the graph, so the source artifact id
+ * is the pure, canvas-safe proxy for a lineage here.
+ */
+function validateMixedLineageElementInputs(
+  graph: GraphIR,
+  byId: ReadonlyMap<string, GraphNode>,
+): GraphIssue[] {
+  const sourcesByStep = new Map<string, Set<string>>();
+  for (const edge of graph.edges) {
+    if (edge.fanout !== 'element') continue;
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (source === undefined || target === undefined) continue;
+    if (!isArtifactNode(source) || !isStepNode(target)) continue;
+    let sources = sourcesByStep.get(target.id);
+    if (sources === undefined) {
+      sources = new Set<string>();
+      sourcesByStep.set(target.id, sources);
+    }
+    sources.add(source.id);
+  }
+
+  const issues: GraphIssue[] = [];
+  for (const [stepId, sources] of [...sourcesByStep.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (sources.size <= 1) continue;
+    issues.push({
+      code: 'mixed_lineage_element_inputs',
+      message: `step "${stepId}" 有多个按元素展开的输入来自不同来源产物（${[...sources].sort().join('、')}），无法确定同源逐项对应关系`,
+      nodeId: stepId,
+    });
+  }
+  return issues;
+}
+
+/**
  * Type validation over every edge, with the three-state severity.
  *
  * A single artifact node feeding several steps is checked once per edge: two consumers
@@ -346,7 +410,10 @@ export function validateTypes(graph: GraphIR): TypeDiagnostic[] {
       continue;
     }
 
-    const compared = compareDataTypes(artifact.dataType, port.dataType);
+    const compared =
+      edge.fanout === 'element'
+        ? compareDataTypes(elementTypeOf(artifact.dataType), elementTypeOf(port.dataType))
+        : compareDataTypes(artifact.dataType, port.dataType);
     for (const diagnostic of compared.diagnostics) {
       diagnostics.push({
         ...diagnostic,

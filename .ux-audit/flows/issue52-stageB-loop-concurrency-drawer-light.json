@@ -1,0 +1,33 @@
+{
+  "targetType": "web",
+  "name": "issue52-stageB-loop-concurrency-drawer-light",
+  "description": "Issue #52 阶段B：graph-loop-demo run-loop-review 并发步骤「抓评论」单步抽屉明色。核验顶栏聚合待拍板入口、「修改全体模板↔仅调单条」切换、独立并发血统选中、样本单步试跑入口（含失败样本优先推荐），以及明色 truncation/contrast 探针。纯只读，不改演示数据。",
+  "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-review",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "light",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-review" },
+    { "name": "settle", "action": "wait", "ms": 2200 },
+    { "name": "agg-entry-visible", "action": "assert", "expect": { "visible": "[data-pending-review-entry=\"true\"]" } },
+    { "name": "agg-entry-text", "action": "assert", "expect": { "text": "1 处待拍板（待审 3/20）" } },
+    { "name": "open-drawer", "action": "click", "target": "div.react-flow__node:has-text(\"抓评论\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "panel-visible", "action": "assert", "expect": { "visible": "[data-concurrency-panel=\"true\"]" } },
+    { "name": "lane-label", "action": "assert", "expect": { "text": "独立并发 · 源自「入口列表（20 条视频）」" } },
+    { "name": "template-tab", "action": "assert", "expect": { "text": "修改全体模板" } },
+    { "name": "template-editor", "action": "assert", "expect": { "visible": "[data-template-editor=\"true\"]" } },
+    { "name": "save-template-btn", "action": "assert", "expect": { "visible": "[data-save-template=\"true\"]" } },
+    { "name": "lineage-independent-selected", "action": "assert", "expect": { "visible": "[data-lineage-option=\"independent\"][aria-pressed=\"true\"]" } },
+    { "name": "sample-picker", "action": "assert", "expect": { "visible": "[data-sample-picker=\"true\"]" } },
+    { "name": "preferred-failed-sample", "action": "assert", "expect": { "text": "优先推荐" } },
+    { "name": "sample-trial-button", "action": "assert", "expect": { "visible": "[data-run-sample-trial=\"true\"]" } },
+    { "name": "to-single", "action": "click", "target": "[data-edit-scope=\"single\"]" },
+    { "name": "single-settle", "action": "wait", "ms": 300 },
+    { "name": "single-note", "action": "assert", "expect": { "text": "仅调整本次第" } },
+    { "name": "single-editor-visible", "action": "assert", "expect": { "visible": "[data-single-editor=\"true\"]" } },
+    { "name": "to-template", "action": "click", "target": "[data-edit-scope=\"template\"]" },
+    { "name": "back-settle", "action": "wait", "ms": 300 },
+    { "name": "template-visible", "action": "assert", "expect": { "visible": "[data-template-editor=\"true\"]" } },
+    { "name": "probe-drawer-light", "action": "assert", "probe": ["truncation", "contrast"] }
+  ]
+}

@@ -17,6 +17,8 @@ import type { ApprovalDecision, ApprovalPayload } from '@secondloop/core';
 export interface ApprovalEventData {
   runId: string;
   nodeId: string;
+  /** Per-item checkpoint identity (Issue #52 stage B); absent for whole-step events. */
+  itemKey?: string;
   attempt: number;
   decision: ApprovalDecision;
   selectedBranchNodeId?: string;
@@ -46,10 +48,17 @@ export interface CheckpointHost {
 export interface AwaitApprovalParams {
   runId: string;
   nodeId: string;
+  /** Per-item checkpoint identity (Issue #52 stage B); absent for whole-step checkpoints. */
+  itemKey?: string;
   attempt: number;
   /** How long to hold the run open; `null` from the host is treated as approval. */
   timeout: string;
-  loadApproval: (runId: string, nodeId: string, attempt: number) => Promise<ApprovalPayload | null>;
+  loadApproval: (
+    runId: string,
+    nodeId: string,
+    attempt: number,
+    itemKey?: string,
+  ) => Promise<ApprovalPayload | null>;
 }
 
 /**
@@ -70,10 +79,13 @@ export async function awaitApproval(
   host: CheckpointHost,
   params: AwaitApprovalParams,
 ): Promise<ApprovalPayload | null> {
-  const key = `${params.nodeId}:${params.attempt}`;
+  const key =
+    params.itemKey === undefined || params.itemKey === ''
+      ? `${params.nodeId}:${params.attempt}`
+      : `${params.nodeId}#${params.itemKey}:${params.attempt}`;
 
   const replayed = await host.step(`checkpoint:replay:${key}`, () =>
-    params.loadApproval(params.runId, params.nodeId, params.attempt),
+    params.loadApproval(params.runId, params.nodeId, params.attempt, params.itemKey),
   );
   if (replayed !== null) return replayed;
 
@@ -86,7 +98,12 @@ export async function awaitApproval(
   });
 
   return host.step(`checkpoint:confirm:${key}`, async () => {
-    const confirmed = await params.loadApproval(params.runId, params.nodeId, params.attempt);
+    const confirmed = await params.loadApproval(
+      params.runId,
+      params.nodeId,
+      params.attempt,
+      params.itemKey,
+    );
     if (confirmed !== null) return confirmed;
     return waited === null ? null : toPayload(waited);
   });

@@ -18,6 +18,7 @@ import {
   SENSITIVE_ARRAY_HARD_ELEMENTS,
   applyOrStageSkillEvolution,
   bindSkillEvolutionDeps,
+  detectOutputContractChanges,
   evaluateSkillEvolutionGates,
   listSkillEvolutionProposals,
   loadSkillEvolutionProposal,
@@ -820,6 +821,87 @@ describe('applyOrStageSkillEvolution', () => {
       const rows = await listSkillEvolutionProposals(deps, 'ws-1', 'g-1', 's-1');
       expect(rows).toHaveLength(1);
       expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(2);
+    });
+  });
+});
+
+describe('output-contract freeze guard (Issue #52 stage B)', () => {
+  const single = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+  const list = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'list' },
+  });
+
+  it('reports media/cardinality/requiredFields changes and nothing for a pure optimisation', () => {
+    expect(detectOutputContractChanges([single('result')], [single('result')])).toEqual([]);
+    // A label or a `required` flag cannot invalidate an artifact that already exists.
+    expect(
+      detectOutputContractChanges(
+        [single('result')],
+        [{ ...single('result'), label: 'renamed', required: false }],
+      ),
+    ).toEqual([]);
+    expect(detectOutputContractChanges([single('result')], [list('result')])).toEqual([
+      { slot: 'result', field: 'cardinality', before: 'single', after: 'list' },
+    ]);
+    expect(
+      detectOutputContractChanges(
+        [{ ...single('result'), dataType: { media: 'json', cardinality: 'single' } }],
+        [single('result')],
+      ),
+    ).toEqual([{ slot: 'result', field: 'media', before: 'json', after: 'markdown' }]);
+    expect(
+      detectOutputContractChanges(
+        [
+          {
+            ...single('result'),
+            dataType: {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { title: 'string' },
+            },
+          },
+        ],
+        [
+          {
+            ...single('result'),
+            dataType: {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { title: 'string', tags: 'array' },
+            },
+          },
+        ],
+      ),
+    ).toEqual([
+      { slot: 'result', field: 'requiredFields', before: 'title:string', after: 'tags:array,title:string' },
+    ]);
+    // No declared contract on either side means nothing to compare (pre-stage-B callers).
+    expect(detectOutputContractChanges(undefined, [list('result')])).toEqual([]);
+  });
+
+  it('stages pending instead of applying when the ports would change mid-batch', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      bindSkillEvolutionDeps(deps);
+      const result = await applyOrStageSkillEvolution(
+        candidate({ runtimeOutputs: [single('result')], proposedOutputs: [list('result')] }),
+        { selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('pending');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('pending');
+      expect(row?.summary).toContain('输出契约变更');
+      // The draft is untouched and the container self-test never bought anything: the contract
+      // check runs before the gates.
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
     });
   });
 });

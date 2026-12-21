@@ -86,6 +86,22 @@
   --sl-card-pruned-bg: #eef1f7;
   --sl-card-pruned-border: #cbd5e1;
   --sl-card-pruned-ink: #3d4658;
+  /* Issue #52 stage B: concurrency lanes, independent-concurrency fills and the
+     selected/review states. Values mirror the delivery dark-calibrated tokens; each
+     pairing below is pinned by the stage-B contrast test. */
+  --sl-lane-same-bg: #f2f6ff;
+  --sl-lane-same-border: #b4c5ff;
+  --sl-lane-indep-bg: #f0fdf4;
+  --sl-lane-indep-border: #86efac;
+  --sl-independent-solid: #006e2d;
+  --sl-independent-ink: #006e2d;
+  --sl-independent-soft: #dcfce7;
+  --sl-selected-bg: #dbe1ff;
+  --sl-selected-ink: #1d4ed8;
+  /* The excluded review row keeps its strike-through but must stay legible (>= 3:1). */
+  --sl-excluded-ink: #676a7a;
+  --sl-trial-preview-bg: #ffdcc3;
+  --sl-trial-preview-ink: #6e3900;
   color-scheme: light;
 }
 
@@ -142,6 +158,21 @@
   --sl-card-pruned-bg: #141b29;
   --sl-card-pruned-border: #334155;
   --sl-card-pruned-ink: #cbd5e1;
+  /* Issue #52 stage B dark calibration (delivery doc §4): primary #2563eb/white 5.17:1,
+     selected blue #93c5fd on #1e293b 8.11:1, independent #047857/white 5.48:1, and the
+     two swimlane tints (blue 8% / green 8%). */
+  --sl-lane-same-bg: #0f1d33;
+  --sl-lane-same-border: #3b82f6;
+  --sl-lane-indep-bg: #06251d;
+  --sl-lane-indep-border: #10b981;
+  --sl-independent-solid: #047857;
+  --sl-independent-ink: #6ee7b7;
+  --sl-independent-soft: #052e23;
+  --sl-selected-bg: #1e293b;
+  --sl-selected-ink: #93c5fd;
+  --sl-excluded-ink: #94a3b8;
+  --sl-trial-preview-bg: #3a2410;
+  --sl-trial-preview-ink: #fbbf24;
   color-scheme: dark;
 }
 
@@ -290,6 +321,18 @@
   --color-card-pruned-bg: var(--sl-card-pruned-bg);
   --color-card-pruned-border: var(--sl-card-pruned-border);
   --color-card-pruned-ink: var(--sl-card-pruned-ink);
+  --color-lane-same-bg: var(--sl-lane-same-bg);
+  --color-lane-same-border: var(--sl-lane-same-border);
+  --color-lane-indep-bg: var(--sl-lane-indep-bg);
+  --color-lane-indep-border: var(--sl-lane-indep-border);
+  --color-independent-solid: var(--sl-independent-solid);
+  --color-independent-ink: var(--sl-independent-ink);
+  --color-independent-soft: var(--sl-independent-soft);
+  --color-selected-bg: var(--sl-selected-bg);
+  --color-selected-ink: var(--sl-selected-ink);
+  --color-excluded-ink: var(--sl-excluded-ink);
+  --color-trial-preview-bg: var(--sl-trial-preview-bg);
+  --color-trial-preview-ink: var(--sl-trial-preview-ink);
 }
 
 /* The dot grid the canvas draws behind the cards, in both themes. */

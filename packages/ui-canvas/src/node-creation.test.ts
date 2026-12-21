@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { MediaKind, StepNode } from '@secondloop/core';
+import type {
+  ArtifactNode,
+  BipartiteEdge,
+  GraphIR,
+  MediaKind,
+  StepNode,
+} from '@secondloop/core';
+import { validateTypes } from '@secondloop/core';
 import type { SkillOption } from './skill-variant.js';
 import {
   MEDIA_OPTIONS,
@@ -82,6 +89,25 @@ describe('rankSkillsForArtifact', () => {
     expect(ranked.map((entry) => entry.skill.skillId)).toEqual(['multi', 'other']);
     expect(ranked[0]!.state).toBe('valid');
   });
+
+  it('treats a list upstream feeding a single input as a valid per-item match', () => {
+    const ranked = rankSkillsForArtifact(
+      {
+        media: 'markdown',
+        cardinality: 'list',
+        elementType: { media: 'markdown', cardinality: 'single' },
+      },
+      [skill('renderer', { inputs: [port('source', 'markdown')] })],
+    );
+    expect(ranked[0]!.state).toBe('valid');
+  });
+
+  it('still marks an element match with mismatched media as incompatible', () => {
+    const ranked = rankSkillsForArtifact({ media: 'image', cardinality: 'list' }, [
+      skill('renderer', { inputs: [port('source', 'markdown')] }),
+    ]);
+    expect(ranked[0]!.state).toBe('incompatible');
+  });
 });
 
 describe('filterSkills', () => {
@@ -133,7 +159,11 @@ describe('buildStepFromSkill', () => {
     const choice = skill('renderer', {
       inputs: [port('source', 'markdown'), port('extra', 'text')],
     });
-    const mutations = buildStepFromSkill(choice, { stepId: 's-new', artifactNodeId: 'a-old' });
+    const mutations = buildStepFromSkill(choice, {
+      stepId: 's-new',
+      artifactNodeId: 'a-old',
+      artifactType: { media: 'markdown', cardinality: 'single' },
+    });
     expect(mutations).toHaveLength(2);
 
     const add = mutations[0]!;
@@ -152,7 +182,70 @@ describe('buildStepFromSkill', () => {
 
     expect(connect.kind).toBe('connect');
     if (connect.kind !== 'connect') throw new Error('expected connect');
+    // A whole (single -> single) wire carries no fan-out intent.
     expect(connect.edge).toEqual({ source: 'a-old', target: 's-new', slot: 'source' });
+  });
+
+  it('wires a list artifact to a single input as a per-item element edge', () => {
+    const choice = skill('renderer', { inputs: [port('source', 'markdown')] });
+    const mutations = buildStepFromSkill(choice, {
+      stepId: 's-new',
+      artifactNodeId: 'a-list',
+      artifactType: {
+        media: 'markdown',
+        cardinality: 'list',
+        elementType: { media: 'markdown', cardinality: 'single' },
+      },
+    });
+    const connect = mutations[1]!;
+    if (connect.kind !== 'connect') throw new Error('expected connect');
+    expect(connect.edge).toEqual({
+      source: 'a-list',
+      target: 's-new',
+      slot: 'source',
+      fanout: 'element',
+    });
+  });
+
+  it('builds an element edge core validateTypes accepts (drag list -> new step)', () => {
+    const choice = skill('renderer', {
+      inputs: [port('source', 'markdown')],
+      outputs: [port('out', 'image')],
+    });
+    const artifact: ArtifactNode = {
+      id: 'a-list',
+      nodeType: 'artifact',
+      label: 'a-list',
+      dataType: {
+        media: 'markdown',
+        cardinality: 'list',
+        elementType: { media: 'markdown', cardinality: 'single' },
+      },
+    };
+    const mutations = buildStepFromSkill(choice, {
+      stepId: 's-new',
+      artifactNodeId: 'a-list',
+      artifactType: artifact.dataType,
+    });
+    const add = mutations[0]!;
+    if (add.kind !== 'addStep') throw new Error('expected addStep');
+    const connect = mutations[1]!;
+    if (connect.kind !== 'connect') throw new Error('expected connect');
+    const edge: BipartiteEdge = {
+      id: 'e-new',
+      direction: 'artifact_to_step',
+      kind: 'data',
+      ...connect.edge,
+    };
+    const g: GraphIR = {
+      graphId: 'g',
+      version: 1,
+      nodes: [artifact, add.node],
+      edges: [edge],
+      blackboardSchemaVersion: 1,
+    };
+    const diagnostics = validateTypes(g).filter((d) => d.edgeId === 'e-new');
+    expect(diagnostics.some((d) => d.state === 'incompatible')).toBe(false);
   });
 });
 

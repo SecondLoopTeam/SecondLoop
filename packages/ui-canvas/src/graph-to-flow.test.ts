@@ -266,6 +266,53 @@ describe('graphToFlow', () => {
     expect(graphToFlow(g, {}).edges[0]?.data?.diagnostics[0]).toContain('no longer declares');
   });
 
+  describe('element fan-out type state', () => {
+    // The canvas must read an `element` edge exactly as core `validateTypes` does: against
+    // the element type, so a list feeding a single port is valid. Before this it compared
+    // cardinalities strictly and painted every per-item edge 「格式不匹配」.
+    const IMG_LIST: DataTypeSpec = {
+      media: 'image',
+      cardinality: 'list',
+      elementType: { media: 'image', cardinality: 'single' },
+    };
+
+    it('accepts a list feeding a single port on an element edge', () => {
+      const g = graph({
+        nodes: [
+          artifact('a-in', IMG_LIST),
+          step('s1', { inputs: [port('in', { media: 'image', cardinality: 'single' })] }),
+        ],
+        edges: [{ ...edge('e-in', 'a-in', 's1', 'in'), fanout: 'element' }],
+      });
+      expect(edgeTypeState(g, g.edges[0]!).state).toBe('valid');
+      expect(graphToFlow(g, {}).edges[0]?.data?.typeState).toBe('valid');
+    });
+
+    it('keeps the strict cardinality rule for a whole (omitted fanout) edge', () => {
+      const g = graph({
+        nodes: [
+          artifact('a-in', IMG_LIST),
+          step('s1', { inputs: [port('in', { media: 'image', cardinality: 'single' })] }),
+        ],
+        edges: [edge('e-in', 'a-in', 's1', 'in')],
+      });
+      expect(edgeTypeState(g, g.edges[0]!).state).toBe('incompatible');
+      expect(graphToFlow(g, {}).edges[0]?.data?.typeState).toBe('incompatible');
+    });
+
+    it('reports an incompatible element media even on an element edge', () => {
+      const g = graph({
+        nodes: [
+          artifact('a-in', IMG_LIST),
+          step('s1', { inputs: [port('in', { media: 'markdown', cardinality: 'single' })] }),
+        ],
+        edges: [{ ...edge('e-in', 'a-in', 's1', 'in'), fanout: 'element' }],
+      });
+      expect(edgeTypeState(g, g.edges[0]!).state).toBe('incompatible');
+      expect(graphToFlow(g, {}).edges[0]?.data?.typeState).toBe('incompatible');
+    });
+  });
+
   it('draws a node a pending diff would delete as a non-interactive ghost', () => {
     const base = graph({
       nodes: [

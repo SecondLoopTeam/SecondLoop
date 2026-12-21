@@ -2572,6 +2572,53 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
     expect(h.clearedActive).toEqual([{ runId: 'run-1', nodeId: 'n1' }]);
   });
 
+  it('aborts only the addressed item, leaving sibling items and the run live', async () => {
+    const h = harness({
+      activeJobs: [
+        {
+          runId: 'run-1',
+          nodeId: 'n1',
+          itemKey: 'e1',
+          attempt: 1,
+          jobId: 'job-e1',
+          updatedAt: new Date(),
+        },
+        {
+          runId: 'run-1',
+          nodeId: 'n1',
+          itemKey: 'e2',
+          attempt: 1,
+          jobId: 'job-e2',
+          updatedAt: new Date(),
+        },
+      ],
+      events: [
+        { runId: 'run-1', nodeId: 'n1', attempt: 1, itemKey: 'e1', seq: 1, ts: 1000, kind: 'node_started', payload: {} },
+        { runId: 'run-1', nodeId: 'n1', attempt: 1, itemKey: 'e2', seq: 2, ts: 1000, kind: 'node_started', payload: {} },
+      ],
+    });
+
+    const response = await h.app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/n1/abort', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ itemKey: 'e1' }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    // Only the item's own container is killed; the sibling and the run stay alive.
+    expect(h.abortJob).toHaveBeenCalledTimes(1);
+    expect(h.abortJob).toHaveBeenCalledWith('job-e1');
+    expect(h.killJob).toHaveBeenCalledTimes(1);
+    expect(h.sent).toEqual([]);
+    const terminal = h.published.filter((event) => event.kind === 'node_aborted');
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.itemKey).toBe('e1');
+    expect(terminal[0]!.payload['itemKey']).toBe('e1');
+    expect(h.clearedActive).toEqual([{ runId: 'run-1', nodeId: 'n1' }]);
+  });
+
   it('never overwrites a succeeded step whose artifact_ready landed on the produced artifact', async () => {
     const graph = {
       graphId: 'g-1',

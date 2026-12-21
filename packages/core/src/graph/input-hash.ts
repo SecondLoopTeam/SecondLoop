@@ -7,6 +7,7 @@ import type {
   SecretRef,
   SharedAssetMeta,
   SharedParamMeta,
+  SkillVariantOverride,
   StepNode,
 } from '../contracts/graph.js';
 import { canonicalJson, sha256Hex } from '../crypto/index.js';
@@ -40,6 +41,39 @@ export interface InputHashComponents {
   humanRevisionInstructions: readonly string[];
   /** 0 for the first pass; incremented per quality-loop iteration. */
   loopIteration: number;
+  /**
+   * Item-dimension identity (Issue #52 stage B). Derived by the runtime from the source item;
+   * never on the canvas / in a mutation. Two runs of the same step over different items must
+   * not share a cache entry even when everything else is byte-identical, so each is folded in
+   * when present. Omitted by whole-step callers, keeping their hash byte-identical to before.
+   */
+  lineageId?: string;
+  itemKey?: string;
+  /**
+   * 1-based attempt of an item, folded only from attempt 2 onwards (review P0-1).
+   *
+   * A rejection with no correction produces the same hash as the attempt it rejected, so the
+   * retry would hit attempt 1's cache entry and be released carrying the bytes the operator
+   * threw away. Attempt 1 is omitted so every existing cache key stays byte-identical.
+   */
+  attempt?: number;
+  /** Hash of the concrete skill variant that actually ran, when one was used. */
+  actualVariantHash?: string;
+  /**
+   * Cache namespace for trial/partial aggregates (Issue #52 stage B). Present only on a
+   * trial aggregate so its bytes never satisfy a formal full-list cache lookup; omitted
+   * everywhere else keeps existing hashes byte-identical.
+   */
+  trialNamespace?: string;
+  /**
+   * Cache namespace for an aggregate that deliberately dropped items (review P1-2).
+   *
+   * An excluded item leaves the fan-in by the operator's choice, so the aggregate covers a
+   * subset of the list. Hashing only the retained items already separates two different
+   * exclusion sets; this namespace additionally keeps a subset aggregate from ever satisfying a
+   * full-list lookup, which is what would let a cache hit resurrect the excluded item.
+   */
+  partialNamespace?: string;
 }
 
 export function computeInputHash(components: InputHashComponents): string {
@@ -52,6 +86,50 @@ export function computeInputHash(components: InputHashComponents): string {
       blackboardContentHash: components.blackboardContentHash,
       revisionInstructions: components.humanRevisionInstructions,
       loopIteration: components.loopIteration,
+      // `canonicalJson` drops `undefined` entries, so whole-step callers that omit these
+      // produce exactly the pre-stage-B bytes while item callers fold their identity in.
+      lineageId: components.lineageId,
+      itemKey: components.itemKey,
+      attempt:
+        components.attempt !== undefined && components.attempt > 1
+          ? components.attempt
+          : undefined,
+      actualVariantHash: components.actualVariantHash,
+      trialNamespace: components.trialNamespace,
+      partialNamespace: components.partialNamespace,
+    }),
+  );
+}
+
+/**
+ * The hash of a draft-private skill variant that actually ran, or `undefined` for a public
+ * skill / light step. Folded into an item's `inputHash` so two variants of the same item never
+ * share a cache entry even when the node identity and config are identical.
+ */
+export function actualVariantHash(node: StepNode): string | undefined {
+  const variant = node.skillRef?.variant;
+  if (variant === undefined) return undefined;
+  return skillVariantHash(variant);
+}
+
+/**
+ * The hash identifying one concrete variant body (Issue #52 stage B).
+ *
+ * The single definition of "which variant ran": `actualVariantHash` derives it from a node,
+ * a run item records it in `run_items.variant_hash`, and a runtime hot-inheritance override
+ * stores it so the scheduler can compare a recorded variant with the draft without re-deriving
+ * it from a graph it did not load. Two implementations would let a cache key and a trace record
+ * disagree about the same body.
+ */
+export function skillVariantHash(variant: SkillVariantOverride): string {
+  const scripts = variant.scripts;
+  const hasScripts = scripts !== undefined && Object.keys(scripts).length > 0;
+  return sha256Hex(
+    canonicalJson({
+      body: variant.skillMarkdown,
+      ...(hasScripts ? { scripts } : {}),
+      inputs: variant.inputs,
+      outputs: variant.outputs,
     }),
   );
 }

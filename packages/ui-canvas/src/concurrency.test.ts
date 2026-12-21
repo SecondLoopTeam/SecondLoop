@@ -1,0 +1,356 @@
+import { describe, expect, it } from 'vitest';
+import type { ArtifactNode, BipartiteEdge, GraphIR, PortSpec, StepNode } from '@secondloop/core';
+import {
+  STACK_LAYERS,
+  aggregateItemProgress,
+  convergenceStrandPaths,
+  deriveConcurrencyLanes,
+  fanoutStrandPaths,
+  isRuntimeCount,
+  itemCountBadge,
+  laneBadgeLabel,
+  laneConvergenceLabel,
+  laneCounts,
+  laneFanoutLabel,
+  laneForStep,
+  lineageFamilyKey,
+  lineageFamilyLaneIds,
+  lineageFamilySourceIds,
+  lineageIdsOfItems,
+  lineageRootOfSource,
+  normalizeItemState,
+  parallelTrackLines,
+  progressSegments,
+  progressSummary,
+  stackOffset,
+} from './concurrency.js';
+
+function artifact(id: string, label: string, cardinality: 'single' | 'list' = 'list'): ArtifactNode {
+  return {
+    id,
+    nodeType: 'artifact',
+    label,
+    dataType: { media: 'video', cardinality },
+  };
+}
+
+function port(slot: string): PortSpec {
+  return { slot, label: slot, required: true, dataType: { media: 'video', cardinality: 'single' } };
+}
+
+function step(id: string, label: string): StepNode {
+  return {
+    id,
+    nodeType: 'step',
+    label,
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+    inputs: [port('in')],
+    outputs: [port('out')],
+    config: {},
+  };
+}
+
+function edge(over: Partial<BipartiteEdge> & Pick<BipartiteEdge, 'id' | 'source' | 'target'>): BipartiteEdge {
+  return {
+    direction: 'artifact_to_step',
+    slot: 'in',
+    kind: 'data',
+    ...over,
+  };
+}
+
+function graph(): GraphIR {
+  return {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      artifact('list-videos', '20个视频'),
+      artifact('list-topics', '5个新选题'),
+      step('s-comments', '进详情页抓评论'),
+      step('s-scripts', '并发写脚本'),
+      step('s-outline', '生成选题大纲'),
+      step('s-report', '汇总报告'),
+      artifact('out-comments', '20份评论', 'single'),
+      artifact('out-scripts', '15份定制脚本', 'single'),
+      artifact('out-outline', '新选题草稿', 'single'),
+      artifact('out-report', '最终洞察报告', 'single'),
+    ],
+    edges: [
+      edge({ id: 'e-same', source: 'list-videos', target: 's-comments', fanout: 'element', lineageInherit: true }),
+      edge({ id: 'e-indep', source: 'list-topics', target: 's-outline', fanout: 'element' }),
+      edge({ id: 'e-out1', source: 's-comments', target: 'out-comments', direction: 'step_to_artifact', slot: 'out' }),
+      edge({ id: 'e-out2', source: 's-outline', target: 'out-outline', direction: 'step_to_artifact', slot: 'out' }),
+      edge({ id: 'e-conv', source: 'out-comments', target: 's-report' }),
+    ],
+  };
+}
+
+describe('deriveConcurrencyLanes', () => {
+  it('derives one lane per element fan-out edge with its source, step and outputs', () => {
+    const lanes = deriveConcurrencyLanes(graph());
+    expect(lanes.map((lane) => lane.stepId)).toEqual(['s-comments', 's-outline']);
+    const same = lanes.find((lane) => lane.stepId === 's-comments');
+    expect(same?.kind).toBe('same-source');
+    expect(same?.lineageInherit).toBe(true);
+    expect(same?.sourceLabel).toBe('20个视频');
+    expect(same?.outputArtifactIds).toEqual(['out-comments']);
+    expect(same?.convergenceTargetIds).toEqual(['s-report']);
+  });
+
+  it('classifies an element edge without lineageInherit as independent', () => {
+    const lanes = deriveConcurrencyLanes(graph());
+    const indep = lanes.find((lane) => lane.stepId === 's-outline');
+    expect(indep?.kind).toBe('independent');
+    expect(indep?.lineageInherit).toBe(false);
+    expect(indep?.sourceLabel).toBe('5个新选题');
+    expect(laneForStep(graph(), 's-outline')?.id).toBe(indep?.id);
+    expect(laneForStep(graph(), 's-report')).toBeUndefined();
+  });
+
+  it('ignores whole (omitted fanout) edges', () => {
+    const g = graph();
+    const noFanout: GraphIR = {
+      ...g,
+      edges: g.edges.map((item) =>
+        item.id === 'e-same' ? { ...item, fanout: undefined } : item,
+      ),
+    };
+    expect(deriveConcurrencyLanes(noFanout).some((lane) => lane.stepId === 's-comments')).toBe(false);
+  });
+
+  it('counts lanes by kind', () => {
+    expect(laneCounts(graph())).toEqual({ sameSource: 1, independent: 1 });
+  });
+});
+
+describe('lane labels', () => {
+  it('uses the design copy for both lane kinds', () => {
+    expect(laneBadgeLabel({ kind: 'same-source', sourceLabel: '20个视频' })).toBe(
+      '🔗 同源续跑 · 沿用「20个视频」ID',
+    );
+    expect(laneBadgeLabel({ kind: 'independent', sourceLabel: '5个新选题' })).toBe(
+      '◆ 独立并发 · 源自「5个新选题」',
+    );
+    expect(laneFanoutLabel({ kind: 'same-source' })).toBe('🔗 按原条目并发');
+    expect(laneFanoutLabel({ kind: 'independent' })).toBe('按项并发');
+    expect(laneConvergenceLabel()).toBe('整表汇总');
+  });
+});
+
+describe('stack offsets and connectors', () => {
+  it('offsets stacked cards 4px per layer and caps at the design layer count', () => {
+    expect(stackOffset(0)).toEqual({ x: 0, y: 0 });
+    expect(stackOffset(1)).toEqual({ x: 4, y: 4 });
+    expect(stackOffset(2)).toEqual({ x: 8, y: 8 });
+    expect(STACK_LAYERS).toBe(2);
+  });
+
+  it('draws a strand per branch for fan-out, convergence and parallel tracks', () => {
+    expect(fanoutStrandPaths(4, 56, 88)).toHaveLength(4);
+    expect(fanoutStrandPaths(4, 56, 88)[0]).toMatch(/^M0 44 C/u);
+    expect(convergenceStrandPaths(3, 60, 96)).toHaveLength(3);
+    expect(parallelTrackLines(4, 24, 56)).toHaveLength(4);
+    expect(parallelTrackLines(4, 24, 56)[1]?.y1).toBeCloseTo(56 * (0.18 + (1 / 3) * 0.64));
+  });
+});
+
+describe('item state normalisation + aggregate progress', () => {
+  it('normalises the six review states from backend spellings', () => {
+    expect(normalizeItemState('pending')).toBe('pending');
+    expect(normalizeItemState('awaiting_review')).toBe('pending');
+    expect(normalizeItemState('running')).toBe('running');
+    expect(normalizeItemState('succeeded')).toBe('approved');
+    expect(normalizeItemState('adopted')).toBe('approved');
+    expect(normalizeItemState('auto_released')).toBe('approved');
+    expect(normalizeItemState('rejected')).toBe('excluded');
+    expect(normalizeItemState('failed')).toBe('failed');
+    expect(normalizeItemState('waiting_takeover')).toBe('takeover');
+  });
+
+  it('aggregates the design example counts and prints the exact summary line', () => {
+    const items = [
+      ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
+      ...Array.from({ length: 4 }, () => ({ state: 'running' })),
+      ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
+      { state: 'takeover' },
+    ];
+    const progress = aggregateItemProgress(items);
+    expect(progress.total).toBe(20);
+    expect(progressSummary(progress)).toBe('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
+    const segments = progressSegments(progress);
+    expect(segments.approved).toBeCloseTo(65);
+    expect(segments.running).toBeCloseTo(20);
+    expect(segments.failed).toBeCloseTo(10);
+    expect(segments.takeover).toBeCloseTo(5);
+  });
+
+  it('handles an empty item list without dividing by zero', () => {
+    const progress = aggregateItemProgress(undefined);
+    expect(progress.total).toBe(0);
+    expect(progressSegments(progress).approved).toBe(0);
+  });
+
+  it('shows ×N in design mode and the true count at runtime', () => {
+    expect(itemCountBadge(undefined)).toBe('×N');
+    expect(itemCountBadge([])).toBe('×N');
+    expect(isRuntimeCount(undefined)).toBe(false);
+    expect(itemCountBadge([{ state: 'pending' }, { state: 'pending' }])).toBe('×2');
+    expect(isRuntimeCount([{ state: 'pending' }])).toBe(true);
+  });
+});
+
+describe('lineage families', () => {
+  function familyGraph(): GraphIR {
+    const base = graph();
+    return {
+      ...base,
+      edges: [
+        ...base.edges,
+        // A second independent lane over a *different* source: not the same family.
+        edge({
+          id: 'e-indep-2',
+          source: 'out-outline',
+          target: 's-scripts',
+          fanout: 'element',
+        }),
+      ],
+    };
+  }
+
+  it('groups every lane that resumes the same source list the same way', () => {
+    const g = familyGraph();
+    const family = lineageFamilyLaneIds(g, 'lane:e-same');
+    expect([...family]).toEqual(['lane:e-same']);
+    expect(lineageFamilyKey(deriveConcurrencyLanes(g)[0]!)).toBe('same-source:list-videos');
+    expect([...lineageFamilySourceIds(g, 'lane:e-same')]).toEqual(['list-videos']);
+  });
+
+  it('does not light an independent lane when a same-source lane is hovered', () => {
+    const g = familyGraph();
+    expect(lineageFamilyLaneIds(g, 'lane:e-same').has('lane:e-indep')).toBe(false);
+    expect(lineageFamilyLaneIds(g, 'lane:e-indep').has('lane:e-indep-2')).toBe(false);
+    expect(lineageFamilyLaneIds(g, null).size).toBe(0);
+  });
+});
+
+/**
+ * The v5 lineage fixture (graph-lineage-demo v5).
+ *
+ * 并发1 consumes 整理后清单 and 并发2 consumes 合并表 built from it; the run writes
+ * `lineage:videos` for both. The immediate-source key is therefore wrong, and the family has
+ * to come from the run's lineage, or failing that from the same-source chain to the entry
+ * list. 独立新并发 carries `lineage:independent-1` and must stay dark.
+ */
+function lineageGraphV5(): GraphIR {
+  return {
+    graphId: 'graph-lineage-demo',
+    version: 5,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      artifact('art-src', '入口清单（20 条）'),
+      step('step-main1', '主线 1 · 整理清单'),
+      artifact('art-main1', '整理后清单'),
+      step('step-fan1', '并发 1 · 抓详情'),
+      artifact('art-fan1', '详情（20 份）'),
+      step('step-main2', '主线 2 · 合并去重'),
+      artifact('art-main2', '合并表'),
+      step('step-fan2', '并发 2 · 同源续跑（沿用原 ID）'),
+      artifact('art-fan2', '摘要（20 份 · 同源）'),
+      artifact('art-alt-src', '新选题清单（20 条）'),
+      step('step-fanx', '独立新并发 · 独立摘要'),
+      artifact('art-fanx', '独立摘要（20 份）'),
+    ],
+    edges: [
+      edge({ id: 'e-src-main1', source: 'art-src', target: 'step-main1' }),
+      edge({ id: 'e-main1-out', source: 'step-main1', target: 'art-main1', direction: 'step_to_artifact' }),
+      edge({ id: 'e-main1-fan1', source: 'art-main1', target: 'step-fan1', fanout: 'element', lineageInherit: true }),
+      edge({ id: 'e-fan1-out', source: 'step-fan1', target: 'art-fan1', direction: 'step_to_artifact' }),
+      edge({ id: 'e-fan1-main2', source: 'art-fan1', target: 'step-main2' }),
+      edge({ id: 'e-main2-out', source: 'step-main2', target: 'art-main2', direction: 'step_to_artifact' }),
+      edge({ id: 'e-main2-fan2', source: 'art-main2', target: 'step-fan2', fanout: 'element', lineageInherit: true }),
+      edge({ id: 'e-fan2-out', source: 'step-fan2', target: 'art-fan2', direction: 'step_to_artifact' }),
+      edge({ id: 'e-alt-fanx', source: 'art-alt-src', target: 'step-fanx', fanout: 'element' }),
+      edge({ id: 'e-fanx-out', source: 'step-fanx', target: 'art-fanx', direction: 'step_to_artifact' }),
+    ],
+  };
+}
+
+const V5_LINEAGE = {
+  'step-fan1': 'lineage:videos',
+  'step-fan2': 'lineage:videos',
+  'step-fanx': 'lineage:independent-1',
+};
+
+describe('lineage families by runtime lineage and graph fallback', () => {
+  it('traces a same-source lane back to the entry list it ultimately comes from', () => {
+    const graph = lineageGraphV5();
+    expect(lineageRootOfSource(graph, 'art-main1')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-fan1')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-main2')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-alt-src')).toBe('art-alt-src');
+  });
+
+  it('folds 并发1 and 并发2 into one family when the run says both are lineage:videos', () => {
+    const graph = lineageGraphV5();
+    const family = lineageFamilyLaneIds(graph, 'lane:e-main2-fan2', V5_LINEAGE);
+    expect([...family].sort()).toEqual(['lane:e-main1-fan1', 'lane:e-main2-fan2']);
+    expect([...lineageFamilySourceIds(graph, 'lane:e-main2-fan2', V5_LINEAGE)].sort()).toEqual([
+      'art-main1',
+      'art-main2',
+    ]);
+  });
+
+  it('uses the run lineage even when the graph chain alone would separate the lanes', () => {
+    const graph = lineageGraphV5();
+    const broken: GraphIR = {
+      ...graph,
+      edges: graph.edges.map((item) =>
+        item.id === 'e-main1-fan1' ? { ...item, lineageInherit: false } : item,
+      ),
+    };
+    // Without item data the graph fallback stops at the independent boundary.
+    expect(lineageFamilyLaneIds(broken, 'lane:e-main2-fan2').has('lane:e-main1-fan1')).toBe(false);
+    // The run's lineage is the authority and merges them again.
+    expect(lineageFamilyLaneIds(broken, 'lane:e-main2-fan2', V5_LINEAGE).has('lane:e-main1-fan1')).toBe(true);
+  });
+
+  it('keeps the independent lineage:independent-1 lane out of the same-source family', () => {
+    const graph = lineageGraphV5();
+    expect(lineageFamilyLaneIds(graph, 'lane:e-main2-fan2', V5_LINEAGE).has('lane:e-alt-fanx')).toBe(false);
+    expect(lineageFamilyLaneIds(graph, 'lane:e-alt-fanx', V5_LINEAGE)).toEqual(
+      new Set(['lane:e-alt-fanx']),
+    );
+  });
+
+  it('falls back to the graph when the run has no item data', () => {
+    const graph = lineageGraphV5();
+    expect([...lineageFamilyLaneIds(graph, 'lane:e-main2-fan2')].sort()).toEqual([
+      'lane:e-main1-fan1',
+      'lane:e-main2-fan2',
+    ]);
+    const lanes = deriveConcurrencyLanes(graph);
+    const fan2 = lanes.find((lane) => lane.id === 'lane:e-main2-fan2');
+    expect(fan2?.familyKey).toBe('same-source:art-src');
+    expect(fan2?.lineageId).toBeUndefined();
+  });
+
+  it('attaches the runtime lineage to each lane and reads it off the item lists', () => {
+    const graph = lineageGraphV5();
+    const lanes = deriveConcurrencyLanes(graph, V5_LINEAGE);
+    expect(lanes.find((lane) => lane.stepId === 'step-fan2')?.lineageId).toBe('lineage:videos');
+    expect(lanes.find((lane) => lane.stepId === 'step-fan2')?.familyKey).toBe('runtime:lineage:videos');
+    expect(lineageIdsOfItems({
+      'step-fan1': [{ state: 'succeeded', lineageId: 'lineage:videos' }],
+      'step-fan2': [{ state: 'queued', lineageId: 'lineage:videos' }],
+      'step-fanx': [{ state: 'succeeded' }],
+    })).toEqual({ 'step-fan1': 'lineage:videos', 'step-fan2': 'lineage:videos' });
+  });
+
+  it('keeps the plain helper coherent when no graph/run context is supplied', () => {
+    const lane = deriveConcurrencyLanes(lineageGraphV5())[0]!;
+    expect(lineageFamilyKey(lane)).toBe('same-source:art-main1');
+  });
+});

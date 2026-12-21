@@ -237,6 +237,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       (node?.skipReason === 'pruned' || node?.skipReason === 'branch_not_selected'));
   const [expandedPruned, setExpandedPruned] = useState(false);
   const keyFor = useDecisionKeys(checkpointScope(runId ?? '', id, attempt));
+  /** The frozen-list id this list artifact is already stored under, if any (Issue #52 B). */
+  const frozenListId = runtime.frozenListIds?.[id];
 
   // Only the media kinds whose body is worth fetching are fetched: a bundle's card shows
   // metadata, and asking the server for its bytes would be a large download to display a
@@ -608,12 +610,27 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               </>
             ) : null}
             {readOnly ? null : (
-              <FloatingAction
-                icon="swap_horiz"
-                label="切换类型"
-                triggerId={id}
-                onClick={() => setSwitchingType((open) => !open)}
-              />
+              <>
+                {data.cardinality === 'list' && runtime.onFreezeList !== undefined ? (
+                  <span data-freeze-list="true">
+                    <FloatingAction
+                      icon="data_object"
+                      label={frozenListId === undefined ? '冻结为测试数据' : '重新冻结为测试数据'}
+                      disabled={runtime.runId === null}
+                      onClick={() => runtime.onFreezeList?.(id)}
+                    />
+                  </span>
+                ) : null}
+                {data.cardinality === 'list' && runtime.onFreezeList !== undefined ? (
+                  <FloatingDivider />
+                ) : null}
+                <FloatingAction
+                  icon="swap_horiz"
+                  label="切换类型"
+                  triggerId={id}
+                  onClick={() => setSwitchingType((open) => !open)}
+                />
+              </>
             )}
           </div>
         </div>
@@ -639,6 +656,23 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 className={`inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
               >
                 {diffBadgeLabel(diffBadge)}
+              </span>
+            )}
+            {runtime.trialRun === true ? (
+              <span
+                data-trial-preview-badge="true"
+                className="inline-flex items-center gap-1 rounded-[4px] border border-trial-preview-ink/30 bg-trial-preview-bg px-1.5 py-0.5 font-label-sm text-label-sm text-trial-preview-ink"
+              >
+                试跑预览
+              </span>
+            ) : null}
+            {frozenListId === undefined ? null : (
+              <span
+                data-frozen-list-badge={id}
+                title="这个列表已冻结为测试数据，后续试跑可复用同一批条目"
+                className="inline-flex items-center gap-1 rounded-[4px] border border-success/30 bg-success-soft px-1.5 py-0.5 font-label-sm text-label-sm text-success-ink"
+              >
+                已冻结
               </span>
             )}
             {data.typeState === 'valid' ? null : (

@@ -418,6 +418,9 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
       image: IMAGE,
       signingSecret: 'contract-root-secret',
       maxConcurrency: 1,
+      // Queue past the ceiling with a short timeout so this parallel burst still observes
+      // back-pressure instead of waiting the default two minutes.
+      queueTimeoutMs: 50,
       extraAllowedInternalHosts: [testHost],
       resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
     });

@@ -101,6 +101,27 @@ function checkpoint(runId: string, nodeId: string, suspended = true): CanvasStre
   } as CanvasStreamEvent;
 }
 
+/** One item's browser-login checkpoint (Issue #52 stage B review P0-4). */
+function itemCheckpoint(
+  params: { itemKey: string; seq: number; suspended?: boolean },
+): CanvasStreamEvent {
+  return {
+    runId: 'run-1',
+    nodeId: 'step-1',
+    itemKey: params.itemKey,
+    attempt: 1,
+    seq: params.seq,
+    ts: params.seq,
+    kind: 'checkpoint_waiting',
+    payload: {
+      checkpointKind: 'browser_login',
+      browserSessionId: `sess-${params.itemKey}`,
+      itemKey: params.itemKey,
+      suspended: params.suspended ?? false,
+    },
+  } as CanvasStreamEvent;
+}
+
 interface InterruptionCall {
   sessionId: string;
   selector: string | undefined;
@@ -116,6 +137,12 @@ interface RouteHarness {
   browserReleased: string[];
   /** Best-effort terminal captures requested before a session is released (Issue #52 P1-6a). */
   stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }>;
+  /** The item each release/capture/active-marker clear was scoped to (review P0-4). */
+  releasedJobItems: Array<{ runId: string; nodeId: string; attempt: number; itemKey?: string }>;
+  stepShotItems: Array<{ nodeId: string; attempt: number; itemKey?: string }>;
+  clearedJobItems: Array<{ nodeId: string; itemKey?: string }>;
+  /** The approval rows the abort route wrote, so the item and idempotency key are checkable. */
+  approvalRows: Array<Record<string, unknown>>;
   abortedJobs: string[];
   clearedActiveJobs: Array<{ runId: string; nodeId: string }>;
   resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
@@ -158,6 +185,15 @@ function harness(options: {
   const published: CanvasStreamEvent[] = [];
   const browserReleased: string[] = [];
   const stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }> = [];
+  /** Per-item scoping of the abort path (Issue #52 stage B review P0-4). */
+  const releasedJobItems: Array<{
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    itemKey?: string;
+  }> = [];
+  const stepShotItems: Array<{ nodeId: string; attempt: number; itemKey?: string }> = [];
+  const clearedJobItems: Array<{ nodeId: string; itemKey?: string }> = [];
   const abortedJobs: string[] = [];
   const clearedActiveJobs: Array<{ runId: string; nodeId: string }> = [];
   const resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
@@ -176,6 +212,10 @@ function harness(options: {
   let insertCalls = 0;
   const insertWins = options.insertWins ?? 1;
   const interruptionResolved = options.interruptionResolved ?? true;
+  /** Every approval row the abort route wrote, in order (review 复审 #2). */
+  const approvalRows: Array<Record<string, unknown>> = [];
+  /** The `(run, node, item, attempt)` keys already claimed, so a sibling item is not a fake 409. */
+  const approvalKeys = new Set<string>();
 
   const db = {
     select: () => {
@@ -195,11 +235,18 @@ function harness(options: {
       return chain;
     },
     insert: () => ({
-      values: () => ({
+      values: (row: Record<string, unknown>) => ({
         onConflictDoNothing: () => ({
           returning: async () => {
             insertCalls += 1;
-            return insertCalls <= insertWins ? [{ idempotencyKey: 'k' }] : [];
+            if (insertCalls > insertWins) return [];
+            // The real primary key is (run, node, item, attempt): model it so an item-scoped
+            // abort is not rejected merely because a sibling item already wrote its own row.
+            const key = [row['runId'], row['nodeId'], row['itemKey'] ?? '', row['attempt']].join('|');
+            if (approvalKeys.has(key)) return [];
+            approvalKeys.add(key);
+            approvalRows.push(row);
+            return [{ idempotencyKey: 'k' }];
           },
         }),
       }),
@@ -218,8 +265,9 @@ function harness(options: {
     },
     repository: {
       getActiveJobId: async () => 'job-1',
-      clearActiveJob: async (runId: string, nodeId: string) => {
+      clearActiveJob: async (runId: string, nodeId: string, itemKey?: string) => {
         clearedActiveJobs.push({ runId, nodeId });
+        clearedJobItems.push({ nodeId, ...(itemKey === undefined ? {} : { itemKey }) });
       },
     },
     sandbox: {
@@ -237,6 +285,7 @@ function harness(options: {
         runId: string;
         nodeId: string;
         attempt: number;
+        itemKey?: string;
         status: string;
       }) => {
         stepShots.push({
@@ -245,15 +294,27 @@ function harness(options: {
           attempt: params.attempt,
           status: params.status,
         });
+        stepShotItems.push({
+          nodeId: params.nodeId,
+          attempt: params.attempt,
+          ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
+        });
       },
       releaseJobSession: async (
         _workspaceId: string,
-        _runId: string,
-        _nodeId: string,
-        _attempt: number,
+        jobRunId: string,
+        jobNodeId: string,
+        jobAttempt: number,
         reason: string,
+        itemKey?: string,
       ) => {
         browserReleased.push(reason);
+        releasedJobItems.push({
+          runId: jobRunId,
+          nodeId: jobNodeId,
+          attempt: jobAttempt,
+          ...(itemKey === undefined ? {} : { itemKey }),
+        });
         return true;
       },
       resumePendingLogin: (sessionId: string) => {
@@ -286,6 +347,28 @@ function harness(options: {
       },
     },
     browserProvider: {
+      maxConcurrency: 2,
+      listSuspendedSessions: () => [
+        {
+          sessionId: 'sess-1',
+          workspaceId: WORKSPACE,
+          ownerActorId: 'actor-1',
+          mode: 'automation',
+          status: 'awaiting_human_login',
+          runContext: { runId: 'run-1', nodeId: 'step-1', attempt: 1 },
+          createdAt: '2026-12-19T00:00:00.000Z',
+          suspendedAt: '2026-12-19T00:00:01.000Z',
+        },
+        {
+          sessionId: 'sess-other',
+          workspaceId: 'ws-other',
+          ownerActorId: 'actor-1',
+          mode: 'automation',
+          status: 'awaiting_human_login',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          suspendedAt: '2026-12-19T00:00:02.000Z',
+        },
+      ],
       createSession: async (params: Record<string, unknown>) => {
         createdSessions.push(params);
         return {
@@ -441,6 +524,10 @@ function harness(options: {
     published,
     browserReleased,
     stepShots,
+    releasedJobItems,
+    stepShotItems,
+    clearedJobItems,
+    approvalRows,
     abortedJobs,
     clearedActiveJobs,
     resumedClocks,
@@ -577,6 +664,26 @@ describe('POST /sessions/:id/complete-login', () => {
     );
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ code: 'profile_mismatch' });
+  });
+});
+
+describe('GET /sessions/suspended — suspended-takeover queue (Issue #52 B-2)', () => {
+  it('returns only the caller workspace/actor entries parked in awaiting_human_login', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/sessions/suspended'),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      sessions: Array<{ sessionId: string; status: string }>;
+      count: number;
+      maxConcurrency: number;
+    };
+    expect(body.count).toBe(1);
+    expect(body.sessions.map((entry) => entry.sessionId)).toEqual(['sess-1']);
+    expect(body.sessions[0]?.status).toBe('awaiting_human_login');
+    expect(body.maxConcurrency).toBe(2);
   });
 });
 
@@ -2147,5 +2254,109 @@ describe('profile mutations — agent is refused (P1-1)', () => {
       jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
     );
     expect(complete.status).toBe(403);
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-4: an element step parks one login wall per item.
+ *
+ * Aborting "the node" would release whichever container happened to publish last; with two items
+ * waiting and no item named, the route refuses explicitly instead of guessing, and a named item
+ * releases exactly its own session, job and active marker.
+ */
+describe('POST /checkpoints/:runId/:nodeId/abort — per-item scope', () => {
+  it('releases only the addressed item', async () => {
+    const state = harness({
+      events: [itemCheckpoint({ itemKey: 'e1', seq: 1 }), itemCheckpoint({ itemKey: 'e2', seq: 2 })],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps), {
+      attempt: 1,
+      itemKey: 'e1',
+    });
+
+    expect(response.status).toBe(200);
+    expect(state.releasedJobItems).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, itemKey: 'e1' },
+    ]);
+    expect(state.stepShotItems).toEqual([{ nodeId: 'step-1', attempt: 1, itemKey: 'e1' }]);
+    expect(state.clearedJobItems).toEqual([{ nodeId: 'step-1', itemKey: 'e1' }]);
+  });
+
+  it('refuses an item-less abort while two items are waiting', async () => {
+    const state = harness({
+      events: [itemCheckpoint({ itemKey: 'e1', seq: 1 }), itemCheckpoint({ itemKey: 'e2', seq: 2 })],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps), { attempt: 1 });
+
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { code?: string }).code).toBe('item_key_required');
+    // Nothing was torn down, so neither item's container was taken down with the other.
+    expect(state.releasedJobItems).toHaveLength(0);
+    expect(state.abortedJobs).toHaveLength(0);
+    expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(false);
+  });
+
+  it('records each item on its own approval row and idempotency key', async () => {
+    const state = harness({
+      events: [itemCheckpoint({ itemKey: 'e1', seq: 1 }), itemCheckpoint({ itemKey: 'e2', seq: 2 })],
+      // Two inserts of different items both win; only a genuine same-item replay loses.
+      insertWins: 10,
+    });
+    const routes = createBrowserRoutes(state.deps);
+    expect((await abortCheckpoint(routes, { attempt: 1, itemKey: 'e1' })).status).toBe(200);
+    // The sibling's abort must not collide with e1's row: same node and attempt, different item.
+    expect((await abortCheckpoint(routes, { attempt: 1, itemKey: 'e2' })).status).toBe(200);
+
+    expect(state.approvalRows.map((row) => row['itemKey'])).toEqual(['e1', 'e2']);
+    const keys = state.approvalRows.map((row) => row['idempotencyKey'] as string);
+    expect(keys[0]).toContain('e1');
+    expect(keys[1]).toContain('e2');
+    expect(new Set(keys).size).toBe(2);
+    // The terminal event names the item it aborted, so the canvas clears only that item's card.
+    expect(
+      state.published
+        .filter((event) => event.kind === 'node_aborted')
+        .map((event) => event.itemKey),
+    ).toEqual(['e1', 'e2']);
+  });
+
+  it('is not 409d by a sibling item that already finished', async () => {
+    // e1 produced its artifact, e2 is still waiting. Aborting e2 must ignore e1's terminal
+    // `artifact_ready` (it carries e1's itemKey) instead of reporting "already resolved".
+    const resolved = {
+      runId: 'run-1',
+      nodeId: 'art-1',
+      itemKey: 'e1',
+      attempt: 1,
+      seq: 3,
+      ts: 3,
+      kind: 'artifact_ready',
+      payload: { artifactId: 'a-1', itemKey: 'e1' },
+    } as unknown as CanvasStreamEvent;
+    const state = harness({
+      graph: graphWithProducedArtifact(),
+      events: [
+        itemCheckpoint({ itemKey: 'e1', seq: 1 }),
+        itemCheckpoint({ itemKey: 'e2', seq: 2 }),
+        resolved,
+      ],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps), {
+      attempt: 1,
+      itemKey: 'e2',
+    });
+    expect(response.status).toBe(200);
+    expect(state.releasedJobItems).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, itemKey: 'e2' },
+    ]);
+  });
+
+  it('keeps a whole-step checkpoint node-wide (no item to name)', async () => {
+    const state = harness({ events: [checkpoint('run-1', 'step-1', false)] });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.releasedJobItems).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1 },
+    ]);
   });
 });

@@ -1,0 +1,31 @@
+{
+  "targetType": "web",
+  "name": "issue52-stageB-batch-review-console-dark",
+  "description": "Issue #52 阶段B：全屏流式批量审校台暗色。核验暗色下聚合计数与 6 态筛选、点选失败筛选出 v17、进度矩阵抽屉、contrast/truncation 探针；纯只读不改数据。",
+  "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-review",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "dark",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-review" },
+    { "name": "settle", "action": "wait", "ms": 2200 },
+    { "name": "open-console", "action": "click", "target": "[data-pending-review-entry=\"true\"]" },
+    { "name": "console-settle", "action": "wait", "ms": 800 },
+    { "name": "console-visible", "action": "assert", "expect": { "visible": "[data-batch-review-console=\"true\"]" } },
+    { "name": "aggregate-line", "action": "assert", "expect": { "text": "已产出 18/20 · 待审 3 · 已放行 13 · 剔除 1 · 失败 2 · 待接管 1" } },
+    { "name": "click-failed", "action": "click", "target": "[data-review-filter=\"failed\"]" },
+    { "name": "failed-settle", "action": "wait", "ms": 250 },
+    { "name": "row-failed-v17", "action": "assert", "expect": { "visible": "[data-review-row=\"v17\"]" } },
+    { "name": "click-pending", "action": "click", "target": "[data-review-filter=\"pending\"]" },
+    { "name": "pending-settle", "action": "wait", "ms": 250 },
+    { "name": "row-pending-v14", "action": "assert", "expect": { "visible": "[data-review-row=\"v14\"]" } },
+    { "name": "click-all", "action": "click", "target": "[data-review-filter=\"all\"]" },
+    { "name": "all-settle", "action": "wait", "ms": 250 },
+    { "name": "open-matrix", "action": "click", "target": "[data-toggle-matrix=\"true\"]" },
+    { "name": "matrix-settle", "action": "wait", "ms": 400 },
+    { "name": "matrix-visible", "action": "assert", "expect": { "visible": "[data-progress-matrix=\"true\"]" } },
+    { "name": "close-console", "action": "click", "target": "[data-close-console=\"true\"]" },
+    { "name": "closed-settle", "action": "wait", "ms": 400 },
+    { "name": "back-on-canvas", "action": "assert", "expect": { "text": "共享设定" } },
+    { "name": "probe-console-dark", "action": "assert", "probe": ["truncation", "contrast"] }
+  ]
+}

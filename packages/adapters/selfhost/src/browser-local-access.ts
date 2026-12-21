@@ -34,8 +34,13 @@ export interface LocalAccessRequest {
   host: string;
   port: number;
   protocol: string;
-  /** Present when the request happens during session creation (before the gateway registered it). */
-  runContext?: { runId: string; nodeId: string; attempt: number };
+  /**
+   * Present when the request happens during session creation (before the gateway registered it).
+   *
+   * `itemKey` names the element item, so the gateway matches the *creating* claim of this item
+   * instead of denying while a sibling item's session is being created (review 复审 #1).
+   */
+  runContext?: { runId: string; nodeId: string; attempt: number; itemKey?: string };
   /**
    * Aborted when the navigation that triggered this prompt has already ended (timeout /
    * failure), so the gateway can drop the dangling checkpoint instead of leaving it pending.

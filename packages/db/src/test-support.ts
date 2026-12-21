@@ -92,6 +92,7 @@ const DDL = [
     "seq" integer NOT NULL,
     "node_id" text NOT NULL,
     "attempt" integer NOT NULL,
+    "item_key" text,
     "ts" bigint NOT NULL,
     "kind" text NOT NULL,
     "payload" jsonb NOT NULL,
@@ -100,6 +101,7 @@ const DDL = [
   `CREATE TABLE "sandbox_results" (
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL,
     "status" text NOT NULL,
@@ -110,12 +112,13 @@ const DDL = [
     "logs" text,
     "applied_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
-  `CREATE UNIQUE INDEX "sandbox_results_attempt_idx" ON "sandbox_results" USING btree ("run_id","node_id","attempt")`,
+  `CREATE UNIQUE INDEX "sandbox_results_attempt_idx" ON "sandbox_results" USING btree ("run_id","node_id","item_key","attempt")`,
   `CREATE TABLE "skill_run_insights" (
     "id" text PRIMARY KEY NOT NULL,
     "workspace_id" text NOT NULL,
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "skill_id" text NOT NULL,
     "skill_version" text NOT NULL,
@@ -126,7 +129,7 @@ const DDL = [
     "signals" jsonb NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
-  `CREATE UNIQUE INDEX "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","attempt")`,
+  `CREATE UNIQUE INDEX "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","item_key","attempt")`,
   `CREATE INDEX "skill_run_insights_run_idx" ON "skill_run_insights" USING btree ("run_id")`,
   `CREATE TABLE "skill_evolution_proposals" (
     "id" text PRIMARY KEY NOT NULL,
@@ -138,10 +141,47 @@ const DDL = [
     "previous_variant" jsonb NOT NULL,
     "proposed_variant" jsonb NOT NULL,
     "summary" text NOT NULL,
+    "insight_fingerprint" text,
     "status" text DEFAULT 'pending' NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE INDEX "skill_evolution_proposals_node_status_idx" ON "skill_evolution_proposals" USING btree ("graph_id","node_id","status")`,
+  // Issue #52 stage B (WP-B4): runtime variant overrides, the per-node single-writer lease and
+  // the absorb queue. Mirrors 0018 so the evolution engine's real SQL runs against real tables.
+  `CREATE TABLE "run_node_variant_overrides" (
+    "run_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL,
+    "proposal_id" text,
+    "variant_hash" text NOT NULL,
+    "variant" jsonb NOT NULL,
+    "applied_revision" integer DEFAULT 0 NOT NULL,
+    "applied_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "run_node_variant_overrides_pk" PRIMARY KEY("run_id","node_id")
+  )`,
+  `CREATE INDEX "run_node_variant_overrides_graph_idx" ON "run_node_variant_overrides" USING btree ("graph_id","node_id")`,
+  `CREATE TABLE "skill_evolution_claims" (
+    "run_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "holder" text,
+    "acquired_at" timestamp with time zone,
+    "expires_at" timestamp with time zone,
+    CONSTRAINT "skill_evolution_claims_pk" PRIMARY KEY("run_id","node_id")
+  )`,
+  `CREATE TABLE "skill_evolution_absorb_pool" (
+    "run_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
+    "attempt" integer NOT NULL,
+    "status" text DEFAULT 'pending' NOT NULL,
+    "fingerprint" text NOT NULL,
+    "reason" text,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "skill_evolution_absorb_pool_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
+  )`,
+  `CREATE INDEX "skill_evolution_absorb_pool_pending_idx" ON "skill_evolution_absorb_pool" USING btree ("run_id","node_id","item_key","status")`,
 ];
 
 export type TestDb = PgDatabase<any>;

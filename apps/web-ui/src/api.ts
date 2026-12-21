@@ -40,6 +40,9 @@ import type {
   SkillSummary,
   StartRunRequest,
   StartRunResponse,
+  RunNodeEvolutionStatusResponse,
+  StepNode,
+  TrialScope,
   SteerRequest,
   RunView,
   TestSettingsRequest,
@@ -591,8 +594,218 @@ export function cleanupStorage(mode: 'temp_dirs' | 'expired_runs'): Promise<Clea
   return sendJson<CleanupStorageResponse>('/storage/cleanup', 'POST', { mode });
 }
 
-export function startRun(request: StartRunRequest): Promise<StartRunResponse> {
+/**
+ * `POST /runs` with the stage-B trial scope + frozen list refs (both are on the frozen
+ * `StartRunRequest` contract now; re-exporting TrialScope keeps existing imports working).
+ */
+export type StartRunRequestWithTrial = StartRunRequest & { trialScope?: TrialScope };
+export type { TrialScope };
+export type { RunNodeEvolutionStatusResponse };
+
+export function startRun(request: StartRunRequestWithTrial): Promise<StartRunResponse> {
   return sendJson<StartRunResponse>('/runs', 'POST', request);
+}
+
+/* ------------------------------------------------------------------ *
+ * Per-item concurrency / batch review (Issue #52 stage B)
+ * ------------------------------------------------------------------ */
+
+/** One per-item row the items API returns. Field names mirror the B3 contract verbatim. */
+export interface RunNodeItem {
+  itemKey: string;
+  elementId?: string;
+  title?: string;
+  state: string;
+  attempt: number;
+  /**
+   * The run's lineage grouping for this item (`run_items.lineage_id`), e.g. `lineage:videos`.
+   *
+   * Optional because the items route may not echo it yet; when present the canvas groups
+   * swimlane families by it instead of re-deriving the chain from the graph.
+   */
+  lineageId?: string;
+  durationMs?: number;
+  tokens?: number;
+  variantHash?: string;
+  error?: string;
+  preview?: { kind: string; url?: string; text?: string };
+}
+
+export interface NodeItemsResponse {
+  nodeId: string;
+  autoRelease: boolean;
+  items: RunNodeItem[];
+}
+
+export type ItemApprovalAction = 'adopt' | 'adjust' | 'reject' | 'exclude';
+
+export interface ItemApprovalBody {
+  action: ItemApprovalAction;
+  instruction?: string;
+  editedContent?: string;
+}
+
+/** `GET /runs/:runId/nodes/:nodeId/items` */
+export function getNodeItems(runId: string, nodeId: string): Promise<NodeItemsResponse> {
+  return sendJson<NodeItemsResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items`,
+    'GET',
+  );
+}
+
+/**
+ * `GET /runs/:runId/nodes/:nodeId/evolution-status` (Issue #52 stage B, WP-B4).
+ *
+ * Failure is tolerated by the drawer: a 404 on a run without guarantees or a transient
+ * network error simply leaves the hot-inheritance bar hidden.
+ */
+export function getNodeEvolutionStatus(
+  runId: string,
+  nodeId: string,
+): Promise<RunNodeEvolutionStatusResponse> {
+  return sendJson<RunNodeEvolutionStatusResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/evolution-status`,
+    'GET',
+  );
+}
+
+/** `POST /runs/:runId/nodes/:nodeId/items/:itemKey/approval` → `{ ok: true }`. */
+export interface ItemApprovalResponse {
+  ok: true;
+}
+
+export function submitItemApproval(
+  runId: string,
+  nodeId: string,
+  itemKey: string,
+  body: ItemApprovalBody,
+): Promise<ItemApprovalResponse> {
+  return sendJson<ItemApprovalResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/${encodeURIComponent(itemKey)}/approval`,
+    'POST',
+    body,
+  );
+}
+
+/** `POST /runs/:runId/nodes/:nodeId/items/batch-approval` → `{ ok: true, count }`. */
+export interface BatchApprovalResponse {
+  ok: true;
+  count: number;
+}
+
+export function submitBatchApproval(
+  runId: string,
+  nodeId: string,
+  body: { action: 'adopt' | 'exclude'; itemKeys?: string[] },
+): Promise<BatchApprovalResponse> {
+  return sendJson<BatchApprovalResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/batch-approval`,
+    'POST',
+    body,
+  );
+}
+
+/** `PUT /runs/:runId/nodes/:nodeId/auto-release` → `{ ok: true, enabled }`. */
+export interface AutoReleaseResponse {
+  ok: true;
+  enabled: boolean;
+}
+
+export function putAutoRelease(
+  runId: string,
+  nodeId: string,
+  enabled: boolean,
+): Promise<AutoReleaseResponse> {
+  return sendJson<AutoReleaseResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/auto-release`,
+    'PUT',
+    { enabled },
+  );
+}
+
+/**
+ * `POST /runs/:runId/nodes/:nodeId/items/retry-failed`
+ *
+ * Without `itemKeys` this is the contract's one-click "retry only the failed items"; the
+ * progress matrix's per-row retry passes one key in the same body so a single row can be
+ * retried through the same route.
+ */
+export interface RetryFailedItemsResponse {
+  runId: string;
+  itemKeys: string[];
+}
+
+export function retryFailedItems(
+  runId: string,
+  nodeId: string,
+  itemKeys?: string[],
+): Promise<RetryFailedItemsResponse> {
+  return sendJson<RetryFailedItemsResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/retry-failed`,
+    'POST',
+    itemKeys === undefined ? {} : { itemKeys },
+  );
+}
+
+/** `POST /runs/:runId/freeze-list` body `{ nodeId }` — freeze any upstream list as test data. */
+export interface FreezeListResponse {
+  /** The created immutable list id, passed back as `frozenLists[nodeId]` on later runs. */
+  frozenListId?: string;
+  /** The resolved artifact node whose list was frozen. */
+  nodeId?: string;
+  /** How many items the frozen list holds. */
+  count?: number;
+  frozen?: boolean;
+  frozenCount?: number;
+  itemKeys?: string[];
+}
+
+export function freezeList(runId: string, nodeId: string): Promise<FreezeListResponse> {
+  return sendJson<FreezeListResponse>(`/runs/${encodeURIComponent(runId)}/freeze-list`, 'POST', {
+    nodeId,
+  });
+}
+
+/**
+ * `GET /workflows/:graphId/frozen-lists` — the frozen lists this workflow already has.
+ *
+ * The body shape is left to `parseFrozenLists`, because the route is shared with the control
+ * plane's own implementation and a page load must not break just because the envelope is an
+ * array rather than `{ frozenLists: [...] }`. A failure here is tolerated by the caller: the
+ * badge simply stays off.
+ */
+export function getWorkflowFrozenLists(graphId: string): Promise<unknown> {
+  return sendJson<unknown>(`/workflows/${encodeURIComponent(graphId)}/frozen-lists`, 'GET');
+}
+
+/**
+ * What a sample trial returns.
+ *
+ * The B1 route starts a child run seeded with one item and answers `{ runId }`; the UI
+ * enriches that with the child's item preview when it becomes available. The optional
+ * before/after fields keep the drawer's compare card testable with a direct result too.
+ */
+export interface SampleTrialResponse {
+  runId?: string;
+  itemKey?: string;
+  state?: string;
+  before?: { kind?: string; url?: string; text?: string; error?: string };
+  after?: { kind?: string; url?: string; text?: string; error?: string };
+  preview?: { kind: string; url?: string; text?: string };
+  error?: string;
+}
+
+/** `POST /runs/:runId/nodes/:nodeId/sample-trial` — run one picked sample through the step. */
+export function sampleTrial(
+  runId: string,
+  nodeId: string,
+  body: { itemKey: string; patch?: Partial<StepNode> },
+): Promise<SampleTrialResponse> {
+  return sendJson<SampleTrialResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/sample-trial`,
+    'POST',
+    body,
+  );
 }
 
 /**

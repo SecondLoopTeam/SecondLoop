@@ -14,6 +14,12 @@ const migrationSql = readFileSync(
   new URL('../migrations/0011_skill_evolution.sql', import.meta.url),
   'utf8',
 );
+// Issue #52 stage B widened skill_run_insights with `item_key`, so a schema column can be
+// added by a later migration than 0011; the per-column check below searches both.
+const itemDimensionMigrationSql = readFileSync(
+  new URL('../migrations/0015_item_dimension.sql', import.meta.url),
+  'utf8',
+);
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -43,7 +49,7 @@ describe('skill evolution schema (Issue #42)', () => {
       ]),
     );
     for (const name of names) {
-      expect(migrationSql).toContain(`"${name}"`);
+      expect(`${migrationSql}\n${itemDimensionMigrationSql}`).toContain(`"${name}"`);
     }
     expect(migrationSql).toContain(
       'CREATE UNIQUE INDEX IF NOT EXISTS "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","attempt")',
@@ -57,24 +63,25 @@ describe('skill evolution schema (Issue #42)', () => {
     const names = columnNames(
       skillEvolutionProposals as unknown as Record<string | symbol, unknown>,
     );
-    expect(names).toEqual(
-      expect.arrayContaining([
-        'id',
-        'workspace_id',
-        'graph_id',
-        'node_id',
-        'base_revision',
-        'pre_change_revision',
-        'previous_variant',
-        'proposed_variant',
-        'summary',
-        'status',
-        'created_at',
-      ]),
-    );
-    for (const name of names) {
+    const createdBy0011 = [
+      'id',
+      'workspace_id',
+      'graph_id',
+      'node_id',
+      'base_revision',
+      'pre_change_revision',
+      'previous_variant',
+      'proposed_variant',
+      'summary',
+      'status',
+      'created_at',
+    ];
+    expect(names).toEqual(expect.arrayContaining(createdBy0011));
+    for (const name of createdBy0011) {
       expect(migrationSql).toContain(`"${name}"`);
     }
+    // Issue #52 stage B (0018) adds the evidence fingerprint the absorb queue deduplicates on.
+    expect(names).toContain('insight_fingerprint');
     expect(migrationSql).toContain(
       'CREATE INDEX IF NOT EXISTS "skill_evolution_proposals_node_status_idx" ON "skill_evolution_proposals" USING btree ("graph_id","node_id","status")',
     );

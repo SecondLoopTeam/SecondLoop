@@ -385,12 +385,19 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   /** The run location a live browser session belongs to, for queuing step-control commands. */
   function findSessionLocation(
     sessionId: string,
-  ): { runId: string; nodeId: string; attempt: number } | undefined {
+  ): { runId: string; nodeId: string; itemKey?: string; attempt: number } | undefined {
     try {
       const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
       const session = list.find((entry) => entry.sessionId === sessionId);
       if (session === undefined) return undefined;
-      return { runId: session.runId, nodeId: session.nodeId, attempt: session.attempt };
+      // The item rides along (Issue #52 stage B review P0-4): every stop/abort below releases
+      // this item's container, never a sibling's.
+      return {
+        runId: session.runId,
+        nodeId: session.nodeId,
+        ...(session.itemKey === undefined ? {} : { itemKey: session.itemKey }),
+        attempt: session.attempt,
+      };
     } catch {
       return undefined;
     }
@@ -1067,6 +1074,28 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     }
   });
 
+  // --- Suspended-takeover queue (Issue #52 B-2) ---
+  // Sessions parked in `awaiting_human_login` release their concurrency slot and wait here
+  // for a human in Live View. Completing the existing Live View completion routes
+  // (`/sessions/:id/complete-login` / `/interruption-decision`) resumes that same session in
+  // place without creating a new container.
+  api.get('/sessions/suspended', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessions = (provider.listSuspendedSessions?.() ?? []).filter(
+      (entry) =>
+        entry.workspaceId === identity.workspaceId &&
+        entry.ownerActorId === identity.actorId,
+    );
+    return c.json({
+      sessions,
+      count: sessions.length,
+      maxConcurrency: provider.maxConcurrency,
+    });
+  });
+
   // --- Issue a Live View ticket for an already-open session (path A: online in-place login) ---
   api.post('/sessions/:id/live-view-ticket', async (c) => {
     const guard = await requireIdentity(c);
@@ -1268,27 +1297,66 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       return c.json({ error: 'node is not a step' }, 400);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { attempt?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      attempt?: unknown;
+      itemKey?: unknown;
+    };
     const requestedAttempt = typeof body.attempt === 'number' ? body.attempt : undefined;
+    const requestedItemKey =
+      typeof body.itemKey === 'string' && body.itemKey !== '' ? body.itemKey : undefined;
 
     // The checkpoint must exist, or any authenticated caller could conjure an abort onto an
     // arbitrary step. Same guard the resume route uses.
     const events = await deps.eventBus.replayAfterSeq(runId, 0);
-    const checkpoint = events
-      .filter(
-        (event) =>
-          event.kind === 'checkpoint_waiting' &&
-          event.nodeId === nodeId &&
-          (requestedAttempt === undefined || event.attempt === requestedAttempt) &&
-          isBrowserCheckpointKind(event.payload['checkpointKind']),
-      )
-      .sort((a, b) => b.seq - a.seq)[0];
+    /**
+     * The item a checkpoint belongs to (Issue #52 stage B review P0-4).
+     *
+     * The publish path annotates checkpoints with it, and a live session's own claims are the
+     * authority when the event predates that. `undefined` means a whole-step checkpoint, which
+     * legitimately releases node-wide.
+     */
+    const itemKeyOf = (event: CanvasStreamEvent): string | undefined => {
+      const fromEvent = event.itemKey;
+      if (typeof fromEvent === 'string' && fromEvent !== '') return fromEvent;
+      const fromPayload = event.payload['itemKey'];
+      if (typeof fromPayload === 'string' && fromPayload !== '') return fromPayload;
+      const sessionId = event.payload['browserSessionId'];
+      return typeof sessionId === 'string' ? findSessionLocation(sessionId)?.itemKey : undefined;
+    };
+    const candidates = events.filter(
+      (event) =>
+        event.kind === 'checkpoint_waiting' &&
+        event.nodeId === nodeId &&
+        (requestedAttempt === undefined || event.attempt === requestedAttempt) &&
+        isBrowserCheckpointKind(event.payload['checkpointKind']),
+    );
+    // An element step can have one login wall per item at the same attempt. Picking the newest
+    // would abort whichever item happened to publish last, so an unnamed item is answered with
+    // an explicit refusal instead of a guess when more than one item is waiting.
+    const waitingItemKeys = new Set(
+      candidates.map((event) => itemKeyOf(event)).filter((key): key is string => key !== undefined),
+    );
+    const matching =
+      requestedItemKey === undefined
+        ? candidates
+        : candidates.filter((event) => itemKeyOf(event) === requestedItemKey);
+    if (requestedItemKey === undefined && waitingItemKeys.size > 1) {
+      return c.json(
+        {
+          error: 'multiple items have a pending browser checkpoint; itemKey required',
+          code: 'item_key_required',
+        },
+        409,
+      );
+    }
+    const checkpoint = matching.sort((a, b) => b.seq - a.seq)[0];
     if (checkpoint === undefined) {
       return c.json({ error: 'no pending browser checkpoint for this node' }, 409);
     }
     const checkpointKind = checkpoint.payload['checkpointKind'] as BrowserCheckpointKind;
     const attempt = checkpoint.attempt;
     const suspended = checkpoint.payload['suspended'] === true;
+    const itemKey = requestedItemKey ?? itemKeyOf(checkpoint);
 
     // A terminal event for this attempt means the checkpoint was already resolved (resumed,
     // finished or aborted). A late `abort` must not kill a container that is already running
@@ -1301,9 +1369,19 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         .map((edge) => edge.target),
     );
     const terminalStepKinds = new Set<string>(['node_aborted', 'node_failed', 'node_succeeded']);
+    // An item-scoped abort must only see *its own* item's terminal event (review 复审 #2): a
+    // sibling item finishing published `artifact_ready` with its own `itemKey`, and treating that
+    // as terminal 409'd the abort of a still-waiting item. An event without an `itemKey` is a
+    // whole-step terminal and counts for every item.
+    const sameItem = (event: CanvasStreamEvent): boolean =>
+      itemKey === undefined ||
+      event.itemKey === undefined ||
+      event.itemKey === '' ||
+      event.itemKey === itemKey;
     const terminal = events.find(
       (event) =>
         event.attempt === attempt &&
+        sameItem(event) &&
         ((event.nodeId === nodeId && terminalStepKinds.has(event.kind)) ||
           (producedIds.has(event.nodeId) && event.kind === 'artifact_ready')),
     );
@@ -1315,15 +1393,23 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     // resume route uses: only the first caller to claim `(runId, nodeId, attempt)` proceeds to
     // release sessions and abort jobs; a concurrent resume or a double-click gets 409 instead
     // of having its live container killed out from under it.
+    // The item is part of both the row and its idempotency key (review 复审 #2): without it the
+    // first item's abort wrote `(run, node, '', attempt)` and a sibling item's abort hit that same
+    // primary key, so `onConflictDoNothing` returned nothing and the sibling got a bogus 409.
+    const approvalItemKey = itemKey ?? '';
     const inserted = await deps.db
       .insert(approvals)
       .values({
         runId,
         nodeId,
+        itemKey: approvalItemKey,
         attempt,
         decision: 'reject',
         actorId: identity.actorId,
-        idempotencyKey: `browser-abort-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`,
+        idempotencyKey:
+          itemKey === undefined
+            ? `browser-abort-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`
+            : `browser-abort-${checkpointKind}-${runId}-${nodeId}-${itemKey}-${String(attempt)}`,
       })
       .onConflictDoNothing()
       .returning({ idempotencyKey: approvals.idempotencyKey });
@@ -1345,20 +1431,32 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         runId,
         nodeId,
         attempt,
+        ...(itemKey === undefined ? {} : { itemKey }),
         status: 'aborted',
       })
       .catch(() => undefined);
     await deps.browserGateway
-      ?.releaseJobSession(identity.workspaceId, runId, nodeId, attempt, 'login_aborted_by_operator')
+      ?.releaseJobSession(
+        identity.workspaceId,
+        runId,
+        nodeId,
+        attempt,
+        'login_aborted_by_operator',
+        itemKey,
+      )
       .catch(() => undefined);
     // A still-running sandbox job would otherwise keep burning tokens after the operator
     // gave up; abort it so the callback reports the step stopped rather than a success.
-    const jobId = await deps.repository.getActiveJobId(runId, nodeId).catch(() => null);
+    const jobId = await deps.repository
+      .getActiveJobId(runId, nodeId, itemKey)
+      .catch(() => null);
     if (jobId !== null) {
       await deps.sandbox.abortJob(jobId).catch(() => undefined);
     }
     // The node is being abandoned, so its active-job marker must go with the container.
-    await deps.repository.clearActiveJob?.(runId, nodeId).catch(() => undefined);
+    await deps.repository
+      .clearActiveJob?.(runId, nodeId, itemKey)
+      .catch(() => undefined);
     // The wait is over (the operator gave up), so stop charging the step's paused clock.
     deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
 
@@ -1373,10 +1471,14 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       runId,
       nodeId,
       attempt,
+      ...(itemKey === undefined ? {} : { itemKey }),
       seq,
       ts: Date.now(),
       kind: 'node_aborted',
-      payload: { reason: suspended ? 'login_aborted_by_operator' : 'login_abandoned' },
+      payload: {
+        reason: suspended ? 'login_aborted_by_operator' : 'login_abandoned',
+        ...(itemKey === undefined ? {} : { itemKey }),
+      },
     });
 
     return c.json({ ok: true });
@@ -1529,7 +1631,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
               reason: '用户已停止人工接管',
             });
             const jobId = await deps.repository
-              .getActiveJobId(location.runId, location.nodeId)
+              .getActiveJobId(location.runId, location.nodeId, location.itemKey)
               .catch(() => null);
             if (jobId !== null) await deps.sandbox.abortJob(jobId).catch(() => undefined);
             // Issue #52 P1-6a: capture a `failure` frame while the browser session still
@@ -1540,6 +1642,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
                 runId: location.runId,
                 nodeId: location.nodeId,
                 attempt: location.attempt,
+                ...(location.itemKey === undefined ? {} : { itemKey: location.itemKey }),
                 status: 'aborted',
               })
               .catch(() => undefined);
@@ -1550,6 +1653,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
                 location.nodeId,
                 location.attempt,
                 'operator_takeover_stopped',
+                location.itemKey,
               )
               .catch(() => undefined);
             deps.sandbox.resumeJobClockByRun?.(location.runId, location.nodeId, location.attempt);

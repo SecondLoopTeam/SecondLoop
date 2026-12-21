@@ -35,6 +35,9 @@ export const DDL = [
     "blackboard_snapshot" jsonb NOT NULL,
     "start_node_ids" jsonb,
     "base_run_id" text,
+    "trial_scope" jsonb,
+    "retry_item_keys" jsonb,
+    "frozen_lists" jsonb,
     "status" text NOT NULL,
     "favorite" boolean DEFAULT false NOT NULL,
     "locked_at" timestamp with time zone,
@@ -43,7 +46,7 @@ export const DDL = [
   )`,
   `CREATE TABLE "canvas_events" (
     "run_id" text NOT NULL, "seq" integer NOT NULL, "node_id" text NOT NULL,
-    "attempt" integer NOT NULL, "ts" bigint NOT NULL, "kind" text NOT NULL,
+    "attempt" integer NOT NULL, "item_key" text, "ts" bigint NOT NULL, "kind" text NOT NULL,
     "payload" jsonb NOT NULL, PRIMARY KEY ("run_id", "seq")
   )`,
   `CREATE TABLE "artifacts" (
@@ -51,29 +54,51 @@ export const DDL = [
     "node_id" text NOT NULL, "attempt" integer NOT NULL, "input_hash" text NOT NULL,
     "type" text NOT NULL, "summary" text NOT NULL, "storage_uri" text NOT NULL,
     "size_bytes" bigint NOT NULL, "manifest_uri" text, "preview_meta" jsonb,
-    "origin" text DEFAULT 'run' NOT NULL, "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    "origin" text DEFAULT 'run' NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL, "items" jsonb, "partial" boolean DEFAULT false NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "sandbox_results" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL, "status" text NOT NULL, "artifacts" jsonb DEFAULT '[]' NOT NULL,
     "usage" jsonb, "error" text, "process_summary" jsonb, "logs" text,
     "applied_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "approvals" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "decision" text NOT NULL, "selected_branch_node_id" text, "annotations" text,
     "revision_instruction" text, "actor_id" text NOT NULL, "idempotency_key" text NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT "approvals_pk" PRIMARY KEY ("run_id", "node_id", "attempt")
+    CONSTRAINT "approvals_pk" PRIMARY KEY ("run_id", "node_id", "item_key", "attempt")
   )`,
   `CREATE TABLE "active_jobs" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "job_id" text NOT NULL, "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id", "item_key")
+  )`,
+  `CREATE TABLE "run_items" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text NOT NULL,
+    "lineage_id" text, "attempt" integer DEFAULT 0 NOT NULL, "state" text NOT NULL,
+    "variant_hash" text, "input_hash" text, "error" text,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id", "item_key", "attempt")
+  )`,
+  `CREATE TABLE "frozen_lists" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL,
+    "source_run_id" text NOT NULL, "source_node_id" text NOT NULL,
+    "artifact" jsonb NOT NULL, "item_count" integer DEFAULT 0 NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  `CREATE TABLE "run_node_auto_release" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL,
+    "enabled" boolean DEFAULT false NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
     PRIMARY KEY ("run_id", "node_id")
   )`,
   `CREATE TABLE "skill_run_insights" (
     "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "run_id" text NOT NULL,
-    "node_id" text NOT NULL, "attempt" integer NOT NULL, "skill_id" text NOT NULL,
+    "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL, "skill_id" text NOT NULL,
     "skill_version" text NOT NULL, "variant_id" text, "outcome" text NOT NULL,
     "trigger_reason" text, "summary" jsonb NOT NULL, "signals" jsonb NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
@@ -93,6 +118,27 @@ export const DDL = [
     "last_activity_at" timestamp with time zone DEFAULT now() NOT NULL,
     "expires_at" timestamp with time zone NOT NULL, "closed_at" timestamp with time zone,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  // Issue #52 stage B (WP-B4): the run-scoped evolution side state the cleanup cascade and the
+  // hot-inheritance status route read (variant override, single-writer claim, absorb queue).
+  `CREATE TABLE "run_node_variant_overrides" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL, "proposal_id" text, "variant_hash" text NOT NULL,
+    "variant" jsonb NOT NULL, "applied_revision" integer DEFAULT 0 NOT NULL,
+    "applied_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
+  `CREATE TABLE "skill_evolution_claims" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "holder" text,
+    "acquired_at" timestamp with time zone, "expires_at" timestamp with time zone,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
+  `CREATE TABLE "skill_evolution_absorb_pool" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "status" text DEFAULT 'pending' NOT NULL, "fingerprint" text NOT NULL, "reason" text,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id", "attempt")
   )`,
   `CREATE TABLE "run_retention_settings" (
     "workspace_id" text NOT NULL,

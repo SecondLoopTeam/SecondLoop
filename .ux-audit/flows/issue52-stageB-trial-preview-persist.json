@@ -1,0 +1,141 @@
+{
+  "targetType": "web",
+  "name": "issue52-stageB-trial-preview-persist",
+  "description": "Issue #52 阶段B：试跑预览持久化 + 试跑三档/冻结入口。直开 run-loop-trial 断言产物卡「试跑预览」徽标持久显示（刷新后仍在），试跑三档（试跑1条 / 前N条 / 全量 / 手选）可切换且前N显示数量输入；冻结入口已从顶栏迁到列表产物卡（悬停中间列表卡 art-points 出现「冻结为测试数据」）。纯只读，不触发运行。",
+  "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-trial",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-trial"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2200
+    },
+    {
+      "name": "trial-controls",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-controls=\"true\"]"
+      }
+    },
+    {
+      "name": "trial-preview-badge",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-preview-badge=\"true\"]"
+      }
+    },
+    {
+      "name": "trial-preview-text",
+      "action": "assert",
+      "expect": {
+        "text": "试跑预览"
+      }
+    },
+    {
+      "name": "mode-single",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-mode=\"single\"]"
+      }
+    },
+    {
+      "name": "mode-first-n",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-mode=\"first_n\"]"
+      }
+    },
+    {
+      "name": "mode-all",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-mode=\"all\"]"
+      }
+    },
+    {
+      "name": "mode-selected",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-mode=\"selected\"]"
+      }
+    },
+    {
+      "name": "hover-mid-list",
+      "action": "hover",
+      "target": "[data-node-id=\"art-points\"]"
+    },
+    {
+      "name": "hover-mid-list-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "freeze-on-card",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-freeze-list=\"true\"]"
+      }
+    },
+    {
+      "name": "pick-first-n",
+      "action": "click",
+      "target": "[data-trial-mode=\"first_n\"]"
+    },
+    {
+      "name": "first-n-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "first-n-input",
+      "action": "assert",
+      "expect": {
+        "visible": "[aria-label=\"试跑前 N 条的数量\"]"
+      }
+    },
+    {
+      "name": "pick-all",
+      "action": "click",
+      "target": "[data-trial-mode=\"all\"]"
+    },
+    {
+      "name": "all-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "reload",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=graph-loop-demo&run=run-loop-trial"
+    },
+    {
+      "name": "reload-settle",
+      "action": "wait",
+      "ms": 2000
+    },
+    {
+      "name": "badge-persists-after-reload",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-trial-preview-badge=\"true\"]"
+      }
+    },
+    {
+      "name": "probe-trial-page",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "contrast"
+      ]
+    }
+  ]
+}

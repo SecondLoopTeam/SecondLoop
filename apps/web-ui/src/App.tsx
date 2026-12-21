@@ -74,6 +74,7 @@ import {
   useWorkbench,
   toolActionSummary,
   zoomReadout,
+  deriveConcurrencyLanes,
 } from '@secondloop/ui-canvas';
 import type {
   AgentMode,
@@ -107,9 +108,14 @@ import {
   createWorkflow,
   deleteWorkflow,
   deleteRun,
+  freezeList,
   getArtifactPreview,
+  getNodeEvolutionStatus,
+  getNodeItems,
   getSettings,
   getSkillEvolutionState,
+  getRun,
+  getWorkflowFrozenLists,
   getWorkbench,
   getRunGraph,
   listActiveBuildJobs,
@@ -127,6 +133,7 @@ import {
   renameWorkflow,
   redoWorkbench,
   rejectSkillEvolutionProposal,
+  putAutoRelease,
   rerunNode,
   restoreArtifactVersion,
   restoreSkillEvolutionNode,
@@ -136,8 +143,12 @@ import {
   saveSharedSecret,
   saveSettings,
   saveWorkbench,
+  retryFailedItems,
+  sampleTrial,
   setRunFavorite,
   startRun,
+  submitBatchApproval,
+  submitItemApproval,
   steerNode,
   stopBuildJob,
   submitApproval,
@@ -145,10 +156,35 @@ import {
   testSettings,
   undoWorkbench,
 } from './api.js';
-import type { ActiveBuildJobSummary } from './api.js';
+import type {
+  ActiveBuildJobSummary,
+  ItemApprovalBody,
+  NodeItemsResponse,
+  RetryFailedItemsResponse,
+  RunNodeEvolutionStatusResponse,
+  RunNodeItem,
+  SampleTrialResponse,
+} from './api.js';
 import type { RelayPayload } from './lib/useRelay.js';
 import { groupForArtifact, groupImageCandidates } from './lib/branchGroups.js';
 import { deriveWorkflowName } from './lib/workflowName.js';
+import {
+  DEFAULT_TRIAL_STATE,
+  buildTrialScope,
+  isTrialPreviewRun,
+  trialToFullCacheHint,
+} from './lib/trialScope.js';
+import type { TrialState } from './lib/trialScope.js';
+import { pendingReviewEntry, itemsOf } from './lib/reviewItems.js';
+import { frozenListIdsOf } from './lib/frozenLists.js';
+import {
+  SAMPLE_TRIAL_MAX_POLLS,
+  SAMPLE_TRIAL_POLL_MS,
+  sampleTrialOutcome,
+} from './lib/sampleTrial.js';
+import { TrialRunControls } from './shell/TrialRunControls.js';
+import { BatchReviewConsole } from './shell/BatchReviewConsole.js';
+import type { HotInheritView } from './shell/NodeConcurrencyPanel.js';
 import type { SettingsDraft } from './shell/SettingsDialog.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
@@ -617,6 +653,22 @@ export function App() {
   const viewingSnapshotRef = useRef(false);
   /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
   const [toast, setToast] = useState<string | null>(null);
+  /* ---- Issue #52 stage B: trial sampling, per-item lists, batch review console ---- */
+  const [trialState, setTrialState] = useState<TrialState>(DEFAULT_TRIAL_STATE);
+  /** Runs started with a narrowing trial scope, so their artifacts carry 「试跑预览」. */
+  const [trialRunIds, setTrialRunIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [itemsByNode, setItemsByNode] = useState<Record<string, NodeItemsResponse>>({});
+  const [itemsLoading, setItemsLoading] = useState<Record<string, boolean>>({});
+  const [itemsError, setItemsError] = useState<Record<string, string | null>>({});
+  /** WP-B4 hot-inheritance status per concurrent step; null/absent simply hides the bar. */
+  const [evolutionStatusByNode, setEvolutionStatusByNode] = useState<
+    Record<string, RunNodeEvolutionStatusResponse | null>
+  >({});
+  const [reviewConsoleNodeId, setReviewConsoleNodeId] = useState<string | null>(null);
+  /** Per-card freeze in flight, keyed by artifact node id, so only that card shows 冻结中. */
+  const [freezingNodeId, setFreezingNodeId] = useState<string | null>(null);
+  /** Frozen upstream lists (artifact node id -> frozenListId) reused by later trial runs. */
+  const [frozenLists, setFrozenLists] = useState<Record<string, string>>({});
   /** Whether the bottom run-data panel is expanded. */
   const [dataPanelExpanded, setDataPanelExpanded] = useState(false);
   /**
@@ -1386,6 +1438,212 @@ export function App() {
   /** Per-node run state, shared by the drawer's status pills and the step overview. */
   const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
 
+  /* ---- Issue #52 stage B: per-item concurrency data ---- */
+  const concurrencyGraph = displayGraph ?? graph;
+  const concurrencyLanes = useMemo(
+    () => (concurrencyGraph === null ? [] : deriveConcurrencyLanes(concurrencyGraph)),
+    [concurrencyGraph],
+  );
+  const laneStepIds = useMemo(
+    () => concurrencyLanes.map((lane) => lane.stepId),
+    [concurrencyLanes],
+  );
+  const laneStepKey = laneStepIds.join('|');
+
+  const reloadNodeItems = useCallback(
+    async (nodeId?: string): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      const ids = nodeId === undefined ? laneStepIds : [nodeId];
+      if (ids.length === 0) return;
+      setItemsLoading((current) => {
+        const next = { ...current };
+        for (const id of ids) next[id] = true;
+        return next;
+      });
+      await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const result = await getNodeItems(targetRunId, id);
+            if (selectedRunIdRef.current !== targetRunId) return;
+            setItemsByNode((current) => ({ ...current, [id]: result }));
+            setItemsError((current) => ({ ...current, [id]: null }));
+          } catch (cause) {
+            if (selectedRunIdRef.current !== targetRunId) return;
+            setItemsError((current) => ({
+              ...current,
+              [id]: cause instanceof Error ? cause.message : String(cause),
+            }));
+          } finally {
+            setItemsLoading((current) => ({ ...current, [id]: false }));
+          }
+        }),
+      );
+    },
+    // `laneStepKey` is the stable string form of `laneStepIds`; depending on the string keeps
+    // the callback identity steady across renders that rebuild the same lane list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [laneStepKey],
+  );
+
+  useEffect(() => {
+    setItemsByNode({});
+    setItemsError({});
+    if (selectedRunId === null || laneStepKey === '') return;
+    void reloadNodeItems();
+  }, [selectedRunId, laneStepKey, run?.status, reloadNodeItems]);
+
+  const reloadEvolutionStatus = useCallback(async (): Promise<void> => {
+    const targetRunId = selectedRunIdRef.current;
+    if (targetRunId === null) return;
+    const ids = laneStepIds;
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const status = await getNodeEvolutionStatus(targetRunId, id);
+          if (selectedRunIdRef.current !== targetRunId) return;
+          setEvolutionStatusByNode((current) => ({ ...current, [id]: status }));
+        } catch {
+          // Failure-tolerant: a 404 (no guarantees for this run) or transient error just
+          // hides the hot-inheritance bar; it must never block the drawer.
+          if (selectedRunIdRef.current !== targetRunId) return;
+          setEvolutionStatusByNode((current) => ({ ...current, [id]: null }));
+        }
+      }),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneStepKey]);
+
+  useEffect(() => {
+    setEvolutionStatusByNode({});
+    if (selectedRunId === null || laneStepKey === '') return;
+    void reloadEvolutionStatus();
+    // B4's status line moves while a run is on: queued items absorb a new variant and the
+    // single-writer claim flips, so re-read on the same gentle cadence as the runs poll.
+    const timer = setInterval(() => void reloadEvolutionStatus(), RUNS_POLL_MS);
+    return () => clearInterval(timer);
+  }, [selectedRunId, laneStepKey, run?.status, reloadEvolutionStatus]);
+
+  /** The aggregate 「1 处待拍板（待审 12/20）」 entry, across every concurrent step. */
+  const reviewItems = useMemo(() => {
+    const all = laneStepIds.flatMap((id) => itemsOf(itemsByNode[id]));
+    return all;
+  }, [itemsByNode, laneStepIds]);
+  const pendingReview = useMemo(() => pendingReviewEntry(reviewItems), [reviewItems]);
+  const defaultReviewNodeId = useMemo(() => {
+    const withPending = laneStepIds.find((id) => {
+      const items = itemsOf(itemsByNode[id]);
+      return items.some((item) => {
+        const state = item.state.toLowerCase();
+        return (
+          state === 'pending' ||
+          state === 'reviewing' ||
+          state === 'takeover' ||
+          state === 'pending_takeover' ||
+          state === 'waiting_takeover' ||
+          state === 'needs_takeover' ||
+          state === 'failed'
+        );
+      });
+    });
+    return withPending ?? laneStepIds[0] ?? null;
+  }, [itemsByNode, laneStepIds]);
+
+  /**
+   * Hot-inheritance status per concurrent step, from B4's `evolution-status` endpoint.
+   *
+   * `applied.variantHash` is an opaque hash, while the drawer prints a short version label;
+   * a hash already shaped like `v2` is used verbatim, otherwise the applied revision gives
+   * the operator a stable `vN`. Absent/zero status hides the bar.
+   */
+  const hotInheritByNode = useMemo<Record<string, HotInheritView>>(() => {
+    const out: Record<string, HotInheritView> = {};
+    for (const stepId of laneStepIds) {
+      const status = evolutionStatusByNode[stepId];
+      if (status === null || status === undefined) continue;
+      if (status.applied === null && status.pendingAbsorbCount === 0 && !status.running) continue;
+      const items = itemsOf(itemsByNode[stepId]);
+      const hash = status.applied?.variantHash;
+      const version =
+        hash === undefined
+          ? undefined
+          : /^v\d+$/u.test(hash)
+            ? hash
+            : (status.applied?.appliedRevision ?? 0) > 0
+              ? `v${String(status.applied?.appliedRevision)}`
+              : `v${hash.slice(0, 4)}`;
+      out[stepId] = {
+        ...(version === undefined ? {} : { appliedVersion: version }),
+        pendingCount: status.pendingAbsorbCount,
+        running: status.running,
+        runningOldCount: items.filter((item) => item.state.toLowerCase() === 'running').length,
+        queuedCount: items.filter(
+          (item) => item.state.toLowerCase() === 'pending' || item.state.toLowerCase() === 'queued',
+        ).length,
+      };
+    }
+    return out;
+  }, [evolutionStatusByNode, itemsByNode, laneStepIds]);
+
+  /**
+   * The list artifacts a freeze action can target, with their labels.
+   *
+   * Any list artifact qualifies — an intermediate list is exactly what a downstream trial
+   * wants to pin — and the action now sits on each card rather than behind a top-bar
+   * selector, so there is no "active" target to keep in state.
+   */
+  const freezeCandidates = useMemo(() => {
+    if (concurrencyGraph === null) return [];
+    return concurrencyGraph.nodes
+      .filter((node) => node.nodeType === 'artifact' && node.dataType.cardinality === 'list')
+      .map((node) => ({ id: node.id, label: node.label }));
+  }, [concurrencyGraph]);
+
+  /**
+   * Re-echo the workflow's existing frozen lists on load (Issue #52 stage B).
+   *
+   * Freezing copies a list into an immutable row, so a reload used to lose the fact that a
+   * usable test list already existed. The read is best-effort: a control plane that has not
+   * shipped the route yet simply yields no badges, and the in-session map is untouched.
+   */
+  const frozenListsGraphId = concurrencyGraph?.graphId ?? null;
+  useEffect(() => {
+    if (frozenListsGraphId === null) return;
+    let cancelled = false;
+    void getWorkflowFrozenLists(frozenListsGraphId)
+      .then((body) => {
+        if (!cancelled) setFrozenLists(frozenListIdsOf(body));
+      })
+      .catch(() => {
+        // Tolerated: no endpoint yet, or a transient read failure. Nothing to surface.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [frozenListsGraphId]);
+
+  const trialRun = isTrialPreviewRun({
+    selectedRunId,
+    sessionTrialRunIds: trialRunIds,
+    runTrialScope: run?.trialScope,
+  });
+  const trialItemCandidates = useMemo(
+    () =>
+      reviewItems.map((item, index) => ({
+        key: item.itemKey,
+        label: item.title ?? `#${String(item.elementId ?? index + 1)}`,
+      })),
+    [reviewItems],
+  );
+  const canvasNodeItems = useMemo(() => {
+    const out: Record<string, readonly { state: string; lineageId?: string }[]> = {};
+    for (const [nodeId, response] of Object.entries(itemsByNode)) {
+      out[nodeId] = response.items;
+    }
+    return out;
+  }, [itemsByNode]);
+
   /*
    * Reconcile the selected run's persisted bookmark/lock from its `RunView` (Issue #52).
    *
@@ -1860,6 +2118,181 @@ export function App() {
     [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
   );
 
+  /* ---- Issue #52 stage B: per-item approval / trial / freeze handlers ---- */
+
+  const handleItemApproval = useCallback(
+    async (nodeId: string, itemKey: string, body: ItemApprovalBody): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      await submitItemApproval(targetRunId, nodeId, itemKey, body);
+      await reloadNodeItems(nodeId);
+    },
+    [reloadNodeItems],
+  );
+
+  const handleBatchApproval = useCallback(
+    async (
+      nodeId: string,
+      body: { action: 'adopt' | 'exclude'; itemKeys?: string[] },
+    ): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      await submitBatchApproval(targetRunId, nodeId, body);
+      await reloadNodeItems(nodeId);
+    },
+    [reloadNodeItems],
+  );
+
+  const handleSetAutoRelease = useCallback(
+    async (nodeId: string, enabled: boolean): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      await putAutoRelease(targetRunId, nodeId, enabled);
+      await reloadNodeItems(nodeId);
+    },
+    [reloadNodeItems],
+  );
+
+  const handleRetryFailedItems = useCallback(
+    async (
+      nodeId: string,
+      itemKeys?: string[],
+    ): Promise<RetryFailedItemsResponse | null> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return null;
+      const result = await retryFailedItems(targetRunId, nodeId, itemKeys);
+      // B3 starts a fresh child run for the retried items; follow it so the operator sees
+      // the retry progress. Its item effect re-reads the child's list on the new run id.
+      if (result.runId !== '') setSelectedRunId(result.runId);
+      else await reloadNodeItems(nodeId);
+      return result;
+    },
+    [reloadNodeItems],
+  );
+
+  const handleSampleTrial = useCallback(
+    async (
+      nodeId: string,
+      body: { itemKey?: string; elementId?: string },
+    ): Promise<SampleTrialResponse | null> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null || body.itemKey === undefined) return null;
+      const itemKey = body.itemKey;
+      // The route starts a child run for one item and answers `{ runId }`. From here the child
+      // run is followed to its real terminal status — the drawer stays on 试跑中… while it
+      // runs, and shows the step's own error or the produced preview when it settles. There is
+      // no "it was created, therefore it worked" shortcut and no fixed timeout that could
+      // turn a still-running trial into a success.
+      const started = await sampleTrial(targetRunId, nodeId, { itemKey });
+      if (started.after !== undefined || started.preview !== undefined) return started;
+      if (started.runId === undefined) return started;
+      const childRunId = started.runId;
+      let lastPollError: unknown = null;
+      for (let attempt = 0; attempt < SAMPLE_TRIAL_MAX_POLLS; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SAMPLE_TRIAL_POLL_MS));
+        let view: RunView;
+        try {
+          view = await getRun(childRunId);
+        } catch (cause) {
+          lastPollError = cause;
+          continue;
+        }
+        if (!isTerminalRunStatus(view.status)) continue;
+        let items: readonly RunNodeItem[] = [];
+        try {
+          items = (await getNodeItems(childRunId, nodeId)).items;
+        } catch {
+          // A terminal run whose item read failed still tells us the status; the outcome below
+          // reports the missing item honestly instead of claiming a preview.
+        }
+        const nodeError = view.nodes.find((node) => node.nodeId === nodeId)?.error;
+        return sampleTrialOutcome(childRunId, itemKey, {
+          status: view.status,
+          items,
+          ...(nodeError === undefined ? {} : { nodeError }),
+        });
+      }
+      if (lastPollError !== null) {
+        throw lastPollError instanceof Error
+          ? lastPollError
+          : new Error(String(lastPollError));
+      }
+      // The loop ran out while the child was still working: report that, never success.
+      return { runId: childRunId, itemKey, state: 'running' };
+    },
+    [],
+  );
+
+  /**
+   * Flip an element edge between 「独立新列表」 and 「与上游逐条对应（沿用原 ID）」.
+   *
+   * The mutation contract has no `updateEdge` kind, so the intent is expressed by replacing
+   * the edge through `disconnect` + `connect` with the same endpoints/slot and the new
+   * `lineageInherit` bit. That keeps the write on the ordinary undoable mutation path.
+   */
+  const handleSetLineage = useCallback(
+    async (nodeId: string, edgeId: string, lineageInherit: boolean): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
+      const current = workbenchRef.current.graph ?? graph;
+      if (current === null) return;
+      const edge = current.edges.find((candidate) => candidate.id === edgeId);
+      if (edge === undefined) return;
+      await applyMutationsDirect(
+        [
+          { kind: 'disconnect', edgeId: edge.id },
+          {
+            kind: 'connect',
+            edge: {
+              source: edge.source,
+              target: edge.target,
+              slot: edge.slot,
+              kind: edge.kind,
+              fanout: edge.fanout ?? 'element',
+              lineageInherit,
+              ...(edge.condition === undefined ? {} : { condition: edge.condition }),
+              ...(edge.maxIterations === undefined ? {} : { maxIterations: edge.maxIterations }),
+            },
+          },
+        ],
+        lineageInherit ? '改为同源续跑（沿用原 ID）' : '改为独立新列表',
+      );
+      void nodeId;
+    },
+    [applyMutationsDirect, graph],
+  );
+
+  const handleFreezeList = useCallback(
+    async (nodeId: string): Promise<void> => {
+      const targetRunId = selectedRunIdRef.current;
+      if (targetRunId === null) return;
+      setFreezingNodeId(nodeId);
+      try {
+        const result = await freezeList(targetRunId, nodeId);
+        const count = result.count ?? result.frozenCount ?? result.itemKeys?.length;
+        const frozenNodeId = result.nodeId ?? nodeId;
+        if (result.frozenListId !== undefined) {
+          setFrozenLists((current) => ({ ...current, [frozenNodeId]: result.frozenListId as string }));
+        }
+        const label =
+          freezeCandidates.find((item) => item.id === frozenNodeId)?.label ?? '当前列表';
+        setToast(
+          count === undefined
+            ? `已冻结「${label}」为测试数据`
+            : `已冻结「${label}」${String(count)} 条为测试数据`,
+        );
+      } catch (cause) {
+        reportError(cause);
+      } finally {
+        setFreezingNodeId(null);
+      }
+    },
+    [freezeCandidates, reportError],
+  );
+
+  const handleTrialToFull = useCallback(() => {
+    setToast(trialToFullCacheHint());
+  }, []);
+
   /**
    * Adopt the graph a skill-evolution accept/restore response returned.
    *
@@ -2185,14 +2618,26 @@ export function App() {
           return;
         }
 
+        const trialScope = buildTrialScope(trialState);
+        if (trialState.mode === 'selected' && trialState.itemKeys.length === 0) {
+          setToast('请先手选要试跑的条目');
+          return;
+        }
         lastStartAtRef.current = Date.now();
         setStarting(true);
         setShellError(null);
         try {
           const started = await startRun({
             ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
+            ...(trialScope === undefined ? {} : { trialScope }),
+            ...(trialScope === undefined || Object.keys(frozenLists).length === 0
+              ? {}
+              : { frozenLists }),
             ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
           });
+          if (trialScope !== undefined) {
+            setTrialRunIds((current) => new Set(current).add(started.runId));
+          }
           setPreflight(null);
           setAccountPreflight(null);
           setSelectedRunId(started.runId);
@@ -2207,7 +2652,7 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [blackboard, browserProfiles, graph, refreshSkills, reportError, settings, skills],
+    [blackboard, browserProfiles, frozenLists, graph, refreshSkills, reportError, settings, skills, trialState],
   );
 
   /** Close the 3A environment dialog without starting. */
@@ -2254,12 +2699,20 @@ export function App() {
         lastStartAtRef.current = Date.now();
         setStarting(true);
         setShellError(null);
+        const trialScope = buildTrialScope(trialState);
         try {
           const started = await startRun({
             acknowledgeWarnings: true,
+            ...(trialScope === undefined ? {} : { trialScope }),
+            ...(trialScope === undefined || Object.keys(frozenLists).length === 0
+              ? {}
+              : { frozenLists }),
             ...(Object.keys(overrides).length === 0 ? {} : { accountSelections: overrides }),
             ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
           });
+          if (trialScope !== undefined) {
+            setTrialRunIds((current) => new Set(current).add(started.runId));
+          }
           setPreflight(null);
           setSelectedRunId(started.runId);
           const graphId = activeGraphIdRef.current;
@@ -2275,7 +2728,7 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [reportError],
+    [frozenLists, reportError, trialState],
   );
 
   /**
@@ -2606,12 +3059,23 @@ export function App() {
   );
 
   const handleConnectEdge = useCallback(
-    (source: string, target: string, slot: string) => {
+    (source: string, target: string, slot: string, fanout: 'element' | 'whole') => {
       // The canvas already refused an incompatible drop, so this is the accepted path: it
       // lands straight through the server, which is the only authority on the edge id and on
       // whether the slot is still free. No preview sheet — a drawn connection is a
       // structural gesture, not an AI proposal.
-      void applyMutationsDirect([{ kind: 'connect', edge: { source, target, slot } }], '连接节点');
+      //
+      // A per-item drop (list -> single) carries its `element` intent, or the server would
+      // store a `whole` edge that then fails the strict cardinality check on the next render.
+      void applyMutationsDirect(
+        [
+          {
+            kind: 'connect',
+            edge: { source, target, slot, ...(fanout === 'element' ? { fanout: 'element' as const } : {}) },
+          },
+        ],
+        '连接节点',
+      );
     },
     [applyMutationsDirect],
   );
@@ -2643,7 +3107,15 @@ export function App() {
           : `artifact-${crypto.randomUUID()}`;
       let mutations: GraphMutation[];
       if (choice.kind === 'skill') {
-        mutations = buildStepFromSkill(choice.skill, { stepId: newId, artifactNodeId: sourceNodeId });
+        // The upstream artifact decides whether the new step's first input is a whole-list
+        // wire or a per-item (element) one, so its declared type has to reach the builder.
+        const source = current.nodes.find((node) => node.id === sourceNodeId);
+        if (source === undefined || source.nodeType !== 'artifact') return;
+        mutations = buildStepFromSkill(choice.skill, {
+          stepId: newId,
+          artifactNodeId: sourceNodeId,
+          artifactType: source.dataType,
+        });
       } else {
         const source = current.nodes.find((node) => node.id === sourceNodeId);
         if (source === undefined || source.nodeType !== 'step') return;
@@ -3767,11 +4239,20 @@ export function App() {
 
   const openReview = useCallback(
     (nodeId: string) => {
+      // A per-item concurrency output opens the batch review console for its consumer step,
+      // not the single-artifact modal: the operator's job there is to work through the list.
+      const lane = concurrencyLanes.find((candidate) =>
+        candidate.outputArtifactIds.includes(nodeId),
+      );
+      if (lane !== undefined) {
+        setReviewConsoleNodeId(lane.stepId);
+        return;
+      }
       setReviewInitialTab(undefined);
       setReviewNodeId(nodeId);
       handleLoadPreview(nodeId);
     },
-    [handleLoadPreview],
+    [concurrencyLanes, handleLoadPreview],
   );
 
   /** 复制产物的可读内容（文本或 JSON 序列化）到剪贴板。 */
@@ -5039,6 +5520,20 @@ export function App() {
         canRun={graph !== null && buildJob === null}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
+        trialSlot={
+          <TrialRunControls
+            state={trialState}
+            onChange={setTrialState}
+            onSwitchToFull={handleTrialToFull}
+            itemCandidates={trialItemCandidates}
+          />
+        }
+        pendingReview={pendingReview}
+        onOpenPendingReview={
+          defaultReviewNodeId === null
+            ? undefined
+            : () => setReviewConsoleNodeId(defaultReviewNodeId)
+        }
         buildSlot={
           <div className="flex min-w-0 items-center gap-1.5">
             {buildJob !== null && buildProgress.status !== 'settled' ? (
@@ -5090,7 +5585,7 @@ export function App() {
 
       <DraftIsolationBanner
         frozenRevision={run?.graphVersion ?? 0}
-        drifted={run !== null && run.graphVersion < preview.revision}
+        drifted={!viewingSnapshot && run !== null && run.graphVersion < preview.revision}
       />
 
       <div className="relative flex min-h-0 flex-1">
@@ -5192,13 +5687,13 @@ export function App() {
               className="absolute left-1/2 top-3 z-40 flex max-w-[92%] -translate-x-1/2 items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/80 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
             >
               <Icon name="history" size={15} className="shrink-0" />
-              <span className="min-w-0 truncate">正在查看历史运行快照 · 切回编辑草稿</span>
+              <span className="min-w-0 truncate">正在查看历史运行快照</span>
               <button
                 type="button"
                 className="shrink-0 underline"
                 onClick={() => setSnapshotDismissed(true)}
               >
-                切回草稿
+                切回编辑草稿
               </button>
             </div>
           ) : null}
@@ -5299,6 +5794,13 @@ export function App() {
                 positions={workbench.positions}
                 run={run}
                 readOnly={viewingSnapshot}
+                trialRun={trialRun}
+                nodeItems={canvasNodeItems}
+                onOpenConcurrency={(nodeId) => setReviewConsoleNodeId(nodeId)}
+                onFreezeList={(nodeId) => {
+                  void handleFreezeList(nodeId);
+                }}
+                frozenListIds={frozenLists}
                 events={displayEvents}
                 previews={previews}
                 previewErrors={previewErrors}
@@ -5540,6 +6042,17 @@ export function App() {
             initialTab={drawerTab ?? undefined}
             initialTabNonce={drawerTabNonce}
             readOnly={viewingSnapshot}
+            onExitSnapshot={() => setSnapshotDismissed(true)}
+            itemsByNode={itemsByNode}
+            itemsLoading={itemsLoading}
+            itemsError={itemsError}
+            hotInheritByNode={hotInheritByNode}
+            onItemApproval={handleItemApproval}
+            onSampleTrial={handleSampleTrial}
+            onSetLineage={handleSetLineage}
+            onRetryFailedItems={handleRetryFailedItems}
+            onOpenBatchReview={(nodeId) => setReviewConsoleNodeId(nodeId)}
+            onReloadItems={(nodeId) => void reloadNodeItems(nodeId)}
             busy={agentPending}
             hasAiOriginal={selectedHasAiOriginal}
             evolutionState={evolutionNodes[selectedNode.id]}
@@ -5629,6 +6142,43 @@ export function App() {
             : { focusProfileKey: settingsFocusProfileKey })}
         />
       ) : null}
+
+      {reviewConsoleNodeId === null
+        ? null
+        : (() => {
+            const consoleNode = (displayGraph ?? graph)?.nodes.find(
+              (candidate) => candidate.id === reviewConsoleNodeId,
+            );
+            return (
+              <BatchReviewConsole
+                nodeId={reviewConsoleNodeId}
+                nodeLabel={consoleNode?.label ?? '并发步骤'}
+                runId={selectedRunId}
+                response={itemsByNode[reviewConsoleNodeId]}
+                loading={itemsLoading[reviewConsoleNodeId] === true}
+                error={itemsError[reviewConsoleNodeId] ?? null}
+                runStatus={run?.status ?? null}
+                onClose={() => setReviewConsoleNodeId(null)}
+                onReload={() => void reloadNodeItems(reviewConsoleNodeId)}
+                onItemApproval={(itemKey, body) =>
+                  handleItemApproval(reviewConsoleNodeId, itemKey, body)
+                }
+                onBatchApproval={(body) => handleBatchApproval(reviewConsoleNodeId, body)}
+                onSetAutoRelease={(enabled) =>
+                  handleSetAutoRelease(reviewConsoleNodeId, enabled)
+                }
+                onRetryFailed={(itemKeys) =>
+                  handleRetryFailedItems(reviewConsoleNodeId, itemKeys)
+                }
+                onOpenAgent={() => {
+                  setSelectedNodeId(reviewConsoleNodeId);
+                  setDrawerTab('history');
+                  setDrawerTabNonce((value) => value + 1);
+                  setReviewConsoleNodeId(null);
+                }}
+              />
+            );
+          })()}
 
       {loginDrawer === null ? null : (
         <BrowserLoginDrawer

@@ -8,9 +8,11 @@ import type {
   MediaKind,
   PortSpec,
   RerunScope,
+  RunItemState,
   SourceAttachment,
   SourceInput,
   StepNode,
+  TrialScope,
   UsageReport,
 } from '../contracts/graph.js';
 import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contracts/browser.js';
@@ -160,6 +162,13 @@ export interface RunView {
    * `DELETE /runs/:runId` (409 `run_locked`) until it is cleared.
    */
   lockedAt?: string | null;
+  /**
+   * The trial-run scope frozen on `runs.trial_scope` when this run was started (Issue #52
+   * stage B), or absent for a formal full run. Returned on read so the 「试跑预览」 badge
+   * survives a refresh and shows on a historical run, not only on the in-session POST
+   * response. Same shape as the stored scope: `{ mode, n?, itemKeys? }`.
+   */
+  trialScope?: TrialScope;
 }
 
 export interface RunSummary {
@@ -353,11 +362,126 @@ export interface StartRunRequest {
    * with a readable 400 rather than failing later inside the browser step.
    */
   accountSelections?: Record<string, string>;
+  /**
+   * Trial-run scope (Issue #52 stage B). Frozen onto `runs.trial_scope` and applied when an
+   * element edge fans a list out; absent means a formal full run.
+   */
+  trialScope?: TrialScope;
+  /**
+   * Frozen intermediate lists to reuse (Issue #52 stage B), keyed by artifact node id ->
+   * frozen list id. Downstream trial runs skip the frozen producer and consume these bytes.
+   */
+  frozenLists?: Record<string, string>;
 }
 
 export interface StartRunResponse {
   runId: string;
   status: RunView['status'];
+}
+
+/** Freeze one node's produced list as immutable test data (Issue #52 stage B). */
+export interface FreezeListRequest {
+  /** Step or produced artifact node id; resolved to the artifact node it produces. */
+  nodeId: string;
+}
+
+export interface FreezeListResponse {
+  frozenListId: string;
+  /** The resolved artifact node whose list was frozen. */
+  nodeId: string;
+  count: number;
+}
+
+/** Single-step sample trial for one item (Issue #52 stage B). */
+export interface SampleTrialRequest {
+  itemKey: string;
+  /** Optional partial StepNode patch applied only to this trial's frozen snapshot. */
+  patch?: Partial<StepNode>;
+}
+
+export interface SampleTrialResponse {
+  runId: string;
+}
+
+/** One row of the per-node item progress matrix (Issue #52 stage B). */
+export interface RunNodeItemView {
+  itemKey: string;
+  elementId?: string;
+  title?: string;
+  state: RunItemState;
+  attempt: number;
+  /**
+   * The run's lineage grouping for this item (`run_items.lineage_id`), e.g. `lineage:videos`.
+   *
+   * Per-item concurrency lanes that resume the same source share it even when their
+   * immediate source lists differ, so the canvas can light one lineage family on hover.
+   */
+  lineageId?: string;
+  durationMs?: number;
+  tokens?: number;
+  variantHash?: string;
+  error?: string;
+  preview?: { kind: MediaKind; url?: string; text?: string };
+}
+
+export interface NodeItemsResponse {
+  nodeId: string;
+  /** True when the node's items release without a per-item human checkpoint. */
+  autoRelease: boolean;
+  items: RunNodeItemView[];
+}
+
+/**
+ * Hot-inheritance status of one node in a live run (Issue #52 stage B, WP-B4).
+ *
+ * `applied` is the newest variant this run's queued items will inherit — the run's frozen
+ * `graphSnapshot` is never rewritten, so a node that has not evolved during this run reports
+ * `null` and keeps running its snapshot variant. `pendingAbsorbCount` is how many evolution
+ * requests are parked in the absorb queue for this node, and `running` says whether one holds
+ * the single-writer claim right now.
+ */
+export interface RunNodeEvolutionStatusResponse {
+  runId: string;
+  nodeId: string;
+  applied: {
+    proposalId: string | null;
+    variantHash: string;
+    appliedRevision: number;
+    appliedAt: string;
+  } | null;
+  pendingAbsorbCount: number;
+  running: boolean;
+}
+
+/** One per-item review action (Issue #52 stage B, WP-B3). */
+export type ItemApprovalAction = 'adopt' | 'adjust' | 'reject' | 'exclude';
+
+export interface ItemApprovalRequest {
+  action: ItemApprovalAction;
+  /** `reject`: the correction instruction folded into that item's retry. */
+  instruction?: string;
+  /** `adjust`: the operator's edited content written as a manual version before releasing. */
+  editedContent?: string;
+}
+
+export interface BatchItemApprovalRequest {
+  action: 'adopt' | 'exclude';
+  /** Absent means every item currently awaiting approval on the node. */
+  itemKeys?: string[];
+}
+
+export interface AutoReleaseRequest {
+  enabled: boolean;
+}
+
+export interface RetryFailedItemsRequest {
+  /** Absent means every failed item of the node. */
+  itemKeys?: string[];
+}
+
+export interface RetryFailedItemsResponse {
+  runId: string;
+  itemKeys: string[];
 }
 
 /** The new run a single-node rerun started. */
@@ -618,6 +742,23 @@ export interface ListWorkflowTemplatesResponse {
   templates: WorkflowTemplate[];
 }
 
+/** One frozen intermediate list that belongs to a workflow (Issue #52 stage B R1). */
+export interface FrozenListSummary {
+  id: string;
+  /** Alias of `id`, kept for callers that read the freeze response's field name. */
+  frozenListId: string;
+  graphId: string;
+  /** The artifact node whose produced list was frozen. */
+  nodeId: string;
+  count: number;
+  sourceRunId: string;
+  createdAt: string;
+}
+
+export interface ListFrozenListsResponse {
+  lists: FrozenListSummary[];
+}
+
 export interface CreateWorkflowRequest {
   name: string;
   /**
@@ -671,6 +812,8 @@ export interface PendingApproval {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for a whole-step checkpoint. */
+  itemKey?: string;
   /** The artifact node whose card the operator should be looking at. */
   artifactNodeId: string;
   /**

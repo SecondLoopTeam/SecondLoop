@@ -48,6 +48,14 @@ export interface DataTypeSpec {
     aspectRatio?: string;
     mimeTypes?: string[];
   };
+  /**
+   * The declared type of one element when `cardinality` is `list` (Issue #52 stage B).
+   *
+   * When an `element`-fanout edge feeds this list into a per-item consumer, type checks run
+   * against this element type (falling back to this spec's own media/fields when it is
+   * absent). It is deliberately optional so a pre-stage-B list still reads back unchanged.
+   */
+  elementType?: DataTypeSpec;
 }
 
 /**
@@ -66,6 +74,15 @@ export interface PortSpec {
 
 /** Execution tier is decided by the step's source and is read-only on the canvas. */
 export type ExecutionTier = 'fast' | 'agentic';
+
+/**
+ * How a step reacts when some of its per-element work fails (Issue #52 stage B).
+ *
+ * `skip_failed` drops the failed elements; `keep_null` keeps their slots with a null result;
+ * `pause_for_retry` parks the step so an operator can retry. A whole step (no per-element
+ * fan-in) never needs it, so it lives as an optional field on {@link StepNode}.
+ */
+export type PartialFailurePolicy = 'skip_failed' | 'keep_null' | 'pause_for_retry';
 
 export type EdgeKind = 'data' | 'branch' | 'loop' | 'prune';
 
@@ -177,6 +194,22 @@ export interface SkillVariantOverride {
 }
 
 /**
+ * One node's runtime effective variant, read at the moment a task actually starts.
+ *
+ * Issue #52 stage B (strategy B, hot inheritance): a running run never rewrites its frozen
+ * `graphSnapshot`, so "the newest applied variant" for one `(runId, nodeId)` lives in a
+ * per-run override record. The scheduler reads it exactly when an item leaves the queue and
+ * folds `variantHash` into that item's `inputHash`; an item that has already started keeps
+ * the snapshot variant it locked. `variantHash` is the same hash a run item records in
+ * `run_items.variant_hash` (see `skillVariantHash`), so cache isolation and traceability read
+ * the same number.
+ */
+export interface RuntimeVariantOverride {
+  variantHash: string;
+  variant: SkillVariantOverride;
+}
+
+/**
  * A step: the only executable node kind.
  *
  * `kind: 'skill'` binds a public skill or a draft-private variant of one.
@@ -208,6 +241,8 @@ export interface StepNode {
   outputs: PortSpec[];
   /** Overrides of the skill's declared config defaults. */
   config: Record<string, unknown>;
+  /** How this step reacts when some of its per-element inputs fail (Issue #52 stage B). */
+  partialFailurePolicy?: PartialFailurePolicy;
   /** Optional; legacy graphs may omit it and the runtime falls back to defaults. */
   budget?: NodeBudget;
 }
@@ -233,6 +268,26 @@ export interface BipartiteEdge {
    * condition stops holding (Issue #30 removed the hard ceiling and default injection).
    */
   maxIterations?: number;
+  /**
+   * How a list edge fans out into its consumer (Issue #52 stage B).
+   *
+   * - `whole` (the default when omitted): the entire list is one value. This is the old-graph
+   *   semantics, so leaving it absent never changes a pre-stage-B graph.
+   * - `element`: each element of the source list is processed individually; type checks then
+   *   run against the *element* type (`DataTypeSpec.elementType`, else the source's own
+   *   media/requiredFields) rather than the list as a whole.
+   */
+  fanout?: 'element' | 'whole';
+  /**
+   * Intent bit for same-source derived output ids (Issue #52 stage B).
+   *
+   * When true, the artifacts produced from an `element` edge keep the source item's identity
+   * — every output `items[].elementId` must be one of the source items' ids, which is what
+   * makes reordering and filtered subsets checkable and lets a hallucinated id fail closed.
+   * Only meaningful together with `fanout: 'element'`. It carries no concrete lineage id; the
+   * runtime derives `lineageId`/`itemKey` and never puts them on the canvas.
+   */
+  lineageInherit?: boolean;
 }
 
 /**
@@ -302,7 +357,7 @@ export type CanvasStreamEventKind =
   | 'node_aborted'
   | 'node_skipped';
 
-export type ApprovalDecision = 'approve' | 'reject' | 'branch_select';
+export type ApprovalDecision = 'approve' | 'reject' | 'branch_select' | 'exclude';
 
 /**
  * How much of the graph a re-run covers.
@@ -446,13 +501,50 @@ export interface ArtifactEnvelope {
   sizeBytes: number;
   manifestUri?: string;
   previewMeta?: Record<string, unknown>;
+  /**
+   * Structured per-element rows when the artifact is a list (Issue #52 stage B). Each row's
+   * `elementId` is the stable id of the source entry it derives from, so a downstream list
+   * can be validated against its source (no hallucinated or dropped items). Never on canvas.
+   */
+  items?: ArtifactItem[];
   /** `manual` marks an artifact a human edited or adopted instead of a step output;
    * `human_relay` marks an artifact a human supplied in place of a failed step's output. */
   origin?: 'run' | 'manual' | 'human_relay';
+  /**
+   * Per-item identity of an element-fanout artifact (Issue #52 stage B). `''`/absent is the
+   * whole-step (or aggregated list) case. Runtime-derived; never on the canvas.
+   */
+  itemKey?: string;
+  /**
+   * True when the artifact covers only part of its source list (a trial scope or a partial
+   * failure policy dropped some items). Marked so it is never mistaken for a complete result.
+   */
+  partial?: boolean;
+}
+
+/**
+ * One structured element of a list artifact (Issue #52 stage B).
+ *
+ * `elementId` names the stable source entry this element derives from. The other fields are
+ * optional display/payload pointers so a list artifact can be rendered and read element by
+ * element without loading the whole blob. It never appears on the canvas.
+ */
+export interface ArtifactItem {
+  elementId: string;
+  title?: string;
+  thumbnail?: string;
+  payloadRef?: string;
+  inline?: unknown;
 }
 
 export interface ApprovalPayload {
   decision: ApprovalDecision;
+  /**
+   * Runtime-only resolution: the checkpoint was abandoned because the run/attempt was aborted
+   * (Issue #52 stage B review P0-5). Never persisted — it exists so an aborted wait can be
+   * told apart from `null` ("no human is attached"), which the interpreter treats as approved.
+   */
+  aborted?: true;
   /** Required when decision === 'branch_select'. */
   selectedBranchNodeId?: string;
   annotations?: string;
@@ -474,12 +566,54 @@ export interface CanvasStreamEvent {
   runId: string;
   nodeId: string;
   attempt: number;
+  /**
+   * Per-item annotation for element-fanout work (Issue #52 stage B). Absent on whole-step
+   * events; carried so the progress matrix and review console can match one item's stream.
+   */
+  itemKey?: string;
   /** Monotonic per Run; lets a reconnecting client replay with afterSeq. */
   seq: number;
   ts: number;
   kind: CanvasStreamEventKind;
   payload: Record<string, unknown>;
 }
+
+/**
+ * Trial-run scope (Issue #52 stage B). Frozen onto `runs.trial_scope` at trigger time and
+ * applied when a list fans out into per-element work, so a trial only pays for a slice.
+ */
+export type TrialScopeMode =
+  | 'firstN'
+  | 'sample'
+  | 'specific'
+  // Compatibility aliases the stage-B UI may send; normalised by the server before freezing.
+  | 'single'
+  | 'first_n'
+  | 'selected'
+  | 'all';
+
+export interface TrialScope {
+  mode: TrialScopeMode;
+  /** `firstN` / `sample`: how many items to take. */
+  n?: number;
+  /** `specific`: the exact source item keys to run. */
+  itemKeys?: string[];
+}
+
+/**
+ * Per-item lifecycle state (Issue #52 stage B), matching the closed set persisted in
+ * `run_items.state`. `awaiting_approval`/`approved`/`rejected` are the human-checkpoint states.
+ */
+export type RunItemState =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'excluded'
+  | 'aborted';
 
 /**
  * Payload of a `browser_pointer` canvas event (Issue #26).
@@ -534,6 +668,12 @@ export interface OutputManifest {
   schemaVersion: 1;
   summary: string;
   artifacts: OutputManifestArtifact[];
+  /**
+   * Structured per-element rows when this output is a list (Issue #52 stage B). Same shape as
+   * {@link ArtifactEnvelope.items}: `elementId` ties each produced element back to its source
+   * entry so a downstream same-source list can be validated.
+   */
+  items?: ArtifactItem[];
   metrics: UsageReport & {
     stepsUsed: number;
     durationMs: number;
