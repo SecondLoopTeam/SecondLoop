@@ -5,6 +5,7 @@ import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
 import { ArtifactDiffView } from '@secondloop/ui-canvas';
 import { diffText } from '../lib/textDiff.js';
+import { clearLocalDraft, loadLocalDraft, saveLocalDraft } from '../local-draft.js';
 
 /**
  * The centered text / markdown review.
@@ -60,6 +61,12 @@ export interface TextReviewModalProps {
    * 「对比 / 恢复 AI 原稿」一律以此为守卫，不能只凭 `manual`。
    */
   hasAiOriginal?: boolean;
+  /**
+   * Stable key for local IndexedDB draft protection (Issue #52 §2). When present, an
+   * uncommitted rewrite survives a refresh / crash and reopens restored. Absent disables it,
+   * so older callers and tests are unaffected.
+   */
+  draftKey?: string;
 }
 
 /** Structured fields the text artifacts in this product actually carry. */
@@ -100,11 +107,46 @@ export function TextReviewModal(props: TextReviewModalProps) {
   const [tab, setTab] = useState<TextReviewTab>(props.initialTab ?? 'readable');
   const [draft, setDraft] = useState(props.text);
   const [copied, setCopied] = useState(false);
+  const [restoredDraft, setRestoredDraft] = useState(false);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setDraft(props.text);
   }, [props.text]);
+
+  /*
+   * Local draft protection: restore any uncommitted rewrite saved before a refresh/crash,
+   * then keep saving the current draft as the operator types. The write is debounced so a
+   * burst of keystrokes is one IndexedDB put, and it stays a safety net only — an
+   * unavailable store is a silent no-op.
+   */
+  const draftKey = props.draftKey;
+  useEffect(() => {
+    if (draftKey === undefined) return;
+    let active = true;
+    void loadLocalDraft(draftKey).then((saved) => {
+      if (!active || saved === null) return;
+      // Only restore when it actually differs from what the server returned, or the banner
+      // would appear over an identical body.
+      if (saved !== props.text) {
+        setDraft(saved);
+        setRestoredDraft(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+    // Only re-run when the key changes (a different node/run), not on every text update.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
+
+  useEffect(() => {
+    if (draftKey === undefined) return;
+    const timer = setTimeout(() => {
+      void saveLocalDraft(draftKey, draft);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [draft, draftKey]);
 
   // 卸载时清掉「已复制」的回位定时器，避免在死组件上 setState。
   useEffect(
@@ -147,16 +189,21 @@ export function TextReviewModal(props: TextReviewModalProps) {
   }, [draft]);
 
   const commit = useCallback(() => props.onChange(draft), [draft, props]);
+  const dropLocalDraft = useCallback(() => {
+    if (draftKey !== undefined) void clearLocalDraft(draftKey);
+  }, [draftKey]);
   const handleApprove = useCallback(() => {
     commit();
+    dropLocalDraft();
     if (changed) props.onSaveOnly();
     props.onApprove();
     props.onClose();
-  }, [changed, commit, props]);
+  }, [changed, commit, dropLocalDraft, props]);
   const handleSaveOnly = useCallback(() => {
     commit();
+    dropLocalDraft();
     props.onSaveOnly();
-  }, [commit, props]);
+  }, [commit, dropLocalDraft, props]);
   /*
    * Two different "undo" intents share this affordance:
    * - already a manual version → delete it on the server (`onRestore`) and close;
@@ -164,13 +211,15 @@ export function TextReviewModal(props: TextReviewModalProps) {
    *   wipe a saved manual version the operator still wanted, and closing would hide the text.
    */
   const handleRestore = useCallback(() => {
+    dropLocalDraft();
     if (props.manual) {
       props.onRestore();
       props.onClose();
       return;
     }
     setDraft(props.text);
-  }, [props]);
+    setRestoredDraft(false);
+  }, [dropLocalDraft, props]);
 
   return (
     <ReviewModalShell
@@ -253,6 +302,22 @@ export function TextReviewModal(props: TextReviewModalProps) {
       }
     >
       <main className="flex h-full w-[65%] min-w-0 flex-col overflow-y-auto bg-surface px-12 py-9 select-text">
+        {restoredDraft ? (
+          <div
+            data-draft-restored="true"
+            className="mb-space-md flex items-start gap-2 rounded-lg border border-accent/40 bg-accent-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-accent-ink"
+          >
+            <Icon name="history" size={15} className="mt-0.5 shrink-0" />
+            <span className="min-w-0 flex-1">已恢复上次未提交的本地草稿，提交或保存后将自动清除。</span>
+            <button
+              type="button"
+              onClick={handleRestore}
+              className="shrink-0 underline"
+            >
+              丢弃草稿
+            </button>
+          </div>
+        ) : null}
         {props.previewError === undefined ? null : (
           <div className="mb-space-md rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger">
             <p className="font-label-sm text-label-sm">预览读取失败</p>

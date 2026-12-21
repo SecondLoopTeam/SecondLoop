@@ -106,10 +106,12 @@ import {
   createUploadTarget,
   createWorkflow,
   deleteWorkflow,
+  deleteRun,
   getArtifactPreview,
   getSettings,
   getSkillEvolutionState,
   getWorkbench,
+  getRunGraph,
   listActiveBuildJobs,
   listDeliverables,
   listBrowserAccounts,
@@ -198,6 +200,7 @@ import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { useRunView } from './useRunView.js';
+import { topologyDiffersFromDraft } from './run-extras.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import {
   PROPOSAL_CONFLICT_MESSAGE,
@@ -494,7 +497,7 @@ export function App() {
   workbenchRef.current = workbench;
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => readRunIdFromUrl());
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   /** The selected connection, kept in sync from the canvas so ⌫ can break it (F3). */
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -733,9 +736,16 @@ export function App() {
     // runs list too stops the follow-newest effect from re-adopting the previous graph's
     // newest run before the scoped poll returns — the "第 1 次 · 00:23 · 失败" that lingered on
     // a freshly created blank workflow.
-    setSelectedRunId(
-      runIdAfterGraphSwitch(activeGraphIdRef.current, graphId, selectedRunIdRef.current),
-    );
+    //
+    // The one exception is a link's `?run=`: it names a run explicitly, so the initial graph
+    // resolution must not clear it (a link may even omit `?graph=`). Only a later, real
+    // workflow switch drops the selection.
+    const keepInitialRun = bootstrappingGraphRef.current && readRunIdFromUrl() !== null;
+    if (!keepInitialRun) {
+      setSelectedRunId(
+        runIdAfterGraphSwitch(activeGraphIdRef.current, graphId, selectedRunIdRef.current),
+      );
+    }
     if (switching) setRuns([]);
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
@@ -757,6 +767,21 @@ export function App() {
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
   const [runCursor, setRunCursor] = useState<string | null>(null);
+
+  /*
+   * The frozen graph of the selected run, for historical-snapshot replay (Issue #52 §3).
+   *
+   * `snapshotGraph` is fetched per selected run; it is only *rendered* when its topology
+   * differs from the current draft, so a normal live run still overlays its state on the
+   * editable canvas. `snapshotDismissed` lets 「切回编辑草稿」drop back to the draft without
+   * clearing the run selection.
+   */
+  const [snapshotGraph, setSnapshotGraph] = useState<GraphIR | null>(null);
+  const [snapshotVersion, setSnapshotVersion] = useState<number | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [snapshotDismissed, setSnapshotDismissed] = useState(false);
+  /** True only until the first workflow resolution, so a URL `?run=` survives it. */
+  const bootstrappingGraphRef = useRef(true);
 
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
@@ -901,6 +926,15 @@ export function App() {
 
   /** The layout-only flush: debounced, and never an undo step. */
   const positionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /*
+   * The newest debounced snapshots, kept so a page teardown can flush them immediately
+   * (Issue #52 §2). React state cannot be read synchronously from a `beforeunload` handler
+   * reliably, and the pending timer would otherwise be cleared on unmount with the edit
+   * unwritten.
+   */
+  const pendingBlackboardRef = useRef<BlackboardSnapshot | null>(null);
+  const pendingPositionsRef = useRef<CanvasPositions | null>(null);
 
   /*
    * Where a dropped-in card should land, held until its add+connect batch is applied.
@@ -1078,6 +1112,9 @@ export function App() {
         // A deleted id is not a request for "whatever is newest": keep it so the shell can
         // say the workflow is gone and offer the default/new actions explicitly.
         if (!resolution.requestedMissing) chooseGraphId(resolution.graphId);
+        // The one-time resolution is done; later workflow switches behave normally and clear
+        // the run selection.
+        bootstrappingGraphRef.current = false;
       })
       .catch((cause: unknown) => {
         if (active) setShellError(messageOf(cause));
@@ -1159,6 +1196,56 @@ export function App() {
 
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;
+
+  /*
+   * Keep `?run=` in step with the selection so a reload restores the same run, alongside the
+   * `?graph=` the workflow chooser already writes. `replaceState` (not push) so selecting a
+   * run is not a back-button stop of its own.
+   */
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (selectedRunId === null) url.searchParams.delete('run');
+    else url.searchParams.set('run', selectedRunId);
+    window.history.replaceState(null, '', url);
+  }, [selectedRunId]);
+
+  /*
+   * Read the selected run's frozen graph so the canvas can replay a historical shape (Issue
+   * #52 §3). A missing endpoint or a failed read simply leaves no snapshot to show; the live
+   * run still overlays the current draft.
+   */
+  useEffect(() => {
+    if (selectedRunId === null) {
+      setSnapshotGraph(null);
+      setSnapshotVersion(null);
+      setSnapshotDismissed(false);
+      return;
+    }
+    let active = true;
+    setSnapshotLoading(true);
+    setSnapshotDismissed(false);
+    getRunGraph(selectedRunId)
+      .then((result) => {
+        if (!active) return;
+        setSnapshotGraph(result.graph);
+        setSnapshotVersion(result.graphVersion);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSnapshotGraph(null);
+        setSnapshotVersion(null);
+      })
+      .finally(() => {
+        if (active) setSnapshotLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRunId]);
+
+  const snapshotDiffers = topologyDiffersFromDraft(snapshotGraph, graph);
+  const viewingSnapshot = snapshotDiffers && snapshotGraph !== null && !snapshotDismissed;
+  const displayGraph = viewingSnapshot && snapshotGraph !== null ? snapshotGraph : graph;
 
   /*
    * Skill evolution state for the draft on screen (Issue #42).
@@ -2309,13 +2396,53 @@ export function App() {
   const handlePositionsChange = useCallback(
     (positions: CanvasPositions) => {
       workbench.setPositions(positions);
+      pendingPositionsRef.current = positions;
       if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
       positionsTimer.current = setTimeout(() => {
+        pendingPositionsRef.current = null;
         void flushPositions(positions);
       }, POSITIONS_DEBOUNCE_MS);
     },
     [flushPositions, workbench],
   );
+
+  /*
+   * Flush the debounced draft writes when the page is hidden or torn down (Issue #52 §2).
+   *
+   * The debounce exists to coalesce keystrokes/drag frames, but a refresh, tab close or app
+   * switch inside that window would otherwise drop the edit entirely. Firing the existing
+   * flush immediately narrows the window to the time it takes the request to leave; the
+   * IndexedDB draft in the review modals covers the remaining gap for unsaved rewrites.
+   */
+  useEffect(() => {
+    const flushPending = (): void => {
+      if (blackboardTimer.current !== null) {
+        clearTimeout(blackboardTimer.current);
+        blackboardTimer.current = null;
+      }
+      if (pendingBlackboardRef.current !== null) {
+        persistSharedSettings(pendingBlackboardRef.current, '编辑共享设定');
+        pendingBlackboardRef.current = null;
+      }
+      if (positionsTimer.current !== null) {
+        clearTimeout(positionsTimer.current);
+        positionsTimer.current = null;
+      }
+      if (pendingPositionsRef.current !== null) {
+        void flushPositions(pendingPositionsRef.current);
+        pendingPositionsRef.current = null;
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') flushPending();
+    };
+    window.addEventListener('beforeunload', flushPending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flushPending);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [flushPositions, persistSharedSettings]);
 
   const handleTidy = useCallback(async () => {
     if (graph === null) return;
@@ -4095,6 +4222,45 @@ export function App() {
     }
   }, [activeGraphId, reportError, runCursor]);
 
+  /**
+   * Toggle 「收藏锁定」.
+   *
+   * The favorites/locked state is a local, optimistic micro-interaction this stage: the frozen
+   * API contract this work package was handed lists DELETE but no favorite route, so there is
+   * no endpoint to persist it yet. The toggle still drives the design's lock badge and the
+   * delete-disabled state in-session. `setRunFavorite` in `api.ts` marks the route the moment
+   * the backend adds one; wiring it here is a one-line change.
+   */
+  const handleToggleRunFavorite = useCallback((runId: string, favorite: boolean) => {
+    setRunHistory((list) =>
+      list.map((entry) =>
+        entry.runId === runId
+          ? ({
+              ...entry,
+              favorite,
+              lockedAt: favorite ? new Date().toISOString() : null,
+            } as RunHistoryEntry)
+          : entry,
+      ),
+    );
+  }, []);
+
+  /** Delete one run after confirmation; a locked run's 4xx message is surfaced verbatim. */
+  const handleDeleteRun = useCallback(
+    (runId: string) => {
+      void (async () => {
+        try {
+          await deleteRun(runId);
+          setRunHistory((list) => list.filter((entry) => entry.runId !== runId));
+          if (selectedRunIdRef.current === runId) setSelectedRunId(null);
+        } catch (cause) {
+          reportError(cause);
+        }
+      })();
+    },
+    [reportError],
+  );
+
   const handleEditSourceInput = useCallback(
     (nodeId: string, input: { value?: unknown; attachments?: { assetUri: string; name?: string; mimeType?: string; sizeBytes?: number }[] }) => {
       void propose([{ kind: 'setSourceInput', nodeId, ...input }], `entry ${nodeId}`);
@@ -4239,10 +4405,12 @@ export function App() {
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
       workbench.setBlackboard(next);
+      pendingBlackboardRef.current = next;
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
         // Diff against what the server last acknowledged (inside the queue) so a deletion made
         // inside the debounce window still names its `removeKeys` (P1-8).
+        pendingBlackboardRef.current = null;
         persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
@@ -4879,8 +5047,30 @@ export function App() {
                 }}
                 onLoadMore={() => void loadMoreRuns()}
                 hasMore={runCursor !== null}
+                onToggleFavorite={handleToggleRunFavorite}
+                onDeleteRun={handleDeleteRun}
                 onClose={() => setRunMenuOpen(false)}
               />
+            </div>
+          ) : null}
+
+          {viewingSnapshot ? (
+            <div
+              data-snapshot-banner="true"
+              title={
+                snapshotVersion === null ? undefined : `历史运行图谱 v${snapshotVersion}`
+              }
+              className="absolute left-1/2 top-3 z-40 flex max-w-[92%] -translate-x-1/2 items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/80 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
+            >
+              <Icon name="history" size={15} className="shrink-0" />
+              <span className="min-w-0 truncate">正在查看历史运行快照 · 切回编辑草稿</span>
+              <button
+                type="button"
+                className="shrink-0 underline"
+                onClick={() => setSnapshotDismissed(true)}
+              >
+                切回草稿
+              </button>
             </div>
           ) : null}
 
@@ -4976,9 +5166,10 @@ export function App() {
                 ref={canvasRef}
                 fitViewKey={fitViewKey}
                 onViewportChange={setCanvasZoom}
-                graph={graph}
+                graph={displayGraph ?? graph}
                 positions={workbench.positions}
                 run={run}
+                readOnly={viewingSnapshot}
                 events={displayEvents}
                 previews={previews}
                 previewErrors={previewErrors}
@@ -5539,6 +5730,7 @@ export function App() {
           nodeId={reviewNodeId}
           run={run}
           graph={graph}
+          draftKey={`${run?.runId ?? 'draft'}:${reviewNodeId}`}
           previews={previews}
           previewErrors={previewErrors}
           onLoadPreview={handleLoadPreview}
@@ -5680,6 +5872,18 @@ export function App() {
  */
 function readGraphIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get('graph');
+  return value === null || value === '' ? null : value;
+}
+
+/**
+ * The run named in the URL, if any.
+ *
+ * A reload or a shared link that names `?run=` is an explicit request for that run: the shell
+ * restores it on entry and suppresses follow-newest until the operator picks another. Empty
+ * means "follow the newest", exactly like a bare canvas.
+ */
+function readRunIdFromUrl(): string | null {
+  const value = new URLSearchParams(window.location.search).get('run');
   return value === null || value === '' ? null : value;
 }
 

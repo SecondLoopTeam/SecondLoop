@@ -1,0 +1,95 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Source-level wiring locks for Issue #52 阶段A.
+ *
+ * These assert that the pieces the acceptance criteria name are actually connected: a URL run
+ * restores and syncs, the frozen graph is read for replay, the delete/favorite routes are
+ * called, the storage section is reachable, and the process-log fields reach the drawer. Pure
+ * behaviour lives in `run-extras.test.ts`; this file guards the shell wiring that a refactor
+ * could quietly drop.
+ */
+
+const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const settingsCenter = readFileSync(new URL('./shell/SettingsCenter.tsx', import.meta.url), 'utf8');
+const shellMenus = readFileSync(new URL('./shell/ShellMenus.tsx', import.meta.url), 'utf8');
+const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
+const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+
+describe('URL run restore + sync', () => {
+  it('reads ?run= and initialises the selection from it', () => {
+    expect(app).toMatch(/function readRunIdFromUrl\(/u);
+    expect(app).toMatch(/useState<string \| null>\(\(\) => readRunIdFromUrl\(\)\)/u);
+  });
+
+  it('writes the selected run back to ?run= with replaceState', () => {
+    expect(app).toMatch(/url\.searchParams\.set\('run', selectedRunId\)/u);
+    expect(app).toMatch(/url\.searchParams\.delete\('run'\)/u);
+  });
+
+  it('preserves a link run across the initial graph resolution only', () => {
+    expect(app).toMatch(/keepInitialRun/u);
+    expect(app).toMatch(/bootstrappingGraphRef\.current = false/u);
+  });
+});
+
+describe('historical snapshot replay', () => {
+  it('fetches the frozen graph and compares topology', () => {
+    expect(app).toMatch(/getRunGraph\(selectedRunId\)/u);
+    expect(app).toMatch(/topologyDiffersFromDraft\(snapshotGraph, graph\)/u);
+  });
+
+  it('renders the snapshot read-only with a banner', () => {
+    expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
+    expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
+    expect(app).toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
+  });
+});
+
+describe('draft protection', () => {
+  it('flushes debounced writes on teardown', () => {
+    expect(app).toMatch(/addEventListener\('beforeunload', flushPending\)/u);
+    expect(app).toMatch(/document\.visibilityState === 'hidden'/u);
+  });
+});
+
+describe('run history favorite / delete', () => {
+  it('calls the delete and favorite routes', () => {
+    expect(api).toMatch(/export function deleteRun\(/u);
+    expect(api).toMatch(/`\/runs\/\$\{encodeURIComponent\(runId\)\}`/u);
+    expect(api).toMatch(/export function setRunFavorite\(/u);
+  });
+
+  it('wires both actions into the history menu', () => {
+    expect(shellMenus).toMatch(/onToggleFavorite\?\.\(run\.runId, !favorite\)/u);
+    expect(shellMenus).toMatch(/disabled=\{locked\}/u);
+    expect(app).toMatch(/onToggleFavorite=\{handleToggleRunFavorite\}/u);
+    expect(app).toMatch(/onDeleteRun=\{handleDeleteRun\}/u);
+  });
+});
+
+describe('storage & cleanup section', () => {
+  it('is a settings section rendered after 模型与外观', () => {
+    expect(settingsCenter).toMatch(/\{ id: 'storage', label: '存储与清理' \}/u);
+    expect(settingsCenter).toMatch(/\{props\.section === 'storage' \? <StorageSettings \/> : null\}/u);
+  });
+
+  it('calls the frozen storage routes', () => {
+    expect(api).toMatch(/export function getStorageUsage\(/u);
+    expect(api).toMatch(/'\/storage\/usage'/u);
+    expect(api).toMatch(/export function getStorageRetention\(/u);
+    expect(api).toMatch(/export function putStorageRetention\(/u);
+    expect(api).toMatch(/export function cleanupStorage\(/u);
+    expect(api).toMatch(/'\/storage\/cleanup'/u);
+  });
+});
+
+describe('process artifacts', () => {
+  it('shows container logs and tool-result summaries in the drawer', () => {
+    expect(drawer).toMatch(/<ProcessLogs/u);
+    expect(drawer).toMatch(/容器日志（已脱敏截断）/u);
+    expect(drawer).toMatch(/toolResultSummary/u);
+    expect(drawer).toMatch(/关键过程截图/u);
+  });
+});

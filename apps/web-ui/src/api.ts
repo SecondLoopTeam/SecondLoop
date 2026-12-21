@@ -11,6 +11,7 @@ import type {
   BuildJobStatus,
   SourceAttachment,
   GraphDiff,
+  GraphIR,
   GraphMutation,
   ListDeliverablesResponse,
   ListPendingApprovalsResponse,
@@ -464,6 +465,113 @@ export function createUploadTarget(request: {
 
 export function getRun(runId: string): Promise<RunView> {
   return sendJson<RunView>(`/runs/${encodeURIComponent(runId)}`, 'GET');
+}
+
+/**
+ * The frozen graph a run was triggered from (Issue #52 milestone 1).
+ *
+ * A run snapshots its `GraphIR` at trigger time; the editor's draft may have moved on since.
+ * The canvas compares this against the current draft to decide whether it is replaying a
+ * historical shape and should render read-only.
+ */
+export interface RunGraphResponse {
+  graph: GraphIR;
+  graphVersion: number;
+}
+
+export function getRunGraph(runId: string): Promise<RunGraphResponse> {
+  return sendJson<RunGraphResponse>(`/runs/${encodeURIComponent(runId)}/graph`, 'GET');
+}
+
+/**
+ * Delete one run and everything it left behind.
+ *
+ * A locked (favorited) run answers with a 4xx whose body carries a 「锁定」 hint; the caller
+ * surfaces that message and leaves the row in place.
+ */
+export interface DeleteRunResponse {
+  /** `true` from the frozen contract; the self-host route instead returns counters. */
+  deleted?: true;
+  freedBytes?: number;
+  runsDeleted?: number;
+  objectsDeleted?: number;
+  bytesFreed?: number;
+  workdirsDeleted?: number;
+}
+
+export function deleteRun(runId: string): Promise<DeleteRunResponse> {
+  return sendJson<DeleteRunResponse>(`/runs/${encodeURIComponent(runId)}`, 'DELETE');
+}
+
+/**
+ * Toggle the 「收藏锁定」 star on a run.
+ *
+ * The task's frozen contract lists the delete route but not the favorite one; this is the
+ * sub-resource the UI assumes (`PUT /api/runs/:runId/favorite`). It is isolated here so a
+ * backend that picks a different shape only has to change this one function.
+ */
+export function setRunFavorite(runId: string, favorite: boolean): Promise<void> {
+  return send(`/runs/${encodeURIComponent(runId)}/favorite`, 'PUT', { favorite });
+}
+
+/* ------------------------------------------------------------------ *
+ * Storage & cleanup (Issue #52 settings centre 「存储与清理」)
+ * ------------------------------------------------------------------ */
+
+/**
+ * This workspace's footprint, as the settings centre reads it.
+ *
+ * The frozen contract names are `artifactsBytes` / `workdirsBytes` / `runCount`; the self-host
+ * route currently returns the same three facts as `artifactBytes` / `tempWorkdirBytes` /
+ * `historyRuns` (plus object/dir counts). Both are optional here and normalised in the UI, so
+ * the section works against either naming without a second round-trip change.
+ */
+export interface StorageUsage {
+  artifactsBytes?: number;
+  workdirsBytes?: number;
+  runCount?: number;
+  artifactBytes?: number;
+  tempWorkdirBytes?: number;
+  historyRuns?: number;
+  artifactObjects?: number;
+  tempWorkdirDirs?: number;
+  totalBytes?: number;
+}
+
+/** The effective retention policy the settings centre edits. */
+export interface StorageRetention {
+  keepLastN: number | null;
+  keepDays: number | null;
+  permanent: boolean;
+  workdirSuccessTtlHours: number;
+  workdirFailTtlHours: number;
+}
+
+export function getStorageUsage(): Promise<StorageUsage> {
+  return sendJson<StorageUsage>('/storage/usage', 'GET');
+}
+
+export function getStorageRetention(): Promise<StorageRetention> {
+  return sendJson<StorageRetention>('/storage/retention', 'GET');
+}
+
+export function putStorageRetention(
+  patch: Partial<StorageRetention>,
+): Promise<StorageRetention> {
+  return sendJson<StorageRetention>('/storage/retention', 'PUT', patch);
+}
+
+export interface CleanupStorageResponse {
+  /** The frozen contract's field. */
+  freedBytes?: number;
+  /** The self-host route's field; the UI reads whichever is present. */
+  bytesFreed?: number;
+  runsDeleted?: number;
+  objectsDeleted?: number;
+}
+
+export function cleanupStorage(mode: 'temp_dirs' | 'expired_runs'): Promise<CleanupStorageResponse> {
+  return sendJson<CleanupStorageResponse>('/storage/cleanup', 'POST', { mode });
 }
 
 export function startRun(request: StartRunRequest): Promise<StartRunResponse> {
