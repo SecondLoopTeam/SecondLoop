@@ -866,10 +866,16 @@ describe('replayAttemptState', () => {
     expect(attempts.get('a-draft')).toBeUndefined();
 
     const instructions = new Map(state.itemRevisionInstructionsByItem);
-    // Every rejection of one item accumulates in decision order, so the retried hash matches
-    // what the live run computed and the cache miss is deterministic.
-    expect(instructions.get('s-draft#e1')).toEqual(['shorter', 'add a source']);
-    expect(instructions.get('a-draft#e1')).toEqual(['shorter', 'add a source']);
+    // Every rejection of one item accumulates in decision order, each tagged with the attempt
+    // that produced it so a replay can fold idempotently (review 复审 #3).
+    expect(instructions.get('s-draft#e1')).toEqual([
+      { attempt: 1, instruction: 'shorter' },
+      { attempt: 2, instruction: 'add a source' },
+    ]);
+    expect(instructions.get('a-draft#e1')).toEqual([
+      { attempt: 1, instruction: 'shorter' },
+      { attempt: 2, instruction: 'add a source' },
+    ]);
     expect(instructions.has('s-draft#e2')).toBe(false);
   });
 

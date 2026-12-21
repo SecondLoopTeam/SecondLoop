@@ -141,6 +141,8 @@ interface RouteHarness {
   releasedJobItems: Array<{ runId: string; nodeId: string; attempt: number; itemKey?: string }>;
   stepShotItems: Array<{ nodeId: string; attempt: number; itemKey?: string }>;
   clearedJobItems: Array<{ nodeId: string; itemKey?: string }>;
+  /** The approval rows the abort route wrote, so the item and idempotency key are checkable. */
+  approvalRows: Array<Record<string, unknown>>;
   abortedJobs: string[];
   clearedActiveJobs: Array<{ runId: string; nodeId: string }>;
   resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
@@ -210,6 +212,10 @@ function harness(options: {
   let insertCalls = 0;
   const insertWins = options.insertWins ?? 1;
   const interruptionResolved = options.interruptionResolved ?? true;
+  /** Every approval row the abort route wrote, in order (review 复审 #2). */
+  const approvalRows: Array<Record<string, unknown>> = [];
+  /** The `(run, node, item, attempt)` keys already claimed, so a sibling item is not a fake 409. */
+  const approvalKeys = new Set<string>();
 
   const db = {
     select: () => {
@@ -229,11 +235,18 @@ function harness(options: {
       return chain;
     },
     insert: () => ({
-      values: () => ({
+      values: (row: Record<string, unknown>) => ({
         onConflictDoNothing: () => ({
           returning: async () => {
             insertCalls += 1;
-            return insertCalls <= insertWins ? [{ idempotencyKey: 'k' }] : [];
+            if (insertCalls > insertWins) return [];
+            // The real primary key is (run, node, item, attempt): model it so an item-scoped
+            // abort is not rejected merely because a sibling item already wrote its own row.
+            const key = [row['runId'], row['nodeId'], row['itemKey'] ?? '', row['attempt']].join('|');
+            if (approvalKeys.has(key)) return [];
+            approvalKeys.add(key);
+            approvalRows.push(row);
+            return [{ idempotencyKey: 'k' }];
           },
         }),
       }),
@@ -514,6 +527,7 @@ function harness(options: {
     releasedJobItems,
     stepShotItems,
     clearedJobItems,
+    approvalRows,
     abortedJobs,
     clearedActiveJobs,
     resumedClocks,
@@ -2280,6 +2294,61 @@ describe('POST /checkpoints/:runId/:nodeId/abort — per-item scope', () => {
     expect(state.releasedJobItems).toHaveLength(0);
     expect(state.abortedJobs).toHaveLength(0);
     expect(state.published.some((event) => event.kind === 'node_aborted')).toBe(false);
+  });
+
+  it('records each item on its own approval row and idempotency key', async () => {
+    const state = harness({
+      events: [itemCheckpoint({ itemKey: 'e1', seq: 1 }), itemCheckpoint({ itemKey: 'e2', seq: 2 })],
+      // Two inserts of different items both win; only a genuine same-item replay loses.
+      insertWins: 10,
+    });
+    const routes = createBrowserRoutes(state.deps);
+    expect((await abortCheckpoint(routes, { attempt: 1, itemKey: 'e1' })).status).toBe(200);
+    // The sibling's abort must not collide with e1's row: same node and attempt, different item.
+    expect((await abortCheckpoint(routes, { attempt: 1, itemKey: 'e2' })).status).toBe(200);
+
+    expect(state.approvalRows.map((row) => row['itemKey'])).toEqual(['e1', 'e2']);
+    const keys = state.approvalRows.map((row) => row['idempotencyKey'] as string);
+    expect(keys[0]).toContain('e1');
+    expect(keys[1]).toContain('e2');
+    expect(new Set(keys).size).toBe(2);
+    // The terminal event names the item it aborted, so the canvas clears only that item's card.
+    expect(
+      state.published
+        .filter((event) => event.kind === 'node_aborted')
+        .map((event) => event.itemKey),
+    ).toEqual(['e1', 'e2']);
+  });
+
+  it('is not 409d by a sibling item that already finished', async () => {
+    // e1 produced its artifact, e2 is still waiting. Aborting e2 must ignore e1's terminal
+    // `artifact_ready` (it carries e1's itemKey) instead of reporting "already resolved".
+    const resolved = {
+      runId: 'run-1',
+      nodeId: 'art-1',
+      itemKey: 'e1',
+      attempt: 1,
+      seq: 3,
+      ts: 3,
+      kind: 'artifact_ready',
+      payload: { artifactId: 'a-1', itemKey: 'e1' },
+    } as unknown as CanvasStreamEvent;
+    const state = harness({
+      graph: graphWithProducedArtifact(),
+      events: [
+        itemCheckpoint({ itemKey: 'e1', seq: 1 }),
+        itemCheckpoint({ itemKey: 'e2', seq: 2 }),
+        resolved,
+      ],
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps), {
+      attempt: 1,
+      itemKey: 'e2',
+    });
+    expect(response.status).toBe(200);
+    expect(state.releasedJobItems).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, itemKey: 'e2' },
+    ]);
   });
 
   it('keeps a whole-step checkpoint node-wide (no item to name)', async () => {

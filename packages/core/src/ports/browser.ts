@@ -54,8 +54,13 @@ export interface CreateBrowserSessionParams {
   allowedDomains: string[];
   initialUrl?: string;
   viewport?: { width: number; height: number };
-  /** Present for a workflow step run; absent for a settings-page pre-login session. */
-  runContext?: { runId: string; nodeId: string; attempt: number };
+  /**
+   * Present for a workflow step run; absent for a settings-page pre-login session.
+   *
+   * `itemKey` names the element item an item-pipeline step is running, so a session created for
+   * one item is never mistaken for its sibling's (review 复审 #1). Absent on a whole-step run.
+   */
+  runContext?: { runId: string; nodeId: string; attempt: number; itemKey?: string };
   /** Absolute session lifetime cap in seconds — prevents zombie containers / cloud spend. */
   maxDurationSec: number;
   /** Idle auto-release cap in seconds. */

@@ -116,6 +116,21 @@ export interface ApprovalRequest {
  */
 export type ApprovalRequester = (request: ApprovalRequest) => Promise<ApprovalPayload | null>;
 
+/**
+ * One rejection correction already folded into an item's retry hash, tagged with the attempt
+ * that produced it (review 复审 #3).
+ *
+ * A durable replay seeds the corrections from the `approvals` log *and* re-enters the parked
+ * item's approval wait, which recovers the very same row. Without the attempt tag the two paths
+ * fold one correction twice — `['shorter', 'shorter']` — and the retried hash drifts from the
+ * hash a later pass computes from the log alone, so the attempt's cache key changes between
+ * passes. The attempt makes folding idempotent.
+ */
+export interface ItemRevisionFold {
+  attempt: number;
+  instruction: string;
+}
+
 export interface RunGraphParams {
   runId: string;
   graph: GraphIR;
@@ -141,7 +156,7 @@ export interface RunGraphParams {
    * item would recompute the *pre-correction* input hash, hit attempt 1's cache entry and be
    * released as "succeeded" carrying the very bytes the operator rejected (review P0-1).
    */
-  itemRevisionInstructionsByItem?: ReadonlyMap<string, readonly string[]>;
+  itemRevisionInstructionsByItem?: ReadonlyMap<string, readonly ItemRevisionFold[]>;
   /** Per-step loop iteration counters, resolved by the caller across attempts. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
   /** Skill-declared config defaults, keyed by skill id. */
@@ -527,10 +542,12 @@ export class GraphInterpreter {
         });
         // `null` means nobody is attached; treat it as approval rather than hang.
         if (decision && decision.decision === 'reject') {
-          errors.push({
-            nodeId: outputArtifact.id,
-            error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
-          });
+          // The rejected artifact must not stay in the map: the retry re-runs this step, and a
+          // downstream fan-in or a cached lookup would otherwise consume the very bytes the
+          // operator rejected. A rejection is a request to redo, not a terminal failure, so it
+          // pushes no error — otherwise a retry that succeeds still fails the whole run
+          // (mirrors the per-item path, review 复审 #4).
+          artifactsByNode.delete(outputArtifact.id);
           await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
           return decision;
         }
@@ -548,6 +565,9 @@ export class GraphInterpreter {
         return decision ?? null;
       }
 
+      // An aborted or failed attempt produced no usable artifact; drop any it left behind so a
+      // downstream step cannot consume the bytes of a run that was stopped (review 复审 #4).
+      artifactsByNode.delete(outputArtifact.id);
       errors.push({ nodeId: step.id, error: outcome.error });
       const kind: CanvasStreamEventKind =
         outcome.status === 'aborted' ? 'node_aborted' : 'node_failed';
@@ -813,9 +833,26 @@ export class GraphInterpreter {
     // of one rejected item never changes a sibling's input hash. Seeded from the approvals log
     // on a durable replay (review P0-1).
     const itemRevisionInstructions = new Map<string, readonly string[]>();
-    for (const [key, instructions] of params.itemRevisionInstructionsByItem ?? []) {
-      itemRevisionInstructions.set(key, [...instructions]);
+    // `(taskKey, attempt)` pairs whose correction is already folded in, so re-entering the same
+    // parked approval on a replay never folds one correction twice (review 复审 #3).
+    const foldedRejections = new Set<string>();
+    const foldId = (taskKey: string, attempt: number): string => `${taskKey}\u0000${String(attempt)}`;
+    for (const [key, folds] of params.itemRevisionInstructionsByItem ?? []) {
+      itemRevisionInstructions.set(
+        key,
+        folds.map((fold) => fold.instruction),
+      );
+      for (const fold of folds) foldedRejections.add(foldId(key, fold.attempt));
     }
+    const foldRejection = (taskKey: string, attempt: number, instruction: string): void => {
+      const id = foldId(taskKey, attempt);
+      if (foldedRejections.has(id)) return;
+      foldedRejections.add(id);
+      itemRevisionInstructions.set(taskKey, [
+        ...(itemRevisionInstructions.get(taskKey) ?? []),
+        instruction,
+      ]);
+    };
     const concurrency = Math.max(1, Math.min(64, params.itemConcurrency ?? 6));
     const autoReleaseNodes = params.autoReleaseNodes;
     const autoReleases = (stepId: string): boolean => autoReleaseNodes?.has(stepId) === true;
@@ -1220,9 +1257,13 @@ export class GraphInterpreter {
               inputHash: planned.inputHash,
               error: 'aborted while awaiting approval',
             });
-            await emit(outputArtifact.id, attempt, 'node_aborted', {
-              error: 'aborted while awaiting approval',
-            });
+            await emit(
+              outputArtifact.id,
+              attempt,
+              'node_aborted',
+              { error: 'aborted while awaiting approval' },
+              itemKey,
+            );
             return;
           }
 
@@ -1256,10 +1297,7 @@ export class GraphInterpreter {
             });
             await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' }, itemKey);
             if (decision.revisionInstruction !== undefined) {
-              itemRevisionInstructions.set(taskKey, [
-                ...(itemRevisionInstructions.get(taskKey) ?? []),
-                decision.revisionInstruction,
-              ]);
+              foldRejection(taskKey, attempt, decision.revisionInstruction);
             }
             // Only this item re-runs, as its own next attempt, with the correction folded in.
             runItems.delete(taskKey);
@@ -1295,7 +1333,10 @@ export class GraphInterpreter {
               ...decision.artifact,
               nodeId: outputArtifact.id,
               attempt,
-              inputHash: planned.inputHash,
+              // Keep the manual row's own hash: overwriting it with `planned.inputHash` made a
+              // saved edit hash like the AI draft it replaced, so a later cache lookup read the
+              // wrong identity (review P2).
+              inputHash: decision.artifact.inputHash ?? planned.inputHash,
               itemKey,
             });
           }
@@ -1475,10 +1516,10 @@ export class GraphInterpreter {
               ]);
             }
             attempted.delete(step.id);
-            errors.push({
-              nodeId: outputArtifact.id,
-              error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
-            });
+            // Same as `runWholeTask` (review 复审 #4): a rejection re-runs, so it must drop the
+            // rejected bytes and not record a terminal error that would fail the run even when
+            // the retry succeeds.
+            artifactsByNode.delete(outputArtifact.id);
             await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
             return;
           }

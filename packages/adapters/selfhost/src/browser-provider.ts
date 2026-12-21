@@ -376,7 +376,7 @@ export interface SuspendedBrowserSession {
   mode: BrowserSessionMode;
   status: 'awaiting_human_login';
   profileId?: string;
-  runContext?: { runId: string; nodeId: string; attempt: number };
+  runContext?: { runId: string; nodeId: string; attempt: number; itemKey?: string };
   createdAt: string;
   suspendedAt: string;
   currentUrl?: string;

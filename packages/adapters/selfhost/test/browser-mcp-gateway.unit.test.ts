@@ -2330,3 +2330,156 @@ describe('browser MCP gateway per-item isolation', () => {
     expect(gateway.listSessions()).toHaveLength(0);
   });
 });
+
+/**
+ * Issue #52 stage B review 复审 #1: the local-access lookup must speak the same 5-segment
+ * identity as `claimIdentity`.
+ *
+ * It still built a 4-segment `(ws, run, node, attempt)` key after the identity grew the item
+ * dimension, so a `local_network_access` prompt raised while a session was being created never
+ * found its in-flight claim and was denied outright. These drive the real handler from inside
+ * `createSession`, which is the only window where `creatingClaims` — and nothing else — can
+ * identify the session.
+ */
+describe('browser MCP gateway local-access lookup during session creation (review 复审 #1)', () => {
+  function localAccessRequest(
+    sessionId: string,
+    runContext: LocalAccessRequest['runContext'],
+  ): LocalAccessRequest {
+    return {
+      sessionId,
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      url: 'http://192.168.1.5/page',
+      origin: 'http://192.168.1.5',
+      host: '192.168.1.5',
+      port: 80,
+      protocol: 'http:',
+      ...(runContext === undefined ? {} : { runContext }),
+      // Already aborted so the pause resolves immediately as `deny`; the assertion is that a
+      // checkpoint was published at all, which a lookup miss would not do.
+      signal: AbortSignal.abort(),
+    };
+  }
+
+  it('matches a per-item claim and a whole-step claim exactly', async () => {
+    const checkpoints: BrowserCheckpoint[] = [];
+    const sessions = new Map<string, BrowserSessionHandle>();
+    let localHandler: ((request: LocalAccessRequest) => Promise<LocalAccessDecision>) | undefined;
+    let created = 0;
+    const provider = Object.assign(fakeProvider(newCalls()), {
+      setLocalAccessHandler(handler: (request: LocalAccessRequest) => Promise<LocalAccessDecision>) {
+        localHandler = handler;
+      },
+      async createSession(params: Parameters<BrowserProviderPort['createSession']>[0]) {
+        created += 1;
+        const handle = { ...handleFor(params), sessionId: `sess-create-${String(created)}` };
+        sessions.set(handle.sessionId, handle);
+        // A page asking for local access mid-creation: the claim is still only in flight.
+        await localHandler!(localAccessRequest(handle.sessionId, params.runContext));
+        return handle;
+      },
+      async getSession(sessionId: string) {
+        return sessions.get(sessionId) ?? null;
+      },
+    });
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const tokenFor = (itemKey?: string): string =>
+      gateway.issueToken({
+        actorId: 'actor-1',
+        workspaceId: 'ws-1',
+        runId: 'run-create',
+        nodeId: 'node-create',
+        ...(itemKey === undefined ? {} : { itemKey }),
+        attempt: 1,
+        allowedDomains: [],
+      }).token;
+
+    await callTool(gateway, tokenFor('e1'), 'browser_snapshot');
+    await callTool(gateway, tokenFor('e2'), 'browser_snapshot');
+    // A whole-step session carries no itemKey and must still resolve (the 5th segment is empty).
+    await callTool(gateway, tokenFor(), 'browser_snapshot');
+
+    expect(checkpoints).toHaveLength(3);
+    expect(checkpoints.map((checkpoint) => checkpoint.itemKey)).toEqual(['e1', 'e2', undefined]);
+    expect(checkpoints.every((checkpoint) => checkpoint.checkpointKind === 'local_network_access')).toBe(
+      true,
+    );
+  });
+
+  it('denies instead of guessing when several items are mid-creation and none is named', async () => {
+    const checkpoints: BrowserCheckpoint[] = [];
+    const sessions = new Map<string, BrowserSessionHandle>();
+    const decisions: LocalAccessDecision[] = [];
+    let localHandler: ((request: LocalAccessRequest) => Promise<LocalAccessDecision>) | undefined;
+    let created = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let bothCreating!: () => void;
+    const both = new Promise<void>((resolve) => {
+      bothCreating = resolve;
+    });
+    const provider = Object.assign(fakeProvider(newCalls()), {
+      setLocalAccessHandler(handler: (request: LocalAccessRequest) => Promise<LocalAccessDecision>) {
+        localHandler = handler;
+      },
+      async createSession(params: Parameters<BrowserProviderPort['createSession']>[0]) {
+        created += 1;
+        const handle = { ...handleFor(params), sessionId: `sess-amb-${String(created)}` };
+        sessions.set(handle.sessionId, handle);
+        if (created === 2) bothCreating();
+        await gate;
+        // The page names no item, and two items are in flight: the gateway must refuse rather
+        // than park the prompt on whichever container happened to be first.
+        decisions.push(
+          await localHandler!(
+            localAccessRequest(handle.sessionId, {
+              runId: 'run-create',
+              nodeId: 'node-create',
+              attempt: 1,
+            }),
+          ),
+        );
+        return handle;
+      },
+      async getSession(sessionId: string) {
+        return sessions.get(sessionId) ?? null;
+      },
+    });
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const tokenFor = (itemKey: string): string =>
+      gateway.issueToken({
+        actorId: 'actor-1',
+        workspaceId: 'ws-1',
+        runId: 'run-create',
+        nodeId: 'node-create',
+        itemKey,
+        attempt: 1,
+        allowedDomains: [],
+      }).token;
+
+    const first = callTool(gateway, tokenFor('e1'), 'browser_snapshot');
+    const second = callTool(gateway, tokenFor('e2'), 'browser_snapshot');
+    await both;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(checkpoints).toHaveLength(0);
+    release();
+    await Promise.all([first, second]);
+    expect(checkpoints).toHaveLength(0);
+    expect(decisions).toEqual(['deny', 'deny']);
+  });
+});

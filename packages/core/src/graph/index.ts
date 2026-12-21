@@ -142,6 +142,7 @@ export type {
   ApprovalRequest,
   ApprovalRequester,
   GraphInterpreterDeps,
+  ItemRevisionFold,
   NodeExecutionContext,
   NodeExecutor,
   NodeOutcome,

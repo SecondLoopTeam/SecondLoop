@@ -1369,9 +1369,19 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         .map((edge) => edge.target),
     );
     const terminalStepKinds = new Set<string>(['node_aborted', 'node_failed', 'node_succeeded']);
+    // An item-scoped abort must only see *its own* item's terminal event (review 复审 #2): a
+    // sibling item finishing published `artifact_ready` with its own `itemKey`, and treating that
+    // as terminal 409'd the abort of a still-waiting item. An event without an `itemKey` is a
+    // whole-step terminal and counts for every item.
+    const sameItem = (event: CanvasStreamEvent): boolean =>
+      itemKey === undefined ||
+      event.itemKey === undefined ||
+      event.itemKey === '' ||
+      event.itemKey === itemKey;
     const terminal = events.find(
       (event) =>
         event.attempt === attempt &&
+        sameItem(event) &&
         ((event.nodeId === nodeId && terminalStepKinds.has(event.kind)) ||
           (producedIds.has(event.nodeId) && event.kind === 'artifact_ready')),
     );
@@ -1383,15 +1393,23 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     // resume route uses: only the first caller to claim `(runId, nodeId, attempt)` proceeds to
     // release sessions and abort jobs; a concurrent resume or a double-click gets 409 instead
     // of having its live container killed out from under it.
+    // The item is part of both the row and its idempotency key (review 复审 #2): without it the
+    // first item's abort wrote `(run, node, '', attempt)` and a sibling item's abort hit that same
+    // primary key, so `onConflictDoNothing` returned nothing and the sibling got a bogus 409.
+    const approvalItemKey = itemKey ?? '';
     const inserted = await deps.db
       .insert(approvals)
       .values({
         runId,
         nodeId,
+        itemKey: approvalItemKey,
         attempt,
         decision: 'reject',
         actorId: identity.actorId,
-        idempotencyKey: `browser-abort-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`,
+        idempotencyKey:
+          itemKey === undefined
+            ? `browser-abort-${checkpointKind}-${runId}-${nodeId}-${String(attempt)}`
+            : `browser-abort-${checkpointKind}-${runId}-${nodeId}-${itemKey}-${String(attempt)}`,
       })
       .onConflictDoNothing()
       .returning({ idempotencyKey: approvals.idempotencyKey });
@@ -1453,10 +1471,14 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       runId,
       nodeId,
       attempt,
+      ...(itemKey === undefined ? {} : { itemKey }),
       seq,
       ts: Date.now(),
       kind: 'node_aborted',
-      payload: { reason: suspended ? 'login_aborted_by_operator' : 'login_abandoned' },
+      payload: {
+        reason: suspended ? 'login_aborted_by_operator' : 'login_abandoned',
+        ...(itemKey === undefined ? {} : { itemKey }),
+      },
     });
 
     return c.json({ ok: true });

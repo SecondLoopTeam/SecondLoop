@@ -692,8 +692,35 @@ describe('GraphInterpreter checkpoints', () => {
         .filter((event) => event.kind === 'checkpoint_waiting')
         .map((event) => event.nodeId),
     ).toEqual(['a-draft', 'a-draft']);
-    expect(result.errors.map((entry) => entry.nodeId)).toEqual(['a-draft']);
+    // The retry succeeded, so the run is not failed by the earlier rejection: a rejection is a
+    // request to redo, and only the final outcome decides the run (review 复审 #4).
+    expect(result.errors).toEqual([]);
+    expect(result.status).toBe('succeeded');
+    // The re-run replaced the rejected bytes; downstream read attempt 2's artifact.
+    expect(result.artifactsByNode.get('a-draft')?.attempt).toBe(2);
+  });
+
+  it('drops the artifact of an aborted step so downstream cannot consume it', async () => {
+    const { interpreter } = harness();
+
+    const result = await interpreter.run({
+      runId: 'run-abort-drop',
+      graph: linearGraph(false),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: async (context) =>
+        context.planned.node.id === 's-draft'
+          ? { status: 'aborted', error: 'operator stopped the step' }
+          : {
+              status: 'succeeded',
+              artifact: envelope(context.planned.node.id, context.planned.inputHash),
+            },
+    });
+
+    expect(result.errors.map((entry) => entry.nodeId)).toEqual(['s-draft']);
     expect(result.status).toBe('failed');
+    // No half-finished artifact is left behind for a fan-in to read (review 复审 #4).
+    expect(result.artifactsByNode.has('a-draft')).toBe(false);
   });
 
   it('does not wait when the artifact does not require approval', async () => {

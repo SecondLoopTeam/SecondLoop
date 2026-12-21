@@ -799,6 +799,30 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
 }
 
 describe('item checkpoints (WP-B3)', () => {
+  it('keeps the manual adjustment artifact\'s own inputHash (review P2)', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const result = await interpreter.run({
+      runId: 'run-adjust-hash',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', listArtifact('a-src', ['e1'])]]),
+      executeNode: succeedItems(),
+      // "Save edits and release": the manual row carries its own input hash.
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'approve:e1',
+        artifact: itemEnvelope('a-mid', 'e1', 'manual-hash'),
+      }),
+    });
+
+    // Overwriting it with the planned hash would make the edit indistinguishable from the AI
+    // draft it replaced, so a later cache lookup read the wrong identity.
+    expect(result.itemArtifacts?.get('a-mid#e1')?.inputHash).toBe('manual-hash');
+  });
+
   it('registers every item pending concurrently even when item concurrency is 1', async () => {
     const { interpreter } = harness();
     const graph = withApprovalOn(singleStepGraph(), 'a-mid');
@@ -1031,7 +1055,9 @@ describe('per-item rejection across a durable replay', () => {
       blackboard: blackboard(),
       workspaceId: 'ws',
       seedArtifacts: new Map([['a-src', source]]),
-      itemRevisionInstructionsByItem: new Map([['s-a#e1', ['make it shorter']]]),
+      itemRevisionInstructionsByItem: new Map([
+        ['s-a#e1', [{ attempt: 1, instruction: 'make it shorter' }]],
+      ]),
       itemConcurrency: 2,
       executeNode: async (context) => {
         calls.push({

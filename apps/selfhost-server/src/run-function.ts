@@ -31,6 +31,7 @@ import {
   type BlackboardSnapshot,
   type CanvasStreamEvent,
   type GraphIR,
+  type ItemRevisionFold,
   type NodeExecutionContext,
   type NodeOutcome,
   type TrialScope,
@@ -876,8 +877,15 @@ export interface ReplayApprovalRowLike extends ReplayItemRowLike {
 export interface ReplayAttemptState {
   /** Artifact-node key (`<artifactId>` or `<artifactId>#<itemKey>`) → highest attempt written. */
   nextAttemptByNode: Array<[string, number]>;
-  /** Artifact-node key → rejection corrections for that item, in decision order. */
-  itemRevisionInstructionsByItem: Array<[string, string[]]>;
+  /**
+   * Artifact-node key → rejection corrections for that item, in decision order, each tagged with
+   * the attempt that produced it.
+   *
+   * The attempt travels with the correction so the interpreter can fold idempotently: a replay
+   * that both seeds from these rows *and* re-enters the parked approval would otherwise append
+   * the same correction twice and drift the retried hash (review 复审 #3).
+   */
+  itemRevisionInstructionsByItem: Array<[string, ItemRevisionFold[]]>;
 }
 
 /**
@@ -941,13 +949,16 @@ export function replayAttemptState(params: {
     bump(entry.nodeId, entry.itemKey, entry.attempt);
   }
 
-  const byItem = new Map<string, string[]>();
+  const byItem = new Map<string, ItemRevisionFold[]>();
   for (const entry of [...params.approvalRows].sort((left, right) => left.attempt - right.attempt)) {
     if (entry.decision !== 'reject') continue;
     const instruction = entry.revisionInstruction;
     if (instruction === null || instruction === undefined || instruction === '') continue;
     for (const key of replayAttemptKeys(params.graph, entry.nodeId, entry.itemKey)) {
-      byItem.set(key, [...(byItem.get(key) ?? []), instruction]);
+      byItem.set(key, [
+        ...(byItem.get(key) ?? []),
+        { attempt: entry.attempt, instruction },
+      ]);
     }
   }
 

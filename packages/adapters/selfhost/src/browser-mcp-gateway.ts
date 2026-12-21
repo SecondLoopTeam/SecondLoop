@@ -1473,11 +1473,27 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       : { itemKey: claims.itemKey };
   }
 
+  /**
+   * The (workspace, run, node, item, attempt) key a session and its in-flight creation are filed
+   * under.
+   *
+   * The item dimension is part of the identity (Issue #52 stage B review P0-4): two items of one
+   * node both run attempt 1, and without it they shared one session — and one container — so
+   * their page navigation crossed over. Shared by `claimIdentity` and the local-access lookup so
+   * the two can never disagree about the key shape (review 复审 #1).
+   */
+  function jobIdentityOf(parts: {
+    workspaceId: string;
+    runId: string;
+    nodeId: string;
+    itemKey?: string | null;
+    attempt: number;
+  }): string {
+    return `${parts.workspaceId}\u0000${parts.runId}\u0000${parts.nodeId}\u0000${parts.itemKey ?? ''}\u0000${String(parts.attempt)}`;
+  }
+
   function claimIdentity(claims: BrowserMcpTokenClaims): string {
-    // The item dimension is part of the identity (Issue #52 stage B review P0-4): two items of
-    // one node both run attempt 1, and without it they shared one session — and one container
-    // — so their page navigation crossed over.
-    return `${claims.workspaceId}\u0000${claims.runId}\u0000${claims.nodeId}\u0000${claims.itemKey ?? ''}\u0000${String(claims.attempt)}`;
+    return jobIdentityOf(claims);
   }
 
   function signPayload(encoded: string): string {
@@ -1580,7 +1596,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
               ? claims.allowedDomains
               : (profileAllowedDomains ?? []),
           ...(initialUrl === undefined ? {} : { initialUrl }),
-          runContext: { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+          runContext: {
+            runId: claims.runId,
+            nodeId: claims.nodeId,
+            attempt: claims.attempt,
+            ...checkpointItemKey(claims),
+          },
           // Metadata only (core still requires the fields); the provider no longer kills a
           // live session by wall-clock or idle timer (Issue #30 §1.1.1-F).
           maxDurationSec: 31_536_000,
@@ -1687,12 +1708,34 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   ): { sessionId: string; claims: BrowserMcpTokenClaims } | undefined {
     const known = findSessionBySessionId(request.sessionId);
     if (known !== undefined) return known;
-    if (request.runContext !== undefined) {
-      const identity = `${request.workspaceId}\u0000${request.runContext.runId}\u0000${request.runContext.nodeId}\u0000${String(request.runContext.attempt)}`;
-      const claims = creatingClaims.get(identity);
-      if (claims !== undefined) return { sessionId: request.sessionId, claims };
-    }
-    return undefined;
+    const context = request.runContext;
+    if (context === undefined) return undefined;
+    // Exact 5-segment hit first (review 复审 #1): the previous 4-segment key stopped matching once
+    // `claimIdentity` grew the item dimension, so a `local_network_access` prompt raised during
+    // session creation was denied even though the claim was right there.
+    const direct = creatingClaims.get(
+      jobIdentityOf({
+        workspaceId: request.workspaceId,
+        runId: context.runId,
+        nodeId: context.nodeId,
+        itemKey: context.itemKey,
+        attempt: context.attempt,
+      }),
+    );
+    if (direct !== undefined) return { sessionId: request.sessionId, claims: direct };
+    // A page created before its item claim named itself carries no `itemKey`. Accept a coarser
+    // (workspace, run, node, attempt) match only when it is unambiguous; with several items
+    // mid-creation, guessing would park this prompt on the wrong item, so deny instead.
+    const candidates = [...creatingClaims.values()].filter(
+      (claims) =>
+        claims.workspaceId === request.workspaceId &&
+        claims.runId === context.runId &&
+        claims.nodeId === context.nodeId &&
+        claims.attempt === context.attempt,
+    );
+    return candidates.length === 1
+      ? { sessionId: request.sessionId, claims: candidates[0] as BrowserMcpTokenClaims }
+      : undefined;
   }
 
   /**
