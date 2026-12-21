@@ -40,6 +40,9 @@ const MIGRATIONS = [
   '0013_run_lifecycle.sql',
   // Issue #52 follow-up: non-destructive auto_prune_enabled opt-in column.
   '0014_run_retention_auto_prune.sql',
+  // Issue #52 stage B: item dimension (run_items + item_key on the run/result/approval/job/
+  // insight/event tables). The runtime insert references item_key, so the harness must apply it.
+  '0015_item_dimension.sql',
 ];
 
 export interface TestDatabase {
@@ -134,6 +137,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
     table: 'run_retention_settings',
     column: 'auto_prune_enabled',
   },
+  // 0015 creates `run_items` and adds `item_key` to several tables. Guard on the
+  // `sandbox_results.item_key` column it adds so a re-run of the whole file is a no-op.
+  '0015_item_dimension.sql': { table: 'sandbox_results', column: 'item_key' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

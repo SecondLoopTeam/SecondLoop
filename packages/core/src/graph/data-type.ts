@@ -18,6 +18,28 @@ export function mediaMatches(upstream: MediaKind, downstream: MediaKind): boolea
 }
 
 /**
+ * The type of one element of a list-typed spec (Issue #52 stage B).
+ *
+ * For an `element`-fanout edge the wire is not "a list" but "one element at a time", so the
+ * two-layer comparison must run on the element, not on the whole list. When the spec declares
+ * `elementType` that is authoritative; otherwise the element is the spec's own carrier and
+ * field contract with `cardinality` narrowed to `single` — which is what makes a `list`
+ * producer and a `single` consumer line up instead of failing on cardinality.
+ */
+export function elementTypeOf(spec: DataTypeSpec): DataTypeSpec {
+  if (spec.elementType !== undefined) {
+    return { ...spec.elementType, cardinality: 'single' };
+  }
+  return {
+    media: spec.media,
+    cardinality: 'single',
+    ...(spec.semanticTag === undefined ? {} : { semanticTag: spec.semanticTag }),
+    ...(spec.requiredFields === undefined ? {} : { requiredFields: spec.requiredFields }),
+    ...(spec.mediaConstraints === undefined ? {} : { mediaConstraints: spec.mediaConstraints }),
+  };
+}
+
+/**
  * `list` satisfies `single` only when the consumer explicitly accepts a list, which it
  * does not declare separately — so cardinality is identity too.
  *

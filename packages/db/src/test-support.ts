@@ -92,6 +92,7 @@ const DDL = [
     "seq" integer NOT NULL,
     "node_id" text NOT NULL,
     "attempt" integer NOT NULL,
+    "item_key" text,
     "ts" bigint NOT NULL,
     "kind" text NOT NULL,
     "payload" jsonb NOT NULL,
@@ -100,6 +101,7 @@ const DDL = [
   `CREATE TABLE "sandbox_results" (
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL,
     "status" text NOT NULL,
@@ -110,12 +112,13 @@ const DDL = [
     "logs" text,
     "applied_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
-  `CREATE UNIQUE INDEX "sandbox_results_attempt_idx" ON "sandbox_results" USING btree ("run_id","node_id","attempt")`,
+  `CREATE UNIQUE INDEX "sandbox_results_attempt_idx" ON "sandbox_results" USING btree ("run_id","node_id","item_key","attempt")`,
   `CREATE TABLE "skill_run_insights" (
     "id" text PRIMARY KEY NOT NULL,
     "workspace_id" text NOT NULL,
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "skill_id" text NOT NULL,
     "skill_version" text NOT NULL,
@@ -126,7 +129,7 @@ const DDL = [
     "signals" jsonb NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
-  `CREATE UNIQUE INDEX "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","attempt")`,
+  `CREATE UNIQUE INDEX "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","item_key","attempt")`,
   `CREATE INDEX "skill_run_insights_run_idx" ON "skill_run_insights" USING btree ("run_id")`,
   `CREATE TABLE "skill_evolution_proposals" (
     "id" text PRIMARY KEY NOT NULL,

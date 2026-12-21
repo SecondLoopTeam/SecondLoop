@@ -123,7 +123,7 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}}',
-  '- {"kind":"connect","edge":{"source","target","slot","kind"?}}',
+  '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
   '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
@@ -150,6 +150,8 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
   '- Do not change any node outside your scope.',
   '- `connect.edge.source` / `target` are existing node ids, or ids you add earlier in the SAME mutation list.',
   '- Every step must declare at least one output port; a step that produces nothing fails validation.',
+  '- `connect.edge.fanout` 仅是意图：源为 list、目标端口为 single 且需逐项处理时传 `"element"`，服务端据此推导；否则按 `whole`（整份列表作为一个输入），不传即 `whole`（旧图语义不变）。',
+  '- `connect.edge.lineageInherit` 为布尔意图：为 `true` 时下游产物按源条目同源派生并沿用源条目的稳定标识（仅在 fanout=element 时有意义，缺省 false）。运行时的具体标识由系统推导，不会出现在连接或 mutation 中。',
 ];
 
 /**

@@ -40,6 +40,16 @@ export interface InputHashComponents {
   humanRevisionInstructions: readonly string[];
   /** 0 for the first pass; incremented per quality-loop iteration. */
   loopIteration: number;
+  /**
+   * Item-dimension identity (Issue #52 stage B). Derived by the runtime from the source item;
+   * never on the canvas / in a mutation. Two runs of the same step over different items must
+   * not share a cache entry even when everything else is byte-identical, so each is folded in
+   * when present. Omitted by whole-step callers, keeping their hash byte-identical to before.
+   */
+  lineageId?: string;
+  itemKey?: string;
+  /** Hash of the concrete skill variant that actually ran, when one was used. */
+  actualVariantHash?: string;
 }
 
 export function computeInputHash(components: InputHashComponents): string {
@@ -52,6 +62,11 @@ export function computeInputHash(components: InputHashComponents): string {
       blackboardContentHash: components.blackboardContentHash,
       revisionInstructions: components.humanRevisionInstructions,
       loopIteration: components.loopIteration,
+      // `canonicalJson` drops `undefined` entries, so whole-step callers that omit these
+      // produce exactly the pre-stage-B bytes while item callers fold their identity in.
+      lineageId: components.lineageId,
+      itemKey: components.itemKey,
+      actualVariantHash: components.actualVariantHash,
     }),
   );
 }

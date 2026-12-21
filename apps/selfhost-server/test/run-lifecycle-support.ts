@@ -43,7 +43,7 @@ export const DDL = [
   )`,
   `CREATE TABLE "canvas_events" (
     "run_id" text NOT NULL, "seq" integer NOT NULL, "node_id" text NOT NULL,
-    "attempt" integer NOT NULL, "ts" bigint NOT NULL, "kind" text NOT NULL,
+    "attempt" integer NOT NULL, "item_key" text, "ts" bigint NOT NULL, "kind" text NOT NULL,
     "payload" jsonb NOT NULL, PRIMARY KEY ("run_id", "seq")
   )`,
   `CREATE TABLE "artifacts" (
@@ -54,26 +54,26 @@ export const DDL = [
     "origin" text DEFAULT 'run' NOT NULL, "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "sandbox_results" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL, "status" text NOT NULL, "artifacts" jsonb DEFAULT '[]' NOT NULL,
     "usage" jsonb, "error" text, "process_summary" jsonb, "logs" text,
     "applied_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "approvals" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "decision" text NOT NULL, "selected_branch_node_id" text, "annotations" text,
     "revision_instruction" text, "actor_id" text NOT NULL, "idempotency_key" text NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT "approvals_pk" PRIMARY KEY ("run_id", "node_id", "attempt")
+    CONSTRAINT "approvals_pk" PRIMARY KEY ("run_id", "node_id", "item_key", "attempt")
   )`,
   `CREATE TABLE "active_jobs" (
-    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "job_id" text NOT NULL, "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-    PRIMARY KEY ("run_id", "node_id")
+    PRIMARY KEY ("run_id", "node_id", "item_key")
   )`,
   `CREATE TABLE "skill_run_insights" (
     "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "run_id" text NOT NULL,
-    "node_id" text NOT NULL, "attempt" integer NOT NULL, "skill_id" text NOT NULL,
+    "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL, "skill_id" text NOT NULL,
     "skill_version" text NOT NULL, "variant_id" text, "outcome" text NOT NULL,
     "trigger_reason" text, "summary" jsonb NOT NULL, "signals" jsonb NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL

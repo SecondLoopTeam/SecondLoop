@@ -109,7 +109,9 @@ export function createCasRepository(db: RepositoryDb) {
         .insert(activeJobs)
         .values({ runId, nodeId, attempt, jobId, updatedAt: new Date() })
         .onConflictDoUpdate({
-          target: [activeJobs.runId, activeJobs.nodeId],
+          // Issue #52 stage B: the active_jobs primary key widened to include item_key (the
+          // whole-step case writes ''), so the conflict target must name it too.
+          target: [activeJobs.runId, activeJobs.nodeId, activeJobs.itemKey],
           set: { attempt, jobId, updatedAt: new Date() },
         });
     },

@@ -128,11 +128,16 @@ export const activeJobs = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /**
+     * Per-item identity (Issue #52 stage B). `''` is the whole-step case, so every existing
+     * (run, node) key is preserved unchanged; a real itemKey adds a distinct per-item row.
+     */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     jobId: text('job_id').notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId, table.itemKey] })],
 );
 
 export const approvals = pgTable(
@@ -140,6 +145,8 @@ export const approvals = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item approval (Issue #52 stage B); `''` keeps every whole-step key unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     decision: text('decision').notNull(),
     selectedBranchNodeId: text('selected_branch_node_id'),
@@ -151,7 +158,7 @@ export const approvals = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    primaryKey({ columns: [table.runId, table.nodeId, table.attempt] }),
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
     uniqueIndex('approvals_idempotency_idx').on(table.idempotencyKey),
   ],
 );
@@ -188,6 +195,9 @@ export const canvasEvents = pgTable(
     seq: integer('seq').notNull(),
     nodeId: text('node_id').notNull(),
     attempt: integer('attempt').notNull(),
+    /** Per-item annotation (Issue #52 stage B). Nullable and outside the key: an event may
+     * belong to a whole-step node (`null`) or to one item of an element-fanout step. */
+    itemKey: text('item_key'),
     ts: bigint('ts', { mode: 'number' }).notNull(),
     kind: text('kind').notNull(),
     payload: jsonb('payload').notNull(),
@@ -200,6 +210,8 @@ export const sandboxResults = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item result (Issue #52 stage B); `''` is the whole-step case, old keys unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     /** A replayed callback carries the same key and must not apply twice. */
     idempotencyKey: text('idempotency_key').notNull(),
@@ -224,11 +236,51 @@ export const sandboxResults = pgTable(
     appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    // One delivery per (run, node, attempt): a node that timed out and was retried
-    // gets a fresh attempt number, so this never swallows a legitimate second result.
-    uniqueIndex('sandbox_results_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    // One delivery per (run, node, item, attempt): a whole-step callback carries itemKey '',
+    // so this reduces to the old (run, node, attempt) key for every pre-stage-B row.
+    uniqueIndex('sandbox_results_attempt_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.attempt,
+    ),
     uniqueIndex('sandbox_results_idempotency_idx').on(table.idempotencyKey),
     index('sandbox_results_run_idx').on(table.runId),
+  ],
+);
+
+/**
+ * One row per (run, node, item, attempt): the item-dimension execution state (Issue #52 stage B).
+ *
+ * A whole-step node writes a single row with `itemKey = ''`; an element-fanout node writes one
+ * row per source item. `lineageId` groups the items derived from the same source lineage and is
+ * **derived at runtime** — it never appears on the canvas or in a mutation. `state` is a closed
+ * per-item lifecycle string; `variantHash`/`inputHash` record what actually ran so a replayed
+ * item is reproducible and cache-checkable. No foreign keys, matching the rest of this schema.
+ */
+export const runItems = pgTable(
+  'run_items',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /** Derived key of the source item; `''` is the whole-step case. */
+    itemKey: text('item_key').notNull(),
+    /** Derived lineage grouping; null when the item has no source lineage. */
+    lineageId: text('lineage_id'),
+    attempt: integer('attempt').notNull().default(0),
+    state: text('state').notNull(),
+    /** Hash of the concrete skill variant that ran, when a variant was used. */
+    variantHash: text('variant_hash'),
+    /** Per-item input hash (folds itemKey/lineageId so items never share a cache entry). */
+    inputHash: text('input_hash'),
+    error: text('error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
+    index('run_items_run_node_idx').on(table.runId, table.nodeId),
+    index('run_items_state_idx').on(table.runId, table.state),
   ],
 );
 
@@ -563,6 +615,8 @@ export const skillRunInsights = pgTable(
     workspaceId: text('workspace_id').notNull(),
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /** Per-item insight (Issue #52 stage B); `''` keeps every whole-step key unchanged. */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     skillId: text('skill_id').notNull(),
     skillVersion: text('skill_version').notNull(),
@@ -577,8 +631,14 @@ export const skillRunInsights = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    // One recorded attempt; a replayed callback lands on the same key instead of double-counting.
-    uniqueIndex('skill_run_insights_attempt_idx').on(table.runId, table.nodeId, table.attempt),
+    // One recorded attempt per item; a replayed callback lands on the same key instead of
+    // double-counting. `itemKey=''` reduces to the old (run, node, attempt) key.
+    uniqueIndex('skill_run_insights_attempt_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.attempt,
+    ),
     // Insights are read one run at a time when a run finishes.
     index('skill_run_insights_run_idx').on(table.runId),
   ],

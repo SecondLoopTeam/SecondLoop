@@ -14,6 +14,12 @@ const migrationSql = readFileSync(
   new URL('../migrations/0011_skill_evolution.sql', import.meta.url),
   'utf8',
 );
+// Issue #52 stage B widened skill_run_insights with `item_key`, so a schema column can be
+// added by a later migration than 0011; the per-column check below searches both.
+const itemDimensionMigrationSql = readFileSync(
+  new URL('../migrations/0015_item_dimension.sql', import.meta.url),
+  'utf8',
+);
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -43,7 +49,7 @@ describe('skill evolution schema (Issue #42)', () => {
       ]),
     );
     for (const name of names) {
-      expect(migrationSql).toContain(`"${name}"`);
+      expect(`${migrationSql}\n${itemDimensionMigrationSql}`).toContain(`"${name}"`);
     }
     expect(migrationSql).toContain(
       'CREATE UNIQUE INDEX IF NOT EXISTS "skill_run_insights_attempt_idx" ON "skill_run_insights" USING btree ("run_id","node_id","attempt")',

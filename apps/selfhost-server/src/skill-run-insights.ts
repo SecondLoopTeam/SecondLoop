@@ -597,7 +597,14 @@ export async function upsertSkillRunInsights(
       signals: draft.signals,
     })
     .onConflictDoUpdate({
-      target: [skillRunInsights.runId, skillRunInsights.nodeId, skillRunInsights.attempt],
+      // Issue #52 stage B: the skill_run_insights unique key widened to include item_key (the
+      // whole-step case writes ''), so the conflict target must name it too.
+      target: [
+        skillRunInsights.runId,
+        skillRunInsights.nodeId,
+        skillRunInsights.itemKey,
+        skillRunInsights.attempt,
+      ],
       set: {
         workspaceId: draft.workspaceId,
         skillId: draft.skillId,

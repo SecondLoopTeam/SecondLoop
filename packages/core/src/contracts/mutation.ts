@@ -144,6 +144,19 @@ export type GraphMutation =
         condition?: string;
         maxIterations?: number;
         id?: string;
+        /**
+         * Requested fan-out *intent* only (Issue #52 stage B). `element` asks to process each
+         * source list item individually; the applied graph stores `fanout: 'element'` only when
+         * the endpoints are genuinely `list -> single`, otherwise it is downgraded to `whole`.
+         * Omitted means `whole`, which keeps every pre-stage-B connection unchanged.
+         */
+        fanout?: BipartiteEdge['fanout'];
+        /**
+         * Intent bit: the outputs keep the source item's identity (`elementId`) so reordering
+         * and filtered subsets stay traceable. Only meaningful with an `element` fan-out. It is
+         * a boolean intent; a concrete lineage id is derived at runtime and never travels here.
+         */
+        lineageInherit?: boolean;
       };
     }
   | { kind: 'disconnect'; edgeId: string }

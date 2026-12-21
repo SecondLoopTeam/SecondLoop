@@ -58,7 +58,7 @@ export {
   shortHash,
 } from './shared-path.js';
 
-export { cardinalityMatches, compareDataTypes, mediaMatches, worstState } from './data-type.js';
+export { cardinalityMatches, compareDataTypes, elementTypeOf, mediaMatches, worstState } from './data-type.js';
 
 export type {
   ExecutionWave,
@@ -86,6 +86,16 @@ export {
 } from './topology.js';
 
 export { manualInputHash, pickArtifactRow, relayInputHash } from './artifact-selection.js';
+
+export type {
+  LineageOutputError,
+  LineageOutputErrorCode,
+  LineageOutputItem,
+  LineageOutputMode,
+  LineageOutputValidation,
+  ValidateLineageOutputParams,
+} from './lineage.js';
+export { validateLineageOutput } from './lineage.js';
 
 export type {
   ExecutionPlan,

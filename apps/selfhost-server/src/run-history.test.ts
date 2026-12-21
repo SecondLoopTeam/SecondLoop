@@ -627,6 +627,7 @@ const DDL = [
   `CREATE TABLE "approvals" (
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "decision" text NOT NULL,
     "selected_branch_node_id" text,
@@ -635,7 +636,7 @@ const DDL = [
     "actor_id" text NOT NULL,
     "idempotency_key" text NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT "approvals_run_id_node_id_attempt_pk" PRIMARY KEY("run_id","node_id","attempt")
+    CONSTRAINT "approvals_run_id_node_id_item_key_attempt_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
   )`,
 ];
 
