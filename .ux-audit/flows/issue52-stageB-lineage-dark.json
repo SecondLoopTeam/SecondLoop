@@ -1,0 +1,23 @@
+{
+  "targetType": "web",
+  "name": "issue52-stageB-lineage-dark",
+  "description": "Issue #52 阶段B：graph-lineage-demo 暗色同源/独立并发场景。打开并发 2 · 同源续跑抽屉，断言暗色下热继承条、同源血统选中、样本试跑入口可见且 truncation/contrast 探针零命中。纯只读。",
+  "url": "{{baseUrl}}/?graph=graph-lineage-demo&run=run-lineage-1",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "dark",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=graph-lineage-demo&run=run-lineage-1" },
+    { "name": "settle", "action": "wait", "ms": 2200 },
+    { "name": "step-card-visible", "action": "assert", "expect": { "visible": "div.react-flow__node:has-text(\"并发 2 · 同源续跑\")" } },
+    { "name": "open-drawer", "action": "click", "target": "div.react-flow__node:has-text(\"并发 2 · 同源续跑\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "panel-visible", "action": "assert", "expect": { "visible": "[data-concurrency-panel=\"true\"]" } },
+    { "name": "hot-bar-visible", "action": "assert", "expect": { "visible": "[data-hot-inherit-bar=\"true\"]" } },
+    { "name": "hot-applied-v3", "action": "assert", "expect": { "text": "热继承进化：已应用 v3" } },
+    { "name": "hot-pending-1", "action": "assert", "expect": { "text": "串行合并队列 1 条待吸收" } },
+    { "name": "lineage-same-selected", "action": "assert", "expect": { "visible": "[data-lineage-option=\"same-source\"][aria-pressed=\"true\"]" } },
+    { "name": "sample-picker", "action": "assert", "expect": { "visible": "[data-sample-picker=\"true\"]" } },
+    { "name": "sample-trial-button", "action": "assert", "expect": { "visible": "[data-run-sample-trial=\"true\"]" } },
+    { "name": "probe-drawer-dark", "action": "assert", "probe": ["truncation", "contrast"] }
+  ]
+}
