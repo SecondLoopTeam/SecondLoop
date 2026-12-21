@@ -3063,7 +3063,15 @@ export function App() {
           : `artifact-${crypto.randomUUID()}`;
       let mutations: GraphMutation[];
       if (choice.kind === 'skill') {
-        mutations = buildStepFromSkill(choice.skill, { stepId: newId, artifactNodeId: sourceNodeId });
+        // The upstream artifact decides whether the new step's first input is a whole-list
+        // wire or a per-item (element) one, so its declared type has to reach the builder.
+        const source = current.nodes.find((node) => node.id === sourceNodeId);
+        if (source === undefined || source.nodeType !== 'artifact') return;
+        mutations = buildStepFromSkill(choice.skill, {
+          stepId: newId,
+          artifactNodeId: sourceNodeId,
+          artifactType: source.dataType,
+        });
       } else {
         const source = current.nodes.find((node) => node.id === sourceNodeId);
         if (source === undefined || source.nodeType !== 'step') return;

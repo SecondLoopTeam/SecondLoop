@@ -6,7 +6,8 @@ import type {
   StepNode,
   TypeMatchState,
 } from '@secondloop/core';
-import { compareDataTypes, DEFAULT_STEP_BUDGET } from '@secondloop/core';
+import { DEFAULT_STEP_BUDGET } from '@secondloop/core';
+import { compareEdgeTypes, elementFanoutFor } from './edge-types.js';
 import type { SkillOption } from './skill-variant.js';
 
 /**
@@ -105,7 +106,10 @@ export function rankSkillsForArtifact(
 function bestInputState(upstream: DataTypeSpec, skill: SkillOption): TypeMatchState {
   let best: TypeMatchState = 'incompatible';
   for (const port of skill.inputs) {
-    const { state } = compareDataTypes(upstream, port.dataType);
+    // A list upstream feeding a single port is a per-item (element) connection, so it is
+    // judged against the element type — the same rule the drop pre-check and core use.
+    const fanout = elementFanoutFor(upstream, port.dataType, true);
+    const { state } = compareEdgeTypes(upstream, port.dataType, fanout);
     if (SEVERITY[state] > SEVERITY[best]) best = state;
   }
   return best;
@@ -196,12 +200,17 @@ export { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE } from './node-size.js';
  * The slot is the skill's first input port. Picking the first rather than the best-matching
  * port is intentional: the operator already chose the skill, and the picker sorted compatible
  * skills first, so the first port is the one that skill presents for this upstream.
+ *
+ * When the upstream is a list and that first port is a single, the connection is genuinely
+ * per-item, so it carries `fanout: 'element'` — otherwise the server would store a `whole`
+ * edge that fails the strict cardinality check on the next render.
  */
 export function buildStepFromSkill(
   skill: SkillOption,
-  params: { stepId: string; artifactNodeId: string },
+  params: { stepId: string; artifactNodeId: string; artifactType: DataTypeSpec },
 ): GraphMutation[] {
   const firstInput = skill.inputs[0]!;
+  const fanout = elementFanoutFor(params.artifactType, firstInput.dataType, true);
   const node: StepNode = {
     id: params.stepId,
     nodeType: 'step',
@@ -218,7 +227,12 @@ export function buildStepFromSkill(
     { kind: 'addStep', node },
     {
       kind: 'connect',
-      edge: { source: params.artifactNodeId, target: params.stepId, slot: firstInput.slot },
+      edge: {
+        source: params.artifactNodeId,
+        target: params.stepId,
+        slot: firstInput.slot,
+        ...(fanout === 'element' ? { fanout: 'element' as const } : {}),
+      },
     },
   ];
 }
