@@ -1,9 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { describeStoragePortContract } from '@secondloop/adapter-tests';
-import { createLocalStorage, type LocalStorage } from '../src/storage.js';
+import { createLocalStorage, workspaceObjectKey, type LocalStorage } from '../src/storage.js';
+
+/** Unique-per-call segment so each case starts from an empty namespace. */
+function uid(prefix: string): string {
+  return `${prefix}-${randomUUID()}`;
+}
 
 /**
  * Storage needs no external service: the adapter's whole substrate is a temp directory.
@@ -213,5 +219,76 @@ describe('LocalStorage same-origin safety headers (F-01)', () => {
     const url = await storage.getDownloadUrl('safety/plain.png');
     const response = await storage.handleHttpRequest(new Request(`${url}&download=1&name=a.png`));
     expect((response.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+  });
+});
+
+describe('LocalStorage workspace key prefix + legacy double-read (Issue #52)', () => {
+  it('workspaceObjectKey namespaces a key under ws/<workspaceId>/', () => {
+    expect(workspaceObjectKey('ws-1', 'artifacts/run/n/0/x.md')).toBe(
+      'ws/ws-1/artifacts/run/n/0/x.md',
+    );
+    // A leading slash on the inner key is normalized away rather than doubling the separator.
+    expect(workspaceObjectKey('ws-1', '/uploads/x.bin')).toBe('ws/ws-1/uploads/x.bin');
+  });
+
+  it('reads an object written under the new workspace path', async () => {
+    const key = workspaceObjectKey('ws-new', `artifacts/new-${uid('run')}/report.md`);
+    await storage.putObject(key, new TextEncoder().encode('new-path').buffer as ArrayBuffer, 'text/markdown');
+    const bytes = await storage.readObject(key);
+    expect(new TextDecoder().decode(bytes)).toBe('new-path');
+  });
+
+  it('falls back to the legacy path when the new workspace key does not exist', async () => {
+    // Write only at the legacy layout (as pre-#52 objects were stored).
+    const legacyKey = `artifacts/legacy-${uid('run')}/node/0/report.md`;
+    await storage.putObject(
+      legacyKey,
+      new TextEncoder().encode('legacy-bytes').buffer as ArrayBuffer,
+      'text/markdown',
+    );
+
+    // Reading through the new namespace resolves the fallback.
+    const newKey = workspaceObjectKey('ws-legacy', legacyKey);
+    const bytes = await storage.readObject(newKey);
+    expect(new TextDecoder().decode(bytes)).toBe('legacy-bytes');
+
+    // The signed download path resolves it too, so a browser GET still works.
+    const url = await storage.getDownloadUrl(newKey);
+    const response = await storage.handleHttpRequest(new Request(url));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('legacy-bytes');
+  });
+
+  it('prefers the new path over the legacy fallback when both exist', async () => {
+    const legacyKey = `runs/dual-${uid('run')}/out.txt`;
+    const newKey = workspaceObjectKey('ws-dual', legacyKey);
+    await storage.putObject(legacyKey, new TextEncoder().encode('legacy').buffer as ArrayBuffer, 'text/plain');
+    await storage.putObject(newKey, new TextEncoder().encode('new').buffer as ArrayBuffer, 'text/plain');
+
+    const bytes = await storage.readObject(newKey);
+    expect(new TextDecoder().decode(bytes)).toBe('new');
+  });
+
+  it('does not fall back for a key outside the workspace namespace', async () => {
+    // A legacy key read directly never consults a fallback (there is no prefix to strip).
+    await expect(storage.readObject(`artifacts/missing-${uid('run')}/x`)).rejects.toThrow();
+  });
+
+  it('listObjects/deleteObjects operate on the workspace prefix', async () => {
+    const workspaceId = `ws-${uid('scope')}`;
+    const prefix = `${workspaceObjectKey(workspaceId, 'artifacts')}/`;
+    const a = workspaceObjectKey(workspaceId, 'artifacts/a.txt');
+    const b = workspaceObjectKey(workspaceId, 'artifacts/nested/b.txt');
+    await storage.putObject(a, new TextEncoder().encode('aa').buffer as ArrayBuffer, 'text/plain');
+    await storage.putObject(b, new TextEncoder().encode('bbb').buffer as ArrayBuffer, 'text/plain');
+
+    const listed = await storage.listObjects(prefix);
+    const byKey = new Map(listed.map((object) => [object.key, object.size]));
+    expect(byKey.get(a)).toBe(2);
+    expect(byKey.get(b)).toBe(3);
+
+    const removed = await storage.deleteObjects({ prefix });
+    expect(removed).toBe(2);
+    await expect(storage.listObjects(prefix)).resolves.toEqual([]);
   });
 });

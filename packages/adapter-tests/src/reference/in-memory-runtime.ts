@@ -97,6 +97,34 @@ export function createInMemoryStorage(): StoragePort {
     async deleteObject(key): Promise<void> {
       objects.delete(key);
     },
+
+    async listObjects(prefix: string): Promise<{ key: string; size: number }[]> {
+      const out: { key: string; size: number }[] = [];
+      for (const [key, value] of objects) {
+        if (key.startsWith(prefix)) out.push({ key, size: value.bytes.byteLength });
+      }
+      return out;
+    },
+
+    async deleteObjects({ keys, prefix }): Promise<number> {
+      const targets = new Set<string>(keys ?? []);
+      if (prefix !== undefined) {
+        for (const key of objects.keys()) {
+          if (key.startsWith(prefix)) targets.add(key);
+        }
+      }
+      let deleted = 0;
+      for (const key of targets) {
+        if (objects.delete(key)) deleted += 1;
+      }
+      return deleted;
+    },
+
+    async readObject(key): Promise<Uint8Array> {
+      const entry = objects.get(key);
+      if (entry === undefined) throw new Error(`object not found: ${key}`);
+      return new Uint8Array(entry.bytes);
+    },
   };
 }
 

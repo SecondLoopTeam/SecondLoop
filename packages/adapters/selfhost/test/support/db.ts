@@ -36,6 +36,8 @@ const MIGRATIONS = [
   // 0012 extends `browser_profiles` with the Issue #47 named-account columns; the drizzle
   // insert references them, so the harness must apply it alongside 0006.
   '0012_environment_management.sql',
+  // Issue #52 stage A: runs.favorite/locked_at, sandbox_results.logs, run_retention_settings.
+  '0013_run_lifecycle.sql',
 ];
 
 export interface TestDatabase {
@@ -121,6 +123,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // new `environment_variable_history.workspace_id` column so a database that already has the
   // earlier environment-management tables still gets the P1-2 tenant column and the P0-2 backfills applied.
   '0012_environment_management.sql': { table: 'environment_variable_history', column: 'workspace_id' },
+  // 0013 creates `run_retention_settings` and adds the two `runs` columns; guard on the
+  // table so a re-run of the whole file (its ALTERs use IF NOT EXISTS) is a no-op.
+  '0013_run_lifecycle.sql': 'run_retention_settings',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

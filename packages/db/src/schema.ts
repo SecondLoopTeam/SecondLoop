@@ -50,6 +50,18 @@ export const runs = pgTable(
      */
     baseRunId: text('base_run_id'),
     status: text('status').notNull(),
+    /**
+     * Operator bookmark (Issue #52 milestone 1). A favourite run is never pruned by the
+     * retention sweep regardless of `keep_last_n` / `keep_days`, unless it is explicitly
+     * unfavourited. Defaults to false so every existing row keeps its current lifecycle.
+     */
+    favorite: boolean('favorite').notNull().default(false),
+    /**
+     * When the run history was locked (Issue #52). A non-null `locked_at` pins the run and
+     * everything below it (artifacts, sandbox results, objects) against the retention sweep,
+     * so an operator can keep a known-good snapshot indefinitely. `null` = not locked.
+     */
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -201,6 +213,14 @@ export const sandboxResults = pgTable(
      * or binary payloads; nullable because pre-#42 rows and summary-less callbacks have none.
      */
     processSummary: jsonb('process_summary').$type<SkillProcessSummary>(),
+    /**
+     * Desensitised, truncated container log for this attempt (Issue #52). Scrubbed of secrets
+     * before it lands here (never plaintext/binary), and capped by the writer. Nullable because
+     * pre-#52 rows and log-less callbacks have none. Kept as a column on the existing result
+     * row rather than a separate table: a log is strictly 1:1 with (run, node, attempt) and
+     * the row already carries that key, so a new table would only add a join and a lifecycle.
+     */
+    logs: text('logs'),
     appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -746,4 +766,35 @@ export const accessAuditEvents = pgTable(
       table.createdAt,
     ),
   ],
+);
+
+/**
+ * Run-retention policy (Issue #52 milestone 1 stage A).
+ *
+ * One row per scope. `workspace_id` plus `graph_id` is the key: an empty `graph_id` (`''`) is
+ * the workspace-global default, and a concrete `graph_id` is a per-workflow override. The
+ * composite primary key is deliberate — it is what lets a later writer upsert with a single
+ * `INSERT ... ON CONFLICT (workspace_id, graph_id) DO UPDATE`, honouring the no-transaction /
+ * idempotent-single-statement rule instead of a read-modify-write.
+ *
+ * `keep_last_n` and `keep_days` are nullable: null means "not configured for this dimension".
+ * `permanent` pins every run in scope regardless of the two above. The workdir TTLs bound how
+ * long a successful / failed container working directory is kept after the run settles.
+ * (`workspace_id` reuses the same text id as every other table; there is no foreign key,
+ * matching the rest of this schema.)
+ */
+export const runRetentionSettings = pgTable(
+  'run_retention_settings',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    /** `''` = the workspace-global default; a concrete id narrows the policy to one workflow. */
+    graphId: text('graph_id').notNull().default(''),
+    keepLastN: integer('keep_last_n'),
+    keepDays: integer('keep_days'),
+    permanent: boolean('permanent').notNull().default(false),
+    workdirSuccessTtlHours: integer('workdir_success_ttl_hours').notNull().default(24),
+    workdirFailTtlHours: integer('workdir_fail_ttl_hours').notNull().default(168),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.graphId] })],
 );
