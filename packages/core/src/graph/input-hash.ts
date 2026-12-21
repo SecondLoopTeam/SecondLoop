@@ -7,6 +7,7 @@ import type {
   SecretRef,
   SharedAssetMeta,
   SharedParamMeta,
+  SkillVariantOverride,
   StepNode,
 } from '../contracts/graph.js';
 import { canonicalJson, sha256Hex } from '../crypto/index.js';
@@ -86,6 +87,19 @@ export function computeInputHash(components: InputHashComponents): string {
 export function actualVariantHash(node: StepNode): string | undefined {
   const variant = node.skillRef?.variant;
   if (variant === undefined) return undefined;
+  return skillVariantHash(variant);
+}
+
+/**
+ * The hash identifying one concrete variant body (Issue #52 stage B).
+ *
+ * The single definition of "which variant ran": `actualVariantHash` derives it from a node,
+ * a run item records it in `run_items.variant_hash`, and a runtime hot-inheritance override
+ * stores it so the scheduler can compare a recorded variant with the draft without re-deriving
+ * it from a graph it did not load. Two implementations would let a cache key and a trace record
+ * disagree about the same body.
+ */
+export function skillVariantHash(variant: SkillVariantOverride): string {
   const scripts = variant.scripts;
   const hasScripts = scripts !== undefined && Object.keys(scripts).length > 0;
   return sha256Hex(

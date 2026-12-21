@@ -119,6 +119,27 @@ export const DDL = [
     "expires_at" timestamp with time zone NOT NULL, "closed_at" timestamp with time zone,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
+  // Issue #52 stage B (WP-B4): the run-scoped evolution side state the cleanup cascade and the
+  // hot-inheritance status route read (variant override, single-writer claim, absorb queue).
+  `CREATE TABLE "run_node_variant_overrides" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL, "proposal_id" text, "variant_hash" text NOT NULL,
+    "variant" jsonb NOT NULL, "applied_revision" integer DEFAULT 0 NOT NULL,
+    "applied_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
+  `CREATE TABLE "skill_evolution_claims" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "holder" text,
+    "acquired_at" timestamp with time zone, "expires_at" timestamp with time zone,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
+  `CREATE TABLE "skill_evolution_absorb_pool" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
+    "status" text DEFAULT 'pending' NOT NULL, "fingerprint" text NOT NULL, "reason" text,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id", "attempt")
+  )`,
   `CREATE TABLE "run_retention_settings" (
     "workspace_id" text NOT NULL,
     "graph_id" text DEFAULT '' NOT NULL,

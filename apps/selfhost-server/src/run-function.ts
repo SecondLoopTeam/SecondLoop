@@ -50,6 +50,7 @@ import type { RecordedSandboxResult } from './sandbox-results.js';
 import {
   recordSkillRunInsightsAtNodeEnd,
   skillEvolveEventId,
+  skillEvolveNodeKey,
 } from './skill-run-insights.js';
 
 /**
@@ -658,6 +659,12 @@ export function createRunFunction(deps: Dependencies) {
           : { frozenLists: new Map(Object.entries(row.frozenArtifacts)) }),
         ...(itemConcurrency === undefined ? {} : { itemConcurrency }),
         ...(autoReleaseNodes.size === 0 ? {} : { autoReleaseNodes }),
+        // Hot inheritance (Issue #52 stage B, strategy B): read once per item start, so an
+        // evolution that landed while this run was going reaches the items still queued and
+        // never touches the ones already running.
+        ...(deps.resolveRunNodeVariantOverride === undefined
+          ? {}
+          : { resolveVariantOverride: deps.resolveRunNodeVariantOverride }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         // `single` keeps the walk at the seeded nodes; their dependants come back as
         // `stale` skips, which is how the canvas knows to show them out of date without
@@ -707,7 +714,15 @@ export async function requestSkillEvolutionForAttempt(
     await inngest.send({
       id: skillEvolveEventId(params.runId, params.nodeId, params.attempt),
       name: SKILL_EVOLVE_REQUESTED_EVENT,
-      data: { runId: params.runId, nodeId: params.nodeId, attempt: params.attempt },
+      // `nodeKey` is the Inngest concurrency key: evolution is serialized per `(run, node)`, so
+      // two items of one node cannot write at the same time while other nodes still can
+      // (Issue #52 stage B, strategy B).
+      data: {
+        runId: params.runId,
+        nodeId: params.nodeId,
+        attempt: params.attempt,
+        nodeKey: skillEvolveNodeKey(params.runId, params.nodeId),
+      },
     });
     return true;
   } catch (error) {

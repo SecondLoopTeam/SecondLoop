@@ -9,6 +9,7 @@ import type {
   InvokeFastNodeParams,
   InvokeFastNodeResult,
   PortSpec,
+  SkillVariantOverride,
   SkillVariantPackage,
   StepNode,
 } from '@secondloop/core';
@@ -16,12 +17,20 @@ import {
   SKILL_EVOLVE_REQUESTED_EVENT,
   applyMutations,
   enforceStepProvenance,
+  skillVariantHash,
   type GraphMutation,
 } from '@secondloop/core';
 import type { SkillSelfTestRequest, SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
-import { artifacts, runs, skillEvolutionProposals, skillRunInsights } from '@secondloop/db/schema';
+import {
+  artifacts,
+  runNodeVariantOverrides,
+  runs,
+  skillEvolutionAbsorbPool,
+  skillEvolutionProposals,
+  skillRunInsights,
+} from '@secondloop/db/schema';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import { createApiRoutes } from './routes.js';
 import type { Dependencies } from './deps.js';
@@ -31,6 +40,10 @@ import {
   executeSkillEvolution,
   type SkillEvolutionRequest,
 } from './skill-evolve-function.js';
+import {
+  countPendingAbsorbEntries,
+  loadRunNodeVariantOverride,
+} from './skill-evolve-runtime.js';
 
 const PORT = (slot: string): PortSpec => ({
   slot,
@@ -133,6 +146,27 @@ function graphWith(pkg: SkillVariantPackage): GraphIR {
     blackboardSchemaVersion: 1,
     nodes: [input, stepNode(pkg), output],
     edges,
+  };
+}
+
+/**
+ * Patch the fixture's private variant on the writer step.
+ *
+ * A stage-B test needs a draft that differs from the run's frozen snapshot, so this keeps the
+ * node identity and only replaces the declared variant fields.
+ */
+function withVariant(graph: GraphIR, patch: Partial<SkillVariantOverride>): GraphIR {
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) => {
+      if (node.nodeType !== 'step' || node.id !== 's-1' || node.skillRef?.variant === undefined) {
+        return node;
+      }
+      return {
+        ...node,
+        skillRef: { ...node.skillRef, variant: { ...node.skillRef.variant, ...patch } },
+      };
+    }),
   };
 }
 
@@ -251,6 +285,13 @@ interface HarnessOptions {
   attempt?: number;
   /** Override the saved draft graph (defaults to the writer variant fixture). */
   graph?: GraphIR;
+  /**
+   * The draft graph, when it must differ from the run's frozen snapshot (the hand-edit case):
+   * the run froze `graph`, the operator has since moved `draftGraph`.
+   */
+  draftGraph?: GraphIR;
+  /** Extra evidence rows, for two attempts of one node competing for the evolution claim. */
+  extraInsights?: Array<{ attempt: number; triggerReason?: string; failingTool?: string }>;
 }
 
 async function withEvolveHarness(
@@ -270,6 +311,7 @@ async function withEvolveHarness(
     const nodeId = options.nodeId ?? 's-1';
     const attempt = options.attempt ?? 1;
     const graph = options.graph ?? graphWith(previousPackage());
+    const draftGraph = options.draftGraph ?? graph;
     const blackboard = {
       version: 1,
       contentHash: 'h',
@@ -279,7 +321,7 @@ async function withEvolveHarness(
     await workbench.save({
       workspaceId: 'ws-1',
       graphId: graph.graphId,
-      graph,
+      graph: draftGraph,
       blackboard,
       positions: {},
       pushUndo: false,
@@ -323,6 +365,43 @@ async function withEvolveHarness(
         existingScriptCount: 0,
       },
     });
+    for (const extra of options.extraInsights ?? []) {
+      await db.insert(skillRunInsights).values({
+        id: `sri:${runId}:${nodeId}:${String(extra.attempt)}`,
+        workspaceId: 'ws-1',
+        runId,
+        nodeId,
+        attempt: extra.attempt,
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variantId: 's-1-variant',
+        outcome: 'failed',
+        triggerReason: extra.triggerReason ?? 'tool_error',
+        summary: {
+          version: 1,
+          steps: [
+            {
+              kind: 'tool',
+              name: extra.failingTool ?? 'browser_extract',
+              ok: false,
+              error: 'element not found',
+            },
+          ],
+          retries: 1,
+        },
+        signals: {
+          outcome: 'failed',
+          hasToolError: true,
+          hasScriptErrorOrTimeout: false,
+          hadStall: false,
+          hadTakeoverOrHint: false,
+          aborted: false,
+          externalNoise: false,
+          repeatedMechanicalOps: false,
+          existingScriptCount: 0,
+        },
+      });
+    }
     const deps = {
       config: { workspaceId: 'ws-1', actorId: 'operator', skillsRoot: '/nonexistent' },
       db,
@@ -970,5 +1049,179 @@ describe('skill evolution wiring', () => {
     const source = await readFile(new URL('./main.ts', import.meta.url), 'utf8');
     expect(source).toContain("import { createSkillEvolveFunction } from './skill-evolve-function.js';");
     expect(source).toContain('functions: [runFunction, createSkillEvolveFunction(deps)]');
+  });
+});
+
+describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)', () => {
+  const OTHER_FIX = '另外把脚本失败时的重试写进规范。';
+
+  it('serializes two attempts of one node: one applies, the other is deduped from the pool', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        extraInsights: [{ attempt: 2 }],
+      },
+      async ({ deps, workbench, llmCalls, db, request }) => {
+        // Both items of the same node finished at almost the same moment and each asked for
+        // evolution; one must win the claim and the other must be parked, never written in
+        // parallel.
+        const [first, second] = await Promise.all([
+          executeSkillEvolution(deps, request, { selfTestRunner: okRunner() }),
+          executeSkillEvolution(deps, { ...request, attempt: 2 }, { selfTestRunner: okRunner() }),
+        ]);
+        expect([first.status, second.status].sort()).toEqual(['applied', 'queued']);
+        expect(llmCalls).toHaveLength(1);
+
+        const proposalRows = await db.select().from(skillEvolutionProposals);
+        expect(proposalRows.filter((row) => row.status === 'applied')).toHaveLength(1);
+
+        const poolRows = await db.select().from(skillEvolutionAbsorbPool);
+        expect(poolRows).toHaveLength(1);
+        // Same evidence revisiting the version that was just fixed: deduped, not re-evolved.
+        expect(poolRows[0]?.status).toBe('deduped');
+        expect(await countPendingAbsorbEntries(db, 'run-1', 's-1')).toBe(0);
+
+        // A durable replay of the parked attempt (a fresh process, so a fresh in-memory cache)
+        // sees the settled queue row and does not evolve the same evidence a second time.
+        const replayed = await executeSkillEvolution(
+          { ...deps } as unknown as Dependencies,
+          { ...request, attempt: 2 },
+          { selfTestRunner: okRunner() },
+        );
+        expect(replayed.status).toBe('skipped');
+        expect(llmCalls).toHaveLength(1);
+
+        // The applied evolution is recorded as this run's runtime variant, with the same hash
+        // a queued item will write into `run_items.variant_hash`.
+        const draft = await workbench.load('ws-1', 'g-1');
+        const node = draft?.graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+        const override = await loadRunNodeVariantOverride(db, 'run-1', 's-1');
+        expect(override?.proposalId).toBe(
+          proposalRows.find((row) => row.status === 'applied')?.id,
+        );
+        const appliedVariant = node.skillRef?.variant;
+        if (appliedVariant === undefined) throw new Error('draft variant missing');
+        expect(override?.variantHash).toBe(skillVariantHash(appliedVariant));
+        expect(log).toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('drains a parked attempt as an incremental merge on top of the version just applied', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const mergedMarkdown = `${PROPOSED_MARKDOWN}\n\n${OTHER_FIX}`;
+    const replies = (params: InvokeFastNodeParams, index: number): string => {
+      // The second (drained) candidate must be derived from the version the first one applied.
+      if (index === 0) return candidateReply();
+      const prompt = String((params.messages[0] as { content?: unknown })?.content ?? '');
+      if (!prompt.includes('增量合并') || !prompt.includes('collect.mjs')) {
+        return JSON.stringify({ noChange: true, summary: '未看到最新版本' });
+      }
+      return candidateReply({ skillMarkdown: mergedMarkdown });
+    };
+
+    await withEvolveHarness(
+      {
+        replies,
+        // A different failing tool is a new boundary, so this attempt is not deduplicated.
+        extraInsights: [{ attempt: 2, triggerReason: 'script_error', failingTool: 'run_script' }],
+      },
+      async ({ deps, workbench, llmCalls, db, request }) => {
+        const results = await Promise.all([
+          executeSkillEvolution(deps, request, { selfTestRunner: okRunner() }),
+          executeSkillEvolution(deps, { ...request, attempt: 2 }, { selfTestRunner: okRunner() }),
+        ]);
+        expect(results.map((result) => result.status).sort()).toEqual(['applied', 'queued']);
+        // The drain asked the model once, on top of the freshly applied variant.
+        expect(llmCalls).toHaveLength(2);
+
+        const draft = await workbench.load('ws-1', 'g-1');
+        const node = draft?.graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+        expect(node.skillRef?.variant?.skillMarkdown).toContain(OTHER_FIX);
+        expect(node.skillRef?.variant?.scripts).toEqual({
+          'collect.mjs': "process.stdout.write('ok');",
+        });
+        const applied = (await db.select().from(skillEvolutionProposals)).filter(
+          (row) => row.status === 'applied',
+        );
+        expect(applied).toHaveLength(2);
+        const poolRows = await db.select().from(skillEvolutionAbsorbPool);
+        expect(poolRows[0]?.status).toBe('absorbed');
+      },
+    );
+  });
+
+  it('stages an output-contract change as pending instead of applying it mid-batch', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const baseGraph = graphWith(previousPackage());
+    const listPort: PortSpec = {
+      slot: 'result',
+      label: 'result',
+      required: true,
+      dataType: { media: 'markdown', cardinality: 'list' },
+    };
+    // The draft's variant declares a LIST output while the run froze a SINGLE one: applying it
+    // would rewrite the data contract every item of this batch is validated against.
+    const draftGraph = withVariant(baseGraph, { outputs: [listPort] });
+
+    await withEvolveHarness(
+      { replies: [candidateReply()], draftGraph },
+      async ({ deps, workbench, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('pending');
+        const rows = await db.select().from(skillEvolutionProposals);
+        expect(rows[0]?.status).toBe('pending');
+        expect(rows[0]?.summary).toContain('输出契约变更');
+        // The draft was never touched and no runtime override was recorded.
+        const draft = await workbench.load('ws-1', 'g-1');
+        expect(draft?.revision).toBe(1);
+        expect(await loadRunNodeVariantOverride(db, 'run-1', 's-1')).toBeNull();
+      },
+    );
+  });
+
+  it('never overwrites a hand-edited draft: the candidate is staged pending', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    const manualMarkdown = `${PREVIOUS_MARKDOWN}\n\n## 人工补充\n\n只跑白天时段。`;
+    const manualGraph = withVariant(graphWith(previousPackage()), {
+      skillMarkdown: manualMarkdown,
+    });
+
+    await withEvolveHarness(
+      { replies: [candidateReply()], draftGraph: manualGraph },
+      async ({ deps, workbench, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('pending');
+        const draft = await workbench.load('ws-1', 'g-1');
+        const node = draft?.graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+        expect(node.skillRef?.variant?.skillMarkdown).toBe(manualMarkdown);
+        const rows = await db.select().from(skillEvolutionProposals);
+        expect(rows[0]?.status).toBe('pending');
+        expect(rows[0]?.previousVariant.skillMarkdown).toBe(PREVIOUS_MARKDOWN);
+        expect(await loadRunNodeVariantOverride(db, 'run-1', 's-1')).toBeNull();
+      },
+    );
+  });
+
+  it('is idempotent on replay: the second delivery writes nothing again', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    await withEvolveHarness(
+      { replies: [candidateReply()] },
+      async ({ deps, workbench, db, request }) => {
+        const first = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        const revisionAfterFirst = (await workbench.load('ws-1', 'g-1'))?.revision;
+        const second = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(first.status).toBe('applied');
+        expect(second.status).toBe(first.status);
+        expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(revisionAfterFirst);
+        expect(await db.select().from(skillEvolutionProposals)).toHaveLength(1);
+        expect(await db.select().from(runNodeVariantOverrides)).toHaveLength(1);
+      },
+    );
   });
 });

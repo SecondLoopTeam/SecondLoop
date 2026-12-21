@@ -78,7 +78,7 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     );
   });
 
-  it('registers the migration in the drizzle journal as the newest (idx 13)', () => {
+  it('registers its migration in the drizzle journal', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string }> };
@@ -89,6 +89,11 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
-    expect(journal.entries.at(-1)?.tag).toBe('0017_run_node_auto_release');
+    // Later stage-B work keeps appending migrations, so this asserts the journal's numbering
+    // stays contiguous rather than that 0013 is the last entry.
+    expect(journal.entries.find((entry) => entry.idx === 13)?.tag).toBe('0013_run_lifecycle');
+    expect(journal.entries.find((entry) => entry.tag === '0018_skill_evolve_hot_inherit')).toMatchObject({
+      idx: 18,
+    });
   });
 });

@@ -37,6 +37,7 @@ import type {
   RetryFailedItemsResponse,
   NodeItemsResponse,
   RunItemState,
+  RunNodeEvolutionStatusResponse,
   RunNodeItemView,
   SampleTrialResponse,
   TrialScope,
@@ -102,6 +103,11 @@ import { registerEnvironmentRoutes } from './environment-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
+import {
+  countPendingAbsorbEntries,
+  evolutionClaimHeld,
+  loadRunNodeVariantOverride,
+} from './skill-evolve-runtime.js';
 import {
   checkpointStatus,
   deriveArtifactNodeState,
@@ -1402,6 +1408,62 @@ export function createApiRoutes(deps: Dependencies): Hono {
     );
 
     return c.json({ nodeId: stepId, autoRelease, items } satisfies NodeItemsResponse);
+  });
+
+  /**
+   * Hot-inheritance status for one node of a live run (Issue #52 stage B, WP-B4).
+   *
+   * The step drawer's status line needs three facts and nothing else: the variant the queued
+   * items of this run will inherit (or `null` when the run still runs its frozen snapshot),
+   * how many evolution requests are parked in the absorb queue, and whether an evolution for
+   * this node is executing right now. Workspace-scoped like every other run route, so a
+   * guessed run id from another tenant answers 404.
+   */
+  api.get('/runs/:runId/nodes/:nodeId/evolution-status', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const requestedNodeId = c.req.param('nodeId');
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    // Accept either the step or the artifact node it fills, like the item routes do: the
+    // drawer addresses whichever card the operator opened.
+    const addressed = graph.nodes.find((node) => node.id === requestedNodeId);
+    if (addressed === undefined) return c.json({ error: 'unknown node' }, 404);
+    const nodeId = isArtifactNode(addressed)
+      ? (graph.edges.find(
+          (edge) =>
+            edge.target === addressed.id &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        )?.source ?? addressed.id)
+      : addressed.id;
+
+    const override = await loadRunNodeVariantOverride(deps.db, runId, nodeId);
+    const pendingAbsorbCount = await countPendingAbsorbEntries(deps.db, runId, nodeId);
+    const running = await evolutionClaimHeld(deps.db, runId, nodeId);
+    return c.json({
+      runId,
+      nodeId,
+      applied:
+        override === null
+          ? null
+          : {
+              proposalId: override.proposalId,
+              variantHash: override.variantHash,
+              appliedRevision: override.appliedRevision,
+              appliedAt: override.appliedAt.toISOString(),
+            },
+      pendingAbsorbCount,
+      running,
+    } satisfies RunNodeEvolutionStatusResponse);
   });
 
   // ---------------------------------------------------------------------------------------

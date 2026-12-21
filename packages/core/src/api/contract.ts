@@ -417,6 +417,28 @@ export interface NodeItemsResponse {
   items: RunNodeItemView[];
 }
 
+/**
+ * Hot-inheritance status of one node in a live run (Issue #52 stage B, WP-B4).
+ *
+ * `applied` is the newest variant this run's queued items will inherit — the run's frozen
+ * `graphSnapshot` is never rewritten, so a node that has not evolved during this run reports
+ * `null` and keeps running its snapshot variant. `pendingAbsorbCount` is how many evolution
+ * requests are parked in the absorb queue for this node, and `running` says whether one holds
+ * the single-writer claim right now.
+ */
+export interface RunNodeEvolutionStatusResponse {
+  runId: string;
+  nodeId: string;
+  applied: {
+    proposalId: string | null;
+    variantHash: string;
+    appliedRevision: number;
+    appliedAt: string;
+  } | null;
+  pendingAbsorbCount: number;
+  running: boolean;
+}
+
 /** One per-item review action (Issue #52 stage B, WP-B3). */
 export type ItemApprovalAction = 'adopt' | 'adjust' | 'reject' | 'exclude';
 

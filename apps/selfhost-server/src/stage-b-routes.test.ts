@@ -412,3 +412,72 @@ describe('stage B per-item review protocol (WP-B3)', () => {
     });
   });
 });
+
+describe('hot-inheritance status route (Issue #52 stage B, WP-B4)', () => {
+  it('GET /runs/:runId/nodes/:nodeId/evolution-status reports the applied version and the queue', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-evolve-status';
+      const graph = graphWithArtifact('s-a', 'a-out');
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO run_node_variant_overrides
+        (run_id, node_id, workspace_id, graph_id, proposal_id, variant_hash, variant, applied_revision)
+        VALUES (${runId}, 's-a', 'ws-1', 'g-1', 'sep-9', 'vh-new',
+          ${JSON.stringify({
+            baseSkillId: 's',
+            baseSkillVersion: '1',
+            variantId: 's-a-variant',
+            skillMarkdown: 'v2',
+            scripts: {},
+            inputs: [],
+            outputs: [],
+          })}::jsonb, 4)`;
+      await sql`INSERT INTO skill_evolution_absorb_pool (run_id, node_id, attempt, status, fingerprint)
+        VALUES (${runId}, 's-a', 2, 'pending', 'f-2'), (${runId}, 's-a', 3, 'pending', 'f-3')`;
+
+      const app = createApiRoutes(depsFor(db));
+      const res = await app.request(
+        `http://127.0.0.1/runs/${runId}/nodes/a-out/evolution-status`,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        nodeId: string;
+        applied: { proposalId: string; variantHash: string; appliedRevision: number; appliedAt: string };
+        pendingAbsorbCount: number;
+        running: boolean;
+      };
+      // Addressed by the artifact card; the answer names the producing step.
+      expect(body.nodeId).toBe('s-a');
+      expect(body.applied.proposalId).toBe('sep-9');
+      expect(body.applied.variantHash).toBe('vh-new');
+      expect(body.applied.appliedRevision).toBe(4);
+      expect(typeof body.applied.appliedAt).toBe('string');
+      expect(body.pendingAbsorbCount).toBe(2);
+      expect(body.running).toBe(false);
+
+      // A live single-writer claim is what the drawer's status line shows as "进化中".
+      await sql`INSERT INTO skill_evolution_claims (run_id, node_id, holder, acquired_at, expires_at)
+        VALUES (${runId}, 's-a', 'holder-1', now(), now() + interval '5 minutes')`;
+      const busy = (await (
+        await app.request(`http://127.0.0.1/runs/${runId}/nodes/s-a/evolution-status`)
+      ).json()) as { running: boolean };
+      expect(busy.running).toBe(true);
+    });
+  });
+
+  it('answers 404 for a run id outside the workspace or an unknown node', async () => {
+    await withDb(async (db, sql) => {
+      const graph = graphWithArtifact('s-a', 'a-out');
+      await insertRun(sql, 'run-other', graph);
+      await sql`UPDATE runs SET workspace_id = 'ws-2' WHERE id = 'run-other'`;
+      const app = createApiRoutes(depsFor(db));
+      expect(
+        (await app.request('http://127.0.0.1/runs/run-other/nodes/s-a/evolution-status')).status,
+      ).toBe(404);
+
+      await insertRun(sql, 'run-mine', graph);
+      expect(
+        (await app.request('http://127.0.0.1/runs/run-mine/nodes/nope/evolution-status')).status,
+      ).toBe(404);
+    });
+  });
+});

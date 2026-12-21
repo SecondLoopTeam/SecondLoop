@@ -194,6 +194,22 @@ export interface SkillVariantOverride {
 }
 
 /**
+ * One node's runtime effective variant, read at the moment a task actually starts.
+ *
+ * Issue #52 stage B (strategy B, hot inheritance): a running run never rewrites its frozen
+ * `graphSnapshot`, so "the newest applied variant" for one `(runId, nodeId)` lives in a
+ * per-run override record. The scheduler reads it exactly when an item leaves the queue and
+ * folds `variantHash` into that item's `inputHash`; an item that has already started keeps
+ * the snapshot variant it locked. `variantHash` is the same hash a run item records in
+ * `run_items.variant_hash` (see `skillVariantHash`), so cache isolation and traceability read
+ * the same number.
+ */
+export interface RuntimeVariantOverride {
+  variantHash: string;
+  variant: SkillVariantOverride;
+}
+
+/**
  * A step: the only executable node kind.
  *
  * `kind: 'skill'` binds a public skill or a draft-private variant of one.

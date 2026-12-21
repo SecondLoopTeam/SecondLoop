@@ -10,6 +10,7 @@ import type {
   PartialFailurePolicy,
   RerunScope,
   RunItemState,
+  RuntimeVariantOverride,
   StepNode,
   TrialScope,
   UsageReport,
@@ -42,6 +43,7 @@ import {
 } from './item-dimension.js';
 import { validateLineageOutput } from './lineage.js';
 import { planExecution, type ExecutionPlan, type PlannedStep } from './plan.js';
+import { nodeWithRuntimeVariant, rehashPlannedStepForVariant } from './runtime-variant.js';
 import { entryArtifactIds, isArtifactNode } from './topology.js';
 
 /**
@@ -186,6 +188,19 @@ export interface RunGraphParams {
   itemConcurrency?: number;
   /** Steps whose items release without a per-item checkpoint (persisted auto-release). */
   autoReleaseNodes?: ReadonlySet<string>;
+  /**
+   * The runtime-effective variant for one `(runId, nodeId)`, read at the moment a task starts
+   * (Issue #52 stage B, strategy B). A queued item inherits the newest applied variant; a task
+   * that already started is never re-read, so an in-flight session is never replaced.
+   *
+   * The host supplies this because the record lives in Postgres and has to be validated
+   * against the current draft; the interpreter stays I/O-free. Absent means "always the
+   * frozen snapshot's variant", which is exactly the pre-stage-B behaviour.
+   */
+  resolveVariantOverride?: (
+    runId: string,
+    nodeId: string,
+  ) => Promise<RuntimeVariantOverride | null>;
 }
 
 export interface RunGraphResult {
@@ -833,17 +848,59 @@ export class GraphInterpreter {
         .join(',')}`;
     };
 
-    async function runItemTask(planned: PlannedStep, attempt: number): Promise<void> {
-      const step = planned.node;
+    /**
+     * Read the newest applied variant for a step at the instant its task starts (Issue #52
+     * stage B, strategy B).
+     *
+     * Called after the replay/approval guards and before the first hash computation, so the
+     * variant is locked the moment the task leaves the queue and is never re-read while it
+     * runs. A resolver failure degrades to the frozen snapshot's variant — an inherited
+     * version is an optimisation, never a precondition for the run to proceed.
+     */
+    const runtimeVariantFor = async (
+      target: PlannedStep,
+      revisionForItem: readonly string[],
+    ): Promise<PlannedStep> => {
+      const resolver = params.resolveVariantOverride;
+      const node = target.node;
+      if (resolver === undefined || node.kind !== 'skill' || node.skillRef === undefined) {
+        return target;
+      }
+      let override: RuntimeVariantOverride | null;
+      try {
+        override = await resolver(runId, node.id);
+      } catch (error) {
+        console.error(
+          `[run] variant override lookup failed for ${runId}/${node.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return target;
+      }
+      if (override === null) return target;
+      return rehashPlannedStepForVariant(
+        target,
+        nodeWithRuntimeVariant(node, override),
+        { blackboardContentHash: contentHash, revisionInstructions: revisionForItem },
+      );
+    };
+
+    async function runItemTask(plannedIn: PlannedStep, attempt: number): Promise<void> {
+      let planned = plannedIn;
       const itemKey = planned.itemKey ?? '';
-      const taskKey = `${step.id}#${itemKey}`;
-      const outputArtifact = outputArtifactOf(step);
+      const taskKey = `${planned.node.id}#${itemKey}`;
+      const outputArtifact = outputArtifactOf(planned.node);
       if (outputArtifact === undefined) {
-        errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
-        await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' }, itemKey);
+        errors.push({ nodeId: planned.node.id, error: 'step has no output artifact to fill' });
+        await emit(
+          planned.node.id,
+          attempt,
+          'node_failed',
+          { error: 'step has no output artifact' },
+          itemKey,
+        );
         return;
       }
-      const variantHash = actualVariantHash(step) ?? null;
       const lineageId = planned.lineageId ?? null;
       const cacheKey = itemArtifactKey(outputArtifact.id, itemKey);
 
@@ -866,9 +923,16 @@ export class GraphInterpreter {
       }
 
       const revisionForItem = [
-        ...(revisionInstructions.get(step.id) ?? []),
+        ...(revisionInstructions.get(planned.node.id) ?? []),
         ...(itemRevisionInstructions.get(taskKey) ?? []),
       ];
+
+      // Hot inheritance happens here, exactly once per item start: this is the boundary
+      // between "queued" and "running", so an item that already started keeps its variant
+      // and one still queued picks up the newest applied version.
+      planned = await runtimeVariantFor(planned, revisionForItem);
+      const step = planned.node;
+      const variantHash = actualVariantHash(step) ?? null;
 
       // Pipeline correctness: when this item's upstream is another element step, use that
       // item's concrete artifact (not the root list slice the planner could see before the
@@ -1212,7 +1276,11 @@ export class GraphInterpreter {
       });
     }
 
-    const runWholeTask = async (planned: PlannedStep, attempt: number): Promise<void> => {
+    const runWholeTask = async (plannedIn: PlannedStep, attempt: number): Promise<void> => {
+      const wholeRevisionInstructions = revisionInstructions.get(plannedIn.node.id) ?? [];
+      // A whole step is a task too: it inherits the newest applied variant at its own start
+      // and then keeps it for the rest of the execution, exactly like one element item.
+      const planned = await runtimeVariantFor(plannedIn, wholeRevisionInstructions);
       const step = planned.node;
       const outputArtifact = outputArtifactOf(step);
       if (outputArtifact === undefined) {
@@ -1263,7 +1331,7 @@ export class GraphInterpreter {
         planned,
         outputArtifact,
         emit: (kind, payload) => emit(step.id, attempt, kind, payload),
-        revisionInstructions: revisionInstructions.get(step.id) ?? [],
+        revisionInstructions: wholeRevisionInstructions,
         attempt,
         ...(planned.partial === undefined ? {} : { partial: planned.partial }),
         ...(planned.sourceElementIds === undefined

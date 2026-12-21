@@ -35,6 +35,14 @@ export interface BuildSkillEvolvePromptInput {
   insights: SkillEvolutionPromptInsights;
   /** Gate failures / parse errors from the previous auto-fix round, fed back verbatim. */
   feedback?: readonly string[];
+  /**
+   * The one-line summary of the version this candidate is merging into (Issue #52 stage B).
+   *
+   * Set when the absorb queue drains after another evolution for the same node already landed:
+   * `previousVariant` is then that newest version, and this note tells the model to fold the
+   * new evidence in on top of it instead of re-deriving the earlier fix or reverting it.
+   */
+  mergeWith?: string;
 }
 
 function renderScripts(scripts: Record<string, string>): string {
@@ -123,6 +131,15 @@ export function buildSkillEvolvePrompt(input: BuildSkillEvolvePromptInput): stri
     '}',
     '```',
   ];
+
+  if (input.mergeWith !== undefined && input.mergeWith !== '') {
+    lines.push(
+      '',
+      '## 增量合并（本节点刚落地过一版）',
+      '',
+      `当前 Skill 规范已经是本节点上一个进化版本（${input.mergeWith}）。请在它之上做增量合并：保留上一版已修复的内容，只补上本次经验暴露的新边界；若本次问题已被上一版覆盖，输出 noChange。`,
+    );
+  }
 
   if (input.feedback !== undefined && input.feedback.length > 0) {
     lines.push(

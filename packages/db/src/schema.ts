@@ -16,6 +16,7 @@ import type {
   SkillProcessSummary,
   SkillRunOutcome,
   SkillRunSignals,
+  SkillVariantOverride,
   SkillVariantPackage,
   TrialScope,
 } from '@secondloop/core';
@@ -769,6 +770,14 @@ export const skillEvolutionProposals = pgTable(
     proposedVariant: jsonb('proposed_variant').$type<SkillVariantPackage>().notNull(),
     /** Operator-facing one-line Chinese explanation of the proposal. */
     summary: text('summary').notNull(),
+    /**
+     * Fingerprint of the run evidence that asked for this evolution (Issue #52 stage B).
+     *
+     * The absorb queue deduplicates on it: an attempt whose evidence matches an already
+     * `applied` proposal for the same node is the same problem revisiting the same version,
+     * so it is skipped instead of producing a second, near-identical evolution.
+     */
+    insightFingerprint: text('insight_fingerprint'),
     status: text('status').$type<SkillEvolutionProposalStatus>().notNull().default('pending'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -779,6 +788,95 @@ export const skillEvolutionProposals = pgTable(
       table.nodeId,
       table.status,
     ),
+  ],
+);
+
+/**
+ * The runtime-effective variant of one node in one run (Issue #52 stage B, strategy B).
+ *
+ * `runs.graph_snapshot` is frozen at trigger time and is never rewritten, so the "newest
+ * applied variant" a queued item should inherit lives here instead: one row per
+ * `(run_id, node_id)`, written when an evolution lands while the run is still going. The
+ * scheduler reads it at the instant a task starts and folds `variant_hash` into that item's
+ * `input_hash`; an item that already started never re-reads it.
+ *
+ * `applied_revision` is the draft revision the variant was written at, and the upsert only
+ * moves forward on it (`ON CONFLICT ... DO UPDATE ... WHERE applied_revision < excluded`),
+ * which makes an out-of-order or replayed write a no-op without a transaction.
+ */
+export const runNodeVariantOverrides = pgTable(
+  'run_node_variant_overrides',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    /** The evolution proposal whose application produced this variant. */
+    proposalId: text('proposal_id'),
+    /** `skillVariantHash` of `variant`: the same number `run_items.variant_hash` records. */
+    variantHash: text('variant_hash').notNull(),
+    /** The complete `SkillVariantOverride` the queued items should run. */
+    variant: jsonb('variant').$type<SkillVariantOverride>().notNull(),
+    /** Draft revision at which the variant was applied; the order key of the upsert. */
+    appliedRevision: integer('applied_revision').notNull().default(0),
+    appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId] }),
+    index('run_node_variant_overrides_graph_idx').on(table.graphId, table.nodeId),
+  ],
+);
+
+/**
+ * The single-writer gate for one `(run, node)`'s evolution (Issue #52 stage B).
+ *
+ * Two items of the same node can finish at nearly the same moment and each request an
+ * evolution. Exactly one may execute and write; the others are parked in the absorb queue.
+ * The lease is acquired by a single `INSERT ... ON CONFLICT DO UPDATE ... WHERE holder IS NULL
+ * OR expired` and released by a holder-checked update, so a crashed writer self-heals after
+ * the lease instead of wedging the node forever. No transaction is involved.
+ */
+export const skillEvolutionClaims = pgTable(
+  'skill_evolution_claims',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /** Holder token of the in-flight writer; `null` means the slot is free. */
+    holder: text('holder'),
+    acquiredAt: timestamp('acquired_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+);
+
+/**
+ * The absorb queue for one `(run, node)` (Issue #52 stage B).
+ *
+ * An evolution request that arrives while another one holds the claim is recorded here
+ * instead of racing it; when the active writer lands, it drains the queue in order: an
+ * attempt whose evidence fingerprint an applied proposal already recorded is marked `deduped`
+ * (the same old problem revisiting the fixed version), and anything still open is evolved
+ * incrementally on top of the newest variant. `(run_id, node_id, attempt)` is the idempotency
+ * key, so a replayed request cannot enqueue twice.
+ */
+export const skillEvolutionAbsorbPool = pgTable(
+  'skill_evolution_absorb_pool',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    /** pending | absorbing | absorbed | deduped | skipped */
+    status: text('status').notNull().default('pending'),
+    /** `insightFingerprint` of the attempt's evidence; the dedupe key. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Why a drained entry was skipped, for the operator-facing status line. */
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.nodeId, table.attempt] }),
+    index('skill_evolution_absorb_pool_pending_idx').on(table.runId, table.nodeId, table.status),
   ],
 );
 

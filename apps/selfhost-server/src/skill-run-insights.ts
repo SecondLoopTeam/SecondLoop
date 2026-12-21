@@ -87,6 +87,18 @@ export function skillEvolveEventId(runId: string, nodeId: string, attempt: numbe
   return `skill-evolve:${runId}:${nodeId}:${attempt}`;
 }
 
+/**
+ * The Inngest concurrency key of one node's evolution (Issue #52 stage B, strategy B).
+ *
+ * Evolution serializes per `(run, node)`, not per run: two items of the same node must never
+ * execute and write an evolution at the same time, while two different nodes of one run may.
+ * Computed here, next to the event id, because both are the identity of "one attempt's
+ * evolution request" and must agree on what a run/node pair is.
+ */
+export function skillEvolveNodeKey(runId: string, nodeId: string): string {
+  return `${runId}:${nodeId}`;
+}
+
 function makeScrub(runId: string): (text: string) => string {
   return (text: string) => scrubPatterns(scrubRunText(runId, text));
 }

@@ -63,24 +63,25 @@ describe('skill evolution schema (Issue #42)', () => {
     const names = columnNames(
       skillEvolutionProposals as unknown as Record<string | symbol, unknown>,
     );
-    expect(names).toEqual(
-      expect.arrayContaining([
-        'id',
-        'workspace_id',
-        'graph_id',
-        'node_id',
-        'base_revision',
-        'pre_change_revision',
-        'previous_variant',
-        'proposed_variant',
-        'summary',
-        'status',
-        'created_at',
-      ]),
-    );
-    for (const name of names) {
+    const createdBy0011 = [
+      'id',
+      'workspace_id',
+      'graph_id',
+      'node_id',
+      'base_revision',
+      'pre_change_revision',
+      'previous_variant',
+      'proposed_variant',
+      'summary',
+      'status',
+      'created_at',
+    ];
+    expect(names).toEqual(expect.arrayContaining(createdBy0011));
+    for (const name of createdBy0011) {
       expect(migrationSql).toContain(`"${name}"`);
     }
+    // Issue #52 stage B (0018) adds the evidence fingerprint the absorb queue deduplicates on.
+    expect(names).toContain('insight_fingerprint');
     expect(migrationSql).toContain(
       'CREATE INDEX IF NOT EXISTS "skill_evolution_proposals_node_status_idx" ON "skill_evolution_proposals" USING btree ("graph_id","node_id","status")',
     );

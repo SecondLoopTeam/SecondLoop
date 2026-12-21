@@ -9,6 +9,7 @@ export {
   effectiveNodeConfig,
   groupUpstreamByInputSlot,
   producerOf,
+  skillVariantHash,
   stepInputMedia,
   stepNodes,
   stepOutputMedia,
@@ -131,6 +132,11 @@ export {
   plannedSteps,
   producerStepOf,
 } from './plan.js';
+
+export {
+  nodeWithRuntimeVariant,
+  rehashPlannedStepForVariant,
+} from './runtime-variant.js';
 
 export type {
   ApprovalRequest,

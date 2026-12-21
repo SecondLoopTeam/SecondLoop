@@ -751,12 +751,22 @@ describe('requestSkillEvolutionForAttempt', () => {
       {
         id: 'skill-evolve:run-1:s-draft:2',
         name: SKILL_EVOLVE_REQUESTED_EVENT,
-        data: { runId: 'run-1', nodeId: 's-draft', attempt: 2 },
+        data: {
+          runId: 'run-1',
+          nodeId: 's-draft',
+          attempt: 2,
+          nodeKey: 'run-1:s-draft',
+        },
       },
       {
         id: 'skill-evolve:run-1:s-draft:2',
         name: SKILL_EVOLVE_REQUESTED_EVENT,
-        data: { runId: 'run-1', nodeId: 's-draft', attempt: 2 },
+        data: {
+          runId: 'run-1',
+          nodeId: 's-draft',
+          attempt: 2,
+          nodeKey: 'run-1:s-draft',
+        },
       },
     ]);
   });

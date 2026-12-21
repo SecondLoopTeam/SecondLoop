@@ -38,6 +38,7 @@ export type {
   RetryFailedItemsResponse,
   RerunNodeRequest,
   RunHistoryEntry,
+  RunNodeEvolutionStatusResponse,
   RunNodeItemView,
   RunNodeState,
   RunNodeView,

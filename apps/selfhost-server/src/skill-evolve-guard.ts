@@ -15,6 +15,7 @@ import {
 import type {
   GraphIR,
   GetSkillEvolutionStateResponse,
+  PortSpec,
   SkillEvolutionAppliedState,
   SkillEvolutionNodeState,
   SkillEvolutionProposalStatus,
@@ -31,6 +32,7 @@ import {
 } from '@secondloop/adapters-selfhost';
 import { skillEvolutionProposals } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
+import { supersedePendingProposals } from './skill-evolve-runtime.js';
 import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.js';
 
 /**
@@ -65,6 +67,19 @@ export interface SkillEvolutionCandidate {
   proposedVariant: SkillVariantPackage;
   /** One-line operator-facing Chinese summary ("因上次遇到 XX…"). */
   summary: string;
+  /**
+   * The output contract the run actually froze for this node (`StepNode.outputs`).
+   *
+   * Compared against {@link proposedOutputs} so a hot evolution can never change the data
+   * contract a batch is running against. Omitted by callers that have no run context (the
+   * operator's explicit accept route), which keeps the locked two-argument contract intact.
+   */
+  runtimeOutputs?: PortSpec[];
+  /**
+   * The output contract the apply would write into the draft — its variant's ports, falling
+   * back to the node's own when the variant declares none.
+   */
+  proposedOutputs?: PortSpec[];
 }
 
 export interface SkillEvolutionGateFailure {
@@ -121,6 +136,18 @@ export interface SkillEvolutionGateOptions {
 }
 
 export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
+  /**
+   * Fingerprint of the evidence this candidate answers, stored on the proposal row so the
+   * absorb queue can deduplicate a re-visit of an already fixed problem (Issue #52 stage B).
+   */
+  insightFingerprint?: string;
+  /**
+   * Set when the caller already knows the draft no longer carries the variant the candidate
+   * was derived from (a manual edit, a rollback, or a run whose snapshot differs from the
+   * draft). The candidate is then staged `pending` and never applied: the operator's version
+   * wins, and adopting the suggestion stays an explicit act (Issue #52 stage B).
+   */
+  manualEditDetected?: boolean;
   /**
    * The draft revision the candidate's `previousVariant` was read at.
    *
@@ -692,6 +719,100 @@ export async function evaluateSkillEvolutionGates(
 }
 
 // ---------------------------------------------------------------------------
+// Output-contract freeze guard (Issue #52 stage B, strategy B)
+// ---------------------------------------------------------------------------
+
+export type OutputContractField = 'slot' | 'media' | 'cardinality' | 'requiredFields';
+
+/** One way a candidate would change the batch's frozen output contract. */
+export interface OutputContractChange {
+  slot: string;
+  field: OutputContractField;
+  before: string;
+  after: string;
+}
+
+function describeRequiredFields(spec: PortSpec | undefined): string {
+  const fields = spec?.dataType.requiredFields;
+  if (fields === undefined) return '';
+  return Object.entries(fields)
+    .map(([name, kind]) => `${name}:${kind}`)
+    .sort()
+    .join(',');
+}
+
+/**
+ * Compare the run's frozen output ports with the ports an apply would write.
+ *
+ * Only the hard part of the two-layer type contract is compared — `media`, `cardinality` and
+ * `requiredFields` — because those are what the batch's already-produced artifacts, the
+ * downstream wiring and the aggregate list shape are validated against mid-flight. Labels,
+ * `required` flags, semantic tags and media constraints are deliberately ignored: changing
+ * them cannot invalidate an artifact that already exists, so they stay optimisable in place.
+ *
+ * This is not one of the four safety gates. A gate failure asks the model to try again, and
+ * the model does not author the port contract, so a retry could only burn rounds. A detected
+ * change therefore downgrades the candidate to `pending`: the operator decides whether to
+ * adopt a contract change once the batch is done.
+ */
+export function detectOutputContractChanges(
+  runtimeOutputs: readonly PortSpec[] | undefined,
+  proposedOutputs: readonly PortSpec[] | undefined,
+): OutputContractChange[] {
+  if (runtimeOutputs === undefined || proposedOutputs === undefined) return [];
+  const changes: OutputContractChange[] = [];
+  const before = new Map(runtimeOutputs.map((port) => [port.slot, port]));
+  const after = new Map(proposedOutputs.map((port) => [port.slot, port]));
+  for (const slot of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    const from = before.get(slot);
+    const to = after.get(slot);
+    if (from === undefined || to === undefined) {
+      changes.push({
+        slot,
+        field: 'slot',
+        before: from === undefined ? '' : 'present',
+        after: to === undefined ? '' : 'present',
+      });
+      continue;
+    }
+    if (from.dataType.media !== to.dataType.media) {
+      changes.push({ slot, field: 'media', before: from.dataType.media, after: to.dataType.media });
+    }
+    if (from.dataType.cardinality !== to.dataType.cardinality) {
+      changes.push({
+        slot,
+        field: 'cardinality',
+        before: from.dataType.cardinality,
+        after: to.dataType.cardinality,
+      });
+    }
+    const fieldsBefore = describeRequiredFields(from);
+    const fieldsAfter = describeRequiredFields(to);
+    if (fieldsBefore !== fieldsAfter) {
+      changes.push({
+        slot,
+        field: 'requiredFields',
+        before: fieldsBefore,
+        after: fieldsAfter,
+      });
+    }
+  }
+  return changes;
+}
+
+/** The operator-facing one-line reason a contract change was staged instead of applied. */
+export function describeOutputContractChanges(changes: readonly OutputContractChange[]): string {
+  return changes
+    .map((change) => `${change.slot}.${change.field}：${change.before || '无'} → ${change.after || '无'}`)
+    .join('；');
+}
+
+/** A summary line that still reads as an evolution reason but says what was held back. */
+export function contractStagedSummary(summary: string, changes: readonly OutputContractChange[]): string {
+  return `${summary}（输出契约变更已降级待确认：${describeOutputContractChanges(changes)}）`;
+}
+
+// ---------------------------------------------------------------------------
 // Apply / stage + proposal persistence helpers
 // ---------------------------------------------------------------------------
 
@@ -789,6 +910,12 @@ export interface InsertProposalInput {
   proposedVariant: SkillVariantPackage;
   summary: string;
   status: SkillEvolutionProposalStatus;
+  /**
+   * Fingerprint of the run evidence this proposal answers (Issue #52 stage B). Recorded so
+   * the absorb queue can tell "the same old problem revisiting an already fixed version"
+   * from "a genuinely new boundary the newest version has not covered yet".
+   */
+  insightFingerprint?: string;
 }
 
 export async function insertSkillEvolutionProposal(
@@ -796,6 +923,17 @@ export async function insertSkillEvolutionProposal(
   input: InsertProposalInput,
 ): Promise<SkillEvolutionProposalRow> {
   const id = newProposalId();
+  // One pending suggestion per node: a candidate staged while an older staged suggestion is
+  // still waiting supersedes it in a single statement. Two live pendings would each claim to
+  // be "the" suggestion, and adopting the older one afterwards would silently revert the
+  // newer variant.
+  if (input.status === 'pending') {
+    await supersedePendingProposals(deps.db, {
+      workspaceId: input.workspaceId,
+      graphId: input.graphId,
+      nodeId: input.nodeId,
+    });
+  }
   const inserted = await deps.db
     .insert(skillEvolutionProposals)
     .values({
@@ -809,6 +947,9 @@ export async function insertSkillEvolutionProposal(
       proposedVariant: normalizePackage(input.proposedVariant),
       summary: input.summary,
       status: input.status,
+      ...(input.insightFingerprint === undefined
+        ? {}
+        : { insightFingerprint: input.insightFingerprint }),
     })
     .returning();
   const row = inserted[0];
@@ -994,7 +1135,7 @@ export async function latestAppliedSkillEvolutionProposal(
 export async function applyOrStageSkillEvolution(
   candidate: SkillEvolutionCandidate,
   opts: ApplySkillEvolutionOptions,
-): Promise<{ status: 'applied' | 'pending'; proposalId: string }> {
+): Promise<{ status: 'applied' | 'pending'; proposalId: string; revision?: number }> {
   const deps = resolveSkillEvolutionDeps(opts);
   const workspaceId = candidate.workspaceId;
   const draftBefore = await deps.workbench.load(deps.config.workspaceId, candidate.graphId);
@@ -1002,15 +1143,64 @@ export async function applyOrStageSkillEvolution(
   const baseRevision = opts.expectedBaseRevision ?? draftBefore.revision;
   // Fail fast before spending a container boot on a node that cannot carry a variant.
   const nodeBefore = requireStepNode(draftBefore.graph, candidate.nodeId);
+  const previousVariant = normalizePackage(candidate.previousVariant);
+  const proposedVariant = normalizePackage(candidate.proposedVariant);
+
+  /**
+   * Stage the candidate without touching the draft.
+   *
+   * Used by every reason an instant apply is forbidden — a contract change, a manual edit, a
+   * draft that moved while the model ran. Returning `revision` is what lets the caller record
+   * the runtime variant override against the draft state the decision was made at.
+   */
+  const stagePending = async (
+    summary: string,
+    preChangeRevision = draftBefore.revision,
+    // A CAS loss records the proposal at the revision the operator's edit created, so a later
+    // explicit accept baselines on the draft that won rather than the stale one.
+    baseRevisionOverride = baseRevision,
+  ): Promise<{ status: 'pending'; proposalId: string; revision?: number }> => {
+    const row = await insertSkillEvolutionProposal(deps, {
+      workspaceId,
+      graphId: candidate.graphId,
+      nodeId: candidate.nodeId,
+      baseRevision: baseRevisionOverride,
+      preChangeRevision,
+      previousVariant,
+      proposedVariant,
+      summary,
+      status: 'pending',
+      ...(opts.insightFingerprint === undefined
+        ? {}
+        : { insightFingerprint: opts.insightFingerprint }),
+    });
+    return {
+      status: 'pending' as const,
+      proposalId: row.id,
+      revision: preChangeRevision,
+    };
+  };
+
+  // Hard red line (Issue #52 stage B): a batch's output data contract is frozen for as long as
+  // it runs. A suggestion that would change media/cardinality/requiredFields is staged for the
+  // operator instead of applied — no model retry can fix it, because the model does not author
+  // the port contract.
+  const contractChanges = detectOutputContractChanges(
+    candidate.runtimeOutputs ?? nodeBefore.outputs,
+    candidate.proposedOutputs,
+  );
+  if (contractChanges.length > 0) {
+    return await stagePending(contractStagedSummary(candidate.summary, contractChanges));
+  }
+  if (opts.manualEditDetected === true) {
+    return await stagePending(candidate.summary);
+  }
 
   const gateResult =
     opts.gateResult?.ok === true
       ? opts.gateResult
       : await evaluateSkillEvolutionGates(candidate, opts);
   if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
-
-  const previousVariant = normalizePackage(candidate.previousVariant);
-  const proposedVariant = normalizePackage(candidate.proposedVariant);
 
   // The candidate was derived from the variant as it stood at `expectedBaseRevision`.
   // Applying it on a draft that has since moved would overwrite whatever the operator
@@ -1019,18 +1209,7 @@ export async function applyOrStageSkillEvolution(
     const draftNow = await deps.workbench.load(deps.config.workspaceId, candidate.graphId);
     if (draftNow === null) throw new DraftMissing();
     if (draftNow.revision !== opts.expectedBaseRevision) {
-      const row = await insertSkillEvolutionProposal(deps, {
-        workspaceId,
-        graphId: candidate.graphId,
-        nodeId: candidate.nodeId,
-        baseRevision: opts.expectedBaseRevision,
-        preChangeRevision: draftNow.revision,
-        previousVariant,
-        proposedVariant,
-        summary: candidate.summary,
-        status: 'pending',
-      });
-      return { status: 'pending', proposalId: row.id };
+      return await stagePending(candidate.summary);
     }
   }
 
@@ -1042,30 +1221,20 @@ export async function applyOrStageSkillEvolution(
     },
   };
 
+  let appliedRevision: number | undefined;
   try {
-    await mutateDraft(deps, {
+    const applied = await mutateDraft(deps, {
       graphId: candidate.graphId,
       baseRevision,
       mutations: [mutation],
       label: 'skill evolution apply',
     });
+    appliedRevision = applied.revision;
   } catch (error) {
     if (error instanceof RevisionConflict) {
       // The operator's manual edit wins. Stage the proposal against the current revision so
       // accepting it later still has to pass the same CAS check.
-      const conflictRevision = error.revision;
-      const row = await insertSkillEvolutionProposal(deps, {
-        workspaceId,
-        graphId: candidate.graphId,
-        nodeId: candidate.nodeId,
-        baseRevision: conflictRevision,
-        preChangeRevision: conflictRevision,
-        previousVariant,
-        proposedVariant,
-        summary: candidate.summary,
-        status: 'pending',
-      });
-      return { status: 'pending', proposalId: row.id };
+      return await stagePending(candidate.summary, error.revision, error.revision);
     }
     throw error;
   }
@@ -1080,6 +1249,13 @@ export async function applyOrStageSkillEvolution(
     proposedVariant,
     summary: candidate.summary,
     status: 'applied',
+    ...(opts.insightFingerprint === undefined
+      ? {}
+      : { insightFingerprint: opts.insightFingerprint }),
   });
-  return { status: 'applied', proposalId: row.id };
+  return {
+    status: 'applied',
+    proposalId: row.id,
+    ...(appliedRevision === undefined ? {} : { revision: appliedRevision }),
+  };
 }

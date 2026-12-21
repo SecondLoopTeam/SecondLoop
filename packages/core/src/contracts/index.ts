@@ -30,6 +30,7 @@ export type {
   ReservationReleaseReason,
   RerunScope,
   RunItemState,
+  RuntimeVariantOverride,
   SandboxResultStatus,
   SecretRef,
   SharedAssetMeta,

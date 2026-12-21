@@ -45,6 +45,10 @@ const MIGRATIONS = [
   '0015_item_dimension.sql',
   // Issue #52 stage B: trial scope, frozen lists and the item-dimension artifact columns.
   '0016_item_pipeline_trial_freeze.sql',
+  // Issue #52 stage B (WP-B4): hot-inheritance variant overrides, the per-node evolution
+  // lease/absorb queue and the proposal evidence fingerprint. Independent of 0017, which only
+  // adds the auto-release toggle those suites create on demand.
+  '0018_skill_evolve_hot_inherit.sql',
 ];
 
 export interface TestDatabase {
@@ -145,6 +149,13 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0016 adds trial/frozen-list columns, `frozen_lists` and the item-dimension artifact
   // columns. Guard on `artifacts.item_key` so a re-run of the whole file is a no-op.
   '0016_item_pipeline_trial_freeze.sql': { table: 'artifacts', column: 'item_key' },
+  // 0018 creates the hot-inheritance tables and adds `insight_fingerprint` to the proposal
+  // table. Guard on the `skill_evolution_proposals.insight_fingerprint` column so a re-run of
+  // the whole file (every statement is IF NOT EXISTS / idempotent) is a no-op.
+  '0018_skill_evolve_hot_inherit.sql': {
+    table: 'skill_evolution_proposals',
+    column: 'insight_fingerprint',
+  },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

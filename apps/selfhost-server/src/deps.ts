@@ -57,6 +57,7 @@ import type {
   GraphIR,
   LlmGatewayPort,
   RepositoryPort,
+  RuntimeVariantOverride,
   SerializedBrowserState,
   SecretVaultPort,
   StallReport,
@@ -70,6 +71,7 @@ import { writeSkillPackageFromNode } from './skill-package.js';
 import { StepControlHub, type StepLocation } from './step-control.js';
 import type { AgentEventRateLimits } from './routes.js';
 import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
+import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
 
 /**
  * One wiring point, created once at startup.
@@ -156,6 +158,18 @@ export interface Dependencies {
    * thousands of events.
    */
   agentEventLimits?: AgentEventRateLimits;
+  /**
+   * The runtime-effective variant of one node in one run, read by the interpreter at the
+   * moment an item starts (Issue #52 stage B, strategy B).
+   *
+   * A queued item inherits the newest applied variant from here; the run's frozen
+   * `graphSnapshot` is never rewritten. Optional only so hand-built test deps stay valid — an
+   * absent resolver means "always the snapshot's variant", the pre-stage-B behaviour.
+   */
+  resolveRunNodeVariantOverride?: (
+    runId: string,
+    nodeId: string,
+  ) => Promise<RuntimeVariantOverride | null>;
   /** Take and clear the steering instructions queued for one node. */
   drainSteering: (runId: string, nodeId: string) => string[];
   /** Queue an instruction for the container to pick up on its next poll. */
@@ -1103,6 +1117,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     runMaintenance,
     retention: runMaintenance.retention,
     repository,
+    // Hot inheritance: one row read per item start, validated against the current draft so a
+    // rollback or hand edit makes a queued item fall back to the frozen snapshot.
+    resolveRunNodeVariantOverride: createRunNodeVariantResolver({ db, workbench }),
     recordArtifact: (artifact: ArtifactEnvelope) =>
       seed.seedArtifact(config.workspaceId, artifact),
     storage,
