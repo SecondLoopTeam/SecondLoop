@@ -361,6 +361,20 @@ export function createApiRoutes(deps: Dependencies): Hono {
     return { identity, response: null };
   };
 
+  /**
+   * True when `runId` is a run of the configured workspace. Every `/runs/:runId/...` route
+   * that reads or acts on a run uses this so a guessed id from another tenant answers 404 —
+   * the same "not found" as an id that does not exist, leaking no existence signal.
+   */
+  const runInWorkspace = async (runId: string): Promise<boolean> => {
+    const rows = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    return rows.length > 0;
+  };
+
   api.get('/workbench', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
@@ -989,6 +1003,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const nodeId = c.req.param('nodeId');
     const body = (await c.req.json()) as { instruction: string; mode?: 'soft' | 'hard' };
 
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const jobId = await deps.repository.getActiveJobId(runId, nodeId);
     if (jobId === null) return c.json({ error: 'node has no running job' }, 409);
 
@@ -1011,7 +1026,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -1110,9 +1129,19 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
+
+    // Defence in depth: the query is workspace-scoped above, but a supplied id from another
+    // workspace must read as "not found" even against a DB layer that does not filter.
+    if (row.workspaceId !== deps.config.workspaceId) {
+      return c.json({ error: 'not found' }, 404);
+    }
 
     const body = (await c.req.json().catch(() => ({}))) as Partial<RelayStepRequest>;
     if (
@@ -1122,12 +1151,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
       body.type === undefined
     ) {
       return c.json({ error: 'storageUri, type, summary and sizeBytes are required' }, 400);
-    }
-
-    // A run belongs to exactly one workspace. Checking it before anything else stops a
-    // caller who guesses another workspace's run id from reading or replacing its artifact.
-    if (row.workspaceId !== deps.config.workspaceId) {
-      return c.json({ error: 'not found' }, 404);
     }
 
     // The relay only accepts a file the operator uploaded through our own upload channel:
@@ -1334,7 +1357,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
 
     const runId = c.req.param('runId');
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const runRow = found[0];
     if (runRow === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -1442,7 +1469,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A missing run is a 404, not a 409: "there is no such run" and "this node is not
     // running" are different answers, and only the second one is worth retrying.
-    const runRows = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const runRows = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const runRow = runRows[0];
     if (runRow === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -1522,6 +1553,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const events = await deps.eventBus.replayAfterSeq(runId, Number.isFinite(afterSeq) ? afterSeq : 0);
     return c.json(events);
   });
@@ -1546,6 +1578,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const backlog = await deps.eventBus.replayAfterSeq(
       runId,
       Number.isFinite(afterSeq) ? afterSeq : 0,
@@ -1600,6 +1633,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const events: CanvasStreamEvent[] = (await deps.eventBus.replayAfterSeq(runId, 0))
       .filter((event) => event.nodeId === nodeId)
       // Read-side defence in depth (Issue #33 WP5): the write path already scrubs at the
@@ -1957,7 +1991,11 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed
 const KEY_SHOT_FILENAME = /^(login_wall|final|failure)-\d+\.(?:png|jpe?g|webp)$/i;
 
 async function buildRunView(deps: Dependencies, runId: string): Promise<RunView | null> {
-  const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+  const found = await deps.db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+    .limit(1);
   const row = found[0];
   if (row === undefined) return null;
 

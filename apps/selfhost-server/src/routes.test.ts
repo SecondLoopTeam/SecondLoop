@@ -3325,7 +3325,17 @@ describe('GET trace read-side scrubbing (Issue #33 WP5)', () => {
         llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
         imageModel: 'gpt-image-2',
       },
-      db: emptyDb(),
+      db: {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => [
+                { id: events[0]?.runId ?? 'run-trace-scrub', workspaceId: 'ws-test' },
+              ],
+            }),
+          }),
+        }),
+      } as unknown,
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
       eventBus: { replayAfterSeq: async () => events },
       durableRunner: { runner: { sendHumanSignal: vi.fn() } },

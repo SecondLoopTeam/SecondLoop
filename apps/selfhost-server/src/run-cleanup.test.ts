@@ -419,6 +419,57 @@ describe('PUT /runs/:runId/favorite', () => {
   });
 });
 
+describe('cross-workspace run subresource scoping', () => {
+  it('answers 404 on every /runs/:runId subresource when the run belongs to another workspace', async () => {
+    // A guessed run id from another tenant must read exactly like a missing run across the
+    // whole subresource surface, not just the three routes previously scoped.
+    await withDb(async (db, sqlClient) => {
+      const { storage, workdirRoot } = await makeStorageAndWorkdir();
+      const graph = { graphId: 'graph-1', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] };
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      await sqlClient`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES ('foreign-run', 'ws-other', 'graph-1', 1, ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, 'succeeded')`;
+      const app = createApiRoutes(routeDeps(db, storage, workdirRoot));
+      const get = (path: string) => app.request(new Request(`http://127.0.0.1${path}`));
+
+      expect((await get('/runs/foreign-run')).status).toBe(404);
+      expect((await get('/runs/foreign-run/graph')).status).toBe(404);
+      expect((await get('/runs/foreign-run/events?afterSeq=0')).status).toBe(404);
+      expect((await get('/runs/foreign-run/stream?token=x&afterSeq=0')).status).toBe(404);
+      expect((await get('/runs/foreign-run/nodes/n1/trace')).status).toBe(404);
+
+      const favorite = await app.request(
+        new Request('http://127.0.0.1/runs/foreign-run/favorite', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ favorite: true }),
+        }),
+      );
+      expect(favorite.status).toBe(404);
+
+      const approvals = await app.request(
+        new Request('http://127.0.0.1/runs/foreign-run/approvals', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ nodeId: 'n1', attempt: 1, decision: 'approve' }),
+        }),
+      );
+      expect(approvals.status).toBe(404);
+
+      expect(
+        (
+          await app.request(
+            new Request('http://127.0.0.1/runs/foreign-run', { method: 'DELETE' }),
+          )
+        ).status,
+      ).toBe(404);
+
+      // Nothing about the foreign run was read or mutated.
+      expect(await countRows(sqlClient, 'runs', 'foreign-run')).toBe(1);
+    });
+  });
+});
+
 describe('cross-run / cross-workflow isolation', () => {
   it('deleting run-1 never touches run-10 or run-1-2 objects, workdirs or rows', async () => {
     // P1-5: `run-1` is a strict prefix of `run-10` and `run-1-2`. The cascade must scope both

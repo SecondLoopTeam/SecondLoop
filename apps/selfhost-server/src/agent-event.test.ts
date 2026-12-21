@@ -61,7 +61,13 @@ function harness(options?: {
       llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
       imageModel: 'gpt-image-2',
     },
-    db: {} as unknown,
+    db: {
+      select: () => ({
+        from: () => ({
+          where: () => ({ limit: async () => [{ id: 'run-real', workspaceId: 'ws-test' }] }),
+        }),
+      }),
+    } as unknown,
     auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
     eventBus: bus,
     verifyProxyToken: async (token: string): Promise<SandboxProxyTokenClaims | null> =>
