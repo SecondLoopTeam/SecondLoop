@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import type { CanvasStreamEvent } from '@secondloop/core';
+import {
+  GraphInterpreter,
+  type ArtifactEnvelope,
+  type CanvasStreamEvent,
+  type GraphIR,
+  type NodeExecutionContext,
+  type RecordRunItemParams,
+  type RepositoryPort,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
+import { loadExistingArtifacts } from './run-function.js';
 import { withDb } from '../test/run-lifecycle-support.js';
 
 /**
@@ -134,6 +143,110 @@ function graphWithArtifact(stepId: string, artifactId: string, requiresApproval 
   };
 }
 
+function graphWithElementStep(): Record<string, unknown> {
+  const listType = {
+    media: 'json',
+    cardinality: 'list',
+    elementType: { media: 'json', cardinality: 'single' },
+  };
+  const singleType = { media: 'json', cardinality: 'single' };
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'a-src',
+        nodeType: 'artifact',
+        label: 'source list',
+        dataType: listType,
+      },
+      {
+        id: 's-a',
+        nodeType: 'step',
+        label: 'step',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 's', skillVersion: '1' },
+        inputs: [{ slot: 'item', label: 'item', required: true, dataType: singleType }],
+        outputs: [{ slot: 'out', label: 'out', required: true, dataType: listType }],
+        config: {},
+      },
+      {
+        id: 'a-out',
+        nodeType: 'artifact',
+        label: 'out',
+        dataType: listType,
+      },
+    ],
+    edges: [
+      {
+        id: 'e-src-a',
+        source: 'a-src',
+        target: 's-a',
+        direction: 'artifact_to_step',
+        slot: 'item',
+        kind: 'data',
+        fanout: 'element',
+      },
+      {
+        id: 'e-a-out',
+        source: 's-a',
+        target: 'a-out',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  };
+}
+
+function itemRepo(): RepositoryPort & {
+  items: Array<{ nodeId: string; itemKey: string; state: string }>;
+} {
+  const items: Array<{ nodeId: string; itemKey: string; state: string }> = [];
+  return {
+    items,
+    async transitionNodeStateCas() {
+      return true;
+    },
+    async saveRunSnapshot() {},
+    async findCachedArtifactByInputHash() {
+      return null;
+    },
+    async recordActiveJob() {},
+    async getActiveJobId() {
+      return null;
+    },
+    async recordRunItem(params: RecordRunItemParams) {
+      const existing = items.find(
+        (entry) =>
+          entry.nodeId === params.nodeId &&
+          entry.itemKey === params.itemKey &&
+          entry.state !== 'running',
+      );
+      const next = { nodeId: params.nodeId, itemKey: params.itemKey, state: params.state };
+      if (existing === undefined) items.push(next);
+      else existing.state = params.state;
+    },
+    async listRunItems(runId: string) {
+      return items.map((entry) => ({
+        runId,
+        nodeId: entry.nodeId,
+        itemKey: entry.itemKey,
+        lineageId: null,
+        attempt: 1,
+        state: entry.state,
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      }));
+    },
+  } as unknown as RepositoryPort & {
+    items: Array<{ nodeId: string; itemKey: string; state: string }>;
+  };
+}
+
 async function insertRun(
   sql: Parameters<Parameters<typeof withDb>[0]>[1],
   runId: string,
@@ -258,6 +371,242 @@ describe('stage B item route contracts', () => {
       const frozen = await sql`SELECT source_node_id, item_count FROM frozen_lists WHERE id = ${body.frozenListId}`;
       expect(frozen[0]?.source_node_id).toBe('a-mid');
       expect(frozen[0]?.item_count).toBe(2);
+    });
+  });
+
+  it('GET /workflows/:graphId/frozen-lists lists workspace-scoped frozen lists for the workflow', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-frozen-list';
+      const graph = { ...graphWithElementStep(), graphId: 'g-1' };
+      await insertRun(sql, runId, graph);
+      const artifact = {
+        artifactId: 'frozen-art',
+        runId,
+        nodeId: 'a-src',
+        attempt: 1,
+        inputHash: 'h',
+        type: 'json',
+        summary: '2 items',
+        storageUri: 'sl://local/x.json',
+        sizeBytes: 10,
+        items: [{ elementId: 'e1' }, { elementId: 'e2' }],
+      };
+      await sql`INSERT INTO frozen_lists (id, workspace_id, source_run_id, source_node_id, artifact, item_count)
+        VALUES ('frozen-1', 'ws-1', ${runId}, 'a-src', ${JSON.stringify(artifact)}::jsonb, 2)`;
+      // A frozen list whose source run belongs to another graph must not leak in.
+      const otherRun = 'run-other-graph';
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES (${otherRun}, 'ws-1', 'g-2', 1, ${JSON.stringify(graph)}::jsonb, '{"version":1,"contentHash":"h","entries":{},"assetUris":{}}'::jsonb, 'succeeded')`;
+      await sql`INSERT INTO frozen_lists (id, workspace_id, source_run_id, source_node_id, artifact, item_count)
+        VALUES ('frozen-2', 'ws-1', ${otherRun}, 'a-src', ${JSON.stringify(artifact)}::jsonb, 2)`;
+
+      const app = createApiRoutes(depsFor(db));
+      const res = await app.request(new Request('http://127.0.0.1/workflows/g-1/frozen-lists'));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        lists: Array<{
+          id: string;
+          frozenListId: string;
+          graphId: string;
+          nodeId: string;
+          count: number;
+          sourceRunId: string;
+          createdAt: string;
+        }>;
+      };
+      expect(body.lists).toHaveLength(1);
+      expect(body.lists[0]).toMatchObject({
+        id: 'frozen-1',
+        frozenListId: 'frozen-1',
+        graphId: 'g-1',
+        nodeId: 'a-src',
+        count: 2,
+        sourceRunId: runId,
+      });
+      expect(typeof body.lists[0]?.createdAt).toBe('string');
+    });
+  });
+
+  it('sample-trial executes the selected item from the base run upstream list (1 succeeded run_item)', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-trial-upstream';
+      const graph = { ...graphWithElementStep(), graphId: 'g-1' };
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('src-art', 'ws-1', ${runId}, 'a-src', 1, 'src-hash', 'json', '2 items', 'sl://local/src.json', 10, '', ${JSON.stringify([{ elementId: 'e1', title: 'one' }, { elementId: 'e2', title: 'two' }])}::jsonb)`;
+      const triggered: Array<Record<string, unknown>> = [];
+      const app = createApiRoutes(depsFor(db, (params) => triggered.push(params)));
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/sample-trial`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ itemKey: 'e2' }),
+        }),
+      );
+      expect(response.status).toBe(201);
+      const body = (await response.json()) as { runId: string };
+      expect(triggered).toHaveLength(1);
+      const params = triggered[0]!;
+      expect(params['startNodeIds']).toEqual(['s-a']);
+      expect(params['trialScope']).toEqual({ mode: 'specific', itemKeys: ['e2'] });
+      expect(params['itemSeedKeys']).toEqual(['e2']);
+      expect(params['frozenLists']).toBeUndefined();
+
+      const seedArtifacts = await loadExistingArtifacts(depsFor(db), body.runId, runId);
+      expect(seedArtifacts.get('a-src')?.items?.map((item) => item.elementId)).toEqual([
+        'e1',
+        'e2',
+      ]);
+      const repository = itemRepo();
+      const calls: string[] = [];
+      const interpreter = new GraphInterpreter({
+        sandbox: {
+          async dispatchSkillJob() {
+            return { jobId: 'unused' };
+          },
+          async steerRunningJob() {},
+          async abortJob() {},
+          async killJob() {},
+        },
+        eventBus: makeBus(),
+        repository,
+      });
+      const executeNode = async (context: NodeExecutionContext) => {
+        calls.push(`${context.planned.node.id}#${context.itemKey ?? ''}`);
+        const itemKey = context.itemKey ?? '';
+        const artifact: ArtifactEnvelope = {
+          artifactId: `item-${itemKey}`,
+          runId: context.runId,
+          nodeId: context.outputArtifact.id,
+          attempt: context.attempt,
+          inputHash: context.planned.inputHash,
+          type: 'json',
+          summary: `result-${itemKey}`,
+          storageUri: `sl://local/${itemKey}.json`,
+          sizeBytes: 5,
+          itemKey,
+        };
+        return { status: 'succeeded' as const, artifact };
+      };
+      const result = await interpreter.run({
+        runId: body.runId,
+        graph: params['graphSnapshot'] as unknown as GraphIR,
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        workspaceId: 'ws-1',
+        seedArtifacts,
+        startNodeIds: ['s-a'],
+        scope: 'single',
+        trialScope: { mode: 'specific', itemKeys: ['e2'] },
+        itemSeedKeys: ['e2'],
+        executeNode,
+      });
+      expect(result.status).toBe('succeeded');
+      expect(calls).toEqual(['s-a#e2']);
+      expect(repository.items.filter((entry) => entry.state === 'succeeded')).toEqual([
+        { nodeId: 's-a', itemKey: 'e2', state: 'succeeded' },
+      ]);
+    });
+  });
+
+  it('sample-trial derives the upstream item from the base run output list when the source artifact is missing', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-trial-derived';
+      const graph = { ...graphWithElementStep(), graphId: 'g-1' };
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('out-art', 'ws-1', ${runId}, 'a-out', 1, 'out-hash', 'json', '2 items', 'sl://local/out.json', 10, '', ${JSON.stringify([{ elementId: 'e1', title: 'one' }, { elementId: 'e2', title: 'two' }])}::jsonb)`;
+      const triggered: Array<Record<string, unknown>> = [];
+      const app = createApiRoutes(depsFor(db, (params) => triggered.push(params)));
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/sample-trial`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ itemKey: 'e1' }),
+        }),
+      );
+      expect(response.status).toBe(201);
+      const body = (await response.json()) as { runId: string };
+      const frozenRefs = triggered[0]?.['frozenLists'] as Record<string, string> | undefined;
+      expect(Object.keys(frozenRefs ?? {})).toEqual(['a-src']);
+      const frozenId = frozenRefs?.['a-src'];
+      expect(frozenId).toBeTypeOf('string');
+      const frozen = await sql`SELECT artifact, item_count FROM frozen_lists WHERE id = ${frozenId!}`;
+      expect(frozen[0]?.item_count).toBe(2);
+      const frozenArtifact = frozen[0]?.artifact as ArtifactEnvelope;
+      expect(frozenArtifact.items?.map((item) => item.elementId)).toEqual(['e1', 'e2']);
+
+      // The child run consumes the frozen derived list exactly as the run function does.
+      const repository = itemRepo();
+      const calls: string[] = [];
+      const interpreter = new GraphInterpreter({
+        sandbox: {
+          async dispatchSkillJob() {
+            return { jobId: 'unused' };
+          },
+          async steerRunningJob() {},
+          async abortJob() {},
+          async killJob() {},
+        },
+        eventBus: makeBus(),
+        repository,
+      });
+      const result = await interpreter.run({
+        runId: body.runId,
+        graph: triggered[0]?.['graphSnapshot'] as unknown as GraphIR,
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        workspaceId: 'ws-1',
+        startNodeIds: ['s-a'],
+        scope: 'single',
+        trialScope: { mode: 'specific', itemKeys: ['e1'] },
+        itemSeedKeys: ['e1'],
+        frozenLists: new Map([['a-src', frozenArtifact]]),
+        executeNode: async (context) => {
+          calls.push(`${context.planned.node.id}#${context.itemKey ?? ''}`);
+          return {
+            status: 'succeeded',
+            artifact: {
+              artifactId: 'item-e1',
+              runId: context.runId,
+              nodeId: context.outputArtifact.id,
+              attempt: context.attempt,
+              inputHash: context.planned.inputHash,
+              type: 'json',
+              summary: 'result-e1',
+              storageUri: 'sl://local/e1.json',
+              sizeBytes: 5,
+              itemKey: 'e1',
+            },
+          };
+        },
+      });
+      expect(result.status).toBe('succeeded');
+      expect(calls).toEqual(['s-a#e1']);
+      expect(repository.items.find((entry) => entry.state === 'succeeded')).toEqual({
+        nodeId: 's-a',
+        itemKey: 'e1',
+        state: 'succeeded',
+      });
+    });
+  });
+
+  it('sample-trial returns an explicit error when no upstream list or item data exists', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-trial-missing';
+      const graph = { ...graphWithElementStep(), graphId: 'g-1' };
+      await insertRun(sql, runId, graph);
+      const triggered: Array<Record<string, unknown>> = [];
+      const app = createApiRoutes(depsFor(db, (params) => triggered.push(params)));
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/sample-trial`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ itemKey: 'e1' }),
+        }),
+      );
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain('upstream list a-src for item e1 is unavailable');
+      expect(triggered).toHaveLength(0);
     });
   });
 });

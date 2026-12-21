@@ -27,6 +27,7 @@ import type {
   AgentMutateResponse,
   ApprovalPayload,
   ArtifactEnvelope,
+  ArtifactItem,
   CanvasStreamEvent,
   FreezeListResponse,
   MediaKind,
@@ -1258,21 +1259,126 @@ export function createApiRoutes(deps: Dependencies): Hono {
     );
     let frozenRefs: Record<string, string> | undefined;
     if (elementEdge !== undefined) {
+      const itemKey = body.itemKey;
+      const sourceNodeId = elementEdge.source;
       const frozenRows = await deps.db
         .select()
         .from(frozenLists)
         .where(
           and(
             eq(frozenLists.workspaceId, deps.config.workspaceId),
-            eq(frozenLists.sourceNodeId, elementEdge.source),
+            eq(frozenLists.sourceNodeId, sourceNodeId),
           ),
         )
         // Newest first (review P2-3): without an order the row was whatever the planner
         // returned first, so a trial could silently run against an older frozen upstream list.
-        .orderBy(desc(frozenLists.createdAt))
-        .limit(1);
-      if (frozenRows[0] !== undefined) {
-        frozenRefs = { [elementEdge.source]: frozenRows[0].id };
+        .orderBy(desc(frozenLists.createdAt));
+      // Only a frozen list that actually carries the selected item is usable; an older/newer
+      // snapshot missing this key would otherwise plan zero steps and "succeed" empty.
+      const frozenMatch = frozenRows.find((row) =>
+        artifactItemsInclude(
+          ((row.artifact as ArtifactEnvelope | null)?.items ?? []) as ArtifactItem[],
+          itemKey,
+        ),
+      );
+      if (frozenMatch !== undefined) {
+        frozenRefs = { [sourceNodeId]: frozenMatch.id };
+      } else {
+        const baseSourceRows = await deps.db
+          .select()
+          .from(artifactsTable)
+          .where(and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, sourceNodeId)));
+        let derivedRows: typeof baseSourceRows | undefined;
+        let derivedItems = artifactItemsOfRows(baseSourceRows);
+        if (!artifactItemsInclude(derivedItems, itemKey)) {
+          // The base run's source artifact is missing its items (e.g. a demo fixture whose
+          // entry list was never materialised). An element step preserves elementIds, so the
+          // base run's own produced output list still names every item this step consumed.
+          const outputArtifactId = graph.edges.find(
+            (edge) =>
+              edge.source === stepId &&
+              edge.direction === 'step_to_artifact' &&
+              edge.kind === 'data',
+          )?.target;
+          if (outputArtifactId !== undefined) {
+            const outRows = await deps.db
+              .select()
+              .from(artifactsTable)
+              .where(
+                and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, outputArtifactId)),
+              );
+            const outItems = artifactItemsOfRows(outRows);
+            if (artifactItemsInclude(outItems, itemKey)) {
+              derivedRows = outRows;
+              derivedItems = outItems;
+            }
+          }
+          if (derivedRows === undefined) {
+            // Last resort: the base run recorded a per-item row for this very step even when
+            // its artifact failed before writing bytes (failed / rejected samples).
+            const itemRows = await deps.db
+              .select()
+              .from(runItems)
+              .where(
+                and(
+                  eq(runItems.runId, runId),
+                  eq(runItems.nodeId, stepId),
+                  eq(runItems.itemKey, itemKey),
+                ),
+              )
+              .limit(1);
+            if (itemRows[0] !== undefined) {
+              derivedRows = [];
+              derivedItems = [{ elementId: itemKey }];
+            }
+          }
+        }
+        if (!artifactItemsInclude(derivedItems, itemKey)) {
+          return c.json(
+            {
+              error: `sample trial cannot run ${stepId}: upstream list ${sourceNodeId} for item ${itemKey} is unavailable`,
+            },
+            400,
+          );
+        }
+        if (derivedRows !== undefined) {
+          // Freeze the derived list through the existing frozen_lists plumbing so the durable
+          // run function receives the exact upstream bytes on every replay.
+          const sourceNode = graph.nodes.find((node) => node.id === sourceNodeId);
+          const media =
+            sourceNode?.nodeType === 'artifact' ? sourceNode.dataType.media : 'markdown';
+          const baseRow = derivedRows.find((row) => row.itemKey === '') ?? derivedRows[0];
+          const artifact: ArtifactEnvelope = {
+            artifactId: `derived:${runId}:${sourceNodeId}`,
+            runId,
+            nodeId: sourceNodeId,
+            attempt: 1,
+            inputHash: `derived:${runId}:${sourceNodeId}`,
+            type: (baseRow?.type as ArtifactEnvelope['type'] | undefined) ?? media,
+            summary:
+              baseRow?.summary ??
+              derivedItems.find((item) => item.elementId === itemKey)?.title ??
+              `${String(derivedItems.length)} items`,
+            storageUri:
+              baseRow?.storageUri ?? `artifact://derived/${runId}/${sourceNodeId}`,
+            sizeBytes: baseRow?.sizeBytes ?? 0,
+            ...(baseRow?.previewMeta == null
+              ? {}
+              : { previewMeta: baseRow.previewMeta as Record<string, unknown> }),
+            items: derivedItems,
+            origin: 'run',
+          };
+          const frozenListId = randomUUID();
+          await deps.db.insert(frozenLists).values({
+            id: frozenListId,
+            workspaceId: deps.config.workspaceId,
+            sourceRunId: runId,
+            sourceNodeId,
+            artifact,
+            itemCount: derivedItems.length,
+          });
+          frozenRefs = { [sourceNodeId]: frozenListId };
+        }
       }
     }
 
@@ -4440,6 +4546,59 @@ function validateFrozenListRefs(
     out[nodeId] = frozenId;
   }
   return { ok: true, value: out };
+}
+
+/** Whether a list artifact's items include the selected element key. */
+function artifactItemsInclude(items: readonly ArtifactItem[], itemKey: string): boolean {
+  return items.some((item) => item.elementId === itemKey);
+}
+
+/**
+ * Rebuild a list artifact's items from the stored rows of one node.
+ *
+ * The aggregate row carries the ordered `items` array; per-item rows may only carry
+ * `item_key` plus summary/storage URI (older rows and failed samples). Combining both keeps
+ * the lineage elementIds intact for a sample trial that has to derive its upstream list.
+ */
+function artifactItemsOfRows(
+  rows: ReadonlyArray<{
+    itemKey?: string | null;
+    items?: unknown;
+    summary?: string | null;
+    storageUri?: string | null;
+  }>,
+): ArtifactItem[] {
+  const byId = new Map<string, ArtifactItem>();
+  const ordered: ArtifactItem[] = [];
+  const add = (item: ArtifactItem): void => {
+    if (byId.has(item.elementId)) return;
+    byId.set(item.elementId, item);
+    ordered.push(item);
+  };
+  for (const row of rows) {
+    if (!Array.isArray(row.items)) continue;
+    for (const raw of row.items) {
+      if (
+        raw !== null &&
+        typeof raw === 'object' &&
+        typeof (raw as { elementId?: unknown }).elementId === 'string'
+      ) {
+        add(raw as ArtifactItem);
+      }
+    }
+  }
+  for (const row of rows) {
+    const key = row.itemKey;
+    if (typeof key !== 'string' || key === '' || byId.has(key)) continue;
+    add({
+      elementId: key,
+      ...(typeof row.summary === 'string' && row.summary !== '' ? { title: row.summary } : {}),
+      ...(typeof row.storageUri === 'string' && row.storageUri !== ''
+        ? { payloadRef: row.storageUri }
+        : {}),
+    });
+  }
+  return ordered;
 }
 
 /** Apply a partial step patch to a copied graph snapshot for a sample trial only. */

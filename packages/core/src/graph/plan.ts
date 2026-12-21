@@ -114,6 +114,12 @@ export interface ExecutionPlan {
   }>;
   /** Nodes excluded from this run, with the reason, for the canvas to explain itself. */
   skipped: Array<{ nodeId: string; reason: SkipReason }>;
+  /**
+   * Element steps in scope whose upstream list artifact was not available at plan time
+   * (Issue #52 stage B R1). The interpreter fails a seeded start node explicitly instead of
+   * letting a single-node trial "succeed" with zero items and zero run_items rows.
+   */
+  missingUpstream: Array<{ nodeId: string; sourceNodeId: string }>;
 }
 
 export interface PlanOptions {
@@ -325,6 +331,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
   const waves = computeWaves(graph);
   const plannedWaves: ExecutionPlan['waves'] = [];
   const skipped: ExecutionPlan['skipped'] = [];
+  const missingUpstream: ExecutionPlan['missingUpstream'] = [];
 
   for (const node of graph.nodes) {
     if (!reachable.has(node.id)) {
@@ -386,7 +393,12 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         const resolved = resolveElementSourceArtifact(graph, elementEdge.source, artifactsByNode);
         // The source list may be produced later in this same run (a whole step upstream);
         // the interpreter rebuilds the plan once it lands, so emitting nothing now is right.
-        if (resolved === undefined) continue;
+        // Record the unresolved source so a seeded start node can fail explicitly instead of
+        // silently producing a zero-item run.
+        if (resolved === undefined) {
+          missingUpstream.push({ nodeId, sourceNodeId: elementEdge.source });
+          continue;
+        }
         const sourceItems = itemsOfArtifact(resolved.artifact);
         const scoped = applyTrialScope(sourceItems, options.trialScope);
         // The retry seed only narrows the step it was addressed at; see `itemSeedKeys`.
@@ -509,7 +521,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
     }
   }
 
-  return { waves: plannedWaves, skipped };
+  return { waves: plannedWaves, skipped, missingUpstream };
 }
 
 /** Flatten a plan into execution order. Waves stay grouped for parallelism. */

@@ -30,6 +30,7 @@ import {
   stepSourceIdentity,
 } from './input-hash.js';
 import {
+  applyItemSeed,
   applyTrialScope,
   deriveLineageId,
   elementSourceEdge,
@@ -823,6 +824,69 @@ export class GraphInterpreter {
     const aggregated = new Set<string>();
     const failedSteps = new Set<string>();
     const blockedWhole = new Set<string>();
+    // Explicit preflight for seeded single-node runs (sample trial / retry): a start element
+    // step with no resolvable upstream list, or a trial/item seed that selects zero items,
+    // must fail with a named error instead of succeeding with zero run_items.
+    const startSeeds = new Set(params.startNodeIds ?? []);
+    if (startSeeds.size > 0) {
+      const preflight = buildPlan(selectedBranchNodeId);
+      const reported = new Set<string>();
+      const failSeed = async (
+        nodeId: string,
+        sourceNodeId: string,
+        message: string,
+      ): Promise<void> => {
+        if (reported.has(nodeId)) return;
+        reported.add(nodeId);
+        errors.push({ nodeId, error: message });
+        failedSteps.add(nodeId);
+        const itemKey = params.itemSeedKeys?.[0] ?? '';
+        if (itemKey !== '') {
+          const lineageId = deriveLineageId(graph, sourceNodeId);
+          await recordItem({
+            runId,
+            nodeId,
+            itemKey,
+            lineageId,
+            attempt: 1,
+            state: 'failed',
+            error: message,
+          });
+        }
+        await emit(nodeId, 1, 'node_failed', { error: message }, itemKey);
+      };
+      for (const missing of preflight.missingUpstream) {
+        if (!startSeeds.has(missing.nodeId)) continue;
+        await failSeed(
+          missing.nodeId,
+          missing.sourceNodeId,
+          `upstream list ${missing.sourceNodeId} is unavailable for ${missing.nodeId}`,
+        );
+      }
+      for (const nodeId of startSeeds) {
+        if (reported.has(nodeId)) continue;
+        const edge = elementSourceEdge(graph, nodeId);
+        if (edge === undefined) continue;
+        const resolved = resolveElementSourceArtifact(graph, edge.source, artifactsByNode);
+        if (resolved === undefined) continue;
+        const sourceItems = itemsOfArtifact(resolved.artifact);
+        const scoped = applyTrialScope(sourceItems, params.trialScope);
+        const seeded =
+          params.itemSeedKeys !== undefined && params.itemSeedKeys.length > 0
+            ? applyItemSeed(scoped.items, params.itemSeedKeys)
+            : scoped.items;
+        const trialTargeted =
+          params.trialScope !== undefined || (params.itemSeedKeys?.length ?? 0) > 0;
+        if (trialTargeted && seeded.length === 0) {
+          const requested = params.itemSeedKeys?.join(',') ?? '';
+          const message =
+            sourceItems.length === 0
+              ? `upstream list ${edge.source} has no items for ${nodeId}`
+              : `item ${requested} is not present in upstream list ${edge.source}`;
+          await failSeed(nodeId, edge.source, message);
+        }
+      }
+    }
     const queuedKeys = new Set<string>();
     const running = new Map<Promise<void>, { stepId: string; itemKey?: string }>();
     // Detached per-item approval waits. Keeping them out of `running` is what stops a pending

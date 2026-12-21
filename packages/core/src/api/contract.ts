@@ -735,6 +735,23 @@ export interface ListWorkflowTemplatesResponse {
   templates: WorkflowTemplate[];
 }
 
+/** One frozen intermediate list that belongs to a workflow (Issue #52 stage B R1). */
+export interface FrozenListSummary {
+  id: string;
+  /** Alias of `id`, kept for callers that read the freeze response's field name. */
+  frozenListId: string;
+  graphId: string;
+  /** The artifact node whose produced list was frozen. */
+  nodeId: string;
+  count: number;
+  sourceRunId: string;
+  createdAt: string;
+}
+
+export interface ListFrozenListsResponse {
+  lists: FrozenListSummary[];
+}
+
 export interface CreateWorkflowRequest {
   name: string;
   /**

@@ -606,6 +606,82 @@ describe('trial scope', () => {
   });
 });
 
+describe('single-node sample trial assembly (R1 P1-3)', () => {
+  it('executes exactly the selected item for a single-node child run and records a succeeded run_item', async () => {
+    const { interpreter } = harness();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const calls: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-sample-single',
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      startNodeIds: ['s-a'],
+      scope: 'single',
+      trialScope: { mode: 'specific', itemKeys: ['e2'] },
+      itemSeedKeys: ['e2'],
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(calls).toEqual(['s-a#e2']);
+    const items = result.runItems ?? [];
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ nodeId: 's-a', itemKey: 'e2', state: 'succeeded' });
+    expect(result.skipped.some((entry) => entry.nodeId === 's-a')).toBe(false);
+  });
+
+  it('fails explicitly instead of succeeding empty when the upstream list artifact is unavailable', async () => {
+    const { interpreter, eventBus } = harness();
+    const calls: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-sample-missing-upstream',
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map(),
+      startNodeIds: ['s-a'],
+      scope: 'single',
+      trialScope: { mode: 'specific', itemKeys: ['e2'] },
+      itemSeedKeys: ['e2'],
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(calls).toEqual([]);
+    expect(result.errors[0]?.error).toContain('upstream list a-src is unavailable');
+    expect(result.runItems?.find((entry) => entry.itemKey === 'e2')?.state).toBe('failed');
+    expect(
+      eventBus.events.some(
+        (event) => event.nodeId === 's-a' && event.kind === 'node_failed',
+      ),
+    ).toBe(true);
+  });
+
+  it('fails explicitly when the selected itemKey is absent from the upstream list', async () => {
+    const { interpreter } = harness();
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const calls: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-sample-missing-item',
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      startNodeIds: ['s-a'],
+      scope: 'single',
+      trialScope: { mode: 'specific', itemKeys: ['e9'] },
+      itemSeedKeys: ['e9'],
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(calls).toEqual([]);
+    expect(result.errors[0]?.error).toContain('item e9 is not present in upstream list a-src');
+  });
+});
+
 describe('frozen intermediate lists', () => {
   it('skips the frozen producer step and reuses the frozen list downstream', async () => {
     const { interpreter } = harness();

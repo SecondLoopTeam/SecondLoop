@@ -17,6 +17,8 @@ export type {
   DeliverableEntry,
   FreezeListRequest,
   FreezeListResponse,
+  FrozenListSummary,
+  ListFrozenListsResponse,
   ItemApprovalAction,
   ItemApprovalRequest,
   ListDeliverablesResponse,
