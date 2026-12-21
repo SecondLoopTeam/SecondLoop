@@ -65,6 +65,24 @@ export function isTrialNarrowed(state: TrialState): boolean {
   return state.mode !== 'all';
 }
 
+/**
+ * Whether the selected run should carry the 「试跑预览」 badge (Issue #52 stage B).
+ *
+ * A run started this session is remembered from the POST response, but that set is lost on
+ * a refresh. The durable signal is the run's own frozen `trialScope`, which `buildRunView`
+ * returns on every read; either source is enough, so a reloaded or historical trial run
+ * keeps its badge.
+ */
+export function isTrialPreviewRun(params: {
+  selectedRunId: string | null;
+  sessionTrialRunIds: ReadonlySet<string>;
+  runTrialScope: TrialScope | null | undefined;
+}): boolean {
+  if (params.selectedRunId === null) return false;
+  if (params.sessionTrialRunIds.has(params.selectedRunId)) return true;
+  return params.runTrialScope !== undefined && params.runTrialScope !== null;
+}
+
 /** A short description of the active trial scope for the run button tooltip. */
 export function trialScopeSummary(state: TrialState): string {
   switch (state.mode) {

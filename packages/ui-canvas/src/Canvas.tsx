@@ -90,7 +90,7 @@ export interface CanvasProps extends CanvasActions {
    * Called when a connection is dropped *and* the local pre-check accepted it. The shell
    * still sends it as a `connect` mutation, which the server re-validates.
    */
-  onConnectEdge(source: string, target: string, slot: string): void;
+  onConnectEdge(source: string, target: string, slot: string, fanout: 'element' | 'whole'): void;
   /**
    * Called when a drag off a card is released on empty canvas instead of on a handle.
    *
@@ -493,7 +493,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         );
         return;
       }
-      onConnectEdge(connection.source, connection.target, check.slot);
+      onConnectEdge(connection.source, connection.target, check.slot, check.fanout);
     },
     [graph, onConnectEdge, onRejectConnection],
   );

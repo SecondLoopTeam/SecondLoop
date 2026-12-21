@@ -176,6 +176,31 @@ describe('stage B item route contracts', () => {
     });
   });
 
+  it('GET /runs/:runId returns the frozen trial scope so the badge survives a refresh', async () => {
+    await withDb(async (db, sql) => {
+      const graph = graphWithArtifact('s-a', 'a-out');
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      const trialRunId = 'run-trial';
+      const plainRunId = 'run-plain';
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status, trial_scope)
+        VALUES (${trialRunId}, 'ws-1', 'g-1', 1, ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, 'succeeded', ${JSON.stringify({ mode: 'firstN', n: 2 })}::jsonb)`;
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES (${plainRunId}, 'ws-1', 'g-1', 1, ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, 'succeeded')`;
+
+      const app = createApiRoutes(depsFor(db));
+
+      const trialRes = await app.request(new Request(`http://127.0.0.1/runs/${trialRunId}`));
+      expect(trialRes.status).toBe(200);
+      const trialBody = (await trialRes.json()) as { trialScope?: { mode: string; n?: number } };
+      expect(trialBody.trialScope).toEqual({ mode: 'firstN', n: 2 });
+
+      const plainRes = await app.request(new Request(`http://127.0.0.1/runs/${plainRunId}`));
+      expect(plainRes.status).toBe(200);
+      const plainBody = (await plainRes.json()) as { trialScope?: unknown };
+      expect(plainBody.trialScope).toBeUndefined();
+    });
+  });
+
   it('POST /runs/:runId/nodes/:nodeId/sample-trial starts a single-item child run', async () => {
     await withDb(async (db, sql) => {
       const runId = 'run-sample-trial';

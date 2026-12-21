@@ -168,6 +168,7 @@ import { deriveWorkflowName } from './lib/workflowName.js';
 import {
   DEFAULT_TRIAL_STATE,
   buildTrialScope,
+  isTrialPreviewRun,
   trialToFullCacheHint,
 } from './lib/trialScope.js';
 import type { TrialState } from './lib/trialScope.js';
@@ -1593,7 +1594,11 @@ export function App() {
     return freezeCandidates[0]?.id ?? null;
   }, [freezeCandidates, freezeNodeId, selectedNodeId]);
 
-  const trialRun = selectedRunId !== null && trialRunIds.has(selectedRunId);
+  const trialRun = isTrialPreviewRun({
+    selectedRunId,
+    sessionTrialRunIds: trialRunIds,
+    runTrialScope: run?.trialScope,
+  });
   const trialItemCandidates = useMemo(
     () =>
       reviewItems.map((item, index) => ({
@@ -3010,12 +3015,23 @@ export function App() {
   );
 
   const handleConnectEdge = useCallback(
-    (source: string, target: string, slot: string) => {
+    (source: string, target: string, slot: string, fanout: 'element' | 'whole') => {
       // The canvas already refused an incompatible drop, so this is the accepted path: it
       // lands straight through the server, which is the only authority on the edge id and on
       // whether the slot is still free. No preview sheet — a drawn connection is a
       // structural gesture, not an AI proposal.
-      void applyMutationsDirect([{ kind: 'connect', edge: { source, target, slot } }], '连接节点');
+      //
+      // A per-item drop (list -> single) carries its `element` intent, or the server would
+      // store a `whole` edge that then fails the strict cardinality check on the next render.
+      void applyMutationsDirect(
+        [
+          {
+            kind: 'connect',
+            edge: { source, target, slot, ...(fanout === 'element' ? { fanout: 'element' as const } : {}) },
+          },
+        ],
+        '连接节点',
+      );
     },
     [applyMutationsDirect],
   );

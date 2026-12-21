@@ -34,6 +34,8 @@ export type {
 
 export { checkConnection, connectionMutation, describeConnectionCheck, portDataType } from './edge-check.js';
 export type { ConnectionCheck, ConnectionRequest } from './edge-check.js';
+export { compareEdgeTypes, elementFanoutFor } from './edge-types.js';
+export type { EffectiveFanout } from './edge-types.js';
 
 export { AGENT_MODE_COPY, GRAPH_MODE_COPY, isApplicableReply, resolveAgentScope } from './agent-scope.js';
 export type { AgentMode, AgentTarget, AgentTargetKind, ScopeResolution } from './agent-scope.js';

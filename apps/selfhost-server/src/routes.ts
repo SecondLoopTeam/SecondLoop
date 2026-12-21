@@ -3383,6 +3383,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // Issue #52: the bookmark/lock state so the ⭐/🔒 toggles survive a reload.
     favorite: row.favorite ?? false,
     lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),
+    // Issue #52 stage B: echo the frozen trial scope so the 「试跑预览」 badge survives a
+    // refresh / history reopen, not only the in-session POST response.
+    ...(row.trialScope == null ? {} : { trialScope: row.trialScope }),
   };
 }
 

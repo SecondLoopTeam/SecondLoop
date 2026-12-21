@@ -162,6 +162,13 @@ export interface RunView {
    * `DELETE /runs/:runId` (409 `run_locked`) until it is cleared.
    */
   lockedAt?: string | null;
+  /**
+   * The trial-run scope frozen on `runs.trial_scope` when this run was started (Issue #52
+   * stage B), or absent for a formal full run. Returned on read so the 「试跑预览」 badge
+   * survives a refresh and shows on a historical run, not only on the in-session POST
+   * response. Same shape as the stored scope: `{ mode, n?, itemKeys? }`.
+   */
+  trialScope?: TrialScope;
 }
 
 export interface RunSummary {
