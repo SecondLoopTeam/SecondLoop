@@ -151,6 +151,12 @@ export interface NodeDetailDrawerProps {
    * explicitly references one (`{{param:key}}`), the drawer shows a gentle risk hint. Optional
    * so older callers keep working.
    */
+  /**
+   * The drawer is describing a frozen historical snapshot, not the live draft (Issue #52
+   * P1-4). Every write path is already no-op'd by the shell; the flag additionally shows a
+   * read-only banner so the operator understands why the edit controls do nothing.
+   */
+  readOnly?: boolean;
   secretParamKeys?: readonly string[];
 }
 
@@ -164,6 +170,15 @@ export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
       data-node-kind={node.nodeType}
       className="z-30 flex h-full w-[400px] shrink-0 flex-col border-l border-border bg-surface"
     >
+      {props.readOnly === true ? (
+        <div
+          data-readonly-banner="true"
+          className="flex items-center gap-1.5 border-b border-warning/30 bg-warning-soft/60 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink"
+        >
+          <Icon name="history" size={14} className="shrink-0" />
+          历史回看：当前为只读状态，无法修改草稿
+        </div>
+      ) : null}
       {node.nodeType === 'step' ? (
         <StepDrawer {...props} node={node} />
       ) : isEntryNode(props.graph, node) ? (

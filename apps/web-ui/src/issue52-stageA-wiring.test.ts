@@ -46,6 +46,21 @@ describe('historical snapshot replay', () => {
     expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
     expect(app).toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
   });
+
+  it('resolves the selected node from the snapshot graph, not the draft', () => {
+    // A node the draft has since deleted must still open its drawer when replaying history.
+    expect(app).toMatch(/\(displayGraph \?\? graph\)!?\.nodes\.find/u);
+  });
+
+  it('gates every draft write on the snapshot flag', () => {
+    // One ref, updated beside the derived flag, is consulted by every write handler so a
+    // path that escapes the visual disables (palette, shortcut, drawer) still cannot write.
+    expect(app).toMatch(/viewingSnapshotRef\.current = viewingSnapshot/u);
+    expect(app).toMatch(/if \(viewingSnapshotRef\.current\) return;/u);
+    // The tidy and drawer controls visibly disable too.
+    expect(app).toMatch(/tidyDisabled=\{viewingSnapshot\}/u);
+    expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
+  });
 });
 
 describe('draft protection', () => {

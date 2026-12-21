@@ -136,7 +136,20 @@ export function StorageSettings() {
       setSaving(true);
       setError(null);
       try {
-        const saved = await putStorageRetention(patch);
+        // Submit the *whole* current policy, not just the changed field (Issue #52 P1-3). On
+        // the first save the server INSERTs a fresh row and any omitted field falls back to
+        // its null / `false` defaults — so a lone `{ autoPruneEnabled: true }` would silently
+        // clear the keep window and flip 「永久保留」 off. Sending every field keeps the form
+        // intact across that first opt-in.
+        const full: StorageRetention = {
+          keepLastN: optimistic.keepLastN,
+          keepDays: optimistic.keepDays,
+          permanent: optimistic.permanent,
+          autoPruneEnabled: optimistic.autoPruneEnabled === true,
+          workdirSuccessTtlHours: optimistic.workdirSuccessTtlHours ?? 24,
+          workdirFailTtlHours: optimistic.workdirFailTtlHours ?? 168,
+        };
+        const saved = await putStorageRetention(full);
         setRetention(saved);
       } catch (cause) {
         setRetention(retention);

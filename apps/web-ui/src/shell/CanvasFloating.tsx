@@ -21,6 +21,8 @@ export interface CanvasFloatingBarProps {
   zoomOutDisabled?: boolean;
   /** The real viewport zoom is at the canvas maximum, so 「放大」 has nothing left to do. */
   zoomInDisabled?: boolean;
+  /** A frozen history snapshot is read-only, so Tidy Up (a draft write) is disabled. */
+  tidyDisabled?: boolean;
   onZoomIn(): void;
   onZoomOut(): void;
   onFitView(): void;
@@ -62,7 +64,8 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
         type="button"
         aria-label="重新排布"
         onClick={props.onTidy}
-        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken md:h-6 md:w-6"
+        disabled={props.tidyDisabled ?? false}
+        className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent md:h-6 md:w-6"
       >
         <Icon name="auto_fix_high" size={15} />
       </button>

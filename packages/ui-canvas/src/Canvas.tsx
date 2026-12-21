@@ -874,6 +874,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previews,
       previewErrors,
       selectedNodeId,
+      readOnly: readOnly === true,
       highlight: highlight ?? emptyHighlight(),
       diagnostics: diagnostics ?? [],
     }),
@@ -912,6 +913,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previews,
       previewErrors,
       selectedNodeId,
+      readOnly,
       highlight,
       diagnostics,
     ],
@@ -920,7 +922,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
       <div ref={flowWrapRef} className="h-full w-full">
-      <EdgeDisconnectContext.Provider value={onDisconnectEdge ?? null}>
+      <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -995,7 +997,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
           onClose={() => setContextMenu(null)}
         />
       )}
-      {renameEditor === null || renameNode === null ? null : (
+      {readOnly === true || renameEditor === null || renameNode === null ? null : (
         <NodeRenameEditor
           nodeId={renameNode.id}
           initialLabel={renameNode.label}

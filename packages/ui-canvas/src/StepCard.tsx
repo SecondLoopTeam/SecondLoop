@@ -74,6 +74,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const receivesConnection = portHint === 'valid' || portHint === 'warning';
   const runtime = useCanvasRuntime();
   const { lod, runtimes, streams, highlight } = runtime;
+  const readOnly = runtime.readOnly === true;
   const node = runtimes[id];
   const stream = streams[id];
   const evolutionState = runtime.evolution?.[id];
@@ -446,8 +447,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <button
                 type="button"
                 data-evolution-action="restore"
-                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-                onClick={() => runtime.onRestoreEvolution?.(id)}
+                disabled={readOnly}
+                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-inherit"
+                onClick={() => {
+                  if (!readOnly) runtime.onRestoreEvolution?.(id);
+                }}
               >
                 一键恢复上一版
               </button>

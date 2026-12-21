@@ -608,6 +608,13 @@ export function App() {
    * dropping it keeps structural edits serialised (F1).
    */
   const directApplyingRef = useRef(false);
+  /**
+   * Whether the canvas is currently replaying a frozen history snapshot (Issue #52 P1-4).
+   * Read synchronously by every draft-write handler so *any* path that survives the visual
+   * disables — a shortcut, the command palette, a drawer button — cannot write the draft.
+   * Updated every render right where `viewingSnapshot` is derived.
+   */
+  const viewingSnapshotRef = useRef(false);
   /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
   const [toast, setToast] = useState<string | null>(null);
   /** Whether the bottom run-data panel is expanded. */
@@ -1253,6 +1260,8 @@ export function App() {
   const snapshotDiffers = topologyDiffersFromDraft(snapshotGraph, graph);
   const viewingSnapshot = snapshotDiffers && snapshotGraph !== null && !snapshotDismissed;
   const displayGraph = viewingSnapshot && snapshotGraph !== null ? snapshotGraph : graph;
+  // Every draft-write handler consults this ref; keep it in lockstep with the derived flag.
+  viewingSnapshotRef.current = viewingSnapshot;
 
   /*
    * Skill evolution state for the draft on screen (Issue #42).
@@ -1604,6 +1613,9 @@ export function App() {
    */
   const propose = useCallback(
     async (mutations: GraphMutation[], label: string, reply?: AgentReply) => {
+      // A frozen history snapshot is inspect-only (Issue #52 P1-4): the proposal would be a
+      // draft preview that can be applied, so refuse it before any request leaves.
+      if (viewingSnapshotRef.current) return;
       dispatch({ type: 'previewStarted' });
       try {
         const result = await mutateWorkbench({
@@ -1737,6 +1749,9 @@ export function App() {
 
   const applyPreview = useCallback(async () => {
     if (preview.preview === null) return;
+    // A frozen history snapshot is inspect-only (Issue #52 P1-4); a preview left open when
+    // the operator switched to a past run must not be applicable to the current draft.
+    if (viewingSnapshotRef.current) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await mutateWorkbench({
@@ -1769,6 +1784,9 @@ export function App() {
       mutations: GraphMutation[],
       baseRevision: number,
     ): Promise<{ ok: boolean; message?: string }> => {
+      if (viewingSnapshotRef.current) {
+        return { ok: false, message: '历史回看为只读，无法修改草稿' };
+      }
       dispatch({ type: 'applyStarted' });
       try {
         const result = await mutateWorkbench({
@@ -1810,6 +1828,8 @@ export function App() {
    */
   const applyMutationsDirect = useCallback(
     async (mutations: GraphMutation[], label: string): Promise<void> => {
+      // A frozen history snapshot is inspect-only (Issue #52 P1-4).
+      if (viewingSnapshotRef.current) return;
       // Serialise structural gestures: overlapping writes carry the same `preview.revision`
       // and the second would race the first into a self-inflicted 409. A dropped gesture is
       // preferable to a stuck `applying` state.
@@ -1887,6 +1907,7 @@ export function App() {
 
   const handleAcceptEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       try {
         const result = await acceptSkillEvolutionProposal(proposalId, {
           baseRevision: previewRevisionRef.current,
@@ -1907,6 +1928,7 @@ export function App() {
 
   const handleRejectEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const result = await rejectSkillEvolutionProposal(proposalId);
       applyEvolutionNode(result.proposal.nodeId, result.node);
       await reloadEvolution(result.proposal.graphId);
@@ -1916,6 +1938,7 @@ export function App() {
 
   const handleRestoreEvolution = useCallback(
     async (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const graphId = evolutionGraphIdRef.current;
       if (graphId === null) return;
       try {
@@ -2014,6 +2037,7 @@ export function App() {
   );
 
   const handleUndo = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await undoWorkbench({
@@ -2428,6 +2452,7 @@ export function App() {
 
   const handlePositionsChange = useCallback(
     (positions: CanvasPositions) => {
+      if (viewingSnapshotRef.current) return;
       workbench.setPositions(positions);
       pendingPositionsRef.current = positions;
       if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
@@ -2478,6 +2503,7 @@ export function App() {
   }, [flushPositions, persistSharedSettings]);
 
   const handleTidy = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     if (graph === null) return;
     setTidying(true);
     setShellError(null);
@@ -2795,6 +2821,7 @@ export function App() {
    * than a client-side replay: the client never held the undone state to begin with.
    */
   const handleRedo = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     try {
       const state = await redoWorkbench({
         baseRevision: preview.revision,
@@ -3597,6 +3624,7 @@ export function App() {
    */
   const handleReplaceArtifact = useCallback(
     (nodeId: string, file: File): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const write = (async () => {
       const artifact = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact;
       const artifactId = artifact?.artifactId;
@@ -3646,6 +3674,7 @@ export function App() {
    */
   const handleRestoreArtifact = useCallback(
     (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return Promise.resolve();
       const write = (async () => {
@@ -3682,6 +3711,7 @@ export function App() {
    */
   const handleSaveArtifactText = useCallback(
     (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const text = textDrafts.current[nodeId];
       if (text === undefined) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
@@ -3795,6 +3825,7 @@ export function App() {
   /** 人工接力：用人工产物替代失败步骤产出，成功后跟随新 Run。 */
   const handleRelayStep = useCallback(
     async (nodeId: string, payload: RelayPayload) => {
+      if (viewingSnapshotRef.current) return;
       const sourceRunId = runId;
       if (sourceRunId === null) return;
       try {
@@ -4366,6 +4397,9 @@ export function App() {
    */
   const handleUploadSourceAsset = useCallback(
     async (nodeId: string, files: File[]) => {
+      // A frozen snapshot is inspect-only: do not even upload bytes that the (guarded)
+      // proposal would never attach, which would leave orphaned storage objects.
+      if (viewingSnapshotRef.current) return;
       try {
         const uploaded: { assetUri: string; name: string; mimeType: string; sizeBytes: number }[] = [];
         for (const file of files) {
@@ -4523,9 +4557,9 @@ export function App() {
    * every local form state reset when the selection changes.
    */
   const selectedNode =
-    graph === null || selectedNodeId === null
+    (displayGraph ?? graph) === null || selectedNodeId === null
       ? undefined
-      : graph.nodes.find((node) => node.id === selectedNodeId);
+      : (displayGraph ?? graph)!.nodes.find((node) => node.id === selectedNodeId);
 
   /* ---- derived values the shell's chrome reads ---- */
 
@@ -5022,8 +5056,8 @@ export function App() {
         onTidy={() => void handleTidy()}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
-        canUndo={preview.canUndo}
-        canRedo={preview.canRedo}
+        canUndo={preview.canUndo && !viewingSnapshot}
+        canRedo={preview.canRedo && !viewingSnapshot}
         onOpenDeliverables={() => setDeliverablesOpen(true)}
         onToggleTheme={theme.toggle}
         onOpenSettings={() => openSettings()}
@@ -5376,6 +5410,7 @@ export function App() {
                 zoomPercent={zoomPercent}
                 zoomOutDisabled={!canZoomOut}
                 zoomInDisabled={!canZoomIn}
+                tidyDisabled={viewingSnapshot}
                 onZoomIn={() => canvasRef.current?.zoomIn()}
                 onZoomOut={() => canvasRef.current?.zoomOut()}
                 onFitView={() => setFitViewKey((value) => value + 1)}
@@ -5483,7 +5518,7 @@ export function App() {
           <NodeDetailDrawer
             key={selectedNode.id}
             node={selectedNode}
-            graph={graph}
+            graph={displayGraph ?? graph}
             run={run}
             events={displayEvents}
             runtimes={runtimes}
@@ -5496,6 +5531,7 @@ export function App() {
             previewErrors={previewErrors}
             initialTab={drawerTab ?? undefined}
             initialTabNonce={drawerTabNonce}
+            readOnly={viewingSnapshot}
             busy={agentPending}
             hasAiOriginal={selectedHasAiOriginal}
             evolutionState={evolutionNodes[selectedNode.id]}
