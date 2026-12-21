@@ -443,8 +443,16 @@ export function StorageSettings() {
               {cleaning === 'expired_runs' ? '正在清理…' : '立即按规则清理过期记录'}
             </button>
           </div>
-          <div className="flex items-center gap-2 bg-surface-sunken/40 px-4 py-2.5 font-body-sm text-body-sm text-text-secondary">
-            <Icon name="check_circle" size={15} className="text-success" />
+          <div
+            className={`flex items-center gap-2 bg-surface-sunken/40 px-4 py-2.5 font-body-sm text-body-sm ${
+              feedback?.startsWith('自动清理未启用') === true ? 'text-warning-ink' : 'text-text-secondary'
+            }`}
+          >
+            {feedback?.startsWith('自动清理未启用') === true ? (
+              <Icon name="warning" size={15} className="text-warning" />
+            ) : (
+              <Icon name="check_circle" size={15} className="text-success" />
+            )}
             <span>{feedback ?? '尚未执行清理'}</span>
           </div>
         </div>
