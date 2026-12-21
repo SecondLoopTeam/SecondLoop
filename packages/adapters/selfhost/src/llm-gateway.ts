@@ -57,6 +57,8 @@ export type IsJobActive = (claims: {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity of the job (Issue #52 stage B review P0-4). */
+  itemKey?: string;
 }) => Promise<boolean>;
 
 /** What a sandbox proxy token asserts. Deliberately contains no credential material. */
@@ -65,6 +67,14 @@ export interface SandboxProxyTokenClaims {
   actorId: string;
   runId: string;
   nodeId: string;
+  /**
+   * Per-item identity of the job (Issue #52 stage B review P0-4); absent for a whole-step job.
+   *
+   * Two items of one node run attempt 1 concurrently, so the active-job authority cannot tell
+   * them apart from `(run, node, attempt)` alone: one item's finished job would 401 the sibling
+   * that is still live (or keep a finished item's token alive).
+   */
+  itemKey?: string;
   attempt: number;
   budget: NodeBudget;
   /** Unix seconds. */
@@ -442,6 +452,9 @@ export function createSelfhostLlmGateway(
         actorId: params.actorId,
         runId: params.runId,
         nodeId: params.nodeId,
+        ...(params.itemKey === undefined || params.itemKey === ''
+          ? {}
+          : { itemKey: params.itemKey }),
         attempt: params.attempt,
         budget: params.budget,
         expiresAtSec: Math.floor(Date.now() / 1000) + options.proxyTokenTtlSec,

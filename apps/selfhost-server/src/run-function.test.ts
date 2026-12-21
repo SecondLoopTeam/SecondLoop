@@ -18,6 +18,7 @@ import type { Dependencies } from './deps.js';
 import {
   loadExistingArtifacts,
   replayOnceOnlyKeys,
+  replayAttemptState,
   awaitSandboxResult,
   nodeWasAborted,
   loadOrProbeSandboxResult,
@@ -385,6 +386,16 @@ describe('replayOnceOnlyKeys', () => {
       { runId: 'r', nodeId: 'a1', attempt: 1, seq: 3, ts: 0, kind: 'artifact_ready', payload: {} },
     ]);
     expect([...keys].sort()).toEqual(['s1:1:node_queued', 's1:1:node_started']);
+  });
+
+  it('keys per-item lifecycle events by their item (review P2-1)', () => {
+    // Two items of one node share an attempt number. Without the item in the key, item e2's
+    // queued/started pair looked like a duplicate of e1's and its replay was suppressed.
+    const keys = replayOnceOnlyKeys([
+      { runId: 'r', nodeId: 's1', itemKey: 'e1', attempt: 1, seq: 1, ts: 0, kind: 'node_queued', payload: {} },
+      { runId: 'r', nodeId: 's1', itemKey: 'e2', attempt: 1, seq: 2, ts: 0, kind: 'node_queued', payload: {} },
+    ]);
+    expect([...keys].sort()).toEqual(['s1#e1:1:node_queued', 's1#e2:1:node_queued']);
   });
 
   it('keeps a replay from stacking a second queued→started pair', async () => {
@@ -771,6 +782,38 @@ describe('requestSkillEvolutionForAttempt', () => {
     ]);
   });
 
+  it('keys the event by item so two items of one attempt both evolve (review P0-3)', async () => {
+    const sent: Array<{ id?: string; data?: Record<string, unknown> }> = [];
+    const inngest = {
+      send: async (event: unknown) => {
+        sent.push(event as { id?: string; data?: Record<string, unknown> });
+        return { ids: ['evt'] };
+      },
+    } as unknown as Dependencies['inngest'];
+
+    for (const itemKey of ['e1', 'e2']) {
+      await requestSkillEvolutionForAttempt(inngest, {
+        runId: 'run-1',
+        nodeId: 's-draft',
+        attempt: 1,
+        itemKey,
+      });
+    }
+
+    // Without the item in the event id, Inngest's dedupe dropped the second item's request —
+    // both items run attempt 1, so the whole event identity had to widen.
+    expect(sent.map((event) => event.id)).toEqual([
+      'skill-evolve:run-1:s-draft:e1:1',
+      'skill-evolve:run-1:s-draft:e2:1',
+    ]);
+    expect(sent.map((event) => event.data?.['itemKey'])).toEqual(['e1', 'e2']);
+    // Concurrency stays per (run, node): two items of one node still serialize.
+    expect(sent.map((event) => event.data?.['nodeKey'])).toEqual([
+      'run-1:s-draft',
+      'run-1:s-draft',
+    ]);
+  });
+
   it('swallows send failures and reports false', async () => {
     const inngest = {
       send: async () => {
@@ -784,5 +827,64 @@ describe('requestSkillEvolutionForAttempt', () => {
         attempt: 1,
       }),
     ).resolves.toBe(false);
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-1: what a durable replay re-enters the item pipeline with.
+ *
+ * Two identities had to be reconciled: the attempt counter/corrections are per *item* (two
+ * items of a node both run attempt 1), and `approvals` names the *artifact* while
+ * `sandbox_results`/`run_items` name the *step*, while the interpreter asks by artifact id.
+ */
+describe('replayAttemptState', () => {
+  it('keys attempts and corrections per item and publishes both node id spellings', () => {
+    const state = replayAttemptState({
+      graph: tinyGraph(),
+      approvalRows: [
+        // `approvals` stores the artifact node in `node_id`.
+        { nodeId: 'a-draft', itemKey: 'e1', attempt: 1, decision: 'reject', revisionInstruction: 'shorter' },
+        { nodeId: 'a-draft', itemKey: 'e1', attempt: 2, decision: 'reject', revisionInstruction: 'add a source' },
+        { nodeId: 'a-draft', itemKey: 'e2', attempt: 1, decision: 'approve', revisionInstruction: null },
+      ],
+      sandboxResultRows: [{ nodeId: 's-draft', itemKey: 'e2', attempt: 1, state: 'succeeded' }],
+      runItemRows: [
+        { nodeId: 's-draft', itemKey: 'e2', attempt: 1, state: 'succeeded' },
+      ],
+    });
+
+    const attempts = new Map(state.nextAttemptByNode);
+    // Artifact id spelling (what the interpreter asks by) and step id spelling both answer.
+    expect(attempts.get('a-draft#e1')).toBe(2);
+    expect(attempts.get('s-draft#e1')).toBe(2);
+    expect(attempts.get('a-draft#e2')).toBe(1);
+    expect(attempts.get('s-draft#e2')).toBe(1);
+    // A whole-step and an item row of one node do not bleed into each other.
+    expect(attempts.get('a-draft')).toBeUndefined();
+
+    const instructions = new Map(state.itemRevisionInstructionsByItem);
+    // Every rejection of one item accumulates in decision order, so the retried hash matches
+    // what the live run computed and the cache miss is deterministic.
+    expect(instructions.get('s-draft#e1')).toEqual(['shorter', 'add a source']);
+    expect(instructions.get('a-draft#e1')).toEqual(['shorter', 'add a source']);
+    expect(instructions.has('s-draft#e2')).toBe(false);
+  });
+
+  it('does not let an in-flight attempt row advance the counter', () => {
+    const state = replayAttemptState({
+      graph: tinyGraph(),
+      approvalRows: [],
+      sandboxResultRows: [],
+      runItemRows: [
+        // A replay of a running attempt 2 must resume attempt 2, not dispatch attempt 3.
+        { nodeId: 's-draft', itemKey: 'e1', attempt: 2, state: 'running' },
+        // A settled attempt does count.
+        { nodeId: 's-draft', itemKey: 'e2', attempt: 3, state: 'succeeded' },
+      ],
+    });
+    const attempts = new Map(state.nextAttemptByNode);
+    expect(attempts.get('a-draft#e1')).toBeUndefined();
+    expect(attempts.get('s-draft#e1')).toBeUndefined();
+    expect(attempts.get('a-draft#e2')).toBe(3);
   });
 });

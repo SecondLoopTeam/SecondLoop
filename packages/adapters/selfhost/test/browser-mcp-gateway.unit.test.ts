@@ -2240,3 +2240,93 @@ describe('browser MCP gateway — explicit account fail-closed (P1-3)', () => {
     expect(text).toContain('失败');
   });
 });
+
+/**
+ * Issue #52 stage B review P0-4: two element items of one node run attempt 1 concurrently.
+ *
+ * Without the item dimension in the token claims, the session identity and the active-job
+ * check, both items mapped to one browser session: they shared a container and a page, the
+ * first one's release killed the second's browser, and `isJobActive` answered about whichever
+ * `active_jobs` row it happened to read.
+ */
+describe('browser MCP gateway per-item isolation', () => {
+  it('keys sessions, releases and the active-job check by itemKey', async () => {
+    const sessions = new Map<string, BrowserSessionHandle>();
+    const released: string[] = [];
+    const activeChecks: Array<{ nodeId: string; itemKey?: string; attempt: number }> = [];
+    let created = 0;
+    const provider: BrowserProviderPort = {
+      ...fakeProvider(newCalls()),
+      async createSession(params) {
+        created += 1;
+        const handle = { ...handleFor(params), sessionId: `sess-item-${String(created)}` };
+        sessions.set(handle.sessionId, handle);
+        return handle;
+      },
+      async getSession(sessionId: string) {
+        return sessions.get(sessionId) ?? null;
+      },
+      async releaseSession(sessionId: string) {
+        released.push(sessionId);
+        sessions.delete(sessionId);
+      },
+    };
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      isJobActive: async (claims) => {
+        activeChecks.push({
+          nodeId: claims.nodeId,
+          attempt: claims.attempt,
+          ...(claims.itemKey === undefined ? {} : { itemKey: claims.itemKey }),
+        });
+        return true;
+      },
+    });
+    const tokenFor = (itemKey: string): string =>
+      gateway.issueToken({
+        actorId: 'actor-1',
+        workspaceId: 'ws-1',
+        runId: 'run-item',
+        nodeId: 'node-item',
+        itemKey,
+        attempt: 1,
+        allowedDomains: ['example.com'],
+      }).token;
+
+    for (const itemKey of ['e1', 'e2']) {
+      const { isError } = await toolText(
+        await callTool(gateway, tokenFor(itemKey), 'browser_snapshot'),
+      );
+      expect(isError).toBe(false);
+    }
+
+    // Two live sessions, one per item, each tagged with its own item key.
+    expect(created).toBe(2);
+    const live = gateway.listSessions();
+    expect(live).toHaveLength(2);
+    expect(live.map((session) => session.itemKey).sort()).toEqual(['e1', 'e2']);
+
+    // The active-job check is asked with the item, so one item's finished job can no longer
+    // 401 its still-live sibling.
+    expect(activeChecks.map((check) => check.itemKey).sort()).toEqual(['e1', 'e2']);
+    for (const check of activeChecks) {
+      expect(check.nodeId).toBe('node-item');
+      expect(check.attempt).toBe(1);
+    }
+
+    // Releasing the finished item leaves the sibling's container alone.
+    await expect(
+      gateway.releaseJobSession('ws-1', 'run-item', 'node-item', 1, 'step_finished', 'e1'),
+    ).resolves.toBe(true);
+    expect(released).toHaveLength(1);
+    expect(gateway.listSessions().map((session) => session.itemKey)).toEqual(['e2']);
+
+    // A node-wide release (no item key) is still allowed, which is what the abort routes rely on.
+    await expect(
+      gateway.releaseJobSession('ws-1', 'run-item', 'node-item', 1, 'node_aborted'),
+    ).resolves.toBe(true);
+    expect(released).toHaveLength(2);
+    expect(gateway.listSessions()).toHaveLength(0);
+  });
+});

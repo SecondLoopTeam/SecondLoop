@@ -9,8 +9,10 @@ import {
   enqueueAbsorbEntry,
   evolutionClaimHeld,
   insightFingerprint,
+  loadAbsorbEntryStatus,
   loadRunNodeVariantOverride,
   markAbsorbEntry,
+  oldestPendingAbsorbEntry,
   recordRunNodeVariantOverride,
   releaseEvolutionClaim,
   supersedePendingProposals,
@@ -207,6 +209,65 @@ describe('absorb pool', () => {
         fingerprint: 'f-2',
       });
       expect(await countPendingAbsorbEntries(db, 'run-1', 's-1')).toBe(0);
+    });
+  });
+
+  it('keys rows per item so two items at the same attempt both park (review P0-3)', async () => {
+    await withDb(async (db) => {
+      // Two items of one node both run attempt 1. The old `(run, node, attempt)` key made the
+      // second insert a conflict that `DO NOTHING` swallowed, so its evolution request vanished.
+      for (const itemKey of ['e1', 'e2']) {
+        await enqueueAbsorbEntry(db, {
+          runId: 'run-item',
+          nodeId: 's-1',
+          itemKey,
+          attempt: 1,
+          fingerprint: `f-${itemKey}`,
+        });
+      }
+      expect(await countPendingAbsorbEntries(db, 'run-item', 's-1')).toBe(2);
+
+      const first = await claimNextAbsorbEntry(db, { runId: 'run-item', nodeId: 's-1' });
+      const second = await claimNextAbsorbEntry(db, { runId: 'run-item', nodeId: 's-1' });
+      expect(first?.itemKey).toBe('e1');
+      expect(second?.itemKey).toBe('e2');
+      expect(first?.attempt).toBe(1);
+      expect(second?.attempt).toBe(1);
+
+      // Settling one item must not settle its sibling.
+      await markAbsorbEntry(db, {
+        runId: 'run-item',
+        nodeId: 's-1',
+        itemKey: 'e1',
+        attempt: 1,
+        status: 'absorbed',
+      });
+      expect(await loadAbsorbEntryStatus(db, { runId: 'run-item', nodeId: 's-1', itemKey: 'e1', attempt: 1 })).toBe('absorbed');
+      expect(await loadAbsorbEntryStatus(db, { runId: 'run-item', nodeId: 's-1', itemKey: 'e2', attempt: 1 })).toBe('absorbing');
+    });
+  });
+
+  it('reports the oldest pending entry for the cap-continuation re-queue (review P1-1)', async () => {
+    await withDb(async (db) => {
+      await enqueueAbsorbEntry(db, {
+        runId: 'run-cap',
+        nodeId: 's-1',
+        itemKey: 'e2',
+        attempt: 1,
+        fingerprint: 'f-e2',
+      });
+      await enqueueAbsorbEntry(db, {
+        runId: 'run-cap',
+        nodeId: 's-1',
+        itemKey: 'e1',
+        attempt: 1,
+        fingerprint: 'f-e1',
+      });
+      const oldest = await oldestPendingAbsorbEntry(db, { runId: 'run-cap', nodeId: 's-1' });
+      expect(oldest).not.toBeNull();
+      const first = await claimNextAbsorbEntry(db, { runId: 'run-cap', nodeId: 's-1' });
+      expect(oldest).toEqual({ itemKey: first?.itemKey, attempt: first?.attempt });
+      expect(await oldestPendingAbsorbEntry(db, { runId: 'run-other', nodeId: 's-1' })).toBeNull();
     });
   });
 });

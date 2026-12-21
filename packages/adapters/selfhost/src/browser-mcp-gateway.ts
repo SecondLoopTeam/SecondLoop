@@ -96,6 +96,14 @@ export interface BrowserMcpTokenClaims {
   workspaceId: string;
   runId: string;
   nodeId: string;
+  /**
+   * Per-item identity of the job (Issue #52 stage B review P0-4); absent for a whole-step job.
+   *
+   * Two items of one node both run attempt 1, so without this claim they resolved to one
+   * `claimIdentity` and shared a single browser container/page — navigation and clicks crossed
+   * over between them.
+   */
+  itemKey?: string;
   attempt: number;
   /**
    * Optional browser profile key. Only an explicit binding is loaded at session create;
@@ -125,6 +133,8 @@ export interface IssueBrowserMcpTokenParams {
   workspaceId: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity of the job (Issue #52 stage B review P0-4). */
+  itemKey?: string;
   attempt: number;
   allowedDomains: string[];
   profileKey?: string;
@@ -309,7 +319,12 @@ export interface BrowserMcpGatewayOptions {
    * A signed token whose `expiresAtSec` has passed is still accepted while its job is active;
    * an inactive job is rejected immediately. Throwing/absent falls back to rejecting.
    */
-  isJobActive?: (claims: { runId: string; nodeId: string; attempt: number }) => Promise<boolean>;
+  isJobActive?: (claims: {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    itemKey?: string;
+  }) => Promise<boolean>;
   /**
    * Maps a `browser_file_upload` call's sandbox shared-asset paths to host files readable by
    * the browser provider (Issue #33). Absent means file upload is unsupported: the tool
@@ -367,6 +382,11 @@ export interface BrowserMcpGateway {
     nodeId: string,
     attempt: number,
     reason: string,
+    /**
+     * Per-item identity (Issue #52 stage B review P0-4). When given, only that item's browser
+     * session is released; a sibling item of the same node keeps its container.
+     */
+    itemKey?: string,
   ): Promise<boolean>;
   /**
    * Capture the step's terminal page key screenshot (Issue #52 A-3), best-effort.
@@ -381,6 +401,8 @@ export interface BrowserMcpGateway {
     runId: string;
     nodeId: string;
     attempt: number;
+    /** Per-item identity of the job (Issue #52 stage B review P0-4). */
+    itemKey?: string;
     status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
   }): Promise<void>;
   /**
@@ -389,7 +411,14 @@ export interface BrowserMcpGateway {
    */
   setSupportsVision?(supportsVision: 'true' | 'false' | 'unknown'): void;
   /** Test/ops helper: live sessions this gateway is holding. */
-  listSessions(): Array<{ sessionId: string; workspaceId: string; runId: string; nodeId: string; attempt: number }>;
+  listSessions(): Array<{
+    sessionId: string;
+    workspaceId: string;
+    runId: string;
+    nodeId: string;
+    itemKey?: string;
+    attempt: number;
+  }>;
   /** Release every browser session this gateway created. */
   cleanup(): Promise<void>;
 }
@@ -1416,10 +1445,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   const creatingAborts = new Map<string, AbortController>();
   /**
    * Step-scoped plain env vars kept in control-plane memory (P1-5), keyed by the same
-   * (workspace, run, node, attempt) identity as the session. Never serialized into the token
-   * header — that would risk a 16KB header overflow and widen the exposure surface.
+   * (workspace, run, node, item, attempt) identity as the session. Never serialized into the
+   * token header — that would risk a 16KB header overflow and widen the exposure surface.
+   *
+   * The claims are stored next to the env map so `releaseJobSession` can match a job by its
+   * per-item identity instead of re-parsing a composite string key (review P0-4).
    */
-  const plainEnvByJob = new Map<string, Record<string, string>>();
+  const plainEnvByJob = new Map<string, { env: Record<string, string>; claims: BrowserMcpTokenClaims }>();
   /** Claims of sessions still being created, so a local-access pause during creation finds them. */
   const creatingClaims = new Map<string, BrowserMcpTokenClaims>();
   const pendingInterruptions = new Map<string, PendingInterruption>();
@@ -1429,7 +1461,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   const injectedDomains = new Map<string, Set<string>>();
 
   function claimIdentity(claims: BrowserMcpTokenClaims): string {
-    return `${claims.workspaceId}\u0000${claims.runId}\u0000${claims.nodeId}\u0000${String(claims.attempt)}`;
+    // The item dimension is part of the identity (Issue #52 stage B review P0-4): two items of
+    // one node both run attempt 1, and without it they shared one session — and one container
+    // — so their page navigation crossed over.
+    return `${claims.workspaceId}\u0000${claims.runId}\u0000${claims.nodeId}\u0000${claims.itemKey ?? ''}\u0000${String(claims.attempt)}`;
   }
 
   function signPayload(encoded: string): string {
@@ -1463,6 +1498,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           runId: claims.runId,
           nodeId: claims.nodeId,
           attempt: claims.attempt,
+          ...(claims.itemKey === undefined ? {} : { itemKey: claims.itemKey }),
         });
       } catch {
         active = false;
@@ -2467,11 +2503,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     runId: string,
     nodeId: string,
     attempt: number,
+    itemKey?: string,
   ): GatewaySession | undefined {
     for (const session of sessions.values()) {
       if (session.claims.workspaceId !== workspaceId) continue;
       if (session.claims.runId !== runId) continue;
       if (session.claims.nodeId !== nodeId) continue;
+      if (itemKey !== undefined && (session.claims.itemKey ?? '') !== itemKey) continue;
       if (attempt > 0 && session.claims.attempt !== attempt) continue;
       return session;
     }
@@ -3110,7 +3148,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: {} },
           serverInfo: { name: 'secondloop-browser-gateway', version: '1.0.0' },
-          instructions: instructionsForClaims(plainEnvByJob.get(claimIdentity(claims))),
+          instructions: instructionsForClaims(plainEnvByJob.get(claimIdentity(claims))?.env),
         },
       };
     }
@@ -3219,6 +3257,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         workspaceId: params.workspaceId,
         runId: params.runId,
         nodeId: params.nodeId,
+        ...(params.itemKey === undefined || params.itemKey === ''
+          ? {}
+          : { itemKey: params.itemKey }),
         attempt: params.attempt,
         ...(params.profileKey === undefined ? {} : { profileKey: params.profileKey }),
         ...(params.profileBinding === undefined ? {} : { profileBinding: params.profileBinding }),
@@ -3230,7 +3271,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       // identity, instead of embedding them in the (header-carried) token.
       const jobIdentity = claimIdentity(claims);
       if (params.plainEnv !== undefined && Object.keys(params.plainEnv).length > 0) {
-        plainEnvByJob.set(jobIdentity, { ...params.plainEnv });
+        plainEnvByJob.set(jobIdentity, { env: { ...params.plainEnv }, claims });
       } else {
         plainEnvByJob.delete(jobIdentity);
       }
@@ -3278,35 +3319,48 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       recordUserInputImpl(sessionId);
     },
 
-    async releaseJobSession(workspaceId, runId, nodeId, attempt, reason) {
+    async releaseJobSession(workspaceId, runId, nodeId, attempt, reason, itemKey) {
       let released = false;
       // R2-P2-2: `issueToken` fills `plainEnvByJob` before any browser session exists, so a job
       // that signs a token but fails/aborts before its first browser tool call has no entry in
-      // `sessions` to clean up through. Clear it directly by its own job-identity key so it does
+      // `sessions` to clean up through. Clear it directly by its own job identity so it does
       // not linger in control-plane memory until process restart. `attempt === 0` means "any
-      // attempt" (matching the session loop below), so clear every attempt for this node.
-      const envKeyPrefix = `${workspaceId}\u0000${runId}\u0000${nodeId}\u0000`;
-      for (const identity of [...plainEnvByJob.keys()]) {
-        if (!identity.startsWith(envKeyPrefix)) continue;
-        if (attempt > 0 && identity.slice(envKeyPrefix.length) !== String(attempt)) continue;
+      // attempt" (matching the session loop below), so clear every attempt for this job.
+      //
+      // Matching is on the stored claims rather than on a string prefix (review P0-4): the
+      // identity now carries the item key, so a prefix that stopped at the node would also match
+      // a sibling item's env entry.
+      const matchesJob = (
+        claims: BrowserMcpTokenClaims,
+        compareItem: boolean,
+      ): boolean => {
+        if (claims.workspaceId !== workspaceId) return false;
+        if (claims.runId !== runId) return false;
+        if (claims.nodeId !== nodeId) return false;
+        if (compareItem && itemKey !== undefined && (claims.itemKey ?? '') !== itemKey) {
+          return false;
+        }
+        if (attempt > 0 && claims.attempt !== attempt) return false;
+        return true;
+      };
+      for (const [identity, entry] of [...plainEnvByJob.entries()]) {
+        if (!matchesJob(entry.claims, true)) continue;
         plainEnvByJob.delete(identity);
       }
       // A create still waiting in the concurrency queue for this job must stop instead of
       // starting a container after the job has already ended.
       for (const [identity, controller] of [...creatingAborts.entries()]) {
-        if (!identity.startsWith(envKeyPrefix)) continue;
-        if (attempt > 0 && identity.slice(envKeyPrefix.length) !== String(attempt)) continue;
+        const claims = creatingClaims.get(identity);
+        if (claims === undefined) continue;
+        if (!matchesJob(claims, true)) continue;
         creatingAborts.delete(identity);
         controller.abort();
       }
       for (const [identity, session] of [...sessions.entries()]) {
-        if (session.claims.workspaceId !== workspaceId) continue;
-        if (session.claims.runId !== runId) continue;
-        if (session.claims.nodeId !== nodeId) continue;
-        // `attempt === 0` means "any attempt": the abort routes derive the attempt from the
-        // event log, which can lag the live job, and a node has at most one live browser
-        // session — leaking it is worse than a permissive match.
-        if (attempt > 0 && session.claims.attempt !== attempt) continue;
+        // Without an item key the match stays node-wide, which is what the abort routes want:
+        // they derive the attempt from an event log that can lag the live job, and leaking a
+        // container is worse than a permissive match.
+        if (!matchesJob(session.claims, itemKey !== undefined)) continue;
         sessions.delete(identity);
         plainEnvByJob.delete(identity);
         // A waiter would otherwise stay parked for the whole human-login window on a
@@ -3339,6 +3393,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         params.runId,
         params.nodeId,
         params.attempt,
+        params.itemKey,
       );
       if (session === undefined) return;
       const kind: KeyScreenshotKind = params.status === 'succeeded' ? 'final' : 'failure';
@@ -3355,6 +3410,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         workspaceId: session.claims.workspaceId,
         runId: session.claims.runId,
         nodeId: session.claims.nodeId,
+        ...(session.claims.itemKey === undefined ? {} : { itemKey: session.claims.itemKey }),
         attempt: session.claims.attempt,
       }));
     },

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
@@ -104,6 +104,12 @@ describe('item-dimension schema (Issue #52 stage B)', () => {
       idx: 16,
       tag: '0016_item_pipeline_trial_freeze',
     });
+    expect(
+      journal.entries.find((entry) => entry.tag === '0019_skill_evolve_item_key'),
+    ).toMatchObject({
+      idx: 19,
+      tag: '0019_skill_evolve_item_key',
+    });
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
@@ -167,9 +173,21 @@ describe('item-dimension migration on a fresh empty database', () => {
           'canvas_events',
           'run_items',
           'sandbox_results',
+          'skill_evolution_absorb_pool',
           'skill_run_insights',
         ],
       );
+
+      // Issue #52 stage B review P0-3: the absorb queue keys on the item too, so two items of
+      // one node at the same attempt each get their own parked row.
+      const absorbKey = await sql<{ indexdef: string }[]>`
+        select indexdef from pg_indexes
+        where schemaname = 'public'
+          and indexname = 'skill_evolution_absorb_pool_pk'
+      `;
+      expect(absorbKey[0]?.indexdef).toContain('run_id');
+      expect(absorbKey[0]?.indexdef).toContain('item_key');
+      expect(absorbKey[0]?.indexdef).toContain('attempt');
 
       const canvasItemKey = await sql<{ is_nullable: string }[]>`
         select is_nullable from information_schema.columns
@@ -229,6 +247,113 @@ describe('item-dimension migration on a fresh empty database', () => {
       ]) {
         expect(byName.get(name)).toContain('item_key');
       }
+    } finally {
+      await sql.end({ timeout: 5 });
+      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
+      await admin.end({ timeout: 5 });
+    }
+  }, 60_000);
+});
+
+/**
+ * Issue #52 stage B review P0-3: a database that already carries 0015–0018 rows must take 0019
+ * without losing data or its key.
+ *
+ * The absorb queue's primary key widens from `(run, node, attempt)` to include the item, which
+ * is a constraint swap rather than an additive index — the one migration shape that can fail on
+ * a non-empty table if it is written carelessly.
+ */
+describe('absorb-pool item-key upgrade on a populated database', () => {
+  /** Split one migration file the way drizzle's migrator does. */
+  function statementsOf(sql: string): string[] {
+    return sql
+      .split('--> statement-breakpoint')
+      .map((statement) => statement.trim())
+      .filter((statement) => statement !== '');
+  }
+
+  it('applies 0015–0018 onto the base schema, keeps a legacy pool row, then widens its key', async () => {
+    const adminUrl = new URL(testDatabaseUrl());
+    const dbName = `secondloop_upgrade_test_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    let created = false;
+    const target = new URL(adminUrl.toString());
+    target.pathname = `/${dbName}`;
+    const sql = postgres(target.toString(), { max: 1 });
+    try {
+      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
+      created = true;
+
+      // Base schema (0000–0014) is what the previous milestones already installed.
+      const baseFolder = fileURLToPath(new URL('../migrations', import.meta.url));
+      const baseFiles = readdirSync(baseFolder)
+        .filter((name) => /^\d{4}_.*\.sql$/u.test(name) && Number(name.slice(0, 4)) <= 14)
+        .sort();
+      for (const name of baseFiles) {
+        for (const statement of statementsOf(
+          readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'),
+        )) {
+          await sql.unsafe(statement);
+        }
+      }
+      for (const name of ['0015_item_dimension.sql', '0016_item_pipeline_trial_freeze.sql', '0017_run_node_auto_release.sql', '0018_skill_evolve_hot_inherit.sql']) {
+        for (const statement of statementsOf(
+          readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'),
+        )) {
+          await sql.unsafe(statement);
+        }
+      }
+
+      // Rows a real 0018 database would already hold.
+      await sql.unsafe(
+        `INSERT INTO "skill_evolution_absorb_pool" ("run_id","node_id","attempt","status","fingerprint")
+         VALUES ('run-legacy','s-1',2,'pending','f-legacy')`,
+      );
+      await sql.unsafe(
+        `INSERT INTO "skill_evolution_claims" ("run_id","node_id","holder") VALUES ('run-legacy','s-1','holder-1')`,
+      );
+      await sql.unsafe(
+        `INSERT INTO "run_items" ("run_id","node_id","item_key","attempt","state") VALUES ('run-legacy','s-1','e1',1,'succeeded')`,
+      );
+
+      // The upgrade itself.
+      for (const statement of statementsOf(
+        readFileSync(new URL('../migrations/0019_skill_evolve_item_key.sql', import.meta.url), 'utf8'),
+      )) {
+        await sql.unsafe(statement);
+      }
+
+      // The legacy row survived and defaults to the whole-step item key.
+      const legacy = await sql<
+        { item_key: string; attempt: number; status: string }[]
+      >`SELECT item_key, attempt, status FROM skill_evolution_absorb_pool WHERE run_id = 'run-legacy'`;
+      expect(legacy).toHaveLength(1);
+      expect(legacy[0]).toMatchObject({ item_key: '', attempt: 2, status: 'pending' });
+
+      // The widened key admits a sibling item at the same attempt…
+      await sql.unsafe(
+        `INSERT INTO "skill_evolution_absorb_pool" ("run_id","node_id","item_key","attempt","status","fingerprint")
+         VALUES ('run-legacy','s-1','e2',2,'pending','f-e2')`,
+      );
+      // …while the full key is still unique.
+      await expect(
+        sql.unsafe(
+          `INSERT INTO "skill_evolution_absorb_pool" ("run_id","node_id","item_key","attempt","status","fingerprint")
+           VALUES ('run-legacy','s-1','',2,'pending','f-dup')`,
+        ),
+      ).rejects.toThrow();
+
+      // The 0018-side rows are untouched.
+      const claim = await sql<
+        { holder: string }[]
+      >`SELECT holder FROM skill_evolution_claims WHERE run_id = 'run-legacy'`;
+      expect(claim[0]?.holder).toBe('holder-1');
+      const runItem = await sql<
+        { item_key: string }[]
+      >`SELECT item_key FROM run_items WHERE run_id = 'run-legacy'`;
+      expect(runItem[0]?.item_key).toBe('e1');
     } finally {
       await sql.end({ timeout: 5 });
       if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);

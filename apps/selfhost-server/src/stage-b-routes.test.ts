@@ -47,6 +47,21 @@ function depsFor(
       async getDownloadUrl(key: string) {
         return `http://storage.local/objects/${encodeURIComponent(key)}`;
       },
+      // Per-item adjust writes the edited body to the object store (review P0-2), so the stub
+      // has to accept it or the route 500s. The map doubles as the assertion surface.
+      async putObject(key: string, body: ArrayBuffer | ReadableStream, _contentType: string) {
+        const bytes =
+          body instanceof ArrayBuffer
+            ? new Uint8Array(body)
+            : new Uint8Array(await new Response(body).arrayBuffer());
+        writtenObjects.set(key, Buffer.from(bytes).toString('utf8'));
+        return `sl://local/${key}`;
+      },
+      async readObject(key: string) {
+        const text = writtenObjects.get(key);
+        if (text === undefined) throw new Error(`missing object: ${key}`);
+        return new TextEncoder().encode(text).buffer as ArrayBuffer;
+      },
     },
     durableRunner: {
       runner: {
@@ -222,6 +237,9 @@ describe('stage B item route contracts', () => {
   });
 });
 
+/** Objects the per-item adjust path wrote, keyed by their storage key. */
+const writtenObjects = new Map<string, string>();
+
 describe('stage B per-item review protocol (WP-B3)', () => {
   async function insertItem(
     sql: Parameters<Parameters<typeof withDb>[0]>[1],
@@ -278,9 +296,38 @@ describe('stage B per-item review protocol (WP-B3)', () => {
         }),
       );
       expect(res.status).toBe(200);
-      const manual = await sql`SELECT summary, origin, item_key FROM artifacts WHERE run_id=${runId} AND node_id='a-out' AND item_key='e1' AND origin='manual'`;
+      const manual = await sql`SELECT summary, origin, item_key, storage_uri, size_bytes FROM artifacts WHERE run_id=${runId} AND node_id='a-out' AND item_key='e1' AND origin='manual'`;
       expect(manual).toHaveLength(1);
       expect(manual[0]?.summary).toBe('edited body');
+      // Issue #52 stage B review P0-2: the edit must be its own stored object, not the AI
+      // row's URI — every downstream tier reads the body through `storageUri`.
+      expect(manual[0]?.storage_uri).not.toBe('sl://local/a/e1.txt');
+      expect(Number(manual[0]?.size_bytes)).toBe(Buffer.byteLength('edited body', 'utf8'));
+      const storedKey = String(manual[0]?.storage_uri).slice('sl://local/'.length);
+      expect(writtenObjects.get(storedKey)).toBe('edited body');
+    });
+  });
+
+  it('POST item approval reject leaves the state to the durable layer', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-item-reject-state';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      const app = createApiRoutes(
+        depsFor(db, undefined, () => undefined),
+      );
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/e1/approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'reject', instruction: 'shorter' }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      // A route-written `rejected` row was read back by the replay guard before the retry, so
+      // the retry never ran (P0-1). The durable layer owns this transition now.
+      const row = await sql`SELECT state FROM run_items WHERE run_id=${runId} AND node_id='s-a' AND item_key='e1'`;
+      expect(row[0]?.state).toBe('awaiting_approval');
     });
   });
 

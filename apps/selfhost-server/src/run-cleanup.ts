@@ -104,11 +104,17 @@ async function deleteRunEvolutionRowsIfPresent(db: RepositoryDb, runId: string):
     sql`DELETE FROM run_node_variant_overrides WHERE run_id = ${runId}`,
     sql`DELETE FROM skill_evolution_claims WHERE run_id = ${runId}`,
     sql`DELETE FROM skill_evolution_absorb_pool WHERE run_id = ${runId}`,
+    // Issue #52 stage B review P2-2: the per-node auto-release toggle is run-owned too. Missing
+    // it left rows behind for a pruned run id and made the cascade test's table list a lie.
+    sql`DELETE FROM run_node_auto_release WHERE run_id = ${runId}`,
   ]) {
     try {
       await db.execute(statement);
     } catch (error) {
-      if (isUndefinedTable(error)) return;
+      // Each statement is independent: a database migrated up to an earlier milestone is
+      // missing *some* of these tables, and bailing out on the first one would leave the run's
+      // rows in the tables it does have.
+      if (isUndefinedTable(error)) continue;
       throw error;
     }
   }

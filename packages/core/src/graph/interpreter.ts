@@ -133,6 +133,15 @@ export interface RunGraphParams {
   requestApproval?: ApprovalRequester;
   /** Soft-steer instructions per step, already applied before the run starts. */
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Rejection corrections per element item, keyed `<stepId>#<itemKey>` (the interpreter's task
+   * key), read back from the `approvals` rows a durable replay is re-entering with.
+   *
+   * A replay rebuilds `itemRevisionInstructions` from scratch, so without this seed the retried
+   * item would recompute the *pre-correction* input hash, hit attempt 1's cache entry and be
+   * released as "succeeded" carrying the very bytes the operator rejected (review P0-1).
+   */
+  itemRevisionInstructionsByItem?: ReadonlyMap<string, readonly string[]>;
   /** Per-step loop iteration counters, resolved by the caller across attempts. */
   loopIterationsByNode?: ReadonlyMap<string, number>;
   /** Skill-declared config defaults, keyed by skill id. */
@@ -801,8 +810,12 @@ export class GraphInterpreter {
     // `awaiting_approval` state concurrently instead of degrading to the pool's serial order.
     const approvalTasks = new Map<string, Promise<void>>();
     // Per-item revision instructions a rejection folded in; scoped to one itemKey so a re-run
-    // of one rejected item never changes a sibling's input hash.
-    const itemRevisionInstructions = new Map<string, string[]>();
+    // of one rejected item never changes a sibling's input hash. Seeded from the approvals log
+    // on a durable replay (review P0-1).
+    const itemRevisionInstructions = new Map<string, readonly string[]>();
+    for (const [key, instructions] of params.itemRevisionInstructionsByItem ?? []) {
+      itemRevisionInstructions.set(key, [...instructions]);
+    }
     const concurrency = Math.max(1, Math.min(64, params.itemConcurrency ?? 6));
     const autoReleaseNodes = params.autoReleaseNodes;
     const autoReleases = (stepId: string): boolean => autoReleaseNodes?.has(stepId) === true;
@@ -860,6 +873,7 @@ export class GraphInterpreter {
     const runtimeVariantFor = async (
       target: PlannedStep,
       revisionForItem: readonly string[],
+      attempt?: number,
     ): Promise<PlannedStep> => {
       const resolver = params.resolveVariantOverride;
       const node = target.node;
@@ -881,7 +895,11 @@ export class GraphInterpreter {
       return rehashPlannedStepForVariant(
         target,
         nodeWithRuntimeVariant(node, override),
-        { blackboardContentHash: contentHash, revisionInstructions: revisionForItem },
+        {
+          blackboardContentHash: contentHash,
+          revisionInstructions: revisionForItem,
+          ...(attempt === undefined ? {} : { attempt }),
+        },
       );
     };
 
@@ -912,7 +930,19 @@ export class GraphInterpreter {
       const persisted = runItems.get(taskKey);
       if (persisted !== undefined) {
         if (releasedItemStates.has(persisted.state)) return;
-        if (failedItemStates.has(persisted.state)) return;
+        // `rejected` is deliberately not terminal (review P0-1): the row is a request to redo the
+        // item as attempt+1, and treating it as terminal made a durable replay give up here, so
+        // the aggregate recorded a failure and the retry the operator asked for never ran. This
+        // call is either the retry itself (attempt N+1), which must fall through and run, or a
+        // replay still standing on the rejected attempt, which re-enters as N+1.
+        if (persisted.state === 'rejected') {
+          if (attempt <= persisted.attempt) {
+            await runItemTask(planned, persisted.attempt + 1);
+            return;
+          }
+        } else if (failedItemStates.has(persisted.state)) {
+          return;
+        }
         if (persisted.state === 'awaiting_approval') {
           const parked = itemArtifacts.get(cacheKey);
           if (parked !== undefined) {
@@ -930,7 +960,7 @@ export class GraphInterpreter {
       // Hot inheritance happens here, exactly once per item start: this is the boundary
       // between "queued" and "running", so an item that already started keeps its variant
       // and one still queued picks up the newest applied version.
-      planned = await runtimeVariantFor(planned, revisionForItem);
+      planned = await runtimeVariantFor(planned, revisionForItem, attempt);
       const step = planned.node;
       const variantHash = actualVariantHash(step) ?? null;
 
@@ -956,6 +986,7 @@ export class GraphInterpreter {
             loopIteration: planned.loopIteration,
             ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
             itemKey,
+            attempt,
             actualVariantHash: actualVariantHash(step),
           });
           planned = {
@@ -973,7 +1004,11 @@ export class GraphInterpreter {
       // A rejection re-runs this one item with a correction; fold it into the item's input
       // hash so the retry misses the cache and the executor picks up the instruction. This is
       // item-scoped (not the step's shared instruction list), so a sibling never re-hashes.
-      if ((itemRevisionInstructions.get(taskKey)?.length ?? 0) > 0) {
+      //
+      // `attempt > 1` re-hashes unconditionally (review P0-1): a rejection with no correction
+      // produces byte-identical inputs, and without the attempt in the hash the retry would be
+      // served attempt 1's cached artifact and recorded as "succeeded".
+      if (attempt > 1 || (itemRevisionInstructions.get(taskKey)?.length ?? 0) > 0) {
         const inputHash = computeInputHash({
           upstreamArtifactHashes: planned.upstreamArtifacts.map((artifact) => artifact.inputHash),
           sourceIdentity: stepSourceIdentity(step),
@@ -983,6 +1018,7 @@ export class GraphInterpreter {
           loopIteration: planned.loopIteration,
           ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
           itemKey,
+          attempt,
           actualVariantHash: actualVariantHash(step),
         });
         planned = { ...planned, inputHash };
@@ -998,14 +1034,20 @@ export class GraphInterpreter {
         cached.nodeId === outputArtifact.id &&
         (cached.itemKey === undefined || cached.itemKey === '' || cached.itemKey === itemKey)
       ) {
-        itemArtifacts.set(cacheKey, { ...cached, nodeId: outputArtifact.id, itemKey });
-        attemptsByNode.set(cacheKey, cached.attempt);
+        // A manual row outranks the AI cache hit (review P2-4), the same rule `runWholeTask`
+        // already applies: the cache key describes what the *AI* produced, so a hit says
+        // nothing about the version an operator saved over this item, and swapping it in would
+        // silently resume downstream on the unedited original.
+        const existing = itemArtifacts.get(cacheKey);
+        const chosen = existing?.origin === 'manual' ? existing : cached;
+        itemArtifacts.set(cacheKey, { ...chosen, nodeId: outputArtifact.id, itemKey });
+        attemptsByNode.set(cacheKey, chosen.attempt);
         await recordItem({
           runId,
           nodeId: step.id,
           itemKey,
           lineageId,
-          attempt: cached.attempt,
+          attempt: chosen.attempt,
           state: 'succeeded',
           variantHash,
           inputHash: planned.inputHash,
@@ -1013,9 +1055,9 @@ export class GraphInterpreter {
         cacheHits.push(cacheKey);
         await emit(
           outputArtifact.id,
-          cached.attempt,
+          chosen.attempt,
           'artifact_ready',
-          { artifactId: cached.artifactId, fromCache: true },
+          { artifactId: chosen.artifactId, fromCache: true },
           itemKey,
         );
         return;
@@ -1163,6 +1205,27 @@ export class GraphInterpreter {
               ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
             })) ?? null;
 
+          // An aborted wait is terminal, never "approved": the item's bytes were never
+          // reviewed, so it must not fan into the aggregate or start its downstream.
+          if (decision !== null && decision.aborted === true) {
+            itemArtifacts.delete(cacheKey);
+            await recordItem({
+              runId,
+              nodeId: step.id,
+              itemKey,
+              lineageId,
+              attempt,
+              state: 'aborted',
+              variantHash,
+              inputHash: planned.inputHash,
+              error: 'aborted while awaiting approval',
+            });
+            await emit(outputArtifact.id, attempt, 'node_aborted', {
+              error: 'aborted while awaiting approval',
+            });
+            return;
+          }
+
           // No handler attached: treat as approved so an unattended self-hosted run proceeds.
           if (decision === null) {
             await recordItem({
@@ -1280,7 +1343,17 @@ export class GraphInterpreter {
       const wholeRevisionInstructions = revisionInstructions.get(plannedIn.node.id) ?? [];
       // A whole step is a task too: it inherits the newest applied variant at its own start
       // and then keeps it for the rest of the execution, exactly like one element item.
-      const planned = await runtimeVariantFor(plannedIn, wholeRevisionInstructions);
+      const inherited = await runtimeVariantFor(plannedIn, wholeRevisionInstructions, attempt);
+      // A rejection with no correction instruction would otherwise re-plan to the very same
+      // input hash and serve attempt 1's artifact as attempt 2's result (review P0-1).
+      const planned =
+        attempt > 1
+          ? rehashPlannedStepForVariant(inherited, inherited.node, {
+              blackboardContentHash: contentHash,
+              revisionInstructions: wholeRevisionInstructions,
+              attempt,
+            })
+          : inherited;
       const step = planned.node;
       const outputArtifact = outputArtifactOf(step);
       if (outputArtifact === undefined) {
@@ -1381,7 +1454,27 @@ export class GraphInterpreter {
             planned,
             artifact: envelope,
           });
+          if (decision != null && decision.aborted === true) {
+            // An explicit abort is never "nobody is attached": it must stop the step with a
+            // terminal state instead of falling through to the approved path (review P0-5).
+            errors.push({ nodeId: outputArtifact.id, error: 'aborted while awaiting approval' });
+            failedSteps.add(step.id);
+            await emit(outputArtifact.id, attempt, 'node_aborted', {
+              error: 'aborted while awaiting approval',
+            });
+            return;
+          }
           if (decision && decision.decision === 'reject') {
+            // The retry must actually happen: fold the correction in and re-open the step.
+            // This used to sit *after* the `return` below and was dead code (review P0-1), so
+            // a whole-step rejection was recorded as a failure and never re-ran.
+            if (decision.revisionInstruction !== undefined) {
+              revisionInstructions.set(step.id, [
+                ...(revisionInstructions.get(step.id) ?? []),
+                decision.revisionInstruction,
+              ]);
+            }
+            attempted.delete(step.id);
             errors.push({
               nodeId: outputArtifact.id,
               error: `rejected by ${decision.actorId}: ${decision.revisionInstruction ?? 'no instruction'}`,
@@ -1398,15 +1491,6 @@ export class GraphInterpreter {
           }
           if (decision != null && decision.decision === 'branch_select' && decision.selectedBranchNodeId !== undefined) {
             selectedBranchNodeId = decision.selectedBranchNodeId;
-          }
-          if (decision != null && decision.decision === 'reject') {
-            if (decision.revisionInstruction !== undefined) {
-              revisionInstructions.set(step.id, [
-                ...(revisionInstructions.get(step.id) ?? []),
-                decision.revisionInstruction,
-              ]);
-            }
-            attempted.delete(step.id);
           }
         }
         return;
@@ -1474,7 +1558,12 @@ export class GraphInterpreter {
       }
 
       const outputItems: ArtifactItem[] = [];
-      let partialFailure = failedKeys.length > 0;
+      // The items this aggregate actually kept (review P1-2). Hashing every expected item made
+      // an exclusion invisible to the cache: the excluded item's parked artifact still
+      // contributed its hash and size, so the subset aggregate looked byte-identical to the
+      // full one and a cache hit re-published the item the operator had just removed.
+      const retainedKeys: string[] = [];
+      const partialFailure = failedKeys.length > 0;
       for (const item of expectedItems) {
         const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
         // Excluded: not fanned in and never a failure.
@@ -1483,6 +1572,7 @@ export class GraphInterpreter {
         const artifact = itemArtifacts.get(key);
         const failed = isFailureState(stateRecord?.state) || artifact === undefined;
         if (!failed && artifact !== undefined) {
+          retainedKeys.push(item.elementId);
           if (artifact.items !== undefined && artifact.items.length > 0) {
             outputItems.push(...artifact.items);
           } else {
@@ -1539,11 +1629,10 @@ export class GraphInterpreter {
         }
       }
 
-      const itemHashes = expectedItems
+      const itemHashes = retainedKeys
         .map(
-          (item) =>
-            itemArtifacts.get(itemArtifactKey(outputArtifact.id, item.elementId))?.inputHash ??
-            '',
+          (elementId) =>
+            itemArtifacts.get(itemArtifactKey(outputArtifact.id, elementId))?.inputHash ?? '',
         )
         .filter((hash) => hash !== '');
       const skillId = step.skillRef?.variant?.baseSkillId ?? step.skillRef?.skillId;
@@ -1558,7 +1647,11 @@ export class GraphInterpreter {
         humanRevisionInstructions: revisionInstructions.get(step.id) ?? [],
         loopIteration: loopIterations.get(step.id) ?? 0,
         lineageId: deriveLineageId(graph, elementEdge.source),
-        ...(trialTruncated ? { trialNamespace: 'trial' } : {}),
+        ...(trialTruncated
+          ? { trialNamespace: 'trial' }
+          : partialFailure || excludedAny
+            ? { partialNamespace: 'subset' }
+            : {}),
         actualVariantHash: actualVariantHash(step),
       });
       const cachedAggregate = await this.deps.repository.findCachedArtifactByInputHash(
@@ -1570,8 +1663,10 @@ export class GraphInterpreter {
         aggregate = cachedAggregate;
         cacheHits.push(outputArtifact.id);
       } else {
-        const itemArtifactList = expectedItems
-          .map((item) => itemArtifacts.get(itemArtifactKey(outputArtifact.id, item.elementId)))
+        const itemArtifactList = retainedKeys
+          .map((elementId) =>
+            itemArtifacts.get(itemArtifactKey(outputArtifact.id, elementId)),
+          )
           .filter((artifact): artifact is ArtifactEnvelope => artifact !== undefined);
         const sizeBytes = itemArtifactList.reduce((sum, artifact) => sum + artifact.sizeBytes, 0);
         const attempt = expectedItems.reduce((max, item) => {
@@ -1760,7 +1855,23 @@ export class GraphInterpreter {
         const artifactId = outputArtifact?.id ?? task.stepId;
         const attemptKey =
           task.itemKey === undefined ? artifactId : itemArtifactKey(artifactId, task.itemKey);
-        const attempt = (attemptsByNode.get(attemptKey) ?? 0) + 1;
+        /**
+         * Which attempt this task runs as.
+         *
+         * For an item the durable `run_items` row wins over the count of settled attempts
+         * (review P0-1): a replay that re-enters an item mid-flight must reuse the attempt it
+         * was on — `dispatch:N:item:attempt` is a memoized Inngest step id, and jumping to
+         * attempt+1 would start a second container for work that is already done — while a
+         * `rejected` row is the one case that advances to the next attempt.
+         */
+        const persistedItem =
+          task.itemKey === undefined ? undefined : runItems.get(task.key);
+        const attempt =
+          persistedItem === undefined
+            ? (attemptsByNode.get(attemptKey) ?? 0) + 1
+            : persistedItem.state === 'rejected'
+              ? persistedItem.attempt + 1
+              : Math.max(persistedItem.attempt, attemptsByNode.get(attemptKey) ?? 0);
         const promise =
           task.itemKey === undefined
             ? runWholeTask(task.planned, attempt)

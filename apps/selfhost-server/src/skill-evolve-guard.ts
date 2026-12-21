@@ -31,6 +31,7 @@ import {
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
 import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { parseSkillManifest } from '@secondloop/skill-runner';
 import type { Dependencies } from './deps.js';
 import { supersedePendingProposals } from './skill-evolve-runtime.js';
 import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.js';
@@ -812,6 +813,27 @@ export function contractStagedSummary(summary: string, changes: readonly OutputC
   return `${summary}（输出契约变更已降级待确认：${describeOutputContractChanges(changes)}）`;
 }
 
+/**
+ * The output ports a candidate's own SKILL.md frontmatter declares, if it declares any.
+ *
+ * The apply writes the variant's port contract, but the markdown is what the sandbox's skill
+ * runner reads, so a candidate that rewrites `outputs:` there can move the contract even when
+ * the variant object carries the frozen one (review P1-6). Only a non-empty declaration counts:
+ * an absent `outputs:` key means "keep whatever the variant holds" rather than "no ports".
+ */
+export function outputsDeclaredBySkillMarkdown(
+  skillMarkdown: string,
+): PortSpec[] | undefined {
+  try {
+    const declared = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md').frontmatter.outputs;
+    return declared.length === 0 ? undefined : declared;
+  } catch {
+    // An unparsable markdown is already a syntax-gate failure; the contract guard is not the
+    // place to re-report it, and failing closed here would double-count the same defect.
+    return undefined;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Apply / stage + proposal persistence helpers
 // ---------------------------------------------------------------------------
@@ -926,8 +948,10 @@ export async function insertSkillEvolutionProposal(
   // One pending suggestion per node: a candidate staged while an older staged suggestion is
   // still waiting supersedes it in a single statement. Two live pendings would each claim to
   // be "the" suggestion, and adopting the older one afterwards would silently revert the
-  // newer variant.
-  if (input.status === 'pending') {
+  // newer variant. An `applied` landing supersedes them too (review P1-6): the old pending was
+  // derived from the version this apply just replaced, so leaving it adoptable would let an
+  // operator roll the node back to a suggestion the newer variant already superseded.
+  if (input.status === 'pending' || input.status === 'applied') {
     await supersedePendingProposals(deps.db, {
       workspaceId: input.workspaceId,
       graphId: input.graphId,
@@ -1185,10 +1209,25 @@ export async function applyOrStageSkillEvolution(
   // it runs. A suggestion that would change media/cardinality/requiredFields is staged for the
   // operator instead of applied — no model retry can fix it, because the model does not author
   // the port contract.
-  const contractChanges = detectOutputContractChanges(
-    candidate.runtimeOutputs ?? nodeBefore.outputs,
-    candidate.proposedOutputs,
-  );
+  //
+  // Two comparisons (review P1-6): the apply's own port contract against the run's frozen one,
+  // and the ports the candidate's SKILL.md frontmatter declares against the ones the previous
+  // markdown declared. The sandbox reads that file, so a rewritten `outputs:` block moves the
+  // contract even when the variant object still carries the frozen ports; comparing declaration
+  // to declaration keeps the check independent of whether the two sources ever agreed.
+  // An absent declaration means "keep the variant's ports", so the fallback is what the apply
+  // would write; that keeps a candidate that never touches `outputs:` from reporting a change.
+  const declarationFallback = candidate.proposedOutputs ?? nodeBefore.outputs;
+  const contractChanges = [
+    ...detectOutputContractChanges(
+      candidate.runtimeOutputs ?? nodeBefore.outputs,
+      candidate.proposedOutputs,
+    ),
+    ...detectOutputContractChanges(
+      outputsDeclaredBySkillMarkdown(previousVariant.skillMarkdown) ?? declarationFallback,
+      outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown) ?? declarationFallback,
+    ),
+  ];
   if (contractChanges.length > 0) {
     return await stagePending(contractStagedSummary(candidate.summary, contractChanges));
   }

@@ -425,6 +425,8 @@ export interface IssueSandboxProxyTokenParams {
   actorId: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity of the job (Issue #52 stage B review P0-4). */
+  itemKey?: string;
   attempt: number;
   budget: NodeBudget;
 }

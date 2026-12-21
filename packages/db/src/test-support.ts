@@ -172,15 +172,16 @@ const DDL = [
   `CREATE TABLE "skill_evolution_absorb_pool" (
     "run_id" text NOT NULL,
     "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
     "attempt" integer NOT NULL,
     "status" text DEFAULT 'pending' NOT NULL,
     "fingerprint" text NOT NULL,
     "reason" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT "skill_evolution_absorb_pool_pk" PRIMARY KEY("run_id","node_id","attempt")
+    CONSTRAINT "skill_evolution_absorb_pool_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
   )`,
-  `CREATE INDEX "skill_evolution_absorb_pool_pending_idx" ON "skill_evolution_absorb_pool" USING btree ("run_id","node_id","status")`,
+  `CREATE INDEX "skill_evolution_absorb_pool_pending_idx" ON "skill_evolution_absorb_pool" USING btree ("run_id","node_id","item_key","status")`,
 ];
 
 export type TestDb = PgDatabase<any>;

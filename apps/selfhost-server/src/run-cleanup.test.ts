@@ -90,6 +90,13 @@ const DDL = [
     "trigger_reason" text, "summary" jsonb NOT NULL, "signals" jsonb NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
+  // Issue #52 stage B: the per-node auto-release toggle is run-owned, so the cascade must
+  // clear it (review P2-2) instead of leaving rows pointing at a pruned run.
+  `CREATE TABLE "run_node_auto_release" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL, "enabled" boolean DEFAULT true NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
   `CREATE TABLE "node_executions" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "state" text NOT NULL,
     "attempt" integer DEFAULT 0 NOT NULL, "patch" jsonb DEFAULT '{}' NOT NULL,
@@ -154,6 +161,8 @@ async function seedChildRows(sqlClient: SqlClient, runId: string): Promise<void>
     VALUES (${`i-${runId}`}, ${WORKSPACE}, ${runId}, 'n1', 1, 's', '1', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
   await sqlClient`INSERT INTO node_executions (run_id, node_id, state, attempt)
     VALUES (${runId}, 'n1', 'succeeded', 1)`;
+  await sqlClient`INSERT INTO run_node_auto_release (run_id, node_id, enabled)
+    VALUES (${runId}, 'n1', true)`;
   await sqlClient`INSERT INTO browser_sessions (id, workspace_id, owner_actor_id, run_id, node_id, attempt, mode, status, provider_kind, provider_session_ref, expires_at)
     VALUES (${`bs-${runId}`}, ${WORKSPACE}, 'op', ${runId}, 'n1', 1, 'automation', 'closed', 'selfhost_playwright', 'ref', now())`;
 }
@@ -234,6 +243,7 @@ describe('deleteRunCascade', () => {
         'browser_sessions',
         'skill_run_insights',
         'node_executions',
+        'run_node_auto_release',
         'runs',
       ]) {
         expect(await countRows(sqlClient, table, runId)).toBe(0);

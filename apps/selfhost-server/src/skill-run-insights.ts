@@ -83,8 +83,18 @@ export function skillRunInsightsId(
 }
 
 /** Deterministic Inngest event id for the evolution request of one attempt. */
-export function skillEvolveEventId(runId: string, nodeId: string, attempt: number): string {
-  return `skill-evolve:${runId}:${nodeId}:${attempt}`;
+export function skillEvolveEventId(
+  runId: string,
+  nodeId: string,
+  attempt: number,
+  itemKey?: string,
+): string {
+  // The item dimension is part of the identity (Issue #52 stage B review P0-3): two items of
+  // one node both run attempt 1, and without it Inngest deduplicated the second item's request
+  // against the first's and dropped it entirely.
+  return itemKey === undefined || itemKey === ''
+    ? `skill-evolve:${runId}:${nodeId}:${attempt}`
+    : `skill-evolve:${runId}:${nodeId}:${itemKey}:${attempt}`;
 }
 
 /**

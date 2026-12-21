@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, eq, inArray, lte, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, lte, notInArray } from 'drizzle-orm';
 import {
   activeJobs,
   approvals,
@@ -1267,6 +1267,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
             eq(frozenLists.sourceNodeId, elementEdge.source),
           ),
         )
+        // Newest first (review P2-3): without an order the row was whatever the planner
+        // returned first, so a trial could silently run against an older frozen upstream list.
+        .orderBy(desc(frozenLists.createdAt))
         .limit(1);
       if (frozenRows[0] !== undefined) {
         frozenRefs = { [elementEdge.source]: frozenRows[0].id };
@@ -1510,6 +1513,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
    * Mirrors the whole-artifact save path: the AI row is the cache entry and is never touched,
    * so this replaces any previous manual row for the same item and carries an
    * `items: [{ elementId }]` so the fan-in aggregate can still read the edited element.
+   *
+   * The edited body is written to the object store under its own key (Issue #52 stage B review
+   * P0-2). Every downstream tier — `fast`, `builtin_transform` and the agentic sandbox — reads
+   * the body from `artifact.storageUri`, so reusing the AI row's URI made an operator's edit
+   * visible on the card while the next step consumed the unedited AI original.
    */
   const writeManualItemArtifact = async (params: {
     runId: string;
@@ -1529,6 +1537,47 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ),
       );
     const ai = rows.find((row) => row.origin !== 'manual' && row.origin !== 'human_relay');
+    const manualId = randomUUID();
+    const inputHash = manualInputHash(ai?.id ?? `${params.outputArtifactId}#${params.itemKey}`, 1);
+    const type = (ai?.type as ArtifactEnvelope['type'] | undefined) ?? 'text';
+    // `adjust` carries free text, so a step that normally produces an image keeps its row type
+    // but the bytes are stored as plain text; anything text-shaped keeps its own media kind so
+    // a JSON consumer still sees `application/json`.
+    const textLike = type === 'text' || type === 'markdown' || type === 'json';
+    const storageType: ArtifactEnvelope['type'] = textLike ? type : 'text';
+    const summary = params.editedContent;
+    const items = [{ elementId: params.itemKey, title: summary, inline: params.editedContent }];
+    const encoder = new TextEncoder();
+    const editedBytes = encoder.encode(params.editedContent);
+    const storageKey = `runs/${params.runId}/${params.outputArtifactId}-manual-${params.itemKey}-${String(
+      ai?.attempt ?? params.attempt,
+    )}.${MEDIA_EXTENSIONS[storageType]}`;
+    const storageUri = await deps.storage.putObject(
+      storageKey,
+      editedBytes.buffer.slice(
+        editedBytes.byteOffset,
+        editedBytes.byteOffset + editedBytes.byteLength,
+      ) as ArrayBuffer,
+      MEDIA_MIME_TYPES[storageType],
+    );
+    const persisted = {
+      id: manualId,
+      workspaceId: deps.config.workspaceId,
+      runId: params.runId,
+      nodeId: params.outputArtifactId,
+      attempt: ai?.attempt ?? params.attempt,
+      inputHash,
+      type,
+      summary,
+      storageUri,
+      sizeBytes: editedBytes.byteLength,
+      origin: 'manual',
+      itemKey: params.itemKey,
+      items,
+      previewMeta: { text: params.editedContent },
+    };
+    // Replace after the bytes are durable: a failed upload must not destroy the previous manual
+    // version and leave the item with no edit at all.
     await deps.db
       .delete(artifactsTable)
       .where(
@@ -1539,41 +1588,21 @@ export function createApiRoutes(deps: Dependencies): Hono {
           eq(artifactsTable.origin, 'manual'),
         ),
       );
-    const manualId = randomUUID();
-    const inputHash = manualInputHash(ai?.id ?? `${params.outputArtifactId}#${params.itemKey}`, 1);
-    const type = (ai?.type as ArtifactEnvelope['type'] | undefined) ?? 'text';
-    const summary = params.editedContent;
-    const items = [{ elementId: params.itemKey, title: summary, inline: params.editedContent }];
-    await deps.db.insert(artifactsTable).values({
-      id: manualId,
-      workspaceId: deps.config.workspaceId,
-      runId: params.runId,
-      nodeId: params.outputArtifactId,
-      attempt: ai?.attempt ?? params.attempt,
-      inputHash,
-      type,
-      summary,
-      storageUri: ai?.storageUri ?? `artifact://manual/${params.runId}/${params.outputArtifactId}/${params.itemKey}`,
-      sizeBytes: Buffer.byteLength(params.editedContent, 'utf8'),
-      origin: 'manual',
-      itemKey: params.itemKey,
-      items,
-      previewMeta: { text: params.editedContent },
-    });
+    await deps.db.insert(artifactsTable).values(persisted);
     return {
       artifactId: manualId,
       runId: params.runId,
       nodeId: params.outputArtifactId,
-      attempt: ai?.attempt ?? params.attempt,
+      attempt: persisted.attempt,
       inputHash,
       type,
       summary,
-      storageUri: ai?.storageUri ?? `artifact://manual/${params.runId}/${params.outputArtifactId}/${params.itemKey}`,
-      sizeBytes: Buffer.byteLength(params.editedContent, 'utf8'),
+      storageUri,
+      sizeBytes: persisted.sizeBytes,
       origin: 'manual',
       itemKey: params.itemKey,
       items,
-      previewMeta: { text: params.editedContent },
+      previewMeta: persisted.previewMeta,
     };
   };
 
@@ -1592,14 +1621,23 @@ export function createApiRoutes(deps: Dependencies): Hono {
     return latest;
   };
 
+  /**
+   * Move one item's persisted state, but only while it is still `awaiting_approval`.
+   *
+   * The compare-and-set is the conflict guard (Issue #52 stage B review P1-4): a second
+   * submission for the same item — including one carrying a different action — must not
+   * overwrite the state the first decision left behind and split the row from the `approvals`
+   * decision the durable layer already holds. Returns false when nothing moved, which is the
+   * caller's signal that the item was already decided.
+   */
   const markItemState = async (
     runId: string,
     stepId: string,
     itemKey: string,
     attempt: number,
     state: RunItemState,
-  ): Promise<void> => {
-    await deps.db
+  ): Promise<boolean> => {
+    const updated = await deps.db
       .update(runItems)
       .set({ state, updatedAt: new Date() })
       .where(
@@ -1608,8 +1646,33 @@ export function createApiRoutes(deps: Dependencies): Hono {
           eq(runItems.nodeId, stepId),
           eq(runItems.itemKey, itemKey),
           eq(runItems.attempt, attempt),
+          eq(runItems.state, 'awaiting_approval'),
         ),
-      );
+      )
+      .returning({ itemKey: runItems.itemKey });
+    return updated.length > 0;
+  };
+
+  /** Whether this item's attempt already carries a decision in `approvals`. */
+  const itemAlreadyDecided = async (
+    runId: string,
+    outputArtifactId: string,
+    itemKey: string,
+    attempt: number,
+  ): Promise<boolean> => {
+    const rows = await deps.db
+      .select({ decision: approvals.decision })
+      .from(approvals)
+      .where(
+        and(
+          eq(approvals.runId, runId),
+          eq(approvals.nodeId, outputArtifactId),
+          eq(approvals.itemKey, itemKey),
+          eq(approvals.attempt, attempt),
+        ),
+      )
+      .limit(1);
+    return rows[0] !== undefined;
   };
 
   /**
@@ -1652,6 +1715,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const latest = await latestItemRows(runId, resolved.stepId);
     const row = latest.get(itemKey);
     if (row === undefined) return c.json({ error: 'unknown item' }, 404);
+    // A decision is only meaningful while the item is parked on its checkpoint. Without this
+    // precondition an already approved/rejected/excluded item accepted a second, contradictory
+    // action and rewrote its state while the durable layer kept the first decision (P1-4).
+    if (row.state !== 'awaiting_approval') {
+      return c.json({ error: 'item is not awaiting approval' }, 409);
+    }
+    if (await itemAlreadyDecided(runId, resolved.outputArtifactId, itemKey, row.attempt)) {
+      return c.json({ error: 'item already decided' }, 409);
+    }
     const attempt = row.attempt;
 
     const decisionBase = {
@@ -1694,7 +1766,14 @@ export function createApiRoutes(deps: Dependencies): Hono {
       decision,
       itemKey,
     );
-    await markItemState(runId, resolved.stepId, itemKey, attempt, nextState);
+    // A rejection is driven entirely by the durable layer: it records the item as `rejected`
+    // and immediately re-runs it as attempt+1 (Issue #52 stage B review P0-1). Writing
+    // `rejected` here would be read back by the replay guard before that re-run and the retry
+    // would never happen — the item would simply be aggregated as a failure.
+    if (body.action !== 'reject') {
+      const applied = await markItemState(runId, resolved.stepId, itemKey, attempt, nextState);
+      if (!applied) return c.json({ error: 'item is not awaiting approval' }, 409);
+    }
     return c.json({ ok: true });
   });
 
@@ -1733,7 +1812,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
       Array.isArray(body.itemKeys) && body.itemKeys.length > 0 ? new Set(body.itemKeys) : undefined;
     let count = 0;
     for (const [key, row] of latest) {
-      if (requested !== undefined ? !requested.has(key) : row.state !== 'awaiting_approval') {
+      // An explicit list is still validated (P1-4): a bulk adopt must not release an item that
+      // is running, failed or already decided just because the console listed it.
+      if (requested !== undefined && !requested.has(key)) continue;
+      if (row.state !== 'awaiting_approval') continue;
+      if (
+        await itemAlreadyDecided(runId, resolved.outputArtifactId, key, row.attempt)
+      ) {
         continue;
       }
       const decision: ApprovalPayload = {
@@ -1748,14 +1833,14 @@ export function createApiRoutes(deps: Dependencies): Hono {
         decision,
         key,
       );
-      await markItemState(
+      const applied = await markItemState(
         runId,
         resolved.stepId,
         key,
         row.attempt,
         body.action === 'adopt' ? 'approved' : 'excluded',
       );
-      count += 1;
+      if (applied) count += 1;
     }
     return c.json({ ok: true, count });
   });
@@ -1837,6 +1922,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (itemKeys.length === 0) return c.json({ error: 'no failed items' }, 400);
 
     const nextRunId = randomUUID();
+    // The child run continues the same experiment (Issue #52 stage B review P1-3): dropping the
+    // trial scope made the retry aggregate against the full list and fail for the items the
+    // trial never ran, and dropping the frozen lists re-read upstream from the live draft
+    // instead of the bytes this run was judged against.
+    const trialScope = (runRow.trialScope ?? undefined) as TrialScope | undefined;
+    const frozenLists = (runRow.frozenLists ?? undefined) as Record<string, string> | undefined;
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
       graphSnapshot: graph,
@@ -1845,6 +1936,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       scope: 'downstream',
       baseRunId: runId,
       itemSeedKeys: itemKeys,
+      ...(trialScope === undefined ? {} : { trialScope }),
+      ...(frozenLists === undefined || Object.keys(frozenLists).length === 0
+        ? {}
+        : { frozenLists }),
     });
     return c.json({ runId: nextRunId, itemKeys } satisfies RetryFailedItemsResponse, 201);
   });
@@ -2245,32 +2340,51 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .select()
       .from(activeJobs)
       .where(eq(activeJobs.runId, runId));
-    const active = activeRows.find(
+    /**
+     * Every live row of the addressed node, not just the first one (Issue #52 stage B review
+     * P1-5). An element step runs one container per item, so `find` used to finalize a single
+     * item and leave every sibling container running with its `active_jobs` row behind.
+     */
+    const activeMatches = activeRows.filter(
       (row) =>
         row.nodeId === nodeId && (itemKey === undefined || row.itemKey === itemKey),
     );
-    const nodeEvents = priorEvents.filter(
-      (event) =>
-        event.nodeId === nodeId &&
-        (itemKey === undefined ||
-          event.itemKey === itemKey ||
-          event.payload?.['itemKey'] === itemKey),
-    );
-    // The active row knows the live attempt even when the event log lags it.
-    const attempt =
-      active?.attempt ??
-      (nodeEvents.reduce((max, event) => Math.max(max, event.attempt), 0) || 1);
-    const producedIds = producedArtifactIds(graph, nodeId);
-
-    // A step that already reached a terminal state — including `artifact_ready` emitted on
-    // the artifact node named by its `step_to_artifact` edge — must never be overwritten
-    // with `node_aborted` (Issue #25 P0 #2). Per-item abort checks only that item's events.
-    if (
-      itemKey === undefined &&
-      nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)
-    ) {
-      return c.json({ ok: true });
+    const attemptFromEvents = (key: string | undefined): number => {
+      const events = priorEvents.filter(
+        (event) =>
+          event.nodeId === nodeId &&
+          (key === undefined || event.itemKey === key || event.payload?.['itemKey'] === key),
+      );
+      return events.reduce((max, event) => Math.max(max, event.attempt), 0) || 1;
+    };
+    /** One abort target per live item; a node with no live row still closes the log's attempt. */
+    const abortTargets: Array<{
+      itemKey: string | undefined;
+      attempt: number;
+      jobId: string | undefined;
+      startedAtMs: number | undefined;
+    }> = activeMatches.map((row) => ({
+      itemKey: row.itemKey === '' ? undefined : row.itemKey,
+      attempt: row.attempt,
+      jobId: row.jobId,
+      startedAtMs: row.updatedAt instanceof Date ? row.updatedAt.getTime() : undefined,
+    }));
+    if (abortTargets.length === 0) {
+      abortTargets.push({
+        itemKey,
+        attempt: attemptFromEvents(itemKey),
+        jobId: undefined,
+        startedAtMs: undefined,
+      });
+    } else {
+      const wholeStepRow = abortTargets.length === 1 ? abortTargets[0] : undefined;
+      // A whole-step row's own attempt is a dispatch-time value; the event log is what the
+      // abort's terminal events are matched on, so prefer it when the two disagree.
+      if (wholeStepRow !== undefined && wholeStepRow.itemKey === undefined) {
+        wholeStepRow.attempt = attemptFromEvents(undefined);
+      }
     }
+    const producedIds = producedArtifactIds(graph, nodeId);
 
     const otherLiveJobs = activeRows.filter(
       (row) =>
@@ -2294,21 +2408,31 @@ export function createApiRoutes(deps: Dependencies): Hono {
       if (!claimed) return c.json({ ok: true });
     }
 
-    const startedAtMs =
-      active?.updatedAt instanceof Date ? active.updatedAt.getTime() : undefined;
-    await finalizeAbortedNode(deps, {
-      runId,
-      nodeId,
-      attempt,
-      ...(itemKey === undefined ? {} : { itemKey }),
-      reason: 'operator_aborted',
-      error: 'operator aborted',
-      releaseReason: 'node_aborted',
-      ...(active?.jobId === undefined ? {} : { jobId: active.jobId }),
-      priorEvents,
-      producedIds,
-      ...(startedAtMs === undefined ? {} : { startedAtMs }),
-    });
+    for (const target of abortTargets) {
+      // A step that already reached a terminal state — including `artifact_ready` emitted on
+      // the artifact node named by its `step_to_artifact` edge — must never be overwritten
+      // with `node_aborted` (Issue #25 P0 #2). Per-item abort checks only that item's events.
+      if (
+        itemKey === undefined &&
+        target.itemKey === undefined &&
+        nodeReachedTerminal(priorEvents, nodeId, producedIds, target.attempt)
+      ) {
+        continue;
+      }
+      await finalizeAbortedNode(deps, {
+        runId,
+        nodeId,
+        attempt: target.attempt,
+        ...(target.itemKey === undefined ? {} : { itemKey: target.itemKey }),
+        reason: 'operator_aborted',
+        error: 'operator aborted',
+        releaseReason: 'node_aborted',
+        ...(target.jobId === undefined ? {} : { jobId: target.jobId }),
+        priorEvents,
+        producedIds,
+        ...(target.startedAtMs === undefined ? {} : { startedAtMs: target.startedAtMs }),
+      });
+    }
 
     if (itemKey === undefined && !hasOtherLiveNodes) {
       // Interrupt the orchestration itself. Without this `cancelOn` never fires and
@@ -2681,6 +2805,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
         runId: body.runId,
         nodeId: body.nodeId,
         attempt: body.attempt,
+        ...(body.itemKey === undefined || body.itemKey === ''
+          ? {}
+          : { itemKey: body.itemKey }),
         status: body.status,
       })
       .catch(() => undefined);
@@ -2727,6 +2854,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
         body.nodeId,
         body.attempt,
         'step_finished',
+        // Scoped to this item (Issue #52 stage B review P0-4): a node-wide release here killed
+        // the container a sibling item was still using.
+        body.itemKey,
       )
       .catch(() => undefined);
 
@@ -3602,6 +3732,7 @@ async function finalizeAbortedNodeOnce(
       runId,
       nodeId,
       attempt,
+      ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
       status: 'aborted',
     })
     .catch(() => undefined);
@@ -3637,6 +3768,7 @@ async function finalizeAbortedNodeOnce(
       nodeId,
       attempt,
       params.releaseReason,
+      params.itemKey,
     )
     .catch(() => undefined);
 

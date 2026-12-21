@@ -237,6 +237,8 @@ export type AbsorbEntryStatus = 'pending' | 'absorbing' | 'absorbed' | 'deduped'
 export interface AbsorbEntry {
   runId: string;
   nodeId: string;
+  /** Per-item identity (Issue #52 stage B review P0-3); `''` for a whole-step attempt. */
+  itemKey: string;
   attempt: number;
   status: AbsorbEntryStatus;
   fingerprint: string;
@@ -247,6 +249,7 @@ function toAbsorbEntry(row: typeof skillEvolutionAbsorbPool.$inferSelect): Absor
   return {
     runId: row.runId,
     nodeId: row.nodeId,
+    itemKey: row.itemKey,
     attempt: row.attempt,
     status: row.status as AbsorbEntryStatus,
     fingerprint: row.fingerprint,
@@ -257,18 +260,21 @@ function toAbsorbEntry(row: typeof skillEvolutionAbsorbPool.$inferSelect): Absor
 /**
  * Park one evolution request that lost the claim race.
  *
- * Idempotent on `(run, node, attempt)`: a replayed Inngest delivery of the same attempt cannot
- * enqueue a second row, and a row already drained is not resurrected (`DO NOTHING`).
+ * Idempotent on `(run, node, item, attempt)`: a replayed Inngest delivery of the same attempt
+ * cannot enqueue a second row, and a row already drained is not resurrected (`DO NOTHING`).
+ * The item key is part of the key because two items of one node legitimately share an attempt
+ * number, and without it the second item's request was silently swallowed.
  */
 export async function enqueueAbsorbEntry(
   db: RepositoryDb,
-  params: { runId: string; nodeId: string; attempt: number; fingerprint: string },
+  params: { runId: string; nodeId: string; itemKey?: string; attempt: number; fingerprint: string },
 ): Promise<void> {
   await db
     .insert(skillEvolutionAbsorbPool)
     .values({
       runId: params.runId,
       nodeId: params.nodeId,
+      itemKey: params.itemKey ?? '',
       attempt: params.attempt,
       status: 'pending',
       fingerprint: params.fingerprint,
@@ -277,6 +283,7 @@ export async function enqueueAbsorbEntry(
       target: [
         skillEvolutionAbsorbPool.runId,
         skillEvolutionAbsorbPool.nodeId,
+        skillEvolutionAbsorbPool.itemKey,
         skillEvolutionAbsorbPool.attempt,
       ],
     });
@@ -286,7 +293,9 @@ export async function enqueueAbsorbEntry(
  * Claim the oldest pending entry, atomically.
  *
  * The inner `SELECT ... FOR UPDATE SKIP LOCKED` runs inside the `UPDATE`, so two drains (this
- * one and a second writer whose lease expired) cannot take the same row.
+ * one and a second writer whose lease expired) cannot take the same row. The row is identified
+ * by its full key `(run, node, item, attempt)`, so a sibling item's entry is never claimed and
+ * never marked on its behalf.
  */
 export async function claimNextAbsorbEntry(
   db: RepositoryDb,
@@ -296,11 +305,40 @@ export async function claimNextAbsorbEntry(
     .update(skillEvolutionAbsorbPool)
     .set({ status: 'absorbing', updatedAt: new Date() })
     .where(
-      sql`${skillEvolutionAbsorbPool.runId} = ${params.runId} AND ${skillEvolutionAbsorbPool.nodeId} = ${params.nodeId} AND ${skillEvolutionAbsorbPool.attempt} = (SELECT p."attempt" FROM "skill_evolution_absorb_pool" p WHERE p."run_id" = ${params.runId} AND p."node_id" = ${params.nodeId} AND p."status" = 'pending' ORDER BY p."created_at", p."attempt" LIMIT 1 FOR UPDATE SKIP LOCKED)`,
+      sql`${skillEvolutionAbsorbPool.runId} = ${params.runId} AND ${skillEvolutionAbsorbPool.nodeId} = ${params.nodeId} AND (${skillEvolutionAbsorbPool.itemKey}, ${skillEvolutionAbsorbPool.attempt}) = (SELECT p."item_key", p."attempt" FROM "skill_evolution_absorb_pool" p WHERE p."run_id" = ${params.runId} AND p."node_id" = ${params.nodeId} AND p."status" = 'pending' ORDER BY p."created_at", p."item_key", p."attempt" LIMIT 1 FOR UPDATE SKIP LOCKED)`,
     )
     .returning();
   const row = rows[0];
   return row === undefined ? null : toAbsorbEntry(row);
+}
+
+/**
+ * The oldest entry still waiting in a node's pool, without claiming it.
+ *
+ * Used to send a deduplicated follow-up event when a drain hit its per-event entry cap and
+ * left work behind: without it those rows sat `pending` with no writer left to pick them up.
+ */
+export async function oldestPendingAbsorbEntry(
+  db: RepositoryDb,
+  params: { runId: string; nodeId: string },
+): Promise<{ itemKey: string; attempt: number } | null> {
+  const rows = await db
+    .select({
+      itemKey: skillEvolutionAbsorbPool.itemKey,
+      attempt: skillEvolutionAbsorbPool.attempt,
+    })
+    .from(skillEvolutionAbsorbPool)
+    .where(
+      and(
+        eq(skillEvolutionAbsorbPool.runId, params.runId),
+        eq(skillEvolutionAbsorbPool.nodeId, params.nodeId),
+        eq(skillEvolutionAbsorbPool.status, 'pending'),
+      ),
+    )
+    .orderBy(asc(skillEvolutionAbsorbPool.createdAt), asc(skillEvolutionAbsorbPool.itemKey), asc(skillEvolutionAbsorbPool.attempt))
+    .limit(1);
+  const row = rows[0];
+  return row === undefined ? null : { itemKey: row.itemKey, attempt: row.attempt };
 }
 
 export async function markAbsorbEntry(
@@ -308,6 +346,7 @@ export async function markAbsorbEntry(
   params: {
     runId: string;
     nodeId: string;
+    itemKey?: string;
     attempt: number;
     status: AbsorbEntryStatus;
     reason?: string | null;
@@ -324,6 +363,7 @@ export async function markAbsorbEntry(
       and(
         eq(skillEvolutionAbsorbPool.runId, params.runId),
         eq(skillEvolutionAbsorbPool.nodeId, params.nodeId),
+        eq(skillEvolutionAbsorbPool.itemKey, params.itemKey ?? ''),
         eq(skillEvolutionAbsorbPool.attempt, params.attempt),
       ),
     );
@@ -338,7 +378,7 @@ export async function markAbsorbEntry(
  */
 export async function loadAbsorbEntryStatus(
   db: RepositoryDb,
-  params: { runId: string; nodeId: string; attempt: number },
+  params: { runId: string; nodeId: string; itemKey?: string; attempt: number },
 ): Promise<AbsorbEntryStatus | null> {
   const rows = await db
     .select({ status: skillEvolutionAbsorbPool.status })
@@ -347,6 +387,7 @@ export async function loadAbsorbEntryStatus(
       and(
         eq(skillEvolutionAbsorbPool.runId, params.runId),
         eq(skillEvolutionAbsorbPool.nodeId, params.nodeId),
+        eq(skillEvolutionAbsorbPool.itemKey, params.itemKey ?? ''),
         eq(skillEvolutionAbsorbPool.attempt, params.attempt),
       ),
     )

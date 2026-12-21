@@ -460,11 +460,22 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     runId: string;
     nodeId: string;
     attempt: number;
+    itemKey?: string;
   }): Promise<boolean> => {
+    // The item is part of the identity (Issue #52 stage B review P0-4). Two items of one node
+    // both run attempt 1, so a node-wide `limit(1)` read answered about whichever row came
+    // first: a live item's token was rejected 401 while a finished sibling's was still accepted.
+    // `active_jobs` is keyed `(run, node, item)`, and a whole-step job's item key is `''`.
     const rows = await db
       .select({ attempt: activeJobs.attempt })
       .from(activeJobs)
-      .where(and(eq(activeJobs.runId, claims.runId), eq(activeJobs.nodeId, claims.nodeId)))
+      .where(
+        and(
+          eq(activeJobs.runId, claims.runId),
+          eq(activeJobs.nodeId, claims.nodeId),
+          eq(activeJobs.itemKey, claims.itemKey ?? ''),
+        ),
+      )
       .limit(1);
     const row = rows[0];
     return row !== undefined && row.attempt === claims.attempt;

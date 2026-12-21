@@ -43,6 +43,8 @@ import {
 import {
   countPendingAbsorbEntries,
   loadRunNodeVariantOverride,
+  releaseEvolutionClaim,
+  tryAcquireEvolutionClaim,
 } from './skill-evolve-runtime.js';
 
 const PORT = (slot: string): PortSpec => ({
@@ -292,6 +294,11 @@ interface HarnessOptions {
   draftGraph?: GraphIR;
   /** Extra evidence rows, for two attempts of one node competing for the evolution claim. */
   extraInsights?: Array<{ attempt: number; triggerReason?: string; failingTool?: string }>;
+  /**
+   * Per-item evidence rows (Issue #52 stage B review P0-3): two items of one node both record
+   * attempt 1, so each needs its own `skill_run_insights` row keyed by the item.
+   */
+  itemInsights?: string[];
 }
 
 async function withEvolveHarness(
@@ -365,6 +372,39 @@ async function withEvolveHarness(
         existingScriptCount: 0,
       },
     });
+    for (const itemKey of options.itemInsights ?? []) {
+      await db.insert(skillRunInsights).values({
+        id: `sri:${runId}:${nodeId}:${itemKey}:${String(attempt)}`,
+        workspaceId: 'ws-1',
+        runId,
+        nodeId,
+        itemKey,
+        attempt,
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variantId: 's-1-variant',
+        outcome: 'failed',
+        triggerReason: 'tool_error',
+        summary: {
+          version: 1,
+          steps: [
+            { kind: 'tool', name: 'browser_extract', ok: false, error: 'element not found' },
+          ],
+          retries: 1,
+        },
+        signals: {
+          outcome: 'failed',
+          hasToolError: true,
+          hasScriptErrorOrTimeout: false,
+          hadStall: false,
+          hadTakeoverOrHint: false,
+          aborted: false,
+          externalNoise: false,
+          repeatedMechanicalOps: false,
+          existingScriptCount: 0,
+        },
+      });
+    }
     for (const extra of options.extraInsights ?? []) {
       await db.insert(skillRunInsights).values({
         id: `sri:${runId}:${nodeId}:${String(extra.attempt)}`,
@@ -1221,6 +1261,90 @@ describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)',
         expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(revisionAfterFirst);
         expect(await db.select().from(skillEvolutionProposals)).toHaveLength(1);
         expect(await db.select().from(runNodeVariantOverrides)).toHaveLength(1);
+      },
+    );
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-3 / P1-1: two items of one node, both at attempt 1.
+ *
+ * Every identity the engine used — the in-process idempotency key, the absorb-pool primary key,
+ * the `skill_run_insights` lookup — was keyed on `(run, node, attempt)`, so the second item's
+ * request either shared the first item's promise or was swallowed by `ON CONFLICT DO NOTHING`.
+ * The queue now keys on the item and a loser that finds the lease free re-drains it itself, so
+ * no parked request is left `pending` with no writer.
+ */
+describe('per-item evolution identities (P0-3, P1-1)', () => {
+  it('parks two items of the same attempt separately and drains both', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        itemInsights: ['e1', 'e2'],
+        selfTestRunner: okRunner(),
+      },
+      async ({ deps, db, request }) => {
+        // Hold the lease ourselves so both items are forced through the parking path.
+        const acquiredByTest = await tryAcquireEvolutionClaim(db, {
+          runId: request.runId,
+          nodeId: request.nodeId,
+          token: 'holder',
+        });
+        expect(acquiredByTest).toBe(true);
+
+        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' });
+        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' });
+        expect(first.status).toBe('queued');
+        expect(second.status).toBe('queued');
+
+        const parked = await db.select().from(skillEvolutionAbsorbPool);
+        expect(parked.map((row) => row.itemKey).sort()).toEqual(['e1', 'e2']);
+        expect(parked.every((row) => row.status === 'pending')).toBe(true);
+
+        // The writer lands, releases, and the queue is drained — nothing is left `pending`.
+        await releaseEvolutionClaim(db, {
+          runId: request.runId,
+          nodeId: request.nodeId,
+          token: 'holder',
+        });
+        await executeSkillEvolution(deps, { ...request, itemKey: 'e1' }, { selfTestRunner: okRunner() });
+
+        const drained = await db.select().from(skillEvolutionAbsorbPool);
+        expect(drained.every((row) => row.status !== 'pending')).toBe(true);
+        expect(log).toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('does not reuse the first item’s result for the second item', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        itemInsights: ['e1', 'e2'],
+        selfTestRunner: okRunner(),
+      },
+      async ({ deps, db, request }) => {
+        // Both items are answerable at once because each has its own insights row; the
+        // hardened identity means the second call is not served from the first's promise.
+        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' });
+        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' });
+        expect(first.status).toBe('applied');
+        // e2's own evidence was looked up (a shared promise would report the identical result
+        // object), and the engine ran rather than skipping for "no insights row".
+        expect(second.reason).not.toBe('no skill_run_insights row for attempt');
+        expect(second.status).not.toBe('failed');
+        const insightsRead = await db
+          .select({ id: skillRunInsights.id, itemKey: skillRunInsights.itemKey })
+          .from(skillRunInsights);
+        expect(
+          insightsRead
+            .filter((row) => row.itemKey !== '')
+            .map((row) => row.id)
+            .sort(),
+        ).toEqual(['sri:run-1:s-1:e1:1', 'sri:run-1:s-1:e2:1']);
+        expect(log).toHaveBeenCalled();
       },
     );
   });

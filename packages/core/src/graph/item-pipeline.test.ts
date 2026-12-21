@@ -989,3 +989,241 @@ describe('item checkpoints (WP-B3)', () => {
     ).toBe(true);
   });
 });
+
+/**
+ * Issue #52 stage B review P0-1: a rejection must survive a durable replay.
+ *
+ * The route used to write `rejected` into `run_items` before the durable scheduler saw the
+ * decision, so a replay's guard treated the item as terminal and never ran the retry; and the
+ * replay had no memory of which attempt it was on or of the operator's correction, so it
+ * recomputed the pre-correction hash and released attempt 1's cached bytes as "attempt 2".
+ */
+describe('per-item rejection across a durable replay', () => {
+  function seedRejectedItem(
+    repository: ReturnType<typeof createItemRepo>,
+    params: { itemKey: string; attempt: number },
+  ): void {
+    repository.items.set(`s-a#${params.itemKey}#${params.attempt}`, {
+      runId: 'run-replay',
+      nodeId: 's-a',
+      itemKey: params.itemKey,
+      lineageId: null,
+      attempt: params.attempt,
+      state: 'rejected',
+      variantHash: null,
+      inputHash: 'attempt-1-hash',
+      error: 'rejected by operator',
+    });
+  }
+
+  it('re-runs a rejected item as attempt+1 with the recovered correction', async () => {
+    const { interpreter, repository } = harness();
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    seedRejectedItem(repository, { itemKey: 'e1', attempt: 1 });
+    // The rejected attempt's artifact is still in the cache under its own hash.
+    repository.cache.set('attempt-1-hash', itemEnvelope('a-mid', 'e1', 'attempt-1-hash'));
+
+    const calls: Array<{ itemKey: string; attempt: number; instructions: string[] }> = [];
+    const result = await interpreter.run({
+      runId: 'run-replay',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemRevisionInstructionsByItem: new Map([['s-a#e1', ['make it shorter']]]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        calls.push({
+          itemKey: context.itemKey ?? '',
+          attempt: context.attempt,
+          instructions: [...context.revisionInstructions],
+        });
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(
+            context.outputArtifact.id,
+            context.itemKey ?? '',
+            context.planned.inputHash,
+          ),
+        };
+      },
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.status).toBe('succeeded');
+    const retried = calls.find((call) => call.itemKey === 'e1');
+    // The retry is attempt 2 and carries the recovered correction into the executor.
+    expect(retried).toMatchObject({ attempt: 2, instructions: ['make it shorter'] });
+    // It did not resume attempt 1's cached artifact.
+    const finalItem = result.itemArtifacts?.get('a-mid#e1');
+    expect(finalItem?.attempt).toBe(2);
+    expect(finalItem?.inputHash).not.toBe('attempt-1-hash');
+    // The sibling never re-ran: a rejection is item-scoped.
+    expect(calls.filter((call) => call.itemKey === 'e2')).toHaveLength(1);
+    expect(
+      result.runItems
+        ?.filter((entry) => entry.itemKey === 'e1')
+        .map((entry) => `${entry.attempt}:${entry.state}`),
+    ).toEqual(expect.arrayContaining(['2:succeeded']));
+  });
+
+  it('misses the rejected attempt cache even when no correction was given', async () => {
+    const { interpreter, repository } = harness();
+    const graph = singleStepGraph();
+    const source = listArtifact('a-src', ['e1']);
+    seedRejectedItem(repository, { itemKey: 'e1', attempt: 1 });
+    repository.cache.set('attempt-1-hash', itemEnvelope('a-mid', 'e1', 'attempt-1-hash'));
+
+    const attempts: number[] = [];
+    const result = await interpreter.run({
+      runId: 'run-replay',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => {
+        attempts.push(context.attempt);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(
+            context.outputArtifact.id,
+            context.itemKey ?? '',
+            context.planned.inputHash,
+          ),
+        };
+      },
+    });
+
+    // A rejection with no instruction produces the same inputs, but the attempt is folded into
+    // the hash, so attempt 1's cached bytes can never be served as attempt 2.
+    expect(attempts).toEqual([2]);
+    expect(result.cacheHits).not.toContain('a-mid#e1');
+    expect(result.itemArtifacts?.get('a-mid#e1')?.attempt).toBe(2);
+  });
+});
+
+/**
+ * Issue #52 stage B review P1-2: an excluded item leaves the fan-in, so it must leave the
+ * aggregate's cache key and byte total too — otherwise the subset aggregate hashes identically
+ * to the full one and a cache hit re-publishes the item the operator removed.
+ */
+describe('excluded items and the aggregate identity', () => {
+  async function runWithExclude(
+    repository: ReturnType<typeof createItemRepo>,
+    excluded: string | null,
+    runId: string,
+  ) {
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: createEventBus(),
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    return await interpreter.run({
+      runId,
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 2,
+      executeNode: succeedItems(),
+      requestApproval: async (request) => {
+        if (excluded !== null && request.itemKey === excluded) {
+          return { decision: 'exclude', actorId: 'operator', idempotencyKey: 'exclude' };
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+  }
+
+  it('leaves an excluded item out of the aggregate hash and sizeBytes', async () => {
+    const { repository } = harness();
+    const full = await runWithExclude(repository, null, 'run-full');
+    const subset = await runWithExclude(repository, 'e2', 'run-subset');
+
+    const fullAggregate = full.artifactsByNode.get('a-mid');
+    const subsetAggregate = subset.artifactsByNode.get('a-mid');
+    expect(fullAggregate).toBeDefined();
+    expect(subsetAggregate).toBeDefined();
+    // Two items' bytes vs one: the excluded item's parked artifact must not be summed in.
+    expect(fullAggregate?.sizeBytes).toBeGreaterThan(subsetAggregate?.sizeBytes ?? 0);
+    // And the subset must not be a cache hit of the full-list aggregate.
+    expect(subsetAggregate?.inputHash).not.toBe(fullAggregate?.inputHash);
+    expect(subset.cacheHits).not.toContain('a-mid');
+    expect(subsetAggregate?.items?.map((item) => item.elementId)).toEqual(['e1']);
+  });
+
+  it('gives two different exclusion sets two different aggregate hashes', async () => {
+    const { repository } = harness();
+    const dropE1 = await runWithExclude(repository, 'e1', 'run-drop-e1');
+    const dropE2 = await runWithExclude(repository, 'e2', 'run-drop-e2');
+    expect(dropE1.artifactsByNode.get('a-mid')?.inputHash).not.toBe(
+      dropE2.artifactsByNode.get('a-mid')?.inputHash,
+    );
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-5: an aborted approval wait must never be read as "approved".
+ *
+ * `null` means "no human is attached" and the interpreter releases the item; a run that was
+ * aborted while its items were parked used to return `null` too, which approved every parked
+ * item and started its downstream with unreviewed bytes.
+ */
+describe('aborted per-item approvals', () => {
+  it('marks the item aborted, keeps it out of the fan-in and blocks its downstream', async () => {
+    const { interpreter } = harness();
+    // `skip_failed` keeps the aggregate so the fan-in membership is assertable: an aborted item
+    // must be dropped exactly like a failed one, never carried in as approved.
+    const graph = withApprovalOn(singleStepGraph('skip_failed'), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const started: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-aborted',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        started.push(`${context.planned.node.id}#${context.itemKey ?? ''}`);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(
+            context.outputArtifact.id,
+            context.itemKey ?? '',
+            context.planned.inputHash,
+          ),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e2') {
+          return {
+            decision: 'approve',
+            aborted: true,
+            actorId: 'system',
+            idempotencyKey: 'abort-e2',
+          };
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+
+    const itemStates = new Map(
+      (result.runItems ?? [])
+        .filter((entry) => entry.nodeId === 's-a')
+        .map((entry) => [entry.itemKey, entry.state]),
+    );
+    expect(itemStates.get('e1')).toBe('approved');
+    expect(itemStates.get('e2')).toBe('aborted');
+    // An aborted item must never be fanned in as if it had been approved.
+    expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual(['e1']);
+    expect(started).toEqual(['s-a#e1', 's-a#e2']);
+  });
+});

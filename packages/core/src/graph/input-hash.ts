@@ -49,6 +49,14 @@ export interface InputHashComponents {
    */
   lineageId?: string;
   itemKey?: string;
+  /**
+   * 1-based attempt of an item, folded only from attempt 2 onwards (review P0-1).
+   *
+   * A rejection with no correction produces the same hash as the attempt it rejected, so the
+   * retry would hit attempt 1's cache entry and be released carrying the bytes the operator
+   * threw away. Attempt 1 is omitted so every existing cache key stays byte-identical.
+   */
+  attempt?: number;
   /** Hash of the concrete skill variant that actually ran, when one was used. */
   actualVariantHash?: string;
   /**
@@ -57,6 +65,15 @@ export interface InputHashComponents {
    * everywhere else keeps existing hashes byte-identical.
    */
   trialNamespace?: string;
+  /**
+   * Cache namespace for an aggregate that deliberately dropped items (review P1-2).
+   *
+   * An excluded item leaves the fan-in by the operator's choice, so the aggregate covers a
+   * subset of the list. Hashing only the retained items already separates two different
+   * exclusion sets; this namespace additionally keeps a subset aggregate from ever satisfying a
+   * full-list lookup, which is what would let a cache hit resurrect the excluded item.
+   */
+  partialNamespace?: string;
 }
 
 export function computeInputHash(components: InputHashComponents): string {
@@ -73,8 +90,13 @@ export function computeInputHash(components: InputHashComponents): string {
       // produce exactly the pre-stage-B bytes while item callers fold their identity in.
       lineageId: components.lineageId,
       itemKey: components.itemKey,
+      attempt:
+        components.attempt !== undefined && components.attempt > 1
+          ? components.attempt
+          : undefined,
       actualVariantHash: components.actualVariantHash,
       trialNamespace: components.trialNamespace,
+      partialNamespace: components.partialNamespace,
     }),
   );
 }

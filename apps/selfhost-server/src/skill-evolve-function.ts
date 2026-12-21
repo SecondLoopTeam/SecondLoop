@@ -37,6 +37,7 @@ import {
   loadAbsorbEntryStatus,
   loadRunNodeVariantOverride,
   markAbsorbEntry,
+  oldestPendingAbsorbEntry,
   recordRunNodeVariantOverride,
   releaseEvolutionClaim,
   tryAcquireEvolutionClaim,
@@ -62,6 +63,14 @@ export interface SkillEvolutionRequest {
   runId: string;
   nodeId: string;
   attempt: number;
+  /**
+   * Per-item identity (Issue #52 stage B review P0-3); absent for a whole-step attempt.
+   *
+   * Two items of one node run attempt 1 at the same time, so every identity built from a
+   * request — the in-process idempotency key, the absorb-pool row, the insights lookup — has to
+   * carry it or the second item's evolution is silently folded into the first's.
+   */
+  itemKey?: string;
 }
 
 /**
@@ -362,14 +371,21 @@ export function parseSkillEvolutionRequest(data: unknown): SkillEvolutionRequest
   const runId = record['runId'];
   const nodeId = record['nodeId'];
   const attempt = record['attempt'];
+  const itemKey = record['itemKey'];
   if (typeof runId !== 'string' || runId === '') return null;
   if (typeof nodeId !== 'string' || nodeId === '') return null;
   if (typeof attempt !== 'number' || !Number.isInteger(attempt) || attempt < 0) return null;
-  return { runId, nodeId, attempt };
+  if (itemKey !== undefined && typeof itemKey !== 'string') return null;
+  return {
+    runId,
+    nodeId,
+    attempt,
+    ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
+  };
 }
 
 function attemptKey(request: SkillEvolutionRequest): string {
-  return `${request.runId}\u0000${request.nodeId}\u0000${String(request.attempt)}`;
+  return `${request.runId}\u0000${request.nodeId}\u0000${request.itemKey ?? ''}\u0000${String(request.attempt)}`;
 }
 
 /**
@@ -416,7 +432,11 @@ export async function executeSkillEvolution(
       return { status: 'failed', reason: errorMessage(error) };
     })
     .then((result) => {
-      if (result.status === 'failed') bucket.delete(key);
+      // `queued` is evicted too (review P1-1): the request is parked in the absorb pool, so a
+      // later delivery for the same attempt must be able to try again — keeping the cached
+      // "another evolution is in flight" result made this process never drain the row it had
+      // just written, even after the winner released the lease.
+      if (result.status === 'failed' || result.status === 'queued') bucket.delete(key);
       return result;
     });
   bucket.set(key, pending);
@@ -440,57 +460,95 @@ async function runSerializedEvolution(
   options: SkillEvolutionEngineOptions,
 ): Promise<SkillEvolutionRunResult> {
   const token = randomUUID();
-  const acquired = await tryAcquireEvolutionClaim(deps.db, {
-    runId: request.runId,
-    nodeId: request.nodeId,
-    token,
-  });
-  if (!acquired) {
-    // Park it instead of racing: the in-flight writer will drain this entry through the same
-    // apply/gate pipeline, on top of whatever version it just landed.
-    const fingerprint = await fingerprintForRequest(deps, request);
-    if (fingerprint !== null) {
-      await enqueueAbsorbEntry(deps.db, {
-        runId: request.runId,
-        nodeId: request.nodeId,
-        attempt: request.attempt,
-        fingerprint,
-      });
-    }
-    console.info(
-      `[skill-evolve] queued evolution for ${request.runId}/${request.nodeId}#${request.attempt}: another evolution for this node is in flight`,
-    );
-    return {
-      status: 'queued',
-      reason: 'another evolution for this node is in flight; parked in the absorb pool',
-    };
-  }
 
-  try {
+  /** The body a claim holder runs: settle-or-evolve this attempt, then drain the queue. */
+  const runAsClaimHolder = async (): Promise<SkillEvolutionRunResult> => {
     // A replayed delivery of an attempt the previous writer's drain already settled must not
     // evolve the same evidence a second time on the newer base: the queue row is the record of
     // that decision, and it is only written by a claim holder.
     const settled = await loadAbsorbEntryStatus(deps.db, {
       runId: request.runId,
       nodeId: request.nodeId,
+      ...(request.itemKey === undefined ? {} : { itemKey: request.itemKey }),
       attempt: request.attempt,
     });
     if (settled !== null && settled !== 'pending' && settled !== 'absorbing') {
       return { status: 'skipped', reason: `already ${settled} by an earlier evolution` };
     }
     const result = await runSkillEvolutionOnce(deps, request, options);
-    return await drainAbsorbPool(deps, request, options, result);
-  } finally {
-    await releaseEvolutionClaim(deps.db, {
+    return await drainAbsorbPool(deps, request, options, {
+      firstResult: result,
+      ownAttempt: { itemKey: request.itemKey ?? '', attempt: request.attempt },
+    });
+  };
+
+  const acquired = await tryAcquireEvolutionClaim(deps.db, {
+    runId: request.runId,
+    nodeId: request.nodeId,
+    token,
+  });
+  if (acquired) {
+    try {
+      return await runAsClaimHolder();
+    } finally {
+      await releaseEvolutionClaim(deps.db, {
+        runId: request.runId,
+        nodeId: request.nodeId,
+        token,
+      }).catch((error: unknown) => {
+        console.error(
+          `[skill-evolve] failed to release evolution claim for ${request.runId}/${request.nodeId}: ${errorMessage(error)}`,
+        );
+      });
+    }
+  }
+
+  // Park it instead of racing: the in-flight writer will drain this entry through the same
+  // apply/gate pipeline, on top of whatever version it just landed.
+  const fingerprint = await fingerprintForRequest(deps, request);
+  if (fingerprint !== null) {
+    await enqueueAbsorbEntry(deps.db, {
+      runId: request.runId,
+      nodeId: request.nodeId,
+      ...(request.itemKey === undefined ? {} : { itemKey: request.itemKey }),
+      attempt: request.attempt,
+      fingerprint,
+    });
+  }
+
+  // Lost-wakeup guard (review P1-1): the winner may have finished draining between our failed
+  // acquire and the enqueue above, leaving this row `pending` with no writer left to pick it up.
+  // Re-check the lease and, when it is now free, drain the queue ourselves.
+  if (
+    fingerprint !== null &&
+    (await tryAcquireEvolutionClaim(deps.db, {
       runId: request.runId,
       nodeId: request.nodeId,
       token,
-    }).catch((error: unknown) => {
-      console.error(
-        `[skill-evolve] failed to release evolution claim for ${request.runId}/${request.nodeId}: ${errorMessage(error)}`,
+    }))
+  ) {
+    try {
+      const drained = await drainAbsorbPool(deps, request, options, {});
+      console.info(
+        `[skill-evolve] drained the absorb pool for ${request.runId}/${request.nodeId} after losing the claim race: ${drained.status}`,
       );
-    });
+      return drained;
+    } finally {
+      await releaseEvolutionClaim(deps.db, {
+        runId: request.runId,
+        nodeId: request.nodeId,
+        token,
+      }).catch(() => undefined);
+    }
   }
+
+  console.info(
+    `[skill-evolve] queued evolution for ${request.runId}/${request.nodeId}${request.itemKey === undefined ? '' : `#${request.itemKey}`}#${request.attempt}: another evolution for this node is in flight`,
+  );
+  return {
+    status: 'queued',
+    reason: 'another evolution for this node is in flight; parked in the absorb pool',
+  };
 }
 
 /** The evidence fingerprint of one attempt, or `null` when no insights row exists. */
@@ -505,6 +563,7 @@ async function fingerprintForRequest(
       and(
         eq(skillRunInsights.runId, request.runId),
         eq(skillRunInsights.nodeId, request.nodeId),
+        eq(skillRunInsights.itemKey, request.itemKey ?? ''),
         eq(skillRunInsights.attempt, request.attempt),
       ),
     )
@@ -542,18 +601,28 @@ async function drainAbsorbPool(
   deps: Dependencies,
   request: SkillEvolutionRequest,
   options: SkillEvolutionEngineOptions,
-  firstResult: SkillEvolutionRunResult,
+  params: {
+    /**
+     * The result of the caller's own evolution, when it ran one. Absent when the caller merely
+     * took over the queue after losing the claim race and the winner had already released it.
+     */
+    firstResult?: SkillEvolutionRunResult;
+    /** The attempt's entry the caller's own result answers, so it is not evolved twice. */
+    ownAttempt?: { itemKey: string; attempt: number };
+  },
 ): Promise<SkillEvolutionRunResult> {
   const maxEntries = Math.max(0, options.maxAbsorbEntries ?? 5);
-  if (maxEntries === 0) return firstResult;
+  if (maxEntries === 0) return params.firstResult ?? { status: 'skipped', reason: 'drain disabled' };
   let drained = 0;
+  let ownResult: SkillEvolutionRunResult | undefined = params.firstResult;
+  const own = params.ownAttempt;
   for (; drained < maxEntries; drained += 1) {
     const entry = await claimNextAbsorbEntry(deps.db, {
       runId: request.runId,
       nodeId: request.nodeId,
     });
     if (entry === null) break;
-    if (entry.attempt === request.attempt) {
+    if (own !== undefined && entry.attempt === own.attempt && entry.itemKey === own.itemKey) {
       // Our own attempt's row can only exist from a delivery that was parked before this one
       // won the claim; it is already answered by the result above.
       await markAbsorbEntry(deps.db, {
@@ -590,14 +659,20 @@ async function drainAbsorbPool(
       }
       const absorbed = await runSkillEvolutionOnce(
         deps,
-        { runId: request.runId, nodeId: request.nodeId, attempt: entry.attempt },
-        options.mergeWith === undefined && firstResult.summary === undefined
+        {
+          runId: request.runId,
+          nodeId: request.nodeId,
+          attempt: entry.attempt,
+          ...(entry.itemKey === '' ? {} : { itemKey: entry.itemKey }),
+        },
+        options.mergeWith === undefined && ownResult?.summary === undefined
           ? options
           : {
               ...options,
-              ...(firstResult.summary === undefined ? {} : { mergeWith: firstResult.summary }),
+              ...(ownResult?.summary === undefined ? {} : { mergeWith: ownResult.summary }),
             },
       );
+      if (own === undefined) ownResult = absorbed;
       await markAbsorbEntry(deps.db, {
         ...entry,
         status: DRAIN_STATUS_FOR[absorbed.status],
@@ -605,7 +680,7 @@ async function drainAbsorbPool(
       });
     } catch (error) {
       console.error(
-        `[skill-evolve] failed to absorb ${request.runId}/${request.nodeId}#${entry.attempt}: ${errorMessage(error)}`,
+        `[skill-evolve] failed to absorb ${request.runId}/${request.nodeId}#${entry.itemKey}#${entry.attempt}: ${errorMessage(error)}`,
       );
       await markAbsorbEntry(deps.db, {
         ...entry,
@@ -614,7 +689,40 @@ async function drainAbsorbPool(
       });
     }
   }
-  return firstResult;
+
+  // Cap-orphan guard (review P1-1): hitting the per-event entry cap with rows still `pending`
+  // used to leave them waiting for a writer that would never exist. Send one deduplicated
+  // follow-up request for the oldest remaining entry so the next delivery picks the queue up.
+  if (drained >= maxEntries) {
+    const oldest = await oldestPendingAbsorbEntry(deps.db, {
+      runId: request.runId,
+      nodeId: request.nodeId,
+    });
+    const inngest = deps.inngest as Dependencies['inngest'] | undefined;
+    if (oldest !== null && inngest !== undefined) {
+      const continuation = {
+        // Deterministic on the entry it answers: a replayed drain re-sends the same id and the
+        // server's dedupe window absorbs it, while the next oldest entry differs.
+        id: `skill-evolve:absorb:${request.runId}:${request.nodeId}:${oldest.itemKey}:${String(oldest.attempt)}`,
+        name: SKILL_EVOLVE_REQUESTED_EVENT,
+        data: {
+          runId: request.runId,
+          nodeId: request.nodeId,
+          attempt: oldest.attempt,
+          ...(oldest.itemKey === '' ? {} : { itemKey: oldest.itemKey }),
+          nodeKey: `${request.runId}:${request.nodeId}`,
+        },
+      };
+      try {
+        await inngest.send(continuation);
+      } catch (error) {
+        console.error(
+          `[skill-evolve] failed to re-queue the absorb pool for ${request.runId}/${request.nodeId}: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+  return ownResult ?? { status: 'skipped', reason: 'absorb pool drained' };
 }
 
 async function runSkillEvolutionOnce(
@@ -622,7 +730,7 @@ async function runSkillEvolutionOnce(
   request: SkillEvolutionRequest,
   options: SkillEvolutionEngineOptions,
 ): Promise<SkillEvolutionRunResult> {
-  const { runId, nodeId, attempt } = request;
+  const { runId, nodeId, attempt, itemKey } = request;
 
   const insightRows = await deps.db
     .select()
@@ -631,6 +739,7 @@ async function runSkillEvolutionOnce(
       and(
         eq(skillRunInsights.runId, runId),
         eq(skillRunInsights.nodeId, nodeId),
+        eq(skillRunInsights.itemKey, itemKey ?? ''),
         eq(skillRunInsights.attempt, attempt),
       ),
     )

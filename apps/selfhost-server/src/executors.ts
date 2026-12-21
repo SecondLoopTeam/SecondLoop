@@ -1209,6 +1209,9 @@ export async function startSandboxStep(
     actorId: deps.config.actorId,
     runId: context.runId,
     nodeId: step.id,
+    ...(context.itemKey === undefined || context.itemKey === ''
+      ? {}
+      : { itemKey: context.itemKey }),
     attempt,
     budget,
   });
@@ -1464,6 +1467,11 @@ async function maybeIssueBrowserMcp(
     workspaceId: deps.config.workspaceId,
     runId: context.runId,
     nodeId: step.id,
+    // Per-item identity (Issue #52 stage B review P0-4): two items of one node would otherwise
+    // share one browser session, container and page.
+    ...(context.itemKey === undefined || context.itemKey === ''
+      ? {}
+      : { itemKey: context.itemKey }),
     attempt: context.attempt,
     ...(profileKey === undefined ? {} : { profileKey }),
     // Issue #30 (2A): no step-level domain allowlist; public-open, profile whitelist applies.

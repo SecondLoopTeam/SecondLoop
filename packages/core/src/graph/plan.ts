@@ -162,7 +162,14 @@ export interface PlanOptions {
   loopIterationsByNode?: ReadonlyMap<string, number>;
   /** Trial slice applied when an element edge fans a list out (Issue #52 stage B). */
   trialScope?: TrialScope;
-  /** Retry seed: only these item keys execute; the rest are expected from the base run. */
+  /**
+   * Retry seed: only these item keys execute; the rest are expected from the base run.
+   *
+   * Scoped to the nodes named by {@link startNodeIds} (review P1-3). A retry starts at the step
+   * whose items failed; its *downstream* element steps must run every item — the successful ones
+   * are served from the base run's cache — or a downstream step that the failed item blocked has
+   * no artifacts at all and its aggregate fails for lack of input.
+   */
   itemSeedKeys?: readonly string[];
   /** Frozen intermediate lists, keyed by the artifact node they replace. */
   frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
@@ -382,7 +389,17 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         if (resolved === undefined) continue;
         const sourceItems = itemsOfArtifact(resolved.artifact);
         const scoped = applyTrialScope(sourceItems, options.trialScope);
-        const selected = applyItemSeed(scoped.items, options.itemSeedKeys);
+        // The retry seed only narrows the step it was addressed at; see `itemSeedKeys`.
+        const seededHere =
+          options.itemSeedKeys !== undefined &&
+          options.itemSeedKeys.length > 0 &&
+          (options.startNodeIds === undefined ||
+            options.startNodeIds.length === 0 ||
+            options.startNodeIds.includes(nodeId));
+        const selected = applyItemSeed(
+          scoped.items,
+          seededHere ? options.itemSeedKeys : undefined,
+        );
         const truncated = scoped.truncated;
         const lineageId = deriveLineageId(graph, elementEdge.source);
         const variantHash = actualVariantHash(node);

@@ -134,6 +134,13 @@
 			"when": 1796267600000,
 			"tag": "0018_skill_evolve_hot_inherit",
 			"breakpoints": true
+		},
+		{
+			"idx": 19,
+			"version": "7",
+			"when": 1796271200000,
+			"tag": "0019_skill_evolve_item_key",
+			"breakpoints": true
 		}
 	]
 }

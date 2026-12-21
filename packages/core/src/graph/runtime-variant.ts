@@ -45,6 +45,8 @@ export function rehashPlannedStepForVariant(
   params: {
     blackboardContentHash: string;
     revisionInstructions: readonly string[];
+    /** The attempt this task runs as; folded only from attempt 2 (review P0-1). */
+    attempt?: number;
   },
 ): PlannedStep {
   const inputHash = computeInputHash({
@@ -56,6 +58,7 @@ export function rehashPlannedStepForVariant(
     loopIteration: planned.loopIteration,
     ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
     ...(planned.itemKey === undefined ? {} : { itemKey: planned.itemKey }),
+    ...(params.attempt === undefined ? {} : { attempt: params.attempt }),
     actualVariantHash: actualVariantHash(node),
   });
   return { ...planned, node, inputHash };

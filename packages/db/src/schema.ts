@@ -864,6 +864,13 @@ export const skillEvolutionAbsorbPool = pgTable(
   {
     runId: text('run_id').notNull(),
     nodeId: text('node_id').notNull(),
+    /**
+     * Per-item identity (Issue #52 stage B review P0-3); `''` keeps the whole-step key.
+     *
+     * Two items of one node run the same attempt number, so without this column their parked
+     * evolution requests collided on the primary key and the second was dropped.
+     */
+    itemKey: text('item_key').notNull().default(''),
     attempt: integer('attempt').notNull(),
     /** pending | absorbing | absorbed | deduped | skipped */
     status: text('status').notNull().default('pending'),
@@ -875,8 +882,13 @@ export const skillEvolutionAbsorbPool = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    primaryKey({ columns: [table.runId, table.nodeId, table.attempt] }),
-    index('skill_evolution_absorb_pool_pending_idx').on(table.runId, table.nodeId, table.status),
+    primaryKey({ columns: [table.runId, table.nodeId, table.itemKey, table.attempt] }),
+    index('skill_evolution_absorb_pool_pending_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.status,
+    ),
   ],
 );
 

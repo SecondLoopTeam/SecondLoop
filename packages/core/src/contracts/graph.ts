@@ -539,6 +539,12 @@ export interface ArtifactItem {
 
 export interface ApprovalPayload {
   decision: ApprovalDecision;
+  /**
+   * Runtime-only resolution: the checkpoint was abandoned because the run/attempt was aborted
+   * (Issue #52 stage B review P0-5). Never persisted — it exists so an aborted wait can be
+   * told apart from `null` ("no human is attached"), which the interpreter treats as approved.
+   */
+  aborted?: true;
   /** Required when decision === 'branch_select'. */
   selectedBranchNodeId?: string;
   annotations?: string;

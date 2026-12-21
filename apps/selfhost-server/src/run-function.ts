@@ -3,6 +3,7 @@ import {
   approvals,
   artifacts as artifactsTable,
   frozenLists,
+  runItems as runItemsTable,
   runNodeAutoRelease,
   runs,
   sandboxResults,
@@ -15,7 +16,6 @@ import {
   awaitApproval,
   clearRunSecrets,
   scrubRunText,
-  toPayload,
   type ApprovalSubmittedData,
   type RunRequestedData,
   type SandboxResultData,
@@ -211,30 +211,31 @@ export function createRunFunction(deps: Dependencies) {
       // of stacking another "排队→开始" group on every durable slice.
       const alreadyEmitted = replayOnceOnlyKeys(priorEvents);
 
-      /**
-       * Attempt numbers already used for each artifact node in this run.
-       *
-       * A rejection re-runs the producing step, and the `approvals` / `sandbox_results`
-       * primary keys include the attempt. Reusing one collides on insert, so the counter
-       * has to be read back from what was actually written rather than assumed to be 1.
-       */
-      const nextAttemptByNode = await (async () => {
-        const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
-        const resultRows = await deps.db
-          .select()
-          .from(sandboxResults)
-          .where(eq(sandboxResults.runId, runId));
-        const highest = new Map<string, number>();
-        for (const entry of approvalRows) {
-          highest.set(entry.nodeId, Math.max(highest.get(entry.nodeId) ?? 0, entry.attempt));
-        }
-        for (const entry of resultRows) {
-          highest.set(entry.nodeId, Math.max(highest.get(entry.nodeId) ?? 0, entry.attempt));
-        }
-        return [...highest.entries()];
-      })();
-
       const graph = row.graph as GraphIR;
+
+      // Everything a durable replay needs to re-enter the item pipeline without losing the
+      // attempt or the rejection correction (review P0-1). Read inline, never in a step: these
+      // are rows this same run keeps writing.
+      const approvalRows = await deps.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.runId, runId));
+      const resultRows = await deps.db
+        .select()
+        .from(sandboxResults)
+        .where(eq(sandboxResults.runId, runId));
+      const runItemRows = await deps.db
+        .select()
+        .from(runItemsTable)
+        .where(eq(runItemsTable.runId, runId));
+      const replayState = replayAttemptState({
+        graph,
+        approvalRows,
+        sandboxResultRows: resultRows,
+        runItemRows,
+      });
+      const nextAttemptByNode = replayState.nextAttemptByNode;
+      const itemRevisionInstructionsByItem = replayState.itemRevisionInstructionsByItem;
       // The step a partial re-run was seeded at. A revision instruction belongs to the node
       // being re-run, which is the first (and, for a rerun, only) start node.
       const seedStepId = (row.startNodeIds ?? data.startNodeIds ?? [])[0];
@@ -268,7 +269,10 @@ export function createRunFunction(deps: Dependencies) {
         if (path === 'builtin_transform') {
           const outcome = await executeBuiltinTransform(deps, context);
           if (outcome.status === 'succeeded') {
-            await step.run(recordId(context.outputArtifact.id), async () => {
+            // The attempt is part of the step id (review P0-1): a rejection re-runs this node as
+            // attempt 2, and without it the retry replayed attempt 1's memoized step — returning
+            // its old artifact instead of recording the retried one.
+            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
               await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
             });
           }
@@ -281,7 +285,8 @@ export function createRunFunction(deps: Dependencies) {
           // fast step, and the "unchanged input is a 100% cache hit" criterion can never
           // hold no matter how correct the input hash is.
           if (outcome.status === 'succeeded') {
-            await step.run(recordId(context.outputArtifact.id), async () => {
+            // Attempt-scoped for the same reason as `builtin_transform` above (review P0-1).
+            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
               await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
             });
           }
@@ -333,9 +338,13 @@ export function createRunFunction(deps: Dependencies) {
             clearActive,
           );
         };
+        // CEL string literals are escaped with JSON.stringify (review P0-5): a node or item id
+        // containing a quote or a backslash would otherwise break the expression's syntax.
         const sandboxWaitIf =
-          `async.data.runId == "${context.runId}" && async.data.nodeId == "${context.planned.node.id}" && async.data.attempt == ${context.attempt}` +
-          (itemPart === '' ? '' : ` && async.data.itemKey == "${itemKey ?? ''}"`);
+          `async.data.runId == ${JSON.stringify(context.runId)} && async.data.nodeId == ${JSON.stringify(context.planned.node.id)} && async.data.attempt == ${String(context.attempt)}` +
+          (itemPart === ''
+            ? ''
+            : ` && async.data.itemKey == ${JSON.stringify(itemKey ?? '')}`);
         const reported = await awaitSandboxResult({
           stepIdPrefix: `${context.planned.node.id}${itemPart}:${context.attempt}`,
           // The row read *and* the abort probe share one memoized step. When Inngest replays
@@ -471,6 +480,9 @@ export function createRunFunction(deps: Dependencies) {
                   runId: context.runId,
                   nodeId: stepNode.id,
                   attempt: context.attempt,
+                  ...(context.itemKey === undefined || context.itemKey === ''
+                    ? {}
+                    : { itemKey: context.itemKey }),
                 });
               }
               return insights === null ? null : insights.triggerReason;
@@ -522,6 +534,106 @@ export function createRunFunction(deps: Dependencies) {
         );
       };
 
+      /**
+       * Per-item approval pump (Issue #52 stage B review P0-5).
+       *
+       * One wait at a time for the whole run, matched on `runId` only, with a week's timeout so a
+       * cross-day review cannot expire. Every wake-up re-reads `approvals` (the durable source of
+       * truth) and resolves every parked item that has a decision, so the pump never trusts the
+       * event payload to say *which* item was answered. The step id only has to be unique per
+       * wake-up; a replay may consume the recorded waits in a different order and still converge.
+       *
+       * On timeout the parked items are resolved as explicitly aborted rather than `null`:
+       * `null` means "no human is attached" and the interpreter would approve them and start
+       * their downstream with unreviewed bytes.
+       */
+      const pendingItemApprovals = new Map<
+        string,
+        {
+          load: () => Promise<ApprovalPayload | null>;
+          settle: (decision: ApprovalPayload) => void;
+          fail: (error: unknown) => void;
+        }
+      >();
+      let approvalPumpActive = false;
+      let approvalWaitSeq = 0;
+
+      const settleParkedApprovals = async (
+        entries: Array<
+          [
+            string,
+            {
+              load: () => Promise<ApprovalPayload | null>;
+              settle: (decision: ApprovalPayload) => void;
+              fail: (error: unknown) => void;
+            },
+          ]
+        >,
+        mode: 'sync' | 'timeout',
+      ): Promise<void> => {
+        for (const [key, parked] of entries) {
+          if (!pendingItemApprovals.has(key)) continue;
+          if (mode === 'timeout') {
+            pendingItemApprovals.delete(key);
+            parked.settle({
+              decision: 'approve',
+              aborted: true,
+              actorId: 'system',
+              idempotencyKey: `approval-timeout:${key}`,
+            });
+            continue;
+          }
+          let decided: ApprovalPayload | null = null;
+          try {
+            decided = await parked.load();
+          } catch (error) {
+            console.error(
+              `[run] failed to read the approval decision for ${runId}/${key}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+            continue;
+          }
+          if (decided === null) continue;
+          pendingItemApprovals.delete(key);
+          parked.settle(decided);
+        }
+      };
+
+      const runApprovalPump = async (): Promise<void> => {
+        if (approvalPumpActive) return;
+        approvalPumpActive = true;
+        try {
+          while (pendingItemApprovals.size > 0) {
+            approvalWaitSeq += 1;
+            const received = await step.waitForEvent(
+              `item-approval:${String(approvalWaitSeq)}`,
+              {
+                event: APPROVAL_SUBMITTED_EVENT,
+                timeout: '7d',
+                if: `async.data.runId == ${JSON.stringify(runId)}`,
+              },
+            );
+            await settleParkedApprovals(
+              [...pendingItemApprovals.entries()],
+              received === null ? 'timeout' : 'sync',
+            );
+            if (received === null) return;
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          for (const parked of pendingItemApprovals.values()) parked.fail(error);
+          pendingItemApprovals.clear();
+          console.error(
+            `[run] per-item approval pump failed for ${runId}: ${message}`,
+          );
+        } finally {
+          approvalPumpActive = false;
+          // An item that registered while the loop was unwinding still needs a waiter.
+          if (pendingItemApprovals.size > 0) void runApprovalPump();
+        }
+      };
+
       const requestApproval: ApprovalRequester = async (request) => {
         const itemKey = request.itemKey;
 
@@ -541,7 +653,7 @@ export function createRunFunction(deps: Dependencies) {
                   timeout: params.timeout,
                   // Match on all three keys: a run can have several checkpoints, and a
                   // decision for one node or one attempt must never satisfy another's wait.
-                  if: `async.data.runId == "${params.runId}" && async.data.nodeId == "${params.nodeId}" && async.data.attempt == ${params.attempt}`,
+                  if: `async.data.runId == ${JSON.stringify(params.runId)} && async.data.nodeId == ${JSON.stringify(params.nodeId)} && async.data.attempt == ${String(params.attempt)}`,
                 });
                 return received === null ? null : (received.data as ApprovalSubmittedData);
               },
@@ -569,13 +681,15 @@ export function createRunFunction(deps: Dependencies) {
           );
         }
 
-        // Per-item checkpoint (Issue #52 stage B). Items register concurrently and each waits
-        // on ITS OWN approval event (matched on itemKey), but in bounded slices rather than one
-        // multi-day `waitForEvent`: a parallel wave of item waits must never keep the run
-        // `running` because a sibling item was not the one the operator answered. The row is
-        // read before every slice, so a decision that landed before registration is recovered,
-        // and a stopped run drops out within one slice.
-        const sliceSec = 20;
+        // Per-item checkpoint (Issue #52 stage B). Items register here concurrently and are
+        // woken by ONE run-level wait (review P0-5).
+        //
+        // The previous shape gave every parked item its own 20s `waitForEvent` slice plus a
+        // 20s abort probe: ten parked items burned ~60 Inngest steps a minute, so roughly
+        // sixteen minutes of review hit the 1000-step ceiling and killed the run, and a single
+        // item could not survive a night. The pump below waits on any approval of this run with a
+        // long timeout and then re-reads `approvals` for every parked item, so the number of
+        // steps is bounded by the number of decisions — not by however long the operator takes.
         const key = `${request.nodeId}#${itemKey}:${request.attempt}`;
         const load = async (): Promise<ApprovalPayload | null> => {
           const decided = await loadApprovalDecision(
@@ -590,30 +704,14 @@ export function createRunFunction(deps: Dependencies) {
           const manual = await loadItemManualArtifact(runId, request.nodeId, itemKey);
           return manual === undefined ? decided : { ...decided, artifact: manual };
         };
-        for (let slice = 0; ; slice += 1) {
-          const replayed = await load();
-          if (replayed !== null) return replayed;
-          const received = await step.waitForEvent(`item-approval:wait:${key}:${slice}`, {
-            event: APPROVAL_SUBMITTED_EVENT,
-            timeout: `${sliceSec}s`,
-            if: `async.data.runId == "${runId}" && async.data.nodeId == "${request.nodeId}" && async.data.itemKey == "${itemKey}" && async.data.attempt == ${request.attempt}`,
-          });
-          if (received !== null) {
-            const confirmed = await load();
-            if (confirmed !== null) return confirmed;
-            return toPayload(received.data as ApprovalSubmittedData);
-          }
-          // A stopped run must not keep polling for a decision nobody will send.
-          const aborted = await step.run(`item-approval:abort:${key}:${slice}`, async () => {
-            const found = await deps.db
-              .select({ status: runs.status })
-              .from(runs)
-              .where(eq(runs.id, runId))
-              .limit(1);
-            return found[0]?.status === 'aborted';
-          });
-          if (aborted) return null;
-        }
+        // A decision that landed before this item registered is recovered from its row.
+        const replayed = await load();
+        if (replayed !== null) return replayed;
+        const decision = await new Promise<ApprovalPayload>((resolve, reject) => {
+          pendingItemApprovals.set(key, { load, settle: resolve, fail: reject });
+          void runApprovalPump();
+        });
+        return decision;
       };
 
 
@@ -647,6 +745,9 @@ export function createRunFunction(deps: Dependencies) {
         startSeq: highestSeq,
         alreadyEmitted,
         nextAttemptByNode: new Map(nextAttemptByNode),
+        ...(itemRevisionInstructionsByItem.length === 0
+          ? {}
+          : { itemRevisionInstructionsByItem: new Map(itemRevisionInstructionsByItem) }),
         configDefaultsBySkill: await deps.skillConfigDefaults(),
         ...(row.trialScope === null || row.trialScope === undefined
           ? {}
@@ -699,6 +800,103 @@ export function createRunFunction(deps: Dependencies) {
   );
 }
 
+/** The row fields replay-attempt recovery reads; both `run_items` and `sandbox_results` fit. */
+export interface ReplayItemRowLike {
+  nodeId: string;
+  itemKey?: string | null;
+  attempt: number;
+  state?: string;
+}
+
+export interface ReplayApprovalRowLike extends ReplayItemRowLike {
+  decision: string;
+  revisionInstruction?: string | null;
+}
+
+export interface ReplayAttemptState {
+  /** Artifact-node key (`<artifactId>` or `<artifactId>#<itemKey>`) → highest attempt written. */
+  nextAttemptByNode: Array<[string, number]>;
+  /** Artifact-node key → rejection corrections for that item, in decision order. */
+  itemRevisionInstructionsByItem: Array<[string, string[]]>;
+}
+
+/**
+ * The artifact-node and step-node keys of one row.
+ *
+ * `approvals` stores the artifact node in `node_id`, while `sandbox_results` and `run_items`
+ * store the step node, and the interpreter asks by artifact id. Publishing both spellings is
+ * what makes a lookup hit whichever table a replay read the row from; the opposite direction is
+ * resolved too (an artifact id maps back to its producing step).
+ */
+function replayAttemptKeys(graph: GraphIR, nodeId: string, itemKey?: string | null): string[] {
+  const withItem = (artifactId: string): string =>
+    itemKey === undefined || itemKey === null || itemKey === ''
+      ? artifactId
+      : `${artifactId}#${itemKey}`;
+  const keys = new Set<string>([withItem(nodeId)]);
+  const artifactId = graph.edges.find(
+    (edge) =>
+      edge.source === nodeId && edge.direction === 'step_to_artifact' && edge.kind === 'data',
+  )?.target;
+  if (artifactId !== undefined) keys.add(withItem(artifactId));
+  const stepId = graph.edges.find(
+    (edge) =>
+      edge.target === nodeId && edge.direction === 'step_to_artifact' && edge.kind === 'data',
+  )?.source;
+  if (stepId !== undefined) keys.add(withItem(stepId));
+  return [...keys];
+}
+
+/**
+ * The attempt counters and rejection corrections a durable replay re-enters with (review P0-1).
+ *
+ * Two identities have to be reconciled here:
+ * - The dimension: an element step runs one task per item, all at attempt 1, so the counter and
+ *   the corrections are keyed per item and never per node.
+ * - The id space: `approvals.node_id` is the *artifact* while `sandbox_results.node_id` and
+ *   `run_items.node_id` are the *step*. The interpreter asks by artifact id, so both spellings
+ *   are published and either lookup hits.
+ *
+ * Only settled `run_items` rows contribute. A `running` row names the attempt a replay is
+ * resuming; feeding it back would make the scheduler ask for attempt N+1 and dispatch a second
+ * container for work already in flight.
+ */
+export function replayAttemptState(params: {
+  graph: GraphIR;
+  approvalRows: readonly ReplayApprovalRowLike[];
+  sandboxResultRows: readonly ReplayItemRowLike[];
+  runItemRows: readonly ReplayItemRowLike[];
+}): ReplayAttemptState {
+  const highest = new Map<string, number>();
+  const bump = (nodeId: string, itemKey: string | null | undefined, attempt: number): void => {
+    for (const key of replayAttemptKeys(params.graph, nodeId, itemKey)) {
+      highest.set(key, Math.max(highest.get(key) ?? 0, attempt));
+    }
+  };
+  for (const entry of params.approvalRows) bump(entry.nodeId, entry.itemKey, entry.attempt);
+  for (const entry of params.sandboxResultRows) bump(entry.nodeId, entry.itemKey, entry.attempt);
+  const settled = new Set(['succeeded', 'approved', 'rejected', 'failed', 'aborted', 'excluded']);
+  for (const entry of params.runItemRows) {
+    if (entry.state !== undefined && !settled.has(entry.state)) continue;
+    bump(entry.nodeId, entry.itemKey, entry.attempt);
+  }
+
+  const byItem = new Map<string, string[]>();
+  for (const entry of [...params.approvalRows].sort((left, right) => left.attempt - right.attempt)) {
+    if (entry.decision !== 'reject') continue;
+    const instruction = entry.revisionInstruction;
+    if (instruction === null || instruction === undefined || instruction === '') continue;
+    for (const key of replayAttemptKeys(params.graph, entry.nodeId, entry.itemKey)) {
+      byItem.set(key, [...(byItem.get(key) ?? []), instruction]);
+    }
+  }
+
+  return {
+    nextAttemptByNode: [...highest.entries()],
+    itemRevisionInstructionsByItem: [...byItem.entries()],
+  };
+}
+
 /**
  * Ask the evolution engine to inspect one finished attempt (Issue #42 WP4).
  *
@@ -708,11 +906,11 @@ export function createRunFunction(deps: Dependencies) {
  */
 export async function requestSkillEvolutionForAttempt(
   inngest: Dependencies['inngest'],
-  params: { runId: string; nodeId: string; attempt: number },
+  params: { runId: string; nodeId: string; attempt: number; itemKey?: string },
 ): Promise<boolean> {
   try {
     await inngest.send({
-      id: skillEvolveEventId(params.runId, params.nodeId, params.attempt),
+      id: skillEvolveEventId(params.runId, params.nodeId, params.attempt, params.itemKey),
       name: SKILL_EVOLVE_REQUESTED_EVENT,
       // `nodeKey` is the Inngest concurrency key: evolution is serialized per `(run, node)`, so
       // two items of one node cannot write at the same time while other nodes still can
@@ -721,6 +919,9 @@ export async function requestSkillEvolutionForAttempt(
         runId: params.runId,
         nodeId: params.nodeId,
         attempt: params.attempt,
+        ...(params.itemKey === undefined || params.itemKey === ''
+          ? {}
+          : { itemKey: params.itemKey }),
         nodeKey: skillEvolveNodeKey(params.runId, params.nodeId),
       },
     });
@@ -839,7 +1040,9 @@ export async function nodeWasAborted(
 export function replayOnceOnlyKeys(events: readonly CanvasStreamEvent[]): Set<string> {
   const keys = new Set<string>();
   for (const event of events) {
-    const key = onceOnlyEventKey(event.nodeId, event.attempt, event.kind);
+    // The item key is the fourth identity component (review P2-1): without it a per-item replay
+    // looked like a duplicate of a sibling item's `node_queued`/`node_started` pair.
+    const key = onceOnlyEventKey(event.nodeId, event.attempt, event.kind, event.itemKey);
     if (key !== undefined) keys.add(key);
   }
   return keys;
