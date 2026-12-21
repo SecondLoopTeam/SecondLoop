@@ -84,7 +84,7 @@ export function createBuildRoutes(deps: Dependencies): Hono {
     // Kick the run in the background and return at once. Deliberately NOT tied to
     // `c.req.raw.signal`: a refresh aborts that signal, and killing the job would defeat the
     // whole point of a request-independent background task.
-    void runBuildJob(deps, job.creationId).catch((error: unknown) => {
+    void runBuildJob(deps, job.creationId, { enableRename: true }).catch((error: unknown) => {
       console.error('[build] runner crashed', {
         creationId: job.creationId,
         error: error instanceof Error ? error.message : String(error),
@@ -256,11 +256,15 @@ export function createBuildRoutes(deps: Dependencies): Hono {
     const job = await loadJob(c.req.param('creationId'));
     if (job === null) return c.json({ error: 'not found' }, 404);
 
-    const body = (await c.req.json().catch(() => ({}))) as { instruction?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { instruction?: unknown; name?: unknown };
     const newInstruction =
       typeof body.instruction === 'string' && body.instruction.trim() !== ''
         ? body.instruction.trim()
         : undefined;
+    const requestedName = typeof body.name === 'string' ? body.name.trim() : '';
+    // Only a genuinely changed requirement re-names (Issue #41); an unchanged/absent one keeps
+    // the existing name and never spends a naming call.
+    const instructionChanged = retryInstructionChanged(newInstruction, job.instruction);
     // Atomic claim (P1-2): retry resets to round 0 with a cleared draft/round log so a stale
     // graph cannot bias the model; a concurrent retry cannot start a second runner.
     const claimed = await deps.buildJobs.claimForRetry(job.creationId, newInstruction, Date.now());
@@ -272,7 +276,22 @@ export function createBuildRoutes(deps: Dependencies): Hono {
       }
       return c.json({ error: '当前任务状态不可重试' }, 400);
     }
-    void runBuildJob(deps, claimed.creationId).catch(() => undefined);
+    // A changed requirement makes the operator's old explicit name stale; use the client's
+    // derived placeholder when it sent one, otherwise drop it so the new instruction drives
+    // both the placeholder and the AI rename.
+    if (instructionChanged) {
+      if (requestedName !== '') {
+        deps.buildJobs.setDisplayName(
+          job.creationId,
+          scrubRunText(job.creationId, requestedName),
+        );
+      } else {
+        deps.buildJobs.clearDisplayName(job.creationId);
+      }
+    }
+    void runBuildJob(deps, claimed.creationId, instructionChanged ? { enableRename: true } : {}).catch(
+      () => undefined,
+    );
     return c.json({ creationId: claimed.creationId, graphId: claimed.graphId }, 202);
   });
 
@@ -299,4 +318,15 @@ export function createBuildRoutes(deps: Dependencies): Hono {
 /** A dependency-free UUID; `crypto.randomUUID` is global on Node 22+. */
 function randomGraphId(): string {
   return globalThis.crypto.randomUUID();
+}
+
+/**
+ * Whether a retry request asks for a re-name: only when it carries an instruction that differs
+ * from the job's current one. Extracted so the create/continue/retry rule is testable on its own.
+ */
+export function retryInstructionChanged(
+  requested: string | undefined,
+  original: string,
+): boolean {
+  return requested !== undefined && requested !== original;
 }

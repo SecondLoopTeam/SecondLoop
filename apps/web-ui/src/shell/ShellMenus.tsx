@@ -119,6 +119,7 @@ export function WorkflowMenu(props: WorkflowMenuProps) {
                       className={active ? 'text-accent' : 'text-text-secondary'}
                     />
                     <span
+                      title={workflow.name}
                       className={`truncate font-label-md text-label-md ${
                         active ? 'text-accent' : 'text-text-primary'
                       }`}

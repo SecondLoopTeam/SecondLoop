@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -148,16 +148,19 @@ interface Harness {
   bus: SelfhostBuildEventBus;
   created: Array<{ graphId: string; name: string }>;
   saved: Array<{ graphId: string; graph: GraphIR; blackboard: BlackboardSnapshot }>;
+  renames: Array<{ graphId: string; expected: string; next: string }>;
 }
 
 function makeHarness(
   db: PgDatabase<any>,
   gateway: { invokeFastNode: (params: any) => Promise<any> },
+  extra: { credentialResolver?: unknown } = {},
 ): Harness {
   const store = createSelfhostBuildJobStore({ db: db as never });
   const bus = createSelfhostBuildEventBus({ db: db as never });
   const created: Array<{ graphId: string; name: string }> = [];
   const saved: Array<{ graphId: string; graph: GraphIR; blackboard: BlackboardSnapshot }> = [];
+  const renames: Array<{ graphId: string; expected: string; next: string }> = [];
   const deps = {
     config: {
       workspaceId: 'ws-1',
@@ -173,12 +176,24 @@ function makeHarness(
           ? { actorId: 'operator', workspaceId: 'ws-1', role: 'operator' }
           : null,
     },
+    ...(extra.credentialResolver === undefined
+      ? {}
+      : { credentialResolver: extra.credentialResolver }),
     buildJobs: store,
     buildEvents: bus,
     llmGateway: gateway,
     workflows: {
       create: async (params: { graphId: string; name: string }) => {
         created.push({ graphId: params.graphId, name: params.name });
+      },
+      renameIfCurrent: async (
+        _workspaceId: string,
+        graphId: string,
+        expected: string,
+        next: string,
+      ) => {
+        renames.push({ graphId, expected, next });
+        return true;
       },
     },
     workbench: {
@@ -187,7 +202,7 @@ function makeHarness(
       },
     },
   } as unknown as Dependencies;
-  return { deps, store, bus, created, saved };
+  return { deps, store, bus, created, saved, renames };
 }
 
 async function waitFor(
@@ -794,5 +809,155 @@ describe('build job store in-process state (R1 P2)', () => {
       expect(harness.store.getDisplayName(job.creationId)).toBeUndefined();
       harness.bus.closeAll();
     });
+  });
+});
+
+describe('build jobs — async naming (Issue #41)', () => {
+  function namingCred(baseUrl: string) {
+    return {
+      resolve: async () => ({
+        protocol: 'openai',
+        baseUrl,
+        apiKey: 'sk-test',
+        model: 'gpt-4o',
+        advancedParams: {},
+        supportsVision: 'unknown',
+      }),
+    };
+  }
+
+  function stubNamingFetch(content: string, delayMs = 0): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+  }
+
+  async function waitForRename(
+    harness: Harness,
+    predicate: (rename: { expected: string; next: string }) => boolean,
+    timeoutMs = 3000,
+  ): Promise<void> {
+    const start = Date.now();
+    for (;;) {
+      if (harness.renames.some(predicate)) return;
+      if (Date.now() - start > timeoutMs) throw new Error('timed out waiting for rename');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it('writes the AI name directly when naming resolves before the draft settles (timing A)', async () => {
+    stubNamingFetch('「AI 工作流名」');
+    try {
+      await withDb(async (db) => {
+        const harness = makeHarness(
+          db,
+          { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
+          { credentialResolver: namingCred('https://relay-timing-a.example/v1') },
+        );
+        const app = createBuildRoutes(harness.deps);
+        const res = await app.request(
+          createRequest('/build-jobs', 'POST', { instruction: '写一条冷萃咖啡笔记' }),
+        );
+        const body = (await res.json()) as { creationId: string };
+        await waitFor(harness.store, body.creationId, (row) => row.status === 'completed');
+
+        expect(harness.created.at(-1)?.name).toBe('AI 工作流名');
+        // Timing A needs no follow-up write.
+        expect(harness.renames).toHaveLength(0);
+        harness.bus.closeAll();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('writes the placeholder now and renames it after a late naming result (timing B)', async () => {
+    stubNamingFetch('迟到 AI 名', 300);
+    try {
+      await withDb(async (db) => {
+        const harness = makeHarness(
+          db,
+          { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
+          { credentialResolver: namingCred('https://relay-timing-b.example/v1') },
+        );
+        const app = createBuildRoutes(harness.deps);
+        const res = await app.request(
+          createRequest('/build-jobs', 'POST', { instruction: '写一条冷萃咖啡笔记' }),
+        );
+        const body = (await res.json()) as { creationId: string };
+        await waitFor(harness.store, body.creationId, (row) => row.status === 'completed');
+
+        const placeholder = '写一条冷萃咖啡笔记';
+        expect(harness.created.at(-1)?.name).toBe(placeholder);
+        await waitForRename(harness, (rename) => rename.next === '迟到 AI 名');
+        const rename = harness.renames.at(-1);
+        // The CAS expected the exact placeholder that was written, so it can only replace an
+        // untouched row.
+        expect(rename?.expected).toBe(placeholder);
+        harness.bus.closeAll();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('re-checks stop after the naming probe so a stop in the probe window leaves no orphan', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const fail = () =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            if (init?.signal?.aborted === true) fail();
+            else init?.signal?.addEventListener('abort', fail, { once: true });
+          }),
+      ),
+    );
+    let spy: ReturnType<typeof vi.spyOn> | null = null;
+    try {
+      await withDb(async (db) => {
+        const harness = makeHarness(
+          db,
+          { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
+          { credentialResolver: namingCred('https://relay-stop-probe.example/v1') },
+        );
+        const job = await harness.store.create({
+          workspaceId: 'ws-1',
+          graphId: 'g-stop-probe',
+          instruction: '写一条冷萃咖啡笔记',
+          attachments: [],
+        });
+        const originalGetDisplayName = harness.store.getDisplayName.bind(harness.store);
+        let stopped = false;
+        spy = vi.spyOn(harness.store, 'getDisplayName').mockImplementation((id: string) => {
+          const name = originalGetDisplayName(id);
+          if (!stopped) {
+            stopped = true;
+            // The microtask lands while the 0ms naming probe is awaiting the macrotask.
+            queueMicrotask(() => {
+              void harness.store.requestAbort(job.creationId);
+            });
+          }
+          return name;
+        });
+
+        await runBuildJob(harness.deps, job.creationId, { enableRename: true });
+
+        expect(harness.created).toHaveLength(0);
+        expect(harness.saved).toHaveLength(0);
+        harness.bus.closeAll();
+      });
+    } finally {
+      spy?.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

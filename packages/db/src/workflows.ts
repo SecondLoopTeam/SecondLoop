@@ -83,6 +83,36 @@ export function createWorkflowStore(db: WorkflowDb) {
         .where(and(eq(workflows.workspaceId, workspaceId), eq(workflows.graphId, graphId)));
     },
 
+    /**
+     * Rename only if the row still carries `expectedName` (compare-and-swap).
+     *
+     * A late async naming result must not clobber a name the operator changed by hand while the
+     * build was settling. Like {@link rename} this never touches `updated_at` — renaming is not
+     * editing and must not move the "last edited" fallback.
+     *
+     * @returns true when the row was updated, false when the expected name no longer matched
+     * (including a missing row) — a lost race is reported, never thrown.
+     */
+    async renameIfCurrent(
+      workspaceId: string,
+      graphId: string,
+      expectedName: string,
+      nextName: string,
+    ): Promise<boolean> {
+      const updated = await db
+        .update(workflows)
+        .set({ name: nextName })
+        .where(
+          and(
+            eq(workflows.workspaceId, workspaceId),
+            eq(workflows.graphId, graphId),
+            eq(workflows.name, expectedName),
+          ),
+        )
+        .returning({ graphId: workflows.graphId });
+      return updated.length > 0;
+    },
+
     async touch(workspaceId: string, graphId: string): Promise<void> {
       await db
         .update(workflows)

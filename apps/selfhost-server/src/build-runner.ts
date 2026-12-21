@@ -16,6 +16,7 @@ import { BUILD_JOB_TTL_MS } from '@secondloop/db';
 import { listSkills } from './skills.js';
 import { mergeBlackboard, readBrowserProfiles, loadEnvironmentAndAccountSummaries } from './workbench-routes.js';
 import { runBuildAgent } from './agent.js';
+import { runNamingTask } from './workflow-naming/naming-task.js';
 import type { Dependencies } from './deps.js';
 
 /**
@@ -41,6 +42,11 @@ export interface RunBuildJobOptions {
   isContinuation?: boolean;
   /** A scrubbed summary of the last valid draft, injected into the continue prompt (P2-3). */
   previousDraftSummary?: string;
+  /**
+   * Name the workflow with a concurrent model call (Issue #41). True for a fresh create and for
+   * a retry that changed the instruction; a `continue` or an unchanged retry keeps the old name.
+   */
+  enableRename?: boolean;
 }
 
 /** A brand-new graph for a freshly created build job. */
@@ -164,6 +170,13 @@ export async function runBuildJob(
 
   const controller = new AbortController();
   deps.buildJobs.registerAbortController(creationId, controller);
+
+  // Issue #41: start naming concurrently with drafting and never await it here. It only ever
+  // resolves to a title or `null`, so the draft path cannot be delayed or broken by it.
+  const namingPromise =
+    opts.enableRename === true
+      ? runNamingTask(deps, job.instruction, job.attachments ?? [], controller.signal)
+      : null;
 
   const aborted = (): boolean =>
     controller.signal.aborted || deps.buildJobs.wasAbortRequested(creationId);
@@ -389,11 +402,37 @@ export async function runBuildJob(
         throw error;
       }
 
-      // Re-check right before the write: the two statements below must not straddle a stop.
-      if (await externalStop()) return;
       const explicitName = deps.buildJobs.getDisplayName(creationId) ?? deriveName(job.instruction);
-      const name = scrubRunText(creationId, explicitName).trim() || '未命名工作流';
-      await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId: job.graphId, name });
+      const placeholder = scrubRunText(creationId, explicitName).trim() || '未命名工作流';
+
+      // Timing A: naming resolved while drafting finished — write its (scrubbed) name directly.
+      // Timing B: still in flight — write the placeholder and rename after the fact through a
+      // compare-and-swap, so a name the operator changed by hand in the meantime wins.
+      let finalName = placeholder;
+      let pendingNaming: Promise<string | null> | null = null;
+      if (namingPromise !== null) {
+        // Non-blocking probe of whether naming has already resolved. The "not yet" sentinel
+        // must yield a macrotask, not a microtask: a `Promise.resolve()` sentinel would always
+        // beat an already-settled promise's `.then` (one extra microtask tick), turning every
+        // timing-A case into timing B and leaving it permanently dead.
+        const raced = await Promise.race([
+          namingPromise.then((n) => ({ done: true as const, n })),
+          new Promise<{ done: false }>((resolve) => {
+            setTimeout(() => resolve({ done: false }), 0);
+          }),
+        ]);
+        if (raced.done) {
+          const ai = raced.n === null ? '' : scrubRunText(creationId, raced.n).trim();
+          if (ai !== '') finalName = ai;
+        } else {
+          pendingNaming = namingPromise;
+        }
+      }
+
+      // Re-check right before the write: no await may sit between this check and the create,
+      // so a stop that landed during the naming probe can never leave an orphan workflow.
+      if (await externalStop()) return;
+      await deps.workflows.create({ workspaceId: deps.config.workspaceId, graphId: job.graphId, name: finalName });
       await deps.workbench.save({
         workspaceId: deps.config.workspaceId,
         graphId: job.graphId,
@@ -401,6 +440,25 @@ export async function runBuildJob(
         blackboard,
         positions: {},
       });
+
+      if (pendingNaming !== null) {
+        // `finalName` is the placeholder actually written, so the CAS only overwrites a name the
+        // operator has not already changed by hand.
+        const expectedPlaceholder = finalName;
+        void pendingNaming
+          .then(async (lateName) => {
+            if (lateName === null) return;
+            const ai = scrubRunText(creationId, lateName).trim();
+            if (ai === '') return;
+            await deps.workflows.renameIfCurrent(
+              deps.config.workspaceId,
+              job.graphId,
+              expectedPlaceholder,
+              ai,
+            );
+          })
+          .catch(() => undefined);
+      }
 
       const steps = stepCount(graph);
       const edges = graph.edges.length;

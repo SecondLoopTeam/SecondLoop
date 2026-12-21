@@ -281,6 +281,25 @@ function mockTurn(parsed, round, raw) {
   return { toolCall, content: toolCall === null ? '封面与清单都已写好。' : '' };
 }
 
+/**
+ * Pick the workflow title a naming request (Issue #41) should answer with.
+ *
+ * The naming call carries a stable system marker (`工作流命名助手`). Markers in the requirement
+ * pick a fixed title; otherwise the title follows the language of the user requirement (Han vs
+ * Latin) so an English ask gets an English name. Kept short (<=14 Han / <=28 ASCII) so the
+ * production `cleanNamingOutput` truncation is a no-op here and the flows assert the final text.
+ */
+function pickNamingTitle(parsed, raw) {
+  if (raw.includes('UXNAME_14B')) return '小红书图文笔记封面制作流程图';
+  if (raw.includes('UXNAME_UNIQUE')) return '季度运营数据总览';
+  if (raw.includes('UXNAME_ALT')) return '每周销售数据汇总分析';
+  const userMessage = (parsed.messages ?? []).find((message) => message?.role === 'user');
+  const text = typeof userMessage?.content === 'string' ? userMessage.content : '';
+  const han = (text.match(/\p{Script=Han}/gu) ?? []).length;
+  const latin = (text.match(/\p{Script=Latin}/gu) ?? []).length;
+  return han > latin ? '抖音账号视频点赞数据汇总整理' : 'Daily Douyin Likes Report';
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', `http://127.0.0.1:${PORT}`);
   const raw = request.method === 'POST' ? await readBody(request) : '';
@@ -293,8 +312,15 @@ const server = createServer(async (request, response) => {
     // The app streams chat completions. Answering a `stream: true` request with a plain JSON
     // body reads as "model returned an empty response (0 completion tokens)", so the stub has
     // to speak SSE whenever the caller asks for it.
-    // UXSLOW holds the answer back so the run can be watched while a step is in flight.
-    if (raw.includes('UXSLOW')) {
+    // Issue #41 naming requests carry the `工作流命名助手` system marker. Naming answers fast
+    // unless a flow asks for UXNAME_SLOW (delay ~7s) to exercise timing B; a build request with
+    // UXBUILD_SLOW holds ~20s so the background badge stays on screen. UXSLOW keeps its 9s.
+    const isNamingRequest = raw.includes('工作流命名助手');
+    if (isNamingRequest && raw.includes('UXNAME_SLOW')) {
+      await new Promise((resolve) => setTimeout(resolve, 7000));
+    } else if (!isNamingRequest && raw.includes('UXBUILD_SLOW')) {
+      await new Promise((resolve) => setTimeout(resolve, 20000));
+    } else if (raw.includes('UXSLOW')) {
       await new Promise((resolve) => setTimeout(resolve, 9000));
     }
 
@@ -362,6 +388,46 @@ const server = createServer(async (request, response) => {
           },
         ],
         usage: { prompt_tokens: 10, completion_tokens: 60, total_tokens: 70 },
+      });
+      return;
+    }
+
+    if (isNamingRequest) {
+      // A naming 500 probe: the production path must swallow it and keep the heuristic name.
+      if (raw.includes('UXNAME_FAIL')) {
+        send(response, 500, { error: 'stub naming failure' });
+        return;
+      }
+      const title = pickNamingTitle(parsed, raw);
+      if (wantsStream) {
+        response.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        const chunk = (delta, finish) =>
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-ux-mock',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'ux-mock',
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`;
+        response.write(chunk({ role: 'assistant', content: title }, null));
+        response.write(chunk({}, 'stop'));
+        response.write('data: [DONE]\n\n');
+        response.end();
+        return;
+      }
+      send(response, 200, {
+        id: 'chatcmpl-ux-mock',
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: 'ux-mock',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: title }, finish_reason: 'stop' },
+        ],
+        usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
       });
       return;
     }

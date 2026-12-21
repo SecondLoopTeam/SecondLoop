@@ -126,10 +126,10 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenWorkflowMenu}
-          className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[64px] md:max-w-[168px] md:flex-initial md:shrink"
+          className="flex h-11 min-w-0 flex-1 items-center gap-1 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:min-w-[64px] md:max-w-[232px] md:flex-initial md:shrink"
         >
           <Icon name="account_tree" size={14} className="text-text-secondary" />
-          <span className="min-w-0 max-w-[168px] truncate" title={props.workflowName}>
+          <span className="min-w-0 max-w-[232px] truncate" title={props.workflowName}>
             {props.workflowName}
           </span>
           <Icon name="expand_more" size={14} className="text-text-secondary" />
@@ -138,7 +138,7 @@ export function TopBar(props: TopBarProps) {
         <button
           type="button"
           onClick={props.onOpenRunMenu}
-          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[168px] md:min-w-[72px] md:shrink"
+          className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[168px] md:min-w-[72px] md:shrink-0"
         >
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_TONE_DOT[props.runTone]}`} />
           <span className="min-w-0 truncate whitespace-nowrap font-mono-md text-xs" title={props.runLabel}>
@@ -195,11 +195,11 @@ export function TopBar(props: TopBarProps) {
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />
-          <span className="hidden lg:inline">撤销</span>
+          <span className="hidden min-[1440px]:inline">撤销</span>
         </BarButton>
         <BarButton onClick={props.onRedo} disabled={!props.canRedo} title="重做">
           <Icon name="redo" size={14} className="text-text-secondary" />
-          <span className="hidden lg:inline">重做</span>
+          <span className="hidden min-[1440px]:inline">重做</span>
         </BarButton>
         <BarButton onClick={props.onOpenDeliverables} title="交付物清单与一键下载">
           {/* The design gives this button `inventory_2`; `download` was a stand-in before that

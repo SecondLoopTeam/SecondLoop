@@ -86,3 +86,66 @@ describe('R1 UX fixes', () => {
     expect(topBar).toContain('md:shrink');
   });
 });
+
+describe('Issue #41 workflow naming (D1/D2)', () => {
+  it('widens the workflow switcher and its name span to fit 14 Chinese characters', () => {
+    const workflowSwitcher = topBar.slice(
+      topBar.indexOf('onClick={props.onOpenWorkflowMenu}'),
+      topBar.indexOf('{props.buildSlot'),
+    );
+    expect(workflowSwitcher).toContain('md:max-w-[232px]');
+    expect(workflowSwitcher).toContain('max-w-[232px] truncate');
+    expect(workflowSwitcher).not.toContain('168px');
+    expect(workflowSwitcher).toContain('title={props.workflowName}');
+  });
+
+  it('passes the refreshed workflow name into the completion toast by summary graphId', () => {
+    expect(app).toMatch(
+      /<BuildCompletionToast[\s\S]*?workflowName=\{\s*workflows\.find\([\s\S]*?workflow\.graphId === completionToast\.graphId[\s\S]*?\)\?\.name\s*\}[\s\S]*?\/>/u,
+    );
+  });
+
+  it('captures the settled graph and placeholder name before clearing the build job', () => {
+    expect(app).toMatch(/const settledGraphId = summary\?\.graphId \?\? buildJob\.graphId;/u);
+    expect(app).toMatch(/const placeholderName = buildJob\?\.name \?\? '';/u);
+    const effect = app.slice(app.indexOf('const placeholderName = buildJob?.name'));
+    expect(effect.indexOf('setBuildJob(null)')).toBeGreaterThan(-1);
+    expect(effect).toMatch(/await refreshWorkflows\(\)/u);
+    expect(effect).toMatch(/currentName === placeholderName[\s\S]*?startNameBackfill\(settledGraphId, placeholderName\)/u);
+  });
+
+  it('polls listWorkflows on a bounded 1.5s interval for up to 12s', () => {
+    expect(app).toContain('const NAME_BACKFILL_INTERVAL_MS = 1500;');
+    expect(app).toContain('const NAME_BACKFILL_MAX_MS = 12_000;');
+    expect(app).toMatch(/setInterval\(\(\) => void tick\(\), NAME_BACKFILL_INTERVAL_MS\)/u);
+    expect(app).toMatch(/setTimeout\(\(\) => stopNameBackfill\(\), NAME_BACKFILL_MAX_MS\)/u);
+    expect(app).toMatch(/const startNameBackfill = useCallback\([\s\S]*?await listWorkflows\(\)[\s\S]*?find\(\(workflow\) => workflow\.graphId === settledGraphId\)/u);
+    expect(app).toMatch(/if \(newName === placeholderName\) return;[\s\S]*?stopNameBackfill\(\);/u);
+  });
+
+  it('only patches the placeholder name and stops on a manual rename or unmount', () => {
+    expect(app).toMatch(
+      /setWorkflows\(\(prev\) =>\s*prev\.map\(\(workflow\) =>\s*workflow\.graphId === settledGraphId && workflow\.name === placeholderName\s*\?\s*\{ \.\.\.workflow, name: newName \}\s*:\s*workflow,?\s*\),?\s*\)/u,
+    );
+    expect(app).toMatch(
+      /const handleRenameWorkflow = useCallback\([\s\S]*?await renameWorkflow\(graphId, name\)[\s\S]*?manuallyRenamedGraphIdsRef\.current\.add\(graphId\)[\s\S]*?stopNameBackfill\(\)/u,
+    );
+    expect(app).toMatch(/useEffect\(\(\) => \(\) => stopNameBackfill\(\), \[stopNameBackfill\]\)/u);
+  });
+
+  it('keeps the heuristic placeholder naming paths unchanged', () => {
+    expect(app).toMatch(/const handleCreateFromPrompt = useCallback\([\s\S]*?const name = deriveWorkflowName\(instruction\);/u);
+  });
+
+  it('regenerate sends the derived placeholder name and updates the job name', () => {
+    expect(app).toMatch(
+      /handleRegenerateBuild = useCallback[\s\S]*?const trimmed = instruction\.trim\(\);[\s\S]*?const name = deriveWorkflowName\(trimmed\);[\s\S]*?await retryBuildJob\(id, trimmed, name\);[\s\S]*?instruction: trimmed, name/u,
+    );
+  });
+
+  it('stops the name backfill when the polled workflow is deleted', () => {
+    expect(app).toMatch(
+      /const handleDeleteWorkflow = useCallback\([\s\S]*?await deleteWorkflow\(graphId\)[\s\S]*?nameBackfillRef\.current\?\.graphId === graphId[\s\S]*?stopNameBackfill\(\)/u,
+    );
+  });
+});

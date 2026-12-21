@@ -21,7 +21,7 @@
     { "name": "stop-button", "action": "assert", "expect": { "text": "停止生成" } },
     { "name": "probe-overlap-light-1280", "action": "assert", "probe": ["overlap"] },
     { "name": "await-completion", "action": "wait", "ms": 4000 },
-    { "name": "completion-toast", "action": "assert", "expect": { "text": "工作流已生成并就绪" } },
+    { "name": "completion-toast", "action": "assert", "expect": { "text": "已生成并就绪" } },
     { "name": "first-pass", "action": "assert", "expect": { "text": "首次校验通过" }, "screenshot": "viewport" },
     { "name": "probe-overlap-light-1280-complete", "action": "assert", "probe": ["overlap"] },
     { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },

@@ -34,22 +34,37 @@ export function resumeBadgeLabel(jobs: readonly ActiveBuildJobSummary[]): string
   return `后台建流 · ${String(inProgress)} 个任务进行中`;
 }
 
+/** Compact form shown below 1440px so a 14-char name + this badge never squeeze the
+ *  workflow switcher. Keeps the 后台建流 prefix; the full sentence stays in the button title. */
+export function resumeBadgeCompactLabel(jobs: readonly ActiveBuildJobSummary[]): string | null {
+  if (jobs.length === 0) return null;
+  return `后台建流 (${String(jobs.length)})`;
+}
+
 export function BuildResumeBadge(props: {
   jobs: readonly ActiveBuildJobSummary[];
   onResume(): void;
 }) {
   const label = resumeBadgeLabel(props.jobs);
   if (label === null) return null;
+  const compact = resumeBadgeCompactLabel(props.jobs) ?? label;
   return (
     <button
       type="button"
       onClick={props.onResume}
-      title="点击切回后台建流任务"
+      title={`${label}（点击切回后台建流任务）`}
       className="inline-flex min-w-0 shrink-0 items-center gap-1.5 rounded-full border border-warning-soft bg-warning-soft/40 px-2.5 py-1 transition-all hover:bg-warning-soft/70 active:scale-95"
       data-build-resume-badge="true"
     >
       <span className="h-1.5 w-1.5 shrink-0 animate-pulse-dot rounded-full bg-warning" />
-      <span className="min-w-0 truncate font-label-sm text-label-sm text-warning-ink">{label}</span>
+      {/* Full sentence from 1440px up; a compact 后台建流 (N) below it so a max-length name
+          plus this badge cannot squeeze the workflow switcher on a 1280 bar. */}
+      <span className="hidden min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1440px]:inline">
+        {label}
+      </span>
+      <span className="min-w-0 truncate font-label-sm text-label-sm text-warning-ink min-[1440px]:hidden">
+        {compact}
+      </span>
       <Icon name="arrow_forward" size={14} className="shrink-0 text-warning-ink" />
     </button>
   );
