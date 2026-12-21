@@ -410,6 +410,13 @@ export interface RunNodeItemView {
   title?: string;
   state: RunItemState;
   attempt: number;
+  /**
+   * The run's lineage grouping for this item (`run_items.lineage_id`), e.g. `lineage:videos`.
+   *
+   * Per-item concurrency lanes that resume the same source share it even when their
+   * immediate source lists differ, so the canvas can light one lineage family on hover.
+   */
+  lineageId?: string;
   durationMs?: number;
   tokens?: number;
   variantHash?: string;

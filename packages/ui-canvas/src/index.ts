@@ -221,6 +221,8 @@ export {
   lineageFamilyKey,
   lineageFamilyLaneIds,
   lineageFamilySourceIds,
+  lineageIdsOfItems,
+  lineageRootOfSource,
   normalizeItemState,
   parallelTrackLines,
   progressSegments,
@@ -232,6 +234,7 @@ export type {
   ConcurrencyLaneKind,
   ItemProgress,
   ItemUiState,
+  LineageIdMap,
 } from './concurrency.js';
 export { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
 export type {

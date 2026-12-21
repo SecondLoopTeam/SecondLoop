@@ -174,7 +174,7 @@ export interface CanvasRuntimeValue extends CanvasActions {
    * Per-node item lists for the concurrent steps, so a step card can carry its own aggregate
    * progress line instead of having a separate floating box straddle the neighbouring card.
    */
-  nodeItems?: Readonly<Record<string, readonly { state: string }[]>>;
+  nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
   /** Frozen list ids by artifact node id, for the 「已冻结」 card badge. */
   frozenListIds?: Readonly<Record<string, string>>;
   /** Diagnostics of the last applied mutation batch, shown under the canvas. */

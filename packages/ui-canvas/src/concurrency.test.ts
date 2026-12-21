@@ -16,6 +16,8 @@ import {
   lineageFamilyKey,
   lineageFamilyLaneIds,
   lineageFamilySourceIds,
+  lineageIdsOfItems,
+  lineageRootOfSource,
   normalizeItemState,
   parallelTrackLines,
   progressSegments,
@@ -231,5 +233,124 @@ describe('lineage families', () => {
     expect(lineageFamilyLaneIds(g, 'lane:e-same').has('lane:e-indep')).toBe(false);
     expect(lineageFamilyLaneIds(g, 'lane:e-indep').has('lane:e-indep-2')).toBe(false);
     expect(lineageFamilyLaneIds(g, null).size).toBe(0);
+  });
+});
+
+/**
+ * The v5 lineage fixture (graph-lineage-demo v5).
+ *
+ * 并发1 consumes 整理后清单 and 并发2 consumes 合并表 built from it; the run writes
+ * `lineage:videos` for both. The immediate-source key is therefore wrong, and the family has
+ * to come from the run's lineage, or failing that from the same-source chain to the entry
+ * list. 独立新并发 carries `lineage:independent-1` and must stay dark.
+ */
+function lineageGraphV5(): GraphIR {
+  return {
+    graphId: 'graph-lineage-demo',
+    version: 5,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      artifact('art-src', '入口清单（20 条）'),
+      step('step-main1', '主线 1 · 整理清单'),
+      artifact('art-main1', '整理后清单'),
+      step('step-fan1', '并发 1 · 抓详情'),
+      artifact('art-fan1', '详情（20 份）'),
+      step('step-main2', '主线 2 · 合并去重'),
+      artifact('art-main2', '合并表'),
+      step('step-fan2', '并发 2 · 同源续跑（沿用原 ID）'),
+      artifact('art-fan2', '摘要（20 份 · 同源）'),
+      artifact('art-alt-src', '新选题清单（20 条）'),
+      step('step-fanx', '独立新并发 · 独立摘要'),
+      artifact('art-fanx', '独立摘要（20 份）'),
+    ],
+    edges: [
+      edge({ id: 'e-src-main1', source: 'art-src', target: 'step-main1' }),
+      edge({ id: 'e-main1-out', source: 'step-main1', target: 'art-main1', direction: 'step_to_artifact' }),
+      edge({ id: 'e-main1-fan1', source: 'art-main1', target: 'step-fan1', fanout: 'element', lineageInherit: true }),
+      edge({ id: 'e-fan1-out', source: 'step-fan1', target: 'art-fan1', direction: 'step_to_artifact' }),
+      edge({ id: 'e-fan1-main2', source: 'art-fan1', target: 'step-main2' }),
+      edge({ id: 'e-main2-out', source: 'step-main2', target: 'art-main2', direction: 'step_to_artifact' }),
+      edge({ id: 'e-main2-fan2', source: 'art-main2', target: 'step-fan2', fanout: 'element', lineageInherit: true }),
+      edge({ id: 'e-fan2-out', source: 'step-fan2', target: 'art-fan2', direction: 'step_to_artifact' }),
+      edge({ id: 'e-alt-fanx', source: 'art-alt-src', target: 'step-fanx', fanout: 'element' }),
+      edge({ id: 'e-fanx-out', source: 'step-fanx', target: 'art-fanx', direction: 'step_to_artifact' }),
+    ],
+  };
+}
+
+const V5_LINEAGE = {
+  'step-fan1': 'lineage:videos',
+  'step-fan2': 'lineage:videos',
+  'step-fanx': 'lineage:independent-1',
+};
+
+describe('lineage families by runtime lineage and graph fallback', () => {
+  it('traces a same-source lane back to the entry list it ultimately comes from', () => {
+    const graph = lineageGraphV5();
+    expect(lineageRootOfSource(graph, 'art-main1')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-fan1')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-main2')).toBe('art-src');
+    expect(lineageRootOfSource(graph, 'art-alt-src')).toBe('art-alt-src');
+  });
+
+  it('folds 并发1 and 并发2 into one family when the run says both are lineage:videos', () => {
+    const graph = lineageGraphV5();
+    const family = lineageFamilyLaneIds(graph, 'lane:e-main2-fan2', V5_LINEAGE);
+    expect([...family].sort()).toEqual(['lane:e-main1-fan1', 'lane:e-main2-fan2']);
+    expect([...lineageFamilySourceIds(graph, 'lane:e-main2-fan2', V5_LINEAGE)].sort()).toEqual([
+      'art-main1',
+      'art-main2',
+    ]);
+  });
+
+  it('uses the run lineage even when the graph chain alone would separate the lanes', () => {
+    const graph = lineageGraphV5();
+    const broken: GraphIR = {
+      ...graph,
+      edges: graph.edges.map((item) =>
+        item.id === 'e-main1-fan1' ? { ...item, lineageInherit: false } : item,
+      ),
+    };
+    // Without item data the graph fallback stops at the independent boundary.
+    expect(lineageFamilyLaneIds(broken, 'lane:e-main2-fan2').has('lane:e-main1-fan1')).toBe(false);
+    // The run's lineage is the authority and merges them again.
+    expect(lineageFamilyLaneIds(broken, 'lane:e-main2-fan2', V5_LINEAGE).has('lane:e-main1-fan1')).toBe(true);
+  });
+
+  it('keeps the independent lineage:independent-1 lane out of the same-source family', () => {
+    const graph = lineageGraphV5();
+    expect(lineageFamilyLaneIds(graph, 'lane:e-main2-fan2', V5_LINEAGE).has('lane:e-alt-fanx')).toBe(false);
+    expect(lineageFamilyLaneIds(graph, 'lane:e-alt-fanx', V5_LINEAGE)).toEqual(
+      new Set(['lane:e-alt-fanx']),
+    );
+  });
+
+  it('falls back to the graph when the run has no item data', () => {
+    const graph = lineageGraphV5();
+    expect([...lineageFamilyLaneIds(graph, 'lane:e-main2-fan2')].sort()).toEqual([
+      'lane:e-main1-fan1',
+      'lane:e-main2-fan2',
+    ]);
+    const lanes = deriveConcurrencyLanes(graph);
+    const fan2 = lanes.find((lane) => lane.id === 'lane:e-main2-fan2');
+    expect(fan2?.familyKey).toBe('same-source:art-src');
+    expect(fan2?.lineageId).toBeUndefined();
+  });
+
+  it('attaches the runtime lineage to each lane and reads it off the item lists', () => {
+    const graph = lineageGraphV5();
+    const lanes = deriveConcurrencyLanes(graph, V5_LINEAGE);
+    expect(lanes.find((lane) => lane.stepId === 'step-fan2')?.lineageId).toBe('lineage:videos');
+    expect(lanes.find((lane) => lane.stepId === 'step-fan2')?.familyKey).toBe('runtime:lineage:videos');
+    expect(lineageIdsOfItems({
+      'step-fan1': [{ state: 'succeeded', lineageId: 'lineage:videos' }],
+      'step-fan2': [{ state: 'queued', lineageId: 'lineage:videos' }],
+      'step-fanx': [{ state: 'succeeded' }],
+    })).toEqual({ 'step-fan1': 'lineage:videos', 'step-fan2': 'lineage:videos' });
+  });
+
+  it('keeps the plain helper coherent when no graph/run context is supplied', () => {
+    const lane = deriveConcurrencyLanes(lineageGraphV5())[0]!;
+    expect(lineageFamilyKey(lane)).toBe('same-source:art-main1');
   });
 });

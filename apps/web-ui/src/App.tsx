@@ -1637,7 +1637,7 @@ export function App() {
     [reviewItems],
   );
   const canvasNodeItems = useMemo(() => {
-    const out: Record<string, readonly { state: string }[]> = {};
+    const out: Record<string, readonly { state: string; lineageId?: string }[]> = {};
     for (const [nodeId, response] of Object.entries(itemsByNode)) {
       out[nodeId] = response.items;
     }

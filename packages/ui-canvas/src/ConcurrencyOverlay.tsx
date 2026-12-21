@@ -10,6 +10,7 @@ import {
   laneFanoutLabel,
   lineageFamilyLaneIds,
   lineageFamilySourceIds,
+  lineageIdsOfItems,
   parallelTrackLines,
   stackOffset,
   convergenceStrandPaths,
@@ -53,8 +54,13 @@ export interface ConcurrencyOverlayProps {
   boxes: Readonly<Record<string, FlowBox>>;
   /** Screen-space transform; ignored for a `flow`-space background layer. */
   viewport: ViewportLike;
-  /** Per-node item lists from `GET /runs/:runId/nodes/:nodeId/items`, keyed by step id. */
-  nodeItems?: Readonly<Record<string, readonly { state: string }[]>>;
+  /**
+   * Per-node item lists from `GET /runs/:runId/nodes/:nodeId/items`, keyed by step id.
+   *
+   * `lineageId` is the run's own grouping (`run_items.lineage_id`); when present it decides
+   * the hover family, and the graph-derived chain is only the fallback.
+   */
+  nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
   hoveredLaneId?: string | null;
   onHoverLane?(laneId: string | null): void;
   /** Opens the full-screen batch review console for a concurrent step. */
@@ -213,8 +219,9 @@ function StrandSvg(props: {
 
 function BackgroundLayer(props: ConcurrencyOverlayProps) {
   const space = props.space ?? 'screen';
-  const lanes = deriveConcurrencyLanes(props.graph);
-  const family = lineageFamilyLaneIds(props.graph, props.hoveredLaneId ?? null);
+  const lineageIds = lineageIdsOfItems(props.nodeItems);
+  const lanes = deriveConcurrencyLanes(props.graph, lineageIds);
+  const family = lineageFamilyLaneIds(props.graph, props.hoveredLaneId ?? null, lineageIds);
   return (
     <div
       data-concurrency-overlay="background"
@@ -252,6 +259,8 @@ function BackgroundLayer(props: ConcurrencyOverlayProps) {
             key={lane.id}
             data-concurrency-lane={lane.kind}
             data-lane-id={lane.id}
+            data-lane-family-key={lane.familyKey}
+            data-lane-lineage-id={lane.lineageId}
             data-lane-family-lit={lit ? 'true' : undefined}
           >
             <div
@@ -408,9 +417,10 @@ function Badge(props: {
 
 function ForegroundLayer(props: ConcurrencyOverlayProps) {
   const space = props.space ?? 'screen';
-  const lanes = deriveConcurrencyLanes(props.graph);
-  const family = lineageFamilyLaneIds(props.graph, props.hoveredLaneId ?? null);
-  const sources = lineageFamilySourceIds(props.graph, props.hoveredLaneId ?? null);
+  const lineageIds = lineageIdsOfItems(props.nodeItems);
+  const lanes = deriveConcurrencyLanes(props.graph, lineageIds);
+  const family = lineageFamilyLaneIds(props.graph, props.hoveredLaneId ?? null, lineageIds);
+  const sources = lineageFamilySourceIds(props.graph, props.hoveredLaneId ?? null, lineageIds);
   return (
     <div
       data-concurrency-overlay="foreground"

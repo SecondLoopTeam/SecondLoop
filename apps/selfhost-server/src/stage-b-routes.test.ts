@@ -284,6 +284,7 @@ describe('stage B item route contracts', () => {
           variantHash?: string;
           title?: string;
           preview?: { kind: string; text?: string };
+          lineageId?: string;
         }>;
       };
       expect(body.nodeId).toBe('s-a');
@@ -291,6 +292,8 @@ describe('stage B item route contracts', () => {
       expect(body.items.map((item) => item.itemKey)).toEqual(['e1', 'e2']);
       expect(body.items.find((item) => item.itemKey === 'e1')?.state).toBe('succeeded');
       expect(body.items.find((item) => item.itemKey === 'e1')?.title).toBe('标题 e1');
+      // The run's lineage grouping is what the canvas rides on to link 并发1 ↔ 并发2.
+      expect(body.items.find((item) => item.itemKey === 'e1')?.lineageId).toBe('lineage:a-src');
       expect(body.items.find((item) => item.itemKey === 'e2')?.state).toBe('failed');
       // No previewMeta and no stored object: the row summary is still a displayable preview.
       expect(body.items.find((item) => item.itemKey === 'e1')?.preview).toEqual({

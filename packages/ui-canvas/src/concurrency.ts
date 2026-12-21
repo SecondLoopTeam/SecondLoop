@@ -29,7 +29,21 @@ export interface ConcurrencyLane {
   outputArtifactIds: readonly string[];
   /** Downstream steps that consume the whole output list (convergence). */
   convergenceTargetIds: readonly string[];
+  /**
+   * The runtime lineage this step's items carry (`run_items.lineage_id`), when the run has
+   * item data. Two lanes with the same value are one lineage family even when their
+   * immediate source lists differ, which is the whole point of grouping by the run.
+   */
+  lineageId?: string;
+  /**
+   * The hover family of this lane: runtime lineage when known, otherwise a graph-derived
+   * key that traces the same-source chain back to its originating list artifact.
+   */
+  familyKey: string;
 }
+
+/** Runtime lineage ids keyed by step id, from `run_items.lineage_id`. */
+export type LineageIdMap = Readonly<Record<string, string>>;
 
 function nodeOf(graph: GraphIR, id: string): GraphNode | undefined {
   return graph.nodes.find((node) => node.id === id);
@@ -42,7 +56,10 @@ function nodeOf(graph: GraphIR, id: string): GraphNode | undefined {
  * so one edge = one lane. A step fed by two element edges still gets one lane per edge,
  * because each source list is its own concurrency line.
  */
-export function deriveConcurrencyLanes(graph: GraphIR): ConcurrencyLane[] {
+export function deriveConcurrencyLanes(
+  graph: GraphIR,
+  lineageIds?: LineageIdMap,
+): ConcurrencyLane[] {
   const lanes: ConcurrencyLane[] = [];
   for (const edge of graph.edges) {
     if (edge.fanout !== 'element') continue;
@@ -65,7 +82,7 @@ export function deriveConcurrencyLanes(graph: GraphIR): ConcurrencyLane[] {
       }
     }
     const lineageInherit = edge.lineageInherit === true;
-    lanes.push({
+    const lane: ConcurrencyLane = {
       id: `lane:${edge.id}`,
       edgeId: edge.id,
       kind: lineageInherit ? 'same-source' : 'independent',
@@ -76,7 +93,12 @@ export function deriveConcurrencyLanes(graph: GraphIR): ConcurrencyLane[] {
       stepLabel: step.label,
       outputArtifactIds,
       convergenceTargetIds,
-    });
+      familyKey: '',
+    };
+    const runtime = lineageIds?.[step.id]?.trim();
+    if (runtime !== undefined && runtime !== '') lane.lineageId = runtime;
+    lane.familyKey = lineageFamilyKey(lane, { graph, ...(lineageIds === undefined ? {} : { lineageIds }) });
+    lanes.push(lane);
   }
   return lanes;
 }
@@ -87,38 +109,112 @@ export function laneForStep(graph: GraphIR, stepId: string): ConcurrencyLane | u
 }
 
 /**
+ * The list artifact a same-source lineage ultimately comes from.
+ *
+ * Two element lanes can name different immediate sources and still be one lineage: 并发1
+ * consumes the整理后清单 while 并发2 consumes the 合并表 built from it. The runtime groups
+ * their items under one `lineageId`, and this walk reproduces that group on a graph with no
+ * item data: keep climbing while the upstream edge is a whole-list edge or a same-source
+ * element edge, and stop at the first list that no step produces.
+ */
+export function lineageRootOfSource(graph: GraphIR, sourceArtifactId: string): string {
+  const seen = new Set<string>();
+  let current = sourceArtifactId;
+  for (;;) {
+    if (seen.has(current)) return current;
+    seen.add(current);
+    const producer = graph.edges.find(
+      (edge) =>
+        edge.target === current &&
+        edge.direction === 'step_to_artifact' &&
+        edge.kind === 'data',
+    );
+    if (producer === undefined) return current;
+    const incoming = graph.edges.filter(
+      (edge) =>
+        edge.target === producer.source &&
+        edge.direction === 'artifact_to_step' &&
+        edge.kind === 'data',
+    );
+    if (incoming.length === 0) return current;
+    // A same-source element edge carries the lineage through a per-item step; a whole-list
+    // edge does the same implicitly. An independent element edge restarts the lineage, so
+    // the walk stops at that list rather than merging two families.
+    const lineageEdge =
+      incoming.find((edge) => edge.fanout === 'element' && edge.lineageInherit === true) ??
+      incoming.find((edge) => edge.fanout !== 'element');
+    if (lineageEdge === undefined) return current;
+    current = lineageEdge.source;
+  }
+}
+
+/**
  * The lineage family a lane belongs to.
  *
- * Two lanes are one family when they resume the *same* source list the same way — the same
- * upstream list plus the same lineage switch. That is what makes 并发1/并发2 light together on
- * hover while a freshly split independent lane (a different source list) stays dark.
+ * Runtime `run_items.lineage_id` wins: the run is the authority on which items share a
+ * lineage, and in the v5 fixture 并发1 and 并发2 both carry `lineage:videos` even though
+ * their immediate sources are different lists (整理后清单 vs 合并表). Without item data the
+ * graph fallback traces the same-source chain to the originating list artifact, and an
+ * independent lane keeps a key of its own so it never lights a same-source sibling.
  */
 export function lineageFamilyKey(
-  lane: Pick<ConcurrencyLane, 'kind' | 'sourceArtifactId'>,
+  lane: Pick<ConcurrencyLane, 'kind' | 'sourceArtifactId' | 'lineageInherit' | 'stepId'>,
+  options: { graph?: GraphIR; lineageIds?: LineageIdMap } = {},
 ): string {
+  const runtime = options.lineageIds?.[lane.stepId]?.trim();
+  if (runtime !== undefined && runtime !== '') return `runtime:${runtime}`;
+  if (options.graph !== undefined) {
+    return lane.lineageInherit
+      ? `same-source:${lineageRootOfSource(options.graph, lane.sourceArtifactId)}`
+      : `independent:${lane.sourceArtifactId}`;
+  }
   return `${lane.kind}:${lane.sourceArtifactId}`;
 }
 
+/** Runtime lineage ids by step, for the lanes' item lists. */
+export function lineageIdsOfItems(
+  nodeItems?: Readonly<Record<string, readonly { state?: string; lineageId?: string }[]>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [stepId, items] of Object.entries(nodeItems ?? {})) {
+    for (const item of items) {
+      const lineageId = item.lineageId?.trim();
+      if (lineageId !== undefined && lineageId !== '') {
+        out[stepId] = lineageId;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function lanesWithLineage(graph: GraphIR, lineageIds?: LineageIdMap): ConcurrencyLane[] {
+  return deriveConcurrencyLanes(graph, lineageIds);
+}
+
 /** Every lane id in the same lineage family as the given lane, itself included. */
-export function lineageFamilyLaneIds(graph: GraphIR, laneId: string | null): Set<string> {
-  const lanes = deriveConcurrencyLanes(graph);
+export function lineageFamilyLaneIds(
+  graph: GraphIR,
+  laneId: string | null,
+  lineageIds?: LineageIdMap,
+): Set<string> {
+  const lanes = lanesWithLineage(graph, lineageIds);
   const anchor = lanes.find((lane) => lane.id === laneId);
   if (anchor === undefined) return new Set<string>();
-  const key = lineageFamilyKey(anchor);
-  return new Set(lanes.filter((lane) => lineageFamilyKey(lane) === key).map((lane) => lane.id));
+  return new Set(lanes.filter((lane) => lane.familyKey === anchor.familyKey).map((lane) => lane.id));
 }
 
 /** The source list cards of a lineage family, for the coordinated source highlight. */
 export function lineageFamilySourceIds(
   graph: GraphIR,
   laneId: string | null,
+  lineageIds?: LineageIdMap,
 ): Set<string> {
-  const lanes = deriveConcurrencyLanes(graph);
+  const lanes = lanesWithLineage(graph, lineageIds);
   const anchor = lanes.find((lane) => lane.id === laneId);
   if (anchor === undefined) return new Set<string>();
-  const key = lineageFamilyKey(anchor);
   return new Set(
-    lanes.filter((lane) => lineageFamilyKey(lane) === key).map((lane) => lane.sourceArtifactId),
+    lanes.filter((lane) => lane.familyKey === anchor.familyKey).map((lane) => lane.sourceArtifactId),
   );
 }
 

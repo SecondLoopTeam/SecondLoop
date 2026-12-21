@@ -179,7 +179,7 @@ export interface CanvasProps extends CanvasActions {
    * the concurrent step's node id. The overlay derives `×N` / aggregate progress from it;
    * absent keeps the design-mode `×N` badge.
    */
-  nodeItems?: Readonly<Record<string, readonly { state: string }[]>>;
+  nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
   /** True while the selected run was started with a trial scope; artifacts get the badge. */
   trialRun?: boolean;
   /** Opens the full-screen batch review console for a concurrent step. */

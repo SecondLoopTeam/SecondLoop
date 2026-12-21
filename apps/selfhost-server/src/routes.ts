@@ -1505,6 +1505,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
             ...(title === undefined ? {} : { title }),
             state: row.state as RunItemState,
             attempt: row.attempt,
+            ...(row.lineageId === null ? {} : { lineageId: row.lineageId }),
             ...(usage?.durationMs === undefined ? {} : { durationMs: usage.durationMs }),
             ...(usage === undefined
               ? {}

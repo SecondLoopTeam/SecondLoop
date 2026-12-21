@@ -617,6 +617,13 @@ export interface RunNodeItem {
   title?: string;
   state: string;
   attempt: number;
+  /**
+   * The run's lineage grouping for this item (`run_items.lineage_id`), e.g. `lineage:videos`.
+   *
+   * Optional because the items route may not echo it yet; when present the canvas groups
+   * swimlane families by it instead of re-deriving the chain from the graph.
+   */
+  lineageId?: string;
   durationMs?: number;
   tokens?: number;
   variantHash?: string;
