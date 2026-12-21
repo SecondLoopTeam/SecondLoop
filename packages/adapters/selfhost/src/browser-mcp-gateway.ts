@@ -16,6 +16,7 @@ import type {
   SensitiveActionCheckpoint,
   SerializedBrowserState,
   AuthWallKind,
+  StoragePort,
 } from '@secondloop/core';
 import {
   BROWSER_SCREENSHOT_MIME,
@@ -24,6 +25,7 @@ import {
 } from '@secondloop/core';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
 import { scrubRunText } from './secret-registry.js';
+import { workspaceObjectKey } from './storage.js';
 import type {
   BrowserScrollOptions,
   BrowserScrollResult,
@@ -222,6 +224,12 @@ export interface BrowserMcpGatewayOptions {
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
   signingSecret: string;
   /**
+   * Object store the gateway writes key screenshots to (Issue #52 A-3). When absent, key
+   * screenshot persistence is a no-op (fakes/older wiring still work). Images are written
+   * under `ws/<workspaceId>/runs/<runId>/<nodeId>/<attempt>/shots/<kind>-<seq>.png`.
+   */
+  storage?: StoragePort;
+  /**
    * Whether the agent model can read images (Issue #26). Absent means `unknown`. Used as
    * the gateway-level fallback/hard gate for vision-only tools and SoM annotation.
    */
@@ -358,6 +366,21 @@ export interface BrowserMcpGateway {
     reason: string,
   ): Promise<boolean>;
   /**
+   * Capture the step's terminal page key screenshot (Issue #52 A-3), best-effort.
+   *
+   * `succeeded` grabs the final page; every other outcome (`failed`/`timed_out`/`aborted`)
+   * grabs the page at failure. Call it while the browser session is still alive — i.e. before
+   * `releaseJobSession` — so the frame actually reflects the terminal page. Never throws and
+   * never blocks the step: a missing session, storage or provider capability is a silent no-op.
+   */
+  captureStepShots(params: {
+    workspaceId: string;
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
+  }): Promise<void>;
+  /**
    * Update the gateway-level vision fallback after a live settings save/probe (Issue #26).
    * Per-step tokens still carry their own claims.supportsVision when present.
    */
@@ -384,7 +407,26 @@ interface GatewaySession {
   pageVersion: number;
   /** Content hashes of `browser_extract`/`browser_snapshot` results for the current version. */
   lastCaptures: Map<string, string>;
+  /**
+   * Key screenshots already persisted for this step (Issue #52 A-3). Doubles as the per-step
+   * cap and the one-per-kind dedupe guard; the images themselves live in the object store.
+   */
+  keyShots: KeyShot[];
 }
+
+/** One key screenshot persisted for a browser step (Issue #52 A-3). */
+interface KeyShot {
+  kind: KeyScreenshotKind;
+  key: string;
+  /** The page version it was taken on, so a re-capture of the same frame is skipped. */
+  pageVersion: number;
+}
+
+/** The key-node kinds the gateway persists; `final`/`failure` are mutually exclusive. */
+type KeyScreenshotKind = 'login_wall' | 'final' | 'failure';
+
+/** Hard cap on key screenshots per step, so a looping wall cannot flood the store. */
+const KEY_SHOT_MAX_PER_STEP = 3;
 
 interface PendingInterruption {
   kind: BrowserCheckpointKind | 'operator_takeover';
@@ -1467,6 +1509,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           operatorWaitActive: false,
           pageVersion: 0,
           lastCaptures: new Map(),
+          keyShots: [],
         };
         sessions.set(identity, session);
         // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
@@ -2324,6 +2367,72 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   }
 
   /**
+   * Persist the current page as a key screenshot for the step (Issue #52 A-3).
+   *
+   * Best-effort by construction: a missing storage/provider, a failed capture or a failed
+   * write is swallowed so a screenshot can never break the step it observes. Enforces the
+   * per-step cap and captures each kind at most once (a wall that persists across many tool
+   * calls must not be captured repeatedly). Only the visible page frame is stored — never
+   * cookies, storage or a tool's raw (possibly sensitive) input.
+   */
+  async function captureKeyShot(
+    session: GatewaySession,
+    kind: KeyScreenshotKind,
+  ): Promise<void> {
+    if (options.storage === undefined) return;
+    if (extras.screenshot === undefined) return;
+    if (session.keyShots.length >= KEY_SHOT_MAX_PER_STEP) return;
+    if (
+      session.keyShots.some(
+        (shot) => shot.kind === kind && shot.pageVersion === session.pageVersion,
+      )
+    ) {
+      return;
+    }
+    let shot: BrowserScreenshotResult;
+    try {
+      shot = await extras.screenshot.call(provider, session.sessionId, {});
+    } catch {
+      return;
+    }
+    if (typeof shot.base64 !== 'string' || shot.base64 === '') return;
+    const claims = session.claims;
+    const seq = session.keyShots.filter((entry) => entry.kind === kind).length;
+    const key = workspaceObjectKey(
+      claims.workspaceId,
+      `runs/${claims.runId}/${claims.nodeId}/${String(claims.attempt)}/shots/${kind}-${String(seq)}.png`,
+    );
+    try {
+      const bytes = Buffer.from(shot.base64, 'base64');
+      const body = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
+      await options.storage.putObject(key, body, shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME);
+    } catch {
+      return;
+    }
+    session.keyShots.push({ kind, key, pageVersion: session.pageVersion });
+  }
+
+  /** Find the live session for a job identity; `attempt === 0` matches any attempt. */
+  function findSessionByIdentity(
+    workspaceId: string,
+    runId: string,
+    nodeId: string,
+    attempt: number,
+  ): GatewaySession | undefined {
+    for (const session of sessions.values()) {
+      if (session.claims.workspaceId !== workspaceId) continue;
+      if (session.claims.runId !== runId) continue;
+      if (session.claims.nodeId !== nodeId) continue;
+      if (attempt > 0 && session.claims.attempt !== attempt) continue;
+      return session;
+    }
+    return undefined;
+  }
+
+  /**
    * The deterministic login-wall flow (Issue #25 Cap2).
    *
    * A detected wall that is `closable` gets exactly one strong close attempt and a re-snapshot;
@@ -2362,6 +2471,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const kind = authWall.kind;
     const signals = authWall.signals;
     const closable = authWall.closable;
+    // Capture the page that tripped the wall before parking, so a later diagnosis can see what
+    // the model saw. Best-effort; deduped to one `login_wall` shot per step.
+    await captureKeyShot(session, 'login_wall');
     const currentUrl = current.url;
     const siteDomain = domainFromUrl(currentUrl);
     const profileKey = explicitProfileKey(claims);
@@ -3165,6 +3277,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         released = true;
       }
       return released;
+    },
+
+    async captureStepShots(params) {
+      const session = findSessionByIdentity(
+        params.workspaceId,
+        params.runId,
+        params.nodeId,
+        params.attempt,
+      );
+      if (session === undefined) return;
+      const kind: KeyScreenshotKind = params.status === 'succeeded' ? 'final' : 'failure';
+      await captureKeyShot(session, kind);
     },
 
     setSupportsVision(supportsVision: 'true' | 'false' | 'unknown') {

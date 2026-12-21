@@ -632,6 +632,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     signingSecret: config.signingSecret,
     supportsVision: bootSupportsVision,
     profileStore: browserProfileStore,
+    // Issue #52 A-3: persist key screenshots (login wall / final / failure) to the object
+    // store so the node drawer can show what the step saw. Without it, capture is a no-op.
+    storage,
     // Issue #47 3A: hand the gateway the named-account facade so an unbound browser step on a
     // multi-account site parks an `account_selection` checkpoint instead of silently picking
     // the latest account. Without this the fail-closed runtime gate can never fire.

@@ -118,6 +118,16 @@ export interface RunNodeView {
    * 供节点抽屉 / Trace 汇总展示。无工具事件的节点缺省。
    */
   toolResultSummary?: string;
+  /**
+   * 浏览器步骤的关键节点截图（Issue #52 A-3）。登录墙/验证码命中、步骤完成、步骤失败/超时
+   * 时的页面帧，基准地址来自对象存储的签名下载 URL。非浏览器步骤或未截到图时缺省。
+   */
+  screenshots?: { kind: 'login_wall' | 'final' | 'failure'; label: string; url: string }[];
+  /**
+   * 关键截图的单图兼容字段：取最便于排障的一张（失败 > 登录墙 > 完成）的 URL，供节点抽屉
+   * 现有单图展示直接读取；无截图时缺省。
+   */
+  screenshotUrl?: string;
 }
 
 export interface RunView {

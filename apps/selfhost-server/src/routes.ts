@@ -1853,6 +1853,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // the parsed list here would drop every artifact on the floor.
     const parsed = parseContainerOutput(body.logs ?? '');
     const reported = Array.isArray(body.artifacts) ? body.artifacts : parsed.artifacts;
+    // Issue #52 A-3: capture the terminal page as a key screenshot while the browser session
+    // still lives (it is released just below). Best-effort; never blocks the result write.
+    await deps.browserGateway
+      ?.captureStepShots({
+        workspaceId: deps.config.workspaceId,
+        runId: body.runId,
+        nodeId: body.nodeId,
+        attempt: body.attempt,
+        status: body.status,
+      })
+      .catch(() => undefined);
     await deps.durableRunner.runner.sendSandboxResult({
       runId: body.runId,
       nodeId: body.nodeId,
@@ -1916,6 +1927,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
   return api;
 }
 
+/** Human labels for a browser step's key screenshots (Issue #52 A-3). */
+const KEY_SHOT_LABEL: Record<'login_wall' | 'final' | 'failure', string> = {
+  login_wall: '登录墙/验证码',
+  final: '步骤完成页面',
+  failure: '步骤失败页面',
+};
+/** Priority for the single compatibility `screenshotUrl`: failure is the most diagnostic. */
+const KEY_SHOT_PRIORITY = ['failure', 'login_wall', 'final'] as const;
+/** Matches `<kind>-<seq>.png`, the filename the gateway writes under `.../shots/`. */
+const KEY_SHOT_FILENAME = /^(login_wall|final|failure)-\d+\.png$/;
+
 async function buildRunView(deps: Dependencies, runId: string): Promise<RunView | null> {
   const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
   const row = found[0];
@@ -1939,6 +1961,18 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   // the event log alone can show a finished node as still `running`. The artifact table is
   // the durable record, so it is consulted as the tie-breaker.
   const artifactRows = await deps.db.select().from(artifactsTable).where(eq(artifactsTable.runId, runId));
+
+  // Issue #52 A-3: a browser step persists key screenshots under
+  // `ws/<ws>/runs/<runId>/<nodeId>/<attempt>/shots/<kind>-<seq>.png`. Listing once for the
+  // whole run lets each node pick its own attempt's frames without a per-node round trip.
+  // A storage adapter without `listObjects` (a minimal test fake) simply yields none.
+  const runShotsPrefix = `ws/${row.workspaceId}/runs/${runId}/`;
+  let runShotObjects: Array<{ key: string; size: number }> = [];
+  try {
+    runShotObjects = await deps.storage.listObjects(runShotsPrefix);
+  } catch {
+    runShotObjects = [];
+  }
 
   const events = await deps.eventBus.replayAfterSeq(runId, 0);
   const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
@@ -2076,6 +2110,29 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         // which no browser can resolve.
         .then((url) => new URL(url).pathname + new URL(url).search)
         .catch(() => undefined);
+
+    // Issue #52 A-3: collect this node's attempt's key screenshots (login wall / final /
+    // failure) as browser-loadable URLs. Only the shown attempt counts; a retried step keeps
+    // its older attempt's frames under that attempt's directory and they are not mixed in.
+    const shotBase =
+      attemptForNode > 0 ? `${runShotsPrefix}${node.id}/${String(attemptForNode)}/shots/` : undefined;
+    const screenshots: Array<{ kind: 'login_wall' | 'final' | 'failure'; label: string; url: string }> = [];
+    if (shotBase !== undefined) {
+      for (const object of runShotObjects) {
+        if (!object.key.startsWith(shotBase)) continue;
+        const match = KEY_SHOT_FILENAME.exec(object.key.slice(shotBase.length));
+        if (match === null) continue;
+        const kind = match[1] as 'login_wall' | 'final' | 'failure';
+        const url = await browserUrlFor(`sl://local/${object.key}`);
+        if (url === undefined) continue;
+        screenshots.push({ kind, label: KEY_SHOT_LABEL[kind], url });
+      }
+    }
+    const screenshotUrl = screenshots.length === 0
+      ? undefined
+      : KEY_SHOT_PRIORITY.map((kind) => screenshots.find((shot) => shot.kind === kind)).find(
+          (shot) => shot !== undefined,
+        )?.url;
 
     const artifactUrl =
       primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
@@ -2266,6 +2323,8 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(nodeToolResultSummary === undefined
         ? {}
         : { toolResultSummary: nodeToolResultSummary }),
+      ...(screenshots.length === 0 ? {} : { screenshots }),
+      ...(screenshotUrl === undefined ? {} : { screenshotUrl }),
       ...(aiOriginalArtifactId === undefined ? {} : { aiOriginalArtifactId }),
       ...(aiOriginalArtifactUrl === undefined ? {} : { aiOriginalArtifactUrl }),
       ...(awaiting && !answered
@@ -2693,6 +2752,16 @@ async function finalizeAbortedNodeOnce(
   // Write the row after the container is gone: abort posts no callback, so without it an
   // aborted node would leave no result record at all. The unique (run,node,attempt) index
   // makes a repeated/racing abort idempotent.
+  // Issue #52 A-3: grab the page at abort while the browser session still lives; best-effort.
+  await deps.browserGateway
+    ?.captureStepShots({
+      workspaceId: deps.config.workspaceId,
+      runId,
+      nodeId,
+      attempt,
+      status: 'aborted',
+    })
+    .catch(() => undefined);
   try {
     await deps.durableRunner?.runner?.sendSandboxResult?.({
       runId,
