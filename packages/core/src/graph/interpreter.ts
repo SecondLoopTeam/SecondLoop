@@ -531,7 +531,14 @@ export class GraphInterpreter {
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
 
-        if (outputArtifact.requiresApproval !== true) return null;
+        // A run-scoped auto-release node (sample trial / operator override) skips the
+        // checkpoint and leaves the produced bytes as a terminal succeeded step.
+        if (
+          outputArtifact.requiresApproval !== true ||
+          params.autoReleaseNodes?.has(step.id) === true
+        ) {
+          return null;
+        }
 
         await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
         const decision = await params.requestApproval?.({
@@ -1550,7 +1557,7 @@ export class GraphInterpreter {
           fromCache: false,
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
-        if (outputArtifact.requiresApproval === true) {
+        if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
           await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
           const decision = await params.requestApproval?.({
             runId,

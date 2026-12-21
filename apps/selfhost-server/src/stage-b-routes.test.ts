@@ -10,7 +10,7 @@ import {
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
-import { loadExistingArtifacts } from './run-function.js';
+import { loadAutoReleaseNodes, loadExistingArtifacts } from './run-function.js';
 import { withDb } from '../test/run-lifecycle-support.js';
 
 /**
@@ -143,7 +143,7 @@ function graphWithArtifact(stepId: string, artifactId: string, requiresApproval 
   };
 }
 
-function graphWithElementStep(): Record<string, unknown> {
+function graphWithElementStep(requiresApproval = false): Record<string, unknown> {
   const listType = {
     media: 'json',
     cardinality: 'list',
@@ -177,6 +177,7 @@ function graphWithElementStep(): Record<string, unknown> {
         nodeType: 'artifact',
         label: 'out',
         dataType: listType,
+        ...(requiresApproval ? { requiresApproval: true } : {}),
       },
     ],
     edges: [
@@ -335,6 +336,147 @@ describe('stage B item route contracts', () => {
       expect(failed?.state).toBe('failed');
       expect(failed?.error).toBe('模型服务超时');
       expect(failed?.preview).toBeUndefined();
+    });
+  });
+
+  it('GET items resolves the cached artifact preview for a repeated cache-hit trial', async () => {
+    await withDb(async (db, sql) => {
+      const firstRunId = 'run-trial-first';
+      const secondRunId = 'run-trial-second';
+      const graph = graphWithArtifact('s-a', 'a-out');
+      await insertRun(sql, firstRunId, graph);
+      await insertRun(sql, secondRunId, graph);
+      // The first trial produced the item artifact; the second hit the cache and only wrote
+      // its run_items row with the same input hash.
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, preview_meta)
+        VALUES ('art-first-v01', 'ws-1', ${firstRunId}, 'a-out', 1, 'ih-trial-v01', 'markdown', '改后摘要', 'sl://local/trial/v01.md', 12, 'v01', ${JSON.stringify({ text: '真实改后正文' })}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, lineage_id, attempt, state, input_hash)
+        VALUES
+          (${firstRunId}, 's-a', 'v01', 'lineage:a-src', 1, 'succeeded', 'ih-trial-v01'),
+          (${secondRunId}, 's-a', 'v01', 'lineage:a-src', 1, 'succeeded', 'ih-trial-v01')`;
+
+      const app = createApiRoutes(depsFor(db));
+      for (const runId of [firstRunId, secondRunId]) {
+        const response = await app.request(
+          new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`),
+        );
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as {
+          items: Array<{ itemKey: string; state: string; preview?: { kind: string; text?: string } }>;
+        };
+        expect(body.items).toHaveLength(1);
+        expect(body.items[0]).toMatchObject({
+          itemKey: 'v01',
+          state: 'succeeded',
+          preview: { kind: 'text', text: '真实改后正文' },
+        });
+      }
+    });
+  });
+
+  it('sample-trial on a requiresApproval step auto-releases the target item and returns preview', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-trial-approval';
+      const graph = { ...graphWithElementStep(true), graphId: 'g-1' };
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('src-art-approval', 'ws-1', ${runId}, 'a-src', 1, 'src-hash', 'json', '1 item', 'sl://local/src.json', 10, '', ${JSON.stringify([{ elementId: 'e1', title: 'one' }])}::jsonb)`;
+      const triggered: Array<Record<string, unknown>> = [];
+      const app = createApiRoutes(depsFor(db, (params) => triggered.push(params)));
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/sample-trial`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ itemKey: 'e1' }),
+        }),
+      );
+      expect(response.status).toBe(201);
+      const body = (await response.json()) as { runId: string };
+      const autoRelease = await sql`SELECT enabled FROM run_node_auto_release WHERE run_id = ${body.runId} AND node_id = 's-a'`;
+      expect(autoRelease[0]?.enabled).toBe(true);
+      await insertRun(sql, body.runId, graph);
+
+      const deps = depsFor(db);
+      const seedArtifacts = await loadExistingArtifacts(deps, body.runId, runId);
+      const autoReleaseNodes = await loadAutoReleaseNodes(
+        deps,
+        body.runId,
+        graph as unknown as GraphIR,
+      );
+      expect([...autoReleaseNodes]).toEqual(['s-a']);
+      const repository = itemRepo();
+      const approvalCalls: string[] = [];
+      const interpreter = new GraphInterpreter({
+        sandbox: {
+          async dispatchSkillJob() {
+            return { jobId: 'unused' };
+          },
+          async steerRunningJob() {},
+          async abortJob() {},
+          async killJob() {},
+        },
+        eventBus: makeBus(),
+        repository,
+      });
+      const result = await interpreter.run({
+        runId: body.runId,
+        graph: triggered[0]?.['graphSnapshot'] as unknown as GraphIR,
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        workspaceId: 'ws-1',
+        seedArtifacts,
+        startNodeIds: ['s-a'],
+        scope: 'single',
+        trialScope: { mode: 'specific', itemKeys: ['e1'] },
+        itemSeedKeys: ['e1'],
+        autoReleaseNodes,
+        requestApproval: async (request) => {
+          approvalCalls.push(request.nodeId);
+          return null;
+        },
+        executeNode: async (context) => {
+          const itemKey = context.itemKey ?? '';
+          return {
+            status: 'succeeded',
+            artifact: {
+              artifactId: `item-${itemKey}`,
+              runId: context.runId,
+              nodeId: context.outputArtifact.id,
+              attempt: context.attempt,
+              inputHash: context.planned.inputHash,
+              type: 'markdown',
+              summary: 'requiresApproval 试跑正文',
+              storageUri: `sl://local/${itemKey}.md`,
+              sizeBytes: 12,
+              itemKey,
+              previewMeta: { text: 'requiresApproval 试跑正文' },
+            },
+          };
+        },
+      });
+      expect(result.status).toBe('succeeded');
+      expect(approvalCalls).toEqual([]);
+      const itemRecord = result.runItems?.find((entry) => entry.itemKey === 'e1');
+      expect(itemRecord?.state).toBe('succeeded');
+      const itemArtifact = result.itemArtifacts?.get('a-out#e1');
+      expect(itemArtifact?.previewMeta).toEqual({ text: 'requiresApproval 试跑正文' });
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, lineage_id, attempt, state, input_hash)
+        VALUES (${body.runId}, 's-a', 'e1', 'lineage:a-src', 1, 'succeeded', ${itemRecord?.inputHash ?? null})`;
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items, preview_meta)
+        VALUES ('art-trial-approval-e1', 'ws-1', ${body.runId}, 'a-out', 1, ${itemArtifact?.inputHash ?? 'ih'}, 'markdown', 'requiresApproval 试跑正文', 'sl://local/e1.md', 12, 'e1', ${JSON.stringify([{ elementId: 'e1' }])}::jsonb, ${JSON.stringify(itemArtifact?.previewMeta ?? {})}::jsonb)`;
+      const itemsRes = await app.request(
+        new Request(`http://127.0.0.1/runs/${body.runId}/nodes/s-a/items`),
+      );
+      expect(itemsRes.status).toBe(200);
+      const itemsBody = (await itemsRes.json()) as {
+        autoRelease: boolean;
+        items: Array<{ itemKey: string; state: string; preview?: { kind: string; text?: string } }>;
+      };
+      expect(itemsBody.autoRelease).toBe(true);
+      expect(itemsBody.items[0]).toMatchObject({
+        itemKey: 'e1',
+        state: 'succeeded',
+        preview: { kind: 'text', text: 'requiresApproval 试跑正文' },
+      });
     });
   });
 

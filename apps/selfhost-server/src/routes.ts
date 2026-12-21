@@ -1383,6 +1383,16 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
 
     const newRunId = randomUUID();
+    // A single-step sample trial is a debugging preview, not a production checkpoint: the
+    // target step's output must land as a terminal succeeded item instead of parking on its
+    // requiresApproval gate (Issue #52 stage B UX R2 P1-B). Seed the existing per-run
+    // auto-release row before the durable function starts so a replay reads the same marker.
+    await deps.db.insert(runNodeAutoRelease).values({
+      runId: newRunId,
+      nodeId: stepId,
+      enabled: true,
+      updatedAt: new Date(),
+    });
     await deps.durableRunner.runner.triggerRun({
       runId: newRunId,
       graphSnapshot: patchedGraph,
@@ -1480,6 +1490,48 @@ export function createApiRoutes(deps: Dependencies): Hono {
     for (const row of artifactRows) {
       if (row.itemKey !== '') artifactsByItem.set(row.itemKey, toEnvelope(row));
     }
+    // A cache-hit trial item writes no artifact row of its own: the interpreter records
+    // `run_items.input_hash` pointing at the cached artifact (unique per workspace,inputHash).
+    // Resolve those rows here so repeated trials still render their real 改后 preview instead
+    // of the frontend's 「无预览」 failure (Issue #52 stage B UX R2 P1-A).
+    const itemKeyByInputHash = new Map<string, string>();
+    for (const row of latest.values()) {
+      if (
+        row.itemKey !== '' &&
+        !artifactsByItem.has(row.itemKey) &&
+        row.inputHash !== null &&
+        row.inputHash !== ''
+      ) {
+        itemKeyByInputHash.set(row.inputHash, row.itemKey);
+      }
+    }
+    const cachedByInputHash = new Map<string, ArtifactEnvelope>();
+    if (itemKeyByInputHash.size > 0) {
+      const cachedRows = await deps.db
+        .select()
+        .from(artifactsTable)
+        .where(
+          and(
+            eq(artifactsTable.workspaceId, deps.config.workspaceId),
+            inArray(artifactsTable.inputHash, [...itemKeyByInputHash.keys()]),
+          ),
+        );
+      for (const row of cachedRows) {
+        const envelope = toEnvelope(row);
+        if (outputArtifactId !== undefined && envelope.nodeId !== outputArtifactId) continue;
+        const expectedItemKey = itemKeyByInputHash.get(envelope.inputHash);
+        if (expectedItemKey === undefined) continue;
+        // Keep the strict item identity: a cached sibling must not preview this item.
+        if (
+          envelope.itemKey !== undefined &&
+          envelope.itemKey !== '' &&
+          envelope.itemKey !== expectedItemKey
+        ) {
+          continue;
+        }
+        cachedByInputHash.set(envelope.inputHash, envelope);
+      }
+    }
     const events = await deps.eventBus.replayAfterSeq(runId, 0);
 
     const items: RunNodeItemView[] = await Promise.all(
@@ -1487,7 +1539,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
         .filter((row) => row.itemKey !== '')
         .sort((left, right) => left.itemKey.localeCompare(right.itemKey))
         .map(async (row) => {
-          const artifact = artifactsByItem.get(row.itemKey);
+          const artifact =
+            artifactsByItem.get(row.itemKey) ??
+            (row.inputHash === null || row.inputHash === ''
+              ? undefined
+              : cachedByInputHash.get(row.inputHash));
           const itemEvents = events.filter(
             (event) => event.itemKey === row.itemKey || event.payload?.['itemKey'] === row.itemKey,
           );
