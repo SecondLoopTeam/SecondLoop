@@ -1,0 +1,194 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Source-level wiring locks for Issue #52 stage B (WP-B5).
+ *
+ * These pin the contract routes, the four Stitch screens' key copy and the shell wiring so a
+ * refactor cannot quietly drop a call site. Pure behaviour lives in `concurrency.test.ts`,
+ * `reviewItems.test.ts`, `trialScope` helpers and the component tests.
+ */
+
+const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
+const panel = readFileSync(new URL('./shell/NodeConcurrencyPanel.tsx', import.meta.url), 'utf8');
+const console_ = readFileSync(new URL('./shell/BatchReviewConsole.tsx', import.meta.url), 'utf8');
+const trial = readFileSync(new URL('./shell/TrialRunControls.tsx', import.meta.url), 'utf8');
+const topBar = readFileSync(new URL('./shell/TopBar.tsx', import.meta.url), 'utf8');
+const storage = readFileSync(new URL('./shell/StorageSettings.tsx', import.meta.url), 'utf8');
+const canvas = readFileSync(
+  new URL('../../../packages/ui-canvas/src/Canvas.tsx', import.meta.url),
+  'utf8',
+);
+const overlay = readFileSync(
+  new URL('../../../packages/ui-canvas/src/ConcurrencyOverlay.tsx', import.meta.url),
+  'utf8',
+);
+const artifactCard = readFileSync(
+  new URL('../../../packages/ui-canvas/src/ArtifactCard.tsx', import.meta.url),
+  'utf8',
+);
+
+describe('stage B API contract', () => {
+  it('wires the items + approval + auto-release + retry routes', () => {
+    expect(api).toContain('export function getNodeItems(');
+    expect(api).toMatch(/nodes\/\$\{encodeURIComponent\(nodeId\)\}\/items`/u);
+    expect(api).toContain('export function submitItemApproval(');
+    expect(api).toMatch(/items\/\$\{encodeURIComponent\(itemKey\)\}\/approval`/u);
+    expect(api).toContain('export function submitBatchApproval(');
+    expect(api).toContain('/items/batch-approval');
+    expect(api).toContain('export function putAutoRelease(');
+    expect(api).toContain('/auto-release');
+    expect(api).toContain("'PUT'");
+    expect(api).toContain('export function retryFailedItems(');
+    expect(api).toContain('/items/retry-failed');
+  });
+
+  it('wires the freeze-list + sample-trial + trialScope contract', () => {
+    expect(api).toContain('export function freezeList(');
+    expect(api).toContain('/freeze-list');
+    expect(api).toContain('export function sampleTrial(');
+    expect(api).toContain('/sample-trial');
+    expect(api).toContain('TrialScope');
+    expect(api).toContain('trialScope?: TrialScope');
+    expect(api).toContain('TrialScope');
+    expect(api).toContain('n?: number');
+    expect(api).toContain('itemKeys?: string[]');
+  });
+});
+
+describe('canvas flat-tiled concurrency visuals', () => {
+  it('renders both overlay layers with node items and trial badge', () => {
+    expect(canvas).toContain('ConcurrencyOverlay');
+    expect(canvas).toContain('layer="background"');
+    expect(canvas).toContain('layer="foreground"');
+    expect(canvas).toContain('nodeItems={nodeItems}');
+    expect(canvas).toContain('trialRun: trialRun === true');
+    expect(canvas).toContain('onOpenConcurrency');
+    expect(artifactCard).toContain('试跑预览');
+  });
+
+  it('draws swimlanes, fan-out strands, parallel tracks, convergence and ×N badges', () => {
+    expect(overlay).toContain('laneBadgeLabel');
+    expect(overlay).toContain('laneFanoutLabel');
+    expect(overlay).toContain('laneConvergenceLabel');
+    expect(overlay).toContain('fanoutStrandPaths');
+    expect(overlay).toContain('parallelTrackLines');
+    expect(overlay).toContain('convergenceStrandPaths');
+    expect(overlay).toContain('progressSummary');
+    expect(overlay).toContain('data-fanout-badge');
+    expect(overlay).toContain('data-concurrency-progress');
+    expect(overlay).toContain('border-dashed');
+  });
+});
+
+describe('right-hand step drawer concurrency section', () => {
+  it('mounts the panel for a lane step and passes the item state', () => {
+    expect(drawer).toContain('ConcurrencyStepPanel');
+    expect(drawer).toContain('laneForStep(graph, node.id)');
+    expect(drawer).toContain('itemsByNode');
+    expect(drawer).toContain('onItemApproval');
+    expect(drawer).toContain('onSampleTrial');
+    expect(drawer).toContain('onSetLineage');
+  });
+
+  it('restores the dual-mode switch, lineage switch, sample trial and hot-inherit bar', () => {
+    expect(panel).toContain('修改全体模板');
+    expect(panel).toContain('仅调单条');
+    expect(panel).toContain('当前修改将同步作用于全部');
+    expect(panel).toContain('独立新列表');
+    expect(panel).toContain('逐条对应（沿用原 ID）');
+    expect(panel).toContain('单条失败或剔除不发生错位');
+    expect(panel).toContain('挑 1 条样本单步试跑');
+    expect(panel).toContain('用此条试跑这一步');
+    expect(panel).toContain('改前（');
+    expect(panel).toContain('改后（');
+    expect(panel).toContain('串行合并队列');
+    expect(panel).toContain('查看版本');
+    expect(panel).toContain('保存模板');
+    expect(panel).toContain('保存并仅重跑失败的');
+    expect(panel).toContain('单条微调放行');
+  });
+});
+
+describe('full-screen batch review console + progress matrix', () => {
+  it('has the six filters and the streaming action bar', () => {
+    expect(console_).toContain('REVIEW_FILTERS');
+    expect(console_).toContain('采纳并放行 (Enter)');
+    expect(console_).toContain('驳回重跑此条 (R)');
+    expect(console_).toContain('剔除此条 (Del)');
+    expect(console_).toContain('放行当前全部已就绪项');
+    expect(console_).toContain('本节点后续新产出自动放行');
+    expect(console_).toContain('一键仅重试失败的');
+    expect(console_).toContain('查看此条 Agent 实时过程 / 网页接管');
+    expect(console_).toContain('可读排版');
+    expect(console_).toContain('原文编辑');
+  });
+
+  it('handles keyboard shortcuts and guards editable targets', () => {
+    expect(console_).toContain("event.key === 'Enter'");
+    expect(console_).toContain("event.key === 'Delete'");
+    expect(console_).toContain("event.key === 'r' || event.key === 'R'");
+    expect(console_).toContain('isEditableTarget(event.target)');
+    expect(console_).toContain('advanceFrom(key)');
+  });
+
+  it('ships the progress matrix with per-row retry and retry-failed', () => {
+    expect(console_).toContain('data-progress-matrix="true"');
+    expect(console_).toContain('并发进度矩阵');
+    expect(console_).toContain('单条重试');
+    expect(console_).toContain('一键仅重试失败项');
+    expect(console_).toContain('onRetryFailed([itemKey])');
+    expect(console_).toContain('text-excluded-ink line-through');
+    expect(console_).toContain('overflow-x-auto whitespace-nowrap');
+  });
+
+  it('is mounted and wired by the shell', () => {
+    expect(app).toContain('<BatchReviewConsole');
+    expect(app).toContain('handleItemApproval');
+    expect(app).toContain('handleBatchApproval');
+    expect(app).toContain('handleSetAutoRelease');
+    expect(app).toContain('handleRetryFailedItems');
+    expect(app).toContain('handleSampleTrial');
+    expect(app).toContain('pendingReviewText');
+    expect(app).toContain('data-pending-review-entry');
+  });
+});
+
+describe('trial-run three tiers + freeze list', () => {
+  it('sits beside the run button and posts trialScope', () => {
+    expect(topBar).toContain('trialSlot');
+    expect(topBar).toContain('concurrencyReviewSlot');
+    expect(app).toContain('<TrialRunControls');
+    expect(app).toContain('buildTrialScope(trialState)');
+    expect(app).toContain('...(trialScope === undefined ? {} : { trialScope })');
+    expect(app).toContain('setTrialRunIds');
+    expect(app).toContain('trialRun={trialRun}');
+    expect(app).toContain('handleTrialToFull');
+    expect(trial).toContain('试跑 1 条');
+    expect(trial).toContain('前 N 条');
+    expect(trial).toContain('手选');
+    expect(trial).toContain('全量');
+    expect(trial).toContain('冻结当前列表为测试数据');
+    expect(app).toContain('freezeList(targetRunId, activeFreezeNodeId)');
+    expect(app).toContain('freezeCandidates');
+  });
+});
+
+describe('stage A P2 cleanups', () => {
+  it('dedupes the snapshot banner and hides the draft-isolation banner during replay', () => {
+    expect(app).toMatch(/<span className="min-w-0 truncate">正在查看历史运行快照<\/span>/u);
+    expect(app).toContain('切回编辑草稿');
+    expect(app).not.toContain('正在查看历史运行快照 · 切回编辑草稿');
+    expect(app).toMatch(/drifted=\{!viewingSnapshot && run !== null && run\.graphVersion < preview\.revision\}/u);
+    // The drawer's read-only banner carries the same snapshot copy + exit action.
+    expect(drawer).toContain('正在查看历史运行快照');
+    expect(drawer).toContain('onExitSnapshot');
+    expect(app).toContain('onExitSnapshot={() => setSnapshotDismissed(true)}');
+  });
+
+  it('clears the stale auto-prune notice the moment the switch is toggled', () => {
+    expect(storage).toMatch(/setFeedback\(\(current\) =>[\s\S]*?startsWith\('自动清理未启用'\)[\s\S]*?\? null : current/u);
+  });
+});

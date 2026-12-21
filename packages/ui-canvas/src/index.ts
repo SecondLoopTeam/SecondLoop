@@ -202,6 +202,39 @@ export type {
   TextDiffSegment,
 } from './ArtifactDiffView.js';
 export { StepCard } from './StepCard.js';
+export {
+  STACK_LAYERS,
+  aggregateItemProgress,
+  convergenceStrandPaths,
+  deriveConcurrencyLanes,
+  fanoutStrandPaths,
+  isRuntimeCount,
+  isWholeListEdge,
+  itemCountBadge,
+  laneBadgeLabel,
+  laneConvergenceLabel,
+  laneCounts,
+  laneFanoutLabel,
+  laneForStep,
+  normalizeItemState,
+  parallelTrackLines,
+  progressSegments,
+  progressSummary,
+  stackOffset,
+} from './concurrency.js';
+export type {
+  ConcurrencyLane,
+  ConcurrencyLaneKind,
+  ItemProgress,
+  ItemUiState,
+} from './concurrency.js';
+export { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+export type {
+  ConcurrencyOverlayProps,
+  FlowBox,
+  ViewportLike,
+} from './ConcurrencyOverlay.js';
+
 export { Canvas } from './Canvas.js';
 export type { CanvasHandle, CanvasProps } from './Canvas.js';
 

@@ -309,7 +309,15 @@ export function StorageSettings() {
                   className="peer sr-only"
                   checked={retention?.autoPruneEnabled === true}
                   disabled={retention === null || saving}
-                  onChange={(event) => void persist({ autoPruneEnabled: event.target.checked })}
+                  onChange={(event) => {
+                    // P2 (Issue #52 stage B): toggling the switch makes the leftover
+                    // 「自动清理未启用…」 cleanup notice stale — clear it at once instead of
+                    // leaving it under the switch until the next cleanup attempt.
+                    setFeedback((current) =>
+                      current !== null && current.startsWith('自动清理未启用') ? null : current,
+                    );
+                    void persist({ autoPruneEnabled: event.target.checked });
+                  }}
                 />
                 <span className="relative h-[18px] w-8 rounded-full bg-border transition-colors after:absolute after:left-[2px] after:top-[2px] after:h-[14px] after:w-[14px] after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-solid peer-checked:after:translate-x-[14px] peer-focus-visible:ring-2 peer-focus-visible:ring-focus-ring" />
                 <span className="font-label-md text-label-md text-text-secondary">

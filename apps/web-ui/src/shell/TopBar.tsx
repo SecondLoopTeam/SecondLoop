@@ -37,6 +37,10 @@ export interface TopBarProps {
   isDark: boolean;
   /** The build status pill + resume badge, when a build job is live (Issue #35). */
   buildSlot?: ReactNode;
+  /** Trial-run sampling + freeze-list controls beside the run button (Issue #52 stage B). */
+  trialSlot?: ReactNode;
+  /** The aggregate 「1 处待拍板（待审 12/20）」 entry into the batch review console. */
+  concurrencyReviewSlot?: ReactNode;
   /** A draft edit that no in-flight run will see; the banner names it. */
   onOpenWorkflowMenu(): void;
   onOpenRunMenu(): void;
@@ -161,6 +165,7 @@ export function TopBar(props: TopBarProps) {
           </span>
         </div>
 
+        {props.trialSlot ?? null}
         <BarButton
           onClick={props.onRun}
           primary
@@ -175,6 +180,7 @@ export function TopBar(props: TopBarProps) {
           <span className="hidden sm:inline">停止</span>
         </BarButton>
 
+        {props.concurrencyReviewSlot ?? null}
         {props.pendingApprovals > 0 || props.pendingLogins > 0 ? (
           <PendingButton
             labels={pendingLabels(props)}

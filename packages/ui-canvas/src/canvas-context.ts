@@ -163,6 +163,8 @@ export interface CanvasRuntimeValue extends CanvasActions {
    * already no-ops the underlying mutations, but the controls must also read as read-only.
    */
   readOnly?: boolean;
+  /** True while the selected run was started with a trial scope (Issue #52 stage B). */
+  trialRun?: boolean;
   /** Diagnostics of the last applied mutation batch, shown under the canvas. */
   diagnostics: readonly TypeDiagnostic[];
 }

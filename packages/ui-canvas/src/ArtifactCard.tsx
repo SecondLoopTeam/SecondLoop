@@ -641,6 +641,14 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 {diffBadgeLabel(diffBadge)}
               </span>
             )}
+            {runtime.trialRun === true ? (
+              <span
+                data-trial-preview-badge="true"
+                className="inline-flex items-center gap-1 rounded-[4px] border border-trial-preview-ink/30 bg-trial-preview-bg px-1.5 py-0.5 font-label-sm text-label-sm text-trial-preview-ink"
+              >
+                试跑预览
+              </span>
+            ) : null}
             {data.typeState === 'valid' ? null : (
               <button
                 type="button"
