@@ -1978,6 +1978,8 @@ export function App() {
   const sharedPersistRunningRef = useRef(false);
 
   const flushSharedPersist = useCallback(async (): Promise<void> => {
+    // A frozen history snapshot must never write the draft (Issue #52 P1-2).
+    if (viewingSnapshotRef.current) return;
     if (sharedPersistRunningRef.current) return;
     sharedPersistRunningRef.current = true;
     try {
@@ -2030,6 +2032,7 @@ export function App() {
    */
   const persistSharedSettings = useCallback(
     (next: BlackboardSnapshot, label: string): void => {
+      if (viewingSnapshotRef.current) return;
       sharedPersistPendingRef.current = { next, label };
       void flushSharedPersist();
     },
@@ -3301,6 +3304,7 @@ export function App() {
    */
   const handleUploadSharedAssets = useCallback(
     async (files: File[], options: SharedAssetUploadOptions = {}) => {
+      if (viewingSnapshotRef.current) return;
       if (files.length === 0) return;
       // An upload is its own proposal; cancel a pending debounced blackboard edit so the two
       // snapshots cannot race and overwrite each other (Issue #33 P2-3).
@@ -3379,6 +3383,7 @@ export function App() {
    */
   const handleSaveSecret = useCallback(
     async (key: string, value: string, previousKey?: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       if (graph === null) return;
       const prev = previousKey ?? key;
       const base = normalizeBlackboard(
@@ -3446,6 +3451,7 @@ export function App() {
    */
   const handleRenameSecret = useCallback(
     async (oldKey: string, newKey: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       if (graph === null || oldKey === newKey) return;
       const base = normalizeBlackboard(
         blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
@@ -4525,6 +4531,7 @@ export function App() {
    */
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
+      if (viewingSnapshotRef.current) return;
       workbench.setBlackboard(next);
       pendingBlackboardRef.current = next;
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
@@ -5089,6 +5096,7 @@ export function App() {
       <div className="relative flex min-h-0 flex-1">
         <SharedSettingsRail
           blackboard={blackboard}
+          readOnly={viewingSnapshot}
           onChange={handleBlackboardChange}
           count={
             normalizeBlackboard(blackboard).params.length +
