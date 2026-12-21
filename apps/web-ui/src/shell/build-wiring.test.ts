@@ -69,8 +69,8 @@ describe('R1 UX fixes', () => {
   it('fits the settled canvas once with padding after it mounts', () => {
     expect(app).toContain('fitAfterBuildRef.current = true');
     expect(app).toMatch(/if \(!fitAfterBuildRef\.current\) return;[\s\S]*?setFitViewKey/u);
-    expect(canvas).toContain("fitViewOptions={{ padding: '15%' }}");
-    expect(canvas).toContain("fitView({ padding: '15%', duration: 200 })");
+    expect(canvas).toContain("fitViewOptions={{ padding: '48px' }}");
+    expect(canvas).toContain("fitView({ padding: '48px', duration: 200 })");
   });
 
   it('guards an empty edited request before regenerating', () => {

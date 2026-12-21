@@ -1,0 +1,33 @@
+{
+  "targetType": "web",
+  "name": "canvas-fit-padding-fix",
+  "description": "S 级快修 2A 定向验收：1280×900 与 1440×900 明暗双主题下 p0-run-path 默认适配（不点放大）应保持 standard LOD（1280 默认 48% ≥ 40%），失败步骤卡/失败产物卡底部「仅重试此步 / 重跑下游」直接可见、不贴边裁切，overlap 零命中。前置：node .ux-audit/p0-fixtures.mjs seed；不点真实重跑。",
+  "url": "{{baseUrl}}/?graph=p0-run-path",
+  "steps": [
+    { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
+    { "name": "open-1280", "action": "goto", "url": "{{baseUrl}}/?graph=p0-run-path" },
+    { "name": "settle-1280", "action": "wait", "ms": 3500 },
+    { "name": "zoom-1280-default", "action": "assert", "expect": { "text": "48%" } },
+    { "name": "retry-1280-light", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "downstream-1280-light", "action": "assert", "expect": { "text": "重跑下游" }, "screenshot": "viewport" },
+    { "name": "probe-1280-light", "action": "assert", "probe": ["overlap"] },
+    { "name": "to-dark-1280", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle-1280", "action": "wait", "ms": 700 },
+    { "name": "retry-1280-dark", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "downstream-1280-dark", "action": "assert", "expect": { "text": "重跑下游" }, "screenshot": "viewport" },
+    { "name": "probe-1280-dark", "action": "assert", "probe": ["overlap"] },
+    { "name": "to-light-1280", "action": "click", "target": "切换到明色" },
+    { "name": "light-settle-1280", "action": "wait", "ms": 500 },
+    { "name": "desktop-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open-1440", "action": "goto", "url": "{{baseUrl}}/?graph=p0-run-path" },
+    { "name": "settle-1440", "action": "wait", "ms": 3500 },
+    { "name": "retry-1440-light", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "downstream-1440-light", "action": "assert", "expect": { "text": "重跑下游" }, "screenshot": "viewport" },
+    { "name": "probe-1440-light", "action": "assert", "probe": ["overlap"] },
+    { "name": "to-dark-1440", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle-1440", "action": "wait", "ms": 700 },
+    { "name": "retry-1440-dark", "action": "assert", "expect": { "text": "仅重试此步" } },
+    { "name": "downstream-1440-dark", "action": "assert", "expect": { "text": "重跑下游" }, "screenshot": "viewport" },
+    { "name": "probe-1440-dark", "action": "assert", "probe": ["overlap"] }
+  ]
+}

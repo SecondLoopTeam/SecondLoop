@@ -501,7 +501,14 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         else fitPendingRef.current = false;
         return;
       }
-      void fitView({ padding: '15%', duration: 200 });
+      // A fixed pixel padding, not a percentage: @xyflow/system turns '15%' into
+      // 0.15 × viewport on *each* side, which on a 1280-wide canvas strips ~30% of the
+      // usable area and drags a typical multi-branch failure graph's fit zoom below
+      // OVERVIEW_MAX_ZOOM (0.4) — hiding the card recovery buttons until the operator
+      // zooms in. 48px keeps the comfortable gutter without over-compressing mid-size
+      // canvases, and is negligible relative to a very large graph, so its whole-graph
+      // fit stays intact. Same value on all three fit paths below and fitViewOptions.
+      void fitView({ padding: '48px', duration: 200 });
     };
     first = requestAnimationFrame(() => {
       second = requestAnimationFrame(run);
@@ -613,7 +620,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       if (!fitPendingRef.current) return;
       requestAnimationFrame(() => {
         if (fitPendingRef.current && currentViewportSize() !== null) {
-          void fitView({ padding: '15%', duration: 0 });
+          void fitView({ padding: '48px', duration: 0 });
         }
       });
     });
@@ -921,7 +928,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         minZoom={MIN_CANVAS_ZOOM}
         maxZoom={MAX_CANVAS_ZOOM}
         fitView
-        fitViewOptions={{ padding: '15%' }}
+        fitViewOptions={{ padding: '48px' }}
         proOptions={{ hideAttribution: true }}
         onError={(code, message) => onError?.(new Error(`${code}: ${message}`))}
       >
