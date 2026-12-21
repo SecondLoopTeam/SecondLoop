@@ -98,8 +98,12 @@ export function scrubKnownSecrets(text: string, values: readonly string[]): stri
 const CREDENTIAL_ASSIGNMENT =
   /("?)\b(passphrase|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|client[_-]?secret|refresh[_-]?token|auth[_-]?token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}]+)/gi;
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/g;
+const BASIC_AUTH = /\b(Authorization\s*:\s*Basic)\s+[A-Za-z0-9+/=]+/gi;
+const COOKIE_HEADER = /\b((?:set-)?cookie)\s*[:=]\s*[^\s;]+(?:\s*;\s*[^\s=;]+=[^\s;]+)*/gi;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
+const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
+const SLACK_TOKEN = /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g;
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*?-----END[^-]*PRIVATE KEY-----/g;
 const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/gi;
@@ -123,8 +127,12 @@ export function scrubPatterns(text: string): string {
     },
   );
   out = out.replace(BEARER_TOKEN, `Bearer ${SCRUB_PLACEHOLDER}`);
+  out = out.replace(BASIC_AUTH, (_match, scheme: string) => `${scheme} ${SCRUB_PLACEHOLDER}`);
+  out = out.replace(COOKIE_HEADER, (_match, name: string) => `${name}=${SCRUB_PLACEHOLDER}`);
   out = out.replace(AWS_ACCESS_KEY, SCRUB_PLACEHOLDER);
   out = out.replace(OPENAI_KEY, SCRUB_PLACEHOLDER);
+  out = out.replace(GITHUB_TOKEN, SCRUB_PLACEHOLDER);
+  out = out.replace(SLACK_TOKEN, SCRUB_PLACEHOLDER);
   out = out.replace(PRIVATE_KEY_BLOCK, SCRUB_PLACEHOLDER);
   // Keep the scheme and username, mask only the credential component.
   out = out.replace(URL_USERINFO, (_match, scheme: string, user: string) => {

@@ -32,6 +32,14 @@ const META_SUFFIX = '.meta';
 export const WORKSPACE_KEY_PREFIX = 'ws';
 
 export function workspaceObjectKey(workspaceId: string, key: string): string {
+  if (
+    workspaceId === '' ||
+    workspaceId.includes('/') ||
+    workspaceId.includes('..') ||
+    workspaceId.includes('\0')
+  ) {
+    throw new Error(`invalid workspaceId: ${JSON.stringify(workspaceId)}`);
+  }
   const normalized = key.replace(/^\/+/, '');
   return `${WORKSPACE_KEY_PREFIX}/${workspaceId}/${normalized}`;
 }
@@ -152,16 +160,48 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
   const WORKSPACE_READ_PREFIX = `${WORKSPACE_KEY_PREFIX}/`;
 
   /**
-   * The legacy key behind a `ws/<workspaceId>/<legacy>` path, or null when `key` is not in
-   * the workspace namespace. Used only for the read fallback below.
+   * Legacy prefixes that were global before Issue #52 and are not workspace-scoped, so a
+   * workspace-scoped read may safely fall back to them. `uploads/` is deliberately excluded:
+   * it is workspace-scoped by path (`uploads/<workspaceId>/...`) and is validated separately.
    */
-  function legacyKeyFor(key: string): string | null {
+  const LEGACY_GLOBAL_PREFIXES = ['artifacts/', 'runs/'] as const;
+  const LEGACY_UPLOADS_PREFIX = 'uploads/';
+
+  /**
+   * The workspace id and legacy key behind a `ws/<workspaceId>/<legacy>` path, or null when
+   * `key` is not in the workspace namespace. Used only for the read fallback below.
+   */
+  function legacyKeyFor(key: string): { workspaceId: string; legacy: string } | null {
     if (!key.startsWith(WORKSPACE_READ_PREFIX)) return null;
     const rest = key.slice(WORKSPACE_READ_PREFIX.length);
     const slash = rest.indexOf('/');
     if (slash <= 0) return null;
+    const workspaceId = rest.slice(0, slash);
     const legacy = rest.slice(slash + 1);
-    return legacy === '' ? null : legacy;
+    if (legacy === '') return null;
+    return { workspaceId, legacy };
+  }
+
+  /**
+   * Whether `legacy` may be served as a fallback for `workspaceId`. This is the cross-tenant
+   * boundary: a fallback must never read an object belonging to another workspace.
+   *
+   * - A `ws/...` legacy is *not* a legacy key: stripping `ws/<other>/` must never expose a
+   *   nested tenant's workspace object, so it is rejected outright.
+   * - `artifacts/...` and `runs/...` are global pre-#52 prefixes and are allowed.
+   * - `uploads/<ws>/...` is workspace-scoped by path, so `<ws>` must equal the requesting
+   *   workspace; anything else is a cross-tenant read and is rejected.
+   */
+  function isAllowedLegacyFallback(workspaceId: string, legacy: string): boolean {
+    if (legacy.startsWith(WORKSPACE_READ_PREFIX)) return false;
+    if (LEGACY_GLOBAL_PREFIXES.some((prefix) => legacy.startsWith(prefix))) return true;
+    if (legacy.startsWith(LEGACY_UPLOADS_PREFIX)) {
+      const rest = legacy.slice(LEGACY_UPLOADS_PREFIX.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) return false;
+      return rest.slice(0, slash) === workspaceId;
+    }
+    return false;
   }
 
   async function isFile(path: string): Promise<boolean> {
@@ -176,8 +216,14 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
    */
   async function resolveReadableKey(key: string): Promise<string> {
     if (await isFile(resolveObjectPath(key))) return key;
-    const legacy = legacyKeyFor(key);
-    if (legacy !== null && (await isFile(resolveObjectPath(legacy)))) return legacy;
+    const fallback = legacyKeyFor(key);
+    if (
+      fallback !== null &&
+      isAllowedLegacyFallback(fallback.workspaceId, fallback.legacy) &&
+      (await isFile(resolveObjectPath(fallback.legacy)))
+    ) {
+      return fallback.legacy;
+    }
     return key;
   }
 
@@ -197,7 +243,12 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
   }
 
   async function listObjects(prefix: string): Promise<StorageObjectRef[]> {
-    const clean = prefix.replace(/^\/+/, '');
+    // A leading slash is not a valid storage prefix; silently stripping it used to turn an
+    // invalid prefix into a root scan. Reject it instead.
+    if (prefix.startsWith('/')) {
+      throw new Error(`invalid list prefix: must not start with '/': ${JSON.stringify(prefix)}`);
+    }
+    const clean = prefix;
     let baseDir: string;
     if (clean === '') {
       baseDir = root;
@@ -217,6 +268,15 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
   }
 
   async function deleteObjects(params: DeleteObjectsParams): Promise<number> {
+    if (params.prefix !== undefined) {
+      // An empty or slash-only prefix normalises to the storage root; treating it as a prefix
+      // would delete every workspace's objects. Reject it rather than delete everything.
+      if (params.prefix.replace(/\/+/g, '') === '') {
+        throw new Error(
+          `invalid delete prefix: refusing to delete the storage root: ${JSON.stringify(params.prefix)}`,
+        );
+      }
+    }
     const targets = new Set<string>(params.keys ?? []);
     if (params.prefix !== undefined) {
       for (const object of await listObjects(params.prefix)) targets.add(object.key);

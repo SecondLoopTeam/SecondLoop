@@ -292,3 +292,65 @@ describe('LocalStorage workspace key prefix + legacy double-read (Issue #52)', (
     await expect(storage.listObjects(prefix)).resolves.toEqual([]);
   });
 });
+
+describe('LocalStorage cross-tenant fallback rejection (P0-1)', () => {
+  const bytes = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+
+  it('refuses to fall back across tenants via a nested ws/ key', async () => {
+    const wsA = uid('ws-a');
+    const wsB = uid('ws-b');
+    // ws-A owns a workspace-namespaced object.
+    const target = workspaceObjectKey(wsA, `runs/${uid('run')}/shot.png`);
+    await storage.putObject(target, bytes('tenant-a-bytes'), 'image/png');
+
+    // ws-B asks within its own namespace but nests ws-A's whole workspace key inside it.
+    const attack = workspaceObjectKey(wsB, target);
+    await expect(storage.readObject(attack)).rejects.toThrow();
+    await expect(storage.getDownloadUrl(attack)).rejects.toThrow();
+  });
+
+  it("refuses to fall back to another tenant's uploads/ object", async () => {
+    const wsA = uid('ws-a');
+    const wsB = uid('ws-b');
+    // Legacy uploads are workspace-scoped by path: uploads/<workspaceId>/<uuid>.
+    const legacyUpload = `uploads/${wsA}/${randomUUID()}.png`;
+    await storage.putObject(legacyUpload, bytes('upload-a-bytes'), 'image/png');
+
+    const attack = workspaceObjectKey(wsB, legacyUpload);
+    await expect(storage.readObject(attack)).rejects.toThrow();
+    await expect(storage.getDownloadUrl(attack)).rejects.toThrow();
+
+    // The owning workspace still resolves its own legacy upload through the new namespace.
+    const own = workspaceObjectKey(wsA, legacyUpload);
+    expect(new TextDecoder().decode(await storage.readObject(own))).toBe('upload-a-bytes');
+  });
+
+  it('rejects a non-whitelisted legacy prefix', async () => {
+    const ws = uid('ws');
+    await storage.putObject('secrets/global.txt', bytes('global'), 'text/plain');
+    // `secrets/...` is not an allowed legacy prefix, so no cross-namespace fallback occurs.
+    const attack = workspaceObjectKey(ws, 'secrets/global.txt');
+    await expect(storage.readObject(attack)).rejects.toThrow();
+  });
+});
+
+describe('LocalStorage prefix guards (P0-3)', () => {
+  it('deleteObjects refuses an empty or slash-only prefix', async () => {
+    await expect(storage.deleteObjects({ prefix: '' })).rejects.toThrow();
+    await expect(storage.deleteObjects({ prefix: '/' })).rejects.toThrow();
+    await expect(storage.deleteObjects({ prefix: '///' })).rejects.toThrow();
+  });
+
+  it('listObjects rejects a prefix with a leading slash instead of treating it as root', async () => {
+    await expect(storage.listObjects('/')).rejects.toThrow();
+    await expect(storage.listObjects('/artifacts')).rejects.toThrow();
+  });
+
+  it('workspaceObjectKey validates the workspaceId', () => {
+    expect(() => workspaceObjectKey('', 'a')).toThrow();
+    expect(() => workspaceObjectKey('ws/other', 'a')).toThrow();
+    expect(() => workspaceObjectKey('..', 'a')).toThrow();
+    expect(() => workspaceObjectKey('ws-A/..', 'a')).toThrow();
+    expect(() => workspaceObjectKey('ws\u0000A', 'a')).toThrow();
+  });
+});

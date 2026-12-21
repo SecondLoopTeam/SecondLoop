@@ -89,6 +89,32 @@ describe('scrubPatterns', () => {
     expect(scrubPatterns(`key ${OPENAI_KEY}`)).toBe('key ***');
   });
 
+  it('scrubs Cookie and Set-Cookie header values', () => {
+    // Built from ASCII pieces so the source never stores a credential-shaped literal.
+    const session = 'session=' + 'a'.repeat(20);
+    const csrf = 'csrf=' + 'b'.repeat(20);
+    expect(scrubPatterns(`Cookie: ${session}; ${csrf}`)).toBe('Cookie=***');
+    expect(scrubPatterns(`Set-Cookie: ${session} HttpOnly`)).toBe(
+      'Set-Cookie=*** HttpOnly',
+    );
+  });
+
+  it('scrubs HTTP Basic credentials, keeping the scheme', () => {
+    const basic = 'Basic ' + btoa('user:pass');
+    expect(scrubPatterns(`Authorization: ${basic}`)).toBe('Authorization: Basic ***');
+  });
+
+  it('scrubs GitHub and Slack token prefixes', () => {
+    const ghp = 'ghp_' + 'a'.repeat(36);
+    const pat = 'github_pat_' + 'b'.repeat(30);
+    expect(scrubPatterns(`x ${ghp} y`)).toBe('x *** y');
+    expect(scrubPatterns(`x ${pat} y`)).toBe('x *** y');
+    for (const prefix of ['xoxb', 'xoxp', 'xoxa', 'xoxr', 'xoxs', 'xoxo']) {
+      const token = `${prefix}-` + '1'.repeat(12);
+      expect(scrubPatterns(`x ${token} y`)).toBe('x *** y');
+    }
+  });
+
   it('scrubs userinfo credentials in URLs but keeps scheme and username', () => {
     expect(scrubPatterns(URL_WITH_PASSWORD)).toBe('https://user:***@example.com/path');
   });
