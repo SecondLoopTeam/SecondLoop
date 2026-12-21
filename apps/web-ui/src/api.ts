@@ -503,15 +503,30 @@ export function deleteRun(runId: string): Promise<DeleteRunResponse> {
   return sendJson<DeleteRunResponse>(`/runs/${encodeURIComponent(runId)}`, 'DELETE');
 }
 
+/** The persisted bookmark/lock state returned by `PUT /runs/:runId/favorite`. */
+export interface RunFavoriteResponse {
+  runId: string;
+  favorite: boolean;
+  /** ISO timestamp when locked, or `null` when unlocked. */
+  lockedAt: string | null;
+}
+
 /**
- * Toggle the 「收藏锁定」 star on a run.
+ * Bookmark / lock one run (`PUT /runs/:runId/favorite`).
  *
- * The task's frozen contract lists the delete route but not the favorite one; this is the
- * sub-resource the UI assumes (`PUT /api/runs/:runId/favorite`). It is isolated here so a
- * backend that picks a different shape only has to change this one function.
+ * `favorite` drives the ⭐ star; `locked` sets or clears `locked_at`, which makes DELETE answer
+ * 409 `run_locked` until cleared. At least one field is required by the route. The persisted
+ * state comes back so the toggle reconciles to the server instead of drifting.
  */
-export function setRunFavorite(runId: string, favorite: boolean): Promise<void> {
-  return send(`/runs/${encodeURIComponent(runId)}/favorite`, 'PUT', { favorite });
+export function setRunFavorite(
+  runId: string,
+  patch: { favorite?: boolean; locked?: boolean },
+): Promise<RunFavoriteResponse> {
+  return sendJson<RunFavoriteResponse>(
+    `/runs/${encodeURIComponent(runId)}/favorite`,
+    'PUT',
+    patch,
+  );
 }
 
 /* ------------------------------------------------------------------ *

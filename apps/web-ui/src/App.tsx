@@ -136,6 +136,7 @@ import {
   saveSharedSecret,
   saveSettings,
   saveWorkbench,
+  setRunFavorite,
   startRun,
   steerNode,
   stopBuildJob,
@@ -192,6 +193,7 @@ import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
 import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
+import { ConfirmDialog } from './shell/ConfirmDialog.js';
 import { buildCommands } from './shell/command-registry.js';
 import { CommandPalette } from './shell/CommandPalette.js';
 import { RunDataPanel } from './shell/RunDataPanel.js';
@@ -200,7 +202,7 @@ import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { useRunView } from './useRunView.js';
-import { topologyDiffersFromDraft } from './run-extras.js';
+import { isRunLockedConflict, topologyDiffersFromDraft } from './run-extras.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import {
   PROPOSAL_CONFLICT_MESSAGE,
@@ -767,6 +769,11 @@ export function App() {
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
   const [runCursor, setRunCursor] = useState<string | null>(null);
+  /**
+   * A run whose deletion was refused because it is locked (Issue #52). Set from the DELETE
+   * 409 `run_locked` branch; the shell renders an unlock confirmation for it.
+   */
+  const [deleteBlockedRunId, setDeleteBlockedRunId] = useState<string | null>(null);
 
   /*
    * The frozen graph of the selected run, for historical-snapshot replay (Issue #52 §3).
@@ -1369,6 +1376,32 @@ export function App() {
   const runId = run?.runId ?? null;
   /** Per-node run state, shared by the drawer's status pills and the step overview. */
   const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
+
+  /*
+   * Reconcile the selected run's persisted bookmark/lock from its `RunView` (Issue #52).
+   *
+   * The history list carries favorite/lockedAt too, but a deep link (`?run=`) can load the run
+   * before its list row is present, and a toggle elsewhere may have moved the state. Writing
+   * the RunView's authoritative values into the matching row keeps the ⭐/🔒 badge correct on
+   * load without waiting for the next poll. Only touched when the values actually differ.
+   */
+  useEffect(() => {
+    if (run === null) return;
+    const favorite = run.favorite ?? false;
+    const lockedAt = run.lockedAt ?? null;
+    setRunHistory((list) => {
+      let changed = false;
+      const next = list.map((entry) => {
+        if (entry.runId !== run.runId) return entry;
+        if ((entry.favorite ?? false) === favorite && (entry.lockedAt ?? null) === lockedAt) {
+          return entry;
+        }
+        changed = true;
+        return { ...entry, favorite, lockedAt } as RunHistoryEntry;
+      });
+      return changed ? next : list;
+    });
+  }, [run]);
 
   /**
    * The run state and fork counts the size estimate reads, keyed by node id.
@@ -4223,42 +4256,96 @@ export function App() {
   }, [activeGraphId, reportError, runCursor]);
 
   /**
-   * Toggle 「收藏锁定」.
+   * Toggle 「收藏锁定」 and persist it (`PUT /runs/:runId/favorite`).
    *
-   * The favorites/locked state is a local, optimistic micro-interaction this stage: the frozen
-   * API contract this work package was handed lists DELETE but no favorite route, so there is
-   * no endpoint to persist it yet. The toggle still drives the design's lock badge and the
-   * delete-disabled state in-session. `setRunFavorite` in `api.ts` marks the route the moment
-   * the backend adds one; wiring it here is a one-line change.
+   * The design treats a starred run as locked: starring sets both `favorite` and `locked`, so
+   * the run is exempt from pruning and DELETE refuses it until unlocked. The row flips
+   * optimistically, then reconciles to the server's returned `{favorite, lockedAt}`; a failure
+   * reverts to the previous state so the badge never lies.
    */
-  const handleToggleRunFavorite = useCallback((runId: string, favorite: boolean) => {
-    setRunHistory((list) =>
-      list.map((entry) =>
-        entry.runId === runId
-          ? ({
-              ...entry,
-              favorite,
-              lockedAt: favorite ? new Date().toISOString() : null,
-            } as RunHistoryEntry)
-          : entry,
-      ),
-    );
+  const handleToggleRunFavorite = useCallback(
+    (runId: string, favorite: boolean) => {
+      let previous: { favorite?: boolean; lockedAt?: string | null } | undefined;
+      setRunHistory((list) =>
+        list.map((entry) => {
+          if (entry.runId !== runId) return entry;
+          previous = { favorite: entry.favorite ?? false, lockedAt: entry.lockedAt ?? null };
+          return {
+            ...entry,
+            favorite,
+            lockedAt: favorite ? new Date().toISOString() : null,
+          } as RunHistoryEntry;
+        }),
+      );
+      void setRunFavorite(runId, { favorite, locked: favorite })
+        .then((saved) => {
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId
+                ? ({ ...entry, favorite: saved.favorite, lockedAt: saved.lockedAt } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+        })
+        .catch((cause: unknown) => {
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId && previous !== undefined
+                ? ({ ...entry, ...previous } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+          reportError(cause);
+        });
+    },
+    [reportError],
+  );
+
+  /** Delete one run and drop it from the list; the selection follows the newest on its own. */
+  const deleteRunNow = useCallback(async (runId: string): Promise<void> => {
+    await deleteRun(runId);
+    setRunHistory((list) => list.filter((entry) => entry.runId !== runId));
+    if (selectedRunIdRef.current === runId) setSelectedRunId(null);
   }, []);
 
-  /** Delete one run after confirmation; a locked run's 4xx message is surfaced verbatim. */
+  /**
+   * Delete one run after confirmation. A locked run answers 409 `run_locked`; that is not a
+   * generic failure, so it opens an unlock prompt instead of a red error banner.
+   */
   const handleDeleteRun = useCallback(
     (runId: string) => {
+      void deleteRunNow(runId).catch((cause: unknown) => {
+        if (isRunLockedConflict(cause)) {
+          setDeleteBlockedRunId(runId);
+          return;
+        }
+        reportError(cause);
+      });
+    },
+    [deleteRunNow, reportError],
+  );
+
+  /** From the locked-delete prompt: clear the lock, then retry the delete. */
+  const handleUnlockAndDelete = useCallback(
+    (runId: string) => {
+      setDeleteBlockedRunId(null);
       void (async () => {
         try {
-          await deleteRun(runId);
-          setRunHistory((list) => list.filter((entry) => entry.runId !== runId));
-          if (selectedRunIdRef.current === runId) setSelectedRunId(null);
+          const saved = await setRunFavorite(runId, { favorite: false, locked: false });
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId
+                ? ({ ...entry, favorite: saved.favorite, lockedAt: saved.lockedAt } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+          await deleteRunNow(runId);
         } catch (cause) {
           reportError(cause);
         }
       })();
     },
-    [reportError],
+    [deleteRunNow, reportError],
   );
 
   const handleEditSourceInput = useCallback(
@@ -5757,6 +5844,18 @@ export function App() {
           busy={decisionPending}
           sharedSettings={reviewSharedSettings}
           sharedAssets={reviewSharedAssets}
+        />
+      )}
+
+      {deleteBlockedRunId === null ? null : (
+        <ConfirmDialog
+          title="该运行已锁定"
+          message="该运行已收藏锁定，无法删除。是否先解除锁定并重新删除？"
+          confirmLabel="解除锁定并删除"
+          cancelLabel="取消"
+          tone="danger"
+          onConfirm={() => handleUnlockAndDelete(deleteBlockedRunId)}
+          onCancel={() => setDeleteBlockedRunId(null)}
         />
       )}
 

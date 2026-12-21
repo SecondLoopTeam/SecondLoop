@@ -59,6 +59,21 @@ describe('run history favorite / delete', () => {
     expect(api).toMatch(/export function deleteRun\(/u);
     expect(api).toMatch(/`\/runs\/\$\{encodeURIComponent\(runId\)\}`/u);
     expect(api).toMatch(/export function setRunFavorite\(/u);
+    expect(api).toMatch(/\/runs\/\$\{encodeURIComponent\(runId\)\}\/favorite/u);
+  });
+
+  it('persists the star-and-lock toggle through the API', () => {
+    expect(app).toMatch(/setRunFavorite\(runId, \{ favorite, locked: favorite \}\)/u);
+  });
+
+  it('restores star/lock from the RunView on load', () => {
+    expect(app).toMatch(/run\.favorite \?\? false/u);
+    expect(app).toMatch(/run\.lockedAt \?\? null/u);
+  });
+
+  it('turns a locked DELETE (409) into an unlock prompt', () => {
+    expect(app).toMatch(/isRunLockedConflict\(cause\)/u);
+    expect(app).toMatch(/<ConfirmDialog[\s\S]*?解除锁定并删除/u);
   });
 
   it('wires both actions into the history menu', () => {

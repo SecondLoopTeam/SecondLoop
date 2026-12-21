@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasStreamEvent, GraphIR, RunHistoryEntry } from '@secondloop/core';
+import { ApiRequestError } from '@secondloop/ui-canvas';
 import {
   eventToolResultSummary,
   graphTopologyKey,
   isRunFavorite,
   isRunLocked,
+  isRunLockedConflict,
   nodeLogs,
   nodeScreenshotUrl,
   nodeToolResultSummary,
@@ -83,5 +85,18 @@ describe('node extras', () => {
     const event = { payload: { toolResultSummary: '40 rows' } } as unknown as CanvasStreamEvent;
     expect(eventToolResultSummary(event)).toBe('40 rows');
     expect(eventToolResultSummary({ payload: {} } as unknown as CanvasStreamEvent)).toBeUndefined();
+  });
+});
+
+describe('isRunLockedConflict', () => {
+  it('recognises the 409 locked-run refusal', () => {
+    const locked = new ApiRequestError(409, { error: 'run_locked' });
+    expect(isRunLockedConflict(locked)).toBe(true);
+  });
+
+  it('does not treat other failures as a lock conflict', () => {
+    expect(isRunLockedConflict(new ApiRequestError(404, { error: 'not found' }))).toBe(false);
+    expect(isRunLockedConflict(new Error('boom'))).toBe(false);
+    expect(isRunLockedConflict(undefined)).toBe(false);
   });
 });

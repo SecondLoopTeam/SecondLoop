@@ -1,4 +1,5 @@
 import type { CanvasStreamEvent, GraphIR, RunHistoryEntry, RunView } from '@secondloop/core';
+import { ApiRequestError } from '@secondloop/ui-canvas';
 
 /**
  * Fields Issue #52 adds to the run read models and event payloads.
@@ -39,6 +40,17 @@ export function isRunFavorite(entry: RunHistoryEntry | RunFavoriteLockFields): b
 export function isRunLocked(entry: RunHistoryEntry | RunFavoriteLockFields): boolean {
   const fields = entry as RunFavoriteLockFields;
   return fields.favorite === true || (fields.lockedAt !== undefined && fields.lockedAt !== null);
+}
+
+/**
+ * Whether a DELETE failure is the locked-run refusal (409 `run_locked`).
+ *
+ * A locked run cannot be deleted until it is unlocked; the shell turns this into an
+ * unlock prompt instead of a generic error banner. The route only answers 409 for this case,
+ * so the status is the discriminator.
+ */
+export function isRunLockedConflict(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.status === 409;
 }
 
 /** The scrubbed container log attached to a run node, if any. */
