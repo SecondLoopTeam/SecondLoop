@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { StorageSettings, formatBytes } from './StorageSettings.js';
+import { StorageSettings, formatBytes, autoPruneCleanupNotice } from './StorageSettings.js';
 
 describe('formatBytes', () => {
   it('matches the design’s GB / MB formatting', () => {
@@ -16,5 +16,16 @@ describe('StorageSettings', () => {
   it('first paints a loading state (effects have not run under static render)', () => {
     const html = renderToStaticMarkup(<StorageSettings />);
     expect(html).toContain('正在读取本机存储占用');
+  });
+});
+
+describe('autoPruneCleanupNotice', () => {
+  it('lets cleanup proceed only when auto-prune is explicitly on', () => {
+    expect(autoPruneCleanupNotice(true)).toBeNull();
+  });
+
+  it('explains the lazy no-op when auto-prune is off or absent', () => {
+    expect(autoPruneCleanupNotice(false)).toContain('自动清理未启用');
+    expect(autoPruneCleanupNotice(undefined)).toContain('自动清理未启用');
   });
 });

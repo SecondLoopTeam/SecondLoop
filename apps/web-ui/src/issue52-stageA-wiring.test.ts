@@ -16,6 +16,7 @@ const settingsCenter = readFileSync(new URL('./shell/SettingsCenter.tsx', import
 const shellMenus = readFileSync(new URL('./shell/ShellMenus.tsx', import.meta.url), 'utf8');
 const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
 const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
+const storageSettings = readFileSync(new URL('./shell/StorageSettings.tsx', import.meta.url), 'utf8');
 
 describe('URL run restore + sync', () => {
   it('reads ?run= and initialises the selection from it', () => {
@@ -97,6 +98,18 @@ describe('storage & cleanup section', () => {
     expect(api).toMatch(/export function putStorageRetention\(/u);
     expect(api).toMatch(/export function cleanupStorage\(/u);
     expect(api).toMatch(/'\/storage\/cleanup'/u);
+  });
+
+  it('wires the explicit auto-prune opt-in switch', () => {
+    // the type carries the flag
+    expect(api).toMatch(/autoPruneEnabled\?: boolean/u);
+    // the switch is driven by and restores the server value
+    expect(storageSettings).toMatch(/启用自动清理/u);
+    expect(storageSettings).toMatch(/checked=\{retention\?\.autoPruneEnabled === true\}/u);
+    // toggling sends it in the PUT patch
+    expect(storageSettings).toMatch(/persist\(\{ autoPruneEnabled: event\.target\.checked \}\)/u);
+    // cleanup is blocked + explained while auto-prune is off
+    expect(storageSettings).toMatch(/autoPruneCleanupNotice\(retention\?\.autoPruneEnabled\)/u);
   });
 });
 

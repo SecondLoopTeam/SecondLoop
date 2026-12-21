@@ -558,6 +558,8 @@ export interface StorageRetention {
   keepLastN: number | null;
   keepDays: number | null;
   permanent: boolean;
+  /** Master opt-in for the automatic sweep (Issue #52 safety fix). Default `false`. */
+  autoPruneEnabled?: boolean;
   workdirSuccessTtlHours: number;
   workdirFailTtlHours: number;
 }

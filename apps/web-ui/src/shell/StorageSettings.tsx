@@ -34,6 +34,19 @@ export function formatBytes(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
+/**
+ * The notice shown when a cleanup action is attempted while auto-cleanup is off.
+ *
+ * The backend gates BOTH prune sweeps on `autoPruneEnabled`: with the master switch off, a
+ * manual "clean now" is a lazy no-op, so the UI must say so rather than reporting "0 B freed"
+ * as if the store were already empty. `null` means cleanup may proceed.
+ */
+export function autoPruneCleanupNotice(autoPruneEnabled: boolean | undefined): string | null {
+  return autoPruneEnabled === true
+    ? null
+    : '自动清理未启用，清理操作不会删除任何记录；请先打开「启用自动清理」';
+}
+
 interface RetentionPreset {
   label: string;
   keepLastN: number;
@@ -137,6 +150,13 @@ export function StorageSettings() {
 
   const runCleanup = useCallback(
     async (mode: 'temp_dirs' | 'expired_runs') => {
+      // Both prune sweeps are inert until auto-cleanup is opted in; make that explicit
+      // instead of firing a request that removes nothing.
+      const notice = autoPruneCleanupNotice(retention?.autoPruneEnabled);
+      if (notice !== null) {
+        setFeedback(notice);
+        return;
+      }
       setCleaning(mode);
       setError(null);
       try {
@@ -151,7 +171,7 @@ export function StorageSettings() {
         setCleaning(null);
       }
     },
-    [],
+    [retention],
   );
 
   // Accept either the frozen-contract field names or the self-host route's names.
@@ -262,6 +282,38 @@ export function StorageSettings() {
         <h3 className="font-title-md text-title-md text-text-primary">自动保留策略</h3>
         <div className="flex flex-col divide-y divide-border rounded-xl border border-border bg-surface-raised p-3">
           <div className="flex flex-col gap-2.5 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="font-label-md text-label-md text-text-primary">启用自动清理</span>
+                <span className="font-body-sm text-body-sm text-text-secondary">
+                  默认关闭；开启后才会按下方策略自动删除过期运行与临时沙盒目录
+                </span>
+              </div>
+              <label className="inline-flex cursor-pointer select-none items-center gap-2">
+                <input
+                  type="checkbox"
+                  aria-label="启用自动清理"
+                  className="peer sr-only"
+                  checked={retention?.autoPruneEnabled === true}
+                  disabled={retention === null || saving}
+                  onChange={(event) => void persist({ autoPruneEnabled: event.target.checked })}
+                />
+                <span className="relative h-[18px] w-8 rounded-full bg-border transition-colors after:absolute after:left-[2px] after:top-[2px] after:h-[14px] after:w-[14px] after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-solid peer-checked:after:translate-x-[14px] peer-focus-visible:ring-2 peer-focus-visible:ring-focus-ring" />
+                <span className="font-label-md text-label-md text-text-secondary">
+                  {retention?.autoPruneEnabled === true ? '已启用' : '已关闭'}
+                </span>
+              </label>
+            </div>
+            {retention?.autoPruneEnabled === true ? null : (
+              <p
+                data-auto-prune-off="true"
+                className="rounded-lg bg-warning-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-warning-ink"
+              >
+                自动清理已关闭：不会自动删除任何运行或临时目录，下方「立即清理」也不会生效。
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col gap-2.5 pb-3 pt-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="font-label-md text-label-md text-text-primary">
                 单工作流运行记录保留
