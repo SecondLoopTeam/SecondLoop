@@ -104,6 +104,39 @@ describe('scrubPatterns', () => {
     expect(scrubPatterns(`Authorization: ${basic}`)).toBe('Authorization: Basic ***');
   });
 
+  it('scrubs JSON-serialized Cookie / Set-Cookie values while keeping JSON valid', () => {
+    const session = 'session=' + 'c'.repeat(20);
+    const jsonCookie = scrubPatterns(`{"cookie":"${session}"}`);
+    expect(JSON.parse(jsonCookie)).toEqual({ cookie: '***' });
+    expect(jsonCookie).not.toContain(session);
+
+    const setCookie = scrubPatterns(`{"Set-Cookie":"${session} HttpOnly"}`);
+    expect(JSON.parse(setCookie)).toEqual({ 'Set-Cookie': '***' });
+    expect(setCookie).not.toContain(session);
+  });
+
+  it('scrubs the JSON Authorization: Basic form, keeping the scheme and JSON valid', () => {
+    const token = btoa('user:pass');
+    const out = scrubPatterns(`{"Authorization":"Basic ${token}"}`);
+    expect(JSON.parse(out)).toEqual({ Authorization: 'Basic ***' });
+    expect(out).not.toContain(token);
+  });
+
+  it('scrubs escaped (JSON-in-string) cookie and Basic headers', () => {
+    const session = 'session=' + 'd'.repeat(20);
+    // Represents a log that JSON-encoded an object, so its quotes are backslash-escaped.
+    const escapedCookie = `{\\"cookie\\":\\"${session}\\"}`;
+    const outCookie = scrubPatterns(escapedCookie);
+    expect(outCookie).not.toContain(session);
+    expect(outCookie).toContain('\\"cookie\\":\\"***\\"');
+
+    const token = btoa('user:pass');
+    const escapedBasic = `{\\"Authorization\\":\\"Basic ${token}\\"}`;
+    const outBasic = scrubPatterns(escapedBasic);
+    expect(outBasic).not.toContain(token);
+    expect(outBasic).toContain('Basic ***');
+  });
+
   it('scrubs GitHub and Slack token prefixes', () => {
     const ghp = 'ghp_' + 'a'.repeat(36);
     const pat = 'github_pat_' + 'b'.repeat(30);

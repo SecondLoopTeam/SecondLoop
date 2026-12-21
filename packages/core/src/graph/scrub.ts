@@ -100,6 +100,15 @@ const CREDENTIAL_ASSIGNMENT =
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/g;
 const BASIC_AUTH = /\b(Authorization\s*:\s*Basic)\s+[A-Za-z0-9+/=]+/gi;
 const COOKIE_HEADER = /\b((?:set-)?cookie)\s*[:=]\s*[^\s;]+(?:\s*;\s*[^\s=;]+=[^\s;]+)*/gi;
+// JSON serialized headers wrap key and value in quotes (`{"cookie":"..."}`), and a log that
+// is itself JSON-encoded doubles the quotes (`\"cookie\":\"...\"`). The plaintext patterns
+// above require the key to be followed directly by `:`, so a quoted key bypasses them. These
+// variants match the JSON / JSON-in-string forms, masking the value while keeping the document
+// parseable.
+const JSON_COOKIE_HEADER =
+  /(\\?")((?:set[-_]?)?cookie)(\\?")(\s*:\s*)(\\?")((?:[^"\\]|\\.)*)(\\?")/gi;
+const JSON_BASIC_AUTH =
+  /(\\?")(authorization)(\\?")(\s*:\s*)(\\?")(basic)\s+([A-Za-z0-9+/=]+)(\\?")/gi;
 const AWS_ACCESS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const OPENAI_KEY = /\bsk-[A-Za-z0-9_-]{20,}\b/g;
 const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
@@ -127,7 +136,36 @@ export function scrubPatterns(text: string): string {
     },
   );
   out = out.replace(BEARER_TOKEN, `Bearer ${SCRUB_PLACEHOLDER}`);
+  out = out.replace(
+    JSON_BASIC_AUTH,
+    (
+      _match,
+      keyOpen: string,
+      name: string,
+      keyClose: string,
+      separator: string,
+      valueOpen: string,
+      scheme: string,
+      _token: string,
+      valueClose: string,
+    ) =>
+      `${keyOpen}${name}${keyClose}${separator}${valueOpen}${scheme} ${SCRUB_PLACEHOLDER}${valueClose}`,
+  );
   out = out.replace(BASIC_AUTH, (_match, scheme: string) => `${scheme} ${SCRUB_PLACEHOLDER}`);
+  out = out.replace(
+    JSON_COOKIE_HEADER,
+    (
+      _match,
+      keyOpen: string,
+      name: string,
+      keyClose: string,
+      separator: string,
+      valueOpen: string,
+      _value: string,
+      valueClose: string,
+    ) =>
+      `${keyOpen}${name}${keyClose}${separator}${valueOpen}${SCRUB_PLACEHOLDER}${valueClose}`,
+  );
   out = out.replace(COOKIE_HEADER, (_match, name: string) => `${name}=${SCRUB_PLACEHOLDER}`);
   out = out.replace(AWS_ACCESS_KEY, SCRUB_PLACEHOLDER);
   out = out.replace(OPENAI_KEY, SCRUB_PLACEHOLDER);
