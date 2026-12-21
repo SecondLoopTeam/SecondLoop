@@ -46,6 +46,18 @@ const DDL = [
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT "workflows_workspace_id_graph_id_pk" PRIMARY KEY("workspace_id","graph_id")
   )`,
+  `CREATE TABLE "run_retention_settings" (
+    "workspace_id" text NOT NULL,
+    "graph_id" text DEFAULT '' NOT NULL,
+    "keep_last_n" integer,
+    "keep_days" integer,
+    "permanent" boolean DEFAULT false NOT NULL,
+    "auto_prune_enabled" boolean DEFAULT false NOT NULL,
+    "workdir_success_ttl_hours" integer DEFAULT 24 NOT NULL,
+    "workdir_fail_ttl_hours" integer DEFAULT 168 NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "run_retention_settings_pk" PRIMARY KEY("workspace_id","graph_id")
+  )`,
   `CREATE INDEX "workflows_workspace_updated_idx" ON "workflows" USING btree ("workspace_id","updated_at")`,
   `CREATE TABLE "build_jobs" (
     "creation_id" text NOT NULL,

@@ -1,5 +1,7 @@
 import type { GraphIR } from '@secondloop/core';
 import { describe, expect, it } from 'vitest';
+import { eq, and } from 'drizzle-orm';
+import { runRetentionSettings } from './schema.js';
 import { testBlackboard, testGraph, withDb } from './test-support.js';
 import { createWorkbenchStore } from './workbench.js';
 import { createWorkflowStore } from './workflows.js';
@@ -198,6 +200,40 @@ describe('workflow store', () => {
       expect(await workbench.canUndo(workspaceId, graphId)).toBe(false);
       // The other workflow is untouched.
       expect((await workflows.latest(workspaceId))?.graphId).toBe('keeper');
+    });
+  });
+
+  it('removes the workflow\'s retention override but keeps the workspace default', async () => {
+    // P1-5: `run_retention_settings` keyed by a concrete graphId is orphaned on delete; the
+    // workspace-global row (`graph_id = ''`) and every other workflow's override must survive.
+    await withDb(async (db) => {
+      const workflows = createWorkflowStore(db);
+      const workspaceId = `ws-${crypto.randomUUID()}`;
+      await workflows.create({ workspaceId, graphId: 'doomed', name: 'Doomed' });
+      await workflows.create({ workspaceId, graphId: 'keeper', name: 'Keeper' });
+      await db.insert(runRetentionSettings).values([
+        { workspaceId, graphId: '', keepLastN: 50, keepDays: 30, permanent: true },
+        { workspaceId, graphId: 'doomed', keepLastN: 3, keepDays: 7 },
+        { workspaceId, graphId: 'keeper', keepLastN: 9, keepDays: 9 },
+      ]);
+
+      await workflows.remove(workspaceId, 'doomed');
+
+      const rows = await db
+        .select({ graphId: runRetentionSettings.graphId })
+        .from(runRetentionSettings)
+        .where(eq(runRetentionSettings.workspaceId, workspaceId));
+      expect(rows.map((row) => row.graphId).sort()).toEqual(['', 'keeper']);
+      const globalRow = await db
+        .select()
+        .from(runRetentionSettings)
+        .where(
+          and(
+            eq(runRetentionSettings.workspaceId, workspaceId),
+            eq(runRetentionSettings.graphId, ''),
+          ),
+        );
+      expect(globalRow).toHaveLength(1);
     });
   });
 });

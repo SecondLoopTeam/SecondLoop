@@ -111,6 +111,23 @@ describe('retention policy get/set', () => {
       expect(updated.keepDays).toBe(9);
     });
   });
+
+  it('a first-time autoPrune opt-in keeps the built-in window instead of nulling it', async () => {
+    // P1-3: flipping only the switch on a fresh workspace must not blank the retention window
+    // or turn off `permanent` — the insert branch falls back to `BUILT_IN_POLICY`.
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const policy = await m.retention.setRetention({
+        workspaceId: WORKSPACE,
+        autoPruneEnabled: true,
+      });
+      expect(policy.keepLastN).toBe(50);
+      expect(policy.keepDays).toBe(30);
+      expect(policy.permanent).toBe(true);
+      expect(policy.autoPruneEnabled).toBe(true);
+    });
+  });
 });
 
 describe('non-destructive default', () => {
@@ -147,8 +164,14 @@ describe('non-destructive default', () => {
       const inert = await m.pruneExpiredRuns(new Date());
       expect(inert.runsDeleted).toBe(0);
 
-      // Opting in turns the same policy on.
-      await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
+      // Opting in turns the same policy on. `permanent` is cleared explicitly because the
+      // insert default now mirrors `BUILT_IN_POLICY` (permanent=true); a real caller that
+      // wants the sweep supplies the full form.
+      await m.retention.setRetention({
+        workspaceId: WORKSPACE,
+        autoPruneEnabled: true,
+        permanent: false,
+      });
       const active = await m.pruneExpiredRuns(new Date());
       expect(active.runsDeleted).toBe(1);
       expect(await countRows(sql, 'runs', 'r-old')).toBe(0);
@@ -162,7 +185,7 @@ describe('pruneExpiredRuns', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
-      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 2, keepDays: null, autoPruneEnabled: true });
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 2, keepDays: null, permanent: false, autoPruneEnabled: true });
 
       // Five runs, oldest to newest by age; r-0 is oldest.
       for (let age = 4; age >= 0; age -= 1) {
@@ -188,7 +211,7 @@ describe('pruneExpiredRuns', () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
-      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: null, keepDays: 2, autoPruneEnabled: true });
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: null, keepDays: 2, permanent: false, autoPruneEnabled: true });
 
       await insertRun(sql, { id: 'old', ageMs: 5 * 24 * 60 * 60 * 1000 });
       await insertRun(sql, { id: 'recent', ageMs: 1 * 24 * 60 * 60 * 1000 });
@@ -213,6 +236,34 @@ describe('pruneExpiredRuns', () => {
       expect(await countRows(sql, 'runs', 'p-3')).toBe(1);
     });
   });
+
+  it('never deletes a run that has not reached a terminal state', async () => {
+    // P0-2: only succeeded/failed/aborted runs are candidates. A running/waiting_approval
+    // run past the window must survive — deleting it would kill a live workdir/container.
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await m.retention.setRetention({
+        workspaceId: WORKSPACE,
+        keepLastN: 0,
+        keepDays: null,
+        permanent: false,
+        autoPruneEnabled: true,
+      });
+      const old = 5 * 24 * 60 * 60 * 1000;
+      await insertRun(sql, { id: 'r-running', status: 'running', ageMs: old });
+      await insertRun(sql, { id: 'r-waiting', status: 'waiting_approval', ageMs: old });
+      await insertRun(sql, { id: 'r-queued', status: 'queued', ageMs: old });
+      await insertRun(sql, { id: 'r-done', status: 'succeeded', ageMs: old });
+
+      const result = await m.pruneExpiredRuns(new Date());
+      expect(result.runsDeleted).toBe(1);
+      expect(await countRows(sql, 'runs', 'r-done')).toBe(0);
+      for (const kept of ['r-running', 'r-waiting', 'r-queued']) {
+        expect(await countRows(sql, 'runs', kept)).toBe(1);
+      }
+    });
+  });
 });
 
 describe('pruneTempDirs', () => {
@@ -223,14 +274,24 @@ describe('pruneTempDirs', () => {
       // Opt the workspace into the sweep with the default workdir TTLs (24h success / 168h fail).
       await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
 
-      const day = 24 * 60 * 60 * 1000;
-      await insertRun(sql, { id: 'ok-old', status: 'succeeded', updatedAgeMs: 25 * 60 * 60 * 1000 });
-      await insertRun(sql, { id: 'ok-fresh', status: 'succeeded', updatedAgeMs: 60 * 60 * 1000 });
-      await insertRun(sql, { id: 'fail-old', status: 'failed', updatedAgeMs: 8 * day });
-      await insertRun(sql, { id: 'fail-fresh', status: 'failed', updatedAgeMs: 1 * day });
-      await insertRun(sql, { id: 'locked-old', status: 'succeeded', updatedAgeMs: 30 * day, locked: true });
+      // Production run ids are UUIDs; the workdir prefix match is only trusted for those, so a
+      // non-UUID demo id would (correctly) delete nothing here.
+      const ids = {
+        'ok-old': '11111111-1111-4111-8111-111111111111',
+        'ok-fresh': '22222222-2222-4222-8222-222222222222',
+        'fail-old': '33333333-3333-4333-8333-333333333333',
+        'fail-fresh': '44444444-4444-4444-8444-444444444444',
+        'locked-old': '55555555-5555-4555-8555-555555555555',
+      } as const;
 
-      for (const id of ['ok-old', 'ok-fresh', 'fail-old', 'fail-fresh', 'locked-old']) {
+      const day = 24 * 60 * 60 * 1000;
+      await insertRun(sql, { id: ids['ok-old'], status: 'succeeded', updatedAgeMs: 25 * 60 * 60 * 1000 });
+      await insertRun(sql, { id: ids['ok-fresh'], status: 'succeeded', updatedAgeMs: 60 * 60 * 1000 });
+      await insertRun(sql, { id: ids['fail-old'], status: 'failed', updatedAgeMs: 8 * day });
+      await insertRun(sql, { id: ids['fail-fresh'], status: 'failed', updatedAgeMs: 1 * day });
+      await insertRun(sql, { id: ids['locked-old'], status: 'succeeded', updatedAgeMs: 30 * day, locked: true });
+
+      for (const id of Object.values(ids)) {
         await makeWorkdir(dirs, id);
       }
 
@@ -243,11 +304,11 @@ describe('pruneTempDirs', () => {
           .then(() => true)
           .catch(() => false);
       };
-      expect(await exists('ok-old')).toBe(false);
-      expect(await exists('fail-old')).toBe(false);
-      expect(await exists('ok-fresh')).toBe(true);
-      expect(await exists('fail-fresh')).toBe(true);
-      expect(await exists('locked-old')).toBe(true);
+      expect(await exists(ids['ok-old'])).toBe(false);
+      expect(await exists(ids['fail-old'])).toBe(false);
+      expect(await exists(ids['ok-fresh'])).toBe(true);
+      expect(await exists(ids['fail-fresh'])).toBe(true);
+      expect(await exists(ids['locked-old'])).toBe(true);
     });
   });
 });
@@ -271,6 +332,31 @@ describe('usage', () => {
       expect(usage.historyRuns).toBe(2);
       // total includes the workspace run object (3 bytes) too.
       expect(usage.totalBytes).toBe(5 + 3 + usage.tempWorkdirBytes);
+    });
+  });
+
+  it('does not fold another tenant\'s legacy objects into this workspace footprint', async () => {
+    // P2-1: the legacy `artifacts/` / `runs/` roots have no workspace segment. Objects that
+    // belong to a run of a different workspace must not inflate this tenant's totals; they are
+    // reported as legacy/unattributed instead.
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      // Mine (ws-1) vs another tenant's run (ws-2), both written under the legacy root.
+      await insertRun(sql, { id: 'mine-run' });
+      await insertRun(sql, { id: 'other-run', workspaceId: 'ws-2' });
+      await dirs.storage.putObject(`artifacts/mine-run/n/1/out.md`, bytes('hello'), 'text/markdown');
+      await dirs.storage.putObject(`artifacts/other-run/n/1/out.md`, bytes('xyz'), 'text/markdown');
+      // A legacy run object whose run no longer exists is also unattributable.
+      await dirs.storage.putObject(`runs/ghost/container.log`, bytes('zz'), 'text/plain');
+
+      const usage = await m.usage(WORKSPACE);
+      expect(usage.artifactObjects).toBe(1);
+      expect(usage.artifactBytes).toBe(5);
+      // ws-2's artifact + the ghost run object are unattributed, not counted.
+      expect(usage.legacyUnattributedObjects).toBe(2);
+      expect(usage.legacyUnattributedBytes).toBe(3 + 2);
+      expect(usage.totalBytes).toBe(5);
     });
   });
 });
@@ -335,13 +421,91 @@ describe('storage routes', () => {
     });
   });
 
+  it('PUT /storage/retention rejects negative/decimal/non-numeric integers with 400', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const route = app(db, dirs, m);
+      const put = (body: Record<string, unknown>) =>
+        route.request(
+          new Request('http://127.0.0.1/storage/retention', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        );
+      for (const body of [
+        { keepLastN: -1 },
+        { keepDays: 1.5 },
+        { keepLastN: 'ten' },
+        { workdirSuccessTtlHours: -2 },
+      ]) {
+        const response = await put(body);
+        expect(response.status).toBe(400);
+        const json = (await response.json()) as { code?: string };
+        expect(json.code).toBe('invalid_retention_value');
+      }
+    });
+  });
+
+  it('PUT /storage/retention refuses the wipes-everything 0/null combination when autoPrune is on', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const route = app(db, dirs, m);
+      const put = (body: Record<string, unknown>) =>
+        route.request(
+          new Request('http://127.0.0.1/storage/retention', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        );
+
+      // Both windows 0 while the sweep is on = clear all history.
+      const zeros = await put({ keepLastN: 0, keepDays: 0, autoPruneEnabled: true });
+      expect(zeros.status).toBe(400);
+      expect(((await zeros.json()) as { code?: string }).code).toBe('retention_wipes_all');
+
+      // Both explicitly cleared while turning the sweep on.
+      const nulls = await put({ keepLastN: null, keepDays: null, autoPruneEnabled: true });
+      expect(nulls.status).toBe(400);
+
+      // A single dimension kept is safe.
+      const ok = await put({ keepLastN: 5, keepDays: null, autoPruneEnabled: true });
+      expect(ok.status).toBe(200);
+    });
+  });
+
+  it('PUT /storage/retention keeps the built-in window when only autoPrune is flipped on', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const response = await app(db, dirs, m).request(
+        new Request('http://127.0.0.1/storage/retention', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ autoPruneEnabled: true }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        keepLastN: number;
+        keepDays: number;
+      };
+      expect(body.keepLastN).toBe(50);
+      expect(body.keepDays).toBe(30);
+    });
+  });
+
   it('POST /storage/cleanup dispatches to the requested mode and validates it', async () => {
     await withDb(async (db, sql: SqlClient) => {
       const dirs = await makeFixture();
       const m = maintenance(db, dirs);
       await m.retention.setRetention({ workspaceId: WORKSPACE, autoPruneEnabled: true });
-      await insertRun(sql, { id: 'c1', status: 'succeeded', updatedAgeMs: 48 * 60 * 60 * 1000 });
-      await makeWorkdir(dirs, 'c1');
+      const runId = '66666666-6666-4666-8666-666666666666';
+      await insertRun(sql, { id: runId, status: 'succeeded', updatedAgeMs: 48 * 60 * 60 * 1000 });
+      await makeWorkdir(dirs, runId);
       const route = app(db, dirs, m);
 
       const bad = await route.request(

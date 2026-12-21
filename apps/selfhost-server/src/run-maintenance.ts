@@ -103,7 +103,7 @@ export function defaultRetentionPolicy(workspaceId: string): RetentionPolicy {
 
 /** The richer footprint the settings centre reads; `RetentionUsage` is the port's narrow view. */
 export interface RunStorageUsage {
-  /** Formal artifacts persisted under `artifacts/` + `ws/<ws>/artifacts/`. */
+  /** Formal artifacts persisted under `artifacts/` + `ws/<ws>/artifacts/` (tenant-attributable). */
   artifactObjects: number;
   artifactBytes: number;
   /** Host temp workdirs (`workdirs/<jobId>`) still on disk. */
@@ -111,8 +111,15 @@ export interface RunStorageUsage {
   tempWorkdirBytes: number;
   /** Runs still in the history for this workspace. */
   historyRuns: number;
-  /** Artifact + workdir + run-object + upload bytes together. */
+  /** Artifact + workdir + run-object + upload bytes together (tenant-attributable only). */
   totalBytes: number;
+  /**
+   * Legacy `artifacts/` / `runs/` objects that cannot be attributed to this workspace. They
+   * are reported separately rather than folded into the totals above, so a shared host does
+   * not inflate one tenant's footprint with another's old objects.
+   */
+  legacyUnattributedObjects: number;
+  legacyUnattributedBytes: number;
 }
 
 export interface RunMaintenanceOptions {
@@ -129,10 +136,16 @@ export interface RunMaintenance {
   retention: RetentionPolicyPort;
   /** Full sweep: expired runs + aged-out temp workdirs. Registered at boot and hourly. */
   prune(now: Date): Promise<PruneResult>;
-  /** Delete runs beyond their workflow policy (keeps favorite/locked). */
-  pruneExpiredRuns(now: Date): Promise<PruneResult>;
-  /** Reap settled runs' temp workdirs older than the success/fail TTL. */
-  pruneTempDirs(now: Date): Promise<PruneResult>;
+  /**
+   * Delete runs beyond their workflow policy (keeps favorite/locked). Only terminal runs are
+   * ever candidates; `workspaceId` scopes the pass to one tenant (omitted = every workspace).
+   */
+  pruneExpiredRuns(now: Date, workspaceId?: string): Promise<PruneResult>;
+  /**
+   * Reap settled runs' temp workdirs older than the success/fail TTL. `workspaceId` scopes
+   * the pass to one tenant (omitted = every workspace).
+   */
+  pruneTempDirs(now: Date, workspaceId?: string): Promise<PruneResult>;
   /** Storage footprint for the settings centre. */
   usage(workspaceId: string): Promise<RunStorageUsage>;
 }
@@ -168,6 +181,40 @@ async function sumPrefixes(
     }
   }
   return { count, bytes };
+}
+
+/**
+ * Count objects under a legacy root (`artifacts/`, `runs/`) that have no workspace segment,
+ * attributing each to a workspace by the run id in its first path segment. Objects whose run
+ * is not in `ownedRunIds` (another tenant's, or from a run that no longer exists) are returned
+ * as "unattributed" instead of being folded into the caller's totals.
+ */
+async function sumLegacyObjects(
+  storage: StoragePort,
+  prefix: string,
+  ownedRunIds: ReadonlySet<string>,
+): Promise<{
+  ownedCount: number;
+  ownedBytes: number;
+  unattributedCount: number;
+  unattributedBytes: number;
+}> {
+  const objects = await storage.listObjects(prefix);
+  let ownedCount = 0;
+  let ownedBytes = 0;
+  let unattributedCount = 0;
+  let unattributedBytes = 0;
+  for (const object of objects) {
+    const runId = object.key.slice(prefix.length).split('/')[0] ?? '';
+    if (ownedRunIds.has(runId)) {
+      ownedCount += 1;
+      ownedBytes += object.size;
+    } else {
+      unattributedCount += 1;
+      unattributedBytes += object.size;
+    }
+  }
+  return { ownedCount, ownedBytes, unattributedCount, unattributedBytes };
 }
 
 async function workdirUsage(root: string): Promise<{ dirs: number; bytes: number }> {
@@ -242,16 +289,28 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
       .values({
         workspaceId: params.workspaceId,
         graphId,
-        keepLastN: params.keepLastN ?? null,
-        keepDays: params.keepDays ?? null,
-        permanent: params.permanent ?? false,
-        // Non-destructive by default: a saved policy does not enable the sweep unless the
-        // caller explicitly opts in. A fresh row (e.g. a preset save that omits the flag) thus
-        // leaves the boot/hourly prune a no-op.
-        autoPruneEnabled: params.autoPruneEnabled ?? false,
+        // Fields omitted from the request fall back to the *same* non-destructive defaults
+        // the settings centre shows before anything is saved (`BUILT_IN_POLICY`). Otherwise a
+        // first-time partial save (e.g. only flipping `autoPruneEnabled` on) would silently
+        // null the retention window and turn off `permanent`, making the next sweep clear
+        // everything. `undefined` is "omitted"; explicit `null` still means "no limit" and is
+        // preserved as such (so `??` — which would also replace a `null` — is not used).
+        keepLastN:
+          params.keepLastN === undefined ? BUILT_IN_POLICY.keepLastN : params.keepLastN,
+        keepDays: params.keepDays === undefined ? BUILT_IN_POLICY.keepDays : params.keepDays,
+        permanent: params.permanent === undefined ? BUILT_IN_POLICY.permanent : params.permanent,
+        autoPruneEnabled:
+          params.autoPruneEnabled === undefined
+            ? BUILT_IN_POLICY.autoPruneEnabled
+            : params.autoPruneEnabled,
         workdirSuccessTtlHours:
-          params.workdirSuccessTtlHours ?? DEFAULT_WORKDIR_SUCCESS_TTL_HOURS,
-        workdirFailTtlHours: params.workdirFailTtlHours ?? DEFAULT_WORKDIR_FAIL_TTL_HOURS,
+          params.workdirSuccessTtlHours === undefined
+            ? BUILT_IN_POLICY.workdirSuccessTtlHours
+            : params.workdirSuccessTtlHours,
+        workdirFailTtlHours:
+          params.workdirFailTtlHours === undefined
+            ? BUILT_IN_POLICY.workdirFailTtlHours
+            : params.workdirFailTtlHours,
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
@@ -281,7 +340,11 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
     return { byGraph, byWorkspace };
   }
 
-  async function pruneExpiredRuns(now: Date): Promise<PruneResult> {
+  async function pruneExpiredRuns(now: Date, workspaceId?: string): Promise<PruneResult> {
+    // Only terminal runs are deletable. A `queued`/`running`/`waiting_approval` run is still
+    // alive — deleting it would tear down a workdir a container is mounting and orphan its
+    // late callback. `workspaceId` scopes a manual cleanup to the caller's tenant.
+    const terminal = inArray(runs.status, ['succeeded', 'failed', 'aborted']);
     const allRuns: RunRow[] = await db
       .select({
         id: runs.id,
@@ -291,7 +354,10 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
         favorite: runs.favorite,
         lockedAt: runs.lockedAt,
       })
-      .from(runs);
+      .from(runs)
+      .where(
+        workspaceId === undefined ? terminal : and(terminal, eq(runs.workspaceId, workspaceId)),
+      );
     if (allRuns.length === 0) return emptyResult();
 
     const { byGraph, byWorkspace } = await loadPolicyMaps();
@@ -349,7 +415,8 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
     return total;
   }
 
-  async function pruneTempDirs(now: Date): Promise<PruneResult> {
+  async function pruneTempDirs(now: Date, workspaceId?: string): Promise<PruneResult> {
+    const terminal = inArray(runs.status, ['succeeded', 'failed', 'aborted']);
     const terminalRuns = await db
       .select({
         id: runs.id,
@@ -360,7 +427,9 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
         lockedAt: runs.lockedAt,
       })
       .from(runs)
-      .where(inArray(runs.status, ['succeeded', 'failed', 'aborted']));
+      .where(
+        workspaceId === undefined ? terminal : and(terminal, eq(runs.workspaceId, workspaceId)),
+      );
     if (terminalRuns.length === 0) return emptyResult();
 
     const { byGraph, byWorkspace } = await loadPolicyMaps();
@@ -394,14 +463,30 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
     };
   }
 
-  async function usage(targetWorkspaceId: string): Promise<RunStorageUsage> {
-    const artifactPrefixes = ['artifacts/', `ws/${targetWorkspaceId}/artifacts/`];
-    const runPrefixes = ['runs/', `ws/${targetWorkspaceId}/runs/`];
-    const uploadPrefixes = [`uploads/${targetWorkspaceId}/`, `ws/${targetWorkspaceId}/uploads/`];
-
-    const artifacts = await sumPrefixes(storage, artifactPrefixes);
-    const runObjects = await sumPrefixes(storage, runPrefixes);
-    const uploads = await sumPrefixes(storage, uploadPrefixes);
+  /**
+   * Detailed footprint for one workspace. The legacy `artifacts/` and `runs/` roots have no
+   * workspace segment, so they are attributed per run id rather than summed wholesale; the
+   * un-attributable remainder is reported separately, never counted into this tenant. The
+   * same computed numbers feed both the settings readout and the `RetentionPolicyPort.usage`
+   * narrow view, so neither runs the storage listing twice.
+   */
+  async function computeUsage(targetWorkspaceId: string): Promise<{
+    usage: RunStorageUsage;
+    objectCount: number;
+  }> {
+    const newArtifacts = await sumPrefixes(storage, [`ws/${targetWorkspaceId}/artifacts/`]);
+    const newRuns = await sumPrefixes(storage, [`ws/${targetWorkspaceId}/runs/`]);
+    const uploads = await sumPrefixes(storage, [
+      `uploads/${targetWorkspaceId}/`,
+      `ws/${targetWorkspaceId}/uploads/`,
+    ]);
+    const ownedRuns = await db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(eq(runs.workspaceId, targetWorkspaceId));
+    const ownedIds = new Set(ownedRuns.map((row) => row.id));
+    const legacyArtifacts = await sumLegacyObjects(storage, 'artifacts/', ownedIds);
+    const legacyRuns = await sumLegacyObjects(storage, 'runs/', ownedIds);
     const workdirs = await workdirUsage(workdirRoot);
 
     const counted = await db
@@ -410,14 +495,30 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
       .where(eq(runs.workspaceId, targetWorkspaceId));
     const historyRuns = Number(counted[0]?.total ?? 0);
 
+    const artifactObjects = newArtifacts.count + legacyArtifacts.ownedCount;
+    const artifactBytes = newArtifacts.bytes + legacyArtifacts.ownedBytes;
+    const runObjectCount = newRuns.count + legacyRuns.ownedCount;
+    const runObjectBytes = newRuns.bytes + legacyRuns.ownedBytes;
+
     return {
-      artifactObjects: artifacts.count,
-      artifactBytes: artifacts.bytes,
-      tempWorkdirDirs: workdirs.dirs,
-      tempWorkdirBytes: workdirs.bytes,
-      historyRuns,
-      totalBytes: artifacts.bytes + runObjects.bytes + uploads.bytes + workdirs.bytes,
+      objectCount: artifactObjects + runObjectCount + uploads.count,
+      usage: {
+        artifactObjects,
+        artifactBytes,
+        tempWorkdirDirs: workdirs.dirs,
+        tempWorkdirBytes: workdirs.bytes,
+        historyRuns,
+        totalBytes: artifactBytes + runObjectBytes + uploads.bytes + workdirs.bytes,
+        legacyUnattributedObjects:
+          legacyArtifacts.unattributedCount + legacyRuns.unattributedCount,
+        legacyUnattributedBytes:
+          legacyArtifacts.unattributedBytes + legacyRuns.unattributedBytes,
+      },
     };
+  }
+
+  async function usage(targetWorkspaceId: string): Promise<RunStorageUsage> {
+    return (await computeUsage(targetWorkspaceId)).usage;
   }
 
   const retention: RetentionPolicyPort = {
@@ -425,18 +526,12 @@ export function createRunMaintenance(options: RunMaintenanceOptions): RunMainten
     setRetention,
     prune,
     async usage(target: string): Promise<RetentionUsage> {
-      // The port's narrow view: every stored object + workdir bytes, for a simple readout.
-      const detailed = await usage(target);
-      const artifactPrefixes = ['artifacts/', `ws/${target}/artifacts/`];
-      const runPrefixes = ['runs/', `ws/${target}/runs/`];
-      const uploadPrefixes = [`uploads/${target}/`, `ws/${target}/uploads/`];
-      const artifactObjects = await sumPrefixes(storage, artifactPrefixes);
-      const runObjects = await sumPrefixes(storage, runPrefixes);
-      const uploads = await sumPrefixes(storage, uploadPrefixes);
+      // The port's narrow view: every attributable stored object + workdir bytes for a
+      // simple readout. Reuses `computeUsage` so the storage listing is not repeated.
+      const computed = await computeUsage(target);
       return {
-        objectCount:
-          artifactObjects.count + runObjects.count + uploads.count,
-        totalBytes: detailed.totalBytes,
+        objectCount: computed.objectCount,
+        totalBytes: computed.usage.totalBytes,
       };
     },
   };

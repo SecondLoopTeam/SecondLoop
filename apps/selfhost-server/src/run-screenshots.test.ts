@@ -79,7 +79,9 @@ describe('buildRunView returns a step key screenshots', () => {
 
       const shotKeys = [
         `ws/ws-1/runs/${runId}/step-1/1/shots/login_wall-0.png`,
-        `ws/ws-1/runs/${runId}/step-1/1/shots/final-0.png`,
+        // A JPEG frame (the real provider's format, and what the gateway is being changed to
+        // name with its true extension) must be recognized, not dropped as a non-`.png` key.
+        `ws/ws-1/runs/${runId}/step-1/1/shots/final-0.jpg`,
         `ws/ws-1/runs/${runId}/step-1/1/shots/failure-0.png`,
         // A decoy under a different node must never leak into this node's list.
         `ws/ws-1/runs/${runId}/step-2/1/shots/final-0.png`,

@@ -11,16 +11,23 @@ import { defaultRetentionPolicy } from './run-maintenance.js';
  * same functions, so a "clean up now" cannot delete anything the background sweep would keep.
  */
 
-/** Read an optional integer field; `null` clears it, `undefined` leaves it out. */
+/** Distinct from `undefined` (field absent), so an illegal value can become a 400. */
+const INVALID = Symbol('invalid-number');
+
+/**
+ * Read an optional non-negative integer field. `undefined` = absent (leave as-is), `null` =
+ * explicit clear, a number = the new value, `INVALID` = a negative/decimal/non-numeric token
+ * the caller must reject with 400 rather than silently ignore.
+ */
 function readOptionalInt(
   body: Record<string, unknown>,
   key: string,
-): number | null | undefined {
+): number | null | undefined | typeof INVALID {
   if (!(key in body)) return undefined;
   const value = body[key];
   if (value === null) return null;
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
-  return undefined;
+  return INVALID;
 }
 
 function readOptionalBool(
@@ -84,6 +91,41 @@ export function registerStorageRoutes(api: Hono, deps: Dependencies): void {
     const permanent = readOptionalBool(body, 'permanent');
     const autoPruneEnabled = readOptionalBool(body, 'autoPruneEnabled');
 
+    // A negative, fractional or non-numeric integer token is bad input, not "omit the field".
+    // Silently dropping it let a typo (`keepDays: -1`) look saved while the old window stayed.
+    if (
+      keepLastN === INVALID ||
+      keepDays === INVALID ||
+      workdirSuccessTtlHours === INVALID ||
+      workdirFailTtlHours === INVALID
+    ) {
+      return c.json(
+        { error: '保留策略的整数项必须是非负整数', code: 'invalid_retention_value' },
+        400,
+      );
+    }
+
+    // Guard the destructive combination: with the sweep on and *both* windows 0/unset there
+    // is no limit, so the next pass would clear every non-locked run. Evaluate against the
+    // effective policy (patch merged over the stored/default one) so a partial update that
+    // merely flips the switch is judged by what it actually leaves behind.
+    const current =
+      (await deps.runMaintenance.retention.getRetention(deps.config.workspaceId, graphId)) ??
+      defaultRetentionPolicy(deps.config.workspaceId);
+    const effectiveKeepLastN = keepLastN === undefined ? current.keepLastN : keepLastN;
+    const effectiveKeepDays = keepDays === undefined ? current.keepDays : keepDays;
+    const effectiveAutoPrune = autoPruneEnabled ?? current.autoPruneEnabled;
+    const zeroOrUnset = (value: number | null): boolean => value === null || value === 0;
+    if (effectiveAutoPrune && zeroOrUnset(effectiveKeepLastN) && zeroOrUnset(effectiveKeepDays)) {
+      return c.json(
+        {
+          error: '自动清理开启时，保留次数与保留天数不能同时为 0 或留空，否则会清空全部历史',
+          code: 'retention_wipes_all',
+        },
+        400,
+      );
+    }
+
     const params: SetRetentionParams = {
       workspaceId: deps.config.workspaceId,
       ...(graphId === undefined || graphId === '' ? {} : { graphId }),
@@ -120,8 +162,8 @@ export function registerStorageRoutes(api: Hono, deps: Dependencies): void {
     }
     const result =
       mode === 'temp_dirs'
-        ? await deps.runMaintenance.pruneTempDirs(new Date())
-        : await deps.runMaintenance.pruneExpiredRuns(new Date());
+        ? await deps.runMaintenance.pruneTempDirs(new Date(), deps.config.workspaceId)
+        : await deps.runMaintenance.pruneExpiredRuns(new Date(), deps.config.workspaceId);
     return c.json(result);
   });
 }

@@ -835,7 +835,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         graph: runs.graphSnapshot,
       })
       .from(runs)
-      .where(eq(runs.id, runId))
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
       .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
@@ -860,15 +860,24 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const found = await deps.db
-      .select({ lockedAt: runs.lockedAt })
+      .select({ lockedAt: runs.lockedAt, status: runs.status })
       .from(runs)
-      .where(eq(runs.id, runId))
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
       .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
     if (row.lockedAt != null) {
       return c.json(
         { error: 'run_locked', message: '该运行已锁定，请先解锁后再删除' },
+        409,
+      );
+    }
+    // A run that has not reached a terminal state still owns a live workdir and possibly a
+    // running container; deleting it here would strand a late sandbox callback. Refuse it and
+    // let the operator abort/stop it first (the same distinction the retention sweep makes).
+    if (!TERMINAL_RUN_STATUSES.has(row.status)) {
+      return c.json(
+        { error: 'run_active', message: '该运行仍在进行中，请先中止/等待结束后再删除' },
         409,
       );
     }
@@ -907,14 +916,14 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const found = await deps.db
       .select({ id: runs.id })
       .from(runs)
-      .where(eq(runs.id, runId))
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
       .limit(1);
     if (found[0] === undefined) return c.json({ error: 'not found' }, 404);
 
     const updated = await deps.db
       .update(runs)
       .set(patch)
-      .where(eq(runs.id, runId))
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
       .returning({ favorite: runs.favorite, lockedAt: runs.lockedAt });
     const row = updated[0];
     return c.json({
@@ -1935,8 +1944,17 @@ const KEY_SHOT_LABEL: Record<'login_wall' | 'final' | 'failure', string> = {
 };
 /** Priority for the single compatibility `screenshotUrl`: failure is the most diagnostic. */
 const KEY_SHOT_PRIORITY = ['failure', 'login_wall', 'final'] as const;
-/** Matches `<kind>-<seq>.png`, the filename the gateway writes under `.../shots/`. */
-const KEY_SHOT_FILENAME = /^(login_wall|final|failure)-\d+\.png$/;
+/** Statuses a run can be deleted from; anything else is still active. */
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'aborted']);
+/**
+ * Matches `<kind>-<seq>.<ext>`, the filename the gateway writes under `.../shots/`.
+ *
+ * The extension is not pinned to `.png`: the real browser provider captures JPEG, and the
+ * gateway is being changed to name the file with its true extension. Accepting the common
+ * image extensions keeps a run view from silently losing every key screenshot when that
+ * happens; the served `Content-Type` comes from the object's stored metadata, not this name.
+ */
+const KEY_SHOT_FILENAME = /^(login_wall|final|failure)-\d+\.(?:png|jpe?g|webp)$/i;
 
 async function buildRunView(deps: Dependencies, runId: string): Promise<RunView | null> {
   const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);

@@ -7,6 +7,7 @@ import {
   activeJobs,
   approvals,
   artifacts,
+  browserSessions,
   canvasEvents,
   nodeExecutions,
   runs,
@@ -57,6 +58,9 @@ async function deleteRunChildRows(db: RepositoryDb, runId: string): Promise<void
   await db.delete(sandboxResults).where(eq(sandboxResults.runId, runId));
   await db.delete(approvals).where(eq(approvals.runId, runId));
   await db.delete(activeJobs).where(eq(activeJobs.runId, runId));
+  // Browser sessions keyed to a workflow step carry `run_id`; a finished step's session is
+  // released but its row can linger, so it is removed here or it outlives the run forever.
+  await db.delete(browserSessions).where(eq(browserSessions.runId, runId));
   await db.delete(skillRunInsights).where(eq(skillRunInsights.runId, runId));
   await db.delete(nodeExecutions).where(eq(nodeExecutions.runId, runId));
   await deleteRunItemsIfPresent(db, runId);
@@ -133,25 +137,50 @@ export async function directorySize(dir: string): Promise<number> {
   return total;
 }
 
+/** Canonical UUID (any version). Production run ids are UUIDs; test/demo ids are not. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Remove every host workdir a run left behind. A job id is
- * `<runId>-<nodeId>-<attempt>-<time>-<noise>` (see `sandbox.newJobId`), so its workdir is
- * always named with the run id as a prefix — the "existing convention" the issue points at.
+ * `<runId>-<nodeId>-<attempt>-<time>-<noise>` (see `sandbox.newJobId`), so a workdir is named
+ * with the run id as a prefix — but that prefix is ambiguous when one run id is a strict
+ * prefix of another (`run-1` vs `run-1-2`). A UUID's fixed length makes it impossible for a
+ * different run id to extend it, so the prefix path is only trusted for a UUID run id.
+ * Callers that only have a non-UUID id must pass the exact `jobIds` they own (from
+ * `active_jobs`) so a sibling's workdir can never be caught by the prefix.
+ *
+ * A `rm` that fails reclaims nothing, so it is not counted in `workdirsDeleted`/`bytesFreed`;
+ * otherwise a retry would report bytes it never freed.
  */
 export async function deleteRunWorkdirs(
   workdirRoot: string,
   runId: string,
+  jobIds: readonly string[] = [],
 ): Promise<{ workdirsDeleted: number; bytesFreed: number }> {
+  const safeId = runId.trim();
+  if (safeId === '' || safeId !== runId || /[\\/]/.test(safeId) || safeId.includes('..')) {
+    return { workdirsDeleted: 0, bytesFreed: 0 };
+  }
+  const owned = new Set(jobIds);
+  const prefix = `${safeId}-`;
+  const prefixAllowed = UUID_RE.test(safeId);
+
   const entries = await readdir(workdirRoot, { withFileTypes: true }).catch(() => []);
   let workdirsDeleted = 0;
   let bytesFreed = 0;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (!entry.name.startsWith(`${runId}-`)) continue;
+    const belongs = owned.has(entry.name) || (prefixAllowed && entry.name.startsWith(prefix));
+    if (!belongs) continue;
     const dir = join(workdirRoot, entry.name);
-    bytesFreed += await directorySize(dir);
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    workdirsDeleted += 1;
+    const size = await directorySize(dir);
+    try {
+      await rm(dir, { recursive: true, force: true });
+      workdirsDeleted += 1;
+      bytesFreed += size;
+    } catch {
+      // Leave it for the next sweep rather than reporting bytes that are still on disk.
+    }
   }
   return { workdirsDeleted, bytesFreed };
 }
@@ -178,7 +207,18 @@ export async function deleteRunCascade(
     workspaceId === undefined
       ? await deleteRunObjects(options.storage, '', runId)
       : await deleteRunObjects(options.storage, workspaceId, runId);
-  const workdirs = await deleteRunWorkdirs(options.workdirRoot, runId);
+  // Exact job ids for the workdirs, so a non-UUID run id (demo/test) cannot prefix-match a
+  // sibling (`run-1` vs `run-1-2`). UUID runs still fall back to the safe prefix in
+  // `deleteRunWorkdirs` for completed jobs whose `active_jobs` row is already gone.
+  const jobRows = await options.db
+    .select({ jobId: activeJobs.jobId })
+    .from(activeJobs)
+    .where(eq(activeJobs.runId, runId));
+  const workdirs = await deleteRunWorkdirs(
+    options.workdirRoot,
+    runId,
+    jobRows.map((row) => row.jobId),
+  );
 
   await deleteRunChildRows(options.db, runId);
   const deleted = await options.db

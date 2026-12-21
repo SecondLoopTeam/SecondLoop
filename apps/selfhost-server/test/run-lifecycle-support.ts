@@ -84,6 +84,16 @@ export const DDL = [
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
     PRIMARY KEY ("run_id", "node_id")
   )`,
+  `CREATE TABLE "browser_sessions" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL,
+    "owner_actor_id" text NOT NULL, "profile_id" text, "run_id" text, "node_id" text,
+    "attempt" integer, "mode" text NOT NULL, "status" text NOT NULL,
+    "provider_kind" text NOT NULL, "provider_session_ref" text NOT NULL,
+    "allowed_domains" jsonb DEFAULT '[]'::jsonb NOT NULL, "checkpoint_meta" jsonb,
+    "last_activity_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "expires_at" timestamp with time zone NOT NULL, "closed_at" timestamp with time zone,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
   `CREATE TABLE "run_retention_settings" (
     "workspace_id" text NOT NULL,
     "graph_id" text DEFAULT '' NOT NULL,

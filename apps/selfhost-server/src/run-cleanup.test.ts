@@ -89,6 +89,16 @@ const DDL = [
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
     PRIMARY KEY ("run_id", "node_id")
   )`,
+  `CREATE TABLE "browser_sessions" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL,
+    "owner_actor_id" text NOT NULL, "profile_id" text, "run_id" text, "node_id" text,
+    "attempt" integer, "mode" text NOT NULL, "status" text NOT NULL,
+    "provider_kind" text NOT NULL, "provider_session_ref" text NOT NULL,
+    "allowed_domains" jsonb DEFAULT '[]'::jsonb NOT NULL, "checkpoint_meta" jsonb,
+    "last_activity_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "expires_at" timestamp with time zone NOT NULL, "closed_at" timestamp with time zone,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
 ];
 
 async function withDb<T>(run: (db: PgDatabase<any>, sqlClient: SqlClient) => Promise<T>): Promise<T> {
@@ -137,6 +147,8 @@ async function seedChildRows(sqlClient: SqlClient, runId: string): Promise<void>
     VALUES (${`i-${runId}`}, ${WORKSPACE}, ${runId}, 'n1', 1, 's', '1', 'succeeded', '{}'::jsonb, '{}'::jsonb)`;
   await sqlClient`INSERT INTO node_executions (run_id, node_id, state, attempt)
     VALUES (${runId}, 'n1', 'succeeded', 1)`;
+  await sqlClient`INSERT INTO browser_sessions (id, workspace_id, owner_actor_id, run_id, node_id, attempt, mode, status, provider_kind, provider_session_ref, expires_at)
+    VALUES (${`bs-${runId}`}, ${WORKSPACE}, 'op', ${runId}, 'n1', 1, 'automation', 'closed', 'selfhost_playwright', 'ref', now())`;
 }
 
 async function countRows(sqlClient: SqlClient, table: string, runId: string): Promise<number> {
@@ -212,6 +224,7 @@ describe('deleteRunCascade', () => {
         'sandbox_results',
         'approvals',
         'active_jobs',
+        'browser_sessions',
         'skill_run_insights',
         'node_executions',
         'runs',
@@ -273,6 +286,26 @@ describe('DELETE /runs/:runId', () => {
       const body = (await response.json()) as { runsDeleted: number };
       expect(body.runsDeleted).toBe(1);
       expect(await countRows(sqlClient, 'runs', runId)).toBe(0);
+    });
+  });
+
+  it('refuses a non-terminal (running) run with 409 run_active and leaves it intact', async () => {
+    // P1-1: a running run still owns a live workdir/container; DELETE must not tear it down.
+    await withDb(async (db, sqlClient) => {
+      const { storage, workdirRoot } = await makeStorageAndWorkdir();
+      const runId = 'run-active';
+      await insertRun(sqlClient, { id: runId, status: 'running' });
+      await seedChildRows(sqlClient, runId);
+      const app = createApiRoutes(routeDeps(db, storage, workdirRoot));
+
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}`, { method: 'DELETE' }),
+      );
+      expect(response.status).toBe(409);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toBe('run_active');
+      expect(await countRows(sqlClient, 'runs', runId)).toBe(1);
+      expect(await countRows(sqlClient, 'sandbox_results', runId)).toBe(1);
     });
   });
 
@@ -386,6 +419,49 @@ describe('PUT /runs/:runId/favorite', () => {
   });
 });
 
+describe('cross-run / cross-workflow isolation', () => {
+  it('deleting run-1 never touches run-10 or run-1-2 objects, workdirs or rows', async () => {
+    // P1-5: `run-1` is a strict prefix of `run-10` and `run-1-2`. The cascade must scope both
+    // its storage prefixes and its workdir job ids so a sibling is left wholly intact.
+    await withDb(async (db, sqlClient) => {
+      const { storage, workdirRoot } = await makeStorageAndWorkdir();
+      const typedStorage = storage as ReturnType<typeof createLocalStorage>;
+      const siblingIds = ['run-10', 'run-1-2'];
+      for (const id of ['run-1', ...siblingIds]) {
+        await insertRun(sqlClient, { id });
+        await seedChildRows(sqlClient, id);
+        await typedStorage.putObject(
+          `artifacts/${id}/n1/1/out.md`,
+          new TextEncoder().encode('x').buffer,
+          'text/markdown',
+        );
+        const dir = join(workdirRoot, `${id}-n1-1-abc`);
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'o.txt'), 'x', 'utf8');
+      }
+
+      const result = await deleteRunCascade(
+        { db, storage: typedStorage, workdirRoot },
+        'run-1',
+      );
+      expect(result.runsDeleted).toBe(1);
+      expect((await typedStorage.listObjects('artifacts/run-1/'))).toHaveLength(0);
+
+      const { stat } = await import('node:fs/promises');
+      for (const id of siblingIds) {
+        expect(await countRows(sqlClient, 'runs', id)).toBe(1);
+        expect(await countRows(sqlClient, 'sandbox_results', id)).toBe(1);
+        expect(await countRows(sqlClient, 'browser_sessions', id)).toBe(1);
+        expect(await typedStorage.listObjects(`artifacts/${id}/`)).toHaveLength(1);
+        const kept = await stat(join(workdirRoot, `${id}-n1-1-abc`))
+          .then(() => true)
+          .catch(() => false);
+        expect(kept).toBe(true);
+      }
+    });
+  });
+});
+
 describe('DELETE /workflows/:graphId', () => {
   it('cascades every run under the workflow before removing it', async () => {
     await withDb(async (db, sqlClient) => {
@@ -422,6 +498,47 @@ describe('DELETE /workflows/:graphId', () => {
       expect(removed).toBe(true);
       expect(await countRows(sqlClient, 'runs', 'wr-1')).toBe(0);
       expect(await countRows(sqlClient, 'sandbox_results', 'wr-1')).toBe(0);
+    });
+  });
+
+  it("does not touch another workflow's runs", async () => {
+    // P1-5: the cascade filters by the deleted graphId; a run under a different workflow in
+    // the same workspace must survive untouched.
+    await withDb(async (db, sqlClient) => {
+      const { storage, workdirRoot } = await makeStorageAndWorkdir();
+      const graph = { graphId: 'graph-w', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] };
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      const insertRunRow = (id: string, graphId: string) =>
+        sqlClient`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+          VALUES (${id}, ${WORKSPACE}, ${graphId}, 1, ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, 'succeeded')`;
+      await insertRunRow('wr-doomed', 'graph-w');
+      await insertRunRow('wr-kept', 'graph-other');
+      await seedChildRows(sqlClient, 'wr-doomed');
+      await seedChildRows(sqlClient, 'wr-kept');
+
+      const deps = {
+        ...routeDeps(db, storage, workdirRoot),
+        workflows: {
+          async get(_ws: string, graphId: string) {
+            return graphId === 'graph-w'
+              ? { workspaceId: WORKSPACE, graphId, name: '流程', createdAt: new Date(), updatedAt: new Date(), nodeCount: 0 }
+              : null;
+          },
+          async list() {
+            return [];
+          },
+          async remove() {},
+        },
+      } as unknown as Dependencies;
+      const app = createApiRoutes(deps);
+
+      const response = await app.request(
+        new Request('http://127.0.0.1/workflows/graph-w', { method: 'DELETE' }),
+      );
+      expect(response.status).toBe(200);
+      expect(await countRows(sqlClient, 'runs', 'wr-doomed')).toBe(0);
+      expect(await countRows(sqlClient, 'runs', 'wr-kept')).toBe(1);
+      expect(await countRows(sqlClient, 'sandbox_results', 'wr-kept')).toBe(1);
     });
   });
 });
