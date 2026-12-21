@@ -966,6 +966,18 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       });
     },
     stopStep: async (location: StepLocation, reason: string) => {
+      // Issue #52 P1-6a: a stalled/timed-out or operator-stopped step is a failure outcome, so
+      // grab the page while the browser session is still alive and persist a `failure` frame
+      // before anything below tears the container down. Best-effort; never blocks the stop.
+      await browserGateway
+        ?.captureStepShots({
+          workspaceId: config.workspaceId,
+          runId: location.runId,
+          nodeId: location.nodeId,
+          attempt: location.attempt,
+          status: 'timed_out',
+        })
+        .catch(() => undefined);
       const jobId = await repository
         .getActiveJobId(location.runId, location.nodeId)
         .catch(() => null);

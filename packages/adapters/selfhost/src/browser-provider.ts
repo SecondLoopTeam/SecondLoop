@@ -232,6 +232,12 @@ export interface BrowserScreenshotOptions {
   clip?: { x: number; y: number; width: number; height: number };
   /** Overlay Set-of-Marks `[eN]` labels for the latest snapshot generation (Issue #26). */
   annotate?: boolean;
+  /**
+   * CSS selectors of elements to overlay so their contents never reach the captured image
+   * (Issue #52 P1-6b). Playwright's `page.screenshot({ mask })` applies it; the CDP capture
+   * path cannot mask, so a masked capture bypasses CDP and uses the Playwright path instead.
+   */
+  mask?: readonly string[];
 }
 
 export interface BrowserScreenshotSom {
@@ -2953,7 +2959,13 @@ export function createSelfhostBrowserProvider(
         ) {
           scale = Math.min(scale, screenshotOptions.scale);
         }
-        if (fullPage || screenshotOptions.clip !== undefined || screenshotOptions.scale !== undefined) {
+        // A masked capture must never go through CDP: `Page.captureScreenshot` has no mask
+        // support, so it would leak the sensitive cells. Fall through to the Playwright path
+        // below, which applies `mask`. Every masked capture therefore fails safe to Playwright.
+        if (
+          screenshotOptions.mask === undefined &&
+          (fullPage || screenshotOptions.clip !== undefined || screenshotOptions.scale !== undefined)
+        ) {
           const shot = (await client.send('Page.captureScreenshot', {
             format: 'jpeg',
             quality: 58,
@@ -2984,11 +2996,18 @@ export function createSelfhostBrowserProvider(
       // Fall back to Playwright's own screenshot below.
     }
     if (!captured) {
+      // Playwright is the only path that can mask elements (Issue #52 P1-6b): a masked CDP
+      // capture is skipped above, so a sensitive-page frame lands here with `mask` applied.
+      const maskLocators =
+        screenshotOptions.mask !== undefined && screenshotOptions.mask.length > 0
+          ? screenshotOptions.mask.map((selector) => page.locator(selector))
+          : undefined;
       const buffer = await page
         .screenshot({
           type: 'jpeg',
           quality: 58,
           ...(fullPage ? { fullPage: true } : {}),
+          ...(maskLocators === undefined ? {} : { mask: maskLocators }),
         })
         .catch(() => null);
       if (buffer === null) throw new Error('无法截取页面截图');

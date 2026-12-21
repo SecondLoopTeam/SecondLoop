@@ -22,6 +22,7 @@ interface State {
   queuedCommands: QueuedCommand[];
   resolvedInterruptions: Array<{ sessionId: string; selector?: string; outcome: string; hint?: string }>;
   releasedSessions: Array<{ runId: string; nodeId: string; attempt: number; reason: string }>;
+  stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }>;
   abortedJobs: string[];
   resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
   published: CanvasStreamEvent[];
@@ -41,6 +42,7 @@ function harness(options: {
     queuedCommands: [],
     resolvedInterruptions: [],
     releasedSessions: [],
+    stepShots: [],
     abortedJobs: [],
     resumedClocks: [],
     published: [],
@@ -81,6 +83,20 @@ function harness(options: {
       },
     },
     browserGateway: {
+      captureStepShots: async (params: {
+        workspaceId: string;
+        runId: string;
+        nodeId: string;
+        attempt: number;
+        status: string;
+      }) => {
+        state.stepShots.push({
+          runId: params.runId,
+          nodeId: params.nodeId,
+          attempt: params.attempt,
+          status: params.status,
+        });
+      },
       requestOperatorTakeover: (sessionId: string) => {
         state.requestTakeoverCalls += 1;
         state.requestedTakeoverSession = sessionId;
@@ -329,6 +345,10 @@ describe('POST /sessions/:id/interruption-decision — operator_takeover (WP4)',
 
     expect(state.resolvedInterruptions[0]?.outcome).toBe('stopped');
     expect(state.abortedJobs).toEqual(['job-1']);
+    // Issue #52 P1-6a: capture a failure frame while the session is still alive.
+    expect(state.stepShots).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, status: 'aborted' },
+    ]);
     expect(state.releasedSessions).toEqual([
       { runId: 'run-1', nodeId: 'step-1', attempt: 1, reason: 'operator_takeover_stopped' },
     ]);

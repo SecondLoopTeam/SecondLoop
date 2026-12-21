@@ -55,6 +55,8 @@ interface ProviderState {
   screenshotThrows: boolean;
   screenshotCalls: number;
   released: string[];
+  /** Options the gateway passed to the most recent `screenshot()` call. */
+  lastScreenshotOptions?: { mask?: readonly string[] };
 }
 
 function fakeProvider(state: ProviderState): BrowserProviderPort & {
@@ -104,8 +106,9 @@ function fakeProvider(state: ProviderState): BrowserProviderPort & {
     async extract() {
       return { content: '', truncated: false, url: SNAPSHOT.url };
     },
-    async screenshot() {
+    async screenshot(_sessionId: string, options?: { mask?: readonly string[] }) {
       state.screenshotCalls += 1;
+      state.lastScreenshotOptions = options;
       if (state.screenshotThrows) {
         throw new Error('browser page is gone');
       }
@@ -116,9 +119,10 @@ function fakeProvider(state: ProviderState): BrowserProviderPort & {
           viewport: { width: 1280, height: 800 },
           scroll: { x: 0, y: 0 },
           fullPage: false,
-          mimeType: 'image/png',
+          // The real selfhost provider emits JPEG (BROWSER_SCREENSHOT_MIME), so mirror that.
+          mimeType: 'image/jpeg',
         },
-        base64: 'cG5nLWJ5dGVz',
+        base64: '/9j/2Q==',
       };
     },
   };
@@ -182,6 +186,7 @@ function setup(options: {
     screenshotThrows: options.screenshotThrows ?? false,
     screenshotCalls: 0,
     released: [],
+    lastScreenshotOptions: undefined,
   };
   const storageState = { putThrows: options.putThrows ?? false };
   const storage = fakeStorage(storageState);
@@ -223,9 +228,34 @@ describe('browser step key screenshots (Issue #52 A-3)', () => {
     });
 
     expect(storage.puts).toHaveLength(1);
-    expect(storage.puts[0]!.key).toBe(`ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-0.png`);
-    expect(storage.puts[0]!.contentType).toBe('image/png');
+    expect(storage.puts[0]!.key).toBe(`ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-0.jpg`);
+    expect(storage.puts[0]!.contentType).toBe('image/jpeg');
     expect(storage.puts[0]!.bytes).toBeGreaterThan(0);
+  });
+
+  it('masks sensitive inputs when capturing a key screenshot (Issue #52 P1-6b)', async () => {
+    const { gateway, token, providerState } = setup({});
+    await openSession(gateway, token);
+
+    await gateway.captureStepShots({
+      workspaceId: WORKSPACE,
+      runId: RUN,
+      nodeId: NODE,
+      attempt: ATTEMPT,
+      status: 'succeeded',
+    });
+
+    const mask = providerState.lastScreenshotOptions?.mask;
+    expect(mask).toBeDefined();
+    // A password field and every credential-looking name/id/aria-label must be masked so
+    // a typed secret never lands on disk in plaintext.
+    expect(mask).toContain('input[type="password"]');
+    for (const needle of ['token', 'secret', 'key', 'otp', 'code', 'pass']) {
+      expect(mask).toContain(`input[name*="${needle}" i]`);
+    }
+    // Elements that render a secret as text are masked too (best-effort container text).
+    expect(mask).toContain('[class*="token" i]');
+    expect(mask).toContain('[class*="api-key" i]');
   });
 
   it('persists a failure screenshot on a non-success terminal status', async () => {
@@ -241,8 +271,25 @@ describe('browser step key screenshots (Issue #52 A-3)', () => {
     });
 
     expect(storage.puts.map((entry) => entry.key)).toEqual([
-      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/failure-0.png`,
+      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/failure-0.jpg`,
     ]);
+  });
+
+  it('treats every non-success terminal status as a failure capture (Issue #52 P1-6a)', async () => {
+    for (const status of ['failed', 'timed_out', 'aborted'] as const) {
+      const { gateway, token, storage } = setup({});
+      await openSession(gateway, token);
+      await gateway.captureStepShots({
+        workspaceId: WORKSPACE,
+        runId: RUN,
+        nodeId: NODE,
+        attempt: ATTEMPT,
+        status,
+      });
+      expect(storage.puts.map((entry) => entry.key)).toEqual([
+        `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/failure-0.jpg`,
+      ]);
+    }
   });
 
   it('does not block the step when the screenshot capture fails', async () => {
@@ -311,9 +358,9 @@ describe('browser step key screenshots (Issue #52 A-3)', () => {
 
     expect(storage.puts).toHaveLength(3);
     expect(storage.puts.map((entry) => entry.key)).toEqual([
-      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-0.png`,
-      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-1.png`,
-      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-2.png`,
+      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-0.jpg`,
+      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-1.jpg`,
+      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/final-2.jpg`,
     ]);
   });
 
@@ -363,7 +410,7 @@ describe('browser step key screenshots: login wall (Issue #52 A-3)', () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
 
     expect(storage.puts.map((entry) => entry.key)).toContain(
-      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/login_wall-0.png`,
+      `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/login_wall-0.jpg`,
     );
 
     // Release the parked login so the test leaves no dangling promise.

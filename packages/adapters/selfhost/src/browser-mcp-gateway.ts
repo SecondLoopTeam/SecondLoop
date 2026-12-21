@@ -226,7 +226,8 @@ export interface BrowserMcpGatewayOptions {
   /**
    * Object store the gateway writes key screenshots to (Issue #52 A-3). When absent, key
    * screenshot persistence is a no-op (fakes/older wiring still work). Images are written
-   * under `ws/<workspaceId>/runs/<runId>/<nodeId>/<attempt>/shots/<kind>-<seq>.png`.
+   * under `ws/<workspaceId>/runs/<runId>/<nodeId>/<attempt>/shots/<kind>-<seq>.jpg` (the real
+   * provider emits JPEG; a `png` MIME keeps a `png` extension).
    */
   storage?: StoragePort;
   /**
@@ -427,6 +428,31 @@ type KeyScreenshotKind = 'login_wall' | 'final' | 'failure';
 
 /** Hard cap on key screenshots per step, so a looping wall cannot flood the store. */
 const KEY_SHOT_MAX_PER_STEP = 3;
+
+/**
+ * CSS selectors of sensitive form fields overlaid on every key screenshot (Issue #52 P1-6b)
+ * so a typed secret, token or OTP is never persisted in plaintext. `password` inputs and
+ * any `input`/`textarea` whose name/id/aria-label marks it as a credential are masked, and so
+ * are elements that render a secret value as text (best-effort "container text" masking).
+ */
+const SENSITIVE_SCREENSHOT_MASK_SELECTORS: readonly string[] = [
+  'input[type="password"]',
+  'input[autocomplete="one-time-code"]',
+  ...['token', 'secret', 'key', 'otp', 'code', 'pass'].flatMap((needle) => [
+    `input[name*="${needle}" i]`,
+    `input[id*="${needle}" i]`,
+    `input[aria-label*="${needle}" i]`,
+    `textarea[name*="${needle}" i]`,
+    `textarea[id*="${needle}" i]`,
+    `textarea[aria-label*="${needle}" i]`,
+  ]),
+  // Elements that *display* a credential as text (e.g. <span class="api-key">). Narrower
+  // needles than the form fields above so unrelated UI (a "keyboard" panel, etc.) is not blanked.
+  ...['token', 'secret', 'api-key', 'apikey', 'otp', 'credential'].flatMap((needle) => [
+    `[class*="${needle}" i]`,
+    `[id*="${needle}" i]`,
+  ]),
+];
 
 interface PendingInterruption {
   kind: BrowserCheckpointKind | 'operator_takeover';
@@ -2391,16 +2417,23 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
     let shot: BrowserScreenshotResult;
     try {
-      shot = await extras.screenshot.call(provider, session.sessionId, {});
+      // Mask sensitive inputs so a password/token/OTP value never reaches disk (Issue #52 P1-6b).
+      shot = await extras.screenshot.call(provider, session.sessionId, {
+        mask: SENSITIVE_SCREENSHOT_MASK_SELECTORS,
+      });
     } catch {
       return;
     }
     if (typeof shot.base64 !== 'string' || shot.base64 === '') return;
     const claims = session.claims;
     const seq = session.keyShots.filter((entry) => entry.kind === kind).length;
+    // Keep the extension and stored content type honest: the real provider returns JPEG
+    // (`image/jpeg`), so persist `.jpg` rather than a mislabelled `.png` (Issue #52 P2-2).
+    const mimeType = shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME;
+    const extension = mimeType === 'image/png' ? 'png' : 'jpg';
     const key = workspaceObjectKey(
       claims.workspaceId,
-      `runs/${claims.runId}/${claims.nodeId}/${String(claims.attempt)}/shots/${kind}-${String(seq)}.png`,
+      `runs/${claims.runId}/${claims.nodeId}/${String(claims.attempt)}/shots/${kind}-${String(seq)}.${extension}`,
     );
     try {
       const bytes = Buffer.from(shot.base64, 'base64');
@@ -2408,7 +2441,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         bytes.byteOffset,
         bytes.byteOffset + bytes.byteLength,
       ) as ArrayBuffer;
-      await options.storage.putObject(key, body, shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME);
+      await options.storage.putObject(key, body, mimeType);
     } catch {
       return;
     }
