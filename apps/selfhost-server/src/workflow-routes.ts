@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
 import type { Hono } from 'hono';
+import { runs } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
   CreateWorkflowRequest,
@@ -14,6 +16,7 @@ import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
+import { deleteRunCascade } from './run-cleanup.js';
 
 /**
  * The workflow switcher's four routes.
@@ -185,6 +188,27 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
     const graphId = c.req.param('graphId');
     const existing = await deps.workflows.get(deps.config.workspaceId, graphId);
     if (existing === null) return c.json({ error: 'not found' }, 404);
+
+    // Cascade every run under this workflow through the *same* per-run cleanup the single
+    // DELETE uses (Issue #52): storage objects, host workdirs and the run's child rows, then
+    // the run row. Doing it here, before the draft/index are removed, is what stops deleting a
+    // workflow from stranding its runs' objects and workdirs. A locked run is still removed —
+    // deleting the workflow is an explicit destructive act, unlike the retention sweep.
+    const runRows = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.workspaceId, deps.config.workspaceId),
+          eq(runs.graphId, graphId),
+        ),
+      );
+    for (const run of runRows) {
+      await deleteRunCascade(
+        { db: deps.db, storage: deps.storage, workdirRoot: deps.config.workdirRoot },
+        run.id,
+      );
+    }
 
     await deps.workflows.remove(deps.config.workspaceId, graphId);
     // The response carries the new active id so the client does not have to re-list to

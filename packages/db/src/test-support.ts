@@ -95,6 +95,7 @@ const DDL = [
     "usage" jsonb,
     "error" text,
     "process_summary" jsonb,
+    "logs" text,
     "applied_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE UNIQUE INDEX "sandbox_results_attempt_idx" ON "sandbox_results" USING btree ("run_id","node_id","attempt")`,

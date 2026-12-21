@@ -61,6 +61,12 @@ export interface SendSandboxResultParams {
    * it into `skill_run_insights`. Absent for callbacks that carry no summary.
    */
   processSummary?: SkillProcessSummary;
+  /**
+   * The container's already-scrubbed container log for this attempt (Issue #52). Persisted
+   * (capped) on `sandbox_results.logs` so a historical run's node drawer/Trace can show what
+   * the step actually printed without re-running it. Absent for log-less callbacks.
+   */
+  logs?: string;
 }
 
 export interface DurableRunnerPort {

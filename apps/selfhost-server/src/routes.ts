@@ -100,8 +100,10 @@ import {
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
+import { registerStorageRoutes } from './storage-routes.js';
 import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
 import { buildZip } from './zip.js';
+import { deleteRunCascade } from './run-cleanup.js';
 import type { ZipEntry } from './zip.js';
 
 // `stateFromEvents` now lives in `run-status.ts` so the history list can share it; the
@@ -135,6 +137,20 @@ export const DEFAULT_AGENT_EVENT_LIMITS: AgentEventRateLimits = {
 
 /** Coalesce identical `assistant_delta` phases arriving within this window into one row. */
 const AGENT_DELTA_COALESCE_MS = 800;
+
+/**
+ * Hard cap on the truncated tool result summary carried on a `tool_start`/`tool_end` row
+ * (Issue #52). The container may report a tool's output; only a short, single-line excerpt is
+ * persisted so a chatty tool cannot bloat `canvas_events` or the node drawer that renders it.
+ */
+const AGENT_TOOL_RESULT_SUMMARY_MAX = 500;
+
+/**
+ * Hard cap on the container log echoed into `sandbox_results.logs` (Issue #52). The container
+ * sends the scrub-and-bounded log on the callback; this is the second cap at the persistence
+ * boundary so a callback that somehow carried a huge log cannot bloat the row or the view.
+ */
+const CONTAINER_LOG_MAX_CHARS = 32_000;
 
 /** The coarse phases the container may report; anything else is rejected. */
 const AGENT_EVENT_PHASES = new Set(['analyzing', 'generating', 'tool_call', 'waiting_human']);
@@ -256,6 +272,16 @@ function parseAgentEvent(raw: unknown): ParsedAgentEvent | null {
     if (toolName === undefined) return null;
     const path = sanitizeAgentEventPath(record['path']);
     const payload: Record<string, unknown> = { toolName, ...(path === undefined ? {} : { path }) };
+    // Issue #52: persist a truncated, redacted tool result summary alongside the existing
+    // fields so a node drawer / Trace can show what a tool returned without the run. The wire
+    // event may carry it as `resultSummary` (preferred), `summary` or `detail`; a value that
+    // is missing stays absent rather than becoming an empty string. The original fields above
+    // (toolName/path/ok/error) are unchanged — this only adds one bounded field.
+    const toolResultSummary = sanitizeAgentEventText(
+      record['resultSummary'] ?? record['summary'] ?? record['detail'],
+      AGENT_TOOL_RESULT_SUMMARY_MAX,
+    );
+    if (toolResultSummary !== undefined) payload['toolResultSummary'] = toolResultSummary;
     if (kind === 'tool_end') {
       const ok = record['ok'] !== false;
       payload['ok'] = ok;
@@ -789,6 +815,113 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const view = await buildRunView(deps, runId);
     if (view === null) return c.json({ error: 'not found' }, 404);
     return c.json(view);
+  });
+
+  /**
+   * A historical run's frozen graph, for replaying/auditing it (Issue #52).
+   *
+   * Read-only: it returns exactly what `runs.graph_snapshot` froze at trigger time and never
+   * writes to the draft, so opening an old run cannot mutate the workflow the operator is on.
+   */
+  api.get('/runs/:runId/graph', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const found = await deps.db
+      .select({
+        graphId: runs.graphId,
+        graphVersion: runs.graphVersion,
+        graph: runs.graphSnapshot,
+      })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+    return c.json({
+      runId,
+      graphId: row.graphId,
+      graphVersion: row.graphVersion,
+      graph: row.graph,
+    });
+  });
+
+  /**
+   * Delete one run and everything hanging off it (Issue #52).
+   *
+   * The client owns the second-confirm dialog; the backend only refuses a *locked* run — the
+   * operator must unlock it first, which is why that is a distinct 409 rather than a 404. The
+   * actual cascade is shared with the workflow delete and the retention sweep (`run-cleanup`).
+   */
+  api.delete('/runs/:runId', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const found = await deps.db
+      .select({ lockedAt: runs.lockedAt })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+    if (row.lockedAt != null) {
+      return c.json(
+        { error: 'run_locked', message: '该运行已锁定，请先解锁后再删除' },
+        409,
+      );
+    }
+
+    const result = await deleteRunCascade(
+      { db: deps.db, storage: deps.storage, workdirRoot: deps.config.workdirRoot },
+      runId,
+    );
+    return c.json({ runId, ...result });
+  });
+
+  /**
+   * Bookmark / lock one run (Issue #52).
+   *
+   * `{ favorite: boolean }` toggles the retention exemption; `{ locked: boolean }` sets or
+   * clears `locked_at`, which both exempts the run from pruning and makes `DELETE /runs/:runId`
+   * answer 409 `run_locked` until it is cleared. A single-statement `UPDATE` (no read-modify-
+   * write); the caller gets the persisted state back so its star/lock toggle cannot drift.
+   */
+  api.put('/runs/:runId/favorite', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      favorite?: unknown;
+      locked?: unknown;
+    };
+    const patch: { favorite?: boolean; lockedAt?: Date | null } = {};
+    if (typeof body.favorite === 'boolean') patch.favorite = body.favorite;
+    if (typeof body.locked === 'boolean') patch.lockedAt = body.locked ? new Date() : null;
+    if (patch.favorite === undefined && patch.lockedAt === undefined) {
+      return c.json({ error: 'favorite or locked required' }, 400);
+    }
+
+    const found = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    if (found[0] === undefined) return c.json({ error: 'not found' }, 404);
+
+    const updated = await deps.db
+      .update(runs)
+      .set(patch)
+      .where(eq(runs.id, runId))
+      .returning({ favorite: runs.favorite, lockedAt: runs.lockedAt });
+    const row = updated[0];
+    return c.json({
+      runId,
+      favorite: row?.favorite ?? false,
+      lockedAt: row?.lockedAt === null || row?.lockedAt === undefined ? null : row.lockedAt.toISOString(),
+    });
   });
 
   api.post('/runs/:runId/approvals', async (c) => {
@@ -1742,6 +1875,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
           }),
       ...(body.error === undefined ? {} : { error: body.error }),
       ...(body.processSummary === undefined ? {} : { processSummary: body.processSummary }),
+      // Issue #52 A-3: persist the container's (already scrubbed) log, capped here so a
+      // historical run's node drawer/Trace can show what the step printed. The runner scrubs
+      // it once more against the run's known secrets before it lands on `sandbox_results.logs`.
+      ...(body.logs === undefined
+        ? {}
+        : { logs: body.logs.slice(0, CONTAINER_LOG_MAX_CHARS) }),
     });
 
     // The step is over, so its browser container has no more work: release it here rather
@@ -1764,6 +1903,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   // history, approvals, artifacts and uploads) and keeping them out of this file stops it
   // from becoming the place every route lands.
   registerWorkflowRoutes(api, deps);
+  registerStorageRoutes(api, deps);
   registerSettingsRoutes(api, deps);
   registerSecretRoutes(api, deps);
   registerEnvironmentRoutes(api, deps);
@@ -2090,6 +2230,19 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         ? node.sourceInput
         : undefined;
 
+    // Issue #52: the node drawer / Trace shows what the step printed and what its tools
+    // returned. The log comes from this node's result row for the attempt being shown,
+    // falling back to its newest attempt; it is already scrubbed and capped at the
+    // persistence boundary, so this only selects it. The tool summary is reconstructed from
+    // the event log (the durable record), so a refresh keeps showing it.
+    const nodeResultRows = resultRows
+      .filter((entry) => entry.nodeId === node.id)
+      .sort((a, b) => b.attempt - a.attempt);
+    const logResult =
+      nodeResultRows.find((entry) => entry.attempt === attemptForNode) ?? nodeResultRows[0];
+    const nodeLogs = logResult?.logs ?? undefined;
+    const nodeToolResultSummary = toolResultSummaryFromEvents(events, node.id);
+
     return {
       nodeId: node.id,
       nodeType: node.nodeType,
@@ -2109,6 +2262,10 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
       ...(producerStepId === undefined ? {} : { producerStepId }),
       ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
+      ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
+      ...(nodeToolResultSummary === undefined
+        ? {}
+        : { toolResultSummary: nodeToolResultSummary }),
       ...(aiOriginalArtifactId === undefined ? {} : { aiOriginalArtifactId }),
       ...(aiOriginalArtifactUrl === undefined ? {} : { aiOriginalArtifactUrl }),
       ...(awaiting && !answered
@@ -2173,6 +2330,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     updatedAt: row.updatedAt.toISOString(),
     nodes,
     lastSeq,
+    // Issue #52: the bookmark/lock state so the ⭐/🔒 toggles survive a reload.
+    favorite: row.favorite ?? false,
+    lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),
   };
 }
 
@@ -2198,6 +2358,31 @@ export function failureReasonFromEvents(
   if (typeof message === 'string' && message !== '') return message;
   const reason = payload?.['reason'];
   return typeof reason === 'string' && reason !== '' ? reason : undefined;
+}
+
+/**
+ * The truncated tool result summary for one node, reconstructed from its event log (Issue #52).
+ *
+ * A node's tools each end with a `tool_end` (or start with `tool_start`) event; the latest one
+ * that carries a summary — `toolResultSummary` written at ingest, or the browser gateway's
+ * `detail` — is what the node drawer / Trace shows. `undefined` when none of the node's tool
+ * events carried a summary, so the field stays absent rather than an empty string. Capped again
+ * here so a hand-built event can never blow up the response.
+ */
+export function toolResultSummaryFromEvents(
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): string | undefined {
+  const nodeEvents = events.filter(
+    (event) =>
+      event.nodeId === nodeId && (event.kind === 'tool_end' || event.kind === 'tool_start'),
+  );
+  for (let index = nodeEvents.length - 1; index >= 0; index -= 1) {
+    const payload = nodeEvents[index]!.payload;
+    const summary = payload['toolResultSummary'] ?? payload['detail'];
+    if (typeof summary === 'string' && summary !== '') return summary.slice(0, 500);
+  }
+  return undefined;
 }
 
 /**

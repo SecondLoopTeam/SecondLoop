@@ -1,0 +1,308 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { PgDatabase } from 'drizzle-orm/pg-core';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Dependencies } from './deps.js';
+import { createApiRoutes } from './routes.js';
+import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
+import {
+  bytes,
+  cleanupFixtures,
+  countRows,
+  insertRun,
+  makeFixture,
+  withDb,
+  type FixtureDirs,
+  type SqlClient,
+} from '../test/run-lifecycle-support.js';
+
+/**
+ * Run retention + storage usage (Issue #52).
+ *
+ * These cases pin the policy resolution (per-workflow override → workspace default → built-in
+ * 50/30), the two exemptions (`favorite`/`locked_at`), the workdir TTL sweep, the usage
+ * readout and the four storage routes — all against a real Postgres schema and a real
+ * local storage/workdir fixture.
+ */
+
+const WORKSPACE = 'ws-1';
+
+function maintenance(db: PgDatabase<any>, dirs: FixtureDirs): RunMaintenance {
+  return createRunMaintenance({
+    db,
+    storage: dirs.storage,
+    workdirRoot: dirs.workdirRoot,
+    workspaceId: WORKSPACE,
+  });
+}
+
+function deps(db: PgDatabase<any>, dirs: FixtureDirs, runMaintenance: RunMaintenance): Dependencies {
+  return {
+    config: {
+      workspaceId: WORKSPACE,
+      workdirRoot: dirs.workdirRoot,
+      signingSecret: 'secret',
+      llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+      imageModel: 'gpt-image-2',
+    },
+    db,
+    storage: dirs.storage,
+    runMaintenance,
+    auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+  } as unknown as Dependencies;
+}
+
+afterEach(async () => {
+  await cleanupFixtures();
+});
+
+async function makeWorkdir(dirs: FixtureDirs, runId: string, text = 'x'): Promise<string> {
+  const dir = join(dirs.workdirRoot, `${runId}-n1-1-abc`);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'output.txt'), text, 'utf8');
+  return dir;
+}
+
+describe('retention policy get/set', () => {
+  it('returns null when nothing is configured', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      expect(await m.retention.getRetention(WORKSPACE)).toBeNull();
+    });
+  });
+
+  it('upserts a workspace default and a per-workflow override', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+
+      const global = await m.retention.setRetention({
+        workspaceId: WORKSPACE,
+        keepLastN: 8,
+        keepDays: 14,
+        workdirSuccessTtlHours: 6,
+        workdirFailTtlHours: 48,
+      });
+      expect(global.keepLastN).toBe(8);
+      expect(global.keepDays).toBe(14);
+      expect(global.workdirSuccessTtlHours).toBe(6);
+      expect(global.graphId).toBeUndefined();
+
+      await m.retention.setRetention({ workspaceId: WORKSPACE, graphId: 'graph-x', keepLastN: 2 });
+      const override = await m.retention.getRetention(WORKSPACE, 'graph-x');
+      expect(override?.keepLastN).toBe(2);
+      expect(override?.graphId).toBe('graph-x');
+      // A workflow with no override falls back to the workspace default.
+      const fallback = await m.retention.getRetention(WORKSPACE, 'graph-none');
+      expect(fallback?.keepLastN).toBe(8);
+    });
+  });
+
+  it('leaves omitted fields as-is on update', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 5, keepDays: 9 });
+      const updated = await m.retention.setRetention({ workspaceId: WORKSPACE, permanent: true });
+      expect(updated.permanent).toBe(true);
+      // keepLastN/keepDays survive because they were omitted from the second call.
+      expect(updated.keepLastN).toBe(5);
+      expect(updated.keepDays).toBe(9);
+    });
+  });
+});
+
+describe('pruneExpiredRuns', () => {
+  it('keeps the newest N per workflow and exempts favorite/locked runs', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 2, keepDays: null });
+
+      // Five runs, oldest to newest by age; r-0 is oldest.
+      for (let age = 4; age >= 0; age -= 1) {
+        await insertRun(sql, { id: `r-${4 - age}`, ageMs: age * 24 * 60 * 60 * 1000 });
+      }
+      // Exempt an old one and another old one via locked.
+      await sql`UPDATE runs SET favorite = true WHERE id = 'r-0'`;
+      await sql`UPDATE runs SET locked_at = now() WHERE id = 'r-1'`;
+
+      const result = await m.pruneExpiredRuns(new Date());
+
+      // Newest two (r-3, r-4) kept by count; r-0 (favorite) and r-1 (locked) kept though old;
+      // r-2 is the only one past the count and not exempt.
+      expect(result.runsDeleted).toBe(1);
+      expect(await countRows(sql, 'runs', 'r-2')).toBe(0);
+      for (const kept of ['r-0', 'r-1', 'r-3', 'r-4']) {
+        expect(await countRows(sql, 'runs', kept)).toBe(1);
+      }
+    });
+  });
+
+  it('deletes runs older than the day window', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: null, keepDays: 2 });
+
+      await insertRun(sql, { id: 'old', ageMs: 5 * 24 * 60 * 60 * 1000 });
+      await insertRun(sql, { id: 'recent', ageMs: 1 * 24 * 60 * 60 * 1000 });
+
+      const result = await m.pruneExpiredRuns(new Date());
+      expect(result.runsDeleted).toBe(1);
+      expect(await countRows(sql, 'runs', 'old')).toBe(0);
+      expect(await countRows(sql, 'runs', 'recent')).toBe(1);
+    });
+  });
+
+  it('keeps everything when the policy is permanent', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await m.retention.setRetention({ workspaceId: WORKSPACE, keepLastN: 1, permanent: true });
+      for (let i = 0; i < 4; i += 1) {
+        await insertRun(sql, { id: `p-${i}`, ageMs: i * 24 * 60 * 60 * 1000 });
+      }
+      const result = await m.pruneExpiredRuns(new Date());
+      expect(result.runsDeleted).toBe(0);
+      expect(await countRows(sql, 'runs', 'p-3')).toBe(1);
+    });
+  });
+});
+
+describe('pruneTempDirs', () => {
+  it('reaps aged-out workdirs on the success/fail clock but keeps fresh and locked ones', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+
+      const day = 24 * 60 * 60 * 1000;
+      await insertRun(sql, { id: 'ok-old', status: 'succeeded', updatedAgeMs: 25 * 60 * 60 * 1000 });
+      await insertRun(sql, { id: 'ok-fresh', status: 'succeeded', updatedAgeMs: 60 * 60 * 1000 });
+      await insertRun(sql, { id: 'fail-old', status: 'failed', updatedAgeMs: 8 * day });
+      await insertRun(sql, { id: 'fail-fresh', status: 'failed', updatedAgeMs: 1 * day });
+      await insertRun(sql, { id: 'locked-old', status: 'succeeded', updatedAgeMs: 30 * day, locked: true });
+
+      for (const id of ['ok-old', 'ok-fresh', 'fail-old', 'fail-fresh', 'locked-old']) {
+        await makeWorkdir(dirs, id);
+      }
+
+      const result = await m.pruneTempDirs(new Date());
+      expect(result.bytesFreed).toBeGreaterThan(0);
+
+      const exists = async (id: string): Promise<boolean> => {
+        const { stat } = await import('node:fs/promises');
+        return stat(join(dirs.workdirRoot, `${id}-n1-1-abc`))
+          .then(() => true)
+          .catch(() => false);
+      };
+      expect(await exists('ok-old')).toBe(false);
+      expect(await exists('fail-old')).toBe(false);
+      expect(await exists('ok-fresh')).toBe(true);
+      expect(await exists('fail-fresh')).toBe(true);
+      expect(await exists('locked-old')).toBe(true);
+    });
+  });
+});
+
+describe('usage', () => {
+  it('reports artifact bytes, workdir bytes and the history run count', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await dirs.storage.putObject(`artifacts/run-a/n/1/out.md`, bytes('hello'), 'text/markdown');
+      await dirs.storage.putObject(`ws/${WORKSPACE}/runs/run-b/container.log`, bytes('abc'), 'text/plain');
+      await insertRun(sql, { id: 'run-a' });
+      await insertRun(sql, { id: 'run-b' });
+      await makeWorkdir(dirs, 'run-a', 'zz');
+
+      const usage = await m.usage(WORKSPACE);
+      expect(usage.artifactObjects).toBe(1);
+      expect(usage.artifactBytes).toBe(5);
+      expect(usage.tempWorkdirDirs).toBe(1);
+      expect(usage.tempWorkdirBytes).toBeGreaterThan(0);
+      expect(usage.historyRuns).toBe(2);
+      // total includes the workspace run object (3 bytes) too.
+      expect(usage.totalBytes).toBe(5 + 3 + usage.tempWorkdirBytes);
+    });
+  });
+});
+
+describe('storage routes', () => {
+  function app(db: PgDatabase<any>, dirs: FixtureDirs, m: RunMaintenance) {
+    return createApiRoutes(deps(db, dirs, m));
+  }
+
+  it('GET /storage/usage returns the footprint', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await insertRun(sql, { id: 'r1' });
+      const response = await app(db, dirs, m).request(new Request('http://127.0.0.1/storage/usage'));
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { historyRuns: number };
+      expect(body.historyRuns).toBe(1);
+    });
+  });
+
+  it('GET /storage/retention returns the built-in default when unset', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const response = await app(db, dirs, m).request(new Request('http://127.0.0.1/storage/retention'));
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { keepLastN: number; keepDays: number };
+      expect(body.keepLastN).toBe(50);
+      expect(body.keepDays).toBe(30);
+    });
+  });
+
+  it('PUT /storage/retention persists and returns the policy', async () => {
+    await withDb(async (db) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      const response = await app(db, dirs, m).request(
+        new Request('http://127.0.0.1/storage/retention', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ keepLastN: 3, keepDays: 7 }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { keepLastN: number; keepDays: number };
+      expect(body.keepLastN).toBe(3);
+      expect(body.keepDays).toBe(7);
+    });
+  });
+
+  it('POST /storage/cleanup dispatches to the requested mode and validates it', async () => {
+    await withDb(async (db, sql: SqlClient) => {
+      const dirs = await makeFixture();
+      const m = maintenance(db, dirs);
+      await insertRun(sql, { id: 'c1', status: 'succeeded', updatedAgeMs: 48 * 60 * 60 * 1000 });
+      await makeWorkdir(dirs, 'c1');
+      const route = app(db, dirs, m);
+
+      const bad = await route.request(
+        new Request('http://127.0.0.1/storage/cleanup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'nope' }),
+        }),
+      );
+      expect(bad.status).toBe(400);
+
+      const ok = await route.request(
+        new Request('http://127.0.0.1/storage/cleanup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'temp_dirs' }),
+        }),
+      );
+      expect(ok.status).toBe(200);
+      const body = (await ok.json()) as { bytesFreed: number };
+      expect(body.bytesFreed).toBeGreaterThan(0);
+    });
+  });
+});

@@ -69,6 +69,7 @@ import { listSkills } from './skills.js';
 import { writeSkillPackageFromNode } from './skill-package.js';
 import { StepControlHub, type StepLocation } from './step-control.js';
 import type { AgentEventRateLimits } from './routes.js';
+import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
 
 /**
  * One wiring point, created once at startup.
@@ -94,6 +95,10 @@ export interface Dependencies {
   buildJobs: SelfhostBuildJobStore;
   /** Postgres-backed, sequence-numbered build event log (Issue #35 SSE). */
   buildEvents: SelfhostBuildEventBus;
+  /** Issue #52 run-retention sweep + storage usage (local `RetentionPolicyPort` impl). */
+  runMaintenance: RunMaintenance;
+  /** Issue #52 run-retention policy port; the same object as `runMaintenance.retention`. */
+  retention: import('@secondloop/core').RetentionPolicyPort;
   repository: RepositoryPort;
   /** Writes the artifact row a cache lookup reads; without it nothing is ever cached. */
   recordArtifact: (artifact: ArtifactEnvelope) => Promise<void>;
@@ -403,6 +408,16 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const buildEvents = createSelfhostBuildEventBus({ db });
   const buildJobs = createSelfhostBuildJobStore({ db });
   const { repository, seed } = createSelfhostRepository({ db, workspaceId: config.workspaceId });
+
+  // Issue #52: run retention + storage usage. The port implementation reads/writes
+  // `run_retention_settings`; the sweep deletes runs (and their objects/workdirs) through the
+  // shared `run-cleanup` cascade. Wired here so the routes and main.ts share one instance.
+  const runMaintenance = createRunMaintenance({
+    db,
+    storage,
+    workdirRoot: config.workdirRoot,
+    workspaceId: config.workspaceId,
+  });
 
   // The dialog writes to `provider_credentials`; the gateway has to read it per call or a
   // saved key would never be the one that runs. Resolution is lazy so the boot path does
@@ -1063,6 +1078,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     eventBus,
     buildJobs,
     buildEvents,
+    runMaintenance,
+    retention: runMaintenance.retention,
     repository,
     recordArtifact: (artifact: ArtifactEnvelope) =>
       seed.seedArtifact(config.workspaceId, artifact),

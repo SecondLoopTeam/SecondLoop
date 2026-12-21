@@ -108,6 +108,16 @@ export interface RunNodeView {
   aiOriginalArtifactId?: string;
   /** 与 aiOriginalArtifactId 对应的签名下载 URL。 */
   aiOriginalArtifactUrl?: string;
+  /**
+   * 该节点最近一次尝试的脱敏截断容器日志（Issue #52），取自 `sandbox_results.logs`。
+   * 供节点抽屉 / Trace 展示历史运行当时的输出；无日志的回调缺省。
+   */
+  logs?: string;
+  /**
+   * 从事件日志还原的截断工具结果摘要（Issue #52）。取该节点最新的工具结束事件的摘要，
+   * 供节点抽屉 / Trace 汇总展示。无工具事件的节点缺省。
+   */
+  toolResultSummary?: string;
 }
 
 export interface RunView {
@@ -130,6 +140,16 @@ export interface RunView {
   nodes: RunNodeView[];
   /** Highest `seq` published so far; the SSE client resumes from here. */
   lastSeq: number;
+  /**
+   * Operator bookmark (Issue #52). Shown on a reload so the ⭐ toggle reflects the stored
+   * `runs.favorite` rather than resetting to off.
+   */
+  favorite?: boolean;
+  /**
+   * When the run was locked (Issue #52), or `null` when unlocked. A locked run refuses
+   * `DELETE /runs/:runId` (409 `run_locked`) until it is cleared.
+   */
+  lockedAt?: string | null;
 }
 
 export interface RunSummary {
@@ -624,6 +644,10 @@ export interface RunHistoryEntry extends RunSummary {
   entrySummary: string;
   /** How many nodes in this run are parked on a checkpoint right now. */
   pendingApprovals: number;
+  /** Operator bookmark (Issue #52) so the history list's ⭐ survives a reload. */
+  favorite?: boolean;
+  /** When the run was locked (Issue #52), or null. Locked runs refuse DELETE (409). */
+  lockedAt?: string | null;
 }
 
 export interface ListRunsResponse {

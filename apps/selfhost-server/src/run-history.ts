@@ -180,6 +180,9 @@ export async function listRunHistory(
           row.blackboardSnapshot as BlackboardSnapshot,
         ),
         pendingApprovals: waiting.size,
+        // Issue #52: bookmark/lock survive a reload in the history dropdown.
+        favorite: row.favorite ?? false,
+        lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),
       };
     }),
   );
