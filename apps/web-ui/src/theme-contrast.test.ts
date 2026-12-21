@@ -582,3 +582,25 @@ describe('direction A hardening', () => {
     expect(step).toContain('text-warning-ink font-medium');
   });
 });
+
+/**
+ * Issue #51: the unavailable-skill notice paints `text-danger-ink` on `bg-danger-soft`
+ * (drawer notice) and the card subtitle paints `text-danger-ink` on `bg-card-step` (step
+ * card). Both are 11-12px labels, so both pairings must clear 4.8:1 in light and dark.
+ */
+describe('skill unavailable danger contrast', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps danger-ink legible on danger-soft and card-step (%s)', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-danger-ink'), token(block, '--sl-danger-soft')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+    expect(
+      contrast(token(block, '--sl-danger-ink'), token(block, '--sl-card-step')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+});

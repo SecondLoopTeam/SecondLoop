@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { MediaKind, PortSpec, StepNode } from '@secondloop/core';
+import type { MediaKind, PortSpec, SkillRole, StepNode } from '@secondloop/core';
 import { LEGACY_BROWSER_CONFIG_KEYS } from '@secondloop/core';
 
 /**
@@ -34,6 +34,7 @@ export async function writeSkillPackageFromNode(params: WriteSkillPackageParams)
   const frontmatter = renderFrontmatter({
     name: targetSkillId,
     description: firstSentence(body),
+    role: 'business',
     executionTier: node.executionTier,
     inputs: variant?.inputs ?? node.inputs,
     outputs: variant?.outputs ?? node.outputs,
@@ -96,6 +97,7 @@ function firstSentence(body: string): string {
 interface FrontmatterInput {
   name: string;
   description: string;
+  role: SkillRole;
   executionTier: StepNode['executionTier'];
   inputs: PortSpec[];
   outputs: PortSpec[];
@@ -114,6 +116,7 @@ function renderFrontmatter(input: FrontmatterInput): string {
     '---',
     `name: ${input.name}`,
     `description: ${JSON.stringify(input.description)}`,
+    `role: ${input.role}`,
     `executionTier: ${input.executionTier}`,
   ];
 

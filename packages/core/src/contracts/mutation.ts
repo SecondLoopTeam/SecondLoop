@@ -1,6 +1,7 @@
 import type {
   BipartiteEdge,
   DataTypeSpec,
+  ExecutionTier,
   GraphNode,
   LightTransformOp,
   MediaKind,
@@ -44,6 +45,37 @@ export interface NodeTypeDiagnostic {
   diagnostics: TypeDiagnostic[];
 }
 
+/**
+ * The fields an `updateStep` mutation may patch.
+ *
+ * `executionTier` is optional so existing callers keep compiling; the provenance gate uses
+ * it to align a step with the base skill's declared tier when a node switches to a base
+ * plate (for example a light `fast` step becoming `browser-agent`).
+ */
+export interface UpdateStepPatch {
+  label?: string;
+  skillId?: string;
+  skillVersion?: string;
+  /**
+   * Whole-object replacement of the node's private variant (`null` drops it).
+   *
+   * This is the one atomic edit that carries `{ skillMarkdown, scripts }` together:
+   * `variant.scripts` is the authoritative whole set (see `SkillVariantOverride`), so
+   * the supplied object's `scripts` replace the stored map outright — a file missing
+   * from it is deleted. Omitting `scripts` on the supplied object therefore clears the
+   * node's scripts, which is why a caller that only edits the body must carry the
+   * existing `scripts` forward itself.
+   */
+  variant?: SkillVariantOverride | null;
+  lightPrompt?: string;
+  transformOp?: LightTransformOp;
+  transformConfig?: Record<string, unknown>;
+  inputs?: PortSpec[];
+  outputs?: PortSpec[];
+  config?: Record<string, unknown>;
+  executionTier?: ExecutionTier;
+}
+
 export type GraphMutationKind =
   | 'addArtifact'
   | 'addStep'
@@ -83,28 +115,7 @@ export type GraphMutation =
   | {
       kind: 'updateStep';
       nodeId: string;
-      patch: {
-        label?: string;
-        skillId?: string;
-        skillVersion?: string;
-        /**
-         * Whole-object replacement of the node's private variant (`null` drops it).
-         *
-         * This is the one atomic edit that carries `{ skillMarkdown, scripts }` together:
-         * `variant.scripts` is the authoritative whole set (see `SkillVariantOverride`), so
-         * the supplied object's `scripts` replace the stored map outright — a file missing
-         * from it is deleted. Omitting `scripts` on the supplied object therefore clears the
-         * node's scripts, which is why a caller that only edits the body must carry the
-         * existing `scripts` forward itself.
-         */
-        variant?: SkillVariantOverride | null;
-        lightPrompt?: string;
-        transformOp?: LightTransformOp;
-        transformConfig?: Record<string, unknown>;
-        inputs?: PortSpec[];
-        outputs?: PortSpec[];
-        config?: Record<string, unknown>;
-      };
+      patch: UpdateStepPatch;
     }
   | {
       kind: 'forkSkillVariant';

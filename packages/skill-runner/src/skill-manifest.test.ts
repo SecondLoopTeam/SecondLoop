@@ -26,6 +26,7 @@ describe('parseSkillManifest', () => {
     expect(parsed.frontmatter).toEqual({
       name: 'storyboard-writer',
       description: 'Turns a brief into shots',
+      role: 'business',
       prefetchInputs: false,
       allowedTools: [],
       executionTier: 'agentic',
@@ -36,6 +37,29 @@ describe('parseSkillManifest', () => {
     expect(parsed.body).toContain('# Role');
     expect(parsed.body).toContain('You write storyboards.');
     expect(parsed.bodyStartLine).toBe(5);
+  });
+
+  it('defaults role to business when the frontmatter omits it', () => {
+    const parsed = parseSkillManifest(manifest('name: a\ndescription: b'), FILE);
+
+    expect(parsed.frontmatter.role).toBe('business');
+  });
+
+  it.each(['business', 'base', 'meta'] as const)('parses an explicit role of %s', (role) => {
+    const parsed = parseSkillManifest(
+      manifest(`name: a\ndescription: b\nrole: ${role}`),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.role).toBe(role);
+  });
+
+  it('rejects an illegal role at its own line', () => {
+    const raw = manifest(['name: a', 'description: b', 'role: platform'].join('\n'));
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:4: frontmatter key "role" must be one of business, base, meta, got "platform"/,
+    );
   });
 
   it('parses prefetchInputs and a block sequence of allowedTools', () => {
@@ -545,6 +569,7 @@ describe('the checked-in skill packages', () => {
   for (const skillId of ['browser-agent'] as const) {
     it(`${skillId} only mentions browser_*/request_* names from the 18-tool contract`, async () => {
       const manifest = await loadSkillManifest(join(skillsRoot, skillId));
+      expect(manifest.frontmatter.role).toBe('base');
       const browserTools = new Set(BROWSER_TOOL_NAMES);
 
       const mentioned = manifest.body.match(/\b(?:browser_[A-Za-z0-9_]+|request_[A-Za-z0-9_]+)\b/gu) ?? [];
@@ -576,6 +601,7 @@ describe('the checked-in skill packages', () => {
     const { frontmatter, body } = await loadSkillManifest(join(skillsRoot, 'skill-creator'));
 
     expect(frontmatter.name).toBe('skill-creator');
+    expect(frontmatter.role).toBe('meta');
     expect(frontmatter.executionTier).toBe('agentic');
     expect(frontmatter.allowedTools).toEqual(
       expect.arrayContaining(['read_file', 'write_file', 'run_skill_script']),
@@ -593,5 +619,23 @@ describe('the checked-in skill packages', () => {
     );
     expect(body).toContain('scripts/');
     expect(body).toContain('Apache-2.0');
+  });
+});
+
+describe('parseSkillManifest role block rejection (Issue #51 F3-A)', () => {
+  it('rejects role written as a block sequence', () => {
+    const raw = manifest(['name: a', 'description: b', 'role:', '  - base'].join('\n'));
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:4: frontmatter key "role" must be a scalar, not a sequence or a nested block/,
+    );
+  });
+
+  it('rejects role written as a nested block', () => {
+    const raw = manifest(['name: a', 'description: b', 'role:', '  key: v'].join('\n'));
+
+    expect(() => parseSkillManifest(raw, FILE)).toThrowError(
+      /SKILL\.md:4: frontmatter key "role" must be a scalar, not a sequence or a nested block/,
+    );
   });
 });

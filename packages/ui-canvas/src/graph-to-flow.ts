@@ -22,6 +22,8 @@ import type {
 } from '@secondloop/core';
 import { deriveEdgeRuntimes } from './edge-runtime.js';
 import type { EdgeRuntimeView } from './edge-runtime.js';
+import { isSkillUnavailable } from './skill-variant.js';
+import type { SkillAvailability } from './skill-variant.js';
 import {
   compareDataTypes,
   entryArtifactIds,
@@ -100,6 +102,8 @@ export type StepFlowData = {
    */
   branchOutputs: readonly BranchOutput[];
   ghost: boolean;
+  /** The public skill this step references is absent from a fully loaded skill list. */
+  skillUnavailable?: boolean;
   /** While dragging a connection off another card, how well this node receives it. */
   portHint?: TypeMatchState;
   /** The slot the port hint refers to, when known. */
@@ -394,6 +398,7 @@ function stepData(
   ghost: boolean,
   branchOutputs: readonly BranchOutput[] = [],
   portHint?: TypeMatchState,
+  skillAvailability?: SkillAvailability,
 ): StepFlowData {
   return {
     nodeType: 'step',
@@ -415,6 +420,7 @@ function stepData(
     outputPorts: node.outputs,
     branchOutputs,
     ...(portHint === undefined ? {} : { portHint }),
+    ...(isSkillUnavailable(node, skillAvailability) ? { skillUnavailable: true } : {}),
     ghost,
   };
 }
@@ -515,6 +521,8 @@ export interface GraphToFlowOptions {
    * without a second pass over the graph.
    */
   portHints?: Readonly<Record<string, TypeMatchState>>;
+  /** Which public skills currently exist, for flagging steps whose skill was deleted. */
+  skillAvailability?: SkillAvailability;
 }
 
 export function graphToFlow(
@@ -571,7 +579,14 @@ export function graphToFlow(
       return flow;
     }
 
-    const data = stepData(node, typeState, false, fork.outputs.get(node.id) ?? [], portHint);
+    const data = stepData(
+      node,
+      typeState,
+      false,
+      fork.outputs.get(node.id) ?? [],
+      portHint,
+      options.skillAvailability,
+    );
     const flow: StepFlowNode = {
       id: node.id,
       type: STEP_NODE_TYPE,
@@ -613,7 +628,14 @@ export function graphToFlow(
         id: node.id,
         type: STEP_NODE_TYPE,
         position,
-        data: stepData(node, typeState, false, fork.outputs.get(node.id) ?? []),
+        data: stepData(
+          node,
+          typeState,
+          false,
+          fork.outputs.get(node.id) ?? [],
+          undefined,
+          options.skillAvailability,
+        ),
         className: 'slc-node--added',
         draggable: false,
         connectable: false,
@@ -649,7 +671,7 @@ export function graphToFlow(
             id: node.id,
             type: STEP_NODE_TYPE,
             position,
-            data: stepData(node, 'valid', true),
+            data: stepData(node, 'valid', true, [], undefined, options.skillAvailability),
             className: 'slc-node--removed',
             draggable: false,
             selectable: false,

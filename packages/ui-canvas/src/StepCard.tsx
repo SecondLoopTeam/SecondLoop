@@ -92,8 +92,13 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : highlight.modifiedNodeIds.includes(id)
         ? 'modified'
         : null;
-  const source = sourceOf(data.kind, data.variantBase !== undefined);
+  const source = sourceOf(
+    data.kind,
+    data.variantBase !== undefined,
+    data.skillUnavailable === true,
+  );
   const sourceBadge = SOURCE_BADGE[source];
+  const skillUnavailable = data.skillUnavailable === true;
   // A `request_human_login` checkpoint parks the step until the operator completes a live
   // login. Its payload travels on the stream, so the card can offer the drawer directly.
   const checkpoint = stream?.checkpoint;
@@ -213,7 +218,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                 text: usageLine === '' ? `${sourceBadge} · 已完成` : `${sourceBadge} · ${usageLine}`,
                 className: 'text-text-secondary',
               }
-            : { text: `${sourceBadge} · 就绪`, className: 'text-text-secondary' };
+            : skillUnavailable
+              ? { text: `${sourceBadge} · 就绪`, className: 'text-danger-ink font-medium' }
+              : { text: `${sourceBadge} · 就绪`, className: 'text-text-secondary' };
   const subtitleMono = status === 'ok' && usageLine !== '';
 
   /*
@@ -233,7 +240,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         ? 'border border-warning/50'
         : status === 'waiting'
           ? 'border border-warning/50'
-          : 'border border-border-step';
+          : skillUnavailable
+            ? 'border border-danger/40'
+            : 'border border-border-step';
   const ringClass = selected
     ? 'ring-4 ring-accent/15'
     : status === 'busy'
@@ -274,6 +283,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     errorText,
     data.label,
     diffBadge,
+    skillUnavailable,
     evolutionApplied,
     evolutionPending,
   ]);
@@ -303,6 +313,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       data-node-kind="step"
       data-lod={lod}
       data-type-state={data.typeState}
+      {...(skillUnavailable ? { 'data-skill-unavailable': 'true' } : {})}
       aria-label={data.label}
       onClick={stopControlClick}
     >

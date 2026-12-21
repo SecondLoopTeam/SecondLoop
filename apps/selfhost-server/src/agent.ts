@@ -19,24 +19,30 @@ import type {
   UsageReport,
 } from '@secondloop/core';
 import {
+  allowsMetaSkill,
   applyMutations,
   applyMutationsLenient,
   artifactNodes,
   buildSharedContextForAgent,
   consumersOf,
+  enforceStepProvenance,
   isArtifactNode,
   isStepNode,
   maskSensitive,
   normalizeBlackboard,
   producerOf,
+  ProvenanceError,
   secretParamKeys,
   skillDeclaresBrowserTools,
+  skillRole,
   stepNodes,
   validateGraph,
   validateTypes,
   MutationError,
 } from '@secondloop/core';
+import type { ProvenanceSkill } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
+import { listProvenanceSkills, provenanceSkillsFromSummaries } from './skills.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
@@ -46,6 +52,7 @@ import {
   NODE_SCOPED_MUTATION_KINDS,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
+  STEP_PROVENANCE_RULES,
   renderGraphMutationExample,
   validateEnvBindingKinds,
   validateProposalAccountBindings,
@@ -72,6 +79,8 @@ export interface ProposeParams {
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
   skills: readonly SkillSummary[];
+  /** Provenance view of the palette (role + SKILL.md text); loaded from `config.skillsRoot` if omitted. */
+  provenanceSkills?: readonly ProvenanceSkill[];
   scope: AgentScope;
   instruction: string;
   /**
@@ -101,6 +110,10 @@ export interface PromptInput {
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
   skills: readonly SkillSummary[];
+  /** Role + full SKILL.md text for the deterministic provenance gate. */
+  provenanceSkills: readonly ProvenanceSkill[];
+  /** True only when the instruction explicitly asks for skill-package authoring. */
+  allowMeta: boolean;
   scope: AgentScope;
   instruction: string;
   browserProfiles?: readonly BrowserProfileSummary[];
@@ -131,6 +144,8 @@ export interface RunBuildAgentParams {
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
   skills: readonly SkillSummary[];
+  /** Provenance view of the palette (role + SKILL.md text); falls back to roles from `skills`. */
+  provenanceSkills?: readonly ProvenanceSkill[];
   instruction: string;
   scope?: AgentScope;
   browserProfiles?: readonly BrowserProfileSummary[];
@@ -199,10 +214,15 @@ export interface RunBuildAgentResult {
  */
 export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBuildAgentResult> {
   const scope = params.scope ?? { kind: 'graph' };
+  const provenanceSkills =
+    params.provenanceSkills ?? provenanceSkillsFromSummaries(params.skills);
+  const allowMeta = allowsMetaSkill(params.instruction);
   const input: PromptInput = {
     graph: params.graph,
     blackboard: params.blackboard,
     skills: params.skills,
+    provenanceSkills,
+    allowMeta,
     scope,
     instruction: params.instruction,
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
@@ -263,8 +283,8 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     }
 
     const parsed = parseAgentReply(reply.outputText);
-    const mutations = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
-    if (mutations.length === 0) {
+    const sanitized = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
+    if (sanitized.length === 0) {
       // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
       // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
       return {
@@ -276,42 +296,69 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       };
     }
 
-    await params.onDraft?.(mutations, round);
+    // Issue #51: deterministic step-provenance gate. Runs after sanitising and before
+    // `checkProposal`; a base step without a variant is forked in the same batch (zero extra
+    // model round-trips), while an unknown/meta skill becomes a repairable Chinese reason.
+    let mutations = sanitized;
+    let provenanceError: string | null = null;
+    try {
+      mutations = enforceStepProvenance(sanitized, {
+        skills: provenanceSkills,
+        allowMeta,
+        graph: params.graph,
+      }).mutations;
+    } catch (error) {
+      if (error instanceof ProvenanceError) provenanceError = error.message;
+      else throw error;
+    }
+
+    // Tester P2-1: a provenance-rejected round must not publish `draft_ready` or persist a
+    // `last_valid_draft` — the un-gated mutations (unknown/meta skill, mismatched variant)
+    // would otherwise reach the canvas as if they were a usable draft.
+    if (provenanceError === null) {
+      await params.onDraft?.(mutations, round);
+    }
 
     // A draft snapshot lets a refresh / continue rebuild the canvas before anything is
     // persisted to `workbench_drafts` / `workflows` (the anti-orphan rule).
     let draftGraph: GraphIR | null = null;
-    try {
-      draftGraph = applyMutationsLenient(params.graph, mutations, { validate: false }).graph;
-    } catch {
-      draftGraph = null;
+    if (provenanceError === null) {
+      try {
+        draftGraph = applyMutationsLenient(params.graph, mutations, { validate: false }).graph;
+      } catch {
+        draftGraph = null;
+      }
     }
     const lastValidDraft: BuildDraftSnapshot | undefined =
       draftGraph === null
         ? undefined
         : { graph: draftGraph, positions: {}, blackboard: baseDraftBlackboard };
 
-    // P0-1 #3: reject a step binding whose declared kind disagrees with the real variable type.
-    const envKindError = validateEnvBindingKinds(mutations, params.environment);
-
-    const baseCheck = checkProposal(params.graph, scope, mutations);
-    let check = envKindError !== null ? { ok: false, reason: envKindError, conflicts: [envKindError] } : baseCheck;
-    if (check.ok) {
-      // 3A: a browser step left unbound on a multi-account site must be an explicit choice, not
-      // a silent pick. Turning it into a validation failure makes the repair loop ask the model
-      // to bind one of the real candidates. Skipped when no account metadata is supplied.
-      const accountViolations = validateProposalAccountBindings({
-        graph: params.graph,
-        mutations,
-        ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
-        skills: params.skills,
-      });
-      if (accountViolations.length > 0) {
-        check = {
-          ok: false,
-          reason: accountViolations.map((violation) => violation.error).join('；'),
-          conflicts: accountViolations.map((violation) => `node:${violation.nodeId}：${violation.error}`),
-        };
+    let check: ProposalCheck;
+    if (provenanceError !== null) {
+      check = { ok: false, reason: provenanceError, conflicts: [provenanceError] };
+    } else {
+      // P0-1 #3: reject a step binding whose declared kind disagrees with the real variable type.
+      const envKindError = validateEnvBindingKinds(mutations, params.environment);
+      const baseCheck = checkProposal(params.graph, scope, mutations);
+      check = envKindError !== null ? { ok: false, reason: envKindError, conflicts: [envKindError] } : baseCheck;
+      if (check.ok) {
+        // 3A: a browser step left unbound on a multi-account site must be an explicit choice, not
+        // a silent pick. Turning it into a validation failure makes the repair loop ask the model
+        // to bind one of the real candidates. Skipped when no account metadata is supplied.
+        const accountViolations = validateProposalAccountBindings({
+          graph: params.graph,
+          mutations,
+          ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
+          skills: params.skills,
+        });
+        if (accountViolations.length > 0) {
+          check = {
+            ok: false,
+            reason: accountViolations.map((violation) => violation.error).join('；'),
+            conflicts: accountViolations.map((violation) => `node:${violation.nodeId}：${violation.error}`),
+          };
+        }
       }
     }
     // Success reports out-of-scope damage via `collectConflicts`; a failure reports the concrete
@@ -377,6 +424,27 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
 }
 
 /**
+ * Load the provenance view of the palette for the one-shot path.
+ *
+ * Callers that already loaded it pass `provenanceSkills` directly; the legacy `/workbench/agent`
+ * path passes only `skills`, so the markdown is read from `config.skillsRoot` here (falling back
+ * to role-only entries when the root is unavailable, e.g. in unit tests).
+ */
+async function resolveProvenanceSkills(params: {
+  provenanceSkills?: readonly ProvenanceSkill[];
+  skills: readonly SkillSummary[];
+  config: ServerConfig;
+}): Promise<readonly ProvenanceSkill[]> {
+  if (params.provenanceSkills !== undefined) return params.provenanceSkills;
+  const skillsRoot = (params.config as { skillsRoot?: unknown }).skillsRoot;
+  if (typeof skillsRoot === 'string' && skillsRoot !== '') {
+    const loaded = await listProvenanceSkills(skillsRoot);
+    if (loaded.length > 0) return loaded;
+  }
+  return provenanceSkillsFromSummaries(params.skills);
+}
+
+/**
  * The one-shot proposer, kept for the drawer's single-turn mutate and the streaming chat.
  *
  * It is a thin wrapper over {@link runBuildAgent}: a completed build returns its mutations; a
@@ -401,12 +469,14 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     };
   }
 
+  const provenanceSkills = await resolveProvenanceSkills(params);
   const result = await runBuildAgent({
     llmGateway: params.llmGateway,
     config: params.config,
     graph: params.graph,
     blackboard: params.blackboard,
     skills: params.skills,
+    provenanceSkills,
     instruction: params.instruction,
     scope: params.scope,
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
@@ -421,7 +491,29 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     throw new Error(result.failureReason ?? '模型没有返回任何内容，请重试或换一个模型。');
   }
 
-  const mutations = result.finalMutations ?? [];
+  let mutations = result.finalMutations ?? [];
+  if (result.status !== 'completed') {
+    // P0-1: a soft pause hands the last attempt back so the route gate can render its
+    // Chinese 4xx, but that attempt must still satisfy the deterministic provenance gate.
+    // A paused batch stuck on an unknown/meta skill or a mismatched variant must never be
+    // returned as applicable mutations.
+    try {
+      mutations = enforceStepProvenance(mutations, {
+        skills: provenanceSkills,
+        allowMeta: allowsMetaSkill(params.instruction),
+        graph: params.graph,
+      }).mutations;
+    } catch (error) {
+      if (error instanceof ProvenanceError) {
+        return {
+          mutations: [],
+          summary: error.message,
+          conflicts: [error.message],
+        };
+      }
+      throw error;
+    }
+  }
   return {
     mutations,
     summary: result.summary ?? 'Proposed change',
@@ -635,7 +727,7 @@ export function describeAccountConnections(
   connections: readonly AccountConnectionSummary[],
 ): string {
   const rules =
-    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。浏览器步骤只需在 node.config.objective 写清目标（可含起始网址/站点名；需求没有给出网址时不要编造固定网址，写站点名让浏览器步骤自行搜索）；不要再填 targetUrl、maxPages、scope。浏览器类任务统一使用 `browser-agent` 技能。';
+    '浏览器步骤绑定规则：默认不绑账号（browserProfileKey 留空），登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确要求使用某个已登录的网站会话（状态为 active）时，才在 addStep 的 node.config.browserProfileKey 或 updateStep 的 patch.config.browserProfileKey 上绑定该真实 profileKey，一个步骤只绑定一个；绝不绑定 pending_login、expired、revoked 等未登录或已失效的账号。浏览器步骤只需在 node.config.objective 写清目标（可含起始网址/站点名；需求没有给出网址时不要编造固定网址，写站点名让浏览器步骤自行搜索）；不要再填 targetUrl、maxPages、scope。浏览器类任务：若已有精确匹配的业务公共浏览器步骤优先直用；使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`。';
   if (connections.length === 0) {
     return [
       '可用账号连接：（暂无）',
@@ -802,24 +894,55 @@ export function describeConfigField(field: SkillSummary['configSchema'][number])
   return parts.join(' ');
 }
 
+function describeSkillForPrompt(skill: SkillSummary): string {
+  const ports = (items: SkillSummary['inputs']) =>
+    items
+      .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
+      .join(',');
+  return `- ${skill.name} (${skill.executionTier}) | 描述=${skill.description} | in=[${ports(
+    skill.inputs,
+  )}] out=[${ports(skill.outputs)}] config=[${skill.configSchema
+    .map(describeConfigField)
+    .join(',')}]${skillDeclaresBrowserTools(skill.allowedTools) ? ' browser' : ''}`;
+}
+
+/**
+ * Render the server-grouped public-step palette (Issue #51).
+ *
+ * `meta` skills stay out of the prompt entirely unless the instruction explicitly asks for
+ * skill-package authoring (`allowMeta`). The business group states its emptiness explicitly so
+ * the model never binds an unrelated skill just to fill the slot.
+ */
+function buildSkillPalette(skills: readonly SkillSummary[], allowMeta: boolean): string {
+  const business = skills.filter((skill) => skillRole(skill) === 'business');
+  const base = skills.filter((skill) => skillRole(skill) === 'base');
+  const meta = allowMeta ? skills.filter((skill) => skillRole(skill) === 'meta') : [];
+
+  const lines: string[] = ['可用公共步骤（服务端按 role 分组；规划步骤前先检索匹配，禁止编造 skillId）：'];
+  lines.push('', '业务公共步骤（role=business）：');
+  if (business.length === 0) lines.push('当前暂无已发布的业务公共步骤');
+  else lines.push(...business.map(describeSkillForPrompt));
+  lines.push(
+    '',
+    '通用能力底板（role=base）（仅作底板：用于具体任务时必须落为本图定制（同批 forkSkillVariant））：',
+  );
+  if (base.length === 0) lines.push('（暂无）');
+  else lines.push(...base.map(describeSkillForPrompt));
+  if (allowMeta) {
+    lines.push('', '元技能（仅技能包任务）：');
+    if (meta.length === 0) lines.push('（暂无）');
+    else lines.push(...meta.map(describeSkillForPrompt));
+  }
+  return lines.join('\n');
+}
+
 function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string): string {
   const scopeLine =
     params.scope.kind === 'node'
       ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
       : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
 
-  const palette = params.skills
-    .map(
-      (skill) =>
-        `- ${skill.name} (${skill.executionTier}) in=[${skill.inputs
-          .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
-          .join(',')}] out=[${skill.outputs
-          .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
-          .join(',')}] config=[${skill.configSchema.map(describeConfigField).join(',')}]${
-          skillDeclaresBrowserTools(skill.allowedTools) ? ' browser' : ''
-        }`,
-    )
-    .join('\n');
+  const palette = buildSkillPalette(params.skills, params.allowMeta);
 
   const nodes = params.graph.nodes.map((node) => `- ${describeNode(node)}`).join('\n');
   const edges = params.graph.edges
@@ -863,8 +986,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     describeBrowserAccountEnvironments(params.accounts ?? []),
     neighbours,
     '',
-    'Available skills:',
-    palette === '' ? '(none)' : palette,
+    palette,
     '',
     'Reply with ONE JSON object and nothing else, in this exact shape:',
     '{',
@@ -877,6 +999,8 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
+    '',
+    ...STEP_PROVENANCE_RULES,
     '',
     ...OBJECTIVE_FIDELITY_RULES,
     '',

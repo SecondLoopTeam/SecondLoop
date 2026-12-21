@@ -507,8 +507,19 @@ function hasCredentialPattern(text: string): boolean {
 function evaluateSensitiveGate(
   proposed: SkillVariantPackage,
   knownValues: readonly string[],
+  previousVariant?: SkillVariantPackage,
 ): SkillEvolutionGateFailure[] {
   const failures: SkillEvolutionGateFailure[] = [];
+  // Concrete URLs already present in the previous variant (for example the operator's
+  // starting URL carried into the auto-derived `## 本工作流任务指令` section) are not new
+  // hardcoding; only URLs newly introduced by the candidate are rejected. The exemption is
+  // per source kind: a URL from SKILL.md must not excuse hardcoding that URL into a script.
+  const previousMarkdownUrls = new Set<string>(
+    fixedConcreteUrls(previousVariant?.skillMarkdown ?? ''),
+  );
+  const previousScriptUrls = new Set<string>(
+    Object.values(previousVariant?.scripts ?? {}).flatMap((source) => fixedConcreteUrls(source)),
+  );
   const texts: Array<{ script?: string; text: string }> = [
     { text: proposed.skillMarkdown },
     ...Object.entries(proposed.scripts).map(([script, text]) => ({ script, text })),
@@ -557,6 +568,7 @@ function evaluateSensitiveGate(
       softFindings.push(`${script}:长字面量${String(longest)}字符`);
     }
     for (const url of fixedConcreteUrls(source)) {
+      if (previousScriptUrls.has(url)) continue;
       failures.push({
         gate: 'sensitive',
         script,
@@ -565,6 +577,7 @@ function evaluateSensitiveGate(
     }
   }
   for (const url of fixedConcreteUrls(proposed.skillMarkdown)) {
+    if (previousMarkdownUrls.has(url)) continue;
     failures.push({
       gate: 'sensitive',
       message: `疑似硬编码具体固定 URL（含一次性查询参数或资源 ID）：${url.slice(0, 160)}`,
@@ -652,7 +665,7 @@ export async function evaluateSkillEvolutionGates(
   const failures: SkillEvolutionGateFailure[] = [];
 
   failures.push(...(await evaluateSyntaxGate(proposed, known)));
-  failures.push(...evaluateSensitiveGate(proposed, known));
+  failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
   if (failures.length > 0) return { ok: false, failures };
 
   const runner = opts.selfTestRunner ?? defaultSelfTestRunner(opts);

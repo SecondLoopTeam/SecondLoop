@@ -1,0 +1,17 @@
+{
+  "targetType": "web",
+  "name": "issue51-provenance-light-nomatch",
+  "description": "Issue #51 轻量无匹配：纯文本清单去空去重排序图步骤徽标为「轻量」，抽屉为正常轻量态（概览与运行展示内联提示词）。",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/?graph=8e23bd63-272b-4a9b-8bd2-9a5d0336edf0",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=8e23bd63-272b-4a9b-8bd2-9a5d0336edf0" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "light-word", "action": "assert", "expect": { "text": "轻量" } },
+    { "name": "open-step", "action": "click", "target": "整理清单" },
+    { "name": "drawer-settle", "action": "wait", "ms": 500 },
+    { "name": "drawer-overview-tab", "action": "assert", "expect": { "text": "概览与运行" } }
+  ]
+}

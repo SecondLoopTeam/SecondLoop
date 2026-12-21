@@ -3,13 +3,14 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
 import { encryptSecret } from '@secondloop/adapters-selfhost';
-import { buildSharedContextForAgent } from '@secondloop/core';
-import type { GraphIR, GraphMutation, SkillSummary } from '@secondloop/core';
+import { allowsMetaSkill, applyMutations, buildSharedContextForAgent } from '@secondloop/core';
+import type { GraphIR, GraphMutation, ProvenanceSkill, SkillSummary, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import {
   inspectWorkflow,
   listSkillsForAgent,
+  lastUserTextFromMessages,
   humanizeAgentError,
   parseAgentScope,
   proposeWorkflowChanges,
@@ -182,6 +183,7 @@ describe('list_skills', () => {
         uri: 'skill://note-writer',
         name: 'note-writer',
         description: '写小红书图文',
+        role: 'business',
         allowedTools: [],
         executionTier: 'fast',
         inputs: [{ slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
@@ -650,6 +652,7 @@ describe('website account connections', () => {
         uri: 'skill://douyin-crawl',
         name: 'douyin-crawl',
         description: '抓抖音',
+        role: 'business',
         allowedTools: ['browser_goto', 'browser_snapshot'],
         executionTier: 'agentic',
         inputs: [],
@@ -662,6 +665,7 @@ describe('website account connections', () => {
         uri: 'skill://copywriter',
         name: 'copywriter',
         description: '写文案',
+        role: 'business',
         allowedTools: [],
         executionTier: 'fast',
         inputs: [],
@@ -1199,5 +1203,409 @@ describe('no fixed step ceiling (Issue #30)', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+
+/* ---------- Issue #51: provenance gate + list_skills search ---------- */
+
+const CHAT_BASE_MARKDOWN = `---
+name: browser-agent
+description: 通用浏览器能力底板
+role: base
+allowedTools:
+  - browser_goto
+  - browser_snapshot
+executionTier: agentic
+inputs: []
+outputs:
+  - slot: report
+    label: Report
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+configSchema:
+  - key: objective
+    label: Objective
+    type: string
+    required: false
+---
+
+# 通用浏览器底板
+
+使用浏览器工具完成任务。
+`;
+
+const CHAT_BUSINESS_MARKDOWN = `---
+name: xhs-note-writer
+description: 写小红书图文
+role: business
+executionTier: fast
+inputs: []
+outputs: []
+configSchema: []
+---
+
+# 写作规范
+`;
+
+const CHAT_META_MARKDOWN = `---
+name: meta-skill-test
+description: 系统元技能
+role: meta
+executionTier: agentic
+inputs: []
+outputs: []
+configSchema: []
+---
+
+# 元技能
+`;
+
+const CHAT_BASE_SKILL: SkillSummary = {
+  uri: 'skill://browser-agent',
+  name: 'browser-agent',
+  description: '通用浏览器能力底板',
+  role: 'base',
+  allowedTools: ['browser_goto', 'browser_snapshot'],
+  executionTier: 'agentic',
+  inputs: [],
+  outputs: [
+    { slot: 'report', label: 'Report', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  configSchema: [
+    {
+      key: 'objective',
+      label: 'Objective',
+      type: 'string',
+      required: false,
+      description: 'What the operator wants to accomplish.',
+    },
+  ],
+};
+
+const CHAT_BUSINESS_SKILL: SkillSummary = {
+  uri: 'skill://xhs-note-writer',
+  name: 'xhs-note-writer',
+  description: 'Write Xiaohongshu Note',
+  role: 'business',
+  allowedTools: [],
+  executionTier: 'fast',
+  inputs: [
+    { slot: 'brief', label: 'Brief Input', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+  ],
+  outputs: [
+    { slot: 'note', label: 'Note Output', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  configSchema: [],
+};
+
+const CHAT_META_SKILL: SkillSummary = {
+  uri: 'skill://meta-skill-test',
+  name: 'meta-skill-test',
+  description: '系统元技能',
+  role: 'meta',
+  allowedTools: [],
+  executionTier: 'agentic',
+  inputs: [],
+  outputs: [],
+  configSchema: [],
+};
+
+const CHAT_PROVENANCE: ProvenanceSkill[] = [
+  { name: 'browser-agent', role: 'base', skillMarkdown: CHAT_BASE_MARKDOWN },
+  { name: 'xhs-note-writer', role: 'business', skillMarkdown: CHAT_BUSINESS_MARKDOWN },
+  { name: 'meta-skill-test', role: 'meta', skillMarkdown: CHAT_META_MARKDOWN },
+];
+
+function chatSkillProposal(skillId: string, config: Record<string, unknown> = {}) {
+  return [
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'brief',
+        nodeType: 'artifact',
+        label: '需求',
+        dataType: { media: 'markdown', cardinality: 'single' },
+        sourceInput: { value: '采集抖音主页最近 20 条视频点赞数' },
+      },
+    },
+    {
+      kind: 'addStep',
+      node: {
+        id: 's-skill',
+        nodeType: 'step',
+        label: '执行技能步骤',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId, skillVersion: '1.0.0' },
+        inputs: [
+          {
+            slot: 'brief',
+            label: '需求',
+            required: true,
+            dataType: { media: 'markdown', cardinality: 'single' },
+          },
+        ],
+        outputs: [
+          {
+            slot: 'report',
+            label: '报告',
+            required: true,
+            dataType: { media: 'json', cardinality: 'single' },
+          },
+        ],
+        config,
+        budget: { maxTokens: 8192 },
+      },
+    },
+    {
+      kind: 'addArtifact',
+      node: {
+        id: 'report',
+        nodeType: 'artifact',
+        label: '报告',
+        dataType: { media: 'json', cardinality: 'single' },
+      },
+    },
+    { kind: 'connect', edge: { source: 'brief', target: 's-skill', slot: 'brief' } },
+    { kind: 'connect', edge: { source: 's-skill', target: 'report', slot: 'report' } },
+  ] as GraphMutation[];
+}
+
+describe('list_skills — role isolation and search (Issue #51)', () => {
+  const all = [CHAT_BUSINESS_SKILL, CHAT_BASE_SKILL, CHAT_META_SKILL];
+
+  it('hides meta by default and returns each skill role', () => {
+    const result = listSkillsForAgent(all) as { skills: Array<{ name: string; role: string }> };
+    expect(result.skills.map((skill) => skill.name)).toEqual(['xhs-note-writer', 'browser-agent']);
+    expect(result.skills.map((skill) => skill.role)).toEqual(['business', 'base']);
+  });
+
+  it('includes meta only when allowMeta is true', () => {
+    const result = listSkillsForAgent(all, { allowMeta: true }) as {
+      skills: Array<{ name: string; role: string }>;
+    };
+    expect(result.skills.map((skill) => skill.name)).toContain('meta-skill-test');
+    expect(result.skills.find((skill) => skill.name === 'meta-skill-test')?.role).toBe('meta');
+  });
+
+  it('filters by query over name, description and port labels (case-insensitive)', () => {
+    const byDescription = listSkillsForAgent(all, { query: 'XIAOHONGSHU' }) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(byDescription.skills.map((skill) => skill.name)).toEqual(['xhs-note-writer']);
+
+    const byPortLabel = listSkillsForAgent(all, { query: 'brief input' }) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(byPortLabel.skills.map((skill) => skill.name)).toEqual(['xhs-note-writer']);
+
+    const byName = listSkillsForAgent(all, { query: 'BROWSER-AGENT' }) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(byName.skills.map((skill) => skill.name)).toEqual(['browser-agent']);
+
+    const none = listSkillsForAgent(all, { query: 'no-such-skill' }) as { skills: unknown[] };
+    expect(none.skills).toEqual([]);
+  });
+
+  it('filters by role', () => {
+    const base = listSkillsForAgent(all, { role: 'base' }) as { skills: Array<{ name: string }> };
+    expect(base.skills.map((skill) => skill.name)).toEqual(['browser-agent']);
+    const meta = listSkillsForAgent(all, { role: 'meta' }) as { skills: unknown[] };
+    expect(meta.skills).toEqual([]);
+    const metaAllowed = listSkillsForAgent(all, { role: 'meta', allowMeta: true }) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(metaAllowed.skills.map((skill) => skill.name)).toEqual(['meta-skill-test']);
+  });
+});
+
+describe('allowMeta only reads the last user message (Issue #51 F1-B4)', () => {
+  it('ignores an earlier skill-authoring request once the last user message is ordinary', () => {
+    const text = lastUserTextFromMessages([
+      { role: 'user', parts: [{ type: 'text', text: '帮我创建一个技能包' }] },
+      { role: 'assistant', parts: [{ type: 'text', text: '好的' }] },
+      { role: 'user', parts: [{ type: 'text', text: '给定一个抖音账号，抓取主页最近 20 条视频点赞数' }] },
+    ]);
+    expect(text).toContain('抖音账号');
+    expect(text).not.toContain('技能包');
+    expect(allowsMetaSkill(text)).toBe(false);
+  });
+
+  it('reads the last user message content string form', () => {
+    const text = lastUserTextFromMessages([
+      { role: 'user', content: '给定一个抖音账号，抓取主页最近 20 条视频点赞数' },
+      { role: 'user', content: '请新建技能' },
+    ]);
+    expect(text).toBe('请新建技能');
+    expect(allowsMetaSkill(text)).toBe(true);
+  });
+
+  it('does not expose the meta skill when the last message negates skill-creator', () => {
+    const all = [CHAT_BUSINESS_SKILL, CHAT_BASE_SKILL, CHAT_META_SKILL];
+    const text = lastUserTextFromMessages([{ role: 'user', content: '不要用 skill-creator' }]);
+    const result = listSkillsForAgent(all, { allowMeta: allowsMetaSkill(text) }) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(result.skills.map((skill) => skill.name)).not.toContain('meta-skill-test');
+  });
+});
+
+describe('propose_workflow_changes — provenance gate (Issue #51)', () => {
+  it('auto-derives a private variant for a base step', () => {
+    const snap = snapshot({
+      skills: [CHAT_BASE_SKILL],
+      provenanceSkills: [CHAT_PROVENANCE[0] as ProvenanceSkill],
+    });
+    const result = proposeWorkflowChanges(
+      snap,
+      '采集抖音点赞数',
+      chatSkillProposal('browser-agent', { objective: '采集抖音主页点赞数' }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.mutations?.some((mutation) => mutation.kind === 'forkSkillVariant')).toBe(true);
+    const applied = applyMutations(snap.graph, result.mutations ?? []).graph;
+    const step = applied.nodes.find((node): node is StepNode => node.nodeType === 'step');
+    expect(step?.skillRef?.variant?.baseSkillId).toBe('browser-agent');
+    expect(step?.skillRef?.variant?.skillMarkdown).toContain('browser_goto');
+    expect(step?.skillRef?.variant?.skillMarkdown).toContain('采集抖音主页点赞数');
+  });
+
+  it('returns a Chinese correction for an unknown skillId and applies nothing', () => {
+    const snap = snapshot({ skills: [CHAT_BASE_SKILL], provenanceSkills: [CHAT_PROVENANCE[0] as ProvenanceSkill] });
+    const result = proposeWorkflowChanges(snap, '使用不存在的技能', chatSkillProposal('ghost-skill'));
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('不存在的技能');
+    expect(result.error).toContain('ghost-skill');
+    expect(result.mutations).toBeUndefined();
+  });
+
+  it('keeps a business public step public without a variant', () => {
+    const snap = snapshot({
+      skills: [CHAT_BUSINESS_SKILL],
+      provenanceSkills: [CHAT_PROVENANCE[1] as ProvenanceSkill],
+    });
+    const result = proposeWorkflowChanges(
+      snap,
+      '写一篇笔记',
+      chatSkillProposal('xhs-note-writer', { objective: '写一篇小红书笔记' }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.mutations?.some((mutation) => mutation.kind === 'forkSkillVariant')).toBe(false);
+    const applied = applyMutations(snap.graph, result.mutations ?? []).graph;
+    const step = applied.nodes.find((node): node is StepNode => node.nodeType === 'step');
+    expect(step?.skillRef?.variant).toBeUndefined();
+  });
+
+  it('blocks a meta skill unless allowMeta is set', () => {
+    const snap = snapshot({
+      skills: [CHAT_META_SKILL],
+      provenanceSkills: [CHAT_PROVENANCE[2] as ProvenanceSkill],
+    });
+    const blocked = proposeWorkflowChanges(snap, '普通建流', chatSkillProposal('meta-skill-test'));
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain('系统元技能');
+    expect(blocked.mutations).toBeUndefined();
+
+    const allowed = proposeWorkflowChanges(
+      snapshot({
+        skills: [CHAT_META_SKILL],
+        provenanceSkills: [CHAT_PROVENANCE[2] as ProvenanceSkill],
+        allowMeta: true,
+      }),
+      '创建技能包',
+      chatSkillProposal('meta-skill-test'),
+    );
+    expect(allowed.ok).toBe(true);
+  });
+});
+
+describe('propose_workflow_changes — business agentic fork contract (Issue #51 F1-A4/C3)', () => {
+  const AGENTIC_BUSINESS_MARKDOWN = `---
+name: xhs-agentic-writer
+description: 浏览器采集并写文案
+role: business
+allowedTools:
+  - read_file
+  - browser_goto
+  - browser_snapshot
+executionTier: agentic
+inputs: []
+outputs: []
+configSchema:
+  - key: objective
+    label: Objective
+    type: string
+    required: false
+---
+
+# 业务原文
+
+按运营规范执行。
+`;
+
+  const AGENTIC_BUSINESS_SKILL: SkillSummary = {
+    uri: 'skill://xhs-agentic-writer',
+    name: 'xhs-agentic-writer',
+    description: '浏览器采集并写文案',
+    role: 'business',
+    allowedTools: ['read_file', 'browser_goto', 'browser_snapshot'],
+    executionTier: 'agentic',
+    inputs: [
+      { slot: 'brief', label: 'Brief', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+    ],
+    outputs: [
+      { slot: 'report', label: 'Report', required: true, dataType: { media: 'json', cardinality: 'single' } },
+    ],
+    configSchema: [
+      { key: 'objective', label: 'Objective', type: 'string', required: false },
+    ],
+  };
+
+  it('preserves the base frontmatter contract when a business step is fine-tuned', () => {
+    const snap = snapshot({
+      skills: [AGENTIC_BUSINESS_SKILL],
+      provenanceSkills: [
+        {
+          name: 'xhs-agentic-writer',
+          role: 'business',
+          executionTier: 'agentic',
+          skillMarkdown: AGENTIC_BUSINESS_MARKDOWN,
+        },
+      ],
+    });
+    const result = proposeWorkflowChanges(snap, '微调业务步骤', [
+      ...chatSkillProposal('xhs-agentic-writer', { objective: '写一篇笔记' }),
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-skill',
+        skillMarkdown: '# 我的微调\n\n更短。',
+      },
+    ]);
+    expect(result.ok).toBe(true);
+    const applied = applyMutations(snap.graph, result.mutations ?? []).graph;
+    const step = applied.nodes.find((node): node is StepNode => node.nodeType === 'step');
+    const markdown = step?.skillRef?.variant?.skillMarkdown ?? '';
+    expect(markdown.startsWith('---\n')).toBe(true);
+    expect(markdown).toContain('executionTier: agentic');
+    expect(markdown).toContain('allowedTools:');
+    expect(markdown).toContain('browser_goto');
+    expect(markdown).toContain('key: objective');
+    expect(markdown).toContain('# 我的微调');
+  });
+});
+
+describe('agent-chat prompt — provenance rules (Issue #51)', () => {
+  it('tells the model to search list_skills before planning and states the three-way rules', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).toContain('规划步骤前必须先调用 list_skills');
+    expect(prompt).toContain('步骤来源三态分流与元技能隔离');
+    expect(prompt).toContain('业务公共步骤直用 vs 微调 fork');
+    expect(prompt).toContain('绝不编造 skillId');
+    expect(prompt).toContain('若已有精确匹配的业务公共浏览器步骤优先直用');
+    expect(prompt).toContain('使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`');
   });
 });

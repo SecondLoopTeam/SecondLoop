@@ -41,6 +41,9 @@ export type {
 
 export { sourceInputAttachments } from './graph.js';
 
+export type { SkillRole } from './skill-role.js';
+export { allowsMetaSkill, isBaseSkill, isMetaSkill, skillRole } from './skill-role.js';
+
 export { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES } from './mutation.js';
 export type {
   GraphDiff,

@@ -14,28 +14,34 @@ import type {
   EnvStatus,
   GraphIR,
   GraphMutation,
+  ProvenanceSkill,
+  SkillRole,
   SkillSummary,
   StepNode,
 } from '@secondloop/core';
 import {
+  allowsMetaSkill,
   applyMutations,
   assertAgentMayNotOverwriteSecret,
   assertAgentMayNotReadSecret,
   assertAgentMayNotWriteSecretValue,
   assertBusinessEnvKey,
   buildSharedContextForAgent,
+  enforceStepProvenance,
   EnvironmentForbiddenError,
   normalizeBlackboard,
   MutationError,
+  ProvenanceError,
   secretParamKeys,
   skillDeclaresBrowserTools,
+  skillRole,
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
 import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
-import { listSkills } from './skills.js';
+import { listSkillCatalog, provenanceSkillsFromSummaries } from './skills.js';
 import { collectConflicts, describeNode, MEDIA_KINDS, sanitizeMutations } from './agent.js';
 import type {
   AccountConnectionSummary,
@@ -61,6 +67,7 @@ import {
   NODE_SCOPED_MUTATION_KINDS,
   resolveStepAccountSelection,
   SET_BLACKBOARD_USAGE,
+  STEP_PROVENANCE_RULES,
   renderGraphMutationExample,
   validateEnvBindingKinds,
   validateProposalAccountBindings,
@@ -89,6 +96,10 @@ export interface ChatSnapshot {
   blackboard: BlackboardSnapshot;
   revision: number;
   skills: readonly SkillSummary[];
+  /** Provenance view (role + SKILL.md text) for the deterministic gate; derived from `skills` if omitted. */
+  provenanceSkills?: readonly ProvenanceSkill[];
+  /** True only when the current user request explicitly asks for skill-package authoring. */
+  allowMeta?: boolean;
   scope: AgentScope;
   /** The operator's real account connections, so a browser step can bind a real profileKey. */
   connections?: AccountConnectionSummary[];
@@ -154,8 +165,26 @@ export function listSkillsForAgent(
   extras: {
     accounts?: readonly BrowserAccountSummary[];
     environment?: readonly EnvironmentVariableSummary[];
+    /** Case-insensitive substring filter over name / description / port labels. */
+    query?: string;
+    role?: SkillRole;
+    /** Meta skills are hidden unless the current request explicitly asks for skill packages. */
+    allowMeta?: boolean;
   } = {},
 ): Record<string, unknown> {
+  const allowMeta = extras.allowMeta ?? false;
+  const needle = extras.query?.trim().toLowerCase() ?? '';
+  const visible = skills.filter((skill) => {
+    const role = skillRole(skill);
+    if (role === 'meta' && !allowMeta) return false;
+    if (extras.role !== undefined && role !== extras.role) return false;
+    if (needle === '') return true;
+    if (skill.name.toLowerCase().includes(needle)) return true;
+    if (skill.description.toLowerCase().includes(needle)) return true;
+    return [...skill.inputs, ...skill.outputs].some((port) =>
+      port.label.toLowerCase().includes(needle),
+    );
+  });
   // Return each port as a full `PortSpec` (`slot`/`label`/`required`/`dataType`) rather than
   // the old flat `{ slot, media, cardinality }`. The prompt tells the model to copy these
   // ports straight into a step's `inputs`/`outputs`; a flat shape produced ports with no
@@ -169,9 +198,10 @@ export function listSkillsForAgent(
     dataType: { media: port.dataType.media, cardinality: port.dataType.cardinality },
   });
   return {
-    skills: skills.map((skill) => ({
+    skills: visible.map((skill) => ({
       name: skill.name,
       description: skill.description,
+      role: skillRole(skill),
       executionTier: skill.executionTier,
       skillVersion: '1.0.0',
       inputs: skill.inputs.map(toPort),
@@ -450,6 +480,24 @@ export function proposeWorkflowChanges(
     return { ok: false, error: envKindError };
   }
 
+  // Issue #51: deterministic step-provenance gate, same contract as the one-shot builder.
+  // A base plate without a variant is forked in the same batch; an unknown or unauthorised
+  // meta skill comes back as a Chinese correction for the model to retry (never persisted).
+  const provenanceSkills =
+    snapshot.provenanceSkills ?? provenanceSkillsFromSummaries(snapshot.skills);
+  const allowMeta = snapshot.allowMeta ?? false;
+  let enforced: GraphMutation[];
+  try {
+    enforced = enforceStepProvenance(sanitized, {
+      skills: provenanceSkills,
+      allowMeta,
+      graph: snapshot.graph,
+    }).mutations;
+  } catch (error) {
+    if (error instanceof ProvenanceError) return { ok: false, error: error.message };
+    throw error;
+  }
+
   try {
     // Structural validation is postponed so its issues can be returned to the model rather
     // than thrown away as a 500. Everything downstream of `applyMutations` — including the
@@ -457,7 +505,7 @@ export function proposeWorkflowChanges(
     // past the shape check with a missing `budget` or `outputs` would otherwise throw a raw
     // `TypeError` ("Cannot read properties of undefined …") out of `validateGraph` and
     // become an English 500. Here it becomes a clear Chinese correction instead.
-    const applied = applyMutations(snapshot.graph, sanitized, { validate: false });
+    const applied = applyMutations(snapshot.graph, enforced, { validate: false });
 
     const issues = validateGraph(applied.graph).map((issue) => issue.message);
     const diagnostics = validateTypes(applied.graph);
@@ -491,7 +539,7 @@ export function proposeWorkflowChanges(
     // proposal with the candidate list makes the model ask the operator instead of guessing.
     const accountViolations = validateProposalAccountBindings({
       graph: snapshot.graph,
-      mutations: sanitized,
+      mutations: enforced,
       ...(snapshot.accounts === undefined ? {} : { accounts: snapshot.accounts }),
       skills: snapshot.skills,
     });
@@ -505,12 +553,12 @@ export function proposeWorkflowChanges(
       };
     }
 
-    const conflicts = collectConflicts(snapshot.graph, sanitized, snapshot.scope);
+    const conflicts = collectConflicts(snapshot.graph, enforced, snapshot.scope);
     const diff = applied.diff;
     return {
       ok: true,
       summary,
-      mutations: sanitized,
+      mutations: enforced,
       addedNodes: diff.addedNodes.map((node) => node.id),
       removedNodes: [...diff.removedNodeIds],
       updatedNodes: diff.modifiedNodes.map((node) => node.nodeId),
@@ -1229,10 +1277,15 @@ export async function bindStepEnvironment(
           targetKey: profileKeyRaw,
         });
       }
+      const validatedMutations = validated.mutations ?? [mutation];
       return {
         ok: true,
         nodeId,
-        mutation: validated.mutations?.[0] ?? mutation,
+        // Keep the legacy single-mutation field for old callers, but expose the whole
+        // validated batch: enforcing provenance on a base step can append a derived
+        // `forkSkillVariant`, and returning only `mutations[0]` silently dropped it.
+        mutation: validatedMutations[0] ?? mutation,
+        mutations: validatedMutations,
         config: nextConfig,
         ...(resolution === undefined ? {} : { accountSelection: describeAccountSelection(resolution) }),
       };
@@ -1343,13 +1396,35 @@ export function createWorkflowAgentTools(
       execute: async () => inspectWorkflow(snapshot),
     }),
     list_skills: tool({
-      description: '读取可用的公共技能列表及其端口契约（输入/输出槽位与类型），以及脱敏后的账号与环境变量元数据。',
-      inputSchema: z.object({}),
-      execute: async () =>
-        listSkillsForAgent(snapshot.skills, {
+      description:
+        '检索可用的公共步骤（支持可选 query 对名称/描述/输入输出端口 label 做大小写不敏感子串过滤，role 过滤 business/base/meta；系统元技能默认隐藏，仅当用户明确要求创建或编辑技能包时返回）。返回每个技能的 role、端口契约（输入/输出槽位与类型）、配置字段，以及脱敏后的账号与环境变量元数据。规划步骤前应先调用本工具检索匹配的公共步骤。',
+      inputSchema: z.object({
+        query: z
+          .string()
+          .optional()
+          .describe('可选检索关键词，对技能名称、描述、输入/输出端口 label 做大小写不敏感子串过滤。'),
+        role: z
+          .enum(['business', 'base', 'meta'])
+          .optional()
+          .describe('可选按技能角色过滤；meta 仅在用户明确要求创建/编辑技能包时返回。'),
+      }),
+      execute: async (input: unknown) => {
+        const raw =
+          typeof input === 'object' && input !== null
+            ? (input as { query?: unknown; role?: unknown })
+            : {};
+        const role =
+          raw.role === 'business' || raw.role === 'base' || raw.role === 'meta'
+            ? raw.role
+            : undefined;
+        return listSkillsForAgent(snapshot.skills, {
           ...(snapshot.accounts === undefined ? {} : { accounts: snapshot.accounts }),
           ...(snapshot.environment === undefined ? {} : { environment: snapshot.environment }),
-        }),
+          allowMeta: snapshot.allowMeta ?? false,
+          ...(typeof raw.query === 'string' ? { query: raw.query } : {}),
+          ...(role === undefined ? {} : { role }),
+        });
+      },
     }),
     propose_workflow_changes: tool({
       description: proposeDescription,
@@ -1538,7 +1613,7 @@ export function buildSystemPrompt(
     scopeLine,
     '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
     '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
-    '修改流程：先 inspect_workflow 了解现状，需要技能时再 list_skills 查端口，然后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
+    '修改流程：先 inspect_workflow 了解现状；规划步骤前必须先调用 list_skills 检索当前可用的公共步骤（可用 query/role 过滤，系统元技能默认不返回，仅当用户明确要求创建/编辑技能包时放行），再按下方「步骤来源三态分流」规则确定每个步骤是直接复用公共步骤、微调为定制还是新建轻量步骤；最后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
     '',
     '## 网站账号连接（浏览器步骤专用）',
@@ -1573,7 +1648,7 @@ export function buildSystemPrompt(
     '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
     '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
     '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
-    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务统一选用 `browser-agent` 技能。',
+    '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务：若已有精确匹配的业务公共浏览器步骤优先直用；使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`。',
     '- 不要为浏览器步骤的 objective 写入「不登录」「无需登录」「禁止登录」等禁止登录的强禁令，除非操作者明确要求禁止登录：运行时遇到登录墙会主动请求人工登录并继续，写入此禁令只会让步骤在登录墙前卡死。',
     '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',
     '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
@@ -1584,6 +1659,8 @@ export function buildSystemPrompt(
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
+    '',
+    ...STEP_PROVENANCE_RULES,
     '',
     ...OBJECTIVE_FIDELITY_RULES,
     '',
@@ -1613,6 +1690,37 @@ async function loadBrowserAccountSummaries(
   } catch {
     return [];
   }
+}
+
+/**
+ * Join the text parts of the *last* user message in the conversation, for meta-skill intent
+ * detection.
+ *
+ * Only the current turn's request decides whether meta skills (`skill-creator`) are allowed:
+ * an earlier message that once asked to author a skill package must not keep the meta skill
+ * unlocked for every later ordinary workflow request.
+ */
+export function lastUserTextFromMessages(messages: readonly unknown[]): string {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (typeof message !== 'object' || message === null) continue;
+    const record = message as { role?: unknown; parts?: unknown; content?: unknown };
+    if (record.role !== 'user') continue;
+    const parts: string[] = [];
+    if (Array.isArray(record.parts)) {
+      for (const part of record.parts) {
+        if (typeof part !== 'object' || part === null) continue;
+        const candidate = part as { type?: unknown; text?: unknown };
+        if (candidate.type === 'text' && typeof candidate.text === 'string') {
+          parts.push(candidate.text);
+        }
+      }
+    } else if (typeof record.content === 'string') {
+      parts.push(record.content);
+    }
+    return parts.join('\n');
+  }
+  return '';
 }
 
 export interface AgentChatParams {
@@ -1711,7 +1819,9 @@ export async function streamAgentChat(
     );
   }
 
-  const skills = await listSkills(deps.config.skillsRoot);
+  // One directory scan/parse feeds both the palette summaries and the provenance view
+  // (Issue #51 F1-B5); calling listSkills + listProvenanceSkills here scanned twice.
+  const { skills, provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
   const connections = summarizeBrowserProfiles(await readBrowserProfiles(deps));
   const environmentPorts = resolveEnvironmentAgentPorts(deps);
   const [environmentSummaries, accountSummaries] = await Promise.all([
@@ -1723,6 +1833,8 @@ export async function streamAgentChat(
     blackboard: draft.blackboard,
     revision: draft.revision,
     skills,
+    provenanceSkills,
+    allowMeta: allowsMetaSkill(lastUserTextFromMessages(validated.data)),
     scope: scope ?? { kind: 'graph' },
     connections,
     ...(environmentSummaries === undefined ? {} : { environment: environmentSummaries }),

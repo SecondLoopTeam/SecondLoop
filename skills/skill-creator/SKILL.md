@@ -1,6 +1,7 @@
 ---
 name: skill-creator
 description: "Create or refine a SecondLoop skill package: decide the shape, write its SKILL.md, pull repeated hands-on work into scripts/, and improve it from real run feedback instead of one sample."
+role: meta
 prefetchInputs: false
 allowedTools:
   - read_file
@@ -66,8 +67,11 @@ silently dropped from the skill list, which looks like "the skill never existed"
 the edit. So keep the frontmatter inside this subset:
 
 - `---` on its own line to open and to close.
-- Only these top-level keys: `name`, `description`, `prefetchInputs`, `allowedTools`,
+- Only these top-level keys: `name`, `description`, `role`, `prefetchInputs`, `allowedTools`,
   `executionTier`, `inputs`, `outputs`, `configSchema`.
+- `role` is optional and one of `business`, `base`, `meta` (default `business`). Built-in
+  system skills declare it (`browser-agent` is `base`, `skill-creator` is `meta`); a skill
+  published from the workbench is always `business`.
 - `name` and `description` are single-line scalars. A `|` or `>` block scalar is outside the
   subset and makes the whole skill disappear — keep the description to one sentence and put
   the detail in the body.

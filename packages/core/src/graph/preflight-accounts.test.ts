@@ -80,6 +80,7 @@ function skill(name: string, overrides: Partial<SkillSummary> = {}): SkillSummar
     uri: `skill://${name}`,
     name,
     description: '',
+    role: 'business',
     allowedTools: [],
     executionTier: 'agentic',
     inputs: [],

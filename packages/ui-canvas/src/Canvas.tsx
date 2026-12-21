@@ -58,7 +58,7 @@ import type { NodeAction, NodeMenuNode } from './node-actions-types.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
 import type { NodeSize, NodeSizeMap } from './node-size.js';import { hasOverlappingCards, relaxOverlaps } from './physics.js';
-import type { SkillOption } from './skill-variant.js';
+import type { SkillAvailability, SkillOption } from './skill-variant.js';
 
 /**
  * The canvas.
@@ -98,6 +98,8 @@ export interface CanvasProps extends CanvasActions {
   ): void;
   /** The skills the node-creator picker offers; empty until the palette has loaded. */
   skills: readonly SkillOption[];
+  /** Which public skills currently exist, for flagging deleted-skill steps. */
+  skillAvailability?: SkillAvailability;
   onError?(error: Error): void;
   /** Fetched artifact bodies, keyed by artifact node id. */
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
@@ -225,6 +227,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onConnectEdge,
     onCreateNode,
     skills,
+    skillAvailability,
     onError,
     previews,
     previewErrors,
@@ -289,11 +292,21 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         selectedNodeId,
         run,
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
+        ...(skillAvailability === undefined ? {} : { skillAvailability }),
         ...(dragSourceId === null
           ? {}
           : { portHints: deriveDragPortHints(graph, dragSourceId) }),
       }),
-    [graph, positions, highlight, selectedNodeId, blockedEdgeIds, run, dragSourceId],
+    [
+      graph,
+      positions,
+      highlight,
+      selectedNodeId,
+      blockedEdgeIds,
+      run,
+      dragSourceId,
+      skillAvailability,
+    ],
   );
   // The rendered edge list: the derived lines plus the one selection, recomputed from the id
   // so no other pass (a poll, a re-selected node, a diff apply) can quietly clear it.

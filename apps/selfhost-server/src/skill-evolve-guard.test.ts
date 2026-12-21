@@ -407,6 +407,108 @@ describe('evaluateSkillEvolutionGates: gate 2 sensitive / one-time data', () => 
     ).toBe(true);
   });
 
+  it('only rejects concrete URLs newly added relative to the previous variant (Issue #51 F1-B6)', async () => {
+    const previousUrl = 'https://www.douyin.com/user/MS4wLjABAAAA?sec_uid=123456789';
+    const previousMarkdown = [
+      '---',
+      'name: writer',
+      'description: Writes a short note',
+      'allowedTools:',
+      '  - read_file',
+      '---',
+      '',
+      '# Writer',
+      '',
+      '## 本工作流任务指令',
+      '',
+      `采集 ${previousUrl}`,
+    ].join('\n');
+    const proposedMarkdown = `${previousMarkdown}\n\n补充一条更稳妥的说明。`;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        previousVariant: { skillMarkdown: previousMarkdown, scripts: {} },
+        proposedVariant: { skillMarkdown: proposedMarkdown, scripts: {} },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result).toEqual({ ok: true, failures: [] });
+
+    const withNewUrl = `${proposedMarkdown}\n\n新链接 https://api.shop.cn/orders?id=998877`;
+    const rejected = await evaluateSkillEvolutionGates(
+      candidate({
+        previousVariant: { skillMarkdown: previousMarkdown, scripts: {} },
+        proposedVariant: { skillMarkdown: withNewUrl, scripts: {} },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(rejected.ok).toBe(false);
+    expect(
+      rejected.failures.some((f) => f.gate === 'sensitive' && f.message.includes('固定 URL')),
+    ).toBe(true);
+  });
+
+  it('does not exempt a SKILL.md URL copied into a new script, while keeping the markdown URL allowed (Issue #51 F3-A)', async () => {
+    const previousUrl = 'https://www.douyin.com/user/MS4wLjABAAAA?sec_uid=123456789';
+    const previousMarkdown = [
+      '---',
+      'name: writer',
+      'description: Writes a short note',
+      '---',
+      '',
+      '# Writer',
+      '',
+      `采集 ${previousUrl}`,
+    ].join('\n');
+    const proposedMarkdown = `${previousMarkdown}\n\n补充一条更稳妥的说明。`;
+
+    const kept = await evaluateSkillEvolutionGates(
+      candidate({
+        previousVariant: { skillMarkdown: previousMarkdown, scripts: {} },
+        proposedVariant: { skillMarkdown: proposedMarkdown, scripts: {} },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(kept).toEqual({ ok: true, failures: [] });
+
+    const copiedIntoScript = await evaluateSkillEvolutionGates(
+      candidate({
+        previousVariant: { skillMarkdown: previousMarkdown, scripts: {} },
+        proposedVariant: {
+          skillMarkdown: proposedMarkdown,
+          scripts: {
+            'collect.js': `const url = ${JSON.stringify(previousUrl)}; console.log(url);`,
+          },
+        },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(copiedIntoScript.ok).toBe(false);
+    expect(
+      copiedIntoScript.failures.some(
+        (f) =>
+          f.gate === 'sensitive' &&
+          f.script === 'collect.js' &&
+          f.message.includes('固定 URL'),
+      ),
+    ).toBe(true);
+  });
+
+  it('still exempts a concrete URL already present in a previous script (Issue #51 F3-A)', async () => {
+    const scriptUrl = 'https://api.shop.cn/orders?id=998877';
+    const script = `const url = ${JSON.stringify(scriptUrl)}; console.log(url);`;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        previousVariant: { skillMarkdown: '# Writer', scripts: { 'old.js': script } },
+        proposedVariant: {
+          skillMarkdown: '# Writer',
+          scripts: { 'old.js': script, 'collect.js': script },
+        },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result).toEqual({ ok: true, failures: [] });
+  });
+
   it('escalates cumulative soft findings but lets a single moderate one pass', async () => {
     const eight = Array.from({ length: 8 }, (_, index) => `'v${String(index)}'`).join(', ');
     const single = await evaluateSkillEvolutionGates(

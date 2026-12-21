@@ -15,6 +15,7 @@ import type {
 } from '../contracts/graph.js';
 import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contracts/browser.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
+import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
 
 /**
@@ -377,6 +378,8 @@ export interface SkillSummary {
   uri: string;
   name: string;
   description: string;
+  /** Public-step role; `business` when the SKILL.md omits the optional field. */
+  role: SkillRole;
   allowedTools: string[];
   /** Derived from the skill's declaration; the canvas shows it and never edits it. */
   executionTier: ExecutionTier;

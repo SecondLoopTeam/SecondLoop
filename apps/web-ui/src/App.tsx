@@ -92,6 +92,7 @@ import type {
   NodeSizeRuntime,
   NodeStream,
   PendingPreview,
+  SkillAvailability,
   SkillOption,
 } from '@secondloop/ui-canvas';
 import {
@@ -298,6 +299,28 @@ const RUN_STATUS_LABELS: Record<string, string> = {
 const BLACKBOARD_DEBOUNCE_MS = 600;
 
 /**
+ * Whether the skill list is authoritative enough to flag a deleted-skill step.
+ *
+ * A failed read leaves the old `skills` snapshot in place, but must never mark steps as
+ * 技能不可用 — `loaded` is false until a read succeeds with no error. Skills promoted by the
+ * current session stay known until a refresh corrects the list, so a fresh publish never
+ * flashes 技能不可用 while its read is in flight.
+ */
+export function deriveSkillAvailability(
+  skills: readonly SkillSummary[],
+  skillsLoaded: boolean,
+  skillsError: string | null,
+  optimisticSkillIds: readonly string[] = [],
+): SkillAvailability {
+  const knownSkillIds = new Set(skills.map((skill) => skill.name));
+  for (const skillId of optimisticSkillIds) knownSkillIds.add(skillId);
+  return {
+    knownSkillIds,
+    loaded: skillsLoaded && skillsError === null,
+  };
+}
+
+/**
  * The run the shell keeps selected after the canvas switches workflows.
  *
  * A run belongs to exactly one graph, so keeping `selectedRunId` across a switch left the top
@@ -434,6 +457,8 @@ async function sha256Hex(file: File): Promise<string | undefined> {
   }
 }
 
+type SkillRefreshResult = { skills: SkillSummary[]; skillsUnavailable: boolean };
+
 export function App() {
   // The active workflow has to be part of the load call, not just of the mutations: a bare
   // `GET /workbench` answers about the *most recently updated* workflow, so switching to B
@@ -513,6 +538,46 @@ export function App() {
   }, [selectedRunId]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [skillsError, setSkillsError] = useState<string | null>(null);
+  // `skills` starts empty while the first fetch is in flight; only a completed read may
+  // flag a step as 技能不可用, or every skill step would flash broken on load.
+  const [skillsLoaded, setSkillsLoaded] = useState(false);
+  // Skills published by the current session are known immediately, until the refresh that
+  // follows the promoted batch replaces the list with the server's answer.
+  const [optimisticSkillIds, setOptimisticSkillIds] = useState<readonly string[]>([]);
+  const skillAvailability = useMemo(
+    () => deriveSkillAvailability(skills, skillsLoaded, skillsError, optimisticSkillIds),
+    [skills, skillsLoaded, skillsError, optimisticSkillIds],
+  );
+  // A skill-list refresh after a publish can outlive the component or race a newer refresh;
+  // both are guarded so a stale response never overwrites newer skills or sets state on a
+  // dead screen.
+  const skillsMountedRef = useRef(true);
+  const skillsRefreshSeqRef = useRef(0);
+  useEffect(() => {
+    skillsMountedRef.current = true;
+    return () => {
+      skillsMountedRef.current = false;
+    };
+  }, []);
+  const refreshSkills = useCallback(async (): Promise<SkillRefreshResult | null> => {
+    const seq = ++skillsRefreshSeqRef.current;
+    try {
+      const next = await listSkills();
+      if (!skillsMountedRef.current || seq !== skillsRefreshSeqRef.current) return null;
+      setSkills(next);
+      setSkillsError(null);
+      setSkillsLoaded(true);
+      // The authoritative list replaces any optimistic placeholders from earlier publishes.
+      setOptimisticSkillIds((prev) => (prev.length === 0 ? prev : []));
+      return { skills: next, skillsUnavailable: false };
+    } catch (cause) {
+      if (!skillsMountedRef.current || seq !== skillsRefreshSeqRef.current) return null;
+      // Keep the previous snapshot and `skillsLoaded` intact: a failed refresh must not
+      // wipe the list or pretend the failed read is authoritative.
+      setSkillsError(messageOf(cause));
+      return { skills: [], skillsUnavailable: true };
+    }
+  }, []);
   /** Per-node evolution state for the draft on screen, tagged with the graph it belongs to. */
   const [evolution, setEvolution] = useState<{
     graphId: string;
@@ -946,19 +1011,8 @@ export function App() {
   }, [activeGraphId]);
 
   useEffect(() => {
-    let active = true;
-    listSkills()
-      .then((next) => {
-        if (!active) return;
-        setSkills(next);
-      })
-      .catch((cause: unknown) => {
-        if (active) setSkillsError(cause instanceof Error ? cause.message : String(cause));
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    void refreshSkills();
+  }, [refreshSkills]);
 
   // Browser login profiles are small and shared by the settings tab and the step drawer's
   // profile picker, so they are loaded once and re-read after any create/login/delete.
@@ -1411,7 +1465,10 @@ export function App() {
       // network error and hide what actually happened.
       dispatch({ type: 'conflicted', revision: preview.revision, error: messageOf(cause) });
     }
-  }, [preview.revision, workbench]);
+    // The server draft moved under us; re-read the skill list too so a skill that changed
+    // with the winning write does not stay flagged from a stale snapshot.
+    void refreshSkills();
+  }, [preview.revision, refreshSkills, workbench]);
 
   /**
    * Dry-run a batch and open the preview.
@@ -1535,8 +1592,23 @@ export function App() {
         diff: result.diff,
       });
       if (needsLayout) setFitViewKey((value) => value + 1);
+      // Publishing a variant/light step creates a public skill on the server; refresh the
+      // list so the new skill stops reading as 技能不可用. Both `applyPreview` and
+      // `applyMutationsDirect` (and the shared-settings queue) land here, so this is the
+      // one place a promoted batch is observed and ordinary mutations cost no extra read.
+      // Mark the promoted ids known immediately so the card does not flash unavailable while
+      // the refresh is still in flight; the refresh result replaces them once it lands.
+      const promotedSkillIds = result.diff.promotedSkillIds ?? [];
+      if (promotedSkillIds.length > 0) {
+        setOptimisticSkillIds((prev) => {
+          const merged = new Set(prev);
+          for (const skillId of promotedSkillIds) merged.add(skillId);
+          return merged.size === prev.length ? prev : [...merged];
+        });
+        void refreshSkills();
+      }
     },
-    [workbench, sizeRuntimesFor],
+    [workbench, sizeRuntimesFor, refreshSkills],
   );
   // The queue reads the *latest* commit routine, so a write that was enqueued before a render
   // still adopts what the server returned with the current workbench closures.
@@ -1912,13 +1984,10 @@ export function App() {
       try {
         let latestSkills = skills;
         let skillsUnavailable = false;
-        try {
-          latestSkills = await listSkills();
-          setSkills(latestSkills);
-          setSkillsError(null);
-        } catch (cause) {
-          skillsUnavailable = true;
-          setSkillsError(messageOf(cause));
+        const refreshed = await refreshSkills();
+        if (refreshed !== null) {
+          if (refreshed.skillsUnavailable) skillsUnavailable = true;
+          else latestSkills = refreshed.skills;
         }
         // Named accounts + env rows drive the 3A environment confirmation (Issue #47). A
         // failed read must not block a run that would otherwise pass: on error we fall back
@@ -1991,7 +2060,7 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [blackboard, browserProfiles, graph, reportError, settings, skills],
+    [blackboard, browserProfiles, graph, refreshSkills, reportError, settings, skills],
   );
 
   /** Close the 3A environment dialog without starting. */
@@ -2154,13 +2223,10 @@ export function App() {
         if (graph === null) return;
         let latestSkills = skills;
         let skillsUnavailable = false;
-        try {
-          latestSkills = await listSkills();
-          setSkills(latestSkills);
-          setSkillsError(null);
-        } catch (cause) {
-          skillsUnavailable = true;
-          setSkillsError(messageOf(cause));
+        const refreshed = await refreshSkills();
+        if (refreshed !== null) {
+          if (refreshed.skillsUnavailable) skillsUnavailable = true;
+          else latestSkills = refreshed.skills;
         }
         const next = evaluatePreflight({
           graph,
@@ -2173,7 +2239,7 @@ export function App() {
         setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
       })();
     },
-    [blackboard, browserProfiles, graph, openSettings, settings, skills],
+    [blackboard, browserProfiles, graph, openSettings, refreshSkills, settings, skills],
   );
 
   /**
@@ -2625,8 +2691,11 @@ export function App() {
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
       setDrawerTab(null);
+      // Adopting a server graph after a create/default switch may bring a skill the local
+      // list has not seen yet; refresh it alongside the adopted draft.
+      void refreshSkills();
     },
-    [],
+    [refreshSkills],
   );
 
   const handleOpenDefaultGraph = useCallback(async () => {
@@ -4920,6 +4989,7 @@ export function App() {
                 onConnectEdge={handleConnectEdge}
                 onCreateNode={handleCreateNodeFromDrop}
                 skills={skillOptions(skills)}
+                skillAvailability={skillAvailability}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
                   // Selecting a node clears any connection selection: one gesture, one target.
@@ -5142,6 +5212,7 @@ export function App() {
             streams={streams}
             skills={skills}
             skillOptions={skillOptions(skills)}
+            skillAvailability={skillAvailability}
             browserProfiles={browserProfiles}
             previews={previews}
             previewErrors={previewErrors}
@@ -5739,6 +5810,7 @@ function skillOptions(skills: readonly SkillSummary[]): SkillOption[] {
     skillId: skill.name,
     name: skill.name,
     description: skill.description,
+    role: skill.role,
     executionTier: skill.executionTier,
     inputs: skill.inputs,
     outputs: skill.outputs,

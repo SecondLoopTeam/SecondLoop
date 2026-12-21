@@ -1,0 +1,62 @@
+{
+  "targetType": "web",
+  "name": "issue51-provenance-public",
+  "description": "Issue #51 公共精确直用：文本要点总结图步骤徽标为「公共」，抽屉标签为「公共技能原文」且提供「保存为本图定制指令」入口。",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/?graph=78794458-1219-4887-bfde-7d60935db5b8",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=78794458-1219-4887-bfde-7d60935db5b8"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "public-word",
+      "action": "assert",
+      "expect": {
+        "text": "公共"
+      }
+    },
+    {
+      "name": "open-step",
+      "action": "click",
+      "target": "总结为要点列表"
+    },
+    {
+      "name": "goto-settings",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "drawer-public-label",
+      "action": "assert",
+      "expect": {
+        "text": "公共技能原文"
+      }
+    },
+    {
+      "name": "drawer-save-custom",
+      "action": "assert",
+      "expect": {
+        "text": "保存为本图定制指令"
+      }
+    }
+  ]
+}

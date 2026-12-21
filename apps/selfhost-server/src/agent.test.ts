@@ -1,3 +1,6 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   applyMutations,
@@ -6,10 +9,13 @@ import {
   validateTypes,
   type GraphIR,
   type GraphMutation,
+  type ProvenanceSkill,
   type SkillSummary,
+  type StepNode,
 } from '@secondloop/core';
 import { proposeMutations, runBuildAgent, sanitizeMutations } from './agent.js';
 import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
+import { listProvenanceSkills } from './skills.js';
 
 /**
  * One-sentence workflow generation on a *blank* canvas.
@@ -157,6 +163,7 @@ describe('proposeMutations prompt — real account connections', () => {
     uri: 'skill://douyin-crawl',
     name: 'douyin-crawl',
     description: '抓抖音数据',
+    role: 'business',
     allowedTools: ['browser_goto', 'browser_snapshot'],
     executionTier: 'agentic',
     inputs: [],
@@ -295,6 +302,7 @@ const BROWSER_SKILL: SkillSummary = {
   uri: 'skill://browser-agent',
   name: 'browser-agent',
   description: '浏览器调研',
+  role: 'business',
   allowedTools: ['browser_goto', 'browser_snapshot', 'browser_extract'],
   executionTier: 'agentic',
   inputs: [],
@@ -747,5 +755,492 @@ describe('runBuildAgent — continue context (P2-3)', () => {
 
     expect(capturedPrompt).toContain('Previous valid draft');
     expect(capturedPrompt).toContain('douyin-scraper');
+  });
+});
+
+
+/* ---------- Issue #51: step provenance gate and grouped palette ---------- */
+
+const BASE_BROWSER_MARKDOWN = `---
+name: browser-agent
+description: 通用浏览器能力底板
+role: base
+allowedTools:
+  - browser_goto
+  - browser_snapshot
+executionTier: agentic
+inputs: []
+outputs:
+  - slot: report
+    label: Report
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+configSchema:
+  - key: objective
+    label: Objective
+    type: string
+    required: false
+---
+
+# 通用浏览器底板
+
+使用浏览器工具完成操作者的网页任务。
+`;
+
+const BUSINESS_MARKDOWN = `---
+name: xhs-note-writer
+description: 写小红书图文
+role: business
+executionTier: fast
+inputs: []
+outputs: []
+configSchema: []
+---
+
+# 写作规范
+
+按小红书风格写文案。
+`;
+
+const META_MARKDOWN = `---
+name: meta-skill-test
+description: 系统元技能
+role: meta
+executionTier: agentic
+inputs: []
+outputs: []
+configSchema: []
+---
+
+# 元技能
+`;
+
+const BASE_BROWSER_SKILL: SkillSummary = {
+  uri: 'skill://browser-agent',
+  name: 'browser-agent',
+  description: '通用浏览器能力底板',
+  role: 'base',
+  allowedTools: ['browser_goto', 'browser_snapshot'],
+  executionTier: 'agentic',
+  inputs: [],
+  outputs: [
+    { slot: 'report', label: 'Report', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  configSchema: [
+    {
+      key: 'objective',
+      label: 'Objective',
+      type: 'string',
+      required: false,
+      description: 'What the operator wants to accomplish.',
+    },
+  ],
+};
+
+const BUSINESS_SKILL: SkillSummary = {
+  uri: 'skill://xhs-note-writer',
+  name: 'xhs-note-writer',
+  description: '写小红书图文',
+  role: 'business',
+  allowedTools: [],
+  executionTier: 'fast',
+  inputs: [],
+  outputs: [],
+  configSchema: [],
+};
+
+const META_SKILL: SkillSummary = {
+  uri: 'skill://meta-skill-test',
+  name: 'meta-skill-test',
+  description: '系统元技能',
+  role: 'meta',
+  allowedTools: [],
+  executionTier: 'agentic',
+  inputs: [],
+  outputs: [],
+  configSchema: [],
+};
+
+const BASE_PROVENANCE: ProvenanceSkill = {
+  name: 'browser-agent',
+  role: 'base',
+  skillMarkdown: BASE_BROWSER_MARKDOWN,
+};
+const BUSINESS_PROVENANCE: ProvenanceSkill = {
+  name: 'xhs-note-writer',
+  role: 'business',
+  skillMarkdown: BUSINESS_MARKDOWN,
+};
+const META_PROVENANCE: ProvenanceSkill = {
+  name: 'meta-skill-test',
+  role: 'meta',
+  skillMarkdown: META_MARKDOWN,
+};
+
+function skillReply(skillId: string, config: Record<string, unknown> = {}) {
+  return {
+    summary: `使用技能 ${skillId}`,
+    mutations: [
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'brief',
+          nodeType: 'artifact',
+          label: '需求',
+          dataType: { media: 'markdown', cardinality: 'single' },
+          sourceInput: { value: '采集抖音主页最近 20 条视频点赞数' },
+        },
+      },
+      {
+        kind: 'addStep',
+        node: {
+          id: 's-skill',
+          nodeType: 'step',
+          label: '执行技能步骤',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: { skillId, skillVersion: '1.0.0' },
+          inputs: [
+            {
+              slot: 'brief',
+              label: '需求',
+              required: true,
+              dataType: { media: 'markdown', cardinality: 'single' },
+            },
+          ],
+          outputs: [
+            {
+              slot: 'report',
+              label: '报告',
+              required: true,
+              dataType: { media: 'json', cardinality: 'single' },
+            },
+          ],
+          config,
+          budget: { maxTokens: 8192 },
+        },
+      },
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'report',
+          nodeType: 'artifact',
+          label: '报告',
+          dataType: { media: 'json', cardinality: 'single' },
+        },
+      },
+      { kind: 'connect', edge: { source: 'brief', target: 's-skill', slot: 'brief' } },
+      { kind: 'connect', edge: { source: 's-skill', target: 'report', slot: 'report' } },
+    ],
+  };
+}
+
+function stepOf(graph: GraphIR, id: string): StepNode {
+  const node = graph.nodes.find((candidate) => candidate.id === id);
+  if (node === undefined || node.nodeType !== 'step') throw new Error(`missing step ${id}`);
+  return node;
+}
+
+function buildAgentParams(
+  replies: unknown[],
+  extra: {
+    skills: SkillSummary[];
+    provenanceSkills: ProvenanceSkill[];
+    instruction?: string;
+    onRepairRound?: (round: number, reason: string) => void;
+    onDraft?: (mutations: GraphMutation[], round: number) => void;
+    onRoundResult?: (outcome: {
+      round: number;
+      ok: boolean;
+      validatorReason?: string;
+      lastValidDraft?: unknown;
+    }) => void;
+  },
+) {
+  const seq = sequencedGateway(replies);
+  return {
+    prompts: seq.prompts,
+    run: () =>
+      runBuildAgent({
+        llmGateway: seq.gateway as never,
+        config: { actorId: 'operator' } as never,
+        graph: EMPTY_GRAPH,
+        blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+        skills: extra.skills,
+        provenanceSkills: extra.provenanceSkills,
+        instruction: extra.instruction ?? '给定一个抖音账号，抓取主页最近 20 条视频点赞数',
+        ...(extra.onRepairRound === undefined ? {} : { onRepairRound: extra.onRepairRound }),
+        ...(extra.onDraft === undefined ? {} : { onDraft: extra.onDraft }),
+        ...(extra.onRoundResult === undefined
+          ? {}
+          : { onRoundResult: (outcome) => {
+              extra.onRoundResult?.({
+                round: outcome.round,
+                ok: outcome.ok,
+                ...(outcome.validatorReason === undefined
+                  ? {}
+                  : { validatorReason: outcome.validatorReason }),
+                ...(outcome.lastValidDraft === undefined
+                  ? {}
+                  : { lastValidDraft: outcome.lastValidDraft }),
+              });
+            } }),
+      }),
+  };
+}
+
+describe('runBuildAgent — step provenance gate (Issue #51)', () => {
+  it('auto-derives a private variant for a base step with zero extra model rounds', async () => {
+    const repairs: string[] = [];
+    const captured = buildAgentParams([skillReply('browser-agent', { objective: '采集抖音点赞数' })], {
+      skills: [BASE_BROWSER_SKILL],
+      provenanceSkills: [BASE_PROVENANCE],
+      onRepairRound: (_round, reason) => repairs.push(reason),
+    });
+    const result = await captured.run();
+
+    expect(captured.prompts).toHaveLength(1);
+    expect(repairs).toEqual([]);
+    expect(result.status).toBe('completed');
+    expect(result.rounds).toBe(1);
+    expect((result.finalMutations ?? []).map((mutation) => mutation.kind)).toContain('forkSkillVariant');
+    const applied = applyMutations(EMPTY_GRAPH, result.finalMutations ?? []).graph;
+    const step = stepOf(applied, 's-skill');
+    expect(step.skillRef?.variant?.baseSkillId).toBe('browser-agent');
+    expect(step.skillRef?.variant?.skillMarkdown).toContain('browser_goto');
+    expect(step.skillRef?.variant?.skillMarkdown).toContain('## 本工作流任务指令');
+    expect(step.skillRef?.variant?.skillMarkdown).toContain('采集抖音点赞数');
+  });
+
+  it('rejects an unknown skillId with a Chinese repair reason, then accepts the corrected reply', async () => {
+    const captured = buildAgentParams([skillReply('ghost-skill'), skillReply('browser-agent')], {
+      skills: [BASE_BROWSER_SKILL],
+      provenanceSkills: [BASE_PROVENANCE],
+    });
+    const result = await captured.run();
+
+    expect(captured.prompts).toHaveLength(2);
+    expect(captured.prompts[1]).toContain('REJECTED');
+    expect(captured.prompts[1]).toContain('不存在的技能');
+    expect(captured.prompts[1]).toContain('ghost-skill');
+    expect(result.status).toBe('completed');
+    const applied = applyMutations(EMPTY_GRAPH, result.finalMutations ?? []).graph;
+    expect(stepOf(applied, 's-skill').skillRef?.skillId).toBe('browser-agent');
+  });
+
+  it('blocks a meta skill for an ordinary instruction and retries with a Chinese reason', async () => {
+    const captured = buildAgentParams([skillReply('meta-skill-test'), { summary: '改用轻量步骤', mutations: PROPOSAL }], {
+      skills: [META_SKILL],
+      provenanceSkills: [META_PROVENANCE],
+    });
+    const result = await captured.run();
+
+    expect(captured.prompts).toHaveLength(2);
+    expect(captured.prompts[1]).toContain('系统元技能');
+    expect(captured.prompts[1]).toContain('meta-skill-test');
+    expect(result.status).toBe('completed');
+    const applied = applyMutations(EMPTY_GRAPH, result.finalMutations ?? []).graph;
+    expect(applied.nodes.some((node) => node.id === 's-skill')).toBe(false);
+  });
+
+  it('allows a meta skill when the instruction explicitly asks for skill-package authoring', async () => {
+    const captured = buildAgentParams([skillReply('meta-skill-test')], {
+      skills: [META_SKILL],
+      provenanceSkills: [META_PROVENANCE],
+      instruction: '帮我创建一个技能包，把这条流程封装成 skill',
+    });
+    const result = await captured.run();
+
+    expect(captured.prompts).toHaveLength(1);
+    expect(captured.prompts[0]).toContain('元技能（仅技能包任务）');
+    expect(captured.prompts[0]).toContain('meta-skill-test');
+    expect(result.status).toBe('completed');
+    const applied = applyMutations(EMPTY_GRAPH, result.finalMutations ?? []).graph;
+    expect(stepOf(applied, 's-skill').skillRef?.skillId).toBe('meta-skill-test');
+  });
+
+  it('keeps an exact business public step public (no variant forced)', async () => {
+    const captured = buildAgentParams([skillReply('xhs-note-writer', { objective: '写一篇笔记' })], {
+      skills: [BUSINESS_SKILL],
+      provenanceSkills: [BUSINESS_PROVENANCE],
+    });
+    const result = await captured.run();
+
+    expect(captured.prompts).toHaveLength(1);
+    expect(result.status).toBe('completed');
+    expect((result.finalMutations ?? []).some((mutation) => mutation.kind === 'forkSkillVariant')).toBe(
+      false,
+    );
+    const applied = applyMutations(EMPTY_GRAPH, result.finalMutations ?? []).graph;
+    expect(stepOf(applied, 's-skill').skillRef?.variant).toBeUndefined();
+  });
+
+  it('groups the palette by role, hides meta by default, and states an empty business list', async () => {
+    const allSkills = [BUSINESS_SKILL, BASE_BROWSER_SKILL, META_SKILL];
+    const captured = buildAgentParams([{ summary: '', mutations: [] }], {
+      skills: allSkills,
+      provenanceSkills: [BUSINESS_PROVENANCE, BASE_PROVENANCE, META_PROVENANCE],
+    });
+    await captured.run();
+    const prompt = captured.prompts[0] ?? '';
+
+    expect(prompt).toContain('业务公共步骤（role=business）');
+    expect(prompt).toContain('通用能力底板（role=base）');
+    expect(prompt).toContain('- xhs-note-writer (');
+    const baseSection = prompt.slice(prompt.indexOf('通用能力底板（role=base）'));
+    expect(baseSection).toContain('- browser-agent (');
+    expect(baseSection).toContain('仅作底板');
+    expect(prompt).not.toContain('元技能（仅技能包任务）');
+    expect(prompt).not.toContain('meta-skill-test');
+
+    const emptyBusiness = buildAgentParams([{ summary: '', mutations: [] }], {
+      skills: [BASE_BROWSER_SKILL],
+      provenanceSkills: [BASE_PROVENANCE],
+    });
+    await emptyBusiness.run();
+    expect(emptyBusiness.prompts[0]).toContain('当前暂无已发布的业务公共步骤');
+
+    const metaAllowed = buildAgentParams([{ summary: '', mutations: [] }], {
+      skills: allSkills,
+      provenanceSkills: [BUSINESS_PROVENANCE, BASE_PROVENANCE, META_PROVENANCE],
+      instruction: '请编辑技能包',
+    });
+    await metaAllowed.run();
+    expect(metaAllowed.prompts[0]).toContain('元技能（仅技能包任务）');
+    expect(metaAllowed.prompts[0]).toContain('- meta-skill-test (');
+  });
+});
+
+describe('runBuildAgent — provenance rejected rounds skip draft events (Issue #51 F1-B2)', () => {
+  it('does not publish draft_ready or last_valid_draft for a provenance failure, then publishes the repaired round', async () => {
+    const drafts: Array<{ round: number; kinds: string[] }> = [];
+    const outcomes: Array<{ round: number; hasDraft: boolean; reason?: string }> = [];
+    const captured = buildAgentParams(
+      [skillReply('ghost-skill'), skillReply('browser-agent', { objective: '采集抖音点赞数' })],
+      {
+        skills: [BASE_BROWSER_SKILL],
+        provenanceSkills: [BASE_PROVENANCE],
+        onDraft: (mutations, round) => {
+          drafts.push({ round, kinds: mutations.map((mutation) => mutation.kind) });
+        },
+        onRoundResult: (outcome) => {
+          outcomes.push({
+            round: outcome.round,
+            hasDraft: outcome.lastValidDraft !== undefined,
+            ...(outcome.validatorReason === undefined ? {} : { reason: outcome.validatorReason }),
+          });
+        },
+      },
+    );
+
+    const result = await captured.run();
+
+    expect(result.status).toBe('completed');
+    expect(drafts.map((draft) => draft.round)).toEqual([2]);
+    expect(drafts[0]?.kinds).toContain('forkSkillVariant');
+    expect(outcomes.map((outcome) => [outcome.round, outcome.hasDraft])).toEqual([
+      [1, false],
+      [2, true],
+    ]);
+    expect(outcomes[0]?.reason).toContain('不存在的技能');
+  });
+});
+
+describe('proposeMutations — paused results re-run the provenance gate (Issue #51 F1-B1)', () => {
+  function pausedParams(replies: unknown[], extra: { skills: SkillSummary[]; provenanceSkills: ProvenanceSkill[]; instruction?: string }) {
+    const seq = sequencedGateway(replies);
+    return {
+      prompts: seq.prompts,
+      run: () =>
+        proposeMutations({
+          llmGateway: seq.gateway as never,
+          config: { actorId: 'operator' } as never,
+          graph: EMPTY_GRAPH,
+          blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+          skills: extra.skills,
+          provenanceSkills: extra.provenanceSkills,
+          scope: { kind: 'graph' },
+          instruction: extra.instruction ?? '给定一个抖音账号，抓取主页最近 20 条视频点赞数',
+        }),
+    };
+  }
+
+  it('returns no mutations when a paused build is stuck on an unknown skillId', async () => {
+    const captured = pausedParams([skillReply('ghost-skill'), skillReply('ghost-skill')], {
+      skills: [BASE_BROWSER_SKILL],
+      provenanceSkills: [BASE_PROVENANCE],
+    });
+    const result = await captured.run();
+
+    expect(result.mutations).toEqual([]);
+    expect(result.conflicts.join('\n')).toContain('不存在的技能');
+    expect(result.conflicts.join('\n')).toContain('ghost-skill');
+    expect(result.summary).toContain('不存在的技能');
+    expect(result.summary).toContain('ghost-skill');
+    expect(result.summary).not.toContain('使用技能 ghost-skill');
+    // Nothing invalid can be applied from this response.
+    expect(applyMutationsLenient(EMPTY_GRAPH, result.mutations).graph.nodes).toEqual([]);
+  });
+
+  it('returns no mutations when a build pauses at max rounds on an unknown skillId', async () => {
+    const captured = pausedParams(
+      [skillReply('ghost-1'), skillReply('ghost-2'), skillReply('ghost-3')],
+      {
+        skills: [BASE_BROWSER_SKILL],
+        provenanceSkills: [BASE_PROVENANCE],
+      },
+    );
+    const result = await captured.run();
+
+    expect(result.mutations).toEqual([]);
+    expect(result.conflicts.join('\n')).toContain('不存在的技能');
+    expect(result.conflicts.join('\n')).toContain('ghost-3');
+  });
+
+  it('returns no mutations when a paused build is stuck on a meta skill without allowMeta', async () => {
+    const captured = pausedParams([skillReply('meta-skill-test'), skillReply('meta-skill-test')], {
+      skills: [META_SKILL],
+      provenanceSkills: [META_PROVENANCE],
+      instruction: '给定一个抖音账号，抓取主页最近 20 条视频点赞数',
+    });
+    const result = await captured.run();
+
+    expect(result.mutations).toEqual([]);
+    expect(result.conflicts.join('\n')).toContain('系统元技能');
+    expect(result.conflicts.join('\n')).toContain('meta-skill-test');
+    expect(result.summary).toContain('系统元技能');
+    expect(result.summary).toContain('meta-skill-test');
+    expect(result.summary).not.toContain('使用技能 meta-skill-test');
+  });
+});
+
+describe('listProvenanceSkills', () => {
+  it('reads each skill SKILL.md with its role and skips non-skill directories', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'secondloop-skills-'));
+    try {
+      await mkdir(join(root, 'biz-skill'));
+      await writeFile(
+        join(root, 'biz-skill', 'SKILL.md'),
+        '---\nname: biz-skill\ndescription: 业务技能\nrole: business\nexecutionTier: fast\ninputs: []\noutputs: []\nconfigSchema: []\n---\n\n# 业务原文\n',
+      );
+      await mkdir(join(root, 'base-skill'));
+      await writeFile(
+        join(root, 'base-skill', 'SKILL.md'),
+        '---\nname: base-skill\ndescription: 底板\nrole: base\nexecutionTier: agentic\ninputs: []\noutputs: []\nconfigSchema: []\n---\n\n# 底板原文\n',
+      );
+      await mkdir(join(root, 'scratch'));
+      await writeFile(join(root, 'scratch', 'notes.txt'), 'not a skill');
+
+      const skills = await listProvenanceSkills(root);
+      expect(skills.map((skill) => [skill.name, skill.role])).toEqual([
+        ['base-skill', 'base'],
+        ['biz-skill', 'business'],
+      ]);
+      expect(skills.find((skill) => skill.name === 'biz-skill')?.skillMarkdown).toContain('# 业务原文');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

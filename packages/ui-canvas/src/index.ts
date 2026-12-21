@@ -91,12 +91,14 @@ export {
   planPublish,
   planStepEdit,
   portsChanged,
+  isSkillUnavailable,
   sourceOf,
   stepSource,
 } from './skill-variant.js';
 export type {
   ConfigField,
   ConfigSchemaEntry,
+  SkillAvailability,
   SkillOption,
   StepEditDraft,
   StepEditPlan,

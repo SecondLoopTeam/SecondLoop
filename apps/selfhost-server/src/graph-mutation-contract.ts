@@ -121,17 +121,17 @@ export const NODE_SCOPED_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
  */
 export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion"},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}}',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}}',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?}}',
-  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
+  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
   '- {"kind":"setBlackboard","entries"?:{key:value},"params"?:[{key,label?,type?,description?,secret}],"assets"?:[{slotId,name,mimeType?,sizeBytes?,purpose?,uploaded,uri?,contentSha256?}],"assetSlots"?:[{slotId,name,purpose?,uploaded:false}],"assetUris"?:{name:uri},"removeKeys"?:[key]}',
   '- {"kind":"disconnect","edgeId":"..."}',
   '- {"kind":"removeNode","nodeId":"..."}',
-  '- {"kind":"forkSkillVariant","nodeId":"...","skillMarkdown":"...","inputs"?:[...],"outputs"?:[...]}',
+  '- {"kind":"forkSkillVariant","nodeId":"...","skillMarkdown":"...","scripts"?:{...},"inputs"?:[...],"outputs"?:[...]} // nodeId 必须已存在（或同一批前面 addStep 创建）且为 skill 步骤；skillMarkdown 必须非空（完整 SKILL.md 文本）；可带 scripts/inputs/outputs',
   '- {"kind":"promoteVariantToSkill","nodeId":"...","targetSkillId":"..."}',
   '- {"kind":"exportLightToSkill","nodeId":"...","targetSkillId":"..."}',
 ];
@@ -148,9 +148,29 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
   '- An edge must run between an artifact and a step, never step-to-step or artifact-to-artifact.',
   '- `slot` must be a port the receiving step actually declares (its `inputs` for artifact→step, its `outputs` for step→artifact).',
   '- Do not change any node outside your scope.',
-  '- Do not invent a skill id that is not in the available skills list.',
   '- `connect.edge.source` / `target` are existing node ids, or ids you add earlier in the SAME mutation list.',
   '- Every step must declare at least one output port; a step that produces nothing fails validation.',
+];
+
+/**
+ * The three-way step provenance rules plus meta-skill isolation, shared verbatim by the
+ * one-shot builder prompt and the streaming chat prompt (Issue #51).
+ *
+ * The validator enforces these deterministically (`enforceStepProvenance`); the prompt
+ * states them so the model emits the right shape on the first round instead of relying on
+ * repair.
+ */
+export const STEP_PROVENANCE_RULES: readonly string[] = [
+  '步骤来源三态分流与元技能隔离（校验层会确定性强制执行）：',
+  '- 规划前先检索可用清单：精确匹配业务公共步骤（role=business）且无需微调（仅填写不改变任务本质的标准 config 参数）→ 直接 addStep 复用并保持「公共」，不要加 variant。',
+  '- 业务公共步骤直用 vs 微调 fork：与现有公共步骤能力完全一致、仅填标准参数 → 直接 addStep（无 variant，公共）；需调整目标/规则/提示词/输出要求 → 在同一批 mutations 中 addStep 后紧跟 forkSkillVariant（skillMarkdown 基于该技能原文），落为本图私有「定制」步骤。',
+  '- 通用能力底板（role=base，如 browser-agent）用于具体任务 → 必须落为本图定制：优先在同批 addStep 后紧跟 forkSkillVariant；若模型漏写，校验层会基于底板原文确定性自动派生（正常应主动输出）。',
+  '- 浏览器类任务：若已有精确匹配的业务公共浏览器步骤优先直用；使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`。',
+  '- 无匹配公共步骤且无需特定技能 → 使用 kind:"light" 创建「轻量」步骤，不要强绑无关公共步骤。',
+  '- 系统元技能（role=meta）默认屏蔽，仅当用户明确要求创建或编辑技能包时才可使用；不得把元技能绑为普通业务步骤。',
+  '- 绝不编造 skillId 或 variant.baseSkillId；kind:"skill" 的 skillRef.skillId 必须来自可用清单，不存在或已删除的 ID 会被校验拦截并触发修复重试。',
+  '- kind:"skill" 且无 variant 即「公共」；业务公共步骤精确直用时必须保持无 variant，不要为了“保险”强行派生私有副本。',
+  '- forkSkillVariant 的 nodeId 必须是图中已存在或同一批前面 addStep 创建的 skill 步骤，skillMarkdown 必须非空（可带 scripts/inputs/outputs）。',
 ];
 
 /**

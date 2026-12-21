@@ -3,6 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applyMutations, validateGraph } from '@secondloop/core';
 import type { ArtifactNode, GraphIR, RunView, SkillSummary, StepNode } from '@secondloop/core';
 import type { BrokenLink, LinkingAction, SkillOption } from '@secondloop/ui-canvas';
 import { NodeDetailDrawer } from './NodeDetailDrawer.js';
@@ -79,6 +80,7 @@ const skill: SkillSummary = {
   uri: 'skill://xhs',
   name: 'xhs',
   description: '把卖点改写成小红书口语化正文',
+  role: 'business',
   allowedTools: ['browser_goto'],
   executionTier: 'fast',
   inputs: [],
@@ -816,5 +818,295 @@ describe('secret reference hint (Issue #33)', () => {
       <NodeDetailDrawer {...baseProps(secretStep(), 'settings')} secretParamKeys={['otherKey']} />,
     );
     expect(html).not.toContain('引用了敏感共享参数');
+  });
+});
+
+describe('skill unavailable state (Issue #51)', () => {
+  const missingStep = (): StepNode => ({
+    ...step(),
+    skillRef: { skillId: 'deleted-skill', skillVersion: '1' },
+  });
+  const availability = (ids: string[], loaded = true) => ({
+    knownSkillIds: new Set(ids),
+    loaded,
+  });
+
+  it('shows the unavailable notice instead of the public-skill entry points', () => {
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(missingStep(), 'settings')}
+        skillAvailability={availability(['xhs'])}
+      />,
+    );
+    expect(html).toContain('技能不可用：步骤引用的技能已不存在或被删除');
+    expect(html).toContain('转为轻量步骤');
+    expect(html).not.toContain('公共技能原文');
+    expect(html).not.toContain('保存为本图定制指令');
+    // The header badge says 技能不可用, never 公共.
+    expect(html).not.toContain('>公共<');
+  });
+
+  it('does not misreport while the skill list is still loading or failed', () => {
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(missingStep(), 'settings')}
+        skillAvailability={availability(['xhs'], false)}
+      />,
+    );
+    expect(html).not.toContain('技能不可用：步骤引用的技能已不存在或被删除');
+    expect(html).toContain('公共技能原文');
+    expect(html).toContain('保存为本图定制指令');
+  });
+
+  it('offers a missing placeholder for the deleted skill and filters meta skills out of the switcher', async () => {
+    const metaOption: SkillOption = {
+      skillId: 'skill-creator',
+      name: 'skill-creator',
+      description: '系统元技能',
+      role: 'meta',
+      executionTier: 'agentic',
+      inputs: [],
+      outputs: [],
+      configSchema: [],
+    };
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(missingStep(), 'settings')}
+        skillOptions={[skillOption, metaOption]}
+        skillAvailability={availability(['xhs', 'skill-creator'])}
+      />,
+    );
+    const switcher = Array.from(container.querySelectorAll('select')).find((select) =>
+      Array.from(select.options).some((option) => option.textContent?.includes('xhs')),
+    ) as HTMLSelectElement | undefined;
+    expect(switcher).toBeTruthy();
+    expect(switcher!.value).toBe('deleted-skill');
+    const values = Array.from(switcher!.options).map((option) => option.value);
+    expect(values).toContain('deleted-skill');
+    expect(values).not.toContain('skill-creator');
+    const placeholder = Array.from(switcher!.options).find(
+      (option) => option.value === 'deleted-skill',
+    );
+    expect(placeholder?.textContent).toContain('技能不可用（已失效）');
+  });
+
+  it('converts an unavailable step to a valid light step through updateStep', async () => {
+    const onApplyDirect = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(missingStep(), 'settings')}
+        skillAvailability={availability(['xhs'])}
+        onApplyDirect={onApplyDirect}
+      />,
+    );
+    clickButton(container, '转为轻量步骤');
+    expect(onApplyDirect).toHaveBeenCalledTimes(1);
+    const [mutations] = onApplyDirect.mock.calls[0] as [
+      Array<{ kind: string; nodeId: string; patch: { lightPrompt?: string } }>,
+      string,
+    ];
+    expect(mutations).toEqual([
+      {
+        kind: 'updateStep',
+        nodeId: 'step-1',
+        patch: { lightPrompt: '请完成「小红书爆款图文改写」，按上游输入产出结果。' },
+      },
+    ]);
+    const baseGraph = graph();
+    const testGraph: GraphIR = {
+      ...baseGraph,
+      nodes: baseGraph.nodes.filter((candidate) => candidate.id !== 'step-2'),
+    };
+    const applied = applyMutations(testGraph, mutations as never);
+    const converted = applied.graph.nodes.find((candidate) => candidate.id === 'step-1') as StepNode;
+    expect(converted.kind).toBe('light');
+    expect(converted.lightSpec?.mode).toBe('inline_prompt');
+    expect(converted.lightSpec?.prompt).not.toBe('');
+    expect(converted.skillRef).toBeUndefined();
+    expect(validateGraph(applied.graph)).toEqual([]);
+  });
+
+  it('prefers the original objective when converting to a light step', async () => {
+    const onPropose = vi.fn();
+    const objectiveStep: StepNode = {
+      ...missingStep(),
+      config: { objective: '抓取最近 20 条视频的点赞数' },
+    };
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(objectiveStep, 'settings')}
+        skillAvailability={availability(['xhs'])}
+        onPropose={onPropose}
+      />,
+    );
+    clickButton(container, '转为轻量步骤');
+    expect(onPropose).toHaveBeenCalledWith(
+      [
+        {
+          kind: 'updateStep',
+          nodeId: 'step-1',
+          patch: { lightPrompt: '抓取最近 20 条视频的点赞数' },
+        },
+      ],
+      '转为轻量步骤',
+    );
+  });
+});
+
+
+describe('skill unavailable state behavior (Issue #51 P2-4)', () => {
+  const missingStep = (): StepNode => ({
+    ...step(),
+    skillRef: { skillId: 'deleted-skill', skillVersion: '1' },
+  });
+  const availability = (ids: string[], loaded = true) => ({
+    knownSkillIds: new Set(ids),
+    loaded,
+  });
+
+  it('keeps a variant whose base skill was deleted on 定制, never 技能不可用', () => {
+    const variantStep: StepNode = {
+      ...step(),
+      skillRef: {
+        skillId: 'deleted-base',
+        skillVersion: '1',
+        variant: {
+          baseSkillId: 'deleted-base',
+          baseSkillVersion: '1',
+          variantId: 'step-1-variant',
+          skillMarkdown: '# 本图定制',
+          inputs: [],
+          outputs: [],
+        },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(variantStep, 'settings')}
+        skillAvailability={availability([])}
+      />,
+    );
+    expect(html).toContain('>定制<');
+    expect(html).not.toContain('技能不可用');
+  });
+
+  it('does not fetch getSkill for an unavailable step', async () => {
+    const fetchSpy = vi.fn(
+      (..._args: unknown[]) => new Promise<Response>(() => undefined),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      await mount(
+        <NodeDetailDrawer
+          {...baseProps(missingStep(), 'settings')}
+          skillAvailability={availability(['xhs'])}
+        />,
+      );
+      await act(async () => { await Promise.resolve(); });
+      const requested = fetchSpy.mock.calls.map((call) => String(call[0]));
+      expect(requested.some((url) => url.includes('/skills/deleted-skill'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fetches getSkill for a healthy public step (positive control)', async () => {
+    const fetchSpy = vi.fn(
+      (..._args: unknown[]) => new Promise<Response>(() => undefined),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      await mount(
+        <NodeDetailDrawer
+          {...baseProps(step(), 'settings')}
+          skillAvailability={availability(['xhs'])}
+        />,
+      );
+      await act(async () => { await Promise.resolve(); });
+      const requested = fetchSpy.mock.calls.map((call) => String(call[0]));
+      expect(requested.some((url) => url.includes('/skills/xhs'))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('emits updateStep{skillId} when the switcher selects a legal skill', async () => {
+    const other: SkillOption = {
+      ...skillOption,
+      skillId: 'other-skill',
+      name: 'other-skill',
+      description: '另一个公共技能',
+    };
+    const onPropose = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(step(), 'settings')}
+        skillOptions={[skillOption, other]}
+        skillAvailability={availability(['xhs', 'other-skill'])}
+        onPropose={onPropose}
+      />,
+    );
+    const switcher = Array.from(container.querySelectorAll('select')).find((select) =>
+      Array.from(select.options).some((option) => option.textContent?.includes('xhs')),
+    ) as HTMLSelectElement | undefined;
+    expect(switcher).toBeTruthy();
+    setSelectValue(switcher!, 'other-skill');
+    expect(onPropose).toHaveBeenCalledWith(
+      [{ kind: 'updateStep', nodeId: 'step-1', patch: { skillId: 'other-skill' } }],
+      '更换技能',
+    );
+  });
+
+  it('re-renders a converted step as the light form and saves its prompt again', async () => {
+    const applied: Array<{ mutations: unknown[]; label: string }> = [];
+    const proposed = vi.fn();
+    const initialGraph: GraphIR = {
+      ...graph(),
+      nodes: graph()
+        .nodes.filter((node) => node.id !== 'step-2')
+        .map((node) => (node.id === 'step-1' ? missingStep() : node)),
+    };
+    function Harness(): React.ReactElement {
+      const [currentGraph, setCurrentGraph] = React.useState<GraphIR>(initialGraph);
+      const current = currentGraph.nodes.find((node) => node.id === 'step-1') as StepNode;
+      return (
+        <NodeDetailDrawer
+          {...baseProps(current, 'settings')}
+          graph={currentGraph}
+          skillAvailability={availability(['xhs'])}
+          onApplyDirect={(mutations, label) => {
+            applied.push({ mutations, label });
+            setCurrentGraph(applyMutations(currentGraph, mutations as never).graph);
+          }}
+          onPropose={proposed}
+        />
+      );
+    }
+    const container = await mount(<Harness />);
+    clickButton(container, '转为轻量步骤');
+    expect(applied).toHaveLength(1);
+    expect(container.textContent).toContain('执行提示词');
+    expect(container.textContent).not.toContain('技能不可用：步骤引用的技能已不存在或被删除');
+
+    const prompt = container.querySelector(
+      'textarea[placeholder="这一步要做什么…"]',
+    ) as HTMLTextAreaElement | undefined;
+    expect(prompt).toBeTruthy();
+    setTextareaValue(prompt!, '请根据上游输入写一段总结。');
+    act(() => {
+      prompt!.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect(proposed).toHaveBeenCalledWith(
+      [
+        {
+          kind: 'updateStep',
+          nodeId: 'step-1',
+          patch: { lightPrompt: '请根据上游输入写一段总结。' },
+        },
+      ],
+      '编辑执行提示词',
+    );
   });
 });

@@ -1,0 +1,20 @@
+{
+  "targetType": "web",
+  "name": "issue51-provenance-skill-unavailable",
+  "description": "Issue #51 技能不可用异常态：老草稿已删除技能图步骤徽标为「技能不可用」（非公共），抽屉醒目提示「技能不可用」并提供「转为轻量步骤」；设置与指令页更换技能显示「技能不可用（已失效）」占位且不展示公共技能原文/保存为本图定制指令。",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/?graph=2db01367-5b2e-45fc-ac1a-9bd726f8008f",
+  "steps": [
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=2db01367-5b2e-45fc-ac1a-9bd726f8008f" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "unavailable-word", "action": "assert", "expect": { "text": "技能不可用" } },
+    { "name": "open-step", "action": "click", "target": "已删除技能的历史步骤" },
+    { "name": "drawer-settle", "action": "wait", "ms": 500 },
+    { "name": "notice-unavailable", "action": "assert", "expect": { "text": "技能不可用：步骤引用的技能已不存在或被删除" } },
+    { "name": "convert-to-light", "action": "assert", "expect": { "text": "转为轻量步骤" } },
+    { "name": "goto-settings", "action": "click", "target": "设置与指令" },
+    { "name": "placeholder", "action": "assert", "expect": { "text": "技能不可用（已失效）" } }
+  ]
+}

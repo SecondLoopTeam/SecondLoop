@@ -86,6 +86,7 @@ function frontmatter(
     frontmatter: {
       name: 'test-skill',
       description: 'test',
+      role: 'business',
       prefetchInputs: false,
       allowedTools: [],
       executionTier: 'agentic',
