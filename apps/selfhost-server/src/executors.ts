@@ -944,6 +944,12 @@ async function persistArtifact(
     summary: params.text.slice(0, 400),
     storageUri,
     sizeBytes: body.byteLength,
+    // The review drawer's per-item preview reads this directly (Issue #52 stage B R1), so a
+    // fast/builtin output is previewable without re-downloading its body row by row. Capped
+    // because the row is list-rendered, not a document viewer; the full body stays in storage.
+    ...(params.media === 'markdown' || params.media === 'text' || params.media === 'json'
+      ? { previewMeta: { text: params.text.slice(0, 4000) } }
+      : {}),
     origin: 'run',
   };
 }

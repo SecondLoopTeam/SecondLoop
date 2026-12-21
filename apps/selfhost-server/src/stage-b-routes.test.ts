@@ -278,7 +278,13 @@ describe('stage B item route contracts', () => {
       const body = (await response.json()) as {
         nodeId: string;
         autoRelease: boolean;
-        items: Array<{ itemKey: string; state: string; variantHash?: string; title?: string }>;
+        items: Array<{
+          itemKey: string;
+          state: string;
+          variantHash?: string;
+          title?: string;
+          preview?: { kind: string; text?: string };
+        }>;
       };
       expect(body.nodeId).toBe('s-a');
       expect(body.autoRelease).toBe(true);
@@ -286,6 +292,46 @@ describe('stage B item route contracts', () => {
       expect(body.items.find((item) => item.itemKey === 'e1')?.state).toBe('succeeded');
       expect(body.items.find((item) => item.itemKey === 'e1')?.title).toBe('标题 e1');
       expect(body.items.find((item) => item.itemKey === 'e2')?.state).toBe('failed');
+      // No previewMeta and no stored object: the row summary is still a displayable preview.
+      expect(body.items.find((item) => item.itemKey === 'e1')?.preview).toEqual({
+        kind: 'text',
+        text: 'result e1',
+      });
+    });
+  });
+
+  it('GET /runs/:runId/nodes/:nodeId/items returns a real preview for a succeeded trial item and the error for a failed one', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-trial-preview';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out'));
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, lineage_id, attempt, state, error)
+        VALUES
+          (${runId}, 's-a', 'e2', 'lineage:a-src', 1, 'succeeded', NULL),
+          (${runId}, 's-a', 'e3', 'lineage:a-src', 1, 'failed', '模型服务超时')`;
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items, preview_meta)
+        VALUES
+          (${'art-trial-e2'}, 'ws-1', ${runId}, 'a-out', 1, 'ih-e2', 'markdown', '改后正文摘要', 'sl://local/trial/e2.md', 12, 'e2', ${JSON.stringify([{ elementId: 'e2', title: '标题 e2' }])}::jsonb, ${JSON.stringify({ text: '真实改后预览正文' })}::jsonb)`;
+
+      const app = createApiRoutes(depsFor(db));
+      const response = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        items: Array<{
+          itemKey: string;
+          state: string;
+          error?: string;
+          preview?: { kind: string; text?: string };
+        }>;
+      };
+      const succeeded = body.items.find((item) => item.itemKey === 'e2');
+      expect(succeeded?.state).toBe('succeeded');
+      expect(succeeded?.preview).toEqual({ kind: 'text', text: '真实改后预览正文' });
+      const failed = body.items.find((item) => item.itemKey === 'e3');
+      expect(failed?.state).toBe('failed');
+      expect(failed?.error).toBe('模型服务超时');
+      expect(failed?.preview).toBeUndefined();
     });
   });
 

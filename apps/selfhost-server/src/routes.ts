@@ -4630,16 +4630,39 @@ function applyStepPatch(
   return { ...graph, nodes };
 }
 
-/** Build the small preview pointer for one item row (Issue #52 stage B). */
+/** Cap for the per-item preview body that the review drawer renders inline. */
+const ITEM_PREVIEW_TEXT_LIMIT = 4000;
+
+/**
+ * Build the small preview pointer for one item row (Issue #52 stage B).
+ *
+ * A text-like artifact carries its preview in `previewMeta.text` (fast/builtin/manual rows);
+ * older or sandbox-produced rows may not, so this falls back to the stored body and finally
+ * to the row summary. The trial item must therefore have a real 改后 preview instead of the
+ * frontend's 「没有返回预览」 placeholder.
+ */
 async function itemPreviewOf(
   deps: Dependencies,
   artifact: ArtifactEnvelope,
 ): Promise<RunNodeItemView['preview']> {
   const kind = artifact.type;
   if (kind === 'markdown' || kind === 'text' || kind === 'json') {
-    const text = (artifact.previewMeta as Record<string, unknown> | undefined)?.['text'];
-    if (typeof text === 'string') return { kind, text };
-    return { kind };
+    const metaText = (artifact.previewMeta as Record<string, unknown> | undefined)?.['text'];
+    if (typeof metaText === 'string' && metaText !== '') {
+      return { kind: 'text', text: metaText.slice(0, ITEM_PREVIEW_TEXT_LIMIT) };
+    }
+    let text: string | undefined;
+    if (artifact.storageUri.startsWith('sl://local/')) {
+      const bytes = await deps.storage
+        .readObject(artifact.storageUri.slice('sl://local/'.length))
+        .catch(() => null);
+      if (bytes !== null) text = Buffer.from(bytes).toString('utf8');
+    }
+    if (text === undefined || text === '') text = artifact.summary;
+    return {
+      kind: 'text',
+      ...(text === '' ? {} : { text: text.slice(0, ITEM_PREVIEW_TEXT_LIMIT) }),
+    };
   }
   const url = await deps.storage
     .getDownloadUrl(artifact.storageUri.slice('sl://local/'.length))

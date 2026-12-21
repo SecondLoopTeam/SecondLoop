@@ -570,6 +570,33 @@ describe('executeFastStep — empty output', () => {
     } as unknown as NodeExecutionContext;
   }
 
+  it('writes a displayable previewMeta.text for a text-like fast artifact', async () => {
+    const stored: string[] = [];
+    const deps = {
+      config: { skillsRoot: '/nonexistent' },
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: '真实改后正文',
+          usage: { promptTokens: 3, completionTokens: 4, modelCalls: 1 },
+        }),
+      },
+      storage: {
+        async putObject(key: string, body: ArrayBuffer) {
+          stored.push(Buffer.from(new Uint8Array(body)).toString('utf8'));
+          return `sl://local/${key}`;
+        },
+      },
+    } as unknown as Dependencies;
+
+    const outcome = await executeFastStep(deps, context());
+    expect(outcome.status).toBe('succeeded');
+    if (outcome.status === 'succeeded') {
+      expect(outcome.artifact.summary).toBe('真实改后正文');
+      expect(outcome.artifact.previewMeta).toEqual({ text: '真实改后正文' });
+    }
+    expect(stored).toEqual(['真实改后正文']);
+  });
+
   it('fails instead of persisting a zero-byte artifact', async () => {
     const deps = {
       config: { skillsRoot: '/nonexistent' },
