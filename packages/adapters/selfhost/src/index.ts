@@ -2,7 +2,13 @@ export type { InngestConfig, LlmConfig, SandboxLimits, SelfhostConfig } from './
 
 export { createDatabase, type SelfhostDatabase } from './db.js';
 
-export { createLocalStorage, storageUriFor, type LocalStorage } from './storage.js';
+export {
+  createLocalStorage,
+  storageUriFor,
+  workspaceObjectKey,
+  WORKSPACE_KEY_PREFIX,
+  type LocalStorage,
+} from './storage.js';
 
 export {
   createSelfhostRepository,

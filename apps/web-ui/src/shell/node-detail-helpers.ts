@@ -246,6 +246,8 @@ export interface TimelineEntry {
   seq: number;
   title: string;
   detail?: string;
+  /** A redacted tool-result summary shown as a collapsible under the action line (WP-A1). */
+  toolResultSummary?: string;
   tone: TimelineTone;
 }
 
@@ -447,10 +449,14 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
               ? '工具调用失败'
               : '工具调用完成'
             : `${toolTitle(name)}${failed ? '失败' : '完成'}`;
+        // A redacted, truncated summary of what the tool returned (Issue #52) rides on the
+        // payload; it is shown folded under the action so a long result never floods the log.
+        const resultSummary = readString(payload, ['toolResultSummary']);
         entries.push({
           seq: event.seq,
           title,
           ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
+          ...(resultSummary === undefined ? {} : { toolResultSummary: resultSummary }),
           tone: failed ? 'error' : 'info',
         });
         break;

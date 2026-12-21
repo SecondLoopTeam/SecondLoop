@@ -1,6 +1,6 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import { workbenchDrafts, workbenchUndo, workflows } from './schema.js';
+import { workbenchDrafts, workbenchUndo, workflows, runRetentionSettings } from './schema.js';
 
 /**
  * The workflow index.
@@ -141,6 +141,18 @@ export function createWorkflowStore(db: WorkflowDb) {
           and(
             eq(workbenchDrafts.workspaceId, workspaceId),
             eq(workbenchDrafts.graphId, graphId),
+          ),
+        );
+      // Drop any per-workflow retention override for this graph. `graph_id = ''` is the
+      // workspace-global default and is deliberately excluded — a concrete `graphId` can
+      // never equal it, so the workspace's own default (and every other workflow's override)
+      // survives.
+      await db
+        .delete(runRetentionSettings)
+        .where(
+          and(
+            eq(runRetentionSettings.workspaceId, workspaceId),
+            eq(runRetentionSettings.graphId, graphId),
           ),
         );
       await db

@@ -75,6 +75,12 @@ export interface CanvasProps extends CanvasActions {
   graph: GraphIR;
   positions: CanvasPositions;
   run: RunView | null;
+  /**
+   * Replay a frozen historical graph without allowing edits (Issue #52 §3). Cards are still
+   * selectable so the operator can inspect a run, but dragging, connecting and the create
+   * popover are disabled.
+   */
+  readOnly?: boolean;
   events: readonly CanvasStreamEvent[];
   /** Called on drag stop with the full position map. */
   onPositionsChange(positions: CanvasPositions): void;
@@ -222,6 +228,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     graph,
     positions,
     run,
+    readOnly,
     events,
     onPositionsChange,
     onConnectEdge,
@@ -867,6 +874,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previews,
       previewErrors,
       selectedNodeId,
+      readOnly: readOnly === true,
       highlight: highlight ?? emptyHighlight(),
       diagnostics: diagnostics ?? [],
     }),
@@ -905,6 +913,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       previews,
       previewErrors,
       selectedNodeId,
+      readOnly,
       highlight,
       diagnostics,
     ],
@@ -913,7 +922,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
       <div ref={flowWrapRef} className="h-full w-full">
-      <EdgeDisconnectContext.Provider value={onDisconnectEdge ?? null}>
+      <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -922,16 +931,18 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         edgeTypes={EDGE_TYPES}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
-        onNodeDragStop={handleDragStop}
+        onNodeDragStop={readOnly === true ? undefined : handleDragStop}
         onNodeClick={handleNodeClick}
         onPaneClick={handlePaneClick}
         onEdgeClick={handleEdgeClick}
-        onNodeContextMenu={handleNodeContextMenu}
-        onPaneContextMenu={handlePaneContextMenu}
-        onConnect={handleConnect}
-        onConnectStart={handleConnectStart}
-        onConnectEnd={handleConnectEnd}
+        onNodeContextMenu={readOnly === true ? undefined : handleNodeContextMenu}
+        onPaneContextMenu={readOnly === true ? undefined : handlePaneContextMenu}
+        onConnect={readOnly === true ? undefined : handleConnect}
+        onConnectStart={readOnly === true ? undefined : handleConnectStart}
+        onConnectEnd={readOnly === true ? undefined : handleConnectEnd}
         isValidConnection={isValidConnection}
+        nodesDraggable={readOnly !== true}
+        nodesConnectable={readOnly !== true}
         // Deletion always goes through the global shortcut → server mutation, so it stays
         // undoable. React Flow's own Backspace-driven local delete would bypass that (F2).
         deleteKeyCode={null}
@@ -986,7 +997,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
           onClose={() => setContextMenu(null)}
         />
       )}
-      {renameEditor === null || renameNode === null ? null : (
+      {readOnly === true || renameEditor === null || renameNode === null ? null : (
         <NodeRenameEditor
           nodeId={renameNode.id}
           initialLabel={renameNode.label}

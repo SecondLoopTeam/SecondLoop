@@ -2297,22 +2297,16 @@ describe('step-internal control routes', () => {
       from: () => resolvedRows(rows),
       where: () => Promise.resolve(rows),
     });
-    const countChain = {
-      from: () => countChain,
-      innerJoin: () => countChain,
-      where: () => Promise.resolve([{ total: 1 }]),
-      then: (resolve: (value: unknown) => unknown) => Promise.resolve([{ total: 1 }]).then(resolve),
-    };
     const db = {
-      select: (fields?: unknown) => {
-        if (fields !== undefined) return countChain;
-        return {
-          from: (table: unknown) =>
-            table === runs
-              ? { where: () => ({ limit: () => Promise.resolve(runExists ? [runRow] : []) }) }
-              : resolvedRows([]),
-        };
-      },
+      // The stalled-decision route now uses the lightweight `runInWorkspace` existence check
+      // (a projection + `from(runs) + where + limit`), not `buildRunView`, so the fake only
+      // needs to answer that one chain.
+      select: () => ({
+        from: (table: unknown) =>
+          table === runs
+            ? { where: () => ({ limit: () => Promise.resolve(runExists ? [runRow] : []) }) }
+            : resolvedRows([]),
+      }),
     };
     const decide = vi.fn(async () => true);
     const deps = baseDeps({
@@ -3325,7 +3319,17 @@ describe('GET trace read-side scrubbing (Issue #33 WP5)', () => {
         llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
         imageModel: 'gpt-image-2',
       },
-      db: emptyDb(),
+      db: {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => [
+                { id: events[0]?.runId ?? 'run-trace-scrub', workspaceId: 'ws-test' },
+              ],
+            }),
+          }),
+        }),
+      } as unknown,
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
       eventBus: { replayAfterSeq: async () => events },
       durableRunner: { runner: { sendHumanSignal: vi.fn() } },

@@ -59,6 +59,23 @@ async function main(): Promise<void> {
   }, 60 * 60 * 1000);
   buildPruneTimer.unref?.();
 
+  // Issue #52 run retention: apply the retention policies now, then hourly. Best-effort like
+  // the build sweep — a DB hiccup must not keep the server from booting, and the next tick
+  // retries. `runMaintenance.prune` deletes expired runs (keeping favorite/locked) and reaps
+  // aged-out temp workdirs.
+  try {
+    await deps.runMaintenance.prune(new Date());
+  } catch (error: unknown) {
+    console.error(
+      '[retention] startup prune failed',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  const retentionPruneTimer = setInterval(() => {
+    void deps.runMaintenance.prune(new Date()).catch(() => undefined);
+  }, 60 * 60 * 1000);
+  retentionPruneTimer.unref?.();
+
   const runFunction = createRunFunction(deps);
 
   const app = new Hono();

@@ -87,5 +87,65 @@ export function describeStoragePortContract(
       await expect(storage.deleteObject(key)).resolves.toBeUndefined();
       await expect(storage.deleteObject(key)).resolves.toBeUndefined();
     });
+
+    it('readObject returns the bytes that were written', async () => {
+      const storage = await factory();
+      const key = `${uniqueId('read')}/payload.txt`;
+      await storage.putObject(key, toArrayBuffer('contents'), 'text/plain');
+      const bytes = await storage.readObject(key);
+      expect(new TextDecoder().decode(bytes)).toBe('contents');
+    });
+
+    it('listObjects returns the objects (with sizes) under a prefix', async () => {
+      const storage = await factory();
+      const prefix = uniqueId('list');
+      await storage.putObject(`${prefix}/a.txt`, toArrayBuffer('aaaa'), 'text/plain');
+      await storage.putObject(`${prefix}/b.txt`, toArrayBuffer('bb'), 'text/plain');
+      // A sibling with a longer name must not leak into this prefix.
+      await storage.putObject(`${prefix}-sibling/c.txt`, toArrayBuffer('c'), 'text/plain');
+
+      const objects = await storage.listObjects(`${prefix}/`);
+      const byKey = new Map(objects.map((object) => [object.key, object.size]));
+      expect(byKey.get(`${prefix}/a.txt`)).toBe(4);
+      expect(byKey.get(`${prefix}/b.txt`)).toBe(2);
+      expect(objects.every((object) => object.key.startsWith(`${prefix}/`))).toBe(true);
+      expect(byKey.has(`${prefix}-sibling/c.txt`)).toBe(false);
+    });
+
+    it('listObjects returns an empty list for a prefix nothing was written under', async () => {
+      const storage = await factory();
+      await expect(storage.listObjects(`${uniqueId('empty')}/`)).resolves.toEqual([]);
+    });
+
+    it('deleteObjects removes explicit keys and returns the number removed', async () => {
+      const storage = await factory();
+      const prefix = uniqueId('delkeys');
+      const first = `${prefix}/one.txt`;
+      const second = `${prefix}/two.txt`;
+      await storage.putObject(first, toArrayBuffer('one'), 'text/plain');
+      await storage.putObject(second, toArrayBuffer('two'), 'text/plain');
+
+      const removed = await storage.deleteObjects({
+        keys: [first, second, `${prefix}/absent.txt`],
+      });
+      expect(removed).toBe(2);
+      await expect(storage.getDownloadUrl(first)).rejects.toThrow();
+      await expect(storage.listObjects(`${prefix}/`)).resolves.toEqual([]);
+    });
+
+    it('deleteObjects by prefix removes every object beneath it and returns the count', async () => {
+      const storage = await factory();
+      const prefix = uniqueId('delprefix');
+      await storage.putObject(`${prefix}/a.txt`, toArrayBuffer('a'), 'text/plain');
+      await storage.putObject(`${prefix}/nested/b.txt`, toArrayBuffer('b'), 'text/plain');
+      // A sibling sharing the string prefix must survive a scoped delete.
+      const survivor = `${prefix}-keep/c.txt`;
+      await storage.putObject(survivor, toArrayBuffer('c'), 'text/plain');
+
+      const removed = await storage.deleteObjects({ prefix: `${prefix}/` });
+      expect(removed).toBe(2);
+      await expect(storage.listObjects(`${prefix}/`)).resolves.toEqual([]);
+      await expect(storage.getDownloadUrl(survivor)).resolves.toEqual(expect.any(String));
+    });
   });
 }

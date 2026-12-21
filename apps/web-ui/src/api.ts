@@ -11,6 +11,7 @@ import type {
   BuildJobStatus,
   SourceAttachment,
   GraphDiff,
+  GraphIR,
   GraphMutation,
   ListDeliverablesResponse,
   ListPendingApprovalsResponse,
@@ -464,6 +465,130 @@ export function createUploadTarget(request: {
 
 export function getRun(runId: string): Promise<RunView> {
   return sendJson<RunView>(`/runs/${encodeURIComponent(runId)}`, 'GET');
+}
+
+/**
+ * The frozen graph a run was triggered from (Issue #52 milestone 1).
+ *
+ * A run snapshots its `GraphIR` at trigger time; the editor's draft may have moved on since.
+ * The canvas compares this against the current draft to decide whether it is replaying a
+ * historical shape and should render read-only.
+ */
+export interface RunGraphResponse {
+  graph: GraphIR;
+  graphVersion: number;
+}
+
+export function getRunGraph(runId: string): Promise<RunGraphResponse> {
+  return sendJson<RunGraphResponse>(`/runs/${encodeURIComponent(runId)}/graph`, 'GET');
+}
+
+/**
+ * Delete one run and everything it left behind.
+ *
+ * A locked (favorited) run answers with a 4xx whose body carries a 「锁定」 hint; the caller
+ * surfaces that message and leaves the row in place.
+ */
+export interface DeleteRunResponse {
+  /** `true` from the frozen contract; the self-host route instead returns counters. */
+  deleted?: true;
+  freedBytes?: number;
+  runsDeleted?: number;
+  objectsDeleted?: number;
+  bytesFreed?: number;
+  workdirsDeleted?: number;
+}
+
+export function deleteRun(runId: string): Promise<DeleteRunResponse> {
+  return sendJson<DeleteRunResponse>(`/runs/${encodeURIComponent(runId)}`, 'DELETE');
+}
+
+/** The persisted bookmark/lock state returned by `PUT /runs/:runId/favorite`. */
+export interface RunFavoriteResponse {
+  runId: string;
+  favorite: boolean;
+  /** ISO timestamp when locked, or `null` when unlocked. */
+  lockedAt: string | null;
+}
+
+/**
+ * Bookmark / lock one run (`PUT /runs/:runId/favorite`).
+ *
+ * `favorite` drives the ⭐ star; `locked` sets or clears `locked_at`, which makes DELETE answer
+ * 409 `run_locked` until cleared. At least one field is required by the route. The persisted
+ * state comes back so the toggle reconciles to the server instead of drifting.
+ */
+export function setRunFavorite(
+  runId: string,
+  patch: { favorite?: boolean; locked?: boolean },
+): Promise<RunFavoriteResponse> {
+  return sendJson<RunFavoriteResponse>(
+    `/runs/${encodeURIComponent(runId)}/favorite`,
+    'PUT',
+    patch,
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * Storage & cleanup (Issue #52 settings centre 「存储与清理」)
+ * ------------------------------------------------------------------ */
+
+/**
+ * This workspace's footprint, as the settings centre reads it.
+ *
+ * The frozen contract names are `artifactsBytes` / `workdirsBytes` / `runCount`; the self-host
+ * route currently returns the same three facts as `artifactBytes` / `tempWorkdirBytes` /
+ * `historyRuns` (plus object/dir counts). Both are optional here and normalised in the UI, so
+ * the section works against either naming without a second round-trip change.
+ */
+export interface StorageUsage {
+  artifactsBytes?: number;
+  workdirsBytes?: number;
+  runCount?: number;
+  artifactBytes?: number;
+  tempWorkdirBytes?: number;
+  historyRuns?: number;
+  artifactObjects?: number;
+  tempWorkdirDirs?: number;
+  totalBytes?: number;
+}
+
+/** The effective retention policy the settings centre edits. */
+export interface StorageRetention {
+  keepLastN: number | null;
+  keepDays: number | null;
+  permanent: boolean;
+  /** Master opt-in for the automatic sweep (Issue #52 safety fix). Default `false`. */
+  autoPruneEnabled?: boolean;
+  workdirSuccessTtlHours: number;
+  workdirFailTtlHours: number;
+}
+
+export function getStorageUsage(): Promise<StorageUsage> {
+  return sendJson<StorageUsage>('/storage/usage', 'GET');
+}
+
+export function getStorageRetention(): Promise<StorageRetention> {
+  return sendJson<StorageRetention>('/storage/retention', 'GET');
+}
+
+export function putStorageRetention(
+  patch: Partial<StorageRetention>,
+): Promise<StorageRetention> {
+  return sendJson<StorageRetention>('/storage/retention', 'PUT', patch);
+}
+
+export interface CleanupStorageResponse {
+  /** The frozen contract's field. */
+  freedBytes?: number;
+  /** The self-host route's field; the UI reads whichever is present. */
+  bytesFreed?: number;
+  runsDeleted?: number;
+  objectsDeleted?: number;
+}
+
+export function cleanupStorage(mode: 'temp_dirs' | 'expired_runs'): Promise<CleanupStorageResponse> {
+  return sendJson<CleanupStorageResponse>('/storage/cleanup', 'POST', { mode });
 }
 
 export function startRun(request: StartRunRequest): Promise<StartRunResponse> {

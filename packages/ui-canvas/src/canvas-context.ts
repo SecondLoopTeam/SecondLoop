@@ -157,6 +157,12 @@ export interface CanvasRuntimeValue extends CanvasActions {
   previewErrors: Readonly<Record<string, string>>;
   selectedNodeId: string | null;
   highlight: FlowHighlight;
+  /**
+   * The canvas is replaying a frozen historical snapshot, not the live draft (Issue #52 §3).
+   * Cards use this to disable every inline control that would write the draft — the shell
+   * already no-ops the underlying mutations, but the controls must also read as read-only.
+   */
+  readOnly?: boolean;
   /** Diagnostics of the last applied mutation batch, shown under the canvas. */
   diagnostics: readonly TypeDiagnostic[];
 }

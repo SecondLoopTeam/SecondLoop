@@ -35,6 +35,7 @@ import {
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
+import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
@@ -150,6 +151,12 @@ export interface NodeDetailDrawerProps {
    * explicitly references one (`{{param:key}}`), the drawer shows a gentle risk hint. Optional
    * so older callers keep working.
    */
+  /**
+   * The drawer is describing a frozen historical snapshot, not the live draft (Issue #52
+   * P1-4). Every write path is already no-op'd by the shell; the flag additionally shows a
+   * read-only banner so the operator understands why the edit controls do nothing.
+   */
+  readOnly?: boolean;
   secretParamKeys?: readonly string[];
 }
 
@@ -163,6 +170,15 @@ export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
       data-node-kind={node.nodeType}
       className="z-30 flex h-full w-[400px] shrink-0 flex-col border-l border-border bg-surface"
     >
+      {props.readOnly === true ? (
+        <div
+          data-readonly-banner="true"
+          className="flex items-center gap-1.5 border-b border-warning/30 bg-warning-soft/60 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink"
+        >
+          <Icon name="history" size={14} className="shrink-0" />
+          历史回看：当前为只读状态，无法修改草稿
+        </div>
+      ) : null}
       {node.nodeType === 'step' ? (
         <StepDrawer {...props} node={node} />
       ) : isEntryNode(props.graph, node) ? (
@@ -1532,6 +1548,7 @@ function StepHistory(props: {
   const [fetched, setFetched] = useState<CanvasStreamEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
 
   const producedIds = useMemo(() => producedArtifactIdsOf(graph, node.id), [graph, node.id]);
   const relevantIds = useMemo(() => new Set([node.id, ...producedIds]), [node.id, producedIds]);
@@ -1568,7 +1585,76 @@ function StepHistory(props: {
     return buildTraceTimeline([...bySeq.values()]);
   }, [fetched, props.liveEvents, relevantIds]);
 
-  return <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />;
+  return (
+    <div className="flex flex-col gap-3" data-step-process="true">
+      <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />
+      <ProcessLogs
+        nodeId={node.id}
+        logs={nodeLogs(runNode)}
+        toolResultSummary={nodeToolResultSummary(runNode)}
+        screenshotUrl={nodeScreenshotUrl(runNode)}
+      />
+    </div>
+  );
+}
+
+/**
+ * The container's scrubbed output log plus, when the backend returns one, a browser step's
+ * key screenshot. Rendered under the human timeline in the 「执行记录」 tab so a failure can
+ * be diagnosed from the raw log the operator was previously only able to see in the shell's
+ * stdout. Everything has an explicit empty/loading state — never a blank panel.
+ */
+function ProcessLogs(props: {
+  nodeId: string;
+  logs: string | undefined;
+  toolResultSummary: string | undefined;
+  screenshotUrl: string | undefined;
+}) {
+  return (
+    <div className="flex flex-col gap-2 border-t border-border/60 pt-3" data-process-logs="true">
+      {props.toolResultSummary === undefined ? null : (
+        <details className="rounded-lg border border-border bg-surface-sunken/60" open={false}>
+          <summary className="cursor-pointer list-none px-2.5 py-1.5 font-label-md text-label-md text-text-secondary hover:text-text-primary">
+            工具结果摘要
+          </summary>
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words border-t border-border/50 px-2.5 py-2 font-mono-sm text-mono-sm text-text-muted">
+            {props.toolResultSummary}
+          </pre>
+        </details>
+      )}
+      {props.screenshotUrl === undefined ? null : (
+        <figure className="overflow-hidden rounded-lg border border-border bg-surface-sunken">
+          <figcaption className="px-2.5 py-1.5 font-label-sm text-label-sm text-text-secondary">
+            关键过程截图
+          </figcaption>
+          <img
+            src={props.screenshotUrl}
+            alt="步骤关键过程截图"
+            loading="lazy"
+            className="max-h-64 w-full object-contain"
+          />
+        </figure>
+      )}
+      <details className="group rounded-lg border border-border bg-surface-sunken/60" open={false}>
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2.5 py-1.5 font-label-md text-label-md text-text-secondary">
+          <span className="inline-flex items-center gap-1.5">
+            <Icon name="description" size={14} />
+            <span>容器日志（已脱敏截断）</span>
+          </span>
+          <Icon name="expand_more" size={14} className="transition-transform group-open:rotate-180" />
+        </summary>
+        {props.logs === undefined ? (
+          <p className="px-2.5 pb-2 font-body-sm text-body-sm text-text-muted">
+            这个节点还没有可用的容器日志。
+          </p>
+        ) : (
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-t border-border/50 px-2.5 py-2 font-mono-sm text-mono-sm text-text-primary">
+            {props.logs}
+          </pre>
+        )}
+      </details>
+    </div>
+  );
 }
 
 function TimelineView(props: {
@@ -1619,6 +1705,16 @@ function TimelineView(props: {
               <p className="mt-0.5 break-words font-label-sm text-label-sm text-text-muted">
                 {entry.detail}
               </p>
+            )}
+            {entry.toolResultSummary === undefined ? null : (
+              <details className="mt-1 rounded border border-border/60 bg-surface-sunken/60">
+                <summary className="cursor-pointer list-none px-2 py-1 font-label-sm text-label-sm text-text-secondary hover:text-text-primary">
+                  工具结果摘要
+                </summary>
+                <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words border-t border-border/50 px-2 py-1 font-mono-sm text-mono-sm text-text-muted">
+                  {entry.toolResultSummary}
+                </pre>
+              </details>
             )}
           </div>
         </li>

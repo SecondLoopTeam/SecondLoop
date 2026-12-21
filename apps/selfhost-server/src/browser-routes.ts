@@ -1337,6 +1337,17 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     // suspension.
     // Uniform release for every browser checkpoint kind: the gateway resolves whatever
     // interruption the session was parked on as `aborted` and tears the container down.
+    // Issue #52 P1-6a: persist a `failure` frame while the session still lives, before the
+    // release below kills it. Best-effort; never blocks the abort.
+    await deps.browserGateway
+      ?.captureStepShots({
+        workspaceId: identity.workspaceId,
+        runId,
+        nodeId,
+        attempt,
+        status: 'aborted',
+      })
+      .catch(() => undefined);
     await deps.browserGateway
       ?.releaseJobSession(identity.workspaceId, runId, nodeId, attempt, 'login_aborted_by_operator')
       .catch(() => undefined);
@@ -1521,6 +1532,17 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
               .getActiveJobId(location.runId, location.nodeId)
               .catch(() => null);
             if (jobId !== null) await deps.sandbox.abortJob(jobId).catch(() => undefined);
+            // Issue #52 P1-6a: capture a `failure` frame while the browser session still
+            // exists, before the release below destroys it. Best-effort.
+            await deps.browserGateway
+              ?.captureStepShots({
+                workspaceId: identity.workspaceId,
+                runId: location.runId,
+                nodeId: location.nodeId,
+                attempt: location.attempt,
+                status: 'aborted',
+              })
+              .catch(() => undefined);
             await deps.browserGateway
               ?.releaseJobSession(
                 identity.workspaceId,

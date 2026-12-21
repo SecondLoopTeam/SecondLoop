@@ -3,6 +3,7 @@ import type { RunHistoryEntry, WorkflowSummary } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatRunTime } from './run-time-format.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
+import { isRunFavorite, isRunLocked } from '../run-extras.js';
 
 /**
  * The two dropdowns the top bar opens.
@@ -192,6 +193,10 @@ export interface RunHistoryMenuProps {
   onLoadMore(): void;
   hasMore: boolean;
   onClose(): void;
+  /** Toggle the 「收藏锁定」 star; the shell owns the optimistic update + API call. */
+  onToggleFavorite?(runId: string, favorite: boolean): void;
+  /** Delete one run after the operator confirms; locked runs are refused. */
+  onDeleteRun?(runId: string): void;
 }
 
 const STATUS_DOT: Record<string, string> = {
@@ -213,46 +218,88 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 export function RunHistoryMenu(props: RunHistoryMenuProps) {
+  const [deleteTarget, setDeleteTarget] = useState<RunHistoryEntry | null>(null);
+
   return (
-    <MenuShell width="w-[340px]" align="right">
+    <>
+    <MenuShell width="w-[360px]" align="right">
       <div className="max-h-[360px] min-h-0 overflow-y-auto overscroll-contain p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
         ) : null}
         {props.runs.map((run) => {
           const active = run.runId === props.activeRunId;
+          const favorite = isRunFavorite(run);
+          const locked = isRunLocked(run);
           return (
-            <button
+            <div
               key={run.runId}
-              type="button"
-              onClick={() => props.onSelect(run.runId)}
-              className={`flex w-full flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left ${
+              className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 ${
                 active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
               }`}
+              data-run-locked={locked ? 'true' : 'false'}
             >
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[run.status] ?? 'bg-text-muted'}`} />
-                  <span className="truncate font-label-md text-label-md text-text-primary">
-                    第 {run.runNumber} 次 · {formatRunTime(run.createdAt)}
+              <button
+                type="button"
+                onClick={() => props.onSelect(run.runId)}
+                className="flex min-w-0 flex-1 flex-col gap-0.5 text-left"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[run.status] ?? 'bg-text-muted'}`} />
+                    <span className="truncate font-label-md text-label-md text-text-primary">
+                      {locked ? '🔒 ' : ''}
+                      第 {run.runNumber} 次 · {formatRunTime(run.createdAt)}
+                    </span>
+                  </div>
+                  <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
+                    {STATUS_LABEL[run.status] ?? run.status}
                   </span>
                 </div>
-                <span className="shrink-0 font-mono-sm text-mono-sm text-text-muted">
-                  {STATUS_LABEL[run.status] ?? run.status}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-1.5 pl-3">
-                <span className="truncate font-body-sm text-body-sm text-text-muted">
-                  {run.entrySummary === '' ? '（无入口摘要）' : run.entrySummary}
-                </span>
-                {run.pendingApprovals > 0 &&
-                (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
-                  <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
-                    {run.pendingApprovals} 处待拍板
+                <div className="flex items-center justify-between gap-1.5 pl-3">
+                  <span className="truncate font-body-sm text-body-sm text-text-muted">
+                    {run.entrySummary === '' ? '（无入口摘要）' : run.entrySummary}
                   </span>
-                ) : null}
-              </div>
-            </button>
+                  {run.pendingApprovals > 0 &&
+                  (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
+                    <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
+                      {run.pendingApprovals} 处待拍板
+                    </span>
+                  ) : null}
+                </div>
+              </button>
+              {props.onToggleFavorite === undefined && props.onDeleteRun === undefined ? null : (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {props.onToggleFavorite === undefined ? null : (
+                    <button
+                      type="button"
+                      aria-label={favorite ? '取消收藏锁定' : '收藏锁定'}
+                      title={favorite ? '不受自动清理影响' : '收藏锁定，免于自动清理'}
+                      onClick={() => props.onToggleFavorite?.(run.runId, !favorite)}
+                      className={
+                        favorite
+                          ? 'inline-flex items-center rounded bg-warning-soft px-1.5 py-0.5 font-label-sm text-label-sm text-warning-ink'
+                          : 'inline-flex items-center rounded border border-border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary hover:text-text-primary'
+                      }
+                    >
+                      {favorite ? '⭐ 已收藏锁定' : '☆ 收藏锁定'}
+                    </button>
+                  )}
+                  {props.onDeleteRun === undefined ? null : (
+                    <button
+                      type="button"
+                      aria-label={`删除第 ${run.runNumber} 次运行`}
+                      title={locked ? '已收藏锁定的运行不可删除' : '删除本次运行'}
+                      disabled={locked}
+                      onClick={() => setDeleteTarget(run)}
+                      className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      <Icon name="delete" size={14} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           );
         })}
       </div>
@@ -268,5 +315,20 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
         </div>
       ) : null}
     </MenuShell>
+    {deleteTarget === null ? null : (
+      <ConfirmDialog
+        title="删除本次运行"
+        message={`确定要删除「第 ${deleteTarget.runNumber} 次」运行吗？删除后将同步清除该次运行的产物与本地沙盒目录，无法恢复。`}
+        confirmLabel="删除"
+        tone="danger"
+        onConfirm={() => {
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          if (target !== null) props.onDeleteRun?.(target.runId);
+        }}
+        onCancel={() => setDeleteTarget(null)}
+      />
+    )}
+    </>
   );
 }

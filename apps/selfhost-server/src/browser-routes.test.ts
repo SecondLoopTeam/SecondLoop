@@ -114,6 +114,8 @@ interface RouteHarness {
   inserted: () => number;
   published: CanvasStreamEvent[];
   browserReleased: string[];
+  /** Best-effort terminal captures requested before a session is released (Issue #52 P1-6a). */
+  stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }>;
   abortedJobs: string[];
   clearedActiveJobs: Array<{ runId: string; nodeId: string }>;
   resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
@@ -155,6 +157,7 @@ function harness(options: {
   const released: string[] = [];
   const published: CanvasStreamEvent[] = [];
   const browserReleased: string[] = [];
+  const stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }> = [];
   const abortedJobs: string[] = [];
   const clearedActiveJobs: Array<{ runId: string; nodeId: string }> = [];
   const resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
@@ -229,6 +232,20 @@ function harness(options: {
       },
     },
     browserGateway: {
+      captureStepShots: async (params: {
+        workspaceId: string;
+        runId: string;
+        nodeId: string;
+        attempt: number;
+        status: string;
+      }) => {
+        stepShots.push({
+          runId: params.runId,
+          nodeId: params.nodeId,
+          attempt: params.attempt,
+          status: params.status,
+        });
+      },
       releaseJobSession: async (
         _workspaceId: string,
         _runId: string,
@@ -423,6 +440,7 @@ function harness(options: {
     inserted: () => insertCalls,
     published,
     browserReleased,
+    stepShots,
     abortedJobs,
     clearedActiveJobs,
     resumedClocks,
@@ -786,6 +804,10 @@ describe('POST /checkpoints/:runId/:nodeId/abort', () => {
     const response = await abortCheckpoint(createBrowserRoutes(state.deps));
     expect(response.status).toBe(200);
     expect(state.browserReleased).toEqual(['login_aborted_by_operator']);
+    // Issue #52 P1-6a: a failure frame is captured before the session is released.
+    expect(state.stepShots).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, status: 'aborted' },
+    ]);
     expect(state.abortedJobs).toEqual(['job-1']);
     // The login-abort path clears the active-job marker too (Issue #25 P1 #6).
     expect(state.clearedActiveJobs).toEqual([{ runId: 'run-1', nodeId: 'step-1' }]);

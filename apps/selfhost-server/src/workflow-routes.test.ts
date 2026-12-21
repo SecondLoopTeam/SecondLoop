@@ -109,7 +109,18 @@ function harness(
         return { ok: true, revision: 1, canUndo: false, canRedo: false };
       },
     },
-    db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
+    db: {
+      // `DELETE /workflows/:graphId` lists the workflow's runs before cascading. Return an
+      // empty, awaitable list here (there are none in these unit fixtures); also expose
+      // `.limit()` because other reads in the route chain end with it.
+      select: () => ({
+        from: () => ({
+          where: () => Object.assign(Promise.resolve([] as unknown[]), {
+            limit: async () => [] as unknown[],
+          }),
+        }),
+      }),
+    },
     durableRunner: { runner: { sendHumanSignal: async () => {} } },
     sandbox: { abortJob: async () => {}, killJob: async () => {} },
     repository: { getActiveJobId: async () => null },

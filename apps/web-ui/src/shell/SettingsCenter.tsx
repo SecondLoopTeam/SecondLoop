@@ -5,10 +5,11 @@ import type { ThemePreference } from '../theme.js';
 import { BrowserProfilesTab } from './BrowserProfilesTab.js';
 import { EnvVariablesTab } from './EnvVariablesTab.js';
 import { SettingsDialog, type SettingsDraft } from './SettingsDialog.js';
+import { StorageSettings } from './StorageSettings.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
-export type SettingsSection = 'env' | 'accounts' | 'models';
+export type SettingsSection = 'env' | 'accounts' | 'models' | 'storage';
 
 export interface SettingsCenterProps {
   section: SettingsSection;
@@ -61,11 +62,31 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: 'env', label: '环境变量' },
   { id: 'accounts', label: '网站账号' },
   { id: 'models', label: '模型与外观' },
+  { id: 'storage', label: '存储与清理' },
 ];
+
+/** The `hard_drive` glyph the storage section needs; the shared icon set has no storage mark. */
+function HardDriveIcon({ size = 18, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width={size}
+      height={size}
+      viewBox="0 -960 960 960"
+      fill="currentColor"
+      className={className}
+      style={{ flexShrink: 0, display: 'inline-block', verticalAlign: 'middle' }}
+    >
+      <path d="M200-160q-33 0-56.5-23.5T120-240v-480q0-33 23.5-56.5T200-800h560q33 0 56.5 23.5T840-720v480q0 33-23.5 56.5T760-160H200Zm0-80h560v-480H200v480Zm80-80h400v-80H280v80Zm0-160h400v-80H280v80Zm0-160h400v-80H280v80Z" />
+    </svg>
+  );
+}
 
 function sectionIcon(id: SettingsSection) {
   if (id === 'env') return <Icon name="data_object" size={18} />;
   if (id === 'accounts') return <GlobeIcon size={18} />;
+  if (id === 'storage') return <HardDriveIcon size={18} />;
   return <Icon name="tune" size={18} />;
 }
 
@@ -192,6 +213,7 @@ export function SettingsCenter(props: SettingsCenterProps) {
                   />
                 )
               ) : null}
+              {props.section === 'storage' ? <StorageSettings /> : null}
             </div>
           </main>
         </div>

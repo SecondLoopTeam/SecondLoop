@@ -180,6 +180,9 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const [switchingType, setSwitchingType] = useState(false);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceArtifact = (runtime as ArtifactRuntime).onReplaceArtifact;
+  // A frozen history snapshot is inspect-only: every inline control that would write the
+  // draft is disabled here so a click cannot reach the (also no-op'd) mutation path.
+  const readOnly = runtime.readOnly === true;
 
   const state = node?.state ?? 'queued';
   const status = node === undefined ? 'idle' : statusOf(state);
@@ -339,6 +342,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
   const applyType = useCallback(
     (patch: Partial<DataTypeSpec>) => {
+      if (readOnly) return;
       const next: DataTypeSpec = {
         media: data.media,
         cardinality: data.cardinality,
@@ -349,7 +353,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       runtime.onEditArtifactType(id, next);
       setSwitchingType(false);
     },
-    [data, id, runtime],
+    [data, id, runtime, readOnly],
   );
 
   const role = data.entry
@@ -543,7 +547,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               className="hidden"
               onChange={(event) => {
                 const file = event.target.files?.[0];
-                if (file !== undefined) replaceArtifact?.(id, file);
+                if (file !== undefined && !readOnly) replaceArtifact?.(id, file);
                 event.target.value = '';
               }}
             />
@@ -567,7 +571,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 <FloatingDivider />
               </>
             ) : null}
-            {data.media === 'image' ? (
+            {data.media === 'image' && !readOnly ? (
               <>
                 <FloatingAction
                   icon="upload_file"
@@ -584,7 +588,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               onClick={() => openArtifactDownload(view.downloadUrl)}
             />
             <FloatingDivider />
-            {showCompareOriginal || showRestoreOriginal ? (
+            {showCompareOriginal || (showRestoreOriginal && !readOnly) ? (
               <>
                 {showCompareOriginal ? (
                   <FloatingAction
@@ -593,7 +597,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                     onClick={() => runtime.onOpenCompareOriginal?.(id)}
                   />
                 ) : null}
-                {showRestoreOriginal ? (
+                {showRestoreOriginal && !readOnly ? (
                   <FloatingAction
                     icon="refresh"
                     label="恢复 AI 原稿"
@@ -603,12 +607,14 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 <FloatingDivider />
               </>
             ) : null}
-            <FloatingAction
-              icon="swap_horiz"
-              label="切换类型"
-              triggerId={id}
-              onClick={() => setSwitchingType((open) => !open)}
-            />
+            {readOnly ? null : (
+              <FloatingAction
+                icon="swap_horiz"
+                label="切换类型"
+                triggerId={id}
+                onClick={() => setSwitchingType((open) => !open)}
+              />
+            )}
           </div>
         </div>
       )}
@@ -638,13 +644,22 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             {data.typeState === 'valid' ? null : (
               <button
                 type="button"
-                className={`nodrag nopan inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${
+                disabled={readOnly}
+                className={`nodrag nopan inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm disabled:cursor-not-allowed disabled:opacity-60 ${
                   data.typeState === 'incompatible'
                     ? 'border-danger/30 bg-danger-soft text-danger-ink'
                     : 'border-warning/40 bg-warning-soft text-warning-ink'
                 }`}
-                title={data.typeState === 'incompatible' ? '类型不匹配，查看修复方式' : '字段需核对，查看差异'}
-                onClick={() => runtime.onOpenEdgeWarning?.(id)}
+                title={
+                  readOnly
+                    ? '历史回看为只读，无法修改类型'
+                    : data.typeState === 'incompatible'
+                      ? '类型不匹配，查看修复方式'
+                      : '字段需核对，查看差异'
+                }
+                onClick={() => {
+                  if (!readOnly) runtime.onOpenEdgeWarning?.(id);
+                }}
               >
                 <CardIcon name="warning" size={13} />
                 {data.typeState === 'incompatible' ? '不匹配' : '告警'}
@@ -695,7 +710,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
         <div className="mt-2">
           {data.entry ? (
-            <SourceInputField id={id} data={data} runtime={runtime} lod={lod} />
+            <SourceInputField id={id} data={data} runtime={runtime} lod={lod} readOnly={readOnly} />
           ) : (
             <ArtifactBody
               view={view}
@@ -725,14 +740,16 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               <CardIcon name="call_split" size={14} />
               并排比稿 ({imageCandidateCount} 方案)
             </button>
-            <button
-              type="button"
-              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-[6px] border border-border-step bg-card-artifact px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-              onClick={() => replaceInput.current?.click()}
-            >
-              <CardIcon name="upload_file" size={13} />
-              替换本地图
-            </button>
+            {readOnly ? null : (
+              <button
+                type="button"
+                className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-[6px] border border-border-step bg-card-artifact px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+                onClick={() => replaceInput.current?.click()}
+              >
+                <CardIcon name="upload_file" size={13} />
+                替换本地图
+              </button>
+            )}
           </div>
         ) : null}
 
@@ -895,14 +912,17 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               type="button"
               data-type-switcher-trigger={id}
               aria-expanded={switchingType}
-              className="nodrag nopan font-mono-sm text-mono-sm text-text-secondary hover:text-accent"
-              title="切换产物类型"
-              onClick={() => setSwitchingType((open) => !open)}
+              disabled={readOnly}
+              className="nodrag nopan font-mono-sm text-mono-sm text-text-secondary hover:text-accent disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:text-text-secondary"
+              title={readOnly ? '历史回看为只读' : '切换产物类型'}
+              onClick={() => {
+                if (!readOnly) setSwitchingType((open) => !open);
+              }}
             >
               {FORMAT_LABEL[data.media]}
               {data.cardinality === 'list' ? ' · 多份' : ''}
             </button>
-            {switchingType ? (
+            {switchingType && !readOnly ? (
               <TypeSwitcher media={data.media} cardinality={data.cardinality} onApply={applyType} />
             ) : null}
           </div>
@@ -1393,8 +1413,10 @@ function SourceInputField(props: {
   runtime: CanvasActions;
   /** Zoom tier: the upload row is chrome, and chrome is not drawn at overview zoom. */
   lod: LodTier;
+  /** A frozen history snapshot cannot accept input changes; upload/drag are disabled. */
+  readOnly?: boolean;
 }) {
-  const { id, data, runtime, lod } = props;
+  const { id, data, runtime, lod, readOnly = false } = props;
   const stored = typeof data.sourceInput?.value === 'string' ? data.sourceInput.value : '';
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -1415,6 +1437,7 @@ function SourceInputField(props: {
         dragging ? 'border-accent bg-accent-soft' : 'border-border-step bg-surface-sunken/50'
       }`}
       onDragOver={(event) => {
+        if (readOnly) return;
         event.preventDefault();
         setDragging(true);
       }}
@@ -1422,6 +1445,7 @@ function SourceInputField(props: {
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
+        if (readOnly) return;
         // Upload every dropped file in one batch: an entry can hold several attachments.
         const dropped = Array.from(event.dataTransfer.files);
         if (dropped.length > 0) void runtime.onUploadSourceAsset?.(id, dropped);
@@ -1487,14 +1511,17 @@ function SourceInputField(props: {
           className="hidden"
           onChange={(event) => {
             const picked = Array.from(event.target.files ?? []);
-            if (picked.length > 0) void runtime.onUploadSourceAsset?.(id, picked);
+            if (picked.length > 0 && !readOnly) void runtime.onUploadSourceAsset?.(id, picked);
             event.target.value = '';
           }}
         />
         <button
           type="button"
-          onClick={() => fileInput.current?.click()}
-          className="nodrag nopan flex h-5 shrink-0 items-center gap-1 rounded-[4px] border border-border-step bg-card-artifact px-1.5 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
+          onClick={() => {
+            if (!readOnly) fileInput.current?.click();
+          }}
+          disabled={readOnly}
+          className="nodrag nopan flex h-5 shrink-0 items-center gap-1 rounded-[4px] border border-border-step bg-card-artifact px-1.5 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-card-artifact"
         >
           <CardIcon name="upload_file" size={12} />
           <span>上传</span>

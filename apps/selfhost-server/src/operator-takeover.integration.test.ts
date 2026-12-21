@@ -26,6 +26,7 @@ interface State {
   statuses: Array<{ sessionId: string; status: string }>;
   abortedJobs: string[];
   releasedSessions: Array<{ runId: string; nodeId: string; attempt: number; reason: string }>;
+  stepShots: Array<{ runId: string; nodeId: string; attempt: number; status: string }>;
   queued: Array<{ location: { runId: string; nodeId: string; attempt: number }; command: Record<string, unknown> }>;
   resolvedInterruptions: Array<{ sessionId: string; selector?: string; outcome: string; hint?: string }>;
   idleStops: string[];
@@ -39,6 +40,7 @@ function build() {
     statuses: [],
     abortedJobs: [],
     releasedSessions: [],
+    stepShots: [],
     queued: [],
     resolvedInterruptions: [],
     idleStops: [],
@@ -150,6 +152,20 @@ function build() {
           }
         : null,
     browserGateway: {
+      captureStepShots: async (params: {
+        workspaceId: string;
+        runId: string;
+        nodeId: string;
+        attempt: number;
+        status: string;
+      }) => {
+        state.stepShots.push({
+          runId: params.runId,
+          nodeId: params.nodeId,
+          attempt: params.attempt,
+          status: params.status,
+        });
+      },
       requestOperatorTakeover: () => 'pausing',
       resolveInterruption: (
         sessionId: string,
@@ -365,6 +381,10 @@ describe('stalled → operator_takeover decision routes (P0-2)', () => {
     expect(response.status).toBe(200);
     expect(hub.stalledFor(LOCATION)).toBeUndefined();
     expect(state.abortedJobs).toEqual(['job-1']);
+    // Issue #52 P1-6a: capture a failure frame before the takeover session is released.
+    expect(state.stepShots).toEqual([
+      { runId: 'run-1', nodeId: 'step-1', attempt: 1, status: 'aborted' },
+    ]);
     expect(state.releasedSessions.some((entry) => entry.reason === 'operator_takeover_stopped')).toBe(true);
   });
 });

@@ -48,6 +48,8 @@ export interface ReviewModalProps {
   aiOriginalLoading?: boolean;
   /** 该节点是否存在不可变 AI 原稿（`aiOriginalArtifactId !== undefined`）。 */
   hasAiOriginal?: boolean;
+  /** Local IndexedDB draft key for unsaved review edits (Issue #52 §2). */
+  draftKey?: string;
 }
 
 /** Media whose body is fetched as text and reviewed by reading / editing. */
@@ -365,6 +367,7 @@ export function ReviewModal(props: ReviewModalProps) {
         {...(props.aiOriginalLoading === undefined
           ? {}
           : { aiOriginalLoading: props.aiOriginalLoading })}
+        {...(props.draftKey === undefined ? {} : { draftKey: props.draftKey })}
       />
     );
   }

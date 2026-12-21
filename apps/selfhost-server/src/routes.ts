@@ -100,8 +100,10 @@ import {
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
 import { registerWorkflowRoutes } from './workflow-routes.js';
+import { registerStorageRoutes } from './storage-routes.js';
 import { humanizeAgentError, registerAgentChat } from './agent-chat.js';
 import { buildZip } from './zip.js';
+import { deleteRunCascade } from './run-cleanup.js';
 import type { ZipEntry } from './zip.js';
 
 // `stateFromEvents` now lives in `run-status.ts` so the history list can share it; the
@@ -135,6 +137,20 @@ export const DEFAULT_AGENT_EVENT_LIMITS: AgentEventRateLimits = {
 
 /** Coalesce identical `assistant_delta` phases arriving within this window into one row. */
 const AGENT_DELTA_COALESCE_MS = 800;
+
+/**
+ * Hard cap on the truncated tool result summary carried on a `tool_start`/`tool_end` row
+ * (Issue #52). The container may report a tool's output; only a short, single-line excerpt is
+ * persisted so a chatty tool cannot bloat `canvas_events` or the node drawer that renders it.
+ */
+const AGENT_TOOL_RESULT_SUMMARY_MAX = 500;
+
+/**
+ * Hard cap on the container log echoed into `sandbox_results.logs` (Issue #52). The container
+ * sends the scrub-and-bounded log on the callback; this is the second cap at the persistence
+ * boundary so a callback that somehow carried a huge log cannot bloat the row or the view.
+ */
+const CONTAINER_LOG_MAX_CHARS = 32_000;
 
 /** The coarse phases the container may report; anything else is rejected. */
 const AGENT_EVENT_PHASES = new Set(['analyzing', 'generating', 'tool_call', 'waiting_human']);
@@ -256,6 +272,16 @@ function parseAgentEvent(raw: unknown): ParsedAgentEvent | null {
     if (toolName === undefined) return null;
     const path = sanitizeAgentEventPath(record['path']);
     const payload: Record<string, unknown> = { toolName, ...(path === undefined ? {} : { path }) };
+    // Issue #52: persist a truncated, redacted tool result summary alongside the existing
+    // fields so a node drawer / Trace can show what a tool returned without the run. The wire
+    // event may carry it as `resultSummary` (preferred), `summary` or `detail`; a value that
+    // is missing stays absent rather than becoming an empty string. The original fields above
+    // (toolName/path/ok/error) are unchanged — this only adds one bounded field.
+    const toolResultSummary = sanitizeAgentEventText(
+      record['resultSummary'] ?? record['summary'] ?? record['detail'],
+      AGENT_TOOL_RESULT_SUMMARY_MAX,
+    );
+    if (toolResultSummary !== undefined) payload['toolResultSummary'] = toolResultSummary;
     if (kind === 'tool_end') {
       const ok = record['ok'] !== false;
       payload['ok'] = ok;
@@ -333,6 +359,20 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const identity = await deps.auth.verifyRequest(context.req.raw);
     if (identity === null) return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
     return { identity, response: null };
+  };
+
+  /**
+   * True when `runId` is a run of the configured workspace. Every `/runs/:runId/...` route
+   * that reads or acts on a run uses this so a guessed id from another tenant answers 404 —
+   * the same "not found" as an id that does not exist, leaking no existence signal.
+   */
+  const runInWorkspace = async (runId: string): Promise<boolean> => {
+    const rows = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    return rows.length > 0;
   };
 
   api.get('/workbench', async (c) => {
@@ -791,6 +831,122 @@ export function createApiRoutes(deps: Dependencies): Hono {
     return c.json(view);
   });
 
+  /**
+   * A historical run's frozen graph, for replaying/auditing it (Issue #52).
+   *
+   * Read-only: it returns exactly what `runs.graph_snapshot` froze at trigger time and never
+   * writes to the draft, so opening an old run cannot mutate the workflow the operator is on.
+   */
+  api.get('/runs/:runId/graph', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const found = await deps.db
+      .select({
+        graphId: runs.graphId,
+        graphVersion: runs.graphVersion,
+        graph: runs.graphSnapshot,
+      })
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+    return c.json({
+      runId,
+      graphId: row.graphId,
+      graphVersion: row.graphVersion,
+      graph: row.graph,
+    });
+  });
+
+  /**
+   * Delete one run and everything hanging off it (Issue #52).
+   *
+   * The client owns the second-confirm dialog; the backend only refuses a *locked* run — the
+   * operator must unlock it first, which is why that is a distinct 409 rather than a 404. The
+   * actual cascade is shared with the workflow delete and the retention sweep (`run-cleanup`).
+   */
+  api.delete('/runs/:runId', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const found = await deps.db
+      .select({ lockedAt: runs.lockedAt, status: runs.status })
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const row = found[0];
+    if (row === undefined) return c.json({ error: 'not found' }, 404);
+    if (row.lockedAt != null) {
+      return c.json(
+        { error: 'run_locked', message: '该运行已锁定，请先解锁后再删除' },
+        409,
+      );
+    }
+    // A run that has not reached a terminal state still owns a live workdir and possibly a
+    // running container; deleting it here would strand a late sandbox callback. Refuse it and
+    // let the operator abort/stop it first (the same distinction the retention sweep makes).
+    if (!TERMINAL_RUN_STATUSES.has(row.status)) {
+      return c.json(
+        { error: 'run_active', message: '该运行仍在进行中，请先中止/等待结束后再删除' },
+        409,
+      );
+    }
+
+    const result = await deleteRunCascade(
+      { db: deps.db, storage: deps.storage, workdirRoot: deps.config.workdirRoot },
+      runId,
+    );
+    return c.json({ runId, ...result });
+  });
+
+  /**
+   * Bookmark / lock one run (Issue #52).
+   *
+   * `{ favorite: boolean }` toggles the retention exemption; `{ locked: boolean }` sets or
+   * clears `locked_at`, which both exempts the run from pruning and makes `DELETE /runs/:runId`
+   * answer 409 `run_locked` until it is cleared. A single-statement `UPDATE` (no read-modify-
+   * write); the caller gets the persisted state back so its star/lock toggle cannot drift.
+   */
+  api.put('/runs/:runId/favorite', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      favorite?: unknown;
+      locked?: unknown;
+    };
+    const patch: { favorite?: boolean; lockedAt?: Date | null } = {};
+    if (typeof body.favorite === 'boolean') patch.favorite = body.favorite;
+    if (typeof body.locked === 'boolean') patch.lockedAt = body.locked ? new Date() : null;
+    if (patch.favorite === undefined && patch.lockedAt === undefined) {
+      return c.json({ error: 'favorite or locked required' }, 400);
+    }
+
+    const found = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    if (found[0] === undefined) return c.json({ error: 'not found' }, 404);
+
+    const updated = await deps.db
+      .update(runs)
+      .set(patch)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .returning({ favorite: runs.favorite, lockedAt: runs.lockedAt });
+    const row = updated[0];
+    return c.json({
+      runId,
+      favorite: row?.favorite ?? false,
+      lockedAt: row?.lockedAt === null || row?.lockedAt === undefined ? null : row.lockedAt.toISOString(),
+    });
+  });
+
   api.post('/runs/:runId/approvals', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
@@ -802,8 +958,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A decision for a run that does not exist must not reach the durable layer: the
     // approvals table has no foreign key back to `runs`, so an unguarded signal inserts an
-    // orphan row and answers 200 for a run nobody can see.
-    if ((await buildRunView(deps, runId)) === null) {
+    // orphan row and answers 200 for a run nobody can see. `runInWorkspace` is the lightweight
+    // existence+ownership check (a full run view would also list storage for nothing).
+    if (!(await runInWorkspace(runId))) {
       return c.json({ error: 'not found' }, 404);
     }
 
@@ -847,6 +1004,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const nodeId = c.req.param('nodeId');
     const body = (await c.req.json()) as { instruction: string; mode?: 'soft' | 'hard' };
 
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const jobId = await deps.repository.getActiveJobId(runId, nodeId);
     if (jobId === null) return c.json({ error: 'node has no running job' }, 409);
 
@@ -869,7 +1027,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -968,9 +1130,19 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
+
+    // Defence in depth: the query is workspace-scoped above, but a supplied id from another
+    // workspace must read as "not found" even against a DB layer that does not filter.
+    if (row.workspaceId !== deps.config.workspaceId) {
+      return c.json({ error: 'not found' }, 404);
+    }
 
     const body = (await c.req.json().catch(() => ({}))) as Partial<RelayStepRequest>;
     if (
@@ -980,12 +1152,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
       body.type === undefined
     ) {
       return c.json({ error: 'storageUri, type, summary and sizeBytes are required' }, 400);
-    }
-
-    // A run belongs to exactly one workspace. Checking it before anything else stops a
-    // caller who guesses another workspace's run id from reading or replacing its artifact.
-    if (row.workspaceId !== deps.config.workspaceId) {
-      return c.json({ error: 'not found' }, 404);
     }
 
     // The relay only accepts a file the operator uploaded through our own upload channel:
@@ -1192,7 +1358,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
 
     const runId = c.req.param('runId');
-    const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const runRow = found[0];
     if (runRow === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -1300,7 +1470,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     // A missing run is a 404, not a 409: "there is no such run" and "this node is not
     // running" are different answers, and only the second one is worth retrying.
-    const runRows = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const runRows = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
     const runRow = runRows[0];
     if (runRow === undefined) return c.json({ error: 'not found' }, 404);
 
@@ -1380,6 +1554,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const events = await deps.eventBus.replayAfterSeq(runId, Number.isFinite(afterSeq) ? afterSeq : 0);
     return c.json(events);
   });
@@ -1404,6 +1579,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const afterSeq = Number(c.req.query('afterSeq') ?? '0');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const backlog = await deps.eventBus.replayAfterSeq(
       runId,
       Number.isFinite(afterSeq) ? afterSeq : 0,
@@ -1458,6 +1634,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
     const events: CanvasStreamEvent[] = (await deps.eventBus.replayAfterSeq(runId, 0))
       .filter((event) => event.nodeId === nodeId)
       // Read-side defence in depth (Issue #33 WP5): the write path already scrubs at the
@@ -1654,7 +1831,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
-    if ((await buildRunView(deps, runId)) === null) return c.json({ error: 'not found' }, 404);
+    if (!(await runInWorkspace(runId))) return c.json({ error: 'not found' }, 404);
 
     const body = (await c.req.json().catch(() => ({}))) as {
       decision?: unknown;
@@ -1720,6 +1897,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // the parsed list here would drop every artifact on the floor.
     const parsed = parseContainerOutput(body.logs ?? '');
     const reported = Array.isArray(body.artifacts) ? body.artifacts : parsed.artifacts;
+    // Issue #52 A-3: capture the terminal page as a key screenshot while the browser session
+    // still lives (it is released just below). Best-effort; never blocks the result write.
+    await deps.browserGateway
+      ?.captureStepShots({
+        workspaceId: deps.config.workspaceId,
+        runId: body.runId,
+        nodeId: body.nodeId,
+        attempt: body.attempt,
+        status: body.status,
+      })
+      .catch(() => undefined);
     await deps.durableRunner.runner.sendSandboxResult({
       runId: body.runId,
       nodeId: body.nodeId,
@@ -1742,6 +1930,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
           }),
       ...(body.error === undefined ? {} : { error: body.error }),
       ...(body.processSummary === undefined ? {} : { processSummary: body.processSummary }),
+      // Issue #52 A-3: persist the container's (already scrubbed) log, capped here so a
+      // historical run's node drawer/Trace can show what the step printed. The runner scrubs
+      // it once more against the run's known secrets before it lands on `sandbox_results.logs`.
+      ...(body.logs === undefined
+        ? {}
+        : { logs: body.logs.slice(0, CONTAINER_LOG_MAX_CHARS) }),
     });
 
     // The step is over, so its browser container has no more work: release it here rather
@@ -1764,6 +1958,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   // history, approvals, artifacts and uploads) and keeping them out of this file stops it
   // from becoming the place every route lands.
   registerWorkflowRoutes(api, deps);
+  registerStorageRoutes(api, deps);
   registerSettingsRoutes(api, deps);
   registerSecretRoutes(api, deps);
   registerEnvironmentRoutes(api, deps);
@@ -1776,8 +1971,32 @@ export function createApiRoutes(deps: Dependencies): Hono {
   return api;
 }
 
+/** Human labels for a browser step's key screenshots (Issue #52 A-3). */
+const KEY_SHOT_LABEL: Record<'login_wall' | 'final' | 'failure', string> = {
+  login_wall: '登录墙/验证码',
+  final: '步骤完成页面',
+  failure: '步骤失败页面',
+};
+/** Priority for the single compatibility `screenshotUrl`: failure is the most diagnostic. */
+const KEY_SHOT_PRIORITY = ['failure', 'login_wall', 'final'] as const;
+/** Statuses a run can be deleted from; anything else is still active. */
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'aborted']);
+/**
+ * Matches `<kind>-<seq>.<ext>`, the filename the gateway writes under `.../shots/`.
+ *
+ * The extension is not pinned to `.png`: the real browser provider captures JPEG, and the
+ * gateway is being changed to name the file with its true extension. Accepting the common
+ * image extensions keeps a run view from silently losing every key screenshot when that
+ * happens; the served `Content-Type` comes from the object's stored metadata, not this name.
+ */
+const KEY_SHOT_FILENAME = /^(login_wall|final|failure)-\d+\.(?:png|jpe?g|webp)$/i;
+
 async function buildRunView(deps: Dependencies, runId: string): Promise<RunView | null> {
-  const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+  const found = await deps.db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+    .limit(1);
   const row = found[0];
   if (row === undefined) return null;
 
@@ -1799,6 +2018,18 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   // the event log alone can show a finished node as still `running`. The artifact table is
   // the durable record, so it is consulted as the tie-breaker.
   const artifactRows = await deps.db.select().from(artifactsTable).where(eq(artifactsTable.runId, runId));
+
+  // Issue #52 A-3: a browser step persists key screenshots under
+  // `ws/<ws>/runs/<runId>/<nodeId>/<attempt>/shots/<kind>-<seq>.png`. Listing once for the
+  // whole run lets each node pick its own attempt's frames without a per-node round trip.
+  // A storage adapter without `listObjects` (a minimal test fake) simply yields none.
+  const runShotsPrefix = `ws/${row.workspaceId}/runs/${runId}/`;
+  let runShotObjects: Array<{ key: string; size: number }> = [];
+  try {
+    runShotObjects = await deps.storage.listObjects(runShotsPrefix);
+  } catch {
+    runShotObjects = [];
+  }
 
   const events = await deps.eventBus.replayAfterSeq(runId, 0);
   const lastSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
@@ -1936,6 +2167,29 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         // which no browser can resolve.
         .then((url) => new URL(url).pathname + new URL(url).search)
         .catch(() => undefined);
+
+    // Issue #52 A-3: collect this node's attempt's key screenshots (login wall / final /
+    // failure) as browser-loadable URLs. Only the shown attempt counts; a retried step keeps
+    // its older attempt's frames under that attempt's directory and they are not mixed in.
+    const shotBase =
+      attemptForNode > 0 ? `${runShotsPrefix}${node.id}/${String(attemptForNode)}/shots/` : undefined;
+    const screenshots: Array<{ kind: 'login_wall' | 'final' | 'failure'; label: string; url: string }> = [];
+    if (shotBase !== undefined) {
+      for (const object of runShotObjects) {
+        if (!object.key.startsWith(shotBase)) continue;
+        const match = KEY_SHOT_FILENAME.exec(object.key.slice(shotBase.length));
+        if (match === null) continue;
+        const kind = match[1] as 'login_wall' | 'final' | 'failure';
+        const url = await browserUrlFor(`sl://local/${object.key}`);
+        if (url === undefined) continue;
+        screenshots.push({ kind, label: KEY_SHOT_LABEL[kind], url });
+      }
+    }
+    const screenshotUrl = screenshots.length === 0
+      ? undefined
+      : KEY_SHOT_PRIORITY.map((kind) => screenshots.find((shot) => shot.kind === kind)).find(
+          (shot) => shot !== undefined,
+        )?.url;
 
     const artifactUrl =
       primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
@@ -2090,6 +2344,19 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         ? node.sourceInput
         : undefined;
 
+    // Issue #52: the node drawer / Trace shows what the step printed and what its tools
+    // returned. The log comes from this node's result row for the attempt being shown,
+    // falling back to its newest attempt; it is already scrubbed and capped at the
+    // persistence boundary, so this only selects it. The tool summary is reconstructed from
+    // the event log (the durable record), so a refresh keeps showing it.
+    const nodeResultRows = resultRows
+      .filter((entry) => entry.nodeId === node.id)
+      .sort((a, b) => b.attempt - a.attempt);
+    const logResult =
+      nodeResultRows.find((entry) => entry.attempt === attemptForNode) ?? nodeResultRows[0];
+    const nodeLogs = logResult?.logs ?? undefined;
+    const nodeToolResultSummary = toolResultSummaryFromEvents(events, node.id);
+
     return {
       nodeId: node.id,
       nodeType: node.nodeType,
@@ -2109,6 +2376,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
       ...(producerStepId === undefined ? {} : { producerStepId }),
       ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
+      ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
+      ...(nodeToolResultSummary === undefined
+        ? {}
+        : { toolResultSummary: nodeToolResultSummary }),
+      ...(screenshots.length === 0 ? {} : { screenshots }),
+      ...(screenshotUrl === undefined ? {} : { screenshotUrl }),
       ...(aiOriginalArtifactId === undefined ? {} : { aiOriginalArtifactId }),
       ...(aiOriginalArtifactUrl === undefined ? {} : { aiOriginalArtifactUrl }),
       ...(awaiting && !answered
@@ -2173,6 +2446,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     updatedAt: row.updatedAt.toISOString(),
     nodes,
     lastSeq,
+    // Issue #52: the bookmark/lock state so the ⭐/🔒 toggles survive a reload.
+    favorite: row.favorite ?? false,
+    lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),
   };
 }
 
@@ -2198,6 +2474,31 @@ export function failureReasonFromEvents(
   if (typeof message === 'string' && message !== '') return message;
   const reason = payload?.['reason'];
   return typeof reason === 'string' && reason !== '' ? reason : undefined;
+}
+
+/**
+ * The truncated tool result summary for one node, reconstructed from its event log (Issue #52).
+ *
+ * A node's tools each end with a `tool_end` (or start with `tool_start`) event; the latest one
+ * that carries a summary — `toolResultSummary` written at ingest, or the browser gateway's
+ * `detail` — is what the node drawer / Trace shows. `undefined` when none of the node's tool
+ * events carried a summary, so the field stays absent rather than an empty string. Capped again
+ * here so a hand-built event can never blow up the response.
+ */
+export function toolResultSummaryFromEvents(
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): string | undefined {
+  const nodeEvents = events.filter(
+    (event) =>
+      event.nodeId === nodeId && (event.kind === 'tool_end' || event.kind === 'tool_start'),
+  );
+  for (let index = nodeEvents.length - 1; index >= 0; index -= 1) {
+    const payload = nodeEvents[index]!.payload;
+    const summary = payload['toolResultSummary'] ?? payload['detail'];
+    if (typeof summary === 'string' && summary !== '') return summary.slice(0, 500);
+  }
+  return undefined;
 }
 
 /**
@@ -2508,6 +2809,16 @@ async function finalizeAbortedNodeOnce(
   // Write the row after the container is gone: abort posts no callback, so without it an
   // aborted node would leave no result record at all. The unique (run,node,attempt) index
   // makes a repeated/racing abort idempotent.
+  // Issue #52 A-3: grab the page at abort while the browser session still lives; best-effort.
+  await deps.browserGateway
+    ?.captureStepShots({
+      workspaceId: deps.config.workspaceId,
+      runId,
+      nodeId,
+      attempt,
+      status: 'aborted',
+    })
+    .catch(() => undefined);
   try {
     await deps.durableRunner?.runner?.sendSandboxResult?.({
       runId,

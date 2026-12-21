@@ -1,8 +1,10 @@
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import type {
   CreateUploadTargetParams,
   CreateUploadTargetResult,
+  DeleteObjectsParams,
+  StorageObjectRef,
   StoragePort,
 } from '@secondloop/core';
 import { deriveSecret, equalText, hmacSha256Hex } from './signing.js';
@@ -18,6 +20,29 @@ import { deriveSecret, equalText, hmacSha256Hex } from './signing.js';
 
 /** Sidecar holding an object's content type; stored next to the bytes, not in them. */
 const META_SUFFIX = '.meta';
+
+/**
+ * Namespace every new object under a workspace (Issue #52).
+ *
+ * New writes use `ws/<workspaceId>/...` so an object can always be attributed to — and swept
+ * for — exactly one workspace. Reads stay backward compatible: the local adapter falls back
+ * to the legacy `artifacts/...`, `runs/...`, `uploads/...` layout when the prefixed key is
+ * absent (see {@link createLocalStorage}).
+ */
+export const WORKSPACE_KEY_PREFIX = 'ws';
+
+export function workspaceObjectKey(workspaceId: string, key: string): string {
+  if (
+    workspaceId === '' ||
+    workspaceId.includes('/') ||
+    workspaceId.includes('..') ||
+    workspaceId.includes('\0')
+  ) {
+    throw new Error(`invalid workspaceId: ${JSON.stringify(workspaceId)}`);
+  }
+  const normalized = key.replace(/^\/+/, '');
+  return `${WORKSPACE_KEY_PREFIX}/${workspaceId}/${normalized}`;
+}
 
 export interface LocalStorageOptions {
   /** Host directory that backs the bucket. Everything is written beneath it. */
@@ -132,6 +157,141 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     return storageUriFor(key);
   }
 
+  const WORKSPACE_READ_PREFIX = `${WORKSPACE_KEY_PREFIX}/`;
+
+  /**
+   * Legacy prefixes that were global before Issue #52 and are not workspace-scoped, so a
+   * workspace-scoped read may safely fall back to them. `uploads/` is deliberately excluded:
+   * it is workspace-scoped by path (`uploads/<workspaceId>/...`) and is validated separately.
+   */
+  const LEGACY_GLOBAL_PREFIXES = ['artifacts/', 'runs/'] as const;
+  const LEGACY_UPLOADS_PREFIX = 'uploads/';
+
+  /**
+   * The workspace id and legacy key behind a `ws/<workspaceId>/<legacy>` path, or null when
+   * `key` is not in the workspace namespace. Used only for the read fallback below.
+   */
+  function legacyKeyFor(key: string): { workspaceId: string; legacy: string } | null {
+    if (!key.startsWith(WORKSPACE_READ_PREFIX)) return null;
+    const rest = key.slice(WORKSPACE_READ_PREFIX.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return null;
+    const workspaceId = rest.slice(0, slash);
+    const legacy = rest.slice(slash + 1);
+    if (legacy === '') return null;
+    return { workspaceId, legacy };
+  }
+
+  /**
+   * Whether `legacy` may be served as a fallback for `workspaceId`. This is the cross-tenant
+   * boundary: a fallback must never read an object belonging to another workspace.
+   *
+   * - A `ws/...` legacy is *not* a legacy key: stripping `ws/<other>/` must never expose a
+   *   nested tenant's workspace object, so it is rejected outright.
+   * - `artifacts/...` and `runs/...` are global pre-#52 prefixes and are allowed.
+   * - `uploads/<ws>/...` is workspace-scoped by path, so `<ws>` must equal the requesting
+   *   workspace; anything else is a cross-tenant read and is rejected.
+   */
+  function isAllowedLegacyFallback(workspaceId: string, legacy: string): boolean {
+    if (legacy.startsWith(WORKSPACE_READ_PREFIX)) return false;
+    if (LEGACY_GLOBAL_PREFIXES.some((prefix) => legacy.startsWith(prefix))) return true;
+    if (legacy.startsWith(LEGACY_UPLOADS_PREFIX)) {
+      const rest = legacy.slice(LEGACY_UPLOADS_PREFIX.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) return false;
+      return rest.slice(0, slash) === workspaceId;
+    }
+    return false;
+  }
+
+  async function isFile(path: string): Promise<boolean> {
+    const info = await stat(path).catch(() => null);
+    return info !== null && info.isFile();
+  }
+
+  /**
+   * Resolve a key for reading: the requested (new) key when present, otherwise its legacy
+   * `artifacts/...` / `runs/...` / `uploads/...` fallback. A key outside the workspace
+   * namespace has no fallback and is returned unchanged.
+   */
+  async function resolveReadableKey(key: string): Promise<string> {
+    if (await isFile(resolveObjectPath(key))) return key;
+    const fallback = legacyKeyFor(key);
+    if (
+      fallback !== null &&
+      isAllowedLegacyFallback(fallback.workspaceId, fallback.legacy) &&
+      (await isFile(resolveObjectPath(fallback.legacy)))
+    ) {
+      return fallback.legacy;
+    }
+    return key;
+  }
+
+  /** Every non-.meta file beneath `dir`, as keys relative to the storage root. */
+  async function collectFiles(dir: string): Promise<string[]> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const out: string[] = [];
+    for (const entry of entries) {
+      const abs = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...(await collectFiles(abs)));
+      } else if (entry.isFile() && !entry.name.endsWith(META_SUFFIX)) {
+        out.push(relative(root, abs).split(sep).join('/'));
+      }
+    }
+    return out;
+  }
+
+  async function listObjects(prefix: string): Promise<StorageObjectRef[]> {
+    // A leading slash is not a valid storage prefix; silently stripping it used to turn an
+    // invalid prefix into a root scan. Reject it instead.
+    if (prefix.startsWith('/')) {
+      throw new Error(`invalid list prefix: must not start with '/': ${JSON.stringify(prefix)}`);
+    }
+    const clean = prefix;
+    let baseDir: string;
+    if (clean === '') {
+      baseDir = root;
+    } else if (clean.endsWith('/')) {
+      baseDir = resolveObjectPath(clean.slice(0, -1));
+    } else {
+      baseDir = dirname(resolveObjectPath(clean));
+    }
+    const out: StorageObjectRef[] = [];
+    for (const key of await collectFiles(baseDir)) {
+      if (!key.startsWith(clean)) continue;
+      const info = await stat(resolveObjectPath(key)).catch(() => null);
+      if (info === null || !info.isFile()) continue;
+      out.push({ key, size: info.size });
+    }
+    return out;
+  }
+
+  async function deleteObjects(params: DeleteObjectsParams): Promise<number> {
+    if (params.prefix !== undefined) {
+      // An empty or slash-only prefix normalises to the storage root; treating it as a prefix
+      // would delete every workspace's objects. Reject it rather than delete everything.
+      if (params.prefix.replace(/\/+/g, '') === '') {
+        throw new Error(
+          `invalid delete prefix: refusing to delete the storage root: ${JSON.stringify(params.prefix)}`,
+        );
+      }
+    }
+    const targets = new Set<string>(params.keys ?? []);
+    if (params.prefix !== undefined) {
+      for (const object of await listObjects(params.prefix)) targets.add(object.key);
+    }
+    let deleted = 0;
+    for (const key of targets) {
+      const path = resolveObjectPath(key);
+      const info = await stat(path).catch(() => null);
+      await rm(path, { force: true });
+      await rm(`${path}${META_SUFFIX}`, { force: true });
+      if (info !== null && info.isFile()) deleted += 1;
+    }
+    return deleted;
+  }
+
   const storage: LocalStorage = {
     resolveObjectPath,
 
@@ -144,7 +304,8 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     },
 
     async readObject(key: string): Promise<Uint8Array> {
-      return new Uint8Array(await readFile(resolveObjectPath(key)));
+      const resolved = await resolveReadableKey(key);
+      return new Uint8Array(await readFile(resolveObjectPath(resolved)));
     },
 
     async createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult> {
@@ -174,7 +335,8 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     },
 
     async getDownloadUrl(key, expiresInSec): Promise<string> {
-      const path = resolveObjectPath(key);
+      const resolved = await resolveReadableKey(key);
+      const path = resolveObjectPath(resolved);
       const info = await stat(path).catch(() => null);
       if (info === null || !info.isFile()) {
         throw new Error(`object not found: ${key}`);
@@ -193,6 +355,10 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
       await rm(path, { force: true });
       await rm(`${path}${META_SUFFIX}`, { force: true });
     },
+
+    listObjects,
+
+    deleteObjects,
 
     async handleHttpRequest(request: Request): Promise<Response> {
       const url = new URL(request.url);
@@ -253,7 +419,7 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
 
     let path: string;
     try {
-      path = resolveObjectPath(key);
+      path = resolveObjectPath(await resolveReadableKey(key));
     } catch {
       return new Response('bad request', { status: 400 });
     }

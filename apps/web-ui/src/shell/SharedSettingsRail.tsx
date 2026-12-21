@@ -58,6 +58,12 @@ export interface SharedSettingsRailProps {
   highlightKey?: string;
   /** Bumped on each jump so re-clicking the same target re-triggers the pulse. */
   highlightNonce?: number;
+  /**
+   * The shell is replaying a frozen history snapshot (Issue #52 P1-2). Every write callback is
+   * replaced by a no-op and the edit/upload/secret controls are disabled, so the rail can be
+   * inspected but cannot mutate the current draft.
+   */
+  readOnly?: boolean;
 }
 
 /* ------------------------------------------------------------------ *
@@ -247,6 +253,19 @@ function secretOf(snapshot: BlackboardSnapshot, key: string): boolean {
 
 export function SharedSettingsRail(props: SharedSettingsRailProps) {
   const { expanded, onToggle } = props;
+  const readOnly = props.readOnly === true;
+  // No-op every write path when replaying a frozen history snapshot (Issue #52 P1-2): even a
+  // control that somehow escapes the disabled state below cannot touch the current draft.
+  const onChange: SharedSettingsRailProps['onChange'] = readOnly
+    ? () => undefined
+    : props.onChange;
+  const onUploadAssets: SharedSettingsRailProps['onUploadAssets'] = readOnly
+    ? () => undefined
+    : props.onUploadAssets;
+  const onSaveSecret: SharedSettingsRailProps['onSaveSecret'] = readOnly
+    ? async () => undefined
+    : props.onSaveSecret;
+  const onRenameSecret = readOnly ? undefined : props.onRenameSecret;
   const snapshot = normalizeBlackboard(props.blackboard);
   const params = snapshot.params;
   const assets = snapshot.assets;
@@ -326,10 +345,10 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
       if (valueToSave === '') {
         if (existingSecret && targetKey !== originalKey) {
           // Rename only: migrate the vault pointer instead of dropping the filled secret.
-          if (props.onRenameSecret !== undefined) {
-            void props.onRenameSecret(originalKey, targetKey);
+          if (onRenameSecret !== undefined) {
+            void onRenameSecret(originalKey, targetKey);
           } else {
-            props.onChange(
+            onChange(
               withRenamedSecret(snapshot, {
                 oldKey: originalKey,
                 newKey: targetKey,
@@ -338,10 +357,10 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
             );
           }
         } else {
-          props.onChange(withSecretPlaceholder(snapshot, targetKey, randomVaultId(), originalKey));
+          onChange(withSecretPlaceholder(snapshot, targetKey, randomVaultId(), originalKey));
         }
       } else {
-        void props.onSaveSecret(targetKey, valueToSave, originalKey);
+        void onSaveSecret(targetKey, valueToSave, originalKey);
       }
     } else {
       // Toggling a secret back to a normal value is only possible with a typed replacement;
@@ -351,7 +370,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
         return;
       }
       const value = parseValue(editValue);
-      props.onChange(withParam(snapshot, { key: targetKey, value, previousKey: originalKey }));
+      onChange(withParam(snapshot, { key: targetKey, value, previousKey: originalKey }));
     }
     cancelEdit();
   };
@@ -361,12 +380,12 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
     if (key === '') return;
     if (newSecret) {
       if (newValue.trim() === '') {
-        props.onChange(withSecretPlaceholder(snapshot, key, randomVaultId()));
+        onChange(withSecretPlaceholder(snapshot, key, randomVaultId()));
       } else {
-        void props.onSaveSecret(key, newValue);
+        void onSaveSecret(key, newValue);
       }
     } else {
-      props.onChange(withParam(snapshot, { key, value: parseValue(newValue) }));
+      onChange(withParam(snapshot, { key, value: parseValue(newValue) }));
     }
     setNewKey('');
     setNewValue('');
@@ -440,7 +459,21 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
         </p>
       </div>
 
-      <div className="flex-1 space-y-space-lg overflow-y-auto p-space-md">
+      {readOnly ? (
+        <div
+          data-readonly-banner="true"
+          className="flex items-center gap-1.5 border-b border-warning/30 bg-warning-soft/60 px-space-md py-1.5 font-body-sm text-body-sm text-warning-ink"
+        >
+          <Icon name="history" size={14} className="shrink-0" />
+          历史回看：共享设定为只读，无法修改
+        </div>
+      ) : null}
+
+      <fieldset
+        disabled={readOnly}
+        aria-label="共享设定内容"
+        className="m-0 min-w-0 flex-1 space-y-space-lg overflow-y-auto border-0 p-space-md"
+      >
         <section>
           <div className="mb-space-sm flex items-center justify-between">
             <span className="font-label-sm text-label-sm text-text-secondary">共享参数</span>
@@ -571,7 +604,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                           <button
                             type="button"
                             aria-label={`删除 ${key}`}
-                            onClick={() => props.onChange(withoutParam(snapshot, key))}
+                            onClick={() => onChange(withoutParam(snapshot, key))}
                             className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger"
                           >
                             <Icon name="delete" size={13} />
@@ -685,7 +718,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                           pickFiles(false, (files) => {
                             const file = files[0];
                             if (file !== undefined) {
-                              props.onUploadAssets([file], {
+                              onUploadAssets([file], {
                                 replaceSlotId: asset.slotId,
                                 name: asset.name,
                                 purpose: asset.purpose,
@@ -701,7 +734,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                     <button
                       type="button"
                       aria-label={`删除素材 ${asset.name}`}
-                      onClick={() => props.onChange(withoutAsset(snapshot, asset.slotId))}
+                      onClick={() => onChange(withoutAsset(snapshot, asset.slotId))}
                       className="flex h-5 w-5 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger"
                     >
                       <Icon name="delete" size={13} />
@@ -734,7 +767,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                       pickFiles(false, (files) => {
                         const file = files[0];
                         if (file !== undefined) {
-                          props.onUploadAssets([file], {
+                          onUploadAssets([file], {
                             slotId: asset.slotId,
                             name: asset.name,
                             purpose: asset.purpose,
@@ -785,7 +818,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                   onClick={() => {
                     const name = slotName.trim();
                     if (name === '') return;
-                    props.onChange(
+                    onChange(
                       withPendingAsset(snapshot, {
                         slotId: randomSlotId(),
                         name,
@@ -807,7 +840,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
           <div className="mt-space-sm flex gap-1">
             <button
               type="button"
-              onClick={() => pickFiles(true, (files) => props.onUploadAssets(files))}
+              onClick={() => pickFiles(true, (files) => onUploadAssets(files))}
               className="flex h-7 flex-1 items-center justify-center gap-1 rounded-lg border border-dashed border-border font-label-md text-label-md text-text-secondary transition-colors hover:border-accent hover:bg-surface-sunken hover:text-accent"
             >
               <Icon name="upload_file" size={13} />+ 上传（可多选）
@@ -821,7 +854,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
             </button>
           </div>
         </section>
-      </div>
+      </fieldset>
     </aside>
   );
 }

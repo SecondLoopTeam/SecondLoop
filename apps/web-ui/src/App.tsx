@@ -106,10 +106,12 @@ import {
   createUploadTarget,
   createWorkflow,
   deleteWorkflow,
+  deleteRun,
   getArtifactPreview,
   getSettings,
   getSkillEvolutionState,
   getWorkbench,
+  getRunGraph,
   listActiveBuildJobs,
   listDeliverables,
   listBrowserAccounts,
@@ -134,6 +136,7 @@ import {
   saveSharedSecret,
   saveSettings,
   saveWorkbench,
+  setRunFavorite,
   startRun,
   steerNode,
   stopBuildJob,
@@ -190,6 +193,7 @@ import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
 import { RunHistoryMenu, WorkflowMenu } from './shell/ShellMenus.js';
+import { ConfirmDialog } from './shell/ConfirmDialog.js';
 import { buildCommands } from './shell/command-registry.js';
 import { CommandPalette } from './shell/CommandPalette.js';
 import { RunDataPanel } from './shell/RunDataPanel.js';
@@ -198,6 +202,7 @@ import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { useRunView } from './useRunView.js';
+import { isRunLockedConflict, topologyDiffersFromDraft } from './run-extras.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import {
   PROPOSAL_CONFLICT_MESSAGE,
@@ -494,7 +499,7 @@ export function App() {
   workbenchRef.current = workbench;
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => readRunIdFromUrl());
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   /** The selected connection, kept in sync from the canvas so ⌫ can break it (F3). */
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -603,6 +608,13 @@ export function App() {
    * dropping it keeps structural edits serialised (F1).
    */
   const directApplyingRef = useRef(false);
+  /**
+   * Whether the canvas is currently replaying a frozen history snapshot (Issue #52 P1-4).
+   * Read synchronously by every draft-write handler so *any* path that survives the visual
+   * disables — a shortcut, the command palette, a drawer button — cannot write the draft.
+   * Updated every render right where `viewingSnapshot` is derived.
+   */
+  const viewingSnapshotRef = useRef(false);
   /** A neutral top-centre notice (e.g. a refused connection); clears itself after a beat. */
   const [toast, setToast] = useState<string | null>(null);
   /** Whether the bottom run-data panel is expanded. */
@@ -733,9 +745,16 @@ export function App() {
     // runs list too stops the follow-newest effect from re-adopting the previous graph's
     // newest run before the scoped poll returns — the "第 1 次 · 00:23 · 失败" that lingered on
     // a freshly created blank workflow.
-    setSelectedRunId(
-      runIdAfterGraphSwitch(activeGraphIdRef.current, graphId, selectedRunIdRef.current),
-    );
+    //
+    // The one exception is a link's `?run=`: it names a run explicitly, so the initial graph
+    // resolution must not clear it (a link may even omit `?graph=`). Only a later, real
+    // workflow switch drops the selection.
+    const keepInitialRun = bootstrappingGraphRef.current && readRunIdFromUrl() !== null;
+    if (!keepInitialRun) {
+      setSelectedRunId(
+        runIdAfterGraphSwitch(activeGraphIdRef.current, graphId, selectedRunIdRef.current),
+      );
+    }
     if (switching) setRuns([]);
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
@@ -757,6 +776,26 @@ export function App() {
   const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [runHistory, setRunHistory] = useState<RunHistoryEntry[]>([]);
   const [runCursor, setRunCursor] = useState<string | null>(null);
+  /**
+   * A run whose deletion was refused because it is locked (Issue #52). Set from the DELETE
+   * 409 `run_locked` branch; the shell renders an unlock confirmation for it.
+   */
+  const [deleteBlockedRunId, setDeleteBlockedRunId] = useState<string | null>(null);
+
+  /*
+   * The frozen graph of the selected run, for historical-snapshot replay (Issue #52 §3).
+   *
+   * `snapshotGraph` is fetched per selected run; it is only *rendered* when its topology
+   * differs from the current draft, so a normal live run still overlays its state on the
+   * editable canvas. `snapshotDismissed` lets 「切回编辑草稿」drop back to the draft without
+   * clearing the run selection.
+   */
+  const [snapshotGraph, setSnapshotGraph] = useState<GraphIR | null>(null);
+  const [snapshotVersion, setSnapshotVersion] = useState<number | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [snapshotDismissed, setSnapshotDismissed] = useState(false);
+  /** True only until the first workflow resolution, so a URL `?run=` survives it. */
+  const bootstrappingGraphRef = useRef(true);
 
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
@@ -901,6 +940,15 @@ export function App() {
 
   /** The layout-only flush: debounced, and never an undo step. */
   const positionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /*
+   * The newest debounced snapshots, kept so a page teardown can flush them immediately
+   * (Issue #52 §2). React state cannot be read synchronously from a `beforeunload` handler
+   * reliably, and the pending timer would otherwise be cleared on unmount with the edit
+   * unwritten.
+   */
+  const pendingBlackboardRef = useRef<BlackboardSnapshot | null>(null);
+  const pendingPositionsRef = useRef<CanvasPositions | null>(null);
 
   /*
    * Where a dropped-in card should land, held until its add+connect batch is applied.
@@ -1078,6 +1126,9 @@ export function App() {
         // A deleted id is not a request for "whatever is newest": keep it so the shell can
         // say the workflow is gone and offer the default/new actions explicitly.
         if (!resolution.requestedMissing) chooseGraphId(resolution.graphId);
+        // The one-time resolution is done; later workflow switches behave normally and clear
+        // the run selection.
+        bootstrappingGraphRef.current = false;
       })
       .catch((cause: unknown) => {
         if (active) setShellError(messageOf(cause));
@@ -1159,6 +1210,58 @@ export function App() {
 
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;
+
+  /*
+   * Keep `?run=` in step with the selection so a reload restores the same run, alongside the
+   * `?graph=` the workflow chooser already writes. `replaceState` (not push) so selecting a
+   * run is not a back-button stop of its own.
+   */
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (selectedRunId === null) url.searchParams.delete('run');
+    else url.searchParams.set('run', selectedRunId);
+    window.history.replaceState(null, '', url);
+  }, [selectedRunId]);
+
+  /*
+   * Read the selected run's frozen graph so the canvas can replay a historical shape (Issue
+   * #52 §3). A missing endpoint or a failed read simply leaves no snapshot to show; the live
+   * run still overlays the current draft.
+   */
+  useEffect(() => {
+    if (selectedRunId === null) {
+      setSnapshotGraph(null);
+      setSnapshotVersion(null);
+      setSnapshotDismissed(false);
+      return;
+    }
+    let active = true;
+    setSnapshotLoading(true);
+    setSnapshotDismissed(false);
+    getRunGraph(selectedRunId)
+      .then((result) => {
+        if (!active) return;
+        setSnapshotGraph(result.graph);
+        setSnapshotVersion(result.graphVersion);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSnapshotGraph(null);
+        setSnapshotVersion(null);
+      })
+      .finally(() => {
+        if (active) setSnapshotLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRunId]);
+
+  const snapshotDiffers = topologyDiffersFromDraft(snapshotGraph, graph);
+  const viewingSnapshot = snapshotDiffers && snapshotGraph !== null && !snapshotDismissed;
+  const displayGraph = viewingSnapshot && snapshotGraph !== null ? snapshotGraph : graph;
+  // Every draft-write handler consults this ref; keep it in lockstep with the derived flag.
+  viewingSnapshotRef.current = viewingSnapshot;
 
   /*
    * Skill evolution state for the draft on screen (Issue #42).
@@ -1282,6 +1385,32 @@ export function App() {
   const runId = run?.runId ?? null;
   /** Per-node run state, shared by the drawer's status pills and the step overview. */
   const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
+
+  /*
+   * Reconcile the selected run's persisted bookmark/lock from its `RunView` (Issue #52).
+   *
+   * The history list carries favorite/lockedAt too, but a deep link (`?run=`) can load the run
+   * before its list row is present, and a toggle elsewhere may have moved the state. Writing
+   * the RunView's authoritative values into the matching row keeps the ⭐/🔒 badge correct on
+   * load without waiting for the next poll. Only touched when the values actually differ.
+   */
+  useEffect(() => {
+    if (run === null) return;
+    const favorite = run.favorite ?? false;
+    const lockedAt = run.lockedAt ?? null;
+    setRunHistory((list) => {
+      let changed = false;
+      const next = list.map((entry) => {
+        if (entry.runId !== run.runId) return entry;
+        if ((entry.favorite ?? false) === favorite && (entry.lockedAt ?? null) === lockedAt) {
+          return entry;
+        }
+        changed = true;
+        return { ...entry, favorite, lockedAt } as RunHistoryEntry;
+      });
+      return changed ? next : list;
+    });
+  }, [run]);
 
   /**
    * The run state and fork counts the size estimate reads, keyed by node id.
@@ -1484,6 +1613,9 @@ export function App() {
    */
   const propose = useCallback(
     async (mutations: GraphMutation[], label: string, reply?: AgentReply) => {
+      // A frozen history snapshot is inspect-only (Issue #52 P1-4): the proposal would be a
+      // draft preview that can be applied, so refuse it before any request leaves.
+      if (viewingSnapshotRef.current) return;
       dispatch({ type: 'previewStarted' });
       try {
         const result = await mutateWorkbench({
@@ -1617,6 +1749,9 @@ export function App() {
 
   const applyPreview = useCallback(async () => {
     if (preview.preview === null) return;
+    // A frozen history snapshot is inspect-only (Issue #52 P1-4); a preview left open when
+    // the operator switched to a past run must not be applicable to the current draft.
+    if (viewingSnapshotRef.current) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await mutateWorkbench({
@@ -1649,6 +1784,9 @@ export function App() {
       mutations: GraphMutation[],
       baseRevision: number,
     ): Promise<{ ok: boolean; message?: string }> => {
+      if (viewingSnapshotRef.current) {
+        return { ok: false, message: '历史回看为只读，无法修改草稿' };
+      }
       dispatch({ type: 'applyStarted' });
       try {
         const result = await mutateWorkbench({
@@ -1690,6 +1828,8 @@ export function App() {
    */
   const applyMutationsDirect = useCallback(
     async (mutations: GraphMutation[], label: string): Promise<void> => {
+      // A frozen history snapshot is inspect-only (Issue #52 P1-4).
+      if (viewingSnapshotRef.current) return;
       // Serialise structural gestures: overlapping writes carry the same `preview.revision`
       // and the second would race the first into a self-inflicted 409. A dropped gesture is
       // preferable to a stuck `applying` state.
@@ -1767,6 +1907,7 @@ export function App() {
 
   const handleAcceptEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       try {
         const result = await acceptSkillEvolutionProposal(proposalId, {
           baseRevision: previewRevisionRef.current,
@@ -1787,6 +1928,7 @@ export function App() {
 
   const handleRejectEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const result = await rejectSkillEvolutionProposal(proposalId);
       applyEvolutionNode(result.proposal.nodeId, result.node);
       await reloadEvolution(result.proposal.graphId);
@@ -1796,6 +1938,7 @@ export function App() {
 
   const handleRestoreEvolution = useCallback(
     async (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const graphId = evolutionGraphIdRef.current;
       if (graphId === null) return;
       try {
@@ -1835,6 +1978,8 @@ export function App() {
   const sharedPersistRunningRef = useRef(false);
 
   const flushSharedPersist = useCallback(async (): Promise<void> => {
+    // A frozen history snapshot must never write the draft (Issue #52 P1-2).
+    if (viewingSnapshotRef.current) return;
     if (sharedPersistRunningRef.current) return;
     sharedPersistRunningRef.current = true;
     try {
@@ -1887,6 +2032,7 @@ export function App() {
    */
   const persistSharedSettings = useCallback(
     (next: BlackboardSnapshot, label: string): void => {
+      if (viewingSnapshotRef.current) return;
       sharedPersistPendingRef.current = { next, label };
       void flushSharedPersist();
     },
@@ -1894,6 +2040,7 @@ export function App() {
   );
 
   const handleUndo = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await undoWorkbench({
@@ -2308,16 +2455,58 @@ export function App() {
 
   const handlePositionsChange = useCallback(
     (positions: CanvasPositions) => {
+      if (viewingSnapshotRef.current) return;
       workbench.setPositions(positions);
+      pendingPositionsRef.current = positions;
       if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
       positionsTimer.current = setTimeout(() => {
+        pendingPositionsRef.current = null;
         void flushPositions(positions);
       }, POSITIONS_DEBOUNCE_MS);
     },
     [flushPositions, workbench],
   );
 
+  /*
+   * Flush the debounced draft writes when the page is hidden or torn down (Issue #52 §2).
+   *
+   * The debounce exists to coalesce keystrokes/drag frames, but a refresh, tab close or app
+   * switch inside that window would otherwise drop the edit entirely. Firing the existing
+   * flush immediately narrows the window to the time it takes the request to leave; the
+   * IndexedDB draft in the review modals covers the remaining gap for unsaved rewrites.
+   */
+  useEffect(() => {
+    const flushPending = (): void => {
+      if (blackboardTimer.current !== null) {
+        clearTimeout(blackboardTimer.current);
+        blackboardTimer.current = null;
+      }
+      if (pendingBlackboardRef.current !== null) {
+        persistSharedSettings(pendingBlackboardRef.current, '编辑共享设定');
+        pendingBlackboardRef.current = null;
+      }
+      if (positionsTimer.current !== null) {
+        clearTimeout(positionsTimer.current);
+        positionsTimer.current = null;
+      }
+      if (pendingPositionsRef.current !== null) {
+        void flushPositions(pendingPositionsRef.current);
+        pendingPositionsRef.current = null;
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') flushPending();
+    };
+    window.addEventListener('beforeunload', flushPending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flushPending);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [flushPositions, persistSharedSettings]);
+
   const handleTidy = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     if (graph === null) return;
     setTidying(true);
     setShellError(null);
@@ -2635,6 +2824,7 @@ export function App() {
    * than a client-side replay: the client never held the undone state to begin with.
    */
   const handleRedo = useCallback(async () => {
+    if (viewingSnapshotRef.current) return;
     try {
       const state = await redoWorkbench({
         baseRevision: preview.revision,
@@ -3114,6 +3304,7 @@ export function App() {
    */
   const handleUploadSharedAssets = useCallback(
     async (files: File[], options: SharedAssetUploadOptions = {}) => {
+      if (viewingSnapshotRef.current) return;
       if (files.length === 0) return;
       // An upload is its own proposal; cancel a pending debounced blackboard edit so the two
       // snapshots cannot race and overwrite each other (Issue #33 P2-3).
@@ -3192,6 +3383,7 @@ export function App() {
    */
   const handleSaveSecret = useCallback(
     async (key: string, value: string, previousKey?: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       if (graph === null) return;
       const prev = previousKey ?? key;
       const base = normalizeBlackboard(
@@ -3259,6 +3451,7 @@ export function App() {
    */
   const handleRenameSecret = useCallback(
     async (oldKey: string, newKey: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       if (graph === null || oldKey === newKey) return;
       const base = normalizeBlackboard(
         blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
@@ -3437,6 +3630,7 @@ export function App() {
    */
   const handleReplaceArtifact = useCallback(
     (nodeId: string, file: File): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const write = (async () => {
       const artifact = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact;
       const artifactId = artifact?.artifactId;
@@ -3486,6 +3680,7 @@ export function App() {
    */
   const handleRestoreArtifact = useCallback(
     (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
       if (artifactId === undefined) return Promise.resolve();
       const write = (async () => {
@@ -3522,6 +3717,7 @@ export function App() {
    */
   const handleSaveArtifactText = useCallback(
     (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return Promise.resolve();
       const text = textDrafts.current[nodeId];
       if (text === undefined) return Promise.resolve();
       const artifactId = run?.nodes.find((node) => node.nodeId === nodeId)?.artifact?.artifactId;
@@ -3635,6 +3831,7 @@ export function App() {
   /** 人工接力：用人工产物替代失败步骤产出，成功后跟随新 Run。 */
   const handleRelayStep = useCallback(
     async (nodeId: string, payload: RelayPayload) => {
+      if (viewingSnapshotRef.current) return;
       const sourceRunId = runId;
       if (sourceRunId === null) return;
       try {
@@ -4095,6 +4292,99 @@ export function App() {
     }
   }, [activeGraphId, reportError, runCursor]);
 
+  /**
+   * Toggle 「收藏锁定」 and persist it (`PUT /runs/:runId/favorite`).
+   *
+   * The design treats a starred run as locked: starring sets both `favorite` and `locked`, so
+   * the run is exempt from pruning and DELETE refuses it until unlocked. The row flips
+   * optimistically, then reconciles to the server's returned `{favorite, lockedAt}`; a failure
+   * reverts to the previous state so the badge never lies.
+   */
+  const handleToggleRunFavorite = useCallback(
+    (runId: string, favorite: boolean) => {
+      let previous: { favorite?: boolean; lockedAt?: string | null } | undefined;
+      setRunHistory((list) =>
+        list.map((entry) => {
+          if (entry.runId !== runId) return entry;
+          previous = { favorite: entry.favorite ?? false, lockedAt: entry.lockedAt ?? null };
+          return {
+            ...entry,
+            favorite,
+            lockedAt: favorite ? new Date().toISOString() : null,
+          } as RunHistoryEntry;
+        }),
+      );
+      void setRunFavorite(runId, { favorite, locked: favorite })
+        .then((saved) => {
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId
+                ? ({ ...entry, favorite: saved.favorite, lockedAt: saved.lockedAt } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+        })
+        .catch((cause: unknown) => {
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId && previous !== undefined
+                ? ({ ...entry, ...previous } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+          reportError(cause);
+        });
+    },
+    [reportError],
+  );
+
+  /** Delete one run and drop it from the list; the selection follows the newest on its own. */
+  const deleteRunNow = useCallback(async (runId: string): Promise<void> => {
+    await deleteRun(runId);
+    setRunHistory((list) => list.filter((entry) => entry.runId !== runId));
+    if (selectedRunIdRef.current === runId) setSelectedRunId(null);
+  }, []);
+
+  /**
+   * Delete one run after confirmation. A locked run answers 409 `run_locked`; that is not a
+   * generic failure, so it opens an unlock prompt instead of a red error banner.
+   */
+  const handleDeleteRun = useCallback(
+    (runId: string) => {
+      void deleteRunNow(runId).catch((cause: unknown) => {
+        if (isRunLockedConflict(cause)) {
+          setDeleteBlockedRunId(runId);
+          return;
+        }
+        reportError(cause);
+      });
+    },
+    [deleteRunNow, reportError],
+  );
+
+  /** From the locked-delete prompt: clear the lock, then retry the delete. */
+  const handleUnlockAndDelete = useCallback(
+    (runId: string) => {
+      setDeleteBlockedRunId(null);
+      void (async () => {
+        try {
+          const saved = await setRunFavorite(runId, { favorite: false, locked: false });
+          setRunHistory((list) =>
+            list.map((entry) =>
+              entry.runId === runId
+                ? ({ ...entry, favorite: saved.favorite, lockedAt: saved.lockedAt } as RunHistoryEntry)
+                : entry,
+            ),
+          );
+          await deleteRunNow(runId);
+        } catch (cause) {
+          reportError(cause);
+        }
+      })();
+    },
+    [deleteRunNow, reportError],
+  );
+
   const handleEditSourceInput = useCallback(
     (nodeId: string, input: { value?: unknown; attachments?: { assetUri: string; name?: string; mimeType?: string; sizeBytes?: number }[] }) => {
       void propose([{ kind: 'setSourceInput', nodeId, ...input }], `entry ${nodeId}`);
@@ -4113,6 +4403,9 @@ export function App() {
    */
   const handleUploadSourceAsset = useCallback(
     async (nodeId: string, files: File[]) => {
+      // A frozen snapshot is inspect-only: do not even upload bytes that the (guarded)
+      // proposal would never attach, which would leave orphaned storage objects.
+      if (viewingSnapshotRef.current) return;
       try {
         const uploaded: { assetUri: string; name: string; mimeType: string; sizeBytes: number }[] = [];
         for (const file of files) {
@@ -4238,11 +4531,14 @@ export function App() {
    */
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
+      if (viewingSnapshotRef.current) return;
       workbench.setBlackboard(next);
+      pendingBlackboardRef.current = next;
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
       blackboardTimer.current = setTimeout(() => {
         // Diff against what the server last acknowledged (inside the queue) so a deletion made
         // inside the debounce window still names its `removeKeys` (P1-8).
+        pendingBlackboardRef.current = null;
         persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
@@ -4268,9 +4564,9 @@ export function App() {
    * every local form state reset when the selection changes.
    */
   const selectedNode =
-    graph === null || selectedNodeId === null
+    (displayGraph ?? graph) === null || selectedNodeId === null
       ? undefined
-      : graph.nodes.find((node) => node.id === selectedNodeId);
+      : (displayGraph ?? graph)!.nodes.find((node) => node.id === selectedNodeId);
 
   /* ---- derived values the shell's chrome reads ---- */
 
@@ -4767,8 +5063,8 @@ export function App() {
         onTidy={() => void handleTidy()}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
-        canUndo={preview.canUndo}
-        canRedo={preview.canRedo}
+        canUndo={preview.canUndo && !viewingSnapshot}
+        canRedo={preview.canRedo && !viewingSnapshot}
         onOpenDeliverables={() => setDeliverablesOpen(true)}
         onToggleTheme={theme.toggle}
         onOpenSettings={() => openSettings()}
@@ -4800,6 +5096,7 @@ export function App() {
       <div className="relative flex min-h-0 flex-1">
         <SharedSettingsRail
           blackboard={blackboard}
+          readOnly={viewingSnapshot}
           onChange={handleBlackboardChange}
           count={
             normalizeBlackboard(blackboard).params.length +
@@ -4879,8 +5176,30 @@ export function App() {
                 }}
                 onLoadMore={() => void loadMoreRuns()}
                 hasMore={runCursor !== null}
+                onToggleFavorite={handleToggleRunFavorite}
+                onDeleteRun={handleDeleteRun}
                 onClose={() => setRunMenuOpen(false)}
               />
+            </div>
+          ) : null}
+
+          {viewingSnapshot ? (
+            <div
+              data-snapshot-banner="true"
+              title={
+                snapshotVersion === null ? undefined : `历史运行图谱 v${snapshotVersion}`
+              }
+              className="absolute left-1/2 top-3 z-40 flex max-w-[92%] -translate-x-1/2 items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/80 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
+            >
+              <Icon name="history" size={15} className="shrink-0" />
+              <span className="min-w-0 truncate">正在查看历史运行快照 · 切回编辑草稿</span>
+              <button
+                type="button"
+                className="shrink-0 underline"
+                onClick={() => setSnapshotDismissed(true)}
+              >
+                切回草稿
+              </button>
             </div>
           ) : null}
 
@@ -4976,9 +5295,10 @@ export function App() {
                 ref={canvasRef}
                 fitViewKey={fitViewKey}
                 onViewportChange={setCanvasZoom}
-                graph={graph}
+                graph={displayGraph ?? graph}
                 positions={workbench.positions}
                 run={run}
+                readOnly={viewingSnapshot}
                 events={displayEvents}
                 previews={previews}
                 previewErrors={previewErrors}
@@ -5098,6 +5418,7 @@ export function App() {
                 zoomPercent={zoomPercent}
                 zoomOutDisabled={!canZoomOut}
                 zoomInDisabled={!canZoomIn}
+                tidyDisabled={viewingSnapshot}
                 onZoomIn={() => canvasRef.current?.zoomIn()}
                 onZoomOut={() => canvasRef.current?.zoomOut()}
                 onFitView={() => setFitViewKey((value) => value + 1)}
@@ -5205,7 +5526,7 @@ export function App() {
           <NodeDetailDrawer
             key={selectedNode.id}
             node={selectedNode}
-            graph={graph}
+            graph={displayGraph ?? graph}
             run={run}
             events={displayEvents}
             runtimes={runtimes}
@@ -5218,6 +5539,7 @@ export function App() {
             previewErrors={previewErrors}
             initialTab={drawerTab ?? undefined}
             initialTabNonce={drawerTabNonce}
+            readOnly={viewingSnapshot}
             busy={agentPending}
             hasAiOriginal={selectedHasAiOriginal}
             evolutionState={evolutionNodes[selectedNode.id]}
@@ -5539,6 +5861,7 @@ export function App() {
           nodeId={reviewNodeId}
           run={run}
           graph={graph}
+          draftKey={`${run?.runId ?? 'draft'}:${reviewNodeId}`}
           previews={previews}
           previewErrors={previewErrors}
           onLoadPreview={handleLoadPreview}
@@ -5565,6 +5888,18 @@ export function App() {
           busy={decisionPending}
           sharedSettings={reviewSharedSettings}
           sharedAssets={reviewSharedAssets}
+        />
+      )}
+
+      {deleteBlockedRunId === null ? null : (
+        <ConfirmDialog
+          title="该运行已锁定"
+          message="该运行已收藏锁定，无法删除。是否先解除锁定并重新删除？"
+          confirmLabel="解除锁定并删除"
+          cancelLabel="取消"
+          tone="danger"
+          onConfirm={() => handleUnlockAndDelete(deleteBlockedRunId)}
+          onCancel={() => setDeleteBlockedRunId(null)}
         />
       )}
 
@@ -5680,6 +6015,18 @@ export function App() {
  */
 function readGraphIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get('graph');
+  return value === null || value === '' ? null : value;
+}
+
+/**
+ * The run named in the URL, if any.
+ *
+ * A reload or a shared link that names `?run=` is an explicit request for that run: the shell
+ * restores it on entry and suppresses follow-newest until the operator picks another. Empty
+ * means "follow the newest", exactly like a bare canvas.
+ */
+function readRunIdFromUrl(): string | null {
+  const value = new URLSearchParams(window.location.search).get('run');
   return value === null || value === '' ? null : value;
 }
 

@@ -44,6 +44,16 @@ export interface SelfhostDurableRunnerOptions {
   inngest: Inngest;
 }
 
+/**
+ * Hard cap on the container log persisted to `sandbox_results.logs` (Issue #52).
+ *
+ * The container's full log can be megabytes of repeated tool output; only enough to debug a
+ * step is worth keeping, and the column is read on every node view. Truncation is by UTF-16
+ * code unit, matching the route's own cap, so a value that already arrived bounded is kept
+ * whole.
+ */
+export const MAX_PERSISTED_LOG_CHARS = 32_000;
+
 export interface SelfhostDurableRunner {
   runner: DurableRunnerPort;
   probe: DurableRunnerProbe;
@@ -200,6 +210,12 @@ export function createSelfhostDurableRunner(
         params.processSummary === undefined || params.processSummary === null
           ? null
           : scrubProcessSummary(runId, params.processSummary);
+      // Issue #52: the container log is the same durable read surface as error/summary, so it
+      // is scrubbed against the run's known secrets and capped here even though the container
+      // already scrubbed it once — a defense in depth against a caller that bypassed the
+      // container path. Never a plaintext, never unbounded.
+      const logs =
+        params.logs === undefined ? null : scrubRunText(runId, params.logs).slice(0, MAX_PERSISTED_LOG_CHARS);
 
       const inserted = await insertOnce(() =>
         db
@@ -216,6 +232,8 @@ export function createSelfhostDurableRunner(
             // Issue #42: the container's compact process summary lands on
             // `sandbox_results.process_summary` for WP4 to aggregate, scrubbed above.
             processSummary,
+            // Issue #52: desensitised, truncated container log for the node drawer.
+            logs,
           })
           .onConflictDoNothing()
           .returning({ idempotencyKey: sandboxResults.idempotencyKey }),

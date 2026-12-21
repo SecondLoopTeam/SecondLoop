@@ -61,6 +61,12 @@ export interface SendSandboxResultParams {
    * it into `skill_run_insights`. Absent for callbacks that carry no summary.
    */
   processSummary?: SkillProcessSummary;
+  /**
+   * The container's already-scrubbed container log for this attempt (Issue #52). Persisted
+   * (capped) on `sandbox_results.logs` so a historical run's node drawer/Trace can show what
+   * the step actually printed without re-running it. Absent for log-less callbacks.
+   */
+  logs?: string;
 }
 
 export interface DurableRunnerPort {
@@ -191,11 +197,114 @@ export interface CreateUploadTargetResult {
   storageUri: string;
 }
 
+/** One stored object's key and byte size, as returned by {@link StoragePort.listObjects}. */
+export interface StorageObjectRef {
+  key: string;
+  size: number;
+}
+
+/**
+ * Delete objects either by an explicit key list or by a shared key prefix.
+ *
+ * Exactly one of `keys` / `prefix` is expected; when both are present every named key plus
+ * every key under the prefix is removed. The port returns the number of objects actually
+ * removed (an already-absent key contributes nothing).
+ */
+export interface DeleteObjectsParams {
+  keys?: string[];
+  prefix?: string;
+}
+
 export interface StoragePort {
   createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult>;
   putObject(key: string, body: ArrayBuffer | ReadableStream, contentType: string): Promise<string>;
   getDownloadUrl(key: string, expiresInSec?: number): Promise<string>;
   deleteObject(key: string): Promise<void>;
+  /**
+   * List every object whose key starts with `prefix` (pass `ws/<workspaceId>/` to scope a
+   * workspace). Used by the retention sweep to enumerate what a run left behind.
+   */
+  listObjects(prefix: string): Promise<StorageObjectRef[]>;
+  /** Delete by explicit keys and/or prefix; returns the number of objects removed. */
+  deleteObjects(params: DeleteObjectsParams): Promise<number>;
+  /**
+   * Read an object's raw bytes.
+   *
+   * The pre-existing surface was URL-only so a cloud adapter could stay a thin proxy, but an
+   * in-process consumer needs the bytes directly. A local adapter reads from disk; a cloud
+   * adapter may satisfy this with a signed HTTP GET. Kept on the port so callers such as the
+   * retention/usage code do not have to know which deployment they run on.
+   */
+  readObject(key: string): Promise<Uint8Array>;
+}
+
+/**
+ * One resolved run-retention policy (Issue #52).
+ *
+ * `graphId` is `undefined` on the returned object when the policy is the workspace-global
+ * default; a concrete value means it is a per-workflow override. `keepLastN` / `keepDays`
+ * are `null` when that dimension is unset, and `permanent` pins every run in scope.
+ *
+ * `autoPruneEnabled` is the master switch for the automatic sweep. It defaults to `false`,
+ * so a workspace that has never saved a policy keeps every run, artifact and temp workdir;
+ * `runMaintenance.prune` is a no-op until it is `true`.
+ */
+export interface RetentionPolicy {
+  workspaceId: string;
+  graphId?: string;
+  keepLastN: number | null;
+  keepDays: number | null;
+  permanent: boolean;
+  /** Master opt-in for the boot/hourly sweep. `false` (default) = non-destructive no-op. */
+  autoPruneEnabled: boolean;
+  workdirSuccessTtlHours: number;
+  workdirFailTtlHours: number;
+  updatedAt: Date;
+}
+
+/** Upsert input for {@link RetentionPolicyPort.setRetention}. Omitted fields are left as-is. */
+export interface SetRetentionParams {
+  workspaceId: string;
+  /** Absent or `''` targets the workspace-global default; a concrete id a per-workflow override. */
+  graphId?: string;
+  keepLastN?: number | null;
+  keepDays?: number | null;
+  permanent?: boolean;
+  /** Turning this on is what lets the automatic sweep delete anything from this scope. */
+  autoPruneEnabled?: boolean;
+  workdirSuccessTtlHours?: number;
+  workdirFailTtlHours?: number;
+}
+
+/** What one {@link RetentionPolicyPort.prune} sweep removed. */
+export interface PruneResult {
+  runsDeleted: number;
+  objectsDeleted: number;
+  bytesFreed: number;
+}
+
+/** Bytes/count currently held by one workspace, for the settings-centre usage readout. */
+export interface RetentionUsage {
+  objectCount: number;
+  totalBytes: number;
+}
+
+/**
+ * Run-retention contract (Issue #52 milestone 1 stage A).
+ *
+ * Freezes the read/write/execute shape that the later cleanup task (stage B) implements and
+ * the settings UI consumes. This WP only defines the interface and its types; a minimal stub
+ * in the selfhost adapter (or a later WP) supplies the behaviour.
+ */
+export interface RetentionPolicyPort {
+  /** Resolve the effective policy for a workspace, optionally narrowed to one workflow. */
+  getRetention(workspaceId: string, graphId?: string): Promise<RetentionPolicy | null>;
+  /** Create or update a policy. Must be an idempotent single-statement upsert. */
+  setRetention(params: SetRetentionParams): Promise<RetentionPolicy>;
+  /** Apply every policy as of `now`, returning what was removed. */
+  prune(now: Date): Promise<PruneResult>;
+  /** Current storage footprint for a workspace. */
+  usage(workspaceId: string): Promise<RetentionUsage>;
 }
 
 export interface TransitionNodeStateCasParams {
@@ -343,6 +452,11 @@ export interface PlatformAdapters {
   browserAccount?: BrowserAccountEnvironmentPort;
   credentials?: CredentialPort;
   audit?: AccessAuditPort;
+  /**
+   * Issue #52 run-retention policy port. Optional so existing construction sites keep
+   * compiling; the cleanup task (stage B) wires the implementation.
+   */
+  retention?: RetentionPolicyPort;
 }
 
 export * from './browser.js';
