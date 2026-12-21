@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 实时观看 · 安全验证接管</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-low": "#f2f3ff",
+            "surface": "#faf8ff",
+            "error": "#ba1a1a",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-secondary-fixed": "#002109",
+            "on-background": "#131b2e",
+            "on-primary-container": "#eeefff",
+            "tertiary-container": "#a65900",
+            "tertiary-fixed": "#ffdcc3",
+            "primary": "#004ac6",
+            "outline-variant": "#c3c6d7",
+            "surface-bright": "#faf8ff",
+            "on-surface": "#131b2e",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-variant": "#dae2fd",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "background": "#faf8ff",
+            "inverse-on-surface": "#eef0ff",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-fixed-variant": "#005320",
+            "on-tertiary-fixed": "#2f1500",
+            "on-error-container": "#93000a",
+            "on-secondary-container": "#007230",
+            "surface-container-high": "#e2e7ff",
+            "outline": "#737686",
+            "on-tertiary-container": "#ffede1",
+            "primary-fixed": "#dbe1ff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-error": "#ffffff",
+            "on-surface-variant": "#434655",
+            "on-tertiary": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "on-primary": "#ffffff",
+            "error-container": "#ffdad6",
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed": "#7ffc97",
+            "surface-tint": "#0053db",
+            "on-secondary": "#ffffff",
+            "on-primary-fixed-variant": "#003ea8",
+            "primary-container": "#2563eb",
+            "secondary": "#006e2d",
+            "secondary-container": "#7cf994",
+            "surface-container": "#eaedff",
+            "primary-fixed-dim": "#b4c5ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .dot-grid {
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden select-none">
+<!-- Underlying Blurred SecondLoop Workbench -->
+<div aria-hidden="true" class="fixed inset-0 flex flex-col blur-[2px] opacity-65 pointer-events-none">
+<!-- TopNavBar from Shared Components JSON -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40">
+<div class="flex items-center gap-space-xl">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-space-lg"><a class="text-primary font-semibold text-label-md font-label-md px-space-sm py-space-xs rounded-lg" href="#">工作流</a>
+<a class="text-on-surface-variant text-label-md font-label-md px-space-sm py-space-xs rounded-lg" href="#">运行历史</a>
+<a class="text-on-surface-variant text-label-md font-label-md px-space-sm py-space-xs rounded-lg" href="#">校验</a>
+<a class="text-on-surface-variant text-label-md font-label-md px-space-sm py-space-xs rounded-lg" href="#">审批</a></nav>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-space-md rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface text-label-md font-label-md">导出</button>
+<button class="h-7 px-space-md rounded-lg bg-primary-container text-on-primary text-label-md font-label-md flex items-center gap-space-xs">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>运行</span>
+</button>
+<div class="flex items-center gap-space-xs ml-space-xs text-on-surface-variant">
+<span class="material-symbols-outlined text-[18px] p-1">stop</span>
+<span class="material-symbols-outlined text-[18px] p-1">download</span>
+<span class="material-symbols-outlined text-[18px] p-1">settings</span>
+</div>
+</div>
+</header>
+<!-- Blurred Dot-Grid Canvas -->
+<div class="flex-1 dot-grid relative p-space-xl flex items-center justify-center gap-16">
+<div class="w-64 bg-surface-container-lowest border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="text-title-md font-title-md text-on-surface">1. 初始化浏览器会话</span>
+<span class="text-mono-sm font-mono-sm px-1.5 py-0.5 rounded bg-secondary-fixed/40 text-secondary">已完成</span>
+</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant">Chromium · 运营主号</div>
+</div>
+<div class="w-72 bg-surface-container-lowest border-2 border-primary-container rounded-xl p-space-md">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="text-title-md font-title-md text-on-surface">2. 抓取抖音创作者主页</span>
+<span class="text-mono-sm font-mono-sm px-1.5 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant">等待验证</span>
+</div>
+<div class="text-body-sm font-body-sm text-on-surface-variant">douyin.com/user/MS4w...</div>
+</div>
+</div>
+</div>
+<!-- Semi-Transparent Backdrop -->
+<div class="fixed inset-0 bg-on-background/35 backdrop-blur-[2px] flex items-center justify-center p-space-lg z-50">
+<!-- Centered ~1040px Modal -->
+<div class="w-full bg-surface-container-lowest border border-outline-variant rounded-xl shadow-2xl overflow-hidden flex flex-col max-w-[920px]">
+<!-- 1. 顶部任务上下文栏 -->
+<div class="bg-surface-container-lowest border-b border-outline-variant px-space-lg py-space-md flex items-center justify-between gap-space-md">
+<!-- Left: Pulse/View Icon + Title + Two Compact Tags -->
+<div class="flex items-center gap-space-md flex-wrap">
+<div class="flex items-center gap-space-sm">
+<span class="relative flex h-2.5 w-2.5">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary-container opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-primary-container"></span>
+</span>
+<span class="material-symbols-outlined text-primary text-[20px]">visibility</span>
+<h1 class="text-headline-sm font-headline-sm text-on-surface">实时观看 · 安全验证接管</h1>
+</div>
+<div class="flex items-center gap-space-sm">
+<span class="bg-surface-container-low text-on-surface-variant text-label-md font-label-md px-space-sm py-space-xs rounded-lg border border-outline-variant/60">
+              步骤：抓取抖音创作者主页
+            </span>
+<span class="bg-surface-container-low text-on-surface-variant text-label-md font-label-md px-space-sm py-space-xs rounded-lg border border-outline-variant/60">
+              账号：运营主号 · douyin.com
+            </span>
+</div>
+</div>
+<!-- Right: Amber Badge + Green Connected Pill + Refresh Button + Close Button -->
+<div class="flex items-center gap-space-sm shrink-0">
+<span class="inline-flex items-center gap-1.5 px-space-sm py-space-xs rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant border border-tertiary-container/40 text-label-sm font-label-sm">
+            需要人工安全验证
+          </span>
+<span class="inline-flex items-center gap-1.5 px-space-sm py-space-xs rounded-full bg-secondary-fixed/30 text-secondary border border-secondary/20 text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+            已连接
+          </span>
+<button class="h-7 px-space-md rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-colors flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>刷新重连</span>
+</button>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 2. 温和清晰的验证人工接管控制条 -->
+<div class="bg-tertiary-fixed/75 border-b border-tertiary-container/40 px-space-lg py-space-md flex items-center justify-between gap-space-lg">
+<!-- Left: Amber Shield/Gesture Icon + Badge + Guidance -->
+<div class="flex items-center gap-space-md min-w-0">
+<div class="w-8 h-8 rounded-lg bg-tertiary-fixed border border-tertiary-container/40 flex items-center justify-center text-on-tertiary-fixed-variant shrink-0">
+<span class="material-symbols-outlined text-[18px]">pan_tool_alt</span>
+</div>
+<div class="flex items-center gap-space-sm flex-wrap">
+<p class="text-body-md font-body-md text-on-tertiary-fixed-variant">
+              请在下方画面直接拖动完成滑块验证，完成后点击右侧按钮记住信任态继续运行
+            </p>
+</div>
+</div>
+<!-- Right: Primary Action + Secondary Action -->
+<div class="flex items-center gap-space-sm shrink-0">
+<button class="h-8 px-space-md rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-colors shadow-sm" id="confirmTrustBtn" type="button">
+            已完成验证，记住信任态并继续
+          </button>
+<button class="h-8 px-space-md rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-colors" type="button">
+            仅本次继续
+          </button>
+</div>
+</div>
+<!-- 3. 只读地址栏与 16:10 远程网页视口 -->
+<div class="bg-surface-container-low p-space-md flex flex-col gap-space-sm">
+<!-- Read-only Address Bar -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg px-space-md h-8 flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary text-[16px] shrink-0">lock</span>
+<span class="font-mono-md text-mono-md text-on-surface-variant truncate">https://www.douyin.com/user/MS4wLjABAAAA...</span>
+</div>
+<span class="px-space-sm py-0.5 rounded-full bg-primary-fixed text-primary text-label-sm font-label-sm shrink-0">
+            可直接拖拽滑块操作
+          </span>
+</div>
+<!-- 16:10 Remote Web Viewport -->
+<div class="w-full aspect-[16/10] bg-on-background rounded-xl border border-outline-variant relative overflow-hidden flex items-center justify-center">
+<!-- Blurred Short-Video Creator List Page Background -->
+<div class="absolute inset-0 p-space-xl flex flex-col gap-space-lg blur-md opacity-40 pointer-events-none">
+<!-- Creator Header Silhouette -->
+<div class="flex items-center gap-space-lg">
+<div class="w-16 h-16 rounded-full bg-outline/40"></div>
+<div class="flex flex-col gap-2">
+<div class="w-48 h-4 rounded bg-outline/50"></div>
+<div class="w-72 h-3 rounded bg-outline/30"></div>
+</div>
+</div>
+<!-- Video Thumbnail Grid Silhouette -->
+<div class="grid grid-cols-4 gap-space-md flex-1">
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+<div class="rounded-lg bg-inverse-surface border border-outline/20"></div>
+</div>
+</div>
+<!-- Centered White "安全验证" Slider Puzzle Overlay -->
+<div class="relative z-10 w-[340px] bg-surface-container-lowest rounded-xl border border-outline-variant shadow-2xl p-space-lg flex flex-col gap-space-md">
+<div class="flex items-center justify-between">
+<span class="text-title-md font-title-md text-on-surface">安全验证</span>
+<span class="material-symbols-outlined text-on-surface-variant text-[18px] cursor-pointer hover:text-on-surface" title="刷新拼图">refresh</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant -mt-1">请拖动下方滑块完成拼图</p>
+<!-- Puzzle Image Area -->
+<div class="relative w-full h-36 rounded-lg overflow-hidden border border-outline-variant bg-surface-container">
+<img class="w-full h-full object-cover" data-alt="A serene minimalist mountain lake landscape at dawn with soft pastel blue sky, gentle mist over calm water, and distant pine silhouettes, rendered in a clean high-key light-mode aesthetic with crisp clarity." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDKocQ-tqFcz51y4tzXo69oKpag4MDu3R4QW1UPmyIJ46tbJgQSqeVo8VtkbIptcvgKvP4DsfQZ56qAYzOHlqTkXzT7CoWlJKN9sHd3llGpRtsGSqkRjEQH4Tev0p45IHmtH4VaZVJTJHCvw88lS_cWio4ByrHXzWUSWVDYQiPQ_RfmCjD7ndCs3WAWtJyM2RY4zPMIWFUan2jfonCxxJpnOtsJ88oNNfAI9RYHc6gdmW8eGVbj0Jlm4ZBpd_xJt3A"/>
+<!-- Target Cutout Slot -->
+<div class="absolute top-10 right-12 w-10 h-10 rounded bg-on-background/55 border border-surface-container-lowest/70 shadow-inner"></div>
+<!-- Draggable Puzzle Piece -->
+<div class="absolute top-10 left-3 w-10 h-10 rounded bg-primary-fixed/90 border-2 border-surface-container-lowest shadow-lg flex items-center justify-center transition-none" id="puzzlePiece">
+<span class="material-symbols-outlined text-primary text-[18px]">extension</span>
+</div>
+</div>
+<!-- Slider Track -->
+<div class="relative w-full h-10 rounded-lg bg-surface-container-low border border-outline-variant flex items-center px-1 select-none" id="sliderTrack">
+<div class="absolute left-0 top-0 bottom-0 w-10 rounded-l-lg bg-primary-fixed/70 pointer-events-none" id="sliderFill" style="width: 0px;"></div>
+<span class="w-full text-center text-label-md font-label-md text-on-surface-variant pointer-events-none" id="sliderText">
+                向右拖动滑块填充拼图
+              </span>
+<!-- Draggable Handle -->
+<div class="relative z-10 w-9 h-8 rounded-lg bg-surface-container-lowest border border-outline-variant shadow-sm flex items-center justify-center cursor-grab active:cursor-grabbing hover:border-primary-container transition-colors" id="sliderHandle" style="position: absolute; left: 4px;">
+<span class="material-symbols-outlined text-primary text-[18px]">arrow_forward</span>
+<!-- Hand-drag Pointer Indicator -->
+<span class="material-symbols-outlined text-on-surface text-[20px] absolute -bottom-3 -right-2 drop-shadow-md pointer-events-none" style="font-variation-settings: 'FILL' 1;">touch_app</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 4. 底部轻量状态栏 -->
+<div class="bg-surface-container-lowest border-t border-outline-variant px-space-lg py-space-sm flex items-center justify-between gap-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-secondary text-[18px]">verified_user</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">选择记住信任态时，验证通过后的设备信任态仅加密保存在本机服务，后续访问同站点自动复用</span>
+</div>
+<button class="h-7 px-space-md rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface-variant text-label-md font-label-md hover:bg-surface-container-low hover:text-on-surface transition-colors shrink-0" type="button">
+          放弃等待
+        </button>
+</div>
+</div>
+</div>
+<script>
+    (function () {
+      const track = document.getElementById('sliderTrack');
+      const handle = document.getElementById('sliderHandle');
+      const fill = document.getElementById('sliderFill');
+      const piece = document.getElementById('puzzlePiece');
+      const sliderText = document.getElementById('sliderText');
+
+      let isDragging = false;
+      let startX = 0;
+      let currentLeft = 0;
+      const maxSlide = 248;
+
+      handle.addEventListener('mousedown', (e) => {
+        isDragging = true;
+        startX = e.clientX - currentLeft;
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        let nextLeft = e.clientX - startX;
+        if (nextLeft < 0) nextLeft = 0;
+        if (nextLeft > maxSlide) nextLeft = maxSlide;
+        currentLeft = nextLeft;
+
+        handle.style.transform = `translateX(${currentLeft}px)`;
+        fill.style.width = `${currentLeft + 40}px`;
+        piece.style.transform = `translateX(${currentLeft}px)`;
+
+        if (currentLeft >= maxSlide - 18) {
+          sliderText.textContent = '拼图已对齐，可点击右上角继续';
+          sliderText.classList.remove('text-on-surface-variant');
+          sliderText.classList.add('text-secondary', 'font-semibold');
+        } else {
+          sliderText.textContent = '向右拖动滑块填充拼图';
+          sliderText.classList.add('text-on-surface-variant');
+          sliderText.classList.remove('text-secondary', 'font-semibold');
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        isDragging = false;
+      });
+    })();
+  </script>
+</body></html>
