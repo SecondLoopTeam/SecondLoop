@@ -154,6 +154,7 @@ export function createSelfhostDurableRunner(
       nodeId: string,
       attempt: number,
       decision: ApprovalPayload,
+      itemKey?: string,
     ): Promise<void> {
       // Persist first. If the event below is lost in the register-then-wait window,
       // the durable layer recovers the decision from this row.
@@ -163,6 +164,7 @@ export function createSelfhostDurableRunner(
           .values({
             runId,
             nodeId,
+            itemKey: itemKey ?? '',
             attempt,
             decision: decision.decision,
             selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
@@ -183,6 +185,7 @@ export function createSelfhostDurableRunner(
         data: toApprovalEventData({
           runId,
           nodeId,
+          ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
           attempt,
           decision: decision.decision,
           actorId: decision.actorId,

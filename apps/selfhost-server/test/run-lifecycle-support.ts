@@ -90,6 +90,12 @@ export const DDL = [
     "artifact" jsonb NOT NULL, "item_count" integer DEFAULT 0 NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
+  `CREATE TABLE "run_node_auto_release" (
+    "run_id" text NOT NULL, "node_id" text NOT NULL,
+    "enabled" boolean DEFAULT false NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    PRIMARY KEY ("run_id", "node_id")
+  )`,
   `CREATE TABLE "skill_run_insights" (
     "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "run_id" text NOT NULL,
     "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL, "skill_id" text NOT NULL,

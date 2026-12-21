@@ -24,6 +24,13 @@ function makeBus(): Dependencies['eventBus'] {
 function depsFor(
   db: Dependencies['db'],
   onTrigger?: (params: Record<string, unknown>) => void,
+  onSignal?: (
+    runId: string,
+    nodeId: string,
+    attempt: number,
+    decision: Record<string, unknown>,
+    itemKey?: string,
+  ) => void,
 ): Dependencies {
   return {
     config: {
@@ -46,7 +53,15 @@ function depsFor(
         async triggerRun(params: Record<string, unknown>) {
           onTrigger?.(params);
         },
-        async sendHumanSignal() {},
+        async sendHumanSignal(
+          runId: string,
+          nodeId: string,
+          attempt: number,
+          decision: Record<string, unknown>,
+          itemKey?: string,
+        ) {
+          onSignal?.(runId, nodeId, attempt, decision, itemKey);
+        },
         async sendSandboxResult() {},
       },
     },
@@ -203,6 +218,197 @@ describe('stage B item route contracts', () => {
       const frozen = await sql`SELECT source_node_id, item_count FROM frozen_lists WHERE id = ${body.frozenListId}`;
       expect(frozen[0]?.source_node_id).toBe('a-mid');
       expect(frozen[0]?.item_count).toBe(2);
+    });
+  });
+});
+
+describe('stage B per-item review protocol (WP-B3)', () => {
+  async function insertItem(
+    sql: Parameters<Parameters<typeof withDb>[0]>[1],
+    runId: string,
+    itemKey: string,
+    state: string,
+    attempt = 1,
+  ): Promise<void> {
+    await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+      VALUES (${runId}, 's-a', ${itemKey}, ${attempt}, ${state})`;
+  }
+
+  it('POST item approval adopt sends an item-scoped approve signal', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-item-adopt';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      const signals: Array<{ nodeId: string; itemKey?: string; decision: unknown }> = [];
+      const app = createApiRoutes(
+        depsFor(db, undefined, (run, nodeId, attempt, decision, itemKey) =>
+          signals.push({ nodeId, itemKey, decision }),
+        ),
+      );
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/e1/approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'adopt' }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.nodeId).toBe('a-out');
+      expect(signals[0]?.itemKey).toBe('e1');
+      expect(signals[0]?.decision).toMatchObject({ decision: 'approve' });
+      const row = await sql`SELECT state FROM run_items WHERE run_id=${runId} AND node_id='s-a' AND item_key='e1'`;
+      expect(row[0]?.state).toBe('approved');
+    });
+  });
+
+  it('POST item approval adjust writes a manual artifact scoped to the item', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-item-adjust';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key)
+        VALUES ('ai-e1', 'ws-1', ${runId}, 'a-out', 1, 'ih-e1', 'text', 'original', 'sl://local/a/e1.txt', 5, 'e1')`;
+      const app = createApiRoutes(depsFor(db));
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/e1/approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'adjust', editedContent: 'edited body' }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      const manual = await sql`SELECT summary, origin, item_key FROM artifacts WHERE run_id=${runId} AND node_id='a-out' AND item_key='e1' AND origin='manual'`;
+      expect(manual).toHaveLength(1);
+      expect(manual[0]?.summary).toBe('edited body');
+    });
+  });
+
+  it('POST item approval reject passes the correction instruction', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-item-reject';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      const decisions: Array<Record<string, unknown> & { itemKey?: string }> = [];
+      const app = createApiRoutes(
+        depsFor(db, undefined, (_run, _node, _attempt, decision, itemKey) =>
+          decisions.push({ ...decision, itemKey }),
+        ),
+      );
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/e1/approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'reject', instruction: 'shorter' }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(decisions[0]).toMatchObject({
+        decision: 'reject',
+        revisionInstruction: 'shorter',
+        itemKey: 'e1',
+      });
+    });
+  });
+
+  it('POST batch approval adopts every awaiting item', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-item-batch';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      await insertItem(sql, runId, 'e2', 'awaiting_approval');
+      await insertItem(sql, runId, 'e3', 'approved');
+      const keys: string[] = [];
+      const app = createApiRoutes(
+        depsFor(db, undefined, (_run, _node, _attempt, _decision, itemKey) => {
+          if (itemKey !== undefined) keys.push(itemKey);
+        }),
+      );
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/batch-approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'adopt' }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(keys.sort()).toEqual(['e1', 'e2']);
+      const approved = await sql`SELECT state FROM run_items WHERE run_id=${runId} AND node_id='s-a' ORDER BY item_key`;
+      expect(approved.map((row) => row.state)).toEqual(['approved', 'approved', 'approved']);
+    });
+  });
+
+  it('PUT auto-release persists and GET items reflects it', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-auto-release';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'awaiting_approval');
+      const app = createApiRoutes(depsFor(db));
+
+      const put = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/auto-release`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }),
+      );
+      expect(put.status).toBe(200);
+      const saved = await sql`SELECT enabled FROM run_node_auto_release WHERE run_id=${runId} AND node_id='s-a'`;
+      expect(saved[0]?.enabled).toBe(true);
+
+      const get = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`),
+      );
+      const body = (await get.json()) as { autoRelease: boolean };
+      expect(body.autoRelease).toBe(true);
+    });
+  });
+
+  it('POST retry-failed triggers a seeded child run for the failed items only', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-retry-failed';
+      await insertRun(sql, runId, graphWithArtifact('s-a', 'a-out', true));
+      await insertItem(sql, runId, 'e1', 'approved');
+      await insertItem(sql, runId, 'e2', 'failed');
+      await insertItem(sql, runId, 'e3', 'excluded');
+      const triggered: Array<Record<string, unknown>> = [];
+      const app = createApiRoutes(depsFor(db, (params) => triggered.push(params)));
+
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/retry-failed`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+      );
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as { runId: string; itemKeys: string[] };
+      expect(body.itemKeys).toEqual(['e2']);
+      expect(triggered).toHaveLength(1);
+      expect(triggered[0]).toMatchObject({
+        baseRunId: runId,
+        startNodeIds: ['s-a'],
+        itemSeedKeys: ['e2'],
+        scope: 'downstream',
+      });
+      expect(triggered[0]?.['runId']).not.toBe(runId);
+    });
+  });
+
+  it('answers 404 for a run in another workspace', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-other-ws';
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES (${runId}, 'ws-other', 'g-1', 1, ${JSON.stringify(graphWithArtifact('s-a', 'a-out', true))}::jsonb, ${JSON.stringify({ version: 1, contentHash: 'h', entries: {}, assetUris: {} })}::jsonb, 'succeeded')`;
+      const app = createApiRoutes(depsFor(db));
+      const res = await app.request(
+        new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items/e1/approval`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'adopt' }),
+        }),
+      );
+      expect(res.status).toBe(404);
     });
   });
 });

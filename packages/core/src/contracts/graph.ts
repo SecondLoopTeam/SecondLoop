@@ -341,7 +341,7 @@ export type CanvasStreamEventKind =
   | 'node_aborted'
   | 'node_skipped';
 
-export type ApprovalDecision = 'approve' | 'reject' | 'branch_select';
+export type ApprovalDecision = 'approve' | 'reject' | 'branch_select' | 'exclude';
 
 /**
  * How much of the graph a re-run covers.

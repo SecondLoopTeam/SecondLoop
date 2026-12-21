@@ -184,6 +184,8 @@ export interface RunGraphParams {
   frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
   /** Light-step concurrency for item pipelining; defaults to `SECONDLOOP_ITEM_CONCURRENCY`. */
   itemConcurrency?: number;
+  /** Steps whose items release without a per-item checkpoint (persisted auto-release). */
+  autoReleaseNodes?: ReadonlySet<string>;
 }
 
 export interface RunGraphResult {
@@ -641,6 +643,7 @@ export class GraphInterpreter {
   private async runItemPipeline(params: RunGraphParams): Promise<RunGraphResult> {
     const { runId, graph, blackboard, executeNode } = params;
     const workspaceId = params.workspaceId;
+    const repository = this.deps.repository;
     const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
 
     const artifactsByNode = new Map<string, ArtifactEnvelope>();
@@ -678,6 +681,18 @@ export class GraphInterpreter {
     const revisionInstructions = new Map(params.revisionInstructionsByNode ?? []);
     const loopIterations = new Map(params.loopIterationsByNode ?? []);
     const runItems = new Map<string, RunItemRecord>();
+    // Seed from what this run already persisted (Issue #52 stage B). A durable replay
+    // re-enters this method with an empty in-memory map; without this an item that was
+    // `awaiting_approval` or already `approved` would be recomputed or released as if the
+    // human had never answered. `recordRunItem` is an upsert on (run,node,item,attempt), so
+    // the live path simply overwrites these entries as it advances.
+    for (const persisted of (await this.deps.repository.listRunItems?.(runId)) ?? []) {
+      const key = `${persisted.nodeId}#${persisted.itemKey}`;
+      const previous = runItems.get(key);
+      if (previous === undefined || persisted.attempt >= previous.attempt) {
+        runItems.set(key, persisted);
+      }
+    }
 
     const recordItem = async (entry: RecordRunItemParams): Promise<void> => {
       runItems.set(`${entry.nodeId}#${entry.itemKey}`, {
@@ -766,13 +781,29 @@ export class GraphInterpreter {
     const blockedWhole = new Set<string>();
     const queuedKeys = new Set<string>();
     const running = new Map<Promise<void>, { stepId: string; itemKey?: string }>();
+    // Detached per-item approval waits. Keeping them out of `running` is what stops a pending
+    // checkpoint from occupying a compute slot, so every item of a node can register its
+    // `awaiting_approval` state concurrently instead of degrading to the pool's serial order.
+    const approvalTasks = new Map<string, Promise<void>>();
+    // Per-item revision instructions a rejection folded in; scoped to one itemKey so a re-run
+    // of one rejected item never changes a sibling's input hash.
+    const itemRevisionInstructions = new Map<string, string[]>();
     const concurrency = Math.max(1, Math.min(64, params.itemConcurrency ?? 6));
+    const autoReleaseNodes = params.autoReleaseNodes;
+    const autoReleases = (stepId: string): boolean => autoReleaseNodes?.has(stepId) === true;
     const failedItemStates = new Set<RunItemState>([
       'failed',
       'rejected',
       'aborted',
       'excluded',
     ]);
+    const releasedItemStates = new Set<RunItemState>(['succeeded', 'approved']);
+    const itemState = (stepId: string, itemKey: string): RunItemState | undefined =>
+      runItems.get(`${stepId}#${itemKey}`)?.state;
+    const itemReleased = (stepId: string, itemKey: string): boolean => {
+      const state = itemState(stepId, itemKey);
+      return state !== undefined && releasedItemStates.has(state);
+    };
     const itemFailed = (stepId: string, itemKey: string): boolean => {
       const record = runItems.get(`${stepId}#${itemKey}`);
       return record !== undefined && failedItemStates.has(record.state);
@@ -802,7 +833,7 @@ export class GraphInterpreter {
         .join(',')}`;
     };
 
-    const runItemTask = async (planned: PlannedStep, attempt: number): Promise<void> => {
+    async function runItemTask(planned: PlannedStep, attempt: number): Promise<void> {
       const step = planned.node;
       const itemKey = planned.itemKey ?? '';
       const taskKey = `${step.id}#${itemKey}`;
@@ -815,6 +846,29 @@ export class GraphInterpreter {
       const variantHash = actualVariantHash(step) ?? null;
       const lineageId = planned.lineageId ?? null;
       const cacheKey = itemArtifactKey(outputArtifact.id, itemKey);
+
+      // Replay guard (Issue #52 stage B): an item this run already settled is not recomputed.
+      // `succeeded`/`approved` are released; `failed`/`rejected`/`aborted`/`excluded` are
+      // terminal. `awaiting_approval` re-enters the wait against the artifact the run already
+      // parked on instead of re-running the step. Without this a durable replay recomputed an
+      // item the operator had just answered.
+      const persisted = runItems.get(taskKey);
+      if (persisted !== undefined) {
+        if (releasedItemStates.has(persisted.state)) return;
+        if (failedItemStates.has(persisted.state)) return;
+        if (persisted.state === 'awaiting_approval') {
+          const parked = itemArtifacts.get(cacheKey);
+          if (parked !== undefined) {
+            startItemApproval(planned, persisted.attempt, parked, cacheKey, outputArtifact);
+            return;
+          }
+        }
+      }
+
+      const revisionForItem = [
+        ...(revisionInstructions.get(step.id) ?? []),
+        ...(itemRevisionInstructions.get(taskKey) ?? []),
+      ];
 
       // Pipeline correctness: when this item's upstream is another element step, use that
       // item's concrete artifact (not the root list slice the planner could see before the
@@ -834,7 +888,7 @@ export class GraphInterpreter {
             sourceIdentity: stepSourceIdentity(step),
             nodeConfig: planned.effectiveConfig,
             blackboardContentHash: contentHash,
-            humanRevisionInstructions: revisionInstructions.get(step.id) ?? [],
+            humanRevisionInstructions: revisionForItem,
             loopIteration: planned.loopIteration,
             ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
             itemKey,
@@ -852,7 +906,25 @@ export class GraphInterpreter {
         }
       }
 
-      const cached = await this.deps.repository.findCachedArtifactByInputHash(
+      // A rejection re-runs this one item with a correction; fold it into the item's input
+      // hash so the retry misses the cache and the executor picks up the instruction. This is
+      // item-scoped (not the step's shared instruction list), so a sibling never re-hashes.
+      if ((itemRevisionInstructions.get(taskKey)?.length ?? 0) > 0) {
+        const inputHash = computeInputHash({
+          upstreamArtifactHashes: planned.upstreamArtifacts.map((artifact) => artifact.inputHash),
+          sourceIdentity: stepSourceIdentity(step),
+          nodeConfig: planned.effectiveConfig,
+          blackboardContentHash: contentHash,
+          humanRevisionInstructions: revisionForItem,
+          loopIteration: planned.loopIteration,
+          ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+          itemKey,
+          actualVariantHash: actualVariantHash(step),
+        });
+        planned = { ...planned, inputHash };
+      }
+
+      const cached = await repository.findCachedArtifactByInputHash(
         workspaceId,
         planned.inputHash,
       );
@@ -904,7 +976,7 @@ export class GraphInterpreter {
         planned,
         outputArtifact,
         emit: (kind, payload) => emit(step.id, attempt, kind, payload, itemKey),
-        revisionInstructions: revisionInstructions.get(step.id) ?? [],
+        revisionInstructions: revisionForItem,
         attempt,
         itemKey,
         ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
@@ -940,7 +1012,10 @@ export class GraphInterpreter {
           },
           itemKey,
         );
-        if (outputArtifact.requiresApproval === true) {
+        // A checkpoint parks this item and releases the compute slot immediately: the wait is
+        // tracked separately so the other items of the node can register their pending state
+        // concurrently instead of waiting behind this one in the pool.
+        if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
           await recordItem({
             runId,
             nodeId: step.id,
@@ -952,50 +1027,7 @@ export class GraphInterpreter {
             inputHash: planned.inputHash,
           });
           await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {}, itemKey);
-          const decision = await params.requestApproval?.({
-            runId,
-            nodeId: outputArtifact.id,
-            attempt,
-            planned,
-            artifact: envelope,
-            itemKey,
-            ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
-          });
-          if (decision && decision.decision === 'reject') {
-            itemArtifacts.delete(cacheKey);
-            await recordItem({
-              runId,
-              nodeId: step.id,
-              itemKey,
-              lineageId,
-              attempt,
-              state: 'rejected',
-              variantHash,
-              inputHash: planned.inputHash,
-              error: `rejected by ${decision.actorId}`,
-            });
-            await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' }, itemKey);
-            return;
-          }
-          if (decision?.artifact !== undefined) {
-            itemArtifacts.set(cacheKey, {
-              ...decision.artifact,
-              nodeId: outputArtifact.id,
-              attempt,
-              inputHash: planned.inputHash,
-              itemKey,
-            });
-          }
-          await recordItem({
-            runId,
-            nodeId: step.id,
-            itemKey,
-            lineageId,
-            attempt,
-            state: decision === null ? 'succeeded' : 'approved',
-            variantHash,
-            inputHash: planned.inputHash,
-          });
+          startItemApproval(planned, attempt, envelope, cacheKey, outputArtifact);
           return;
         }
         await recordItem({
@@ -1032,7 +1064,153 @@ export class GraphInterpreter {
         },
         itemKey,
       );
-    };
+    }
+
+    /**
+     * Park one item on its checkpoint without holding a compute slot.
+     *
+     * The returned promise is tracked in `approvalTasks` so the scheduler can race it and, when
+     * one item is released, schedule only that item's downstream. Its whole body is guarded so
+     * a thrown callback becomes the item's failure rather than an unhandled rejection that
+     * would abort the whole run.
+     */
+    function startItemApproval(
+      planned: PlannedStep,
+      attempt: number,
+      envelope: ArtifactEnvelope,
+      cacheKey: string,
+      outputArtifact: ArtifactNode,
+    ): void {
+      const step = planned.node;
+      const itemKey = planned.itemKey ?? '';
+      const taskKey = `${step.id}#${itemKey}`;
+      const variantHash = actualVariantHash(step) ?? null;
+      const lineageId = planned.lineageId ?? null;
+      const promise = (async () => {
+        try {
+          const decision =
+            (await params.requestApproval?.({
+              runId,
+              nodeId: outputArtifact.id,
+              attempt,
+              planned,
+              artifact: envelope,
+              itemKey,
+              ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+            })) ?? null;
+
+          // No handler attached: treat as approved so an unattended self-hosted run proceeds.
+          if (decision === null) {
+            await recordItem({
+              runId,
+              nodeId: step.id,
+              itemKey,
+              lineageId,
+              attempt,
+              state: 'succeeded',
+              variantHash,
+              inputHash: planned.inputHash,
+            });
+            return;
+          }
+
+          if (decision.decision === 'reject') {
+            itemArtifacts.delete(cacheKey);
+            await recordItem({
+              runId,
+              nodeId: step.id,
+              itemKey,
+              lineageId,
+              attempt,
+              state: 'rejected',
+              variantHash,
+              inputHash: planned.inputHash,
+              error: `rejected by ${decision.actorId}`,
+            });
+            await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' }, itemKey);
+            if (decision.revisionInstruction !== undefined) {
+              itemRevisionInstructions.set(taskKey, [
+                ...(itemRevisionInstructions.get(taskKey) ?? []),
+                decision.revisionInstruction,
+              ]);
+            }
+            // Only this item re-runs, as its own next attempt, with the correction folded in.
+            runItems.delete(taskKey);
+            await runItemTask(planned, attempt + 1);
+            return;
+          }
+
+          if (decision.decision === 'exclude') {
+            itemArtifacts.delete(cacheKey);
+            await recordItem({
+              runId,
+              nodeId: step.id,
+              itemKey,
+              lineageId,
+              attempt,
+              state: 'excluded',
+              variantHash,
+              inputHash: planned.inputHash,
+            });
+            await emit(
+              outputArtifact.id,
+              attempt,
+              'checkpoint_resolved',
+              { resolution: 'excluded' },
+              itemKey,
+            );
+            return;
+          }
+
+          // approve / adjust / branch_select: adopt the manual row when one is attached.
+          if (decision.artifact !== undefined) {
+            itemArtifacts.set(cacheKey, {
+              ...decision.artifact,
+              nodeId: outputArtifact.id,
+              attempt,
+              inputHash: planned.inputHash,
+              itemKey,
+            });
+          }
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt,
+            state: 'approved',
+            variantHash,
+            inputHash: planned.inputHash,
+          });
+          await emit(
+            outputArtifact.id,
+            attempt,
+            'checkpoint_resolved',
+            { resolution: 'approved' },
+            itemKey,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          errors.push({ nodeId: step.id, error: message });
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt,
+            state: 'failed',
+            variantHash,
+            inputHash: planned.inputHash,
+            error: message,
+          });
+        }
+      })();
+      approvalTasks.set(taskKey, promise);
+      void promise.finally(() => {
+        // Do not delete a newer wait for the same item (a rejection re-run registers one).
+        if (approvalTasks.get(taskKey) === promise) approvalTasks.delete(taskKey);
+      });
+    }
 
     const runWholeTask = async (planned: PlannedStep, attempt: number): Promise<void> => {
       const step = planned.node;
@@ -1201,13 +1379,19 @@ export class GraphInterpreter {
       const expectedItems = trialScoped.items;
       const trialTruncated = trialScoped.truncated;
 
+      // Excluded items are the operator's deliberate removal: they leave the fan-in silently
+      // (not a failure) and make the aggregate a subset. Only genuine failures drive the policy.
+      const isFailureState = (state: RunItemState | undefined): boolean =>
+        state === 'failed' || state === 'rejected' || state === 'aborted';
+
       const failedKeys: string[] = [];
       for (const item of expectedItems) {
         const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
-        if (stateRecord !== undefined && failedItemStates.has(stateRecord.state)) {
-          failedKeys.push(item.elementId);
-        }
+        if (isFailureState(stateRecord?.state)) failedKeys.push(item.elementId);
       }
+      const excludedAny = expectedItems.some(
+        (item) => runItems.get(`${step.id}#${item.elementId}`)?.state === 'excluded',
+      );
       const policy: PartialFailurePolicy | undefined = step.partialFailurePolicy;
       if (failedKeys.length > 0) {
         if (policy === undefined || policy === 'pause_for_retry') {
@@ -1224,12 +1408,12 @@ export class GraphInterpreter {
       const outputItems: ArtifactItem[] = [];
       let partialFailure = failedKeys.length > 0;
       for (const item of expectedItems) {
+        const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
+        // Excluded: not fanned in and never a failure.
+        if (stateRecord?.state === 'excluded') continue;
         const key = itemArtifactKey(outputArtifact.id, item.elementId);
         const artifact = itemArtifacts.get(key);
-        const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
-        const failed =
-          (stateRecord !== undefined && failedItemStates.has(stateRecord.state)) ||
-          artifact === undefined;
+        const failed = isFailureState(stateRecord?.state) || artifact === undefined;
         if (!failed && artifact !== undefined) {
           if (artifact.items !== undefined && artifact.items.length > 0) {
             outputItems.push(...artifact.items);
@@ -1273,7 +1457,7 @@ export class GraphInterpreter {
         const validation = validateLineageOutput({
           sourceIds,
           outputItems,
-          mode: trialTruncated || partialFailure ? 'subset' : meta.mode,
+          mode: trialTruncated || partialFailure || excludedAny ? 'subset' : meta.mode,
           ...(meta.filteredCount === undefined ? {} : { filteredCount: meta.filteredCount }),
           ...(meta.totalCount === undefined ? {} : { totalCount: meta.totalCount }),
         });
@@ -1327,7 +1511,8 @@ export class GraphInterpreter {
             attemptsByNode.get(itemArtifactKey(outputArtifact.id, item.elementId)) ?? 0;
           return Math.max(max, value);
         }, 1);
-        const partial = trialTruncated || partialFailure || plannedItems.some((p) => p.partial === true);
+        const partial =
+          trialTruncated || partialFailure || excludedAny || plannedItems.some((p) => p.partial === true);
         aggregate = {
           artifactId: `aggregate:${runId}:${outputArtifact.id}:${aggregateHash.slice(0, 8)}`,
           runId,
@@ -1375,6 +1560,20 @@ export class GraphInterpreter {
         }
         const keys = plannedItems.map((p) => `${stepId}#${p.itemKey ?? ''}`);
         if (!keys.every((key) => attempted.has(key))) continue;
+        // Aggregate only once every item reached a terminal, settled state — never while one is
+        // still computing or parked on a checkpoint. Otherwise a released sibling would fan in
+        // before the operator finished reviewing this node.
+        const notSettled = plannedItems.some((p) => {
+          const state = runItems.get(`${stepId}#${p.itemKey ?? ''}`)?.state;
+          return (
+            state === undefined ||
+            state === 'queued' ||
+            state === 'running' ||
+            state === 'awaiting_approval'
+          );
+        });
+        if (notSettled) continue;
+        if ([...approvalTasks.keys()].some((key) => key.startsWith(`${stepId}#`))) continue;
         if ([...running.values()].some((task) => task.stepId === stepId)) continue;
         aggregated.add(stepId);
         const ok = await aggregateElementStep(plannedItems[0]!.node, plannedItems);
@@ -1407,8 +1606,8 @@ export class GraphInterpreter {
         if (producer === undefined) return 'ready';
         if (failedSteps.has(producer)) return 'blocked';
         if (itemKey !== undefined) {
-          if (itemArtifacts.has(itemArtifactKey(artifactId, itemKey))) return 'ready';
           if (itemFailed(producer, itemKey)) return 'blocked';
+          if (itemReleased(producer, itemKey)) return 'ready';
         }
         return 'waiting';
       };
@@ -1430,7 +1629,9 @@ export class GraphInterpreter {
             if (task.itemKey === undefined) continue;
             const producer = producerStepOfArtifactNode(edge.source);
             if (producer !== undefined && elementSourceEdge(graph, producer) !== undefined) {
-              if (itemArtifacts.has(itemArtifactKey(edge.source, task.itemKey))) continue;
+              // Gate on the item being RELEASED, not merely produced: a pending checkpoint
+              // must not let downstream consume bytes the operator has not approved yet.
+              if (itemReleased(producer, task.itemKey)) continue;
               if (itemFailed(producer, task.itemKey)) return 'blocked';
               const aggregate = artifactsByNode.get(edge.source);
               if (aggregate !== undefined) {
@@ -1506,8 +1707,8 @@ export class GraphInterpreter {
         });
       }
 
-      if (running.size > 0) {
-        await Promise.race([...running.keys()]);
+      if (running.size > 0 || approvalTasks.size > 0) {
+        await Promise.race([...running.keys(), ...approvalTasks.values()]);
         continue;
       }
       // Nothing is running and nothing more is ready: if tasks remain, their upstream failed

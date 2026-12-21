@@ -417,6 +417,37 @@ export interface NodeItemsResponse {
   items: RunNodeItemView[];
 }
 
+/** One per-item review action (Issue #52 stage B, WP-B3). */
+export type ItemApprovalAction = 'adopt' | 'adjust' | 'reject' | 'exclude';
+
+export interface ItemApprovalRequest {
+  action: ItemApprovalAction;
+  /** `reject`: the correction instruction folded into that item's retry. */
+  instruction?: string;
+  /** `adjust`: the operator's edited content written as a manual version before releasing. */
+  editedContent?: string;
+}
+
+export interface BatchItemApprovalRequest {
+  action: 'adopt' | 'exclude';
+  /** Absent means every item currently awaiting approval on the node. */
+  itemKeys?: string[];
+}
+
+export interface AutoReleaseRequest {
+  enabled: boolean;
+}
+
+export interface RetryFailedItemsRequest {
+  /** Absent means every failed item of the node. */
+  itemKeys?: string[];
+}
+
+export interface RetryFailedItemsResponse {
+  runId: string;
+  itemKeys: string[];
+}
+
 /** The new run a single-node rerun started. */
 export interface RerunNodeResponse {
   runId: string;
@@ -728,6 +759,8 @@ export interface PendingApproval {
   runId: string;
   nodeId: string;
   attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for a whole-step checkpoint. */
+  itemKey?: string;
   /** The artifact node whose card the operator should be looking at. */
   artifactNodeId: string;
   /**

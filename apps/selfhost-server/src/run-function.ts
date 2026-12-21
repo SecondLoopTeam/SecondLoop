@@ -3,6 +3,7 @@ import {
   approvals,
   artifacts as artifactsTable,
   frozenLists,
+  runNodeAutoRelease,
   runs,
   sandboxResults,
 } from '@secondloop/db/schema';
@@ -14,6 +15,7 @@ import {
   awaitApproval,
   clearRunSecrets,
   scrubRunText,
+  toPayload,
   type ApprovalSubmittedData,
   type RunRequestedData,
   type SandboxResultData,
@@ -25,6 +27,7 @@ import {
   pickArtifactRow,
   type ApprovalRequester,
   type ArtifactEnvelope,
+  type ApprovalPayload,
   type BlackboardSnapshot,
   type CanvasStreamEvent,
   type GraphIR,
@@ -496,46 +499,121 @@ export function createRunFunction(deps: Dependencies) {
         return outcome;
       };
 
-      const requestApproval: ApprovalRequester = async (request) =>
-        awaitApproval(
-          {
-            // `step.run` hands back a JSON-normalised value; the checkpoint layer only
-            // stores plain payloads, so the cast is at the boundary rather than spread
-            // through the interpreter.
-            step: <T>(id: string, work: () => Promise<T>) =>
-              step.run(id, work) as unknown as Promise<T>,
-            waitForApproval: async (params) => {
-              const received = await step.waitForEvent(params.stepId, {
-                event: APPROVAL_SUBMITTED_EVENT,
-                timeout: params.timeout,
-                // Match on all three keys: a run can have several checkpoints, and a
-                // decision for one node or one attempt must never satisfy another's wait.
-                if: `async.data.runId == "${params.runId}" && async.data.nodeId == "${params.nodeId}" && async.data.attempt == ${params.attempt}`,
-              });
-              return received === null ? null : (received.data as ApprovalSubmittedData);
-            },
-          },
-          {
-            runId,
-            nodeId: request.nodeId,
-            attempt: request.attempt,
-            // Long enough for an operator to answer after a night's sleep; the plan's
-            // cross-day acceptance criterion needs this to survive a restart.
-            timeout: '7d',
-            // Attach the manual row the operator saved while answering, so the interpreter
-            // resumes downstream on the edit. The durable approval event deliberately carries
-            // no artifact (it is a plain signal), and `loadApprovalDecision` reads the decision
-            // back from the `approvals` row — so this is the one place both the fast path and
-            // the reload/durable path converge. Enriching only at insert time would be lost
-            // whenever the decision is recovered from the row. A still-unanswered checkpoint
-            // returns `null` unchanged, so the wait is not short-circuited.
-            loadApproval: async (targetRunId, nodeId, attempt) => {
-              const decided = await loadApprovalDecision(deps, targetRunId, nodeId, attempt);
-              if (decided === null) return null;
-              return withApprovedManualArtifact(deps, targetRunId, nodeId, decided);
-            },
-          },
+      // Resolve the manual artifact a save-and-release wrote for ONE item, scoped to its
+      // itemKey so a sibling item's edit can never leak onto this one.
+      const loadItemManualArtifact = async (
+        targetRunId: string,
+        nodeId: string,
+        itemKey: string,
+      ): Promise<ArtifactEnvelope | undefined> => {
+        const rows = await deps.db
+          .select()
+          .from(artifactsTable)
+          .where(
+            and(
+              eq(artifactsTable.runId, targetRunId),
+              eq(artifactsTable.nodeId, nodeId),
+              eq(artifactsTable.itemKey, itemKey),
+            ),
+          );
+        return pickArtifactRow(
+          rows.map((row) => toEnvelope(row)).filter((row) => row.origin === 'manual'),
         );
+      };
+
+      const requestApproval: ApprovalRequester = async (request) => {
+        const itemKey = request.itemKey;
+
+        // Whole-step checkpoint: a single long durable wait, as before. There is exactly one
+        // per node, so no parallel-wait starvation is possible.
+        if (itemKey === undefined || itemKey === '') {
+          return awaitApproval(
+            {
+              // `step.run` hands back a JSON-normalised value; the checkpoint layer only
+              // stores plain payloads, so the cast is at the boundary rather than spread
+              // through the interpreter.
+              step: <T>(id: string, work: () => Promise<T>) =>
+                step.run(id, work) as unknown as Promise<T>,
+              waitForApproval: async (params) => {
+                const received = await step.waitForEvent(params.stepId, {
+                  event: APPROVAL_SUBMITTED_EVENT,
+                  timeout: params.timeout,
+                  // Match on all three keys: a run can have several checkpoints, and a
+                  // decision for one node or one attempt must never satisfy another's wait.
+                  if: `async.data.runId == "${params.runId}" && async.data.nodeId == "${params.nodeId}" && async.data.attempt == ${params.attempt}`,
+                });
+                return received === null ? null : (received.data as ApprovalSubmittedData);
+              },
+            },
+            {
+              runId,
+              nodeId: request.nodeId,
+              attempt: request.attempt,
+              // Long enough for an operator to answer after a night's sleep; the plan's
+              // cross-day acceptance criterion needs this to survive a restart.
+              timeout: '7d',
+              // Attach the manual row the operator saved while answering, so the interpreter
+              // resumes downstream on the edit. The durable approval event deliberately carries
+              // no artifact (it is a plain signal), and `loadApprovalDecision` reads the decision
+              // back from the `approvals` row — so this is the one place both the fast path and
+              // the reload/durable path converge. Enriching only at insert time would be lost
+              // whenever the decision is recovered from the row. A still-unanswered checkpoint
+              // returns `null` unchanged, so the wait is not short-circuited.
+              loadApproval: async (targetRunId, nodeId, attempt, key) => {
+                const decided = await loadApprovalDecision(deps, targetRunId, nodeId, attempt, key);
+                if (decided === null) return null;
+                return withApprovedManualArtifact(deps, targetRunId, nodeId, decided);
+              },
+            },
+          );
+        }
+
+        // Per-item checkpoint (Issue #52 stage B). Items register concurrently and each waits
+        // on ITS OWN approval event (matched on itemKey), but in bounded slices rather than one
+        // multi-day `waitForEvent`: a parallel wave of item waits must never keep the run
+        // `running` because a sibling item was not the one the operator answered. The row is
+        // read before every slice, so a decision that landed before registration is recovered,
+        // and a stopped run drops out within one slice.
+        const sliceSec = 20;
+        const key = `${request.nodeId}#${itemKey}:${request.attempt}`;
+        const load = async (): Promise<ApprovalPayload | null> => {
+          const decided = await loadApprovalDecision(
+            deps,
+            runId,
+            request.nodeId,
+            request.attempt,
+            itemKey,
+          );
+          if (decided === null) return null;
+          if (decided.decision !== 'approve') return decided;
+          const manual = await loadItemManualArtifact(runId, request.nodeId, itemKey);
+          return manual === undefined ? decided : { ...decided, artifact: manual };
+        };
+        for (let slice = 0; ; slice += 1) {
+          const replayed = await load();
+          if (replayed !== null) return replayed;
+          const received = await step.waitForEvent(`item-approval:wait:${key}:${slice}`, {
+            event: APPROVAL_SUBMITTED_EVENT,
+            timeout: `${sliceSec}s`,
+            if: `async.data.runId == "${runId}" && async.data.nodeId == "${request.nodeId}" && async.data.itemKey == "${itemKey}" && async.data.attempt == ${request.attempt}`,
+          });
+          if (received !== null) {
+            const confirmed = await load();
+            if (confirmed !== null) return confirmed;
+            return toPayload(received.data as ApprovalSubmittedData);
+          }
+          // A stopped run must not keep polling for a decision nobody will send.
+          const aborted = await step.run(`item-approval:abort:${key}:${slice}`, async () => {
+            const found = await deps.db
+              .select({ status: runs.status })
+              .from(runs)
+              .where(eq(runs.id, runId))
+              .limit(1);
+            return found[0]?.status === 'aborted';
+          });
+          if (aborted) return null;
+        }
+      };
 
 
       /**
@@ -553,6 +631,11 @@ export function createRunFunction(deps: Dependencies) {
       // base run. Reading only this run's rows made the seed dispatch with an empty upstream.
       const seedArtifacts = await loadExistingArtifacts(deps, runId, row.baseRunId);
       const itemConcurrency = parseItemConcurrency(process.env['SECONDLOOP_ITEM_CONCURRENCY']);
+
+      // Persisted per-node auto-release (Issue #52 stage B, WP-B3): a toggled node releases its
+      // items without a checkpoint. Read inline (not a step) so a toggle that lands mid-run is
+      // honoured on the next replay; a step memo would freeze the value from the first pass.
+      const autoReleaseNodes = await loadAutoReleaseNodes(deps, runId, graph);
 
       const result = await interpreter.run({
         runId,
@@ -574,6 +657,7 @@ export function createRunFunction(deps: Dependencies) {
           ? {}
           : { frozenLists: new Map(Object.entries(row.frozenArtifacts)) }),
         ...(itemConcurrency === undefined ? {} : { itemConcurrency }),
+        ...(autoReleaseNodes.size === 0 ? {} : { autoReleaseNodes }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         // `single` keeps the walk at the seeded nodes; their dependants come back as
         // `stale` skips, which is how the canvas knows to show them out of date without
@@ -832,4 +916,33 @@ function parseItemConcurrency(raw: string | undefined): number | undefined {
   if (raw === undefined || raw.trim() === '') return undefined;
   const value = Number(raw);
   return Number.isInteger(value) && value >= 1 && value <= 64 ? value : undefined;
+}
+
+/**
+ * Nodes whose items release without a per-item checkpoint for this run (Issue #52 stage B).
+ *
+ * Two sources, unioned: the operator's persisted `run_node_auto_release` toggle and any step
+ * whose graph config already opted in (`config.autoRelease === true`). Keyed by step id, which
+ * is what the interpreter's items carry as their owner.
+ */
+export async function loadAutoReleaseNodes(
+  deps: Dependencies,
+  runId: string,
+  graph: GraphIR,
+): Promise<Set<string>> {
+  const set = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'step') continue;
+    const config = (node as { config?: Record<string, unknown> }).config;
+    if (config?.['autoRelease'] === true) set.add(node.id);
+  }
+  const rows = await deps.db
+    .select()
+    .from(runNodeAutoRelease)
+    .where(eq(runNodeAutoRelease.runId, runId));
+  for (const row of rows) {
+    if (row.enabled) set.add(row.nodeId);
+    else set.delete(row.nodeId);
+  }
+  return set;
 }

@@ -49,8 +49,10 @@ export interface RunRequestedData {
 export interface ApprovalSubmittedData {
   runId: string;
   nodeId: string;
+  /** Per-item checkpoint identity (Issue #52 stage B); absent for whole-step signals. */
+  itemKey?: string;
   attempt: number;
-  decision: 'approve' | 'reject' | 'branch_select';
+  decision: 'approve' | 'reject' | 'branch_select' | 'exclude';
   actorId: string;
   idempotencyKey: string;
   selectedBranchNodeId?: string;
@@ -91,6 +93,7 @@ export function createInngestClient(config: InngestConfig): Inngest {
 export function toApprovalEventData(params: {
   runId: string;
   nodeId: string;
+  itemKey?: string;
   attempt: number;
   decision: ApprovalSubmittedData['decision'];
   actorId: string;
@@ -102,6 +105,7 @@ export function toApprovalEventData(params: {
   return {
     runId: params.runId,
     nodeId: params.nodeId,
+    ...(params.itemKey === undefined || params.itemKey === '' ? {} : { itemKey: params.itemKey }),
     attempt: params.attempt,
     decision: params.decision,
     actorId: params.actorId,

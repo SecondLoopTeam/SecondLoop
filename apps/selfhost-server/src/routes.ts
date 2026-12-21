@@ -8,6 +8,7 @@ import {
   frozenLists,
   nodeExecutions,
   runItems,
+  runNodeAutoRelease,
   runs,
   sandboxResults,
 } from '@secondloop/db/schema';
@@ -30,6 +31,10 @@ import type {
   FreezeListResponse,
   MediaKind,
   GraphIR,
+  ItemApprovalAction,
+  ItemApprovalRequest,
+  BatchItemApprovalRequest,
+  RetryFailedItemsResponse,
   NodeItemsResponse,
   RunItemState,
   RunNodeItemView,
@@ -65,6 +70,7 @@ import {
   isArtifactNode,
   mergeSourceInput,
   normalizeBlackboard,
+  manualInputHash,
   pickArtifactRow,
   registrableDomain,
   relayInputHash,
@@ -1318,10 +1324,20 @@ export function createApiRoutes(deps: Dependencies): Hono {
             edge.kind === 'data',
         )?.target;
     const outputNode = graph.nodes.find((node) => node.id === outputArtifactId);
-    const autoRelease =
-      !(outputNode !== undefined && isArtifactNode(outputNode) && outputNode.requiresApproval === true) ||
+    const requiresApproval =
+      outputNode !== undefined && isArtifactNode(outputNode) && outputNode.requiresApproval === true;
+    const configAutoRelease =
       (graph.nodes.find((node) => node.id === stepId) as { config?: Record<string, unknown> } | undefined)
         ?.config?.['autoRelease'] === true;
+    // The persisted per-node gate is the operator's explicit override (Issue #52 stage B, B3);
+    // it applies to items the node produces after the toggle, across a replay.
+    const autoReleaseRows = await deps.db
+      .select()
+      .from(runNodeAutoRelease)
+      .where(and(eq(runNodeAutoRelease.runId, runId), eq(runNodeAutoRelease.nodeId, stepId)))
+      .limit(1);
+    const autoRelease =
+      !requiresApproval || configAutoRelease || autoReleaseRows[0]?.enabled === true;
 
     const rows = await deps.db
       .select()
@@ -1387,6 +1403,390 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     return c.json({ nodeId: stepId, autoRelease, items } satisfies NodeItemsResponse);
   });
+
+  // ---------------------------------------------------------------------------------------
+  // Per-item review protocol (Issue #52 stage B, WP-B3).
+  //
+  // The four routes below are the server half of the full-screen batch review console: a
+  // per-item checkpoint decision, a bulk adopt/exclude, a persisted auto-release toggle, and
+  // a one-click retry of a node's failed items. Every one is workspace-scoped (a guessed run
+  // id from another tenant answers 404, matching `runInWorkspace`), and each releases exactly
+  // the addressed item — the interpreter schedules that item's downstream on its own.
+  // ---------------------------------------------------------------------------------------
+
+  /** Resolve a canvas node id (step or its produced artifact) to both ids. */
+  const resolveStepArtifactIds = (
+    graph: GraphIR,
+    nodeId: string,
+  ): { stepId: string; outputArtifactId?: string } | undefined => {
+    const addressed = graph.nodes.find((node) => node.id === nodeId);
+    if (addressed === undefined) return undefined;
+    let stepId = addressed.id;
+    if (isArtifactNode(addressed)) {
+      const producer = graph.edges.find(
+        (edge) =>
+          edge.target === addressed.id &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+      if (producer !== undefined) stepId = producer;
+    }
+    const outputArtifactId = isArtifactNode(addressed)
+      ? addressed.id
+      : graph.edges.find(
+          (edge) =>
+            edge.source === stepId &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        )?.target;
+    return { stepId, outputArtifactId };
+  };
+
+  /**
+   * Write the single `manual` row for one item (adjust), scoped to its itemKey.
+   *
+   * Mirrors the whole-artifact save path: the AI row is the cache entry and is never touched,
+   * so this replaces any previous manual row for the same item and carries an
+   * `items: [{ elementId }]` so the fan-in aggregate can still read the edited element.
+   */
+  const writeManualItemArtifact = async (params: {
+    runId: string;
+    outputArtifactId: string;
+    itemKey: string;
+    attempt: number;
+    editedContent: string;
+  }): Promise<ArtifactEnvelope> => {
+    const rows = await deps.db
+      .select()
+      .from(artifactsTable)
+      .where(
+        and(
+          eq(artifactsTable.runId, params.runId),
+          eq(artifactsTable.nodeId, params.outputArtifactId),
+          eq(artifactsTable.itemKey, params.itemKey),
+        ),
+      );
+    const ai = rows.find((row) => row.origin !== 'manual' && row.origin !== 'human_relay');
+    await deps.db
+      .delete(artifactsTable)
+      .where(
+        and(
+          eq(artifactsTable.runId, params.runId),
+          eq(artifactsTable.nodeId, params.outputArtifactId),
+          eq(artifactsTable.itemKey, params.itemKey),
+          eq(artifactsTable.origin, 'manual'),
+        ),
+      );
+    const manualId = randomUUID();
+    const inputHash = manualInputHash(ai?.id ?? `${params.outputArtifactId}#${params.itemKey}`, 1);
+    const type = (ai?.type as ArtifactEnvelope['type'] | undefined) ?? 'text';
+    const summary = params.editedContent;
+    const items = [{ elementId: params.itemKey, title: summary, inline: params.editedContent }];
+    await deps.db.insert(artifactsTable).values({
+      id: manualId,
+      workspaceId: deps.config.workspaceId,
+      runId: params.runId,
+      nodeId: params.outputArtifactId,
+      attempt: ai?.attempt ?? params.attempt,
+      inputHash,
+      type,
+      summary,
+      storageUri: ai?.storageUri ?? `artifact://manual/${params.runId}/${params.outputArtifactId}/${params.itemKey}`,
+      sizeBytes: Buffer.byteLength(params.editedContent, 'utf8'),
+      origin: 'manual',
+      itemKey: params.itemKey,
+      items,
+      previewMeta: { text: params.editedContent },
+    });
+    return {
+      artifactId: manualId,
+      runId: params.runId,
+      nodeId: params.outputArtifactId,
+      attempt: ai?.attempt ?? params.attempt,
+      inputHash,
+      type,
+      summary,
+      storageUri: ai?.storageUri ?? `artifact://manual/${params.runId}/${params.outputArtifactId}/${params.itemKey}`,
+      sizeBytes: Buffer.byteLength(params.editedContent, 'utf8'),
+      origin: 'manual',
+      itemKey: params.itemKey,
+      items,
+      previewMeta: { text: params.editedContent },
+    };
+  };
+
+  /** Latest persisted item row per itemKey for a step. */
+  const latestItemRows = async (runId: string, stepId: string) => {
+    const rows = await deps.db
+      .select()
+      .from(runItems)
+      .where(and(eq(runItems.runId, runId), eq(runItems.nodeId, stepId)));
+    const latest = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      if (row.itemKey === '') continue;
+      const previous = latest.get(row.itemKey);
+      if (previous === undefined || row.attempt >= previous.attempt) latest.set(row.itemKey, row);
+    }
+    return latest;
+  };
+
+  const markItemState = async (
+    runId: string,
+    stepId: string,
+    itemKey: string,
+    attempt: number,
+    state: RunItemState,
+  ): Promise<void> => {
+    await deps.db
+      .update(runItems)
+      .set({ state, updatedAt: new Date() })
+      .where(
+        and(
+          eq(runItems.runId, runId),
+          eq(runItems.nodeId, stepId),
+          eq(runItems.itemKey, itemKey),
+          eq(runItems.attempt, attempt),
+        ),
+      );
+  };
+
+  /**
+   * Decide one item's checkpoint: adopt / adjust / reject / exclude.
+   *
+   * adopt and adjust release the item downstream (adjust first persists the edited content as
+   * the item's manual version, which `run-function` reads back onto the decision); reject
+   * re-runs only this item with the correction; exclude drops it from downstream and the
+   * fan-in. The durable signal carries the itemKey so it wakes exactly this item's wait.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/items/:itemKey/approval', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (!(await runInWorkspace(c.req.param('runId')))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+
+    const runId = c.req.param('runId');
+    const itemKey = c.req.param('itemKey');
+    if (itemKey === '') return c.json({ error: 'itemKey required' }, 400);
+    const body = (await c.req.json().catch(() => ({}))) as ItemApprovalRequest;
+    if (!['adopt', 'adjust', 'reject', 'exclude'].includes(body.action)) {
+      return c.json({ error: 'action must be adopt, adjust, reject or exclude' }, 400);
+    }
+
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const resolved = resolveStepArtifactIds(graph, c.req.param('nodeId'));
+    if (resolved === undefined) return c.json({ error: 'unknown node' }, 404);
+    if (resolved.outputArtifactId === undefined) {
+      return c.json({ error: 'node produces no artifact' }, 400);
+    }
+
+    const latest = await latestItemRows(runId, resolved.stepId);
+    const row = latest.get(itemKey);
+    if (row === undefined) return c.json({ error: 'unknown item' }, 404);
+    const attempt = row.attempt;
+
+    const decisionBase = {
+      actorId: guard.identity.actorId,
+      idempotencyKey: randomUUID(),
+    } as const;
+    let decision: ApprovalPayload;
+    let nextState: RunItemState;
+    if (body.action === 'reject') {
+      decision = {
+        decision: 'reject',
+        ...(typeof body.instruction === 'string' && body.instruction.trim() !== ''
+          ? { revisionInstruction: body.instruction.trim() }
+          : {}),
+        ...decisionBase,
+      };
+      nextState = 'rejected';
+    } else if (body.action === 'exclude') {
+      decision = { decision: 'exclude', ...decisionBase };
+      nextState = 'excluded';
+    } else {
+      if (body.action === 'adjust') {
+        await writeManualItemArtifact({
+          runId,
+          outputArtifactId: resolved.outputArtifactId,
+          itemKey,
+          attempt,
+          editedContent:
+            typeof body.editedContent === 'string' ? body.editedContent : '',
+        });
+      }
+      decision = { decision: 'approve', ...decisionBase };
+      nextState = 'approved';
+    }
+
+    await deps.durableRunner.runner.sendHumanSignal(
+      runId,
+      resolved.outputArtifactId,
+      attempt,
+      decision,
+      itemKey,
+    );
+    await markItemState(runId, resolved.stepId, itemKey, attempt, nextState);
+    return c.json({ ok: true });
+  });
+
+  /**
+   * Bulk adopt or exclude. `itemKeys` absent means every item currently awaiting approval on
+   * the node; an explicit list is used as given (already-filtered by the console's selection).
+   */
+  api.post('/runs/:runId/nodes/:nodeId/items/batch-approval', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (!(await runInWorkspace(c.req.param('runId')))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as BatchItemApprovalRequest;
+    if (body.action !== 'adopt' && body.action !== 'exclude') {
+      return c.json({ error: 'action must be adopt or exclude' }, 400);
+    }
+
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const resolved = resolveStepArtifactIds(graph, c.req.param('nodeId'));
+    if (resolved === undefined) return c.json({ error: 'unknown node' }, 404);
+    if (resolved.outputArtifactId === undefined) {
+      return c.json({ error: 'node produces no artifact' }, 400);
+    }
+
+    const latest = await latestItemRows(runId, resolved.stepId);
+    const requested =
+      Array.isArray(body.itemKeys) && body.itemKeys.length > 0 ? new Set(body.itemKeys) : undefined;
+    let count = 0;
+    for (const [key, row] of latest) {
+      if (requested !== undefined ? !requested.has(key) : row.state !== 'awaiting_approval') {
+        continue;
+      }
+      const decision: ApprovalPayload = {
+        decision: body.action === 'adopt' ? 'approve' : 'exclude',
+        actorId: guard.identity.actorId,
+        idempotencyKey: randomUUID(),
+      };
+      await deps.durableRunner.runner.sendHumanSignal(
+        runId,
+        resolved.outputArtifactId,
+        row.attempt,
+        decision,
+        key,
+      );
+      await markItemState(
+        runId,
+        resolved.stepId,
+        key,
+        row.attempt,
+        body.action === 'adopt' ? 'approved' : 'excluded',
+      );
+      count += 1;
+    }
+    return c.json({ ok: true, count });
+  });
+
+  /** Persist the per-node auto-release gate; items this node produces afterwards skip review. */
+  api.put('/runs/:runId/nodes/:nodeId/auto-release', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (!(await runInWorkspace(c.req.param('runId')))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: unknown };
+    if (typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be a boolean' }, 400);
+    }
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const resolved = resolveStepArtifactIds(graph, c.req.param('nodeId'));
+    if (resolved === undefined) return c.json({ error: 'unknown node' }, 404);
+
+    await deps.db
+      .insert(runNodeAutoRelease)
+      .values({ runId, nodeId: resolved.stepId, enabled: body.enabled, updatedAt: new Date() })
+      .onConflictDoUpdate({
+        target: [runNodeAutoRelease.runId, runNodeAutoRelease.nodeId],
+        set: { enabled: body.enabled, updatedAt: new Date() },
+      });
+    return c.json({ ok: true, enabled: body.enabled });
+  });
+
+  /**
+   * Retry only a node's failed items as a fresh child run.
+   *
+   * Reuses the stage-B seed plumbing: the child run continues `baseRunId`, so the successful
+   * items are served from cache and only `itemSeedKeys` execute fresh. `itemKeys` absent means
+   * every failed/rejected/aborted item of the node.
+   */
+  api.post('/runs/:runId/nodes/:nodeId/items/retry-failed', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (!(await runInWorkspace(c.req.param('runId')))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as { itemKeys?: unknown };
+
+    const found = await deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+      .limit(1);
+    const runRow = found[0];
+    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
+    const graph = runRow.graphSnapshot as GraphIR;
+    const resolved = resolveStepArtifactIds(graph, c.req.param('nodeId'));
+    if (resolved === undefined) return c.json({ error: 'unknown node' }, 404);
+
+    const latest = await latestItemRows(runId, resolved.stepId);
+    const failedStates = new Set<RunItemState>(['failed', 'rejected', 'aborted']);
+    const requested =
+      Array.isArray(body.itemKeys) && body.itemKeys.length > 0
+        ? new Set(body.itemKeys.filter((key): key is string => typeof key === 'string'))
+        : undefined;
+    const itemKeys: string[] = [];
+    for (const [key, row] of latest) {
+      if (requested !== undefined) {
+        if (requested.has(key)) itemKeys.push(key);
+      } else if (failedStates.has(row.state as RunItemState)) {
+        itemKeys.push(key);
+      }
+    }
+    if (itemKeys.length === 0) return c.json({ error: 'no failed items' }, 400);
+
+    const nextRunId = randomUUID();
+    await deps.durableRunner.runner.triggerRun({
+      runId: nextRunId,
+      graphSnapshot: graph,
+      blackboardSnapshot: runRow.blackboardSnapshot as WorkbenchState['blackboard'],
+      startNodeIds: [resolved.stepId],
+      scope: 'downstream',
+      baseRunId: runId,
+      itemSeedKeys: itemKeys,
+    });
+    return c.json({ runId: nextRunId, itemKeys } satisfies RetryFailedItemsResponse, 201);
+  });
+
 
   /**
    * Skip a failed step and continue its downstream from an operator-supplied artifact.

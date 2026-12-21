@@ -17,6 +17,7 @@ export async function loadApprovalDecision(
   runId: string,
   nodeId: string,
   attempt: number,
+  itemKey?: string,
 ): Promise<ApprovalPayload | null> {
   const rows = await deps.db
     .select()
@@ -25,6 +26,7 @@ export async function loadApprovalDecision(
       and(
         eq(approvals.runId, runId),
         eq(approvals.nodeId, nodeId),
+        eq(approvals.itemKey, itemKey ?? ''),
         eq(approvals.attempt, attempt),
       ),
     )

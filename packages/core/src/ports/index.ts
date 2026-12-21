@@ -86,6 +86,8 @@ export interface DurableRunnerPort {
     nodeId: string,
     attempt: number,
     decision: ApprovalPayload,
+    /** Per-item checkpoint identity (Issue #52 stage B); absent for whole-step signals. */
+    itemKey?: string,
   ): Promise<void>;
   sendSandboxResult(params: SendSandboxResultParams): Promise<void>;
 }

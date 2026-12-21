@@ -309,6 +309,28 @@ export const runItems = pgTable(
 );
 
 /**
+ * Persisted per-node auto-release gate (Issue #52 stage B, WP-B3).
+ *
+ * `GET .../items` derives `autoRelease` from whether the output artifact requires approval;
+ * this row is the operator's explicit override. When `enabled` is set for a `(run, node)` every
+ * item the node produces from then on releases without a per-item checkpoint (the whole-step
+ * key uses `node_id` with an empty `item_key` so it never collides with an item row).
+ *
+ * Keyed by `(run_id, node_id)` and upserted in one statement (no transaction, matching the
+ * rest of the schema); never updated outside the `PUT .../auto-release` route.
+ */
+export const runNodeAutoRelease = pgTable(
+  'run_node_auto_release',
+  {
+    runId: text('run_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    enabled: boolean('enabled').notNull().default(false),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.nodeId] })],
+);
+
+/**
  * A frozen intermediate list used as test data (Issue #52 stage B).
  *
  * Freezing copies one step's produced list artifact (its `items[]` and envelope) into an

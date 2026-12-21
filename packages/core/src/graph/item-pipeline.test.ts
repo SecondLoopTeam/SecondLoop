@@ -763,3 +763,229 @@ describe('same-source lineage validation', () => {
     expect(result.artifactsByNode.has('a-out')).toBe(false);
   });
 });
+
+/**
+ * Issue #52 stage B, WP-B3: concurrent per-item checkpoints.
+ *
+ * The item scheduler parks every item on its own checkpoint WITHOUT holding a compute slot,
+ * releases exactly the item the operator answered, re-runs only a rejected item, and drops an
+ * excluded item from the fan-in. These exercise the in-memory repository seam so the state
+ * machine and release gating are the real ones.
+ */
+
+function withApprovalOn(graph: GraphIR, artifactId: string): GraphIR {
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) =>
+      node.id === artifactId ? { ...node, requiresApproval: true } : node,
+    ),
+  };
+}
+
+function approveDecision(itemKey: string) {
+  return {
+    decision: 'approve' as const,
+    actorId: 'operator',
+    idempotencyKey: `approve:${itemKey}`,
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+describe('item checkpoints (WP-B3)', () => {
+  it('registers every item pending concurrently even when item concurrency is 1', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const requested: string[] = [];
+    const gates = new Map<string, () => void>();
+
+    const runPromise = interpreter.run({
+      runId: 'run-concurrent-pending',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 1,
+      executeNode: succeedItems(),
+      requestApproval: async (request) => {
+        const key = request.itemKey ?? '';
+        requested.push(key);
+        await new Promise<void>((resolve) => gates.set(key, resolve));
+        return approveDecision(key);
+      },
+    });
+
+    // With a compute slot of 1, a serialized checkpoint would only ever show e1 here.
+    await waitFor(() => requested.length === 3);
+    expect(new Set(requested)).toEqual(new Set(['e1', 'e2', 'e3']));
+    for (const resolve of gates.values()) resolve();
+    const result = await runPromise;
+    expect(result.status).toBe('succeeded');
+    expect(
+      result.runItems
+        ?.filter((entry) => entry.nodeId === 's-a')
+        .every((entry) => entry.state === 'approved'),
+    ).toBe(true);
+  });
+
+  it('releasing one item runs only that item\'s downstream, not its sibling', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(chainGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const bStarted: string[] = [];
+    let releaseE2: () => void = () => {};
+    const e2Gate = new Promise<void>((resolve) => {
+      releaseE2 = resolve;
+    });
+
+    const runPromise = interpreter.run({
+      runId: 'run-single-release',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        if (context.planned.node.id === 's-b') bStarted.push(itemKey);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e2') await e2Gate;
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+
+    await waitFor(() => bStarted.includes('e1'));
+    expect(bStarted).not.toContain('e2');
+    releaseE2();
+    const result = await runPromise;
+    expect(result.status).toBe('succeeded');
+    expect(bStarted.sort()).toEqual(['e1', 'e2']);
+  });
+
+  it('reject re-runs only the rejected item with the correction folded into its input hash', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const calls: Array<{ itemKey: string; attempt: number; hash: string; revision: string[] }> = [];
+    const approvalCount = new Map<string, number>();
+
+    const result = await interpreter.run({
+      runId: 'run-reject-one',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        calls.push({
+          itemKey: context.itemKey ?? '',
+          attempt: context.attempt,
+          hash: context.planned.inputHash,
+          revision: [...context.revisionInstructions],
+        });
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, context.itemKey ?? '', context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        const key = request.itemKey ?? '';
+        const n = (approvalCount.get(key) ?? 0) + 1;
+        approvalCount.set(key, n);
+        if (key === 'e1' && n === 1) {
+          return {
+            decision: 'reject',
+            actorId: 'operator',
+            idempotencyKey: 'reject-e1',
+            revisionInstruction: 'make it shorter',
+          };
+        }
+        return approveDecision(key);
+      },
+    });
+
+    const e1Calls = calls.filter((call) => call.itemKey === 'e1');
+    const e2Calls = calls.filter((call) => call.itemKey === 'e2');
+    expect(e1Calls.map((call) => call.attempt)).toEqual([1, 2]);
+    expect(e2Calls.map((call) => call.attempt)).toEqual([1]);
+    expect(e1Calls[1]?.revision).toEqual(['make it shorter']);
+    expect(e1Calls[0]?.hash).not.toBe(e1Calls[1]?.hash);
+    expect(result.status).toBe('succeeded');
+  });
+
+  it('excludes an item from the fan-in aggregate and downstream', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(chainGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const bStarted: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-exclude',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        if (context.planned.node.id === 's-b') bStarted.push(context.itemKey ?? '');
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, context.itemKey ?? '', context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e2') {
+          return { decision: 'exclude', actorId: 'operator', idempotencyKey: 'exclude-e2' };
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    const aggregate = result.artifactsByNode.get('a-mid');
+    expect(aggregate?.items?.map((item) => item.elementId)).toEqual(['e1', 'e3']);
+    expect(bStarted.sort()).toEqual(['e1', 'e3']);
+  });
+
+  it('auto-release lets every item through without a checkpoint', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    let approvals = 0;
+
+    const result = await interpreter.run({
+      runId: 'run-auto-release',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      autoReleaseNodes: new Set(['s-a']),
+      executeNode: succeedItems(),
+      requestApproval: async () => {
+        approvals += 1;
+        return null;
+      },
+    });
+
+    expect(approvals).toBe(0);
+    expect(result.status).toBe('succeeded');
+    expect(
+      result.runItems
+        ?.filter((entry) => entry.nodeId === 's-a')
+        .every((entry) => entry.state === 'succeeded'),
+    ).toBe(true);
+  });
+});
