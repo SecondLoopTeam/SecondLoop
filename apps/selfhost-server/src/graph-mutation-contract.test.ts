@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphMutation } from '@secondloop/core';
 import {
+  GRAPH_MUTATION_HARD_RULES,
+  GRAPH_MUTATION_SHAPES,
+  STEP_PROVENANCE_RULES,
   validateEnvBindingKinds,
   validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
+import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 
 /**
  * Regression tests for the P0-1 #3 / P2-5 gates: a step binding may not relabel a real secret
@@ -91,5 +95,41 @@ describe('validateStepConfigForAgent — business key names (P2-5)', () => {
     expect(
       validateStepConfigForAgent({ envBindings: { 'process.env': { kind: 'plain', ref: 'x' } } }),
     ).not.toBeNull();
+  });
+});
+
+
+describe('step provenance contract (Issue #51)', () => {
+  it('documents the skill shape as public-by-default and the fork shape requirements', () => {
+    const shapes = GRAPH_MUTATION_SHAPES.join('\n');
+    expect(shapes).toMatch(/"kind":"skill".*公共技能.*forkSkillVariant/su);
+    expect(shapes).toMatch(/forkSkillVariant.*nodeId 必须已存在.*skillMarkdown 必须非空/su);
+    expect(shapes).toMatch(/forkSkillVariant.*scripts.*inputs.*outputs/su);
+  });
+
+  it('keeps provenance rules out of the structural hard rules to avoid duplicate prompt entries', () => {
+    const rules = GRAPH_MUTATION_HARD_RULES.join('\n');
+    expect(rules).not.toContain('三态分流');
+    expect(rules).not.toContain('role=meta');
+    expect(rules).not.toContain('不得编造 skillId');
+    expect(rules).not.toContain('forkSkillVariant');
+  });
+
+  it('states the three-way routing, meta isolation, no-invented-skillId and browser wording in the shared provenance rules', () => {
+    const rules = STEP_PROVENANCE_RULES.join('\n');
+    expect(rules).toContain('步骤来源三态分流与元技能隔离');
+    expect(rules).toContain('业务公共步骤直用 vs 微调 fork');
+    expect(rules).toContain('直接 addStep');
+    expect(rules).toContain('forkSkillVariant');
+    expect(rules).toContain('系统元技能（role=meta）默认屏蔽');
+    expect(rules).toContain('绝不编造 skillId');
+    expect(rules).toContain('若已有精确匹配的业务公共浏览器步骤优先直用');
+    expect(rules).toContain('使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`');
+  });
+
+  it('scopes the skill authoring contract to kind:"skill" steps and published packages', () => {
+    expect(SKILL_AUTHORING_RULES).not.toContain('every step node is a skill');
+    expect(SKILL_AUTHORING_RULES).toContain('kind:"skill"');
+    expect(SKILL_AUTHORING_RULES).toContain('kind:"light"');
   });
 });

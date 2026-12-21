@@ -12,6 +12,7 @@ import type {
   EnvironmentVariableMeta,
   GraphIR,
   GraphMutation,
+  ProvenanceSkill,
   PutEnvironmentVariableParams,
   SkillSummary,
   StepNode,
@@ -262,6 +263,7 @@ const BROWSER_SKILL: SkillSummary = {
   uri: 'skill://douyin-crawl',
   name: 'douyin-crawl',
   description: '采集抖音后台数据',
+  role: 'business',
   allowedTools: ['browser_goto', 'browser_snapshot'],
   executionTier: 'agentic',
   inputs: [],
@@ -813,6 +815,80 @@ describe('bind_step_environment 环境变量绑定', () => {
       targetKind: 'env_var',
       targetKey: 'BRAND_NAME',
     });
+  });
+
+  it('returns the full mutations list including an auto-derived forkSkillVariant for a base skill', async () => {
+    const baseMarkdown = `---
+name: browser-agent
+description: 通用浏览器能力底板
+role: base
+allowedTools:
+  - browser_goto
+  - browser_snapshot
+executionTier: agentic
+inputs: []
+outputs:
+  - slot: data
+    label: Data
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+configSchema:
+  - key: objective
+    label: Objective
+    type: string
+    required: false
+---
+
+# 底板
+`;
+    const baseSkill: SkillSummary = {
+      uri: 'skill://browser-agent',
+      name: 'browser-agent',
+      description: '通用浏览器能力底板',
+      role: 'base',
+      allowedTools: ['browser_goto', 'browser_snapshot'],
+      executionTier: 'agentic',
+      inputs: [],
+      outputs: BROWSER_SKILL.outputs,
+      configSchema: BROWSER_SKILL.configSchema,
+    };
+    const { graph, step } = makeBrowserGraph();
+    const baseStep: StepNode = {
+      ...step,
+      skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
+    };
+    const baseGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((node) => (node.id === step.id ? baseStep : node)),
+    };
+    const environment = summarizeEnvironmentVariables([
+      makeMeta('BRAND_NAME', 'plain', { value: '默认品牌' }),
+    ]);
+    const provenance: ProvenanceSkill = {
+      name: 'browser-agent',
+      role: 'base',
+      executionTier: 'agentic',
+      skillMarkdown: baseMarkdown,
+    };
+    const runtime = makeRuntime({
+      snapshot: makeSnapshot({
+        graph: baseGraph,
+        skills: [baseSkill],
+        provenanceSkills: [provenance],
+        environment,
+      }),
+    });
+
+    const result = await bindStepEnvironment(runtime, { nodeId: step.id, envKey: 'BRAND_NAME' });
+
+    expect(result.ok).toBe(true);
+    expect(result.mutation).toMatchObject({ kind: 'updateStep', nodeId: step.id });
+    const mutations = result.mutations as GraphMutation[];
+    expect(mutations.map((mutation) => mutation.kind)).toEqual(['updateStep', 'forkSkillVariant']);
+    const fork = mutations[1];
+    expect(fork?.kind === 'forkSkillVariant' ? fork.skillMarkdown : '').toContain('browser_goto');
   });
 
   it('binds a secret by key without reading its value, and rejects an unknown key', async () => {

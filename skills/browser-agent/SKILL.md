@@ -1,6 +1,7 @@
 ---
 name: browser-agent
 description: A general autonomous browser agent that opens the web, searches for the target site when no URL is given, interacts with pages through the controlled browser tools, and writes report.json, report.md and manifest.json to /workspace/output.
+role: base
 prefetchInputs: false
 allowedTools:
   - read_file

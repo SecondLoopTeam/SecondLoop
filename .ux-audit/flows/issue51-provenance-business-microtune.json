@@ -1,0 +1,62 @@
+{
+  "targetType": "web",
+  "name": "issue51-provenance-business-microtune",
+  "description": "Issue #51 业务公共步骤微调转「定制」：文本要点总结（3 条定制）图步骤徽标为「定制」（非公共），抽屉展示本图定制指令与更换技能（来源 text-bullet-summary）。",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/?graph=0e086edf-ca5b-47b7-bce1-cf38821aabbe",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=0e086edf-ca5b-47b7-bce1-cf38821aabbe"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "custom-word",
+      "action": "assert",
+      "expect": {
+        "text": "定制"
+      }
+    },
+    {
+      "name": "open-step",
+      "action": "click",
+      "target": "总结为 3 条编号要点"
+    },
+    {
+      "name": "goto-settings",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "drawer-custom-label",
+      "action": "assert",
+      "expect": {
+        "text": "本图定制指令"
+      }
+    },
+    {
+      "name": "drawer-switch-skill",
+      "action": "assert",
+      "expect": {
+        "text": "更换技能"
+      }
+    }
+  ]
+}

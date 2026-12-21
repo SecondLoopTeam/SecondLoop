@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -11,7 +12,12 @@ import type {
   SkillVariantPackage,
   StepNode,
 } from '@secondloop/core';
-import { SKILL_EVOLVE_REQUESTED_EVENT } from '@secondloop/core';
+import {
+  SKILL_EVOLVE_REQUESTED_EVENT,
+  applyMutations,
+  enforceStepProvenance,
+  type GraphMutation,
+} from '@secondloop/core';
 import type { SkillSelfTestRequest, SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
@@ -235,6 +241,8 @@ interface HarnessOptions {
   runId?: string;
   nodeId?: string;
   attempt?: number;
+  /** Override the saved draft graph (defaults to the writer variant fixture). */
+  graph?: GraphIR;
 }
 
 async function withEvolveHarness(
@@ -253,7 +261,7 @@ async function withEvolveHarness(
     const runId = options.runId ?? 'run-1';
     const nodeId = options.nodeId ?? 's-1';
     const attempt = options.attempt ?? 1;
-    const graph = graphWith(previousPackage());
+    const graph = options.graph ?? graphWith(previousPackage());
     const blackboard = {
       version: 1,
       contentHash: 'h',
@@ -372,6 +380,75 @@ describe('skill evolution engine', () => {
         expect(proposalRows).toHaveLength(1);
         expect(proposalRows[0]?.status).toBe('applied');
         expect(proposalRows[0]?.summary).toContain('元素定位失败');
+        expect(log).toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('evolves a browser-agent variant auto-derived from the real SKILL.md (Issue #51 F1-C1)', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const browserMarkdown = await readFile(
+      fileURLToPath(new URL('../../../skills/browser-agent/SKILL.md', import.meta.url)),
+      'utf8',
+    );
+    const baseGraph = graphWith(previousPackage());
+    const baseNode = baseGraph.nodes.find((node) => node.id === 's-1') as StepNode;
+    const objectiveUrl = 'https://www.douyin.com/user/MS4wLjABAAAA?sec_uid=123456789';
+    const browserNode: StepNode = {
+      ...baseNode,
+      label: '采集抖音点赞数',
+      executionTier: 'fast',
+      skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
+      config: { objective: `采集抖音主页最近 20 条视频点赞数 ${objectiveUrl}` },
+    };
+    const baseWithBrowser: GraphIR = {
+      ...baseGraph,
+      nodes: baseGraph.nodes.map((node) => (node.id === 's-1' ? browserNode : node)),
+    };
+    const mutations: GraphMutation[] = [
+      {
+        kind: 'updateStep',
+        nodeId: 's-1',
+        patch: { config: browserNode.config },
+      },
+    ];
+    const enforced = enforceStepProvenance(mutations, {
+      skills: [
+        {
+          name: 'browser-agent',
+          role: 'base',
+          executionTier: 'agentic',
+          skillMarkdown: browserMarkdown,
+        },
+      ],
+      allowMeta: false,
+      graph: baseWithBrowser,
+    });
+    expect(enforced.derived).toEqual([{ nodeId: 's-1', baseSkillId: 'browser-agent' }]);
+    const graph = applyMutations(baseWithBrowser, enforced.mutations).graph;
+    const derivedNode = graph.nodes.find((node) => node.id === 's-1') as StepNode;
+    const derivedMarkdown = derivedNode.skillRef?.variant?.skillMarkdown ?? '';
+    expect(derivedMarkdown).toContain(objectiveUrl);
+    expect(derivedNode.executionTier).toBe('agentic');
+
+    await withEvolveHarness(
+      {
+        graph,
+        replies: [
+          candidateReply({
+            skillMarkdown: `${derivedMarkdown}\n\n补充：只提取列表页可见字段。`,
+            scripts: {},
+          }),
+        ],
+        selfTestRunner: okRunner(),
+      },
+      async ({ deps, llmCalls, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.reason).not.toBe('step node has no draft-private variant');
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
         expect(log).toHaveBeenCalled();
       },
     );

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { StepNode } from '@secondloop/core';
 import {
+  SOURCE_BADGE,
+  SOURCE_LABEL,
   canPublish,
   configFields,
+  isSkillUnavailable,
   parseConfigValue,
   planPublish,
   planStepEdit,
@@ -10,6 +13,7 @@ import {
   sourceOf,
   stepSource,
 } from './skill-variant.js';
+import type { SkillAvailability } from './skill-variant.js';
 
 function step(overrides: Partial<StepNode> = {}): StepNode {
   return {
@@ -71,6 +75,99 @@ describe('stepSource', () => {
     expect(sourceOf('skill', false)).toBe('public');
     expect(sourceOf('skill', true)).toBe('variant');
     expect(sourceOf('light', false)).toBe('light');
+  });
+
+  it('classifies a missing public skill as unavailable only once the list is loaded', () => {
+    const availability: SkillAvailability = {
+      knownSkillIds: new Set(['note-writer']),
+      loaded: true,
+    };
+    expect(stepSource(step(), availability)).toBe('public');
+    expect(stepSource(step({ skillRef: { skillId: 'deleted-skill', skillVersion: '1' } }), availability)).toBe(
+      'unavailable',
+    );
+    // Loading or failed list must never flag a step as broken.
+    expect(
+      stepSource(step({ skillRef: { skillId: 'deleted-skill', skillVersion: '1' } }), {
+        knownSkillIds: new Set(['note-writer']),
+        loaded: false,
+      }),
+    ).toBe('public');
+    expect(stepSource(step({ skillRef: { skillId: 'deleted-skill', skillVersion: '1' } }))).toBe(
+      'public',
+    );
+  });
+
+  it('leaves variants and light steps untouched by availability', () => {
+    const missing: SkillAvailability = { knownSkillIds: new Set(), loaded: true };
+    expect(
+      stepSource(
+        step({
+          skillRef: {
+            skillId: 'deleted-skill',
+            skillVersion: '1',
+            variant: {
+              baseSkillId: 'deleted-skill',
+              baseSkillVersion: '1',
+              variantId: 'writer-variant',
+              skillMarkdown: '# derived',
+              inputs: [],
+              outputs: [],
+            },
+          },
+        }),
+        missing,
+      ),
+    ).toBe('variant');
+    expect(
+      stepSource(step({ kind: 'light', lightSpec: { mode: 'inline_prompt', prompt: 'x' } }), missing),
+    ).toBe('light');
+  });
+
+  it('classifies the card-side source as unavailable when the skill is missing', () => {
+    expect(sourceOf('skill', false, true)).toBe('unavailable');
+    expect(sourceOf('skill', false, false)).toBe('public');
+    expect(sourceOf('skill', true, true)).toBe('variant');
+    expect(sourceOf('light', false, true)).toBe('light');
+    expect(SOURCE_BADGE.unavailable).toBe('技能不可用');
+    expect(SOURCE_LABEL.unavailable).toBe('技能不可用');
+  });
+});
+
+describe('isSkillUnavailable', () => {
+  const loaded = (ids: string[]): SkillAvailability => ({ knownSkillIds: new Set(ids), loaded: true });
+
+  it('is true only for an unknown public skill while the list is loaded', () => {
+    const missing = step({ skillRef: { skillId: 'deleted-skill', skillVersion: '1' } });
+    expect(isSkillUnavailable(missing, loaded(['note-writer']))).toBe(true);
+    expect(isSkillUnavailable(step(), loaded(['note-writer']))).toBe(false);
+  });
+
+  it('does not report when the list is not loaded or absent', () => {
+    const missing = step({ skillRef: { skillId: 'deleted-skill', skillVersion: '1' } });
+    expect(isSkillUnavailable(missing, { knownSkillIds: new Set(), loaded: false })).toBe(false);
+    expect(isSkillUnavailable(missing)).toBe(false);
+  });
+
+  it('ignores variants and light steps', () => {
+    const variant = step({
+      skillRef: {
+        skillId: 'deleted-skill',
+        skillVersion: '1',
+        variant: {
+          baseSkillId: 'deleted-skill',
+          baseSkillVersion: '1',
+          variantId: 'writer-variant',
+          skillMarkdown: '# derived',
+          inputs: [],
+          outputs: [],
+        },
+      },
+    });
+    expect(isSkillUnavailable(variant, loaded([]))).toBe(false);
+    expect(
+      isSkillUnavailable(step({ kind: 'light', lightSpec: { mode: 'inline_prompt', prompt: 'x' } }), loaded([])),
+    ).toBe(false);
   });
 });
 

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
@@ -154,7 +156,7 @@ interface Harness {
 function makeHarness(
   db: PgDatabase<any>,
   gateway: { invokeFastNode: (params: any) => Promise<any> },
-  extra: { credentialResolver?: unknown } = {},
+  extra: { credentialResolver?: unknown; skillsRoot?: string } = {},
 ): Harness {
   const store = createSelfhostBuildJobStore({ db: db as never });
   const bus = createSelfhostBuildEventBus({ db: db as never });
@@ -166,7 +168,7 @@ function makeHarness(
       workspaceId: 'ws-1',
       actorId: 'operator',
       signingSecret: 'secret',
-      skillsRoot: '/tmp/secondloop-test-no-skills',
+      skillsRoot: extra.skillsRoot ?? '/tmp/secondloop-test-no-skills',
       llm: { baseUrl: '', apiKey: '', defaultModel: '' },
       imageModel: '',
     },
@@ -240,46 +242,62 @@ describe('build jobs — secret scrubbing end to end', () => {
   it('never leaks a registered plaintext into build_events, round_log, last_valid_draft, or the stream', async () => {
     await withDb(async (db, sql) => {
       const SECRET = 'SUPER_SECRET_TOKEN_9x';
-      const harness = makeHarness(db, {
-        invokeFastNode: async (params: any) => {
-          await params.onReasoning?.(`思考：使用 ${SECRET} 登录`);
-          await params.onDelta?.(`草稿 ${SECRET}`);
-          return { outputText: JSON.stringify(invalidReplyEchoing(SECRET)), usage: emptyUsage };
-        },
-      });
-      const job = await harness.store.create({
-        workspaceId: 'ws-1',
-        graphId: 'g-secret',
-        instruction: `用 ${SECRET} 建流`,
-        attachments: [],
-      });
-      registerRunSecret(job.creationId, SECRET);
+      // The reply must pass the provenance gate (known skill) so the round fails validation
+      // and still produces a draft snapshot whose scrubbing this test pins.
+      const skillsRoot = await mkdtemp(join(tmpdir(), 'sl-build-scrub-skills-'));
+      try {
+        await mkdir(join(skillsRoot, 'web-researcher'));
+        await writeFile(
+          join(skillsRoot, 'web-researcher', 'SKILL.md'),
+          '---\nname: web-researcher\ndescription: 网页研究\nrole: business\nexecutionTier: agentic\ninputs: []\noutputs:\n  - slot: report\n    label: Report\n    required: true\n    dataType:\n      media: json\n      cardinality: single\nconfigSchema: []\n---\n\n# 研究\n',
+        );
+        const harness = makeHarness(
+          db,
+          {
+            invokeFastNode: async (params: any) => {
+              await params.onReasoning?.(`思考：使用 ${SECRET} 登录`);
+              await params.onDelta?.(`草稿 ${SECRET}`);
+              return { outputText: JSON.stringify(invalidReplyEchoing(SECRET)), usage: emptyUsage };
+            },
+          },
+          { skillsRoot },
+        );
+        const job = await harness.store.create({
+          workspaceId: 'ws-1',
+          graphId: 'g-secret',
+          instruction: `用 ${SECRET} 建流`,
+          attachments: [],
+        });
+        registerRunSecret(job.creationId, SECRET);
 
-      // A repeated identical failure pauses on round 2 but has already persisted drafts + events.
-      await runBuildJob(harness.deps, job.creationId);
-      const paused = await harness.store.get(job.creationId);
-      expect(paused?.status).toBe('paused_duplicate');
-      expect(paused?.lastValidDraft).not.toBeNull();
+        // A repeated identical failure pauses on round 2 but has already persisted drafts + events.
+        await runBuildJob(harness.deps, job.creationId);
+        const paused = await harness.store.get(job.creationId);
+        expect(paused?.status).toBe('paused_duplicate');
+        expect(paused?.lastValidDraft).not.toBeNull();
 
-      // 1) raw build_events payloads
-      const rows = await sql`SELECT payload::text AS payload FROM build_events WHERE creation_id = ${job.creationId}`;
-      expect(rows.length).toBeGreaterThan(0);
-      for (const row of rows) expect(String(row.payload)).not.toContain(SECRET);
-      expect(rows.some((row) => String(row.payload).includes('***'))).toBe(true);
+        // 1) raw build_events payloads
+        const rows = await sql`SELECT payload::text AS payload FROM build_events WHERE creation_id = ${job.creationId}`;
+        expect(rows.length).toBeGreaterThan(0);
+        for (const row of rows) expect(String(row.payload)).not.toContain(SECRET);
+        expect(rows.some((row) => String(row.payload).includes('***'))).toBe(true);
 
-      // 2) round_log + last_valid_draft on the row
-      expect(JSON.stringify(paused?.roundLog)).not.toContain(SECRET);
-      expect(JSON.stringify(paused?.lastValidDraft)).not.toContain(SECRET);
+        // 2) round_log + last_valid_draft on the row
+        expect(JSON.stringify(paused?.roundLog)).not.toContain(SECRET);
+        expect(JSON.stringify(paused?.lastValidDraft)).not.toContain(SECRET);
 
-      // 3) GET stream — the replayed backlog (scrubbed at write time) has no plaintext.
-      const app = createBuildRoutes(harness.deps);
-      const streamRes = await app.request(
-        new Request(`http://127.0.0.1/build-jobs/${job.creationId}/stream?afterSeq=0&token=test`),
-      );
-      expect(streamRes.status).toBe(200);
-      const streamText = await readFirstSseFrame(streamRes);
-      expect(streamText).not.toContain(SECRET);
-      harness.bus.closeAll();
+        // 3) GET stream — the replayed backlog (scrubbed at write time) has no plaintext.
+        const app = createBuildRoutes(harness.deps);
+        const streamRes = await app.request(
+          new Request(`http://127.0.0.1/build-jobs/${job.creationId}/stream?afterSeq=0&token=test`),
+        );
+        expect(streamRes.status).toBe(200);
+        const streamText = await readFirstSseFrame(streamRes);
+        expect(streamText).not.toContain(SECRET);
+        harness.bus.closeAll();
+      } finally {
+        await rm(skillsRoot, { recursive: true, force: true });
+      }
     });
   });
 
@@ -959,5 +977,185 @@ describe('build jobs — async naming (Issue #41)', () => {
       spy?.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+
+describe('build jobs — step provenance (Issue #51)', () => {
+  const BASE_SKILL_MARKDOWN = `---
+name: browser-agent
+description: 通用浏览器能力底板
+role: base
+allowedTools:
+  - browser_goto
+  - browser_snapshot
+executionTier: agentic
+inputs: []
+outputs:
+  - slot: report
+    label: Report
+    required: true
+    dataType:
+      media: json
+      cardinality: single
+configSchema:
+  - key: objective
+    label: Objective
+    type: string
+    required: false
+---
+
+# 通用浏览器底板
+`;
+
+  const BASE_SKILL_REPLY = {
+    summary: '用浏览器底板采集抖音点赞数',
+    mutations: [
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'brief',
+          nodeType: 'artifact',
+          label: '需求',
+          dataType: { media: 'markdown', cardinality: 'single' },
+          sourceInput: { value: '给定一个抖音账号，抓取主页最近 20 条视频点赞数' },
+        },
+      },
+      {
+        kind: 'addStep',
+        node: {
+          id: 's-browser',
+          nodeType: 'step',
+          label: '采集抖音点赞数',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' },
+          inputs: [
+            {
+              slot: 'brief',
+              label: '需求',
+              required: true,
+              dataType: { media: 'markdown', cardinality: 'single' },
+            },
+          ],
+          outputs: [
+            {
+              slot: 'report',
+              label: '报告',
+              required: true,
+              dataType: { media: 'json', cardinality: 'single' },
+            },
+          ],
+          config: { objective: '采集抖音主页最近 20 条视频点赞数' },
+          budget: { maxTokens: 8192 },
+        },
+      },
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'report',
+          nodeType: 'artifact',
+          label: '报告',
+          dataType: { media: 'json', cardinality: 'single' },
+        },
+      },
+      { kind: 'connect', edge: { source: 'brief', target: 's-browser', slot: 'brief' } },
+      { kind: 'connect', edge: { source: 's-browser', target: 'report', slot: 'report' } },
+    ],
+  };
+
+  it('persists an auto-derived private variant for a base skill with zero extra model rounds', async () => {
+    const skillsRoot = await mkdtemp(join(tmpdir(), 'secondloop-build-skills-'));
+    try {
+      await mkdir(join(skillsRoot, 'browser-agent'));
+      await writeFile(join(skillsRoot, 'browser-agent', 'SKILL.md'), BASE_SKILL_MARKDOWN);
+      await withDb(async (db) => {
+        let calls = 0;
+        const harness = makeHarness(
+          db,
+          {
+            invokeFastNode: async () => {
+              calls += 1;
+              return { outputText: JSON.stringify(BASE_SKILL_REPLY), usage: emptyUsage };
+            },
+          },
+          { skillsRoot },
+        );
+        const job = await harness.store.create({
+          workspaceId: 'ws-1',
+          graphId: 'g-provenance',
+          instruction: '给定一个抖音账号，抓取主页最近 20 条视频点赞数',
+          attachments: [],
+        });
+        await runBuildJob(harness.deps, job.creationId);
+
+        const settled = await harness.store.get(job.creationId);
+        expect(settled?.status).toBe('completed');
+        expect(calls).toBe(1);
+        const graph = harness.saved[0]?.graph;
+        const step = graph?.nodes.find((node) => node.id === 's-browser');
+        expect(step?.nodeType).toBe('step');
+        if (step?.nodeType !== 'step') throw new Error('expected step node');
+        expect(step.skillRef?.variant?.baseSkillId).toBe('browser-agent');
+        expect(step.skillRef?.variant?.skillMarkdown).toContain('browser_goto');
+        expect(step.skillRef?.variant?.skillMarkdown).toContain('## 本工作流任务指令');
+        expect(settled?.roundLog[0]?.validatorReason).toBeUndefined();
+        harness.bus.closeAll();
+      });
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not publish draft_ready or persist a last_valid_draft for a provenance-rejected paused build', async () => {
+    await withDb(async (db) => {
+      const invalidReply = {
+        summary: '使用不存在的技能',
+        mutations: [
+          {
+            kind: 'addStep',
+            node: {
+              id: 's-ghost',
+              nodeType: 'step',
+              label: '编造步骤',
+              kind: 'skill',
+              executionTier: 'agentic',
+              skillRef: { skillId: 'ghost-skill', skillVersion: '1.0.0' },
+              inputs: [],
+              outputs: [
+                {
+                  slot: 'report',
+                  label: '报告',
+                  required: true,
+                  dataType: { media: 'json', cardinality: 'single' },
+                },
+              ],
+              config: {},
+              budget: { maxTokens: 4096 },
+            },
+          },
+        ],
+      };
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(invalidReply), usage: emptyUsage }),
+      });
+      const job = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-provenance-paused',
+        instruction: '给我一个不存在的技能步骤',
+        attachments: [],
+      });
+
+      await runBuildJob(harness.deps, job.creationId);
+
+      const settled = await harness.store.get(job.creationId);
+      expect(settled?.status).toBe('paused_duplicate');
+      expect(settled?.lastValidDraft).toBeNull();
+      const kinds = (await harness.bus.replayAfterSeq(job.creationId, 0)).map((event) => event.kind);
+      expect(kinds).not.toContain('draft_ready');
+      expect(kinds).toContain('repair_round');
+      expect(harness.saved).toHaveLength(0);
+      harness.bus.closeAll();
+    });
   });
 });

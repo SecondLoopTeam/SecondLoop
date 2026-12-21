@@ -596,3 +596,70 @@ describe('multi-branch handles', () => {
     expect(byId.get('e2')?.data?.ghost).toBe(true);
   });
 });
+
+describe('graphToFlow skill availability', () => {
+  const availability = (ids: string[], loaded = true) => ({
+    knownSkillIds: new Set(ids),
+    loaded,
+  });
+
+  it('marks a public step whose skill is missing once the list is loaded', () => {
+    const g = graph({ nodes: [step('render')] });
+    const known = graphToFlow(g, {}, { skillAvailability: availability(['skill-render']) });
+    expect(stepData(known.nodes[0]?.data).skillUnavailable).toBeUndefined();
+    const missing = graphToFlow(g, {}, { skillAvailability: availability([]) });
+    expect(stepData(missing.nodes[0]?.data).skillUnavailable).toBe(true);
+  });
+
+  it('never flags while the list is loading/failed or no availability is supplied', () => {
+    const g = graph({ nodes: [step('render')] });
+    expect(
+      stepData(graphToFlow(g, {}, { skillAvailability: availability([], false) }).nodes[0]?.data)
+        .skillUnavailable,
+    ).toBeUndefined();
+    expect(stepData(graphToFlow(g, {}).nodes[0]?.data).skillUnavailable).toBeUndefined();
+  });
+
+  it('passes skill availability through to the ghost preview branch (P2-8)', () => {
+    const removed = step('gone', { skillRef: { skillId: 'deleted-skill', skillVersion: '1' } });
+    const g = graph({ nodes: [removed] });
+    const { nodes } = graphToFlow(g, {}, {
+      highlight: { ...emptyHighlight(), removedNodes: [removed] },
+      skillAvailability: availability([]),
+    });
+    const ghost = nodes.find((node) => node.id === 'gone');
+    expect(ghost?.className).toContain('slc-node--removed');
+    expect(stepData(ghost?.data).ghost).toBe(true);
+    expect(stepData(ghost?.data).skillUnavailable).toBe(true);
+  });
+
+  it('leaves variant and light steps unmarked', () => {
+    const g = graph({
+      nodes: [
+        step('variant', {
+          skillRef: {
+            skillId: 'deleted',
+            skillVersion: '1',
+            variant: {
+              baseSkillId: 'deleted',
+              baseSkillVersion: '1',
+              variantId: 'variant-variant',
+              skillMarkdown: '# derived',
+              inputs: [],
+              outputs: [],
+            },
+          },
+        }),
+        step('light', {
+          kind: 'light',
+          skillRef: undefined,
+          lightSpec: { mode: 'inline_prompt', prompt: 'summarise' },
+        }),
+      ],
+    });
+    const { nodes } = graphToFlow(g, {}, { skillAvailability: availability([]) });
+    for (const node of nodes) {
+      expect(stepData(node.data).skillUnavailable).toBeUndefined();
+    }
+  });
+});

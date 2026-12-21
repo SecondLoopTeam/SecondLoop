@@ -98,7 +98,7 @@ describe('pre-run check wiring (module D)', () => {
   });
 
   it('refreshes skills before evaluating and blocks or warns before starting', () => {
-    expect(app).toMatch(/handleStartRun[\s\S]*?await listSkills\(\)/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?await refreshSkills\(\)/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?nonAccountBlocks\.length > 0/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?report\.suggestions\.length > 0 && !acknowledgeWarnings/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?setPreflight\(null\)/u);

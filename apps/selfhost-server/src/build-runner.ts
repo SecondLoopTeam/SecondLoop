@@ -7,13 +7,16 @@ import type {
   SourceAttachment,
 } from '@secondloop/core';
 import {
+  allowsMetaSkill,
   applyMutationsLenient,
   computeBlackboardContentHash,
+  enforceStepProvenance,
   MutationError,
+  ProvenanceError,
 } from '@secondloop/core';
 import { clearRunSecrets, scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
 import { BUILD_JOB_TTL_MS } from '@secondloop/db';
-import { listSkills } from './skills.js';
+import { listSkillCatalog } from './skills.js';
 import { mergeBlackboard, readBrowserProfiles, loadEnvironmentAndAccountSummaries } from './workbench-routes.js';
 import { runBuildAgent } from './agent.js';
 import { runNamingTask } from './workflow-naming/naming-task.js';
@@ -214,11 +217,12 @@ export async function runBuildJob(
       await publish({ kind: 'stage', phase: 'loading_capabilities', status: 'started' });
     }
     const capStart = Date.now();
-    const [skills, profiles, envAccount] = await Promise.all([
-      listSkills(deps.config.skillsRoot),
+    const [catalog, profiles, envAccount] = await Promise.all([
+      listSkillCatalog(deps.config.skillsRoot),
       readBrowserProfiles(deps),
       loadEnvironmentAndAccountSummaries(deps),
     ]);
+    const { skills, provenanceSkills } = catalog;
     const capDuration = Date.now() - capStart;
     if (opts.isContinuation !== true) {
       await publish({
@@ -262,6 +266,7 @@ export async function runBuildJob(
       graph: baseGraph,
       blackboard: baseBlackboard,
       skills,
+      provenanceSkills,
       instruction: job.instruction,
       browserProfiles: profiles,
       ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
@@ -366,7 +371,26 @@ export async function runBuildJob(
       if (await externalStop()) return;
 
       await publish({ kind: 'stage', phase: 'finalizing', status: 'started' });
-      const mutations = result.finalMutations ?? [];
+      let mutations = result.finalMutations ?? [];
+      // Issue #51: idempotent provenance backstop right before persisting. The agent already
+      // ran this gate per round; re-running it here guarantees no un-derived base step can
+      // ever reach the saved graph, even if a caller bypassed the loop.
+      try {
+        mutations = enforceStepProvenance(mutations, {
+          skills: provenanceSkills,
+          allowMeta: allowsMetaSkill(job.instruction),
+          graph: baseGraph,
+        }).mutations;
+      } catch (error: unknown) {
+        if (error instanceof ProvenanceError) {
+          await failJob(deps, creationId, publish, {
+            message: `模型返回的方案未通过步骤来源校验：${error.message}`,
+            code: 'invalid_plan',
+          });
+          return;
+        }
+        throw error;
+      }
       let graph: GraphIR;
       try {
         graph = applyMutationsLenient(baseGraph, mutations).graph;

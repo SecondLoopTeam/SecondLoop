@@ -48,7 +48,7 @@ import {
 } from './skill-evolve-guard.js';
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
-import { listSkills } from './skills.js';
+import { listSkillCatalog, listSkills } from './skills.js';
 import { proposeMutations, summarizeBrowserAccounts, summarizeEnvironmentVariables } from './agent.js';
 import {
   findForbiddenAgentPayload,
@@ -422,7 +422,7 @@ export async function agentMutate(
   if (draft === null) throw new DraftMissing();
   if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
 
-  const skills = await listSkills(deps.config.skillsRoot);
+  const { skills, provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
   const { environment, accounts } = await loadEnvironmentAndAccountSummaries(deps);
   return await proposeMutations({
     llmGateway: deps.llmGateway,
@@ -430,6 +430,7 @@ export async function agentMutate(
     graph: draft.graph,
     blackboard: draft.blackboard,
     skills,
+    provenanceSkills,
     scope: params.scope,
     instruction: params.instruction,
     // Without this the drawer's "bind the douyin test account" instruction ran against an

@@ -1,7 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import type { BrowserProfileSummary, GraphIR } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import * as skillsModule from './skills.js';
 import { agentMutate, validateBlackboardForStore } from './workbench-routes.js';
+
+vi.mock('./skills.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./skills.js')>();
+  return {
+    ...actual,
+    listSkills: vi.fn(actual.listSkills),
+    listProvenanceSkills: vi.fn(actual.listProvenanceSkills),
+    listSkillCatalog: vi.fn(actual.listSkillCatalog),
+  };
+});
 
 /**
  * The drawer's one-shot "让 AI 改" endpoint.
@@ -20,13 +34,17 @@ const EMPTY: GraphIR = {
   blackboardSchemaVersion: 1,
 };
 
-function makeDeps(captured: string[], profiles?: BrowserProfileSummary[]): Dependencies {
+function makeDeps(
+  captured: string[],
+  profiles?: BrowserProfileSummary[],
+  skillsRoot = '/definitely/not/a/skills/dir',
+): Dependencies {
   return {
     config: {
       workspaceId: 'ws-test',
       actorId: 'operator',
       signingSecret: 'secret',
-      skillsRoot: '/definitely/not/a/skills/dir',
+      skillsRoot,
       llm: { baseUrl: '', apiKey: '', defaultModel: '' },
       imageModel: '',
     },
@@ -148,5 +166,49 @@ describe('agentMutate', () => {
     });
 
     expect(captured[0]).toContain('（暂无）');
+  });
+
+  it('scans the skill catalog once and passes provenance skills to the proposer (Issue #51 F3-A)', async () => {
+    const catalogSpy = vi.mocked(skillsModule.listSkillCatalog);
+    const skillsSpy = vi.mocked(skillsModule.listSkills);
+    const provenanceSpy = vi.mocked(skillsModule.listProvenanceSkills);
+    catalogSpy.mockClear();
+    skillsSpy.mockClear();
+    provenanceSpy.mockClear();
+
+    const captured: string[] = [];
+    const root = await mkdtemp(join(tmpdir(), 'sl-agent-mutate-skills-'));
+    try {
+      await mkdir(join(root, 'base-skill'));
+      await writeFile(
+        join(root, 'base-skill', 'SKILL.md'),
+        [
+          '---',
+          'name: base-skill',
+          'description: 底板',
+          'role: base',
+          'executionTier: agentic',
+          'inputs: []',
+          'outputs: []',
+          'configSchema: []',
+          '---',
+          '',
+          '# 底板原文',
+        ].join('\n'),
+      );
+      const deps = makeDeps(captured, undefined, root);
+      await agentMutate(deps, {
+        scope: { kind: 'graph' },
+        instruction: 'x',
+        baseRevision: 2,
+        graphId: 'g1',
+      });
+
+      expect(catalogSpy).toHaveBeenCalledTimes(1);
+      expect(skillsSpy).not.toHaveBeenCalled();
+      expect(provenanceSpy).not.toHaveBeenCalled();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

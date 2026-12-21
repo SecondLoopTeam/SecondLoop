@@ -103,6 +103,17 @@ describe('writeSkillPackageFromNode', () => {
     expect((await readdir(join(root, PUBLIC_SKILL_ID))).sort()).toEqual(['SKILL.md']);
   });
 
+  it('publishes with an explicit role of business', async () => {
+    await writeSkillPackageFromNode({
+      skillsRoot: root,
+      targetSkillId: 'note-writer-local',
+      node: variantNode(),
+    });
+
+    const written = await readFile(join(root, 'note-writer-local', 'SKILL.md'), 'utf8');
+    expect(written).toMatch(/^role: business$/mu);
+  });
+
   it('filters legacy browser config keys out of the published configSchema (Issue #30)', async () => {
     await writeSkillPackageFromNode({
       skillsRoot: root,

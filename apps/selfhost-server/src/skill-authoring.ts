@@ -1,10 +1,13 @@
 /**
  * The skill-authoring rules the workbench Agent must follow when it shapes a step node.
  *
- * A step node *is* a skill: its ports become the published `SKILL.md` frontmatter, and that
- * frontmatter is the machine contract the graph matcher reads. An agent that invents ports,
- * or names a media kind outside the closed set, produces a node that cannot be wired and a
- * package that will not load — and both fail at run time, long after the edit looked fine.
+ * A `kind:"skill"` step node is backed by a skill: its ports become the published `SKILL.md`
+ * frontmatter, and that frontmatter is the machine contract the graph matcher reads. The
+ * rules below apply to `kind:"skill"` steps and published skill packages; a step with no
+ * matching public skill uses `kind:"light"` instead and does not carry a skill package. An
+ * agent that invents ports, or names a media kind outside the closed set, produces a node
+ * that cannot be wired and a package that will not load — and both fail at run time, long
+ * after the edit looked fine.
  *
  * Kept as one string rather than prose scattered through the prompt so the rules sit next to
  * the mutation shapes they constrain, and so a change to the contract has one place to land.
@@ -12,7 +15,7 @@
  * function is the writer, this is the reader-facing statement of the same shape.
  */
 export const SKILL_AUTHORING_RULES = [
-  'Skill contract (every step node is a skill; these rules are hard requirements):',
+  'Skill contract (applies to kind:"skill" step nodes and published skill packages; a step with no matching public skill uses kind:"light"; these rules are hard requirements):',
   '',
   'A skill is only valid when it declares BOTH an input contract and an output contract.',
   'A step node with an empty `inputs` array may only exist when the skill genuinely takes no',
@@ -49,6 +52,7 @@ export const SKILL_AUTHORING_RULES = [
   '---',
   'name: <kebab-case-skill-id>',
   'description: "<one sentence: what it does and what it consumes>"',
+  'role: business',
   'executionTier: agentic',
   'inputs:',
   '  - slot: note',
@@ -79,6 +83,9 @@ export const SKILL_AUTHORING_RULES = [
   '- `executionTier` is `fast` for a deterministic transform or in-process prompt and',
   '  `agentic` for a step that runs in the sandbox and calls tools. A skill that writes files',
   '  or calls `generate_image` is `agentic`.',
+  '- `role` is optional and one of `business`, `base`, `meta` (default `business`). Skills',
+  '  published from the workbench always write `role: business`; `base` and `meta` are',
+  '  reserved for built-in system skills (`browser-agent` is `base`, `skill-creator` is `meta`).',
   '- A published skill must name its inputs and outputs; the frontmatter above is not optional',
   '  and not a suggestion. Omitting `inputs` or `outputs` makes the package invalid on load.',
 ].join('\n');

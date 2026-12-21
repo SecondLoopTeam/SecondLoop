@@ -33,6 +33,7 @@ function skill(name: string): SkillSummary {
     uri: `skill://${name}`,
     name,
     description: '',
+    role: 'business',
     allowedTools: [],
     executionTier: 'agentic',
     inputs: [],

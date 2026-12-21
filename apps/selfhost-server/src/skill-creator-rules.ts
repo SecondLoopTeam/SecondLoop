@@ -30,7 +30,7 @@ export const SKILL_CREATOR_METHODOLOGY = [
   'artifact under /workspace/output, not a package file.',
   '',
   'Frontmatter lives in a small closed YAML subset: `---` delimiters, only name, description,',
-  'prefetchInputs, allowedTools, executionTier, inputs, outputs, configSchema, and name/',
+  'role, prefetchInputs, allowedTools, executionTier, inputs, outputs, configSchema, and name/',
   'description as single-line scalars. A `|` or `>` block scalar is outside the subset and makes',
   'the whole skill silently vanish from the palette, so put the detail in the body instead.',
   '`name` equals the directory name. The description says what the skill does AND when to use',

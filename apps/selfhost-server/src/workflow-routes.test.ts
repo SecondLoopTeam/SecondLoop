@@ -289,6 +289,19 @@ describe('GET /workflows', () => {
   });
 });
 
+describe('GET /skills', () => {
+  it('exposes each shipped skill role (base / meta) on the palette', async () => {
+    const { app } = harness([], { skillsRoot: REPO_SKILLS });
+    const response = await app.request(call('GET', '/skills'));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Array<{ name: string; role: string }>;
+    expect(body.map((skill) => [skill.name, skill.role])).toEqual([
+      ['browser-agent', 'base'],
+      ['skill-creator', 'meta'],
+    ]);
+  });
+});
+
 describe('POST /workflows', () => {
   it('leaves a draft behind, because a workflow without one cannot be opened', async () => {
     const { app, savedDrafts } = harness();

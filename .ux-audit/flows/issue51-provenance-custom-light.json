@@ -1,0 +1,83 @@
+{
+  "targetType": "web",
+  "name": "issue51-provenance-custom-light",
+  "description": "Issue #51 公共/定制/轻量来源分流回归（核心图）：抖音点赞采集图第1步为「定制」、第2步为「轻量」，抽屉展示「本图定制指令」与更换技能入口（不再展示误导性的公共技能原文）。",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/?graph=5e9d72c8-d082-4508-b76b-9386c9f1d73e",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=5e9d72c8-d082-4508-b76b-9386c9f1d73e"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "step1-custom-badge",
+      "action": "assert",
+      "probe": [
+        "truncation"
+      ]
+    },
+    {
+      "name": "custom-word",
+      "action": "assert",
+      "expect": {
+        "text": "定制"
+      }
+    },
+    {
+      "name": "light-word",
+      "action": "assert",
+      "expect": {
+        "text": "轻量"
+      }
+    },
+    {
+      "name": "open-step1",
+      "action": "click",
+      "target": "采集抖音主页视频点赞数"
+    },
+    {
+      "name": "goto-settings",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "drawer-custom-label",
+      "action": "assert",
+      "expect": {
+        "text": "本图定制指令"
+      }
+    },
+    {
+      "name": "drawer-switch-skill",
+      "action": "assert",
+      "expect": {
+        "text": "更换技能"
+      }
+    },
+    {
+      "name": "drawer-save-custom",
+      "action": "assert",
+      "expect": {
+        "text": "保存为本图定制指令"
+      }
+    }
+  ]
+}

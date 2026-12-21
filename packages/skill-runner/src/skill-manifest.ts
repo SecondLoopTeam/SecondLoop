@@ -7,6 +7,7 @@ import type {
   FieldKind,
   MediaKind,
   PortSpec,
+  SkillRole,
 } from '@secondloop/core';
 import { SkillManifestError } from './skill-manifest-error.js';
 import { ARTIFACT_TYPES } from './artifact-types.js';
@@ -46,6 +47,8 @@ export interface ConfigSchemaField {
 export interface SkillFrontmatter {
   name: string;
   description: string;
+  /** Public-step role; defaults to `business` when the key is absent. */
+  role: SkillRole;
   /** Opt-in prefetch of upstream artifacts regardless of size. Defaults to false. */
   prefetchInputs: boolean;
   /** Declared tool allow-list. Empty when the key is absent. */
@@ -121,6 +124,7 @@ const MEDIA_KINDS: readonly MediaKind[] = ARTIFACT_TYPES;
 const CARDINALITIES: readonly Cardinality[] = ['single', 'list'];
 const FIELD_KINDS: readonly FieldKind[] = ['string', 'number', 'boolean', 'array', 'object'];
 const EXECUTION_TIERS: readonly ExecutionTier[] = ['fast', 'agentic'];
+const SKILL_ROLES: readonly SkillRole[] = ['business', 'base', 'meta'];
 
 const PORT_KEYS = ['slot', 'label', 'required', 'dataType'] as const;
 const DATA_TYPE_KEYS = [
@@ -318,6 +322,7 @@ function buildFrontmatter(
   return {
     name: readRequiredScalar(entries, 'name', filePath),
     description: readRequiredScalar(entries, 'description', filePath),
+    role: readRole(entries, filePath),
     prefetchInputs: readOptionalBoolean(entries, 'prefetchInputs', filePath),
     allowedTools: readOptionalStringArray(entries, 'allowedTools', filePath),
     executionTier: readExecutionTier(entries, filePath),
@@ -452,6 +457,28 @@ function readExecutionTier(
     );
   }
   return tier;
+}
+
+function readRole(entries: readonly FrontmatterEntry[], filePath: string): SkillRole {
+  const entry = findEntry(entries, 'role');
+  if (entry === undefined) return 'business';
+  if (entry.sequence !== null || entry.block.length > 0) {
+    throw new SkillManifestError(
+      'frontmatter key "role" must be a scalar, not a sequence or a nested block',
+      filePath,
+      entry.line,
+    );
+  }
+  const value = (entry.scalar ?? '').trim();
+  const role = SKILL_ROLES.find((candidate) => candidate === value);
+  if (role === undefined) {
+    throw new SkillManifestError(
+      `frontmatter key "role" must be one of ${SKILL_ROLES.join(', ')}, got ${JSON.stringify(value)}`,
+      filePath,
+      entry.line,
+    );
+  }
+  return role;
 }
 
 function readPorts(

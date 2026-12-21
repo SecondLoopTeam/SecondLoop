@@ -17,6 +17,7 @@ import type {
 } from '@secondloop/core';
 import {
   collectInterpolationReferences,
+  isMetaSkill,
   skillDeclaresBrowserTools,
   sourceInputAttachments,
 } from '@secondloop/core';
@@ -32,7 +33,7 @@ import {
   stepSource,
   toolActionSummary,
 } from '@secondloop/ui-canvas';
-import type { NodeRuntime, NodeStream, SkillOption } from '@secondloop/ui-canvas';
+import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill } from '../api.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
@@ -92,6 +93,11 @@ export interface NodeDetailDrawerProps {
   streams: Readonly<Record<string, NodeStream>>;
   skills: readonly SkillSummary[];
   skillOptions: readonly SkillOption[];
+  /**
+   * Which public skills currently exist. Absent or not-yet-loaded never flags a step, so a
+   * failed `GET /skills` cannot turn a healthy step into a 技能不可用 alarm.
+   */
+  skillAvailability?: SkillAvailability;
   browserProfiles: readonly BrowserProfileSummary[];
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
   previewErrors: Readonly<Record<string, string>>;
@@ -334,6 +340,19 @@ function stepIcon(node: StepNode) {
   return 'auto_awesome';
 }
 
+/**
+ * A prompt for a deleted-skill step converted to light: keep the original objective when the
+ * old config carried one, else describe the step by its label, so the new light step is
+ * immediately runnable and passes `validateGraph`.
+ */
+function lightPromptForUnavailable(node: StepNode): string {
+  const objective = typeof node.config['objective'] === 'string' ? node.config['objective'].trim() : '';
+  if (objective !== '') return objective;
+  const label = node.label.trim();
+  if (label !== '') return `请完成「${label}」，按上游输入产出结果。`;
+  return '请根据上游输入完成本步骤并产出结果。';
+}
+
 function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
   const { node, graph, run, runtimes, streams, skills } = props;
   const [tab, setTab] = useState<DrawerTab>(props.initialTab ?? 'overview');
@@ -349,11 +368,41 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
   const status = stepStatusKey(runNode?.state, { loginWaiting });
   const usage = stream?.usage ?? runNode?.usage;
   const skill = skills.find((entry) => entry.name === node.skillRef?.skillId);
-  const source = stepSource(node);
+  const source = stepSource(node, props.skillAvailability);
+  const skillUnavailable = source === 'unavailable';
+
+  const convertToLight = (): void => {
+    const mutations: GraphMutation[] = [
+      {
+        kind: 'updateStep',
+        nodeId: node.id,
+        patch: { lightPrompt: lightPromptForUnavailable(node) },
+      },
+    ];
+    if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, '转为轻量步骤');
+    else props.onPropose(mutations, '转为轻量步骤');
+  };
 
   return (
     <>
       <StepHeader node={node} source={source} status={status} onClose={props.onClose} onPropose={props.onPropose} />
+      {skillUnavailable ? (
+        <div
+          data-skill-unavailable-notice="true"
+          className="mx-space-lg mt-space-md rounded-xl border border-danger/40 bg-danger-soft px-3 py-2.5"
+        >
+          <div className="flex items-center gap-1.5 font-label-md text-label-md text-danger-ink">
+            <Icon name="warning" size={15} />
+            技能不可用
+          </div>
+          <p className="mt-1 break-words font-body-sm text-body-sm leading-snug text-danger-ink">
+            技能不可用：步骤引用的技能已不存在或被删除
+          </p>
+          <button type="button" className={`${SECONDARY_BTN} mt-2 w-full`} onClick={convertToLight}>
+            转为轻量步骤
+          </button>
+        </div>
+      ) : null}
       <Tabs active={tab} onChange={setTab} />
       <div className="min-h-0 flex-1 overflow-y-auto p-space-lg" data-drawer-panel={tab}>
         {tab === 'overview' ? (
@@ -438,7 +487,17 @@ function StepHeader(props: {
             className="h-[42px] w-full resize-none break-words rounded border border-transparent px-1 py-0.5 font-title-md text-title-md text-text-primary hover:border-border focus:border-accent focus:bg-surface-raised focus:outline-none"
           />
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <Badge tone={props.source === 'light' ? 'neutral' : props.source === 'variant' ? 'accent' : 'neutral'}>
+            <Badge
+              tone={
+                props.source === 'light'
+                  ? 'neutral'
+                  : props.source === 'variant'
+                    ? 'accent'
+                    : props.source === 'unavailable'
+                      ? 'danger'
+                      : 'neutral'
+              }
+            >
               {SOURCE_BADGE[props.source]}
             </Badge>
             <StatusPill status={props.status} />
@@ -889,6 +948,8 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
 function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
   const { node, onPropose, onApplyDirect, skills } = props;
   const variant = node.skillRef?.variant;
+  const unavailable = stepSource(node, props.skillAvailability) === 'unavailable';
+  const switchableSkillOptions = props.skillOptions.filter((option) => !isMetaSkill(option));
   const [body, setBody] = useState(variant?.skillMarkdown ?? '');
   const [scripts, setScripts] = useState<Record<string, string>>(() => ({
     ...(variant?.scripts ?? {}),
@@ -905,7 +966,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   // Load the public body when the step has not forked its own copy, so the editor starts
   // from the real instruction instead of an empty box.
   useEffect(() => {
-    if (variant !== undefined || skillId === undefined) return;
+    if (unavailable || variant !== undefined || skillId === undefined) return;
     let active = true;
     setLoading(true);
     setLoadError(null);
@@ -922,7 +983,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
     return () => {
       active = false;
     };
-  }, [variant, skillId]);
+  }, [unavailable, variant, skillId]);
 
   // Follow external variant rewrites (accept, restore, undo/redo) without resetting an
   // in-progress local edit: the signature only changes when the applied package changes.
@@ -1081,6 +1142,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
         onReject={props.onRejectEvolution}
         onRestore={props.onRestoreEvolution}
       />
+      {!unavailable ? (
       <section className="space-y-1.5">
         <div className="flex items-center justify-between">
           <label className="block font-label-md text-label-md text-text-primary">步骤指令（Skill 规范）</label>
@@ -1244,6 +1306,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           ) : null}
         </div>
       </section>
+      ) : null}
 
       <section className="space-y-1.5">
         <label className="block font-label-md text-label-md text-text-primary">更换技能</label>
@@ -1257,7 +1320,15 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             )
           }
         >
-          {props.skillOptions.map((option) => (
+          {skillId !== undefined &&
+          !switchableSkillOptions.some((option) => option.skillId === skillId) ? (
+            <option value={skillId} disabled>
+              {unavailable
+                ? `技能不可用（已失效）：${skillId}`
+                : `当前技能（不在可选列表）：${skillId}`}
+            </option>
+          ) : null}
+          {switchableSkillOptions.map((option) => (
             <option key={option.skillId} value={option.skillId}>
               {option.name}
               {option.description === undefined ? '' : ` · ${option.description}`}

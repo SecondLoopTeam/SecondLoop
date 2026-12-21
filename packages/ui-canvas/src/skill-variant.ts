@@ -1,6 +1,7 @@
 import type {
   GraphMutation,
   PortSpec,
+  SkillRole,
   StepNode,
 } from '@secondloop/core';
 
@@ -23,44 +24,81 @@ import type {
  * work while the step keeps running the public body.
  */
 
-export type StepSource = 'public' | 'variant' | 'light';
+export type StepSource = 'public' | 'variant' | 'light' | 'unavailable';
 
-export function stepSource(node: StepNode): StepSource {
+/**
+ * Whether the public skill list is authoritative enough to flag a missing skill.
+ *
+ * `loaded: false` covers both "still fetching" and "the fetch failed": an empty or partial
+ * list must never turn a healthy step into a false 技能不可用 alarm.
+ */
+export interface SkillAvailability {
+  knownSkillIds: ReadonlySet<string>;
+  loaded: boolean;
+}
+
+/**
+ * A public step whose `skillId` is absent from a fully loaded skill list.
+ *
+ * Variants are excluded on purpose: a draft-private copy carries its own body, so a deleted
+ * public base must not mark the step unusable. Light steps have no skill at all.
+ */
+export function isSkillUnavailable(
+  node: StepNode,
+  availability?: SkillAvailability,
+): boolean {
+  if (node.kind !== 'skill') return false;
+  const skillRef = node.skillRef;
+  if (skillRef === undefined || skillRef.variant !== undefined) return false;
+  if (availability === undefined || !availability.loaded) return false;
+  return !availability.knownSkillIds.has(skillRef.skillId);
+}
+
+export function stepSource(node: StepNode, availability?: SkillAvailability): StepSource {
   if (node.kind === 'light') return 'light';
   if (node.skillRef?.variant !== undefined) return 'variant';
+  if (isSkillUnavailable(node, availability)) return 'unavailable';
   return 'public';
 }
 
 /** The same classification from the read-only fields a canvas card carries. */
-export function sourceOf(kind: 'skill' | 'light', hasVariant: boolean): StepSource {
+export function sourceOf(
+  kind: 'skill' | 'light',
+  hasVariant: boolean,
+  unavailable = false,
+): StepSource {
   if (kind === 'light') return 'light';
-  return hasVariant ? 'variant' : 'public';
+  if (hasVariant) return 'variant';
+  return unavailable ? 'unavailable' : 'public';
 }
 
 /**
  * The single source-of-definition label the step card's head carries.
  *
- * Chinese, and exactly three values, because the design gives the head room for one label
- * and the operator's question is only ever "where does this definition live". The English
- * `skillId` and the execution tier are drawer material, not card material.
+ * Chinese, four states: public skill, draft-private variant, light step, or a public skill
+ * that no longer exists in the loaded library (`unavailable`). The operator's question is
+ * only ever "where does this definition live, and is it still there". The English `skillId`
+ * and the execution tier are drawer material, not card material.
  */
 export const SOURCE_LABEL: Record<StepSource, string> = {
   public: '公共技能',
   variant: '本图技能',
   light: '轻量步骤',
+  unavailable: '技能不可用',
 };
 
 /**
- * The same three sources, in the two characters the card's corner badge has room for.
+ * The same four states, shortened for the card's subtitle badge.
  *
- * The card answers one question — "where does this definition live" — and the drawer
- * spells it out with `SOURCE_LABEL`. A badge wide enough for four characters pushed the
- * step title out of the head, which is the one thing the card is for.
+ * Public/variant/light keep two characters because the subtitle has room for one short
+ * badge; the unavailable state spells out 技能不可用 so a broken step is never mistaken for
+ * a healthy public one. The drawer spells the full label out with `SOURCE_LABEL`.
  */
 export const SOURCE_BADGE: Record<StepSource, string> = {
   public: '公共',
   variant: '定制',
   light: '轻量',
+  unavailable: '技能不可用',
 };
 
 export interface StepEditDraft {
@@ -257,6 +295,8 @@ export interface SkillOption {
   description?: string;
   skillId: string;
   name: string;
+  /** Missing on legacy payloads; treated as `business` when absent. */
+  role?: SkillRole;
   executionTier: StepNode['executionTier'];
   inputs: PortSpec[];
   outputs: PortSpec[];

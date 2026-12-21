@@ -316,6 +316,9 @@ function applyOne(
       if (patch.config !== undefined) after = { ...after, config: patch.config };
       if (patch.inputs !== undefined) after = { ...after, inputs: patch.inputs };
       if (patch.outputs !== undefined) after = { ...after, outputs: patch.outputs };
+      if (patch.executionTier !== undefined) {
+        after = { ...after, executionTier: patch.executionTier };
+      }
 
       if (patch.skillId !== undefined) {
         // Switching skill resets the variant: a private copy of the *old* skill's body

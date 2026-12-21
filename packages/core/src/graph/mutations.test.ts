@@ -201,6 +201,18 @@ describe('updateArtifactType', () => {
 });
 
 describe('updateStep', () => {
+  it('applies an optional executionTier patch while staying compatible with older patches', () => {
+    const graph = pipelineGraph();
+    const result = applyMutations(graph, [
+      {
+        kind: 'updateStep',
+        nodeId: 's-draft',
+        patch: { executionTier: 'fast' },
+      },
+    ]);
+    expect(nodeOf<StepNode>(result.graph, 's-draft').executionTier).toBe('fast');
+  });
+
   it('patches config and label in place', () => {
     const applied = applyMutations(pipelineGraph(), [
       { kind: 'updateStep', nodeId: 's-draft', patch: { label: 'Redraft', config: { tone: 'cool' } } },
