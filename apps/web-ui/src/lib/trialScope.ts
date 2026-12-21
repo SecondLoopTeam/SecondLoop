@@ -35,7 +35,8 @@ export const TRIAL_MODES: readonly { id: TrialMode; label: string }[] = [
 export function buildTrialScope(state: TrialState): TrialScope | undefined {
   switch (state.mode) {
     case 'single':
-      return { mode: 'single' };
+      // Canonical shape per the B1 contract: one item is firstN with n = 1.
+      return { mode: 'firstN', n: 1 };
     case 'first_n':
       // The frozen contract names the first-N mode `firstN`; the server also accepts the
       // snake_case alias, but sending the canonical value keeps the payload contract-clean.

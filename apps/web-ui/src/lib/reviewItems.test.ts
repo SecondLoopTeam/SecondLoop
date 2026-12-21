@@ -137,7 +137,7 @@ describe('trialScope helpers', () => {
   });
 
   it('builds the narrowing payloads', () => {
-    expect(buildTrialScope({ mode: 'single', n: 5, itemKeys: [] })).toEqual({ mode: 'single' });
+    expect(buildTrialScope({ mode: 'single', n: 5, itemKeys: [] })).toEqual({ mode: 'firstN', n: 1 });
     expect(buildTrialScope({ mode: 'first_n', n: 3.9, itemKeys: [] })).toEqual({
       mode: 'firstN',
       n: 3,

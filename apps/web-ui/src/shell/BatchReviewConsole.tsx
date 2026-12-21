@@ -44,7 +44,7 @@ export interface BatchReviewConsoleProps {
   onItemApproval(itemKey: string, body: ItemApprovalBody): Promise<void> | void;
   onBatchApproval(body: { action: 'adopt' | 'exclude'; itemKeys?: string[] }): Promise<void> | void;
   onSetAutoRelease(enabled: boolean): Promise<void> | void;
-  onRetryFailed(itemKeys?: string[]): Promise<void> | void;
+  onRetryFailed(itemKeys?: string[]): Promise<unknown> | void;
   onOpenAgent?(itemKey: string): void;
 }
 

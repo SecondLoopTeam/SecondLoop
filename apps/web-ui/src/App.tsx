@@ -110,6 +110,7 @@ import {
   deleteRun,
   freezeList,
   getArtifactPreview,
+  getNodeEvolutionStatus,
   getNodeItems,
   getSettings,
   getSkillEvolutionState,
@@ -157,6 +158,8 @@ import type {
   ActiveBuildJobSummary,
   ItemApprovalBody,
   NodeItemsResponse,
+  RetryFailedItemsResponse,
+  RunNodeEvolutionStatusResponse,
   SampleTrialResponse,
 } from './api.js';
 import type { RelayPayload } from './lib/useRelay.js';
@@ -647,6 +650,10 @@ export function App() {
   const [itemsByNode, setItemsByNode] = useState<Record<string, NodeItemsResponse>>({});
   const [itemsLoading, setItemsLoading] = useState<Record<string, boolean>>({});
   const [itemsError, setItemsError] = useState<Record<string, string | null>>({});
+  /** WP-B4 hot-inheritance status per concurrent step; null/absent simply hides the bar. */
+  const [evolutionStatusByNode, setEvolutionStatusByNode] = useState<
+    Record<string, RunNodeEvolutionStatusResponse | null>
+  >({});
   const [reviewConsoleNodeId, setReviewConsoleNodeId] = useState<string | null>(null);
   const [freezeNodeId, setFreezeNodeId] = useState<string | null>(null);
   const [freezing, setFreezing] = useState(false);
@@ -1477,6 +1484,38 @@ export function App() {
     void reloadNodeItems();
   }, [selectedRunId, laneStepKey, run?.status, reloadNodeItems]);
 
+  const reloadEvolutionStatus = useCallback(async (): Promise<void> => {
+    const targetRunId = selectedRunIdRef.current;
+    if (targetRunId === null) return;
+    const ids = laneStepIds;
+    if (ids.length === 0) return;
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const status = await getNodeEvolutionStatus(targetRunId, id);
+          if (selectedRunIdRef.current !== targetRunId) return;
+          setEvolutionStatusByNode((current) => ({ ...current, [id]: status }));
+        } catch {
+          // Failure-tolerant: a 404 (no guarantees for this run) or transient error just
+          // hides the hot-inheritance bar; it must never block the drawer.
+          if (selectedRunIdRef.current !== targetRunId) return;
+          setEvolutionStatusByNode((current) => ({ ...current, [id]: null }));
+        }
+      }),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneStepKey]);
+
+  useEffect(() => {
+    setEvolutionStatusByNode({});
+    if (selectedRunId === null || laneStepKey === '') return;
+    void reloadEvolutionStatus();
+    // B4's status line moves while a run is on: queued items absorb a new variant and the
+    // single-writer claim flips, so re-read on the same gentle cadence as the runs poll.
+    const timer = setInterval(() => void reloadEvolutionStatus(), RUNS_POLL_MS);
+    return () => clearInterval(timer);
+  }, [selectedRunId, laneStepKey, run?.status, reloadEvolutionStatus]);
+
   /** The aggregate 「1 处待拍板（待审 12/20）」 entry, across every concurrent step. */
   const reviewItems = useMemo(() => {
     const all = laneStepIds.flatMap((id) => itemsOf(itemsByNode[id]));
@@ -1502,25 +1541,41 @@ export function App() {
     return withPending ?? laneStepIds[0] ?? null;
   }, [itemsByNode, laneStepIds]);
 
-  /** Hot-inheritance status per concurrent step, derived from evolution + variant hashes. */
+  /**
+   * Hot-inheritance status per concurrent step, from B4's `evolution-status` endpoint.
+   *
+   * `applied.variantHash` is an opaque hash, while the drawer prints a short version label;
+   * a hash already shaped like `v2` is used verbatim, otherwise the applied revision gives
+   * the operator a stable `vN`. Absent/zero status hides the bar.
+   */
   const hotInheritByNode = useMemo<Record<string, HotInheritView>>(() => {
     const out: Record<string, HotInheritView> = {};
     for (const stepId of laneStepIds) {
-      const evolution = evolutionNodes[stepId];
+      const status = evolutionStatusByNode[stepId];
+      if (status === null || status === undefined) continue;
+      if (status.applied === null && status.pendingAbsorbCount === 0 && !status.running) continue;
       const items = itemsOf(itemsByNode[stepId]);
-      const hash = items.find((item) => item.variantHash !== undefined)?.variantHash;
-      if (evolution?.applied === undefined && hash === undefined) continue;
+      const hash = status.applied?.variantHash;
       const version =
-        hash === undefined ? 'v2' : hash.startsWith('v') ? hash : `v${hash.slice(0, 4)}`;
+        hash === undefined
+          ? undefined
+          : /^v\d+$/u.test(hash)
+            ? hash
+            : (status.applied?.appliedRevision ?? 0) > 0
+              ? `v${String(status.applied?.appliedRevision)}`
+              : `v${hash.slice(0, 4)}`;
       out[stepId] = {
-        appliedVersion: version,
-        pendingCount: evolution?.pending === undefined ? 0 : 1,
+        ...(version === undefined ? {} : { appliedVersion: version }),
+        pendingCount: status.pendingAbsorbCount,
+        running: status.running,
         runningOldCount: items.filter((item) => item.state.toLowerCase() === 'running').length,
-        queuedCount: items.filter((item) => item.state.toLowerCase() === 'pending').length,
+        queuedCount: items.filter(
+          (item) => item.state.toLowerCase() === 'pending' || item.state.toLowerCase() === 'queued',
+        ).length,
       };
     }
     return out;
-  }, [itemsByNode, laneStepIds, evolutionNodes]);
+  }, [evolutionStatusByNode, itemsByNode, laneStepIds]);
 
   /** The list artifacts the freeze-list action can target. */
   const freezeCandidates = useMemo(() => {
@@ -2065,11 +2120,18 @@ export function App() {
   );
 
   const handleRetryFailedItems = useCallback(
-    async (nodeId: string, itemKeys?: string[]): Promise<void> => {
+    async (
+      nodeId: string,
+      itemKeys?: string[],
+    ): Promise<RetryFailedItemsResponse | null> => {
       const targetRunId = selectedRunIdRef.current;
-      if (targetRunId === null) return;
-      await retryFailedItems(targetRunId, nodeId, itemKeys);
-      await reloadNodeItems(nodeId);
+      if (targetRunId === null) return null;
+      const result = await retryFailedItems(targetRunId, nodeId, itemKeys);
+      // B3 starts a fresh child run for the retried items; follow it so the operator sees
+      // the retry progress. Its item effect re-reads the child's list on the new run id.
+      if (result.runId !== '') setSelectedRunId(result.runId);
+      else await reloadNodeItems(nodeId);
+      return result;
     },
     [reloadNodeItems],
   );
@@ -2519,7 +2581,9 @@ export function App() {
           const started = await startRun({
             ...(acknowledgeWarnings ? { acknowledgeWarnings: true } : {}),
             ...(trialScope === undefined ? {} : { trialScope }),
-            ...(Object.keys(frozenLists).length === 0 ? {} : { frozenLists }),
+            ...(trialScope === undefined || Object.keys(frozenLists).length === 0
+              ? {}
+              : { frozenLists }),
             ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
           });
           if (trialScope !== undefined) {
@@ -2591,7 +2655,9 @@ export function App() {
           const started = await startRun({
             acknowledgeWarnings: true,
             ...(trialScope === undefined ? {} : { trialScope }),
-            ...(Object.keys(frozenLists).length === 0 ? {} : { frozenLists }),
+            ...(trialScope === undefined || Object.keys(frozenLists).length === 0
+              ? {}
+              : { frozenLists }),
             ...(Object.keys(overrides).length === 0 ? {} : { accountSelections: overrides }),
             ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
           });

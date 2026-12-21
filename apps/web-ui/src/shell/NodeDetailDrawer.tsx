@@ -173,7 +173,7 @@ export interface NodeDetailDrawerProps {
     body: { itemKey?: string; elementId?: string },
   ) => Promise<SampleTrialResponse | null> | void;
   onSetLineage?: (nodeId: string, edgeId: string, lineageInherit: boolean) => Promise<void> | void;
-  onRetryFailedItems?: (nodeId: string) => Promise<void> | void;
+  onRetryFailedItems?: (nodeId: string) => Promise<unknown> | void;
   onOpenBatchReview?: (nodeId: string) => void;
   onReloadItems?: (nodeId: string) => void;
   /** Drops back to the editable draft from the read-only historical snapshot banner. */

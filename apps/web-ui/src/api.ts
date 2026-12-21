@@ -40,6 +40,7 @@ import type {
   SkillSummary,
   StartRunRequest,
   StartRunResponse,
+  RunNodeEvolutionStatusResponse,
   StepNode,
   TrialScope,
   SteerRequest,
@@ -599,6 +600,7 @@ export function cleanupStorage(mode: 'temp_dirs' | 'expired_runs'): Promise<Clea
  */
 export type StartRunRequestWithTrial = StartRunRequest & { trialScope?: TrialScope };
 export type { TrialScope };
+export type { RunNodeEvolutionStatusResponse };
 
 export function startRun(request: StartRunRequestWithTrial): Promise<StartRunResponse> {
   return sendJson<StartRunResponse>('/runs', 'POST', request);
@@ -644,40 +646,70 @@ export function getNodeItems(runId: string, nodeId: string): Promise<NodeItemsRe
   );
 }
 
-/** `POST /runs/:runId/nodes/:nodeId/items/:itemKey/approval` */
+/**
+ * `GET /runs/:runId/nodes/:nodeId/evolution-status` (Issue #52 stage B, WP-B4).
+ *
+ * Failure is tolerated by the drawer: a 404 on a run without guarantees or a transient
+ * network error simply leaves the hot-inheritance bar hidden.
+ */
+export function getNodeEvolutionStatus(
+  runId: string,
+  nodeId: string,
+): Promise<RunNodeEvolutionStatusResponse> {
+  return sendJson<RunNodeEvolutionStatusResponse>(
+    `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/evolution-status`,
+    'GET',
+  );
+}
+
+/** `POST /runs/:runId/nodes/:nodeId/items/:itemKey/approval` → `{ ok: true }`. */
+export interface ItemApprovalResponse {
+  ok: true;
+}
+
 export function submitItemApproval(
   runId: string,
   nodeId: string,
   itemKey: string,
   body: ItemApprovalBody,
-): Promise<void> {
-  return send(
+): Promise<ItemApprovalResponse> {
+  return sendJson<ItemApprovalResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/${encodeURIComponent(itemKey)}/approval`,
     'POST',
     body,
   );
 }
 
-/** `POST /runs/:runId/nodes/:nodeId/items/batch-approval` */
+/** `POST /runs/:runId/nodes/:nodeId/items/batch-approval` → `{ ok: true, count }`. */
+export interface BatchApprovalResponse {
+  ok: true;
+  count: number;
+}
+
 export function submitBatchApproval(
   runId: string,
   nodeId: string,
   body: { action: 'adopt' | 'exclude'; itemKeys?: string[] },
-): Promise<void> {
-  return send(
+): Promise<BatchApprovalResponse> {
+  return sendJson<BatchApprovalResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/batch-approval`,
     'POST',
     body,
   );
 }
 
-/** `PUT /runs/:runId/nodes/:nodeId/auto-release` */
+/** `PUT /runs/:runId/nodes/:nodeId/auto-release` → `{ ok: true, enabled }`. */
+export interface AutoReleaseResponse {
+  ok: true;
+  enabled: boolean;
+}
+
 export function putAutoRelease(
   runId: string,
   nodeId: string,
   enabled: boolean,
-): Promise<void> {
-  return send(
+): Promise<AutoReleaseResponse> {
+  return sendJson<AutoReleaseResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/auto-release`,
     'PUT',
     { enabled },
@@ -691,12 +723,17 @@ export function putAutoRelease(
  * progress matrix's per-row retry passes one key in the same body so a single row can be
  * retried through the same route.
  */
+export interface RetryFailedItemsResponse {
+  runId: string;
+  itemKeys: string[];
+}
+
 export function retryFailedItems(
   runId: string,
   nodeId: string,
   itemKeys?: string[],
-): Promise<void> {
-  return send(
+): Promise<RetryFailedItemsResponse> {
+  return sendJson<RetryFailedItemsResponse>(
     `/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/items/retry-failed`,
     'POST',
     itemKeys === undefined ? {} : { itemKeys },

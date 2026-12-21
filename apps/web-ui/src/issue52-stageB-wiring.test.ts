@@ -58,6 +58,52 @@ describe('stage B API contract', () => {
   });
 });
 
+describe('B4 hot-inheritance evolution status', () => {
+  it('calls the workspace-scoped evolution-status route and tolerates failure', () => {
+    expect(api).toContain('export function getNodeEvolutionStatus(');
+    expect(api).toMatch(/nodes\/\$\{encodeURIComponent\(nodeId\)\}\/evolution-status`/u);
+    expect(app).toContain('getNodeEvolutionStatus(targetRunId, id)');
+    expect(app).toContain('evolutionStatusByNode');
+    expect(app).toContain('pendingAbsorbCount');
+    expect(app).toContain('running');
+  });
+
+  it('feeds the drawer bar from the endpoint rather than item guesses', () => {
+    // The bar's data now comes from B4's applied/pendingAbsorbCount/running fields.
+    expect(app).toContain('status.applied?.variantHash');
+    expect(app).toContain('pendingCount: status.pendingAbsorbCount');
+    expect(app).toContain('hotInheritByNode');
+    expect(drawer).toContain('hotInheritByNode');
+  });
+});
+
+describe('B3 final approval response shapes', () => {
+  it('types the item/batch/auto-release/retry responses', () => {
+    expect(api).toContain('export interface ItemApprovalResponse');
+    expect(api).toContain('export interface BatchApprovalResponse');
+    expect(api).toContain('export interface AutoReleaseResponse');
+    expect(api).toContain('export interface RetryFailedItemsResponse');
+    expect(api).toContain('ok: true');
+    expect(api).toContain('enabled: boolean');
+    expect(api).toContain('runId: string');
+    expect(api).toContain('itemKeys: string[]');
+  });
+
+  it('follows the child run started by retry-failed', () => {
+    expect(app).toContain('setSelectedRunId(result.runId)');
+    expect(app).toContain('RetryFailedItemsResponse');
+  });
+});
+
+describe('freeze list reuses any upstream intermediate list', () => {
+  it('offers every list artifact, not just entries', () => {
+    expect(app).toContain("node.nodeType === 'artifact' && node.dataType.cardinality === 'list'");
+    expect(app).not.toMatch(/freezeCandidates[\s\S]{0,200}entryArtifactIds/u);
+    expect(app).toContain('frozenLists');
+    expect(app).toContain('frozenListId');
+  });
+});
+
 describe('canvas flat-tiled concurrency visuals', () => {
   it('renders both overlay layers with node items and trial badge', () => {
     expect(canvas).toContain('ConcurrencyOverlay');

@@ -33,6 +33,8 @@ export interface HotInheritView {
   pendingCount?: number;
   runningOldCount?: number;
   queuedCount?: number;
+  /** True while B4 holds the single-writer evolution claim for this node. */
+  running?: boolean;
 }
 
 export interface ConcurrencyStepPanelProps {
@@ -51,7 +53,7 @@ export interface ConcurrencyStepPanelProps {
   onItemApproval?(itemKey: string, body: ItemApprovalBody): Promise<void> | void;
   onSampleTrial?(body: { itemKey?: string; elementId?: string }): Promise<SampleTrialResponse | null> | void;
   onSetLineage?(edgeId: string, lineageInherit: boolean): Promise<void> | void;
-  onRetryFailed?(): Promise<void> | void;
+  onRetryFailed?(): Promise<unknown> | void;
   onOpenBatchReview?(): void;
   onReload?(): void;
   onViewVersions?(): void;
@@ -81,7 +83,9 @@ function hotInheritLine(props: {
   return {
     version,
     pending,
-    text: `${head} · 串行合并队列 ${String(pending)} 条待吸收`,
+    text: `${head} · 串行合并队列 ${String(pending)} 条待吸收${
+      view?.running === true ? ' · 进化执行中' : ''
+    }`,
   };
 }
 
