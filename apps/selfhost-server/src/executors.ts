@@ -531,6 +531,9 @@ const SHARED_TEXT_EXTENSIONS = new Set(['.md', '.txt', '.json', '.csv']);
 const SHARED_TEXT_MAX_FILE_BYTES = 64 * 1024;
 const SHARED_TEXT_TOTAL_BUDGET_BYTES = 256 * 1024;
 
+/** Media kinds whose upstream artifact body can be inlined into a fast-step prompt. */
+const UPSTREAM_TEXT_MEDIA = new Set<MediaKind>(['json', 'markdown', 'text']);
+
 function assetExtension(asset: SharedAssetMeta): string {
   const name = asset.name.toLowerCase();
   const dot = name.lastIndexOf('.');
@@ -799,8 +802,39 @@ async function buildMessages(
 
   if (context.planned.upstreamArtifacts.length > 0) {
     lines.push('Upstream artifacts:');
+    let upstreamBytes = 0;
     for (const artifact of context.planned.upstreamArtifacts) {
       lines.push(`- ${artifact.nodeId} (${artifact.type}): ${artifact.summary}`);
+      // A fast step has no workspace to read files from, so a text-like upstream artifact's
+      // body has to be inlined here or the model never sees it. The summary alone is not
+      // enough: an agentic producer records the file name as its summary, so the prompt used
+      // to carry only "report.json" and the model answered that it had no data to work on.
+      if (!UPSTREAM_TEXT_MEDIA.has(artifact.type)) continue;
+      if (
+        artifact.sizeBytes > SHARED_TEXT_MAX_FILE_BYTES ||
+        upstreamBytes + artifact.sizeBytes > SHARED_TEXT_TOTAL_BUDGET_BYTES
+      ) {
+        continue;
+      }
+      const key = artifact.storageUri.startsWith('sl://local/')
+        ? artifact.storageUri.slice('sl://local/'.length)
+        : artifact.storageUri;
+      const bytes = await deps.storage.readObject(key).catch(() => null);
+      // The declared size can lie (or be absent); the actual byte length is what the
+      // 64KB-per-file / 256KB-total budget must be measured against.
+      if (
+        bytes === null ||
+        bytes.byteLength > SHARED_TEXT_MAX_FILE_BYTES ||
+        upstreamBytes + bytes.byteLength > SHARED_TEXT_TOTAL_BUDGET_BYTES
+      ) {
+        continue;
+      }
+      upstreamBytes += bytes.byteLength;
+      const content = Buffer.from(bytes).toString('utf8');
+      lines.push('  内容：');
+      lines.push('  ```');
+      for (const line of content.split('\n')) lines.push(`  ${line}`);
+      lines.push('  ```');
     }
   }
 

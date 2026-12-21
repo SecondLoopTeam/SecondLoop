@@ -1133,3 +1133,211 @@ describe('startSandboxStep — variant scripts (Issue #42)', () => {
     expect(manifest.frontmatter.allowedTools).toEqual(['read_file']);
   });
 });
+
+/**
+ * A fast (light/inline_prompt) step has no workspace to read files from, so a text-like
+ * upstream artifact's body must be inlined into the prompt. Rendering only the summary is
+ * not enough: an agentic producer records the file name as its summary ("report.json"), so
+ * the downstream model used to receive zero data and answer that it had nothing to work on.
+ */
+describe('executeFastStep — upstream artifact body inlining', () => {
+  function upstreamEnvelope(
+    overrides: Partial<ArtifactEnvelope> & Pick<ArtifactEnvelope, 'nodeId' | 'type'>,
+  ): ArtifactEnvelope {
+    return {
+      artifactId: `artifact-${overrides.nodeId}`,
+      runId: 'run-upstream',
+      attempt: 1,
+      inputHash: `hash-${overrides.nodeId}`,
+      summary: `${overrides.nodeId}.json`,
+      storageUri: `sl://local/artifacts/run-upstream/${overrides.nodeId}.json`,
+      sizeBytes: 20,
+      ...overrides,
+    };
+  }
+
+  function fastContext(upstreamArtifacts: ArtifactEnvelope[]): NodeExecutionContext {
+    const step: StepNode = {
+      id: 'format-table',
+      nodeType: 'step',
+      label: 'Format table',
+      kind: 'light',
+      executionTier: 'fast',
+      lightSpec: { mode: 'inline_prompt', prompt: '把上游 JSON 整理成 Markdown 表格' },
+      inputs: [],
+      outputs: [
+        { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+      ],
+      config: {},
+      budget: { maxTokens: 100 },
+    };
+    return {
+      runId: 'run-upstream',
+      graph: { graphId: 'g', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 2 },
+      blackboard: {
+        version: 2,
+        contentHash: 'hash',
+        entries: {},
+        assetUris: {},
+        params: [],
+        secretRefs: {},
+        assets: [],
+      },
+      attempt: 1,
+      revisionInstructions: [],
+      emit: async () => {},
+      outputArtifact: {
+        id: 'a-out',
+        nodeType: 'artifact',
+        label: 'Out',
+        dataType: { media: 'markdown', cardinality: 'single' },
+      },
+      planned: {
+        node: step,
+        disposition: 'run',
+        inputHash: 'hash-step',
+        upstreamBySlot: new Map([['report', upstreamArtifacts]]),
+        upstreamArtifacts,
+        loopIteration: 0,
+        effectiveConfig: {},
+      },
+    };
+  }
+
+  async function runFast(
+    context: NodeExecutionContext,
+    bodies: Record<string, string | Error>,
+  ): Promise<{ prompt: string; readObject: ReturnType<typeof vi.fn> }> {
+    const readObject = vi.fn(async (key: string) => {
+      const body = bodies[key];
+      if (body === undefined) return null;
+      if (body instanceof Error) throw body;
+      return new Uint8Array(Buffer.from(body));
+    });
+    let prompt = '';
+    const deps = {
+      config: { actorId: 'operator', workspaceId: 'ws-1', signingSecret: 's', skillsRoot: '/none' },
+      storage: {
+        readObject,
+        putObject: async () => 'sl://local/out',
+      },
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: string }> }) => {
+          prompt = params.messages[params.messages.length - 1]?.content ?? '';
+          return { outputText: 'ok', usage: { promptTokens: 1, completionTokens: 1 } };
+        },
+      },
+    } as unknown as Dependencies;
+
+    const outcome = await executeFastStep(deps, context);
+    expect(outcome.status).toBe('succeeded');
+    return { prompt, readObject };
+  }
+
+  it('inlines the body of a text upstream artifact whose summary is only a filename', async () => {
+    const body = JSON.stringify({ account: '贞贞老师讲语文', videos: [{ likes: 115000 }] });
+    const upstream = upstreamEnvelope({
+      nodeId: 'report',
+      type: 'json',
+      summary: 'report.json',
+      sizeBytes: Buffer.byteLength(body),
+    });
+    const { prompt } = await runFast(fastContext([upstream]), {
+      'artifacts/run-upstream/report.json': body,
+    });
+
+    expect(prompt).toContain('report.json');
+    expect(prompt).toContain('贞贞老师讲语文');
+    expect(prompt).toContain('"likes":115000');
+  });
+
+  it('does not inline a text artifact whose body exceeds the per-file budget', async () => {
+    const big = `BIGSTART${'x'.repeat(64 * 1024)}BIGEND`;
+    const upstream = upstreamEnvelope({
+      nodeId: 'report',
+      type: 'json',
+      summary: 'big.json',
+      sizeBytes: Buffer.byteLength(big),
+    });
+    const { prompt } = await runFast(fastContext([upstream]), {
+      'artifacts/run-upstream/report.json': big,
+    });
+
+    expect(prompt).toContain('big.json');
+    expect(prompt).not.toContain('BIGSTART');
+  });
+
+  it('stops inlining once the total budget across upstream artifacts is spent', async () => {
+    const markers = ['one', 'two', 'three', 'four', 'five'];
+    const chunk = (marker: string) => `${marker.toUpperCase()}_START${'x'.repeat(60 * 1024)}`;
+    const artifacts = markers.map((marker) =>
+      upstreamEnvelope({
+        nodeId: marker,
+        type: 'json',
+        summary: `${marker}.json`,
+        sizeBytes: Buffer.byteLength(chunk(marker)),
+      }),
+    );
+    const bodies = Object.fromEntries(
+      markers.map((marker) => [
+        `artifacts/run-upstream/${marker}.json`,
+        chunk(marker),
+      ]),
+    );
+    const { prompt } = await runFast(fastContext(artifacts), bodies);
+
+    expect(prompt).toContain('ONE_START');
+    expect(prompt).toContain('FOUR_START');
+    // 4 x 60KB = 240KB fits the 256KB budget; the 5th would overflow it and degrades.
+    expect(prompt).not.toContain('FIVE_START');
+  });
+
+  it('never reads or inlines a binary upstream artifact', async () => {
+    const upstream = upstreamEnvelope({
+      nodeId: 'cover',
+      type: 'image',
+      summary: 'cover.png',
+      storageUri: 'sl://local/artifacts/run-upstream/cover.png',
+      sizeBytes: 128,
+    });
+    const { prompt, readObject } = await runFast(fastContext([upstream]), {
+      'artifacts/run-upstream/cover.png': 'PNGDATA',
+    });
+
+    expect(prompt).toContain('cover.png');
+    expect(prompt).not.toContain('PNGDATA');
+    expect(readObject).not.toHaveBeenCalled();
+  });
+
+  it('degrades to the summary line when the body cannot be read', async () => {
+    const upstream = upstreamEnvelope({
+      nodeId: 'report',
+      type: 'markdown',
+      summary: '前四百字摘要…',
+      sizeBytes: 20,
+    });
+    const { prompt } = await runFast(fastContext([upstream]), {
+      'artifacts/run-upstream/report.json': new Error('object not found'),
+    });
+
+    expect(prompt).toContain('前四百字摘要…');
+  });
+
+  it('keeps the fast→fast truncated summary line while inlining the full body', async () => {
+    // A fast producer records summary = body.slice(0, 400). The downstream step must still
+    // see that summary line and now also the complete body, not just the first 400 chars.
+    const body = `${'a'.repeat(400)}TAIL_MARKER`;
+    const upstream = upstreamEnvelope({
+      nodeId: 'note',
+      type: 'markdown',
+      summary: body.slice(0, 400),
+      sizeBytes: Buffer.byteLength(body),
+    });
+    const { prompt } = await runFast(fastContext([upstream]), {
+      'artifacts/run-upstream/note.json': body,
+    });
+
+    expect(prompt).toContain(body.slice(0, 400));
+    expect(prompt).toContain('TAIL_MARKER');
+  });
+});
