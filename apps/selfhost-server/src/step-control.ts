@@ -33,6 +33,15 @@ import type {
 export interface StepLocation {
   runId: string;
   nodeId: string;
+  /**
+   * Per-item identity of a running step (Issue #52 stage B review P0-4).
+   *
+   * An element step runs one container per item, all at the same attempt number, so a stop or a
+   * takeover release keyed on `(run, node, attempt)` alone killed a sibling item's container.
+   * Optional because an operator decision may not name an item; `decide` then resolves it from
+   * the live checkpoint instead of guessing (see `resolveDecisionLocation`).
+   */
+  itemKey?: string;
   attempt: number;
 }
 
@@ -40,6 +49,8 @@ export interface BrowserSessionRef {
   sessionId: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity of the session (Issue #52 stage B review P0-4). */
+  itemKey?: string;
   attempt: number;
 }
 
@@ -99,7 +110,11 @@ export interface StepControlHubDeps {
 }
 
 function keyOf(location: StepLocation): string {
-  return `${location.runId}\u0000${location.nodeId}\u0000${String(location.attempt)}`;
+  // The item is part of the key: two items of one node park their own checkpoints and drain
+  // their own command queues, so a hint or a stop for one never reaches the other.
+  return `${location.runId}\u0000${location.nodeId}\u0000${location.itemKey ?? ''}\u0000${String(
+    location.attempt,
+  )}`;
 }
 
 export class StepControlHub {
@@ -144,6 +159,28 @@ export class StepControlHub {
   /** The live checkpoint for a step, if any (for tests / status). */
   stalledFor(location: StepLocation): StalledCheckpoint | undefined {
     return this.stalled.get(keyOf(location));
+  }
+
+  /**
+   * The location a decision applies to, when the caller could not name the item.
+   *
+   * The operator's stall-decision route carries `(run, node, attempt)` but not the item, while
+   * the checkpoint that reported the stall does. Returning the unique live checkpoint's own
+   * location keeps the stop precise. Two items of one node can both be parked at the same
+   * attempt; then the decision is genuinely ambiguous and nothing is released — silently
+   * choosing one would take a sibling's container down with it (review P0-4).
+   */
+  private resolveDecisionLocation(location: StepLocation): StepLocation | undefined {
+    const exact = this.stalled.get(keyOf(location));
+    if (exact !== undefined) return exact.location;
+    if (location.itemKey !== undefined && location.itemKey !== '') return undefined;
+    const candidates = [...this.stalled.values()].filter(
+      (entry) =>
+        entry.location.runId === location.runId &&
+        entry.location.nodeId === location.nodeId &&
+        entry.location.attempt === location.attempt,
+    );
+    return candidates.length === 1 ? candidates[0]?.location : undefined;
   }
 
   /**
@@ -199,10 +236,14 @@ export class StepControlHub {
    * Returns false when there is no live checkpoint for the location.
    */
   async decide(
-    location: StepLocation,
+    locationIn: StepLocation,
     decision: StallDecision,
     hint?: string,
   ): Promise<boolean> {
+    // The checkpoint's own location wins when the caller did not name the item, so every side
+    // effect below (stop, clock, command queue) is scoped to the item that actually parked.
+    const location = this.resolveDecisionLocation(locationIn);
+    if (location === undefined) return false;
     const key = keyOf(location);
     const entry = this.stalled.get(key);
     if (entry === undefined) return false;
@@ -408,6 +449,10 @@ export class StepControlHub {
       (session) =>
         session.runId === location.runId &&
         session.nodeId === location.nodeId &&
+        // Item-scoped when the location names an item (review P0-4): two items of one node
+        // otherwise resolve each other's browser session.
+        (location.itemKey === undefined ||
+          (session.itemKey ?? '') === location.itemKey) &&
         (location.attempt <= 0 || session.attempt === location.attempt),
     );
     return match?.sessionId;

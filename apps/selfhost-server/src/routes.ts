@@ -2577,9 +2577,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (claims === null) return c.json({ error: 'unauthorized' }, 401);
 
     const instructions = deps.drainSteering(claims.runId, claims.nodeId);
+    // The command queue is per item (review P0-4): the job token names which item this
+    // container is, so a stop/hint aimed at one item never reaches a sibling's container.
     const commands = deps.stepControl?.drainCommands({
       runId: claims.runId,
       nodeId: claims.nodeId,
+      ...(claims.itemKey === undefined ? {} : { itemKey: claims.itemKey }),
       attempt: claims.attempt,
     }) ?? [];
     return c.json({ instructions, commands });
@@ -2615,7 +2618,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
           ? { browserSessionId: body.browserSessionId }
           : {}),
       },
-      { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+      {
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        ...(claims.itemKey === undefined ? {} : { itemKey: claims.itemKey }),
+        attempt: claims.attempt,
+      },
     );
     return c.json({ checkpointId }, 202);
   });
@@ -2642,7 +2650,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ? body.currentUrl
         : undefined;
     const result = await deps.stepControl.reportHarnessPaused(
-      { runId: claims.runId, nodeId: claims.nodeId, attempt: claims.attempt },
+      {
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        ...(claims.itemKey === undefined ? {} : { itemKey: claims.itemKey }),
+        attempt: claims.attempt,
+      },
       currentUrl === undefined ? undefined : { currentUrl },
     );
     return c.json({
@@ -2733,6 +2746,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       decision?: unknown;
       attempt?: unknown;
       hint?: unknown;
+      itemKey?: unknown;
     };
     const decision = body.decision;
     if (decision !== 'continue' && decision !== 'takeover' && decision !== 'stop') {
@@ -2742,7 +2756,18 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (deps.stepControl === undefined) return c.json({ error: 'stall detection unavailable' }, 503);
 
     const applied = await deps.stepControl.decide(
-      { runId, nodeId, attempt: body.attempt },
+      {
+        runId,
+        nodeId,
+        // Optional (review P0-4): when the console names the item the stop is scoped to it,
+        // and when it does not the hub resolves the item from the live checkpoint. With two
+        // items of one node parked on the same attempt the hub refuses rather than releasing a
+        // sibling's container.
+        ...(typeof body.itemKey === 'string' && body.itemKey !== ''
+          ? { itemKey: body.itemKey }
+          : {}),
+        attempt: body.attempt,
+      },
       decision as StallDecision,
       typeof body.hint === 'string' ? body.hint : undefined,
     );

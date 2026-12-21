@@ -332,6 +332,8 @@ export interface CheckpointResolutionContext {
   checkpointId?: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity (Issue #52 stage B review P0-4); absent for a whole-step checkpoint. */
+  itemKey?: string;
   attempt: number;
   checkpointKind: BrowserCheckpointKind;
 }
@@ -381,6 +383,7 @@ export function createCheckpointResolutionPublisher(
         runId: context.runId,
         nodeId: context.nodeId,
         attempt: context.attempt,
+        ...(context.itemKey === undefined ? {} : { itemKey: context.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_resolved',
@@ -390,6 +393,7 @@ export function createCheckpointResolutionPublisher(
           decision,
           nodeId: context.nodeId,
           attempt: context.attempt,
+          ...(context.itemKey === undefined ? {} : { itemKey: context.itemKey }),
         },
       } as unknown as CanvasStreamEvent;
       try {
@@ -752,6 +756,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           : { checkpointId: checkpoint.checkpointId }),
         runId: checkpoint.runId,
         nodeId: checkpoint.nodeId,
+        ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
         attempt: checkpoint.attempt,
         checkpointKind: checkpoint.checkpointKind,
       });
@@ -832,11 +837,13 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           runId: checkpoint.runId,
           nodeId: stepNodeId,
           attempt: checkpoint.attempt,
+          ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
           seq,
           ts: Date.now(),
           kind: 'checkpoint_waiting',
           payload: {
             checkpointKind: checkpoint.checkpointKind,
+            ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
             ...(checkpoint.checkpointId === undefined
               ? {}
               : { checkpointId: checkpoint.checkpointId }),
@@ -918,6 +925,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
             location: {
               runId: checkpoint.runId,
               nodeId: checkpoint.nodeId,
+              ...(checkpoint.itemKey === undefined ? {} : { itemKey: checkpoint.itemKey }),
               attempt: checkpoint.attempt,
             },
             browserSessionId: checkpoint.browserSessionId,
@@ -958,11 +966,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         runId: params.location.runId,
         nodeId: params.location.nodeId,
         attempt: params.location.attempt,
+        ...(params.location.itemKey === undefined
+          ? {}
+          : { itemKey: params.location.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_waiting',
         payload: {
           checkpointKind: params.checkpointKind,
+          ...(params.location.itemKey === undefined
+            ? {}
+            : { itemKey: params.location.itemKey }),
           checkpointId: params.checkpointId,
           reason: params.stallReason,
           stallReason: params.stallReason,
@@ -982,6 +996,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         runId: params.location.runId,
         nodeId: params.location.nodeId,
         attempt: params.location.attempt,
+        ...(params.location.itemKey === undefined
+          ? {}
+          : { itemKey: params.location.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_resolved',
@@ -991,6 +1008,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           decision: params.decision,
           nodeId: params.location.nodeId,
           attempt: params.location.attempt,
+          ...(params.location.itemKey === undefined
+            ? {}
+            : { itemKey: params.location.itemKey }),
         },
       });
     },
@@ -998,22 +1018,30 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       // Issue #52 P1-6a: a stalled/timed-out or operator-stopped step is a failure outcome, so
       // grab the page while the browser session is still alive and persist a `failure` frame
       // before anything below tears the container down. Best-effort; never blocks the stop.
+      //
+      // Every call below is item-scoped (review P0-4): an element step runs one container per
+      // item at the same attempt number, so a node-wide release here killed the containers of
+      // sibling items that were still working.
+      const itemKey = location.itemKey;
       await browserGateway
         ?.captureStepShots({
           workspaceId: config.workspaceId,
           runId: location.runId,
           nodeId: location.nodeId,
           attempt: location.attempt,
+          ...(itemKey === undefined ? {} : { itemKey }),
           status: 'timed_out',
         })
         .catch(() => undefined);
       const jobId = await repository
-        .getActiveJobId(location.runId, location.nodeId)
+        .getActiveJobId(location.runId, location.nodeId, itemKey)
         .catch(() => null);
       if (jobId !== null) await sandbox.abortJob(jobId).catch(() => undefined);
       // Stopping a stalled step ends its run attempt: drop the active marker so nothing
       // aims at the dead container again.
-      await repository.clearActiveJob?.(location.runId, location.nodeId).catch(() => undefined);
+      await repository
+        .clearActiveJob?.(location.runId, location.nodeId, itemKey)
+        .catch(() => undefined);
       await browserGateway
         ?.releaseJobSession(
           config.workspaceId,
@@ -1021,6 +1049,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           location.nodeId,
           location.attempt,
           reason.trim() === '' ? 'stalled_timeout' : 'stalled_stop',
+          itemKey,
         )
         .catch(() => undefined);
     },

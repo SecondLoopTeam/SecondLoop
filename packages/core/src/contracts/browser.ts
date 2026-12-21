@@ -284,6 +284,12 @@ export interface BrowserCheckpointBase {
    * a canvas `checkpoint_waiting` event against the right card. */
   runId: string;
   nodeId: string;
+  /**
+   * Per-item identity of the job (Issue #52 stage B review P0-4). Two items of one node both
+   * run attempt 1, so without it an operator decision aimed at one item's pause could release
+   * its sibling's browser.
+   */
+  itemKey?: string;
   attempt: number;
   /** Human-friendly name of the step the checkpoint belongs to, for the drawer's heading. */
   stepLabel?: string;
@@ -397,6 +403,8 @@ export interface OperatorTakeoverCheckpoint {
   browserSessionId: string;
   runId: string;
   nodeId: string;
+  /** Per-item identity of the job (Issue #52 stage B review P0-4). */
+  itemKey?: string;
   attempt: number;
   /** Human-friendly name of the step the takeover belongs to. */
   stepLabel?: string;

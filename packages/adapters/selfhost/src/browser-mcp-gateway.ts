@@ -1460,6 +1460,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   /** Per-session registrable domains already lazily injected. */
   const injectedDomains = new Map<string, Set<string>>();
 
+  /**
+   * The item identity a checkpoint belongs to (Issue #52 stage B review P0-4).
+   *
+   * Spread into every checkpoint's `runId`/`nodeId`/`attempt` block so a decision taken from the
+   * canvas names the item the pause belongs to, and an abort/release cannot hit a sibling item's
+   * container.
+   */
+  function checkpointItemKey(claims: BrowserMcpTokenClaims): { itemKey?: string } {
+    return claims.itemKey === undefined || claims.itemKey === ''
+      ? {}
+      : { itemKey: claims.itemKey };
+  }
+
   function claimIdentity(claims: BrowserMcpTokenClaims): string {
     // The item dimension is part of the identity (Issue #52 stage B review P0-4): two items of
     // one node both run attempt 1, and without it they shared one session — and one container
@@ -1851,6 +1864,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       runId: claims.runId,
       nodeId: claims.nodeId,
       attempt: claims.attempt,
+      ...checkpointItemKey(claims),
       reason: '用户请求暂停并接管浏览器，等待人工操作完成',
       ...(profileKey === undefined ? {} : { profileKey }),
       ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
@@ -1925,6 +1939,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         runId: session.claims.runId,
         nodeId: session.claims.nodeId,
         attempt: session.claims.attempt,
+        ...checkpointItemKey(session.claims),
         ...(profileKey === undefined ? {} : { profileKey }),
         reason: `请求访问本地地址 ${request.origin}`,
         currentUrl: request.url,
@@ -2058,6 +2073,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         runId: claims.runId,
         nodeId: claims.nodeId,
         attempt: claims.attempt,
+        ...checkpointItemKey(claims),
         ...(profileKey === undefined ? {} : { profileKey }),
         reason: reasonText,
         action: `${verb}「${elementSummary}」`,
@@ -2117,6 +2133,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         runId: claims.runId,
         nodeId: claims.nodeId,
         attempt: claims.attempt,
+        ...checkpointItemKey(claims),
         reason: `站点 ${domain} 存在多个网站账号环境，请明确选择一个账号后继续`,
         currentUrl: url,
         siteDomain: domain,
@@ -2158,6 +2175,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         runId: claims.runId,
         nodeId: claims.nodeId,
         attempt: claims.attempt,
+        ...checkpointItemKey(claims),
         profileKey: account.profileKey,
         reason: pending
           ? `网站账号「${account.alias}」尚未登录，请先完成登录`
@@ -2571,6 +2589,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         runId: claims.runId,
         nodeId: claims.nodeId,
         attempt: claims.attempt,
+        ...checkpointItemKey(claims),
         ...(profileKey === undefined ? {} : { profileKey }),
         reason: authWallReasonZh(kind),
         ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
@@ -2614,6 +2633,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           runId: claims.runId,
           nodeId: claims.nodeId,
           attempt: claims.attempt,
+          ...checkpointItemKey(claims),
           ...(profileKey === undefined ? {} : { profileKey }),
           reason,
           ...(currentUrl === undefined ? {} : { currentUrl }),
@@ -3100,6 +3120,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             runId: claims.runId,
             nodeId: claims.nodeId,
             attempt: claims.attempt,
+            ...checkpointItemKey(claims),
             ...(profileKey === undefined ? {} : { profileKey }),
             reason,
             action,

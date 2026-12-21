@@ -16,9 +16,12 @@ import {
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import {
+  ItemApprovalPump,
+  type ApprovalPumpStep,
   loadExistingArtifacts,
   replayOnceOnlyKeys,
   replayAttemptState,
+  stepId,
   awaitSandboxResult,
   nodeWasAborted,
   loadOrProbeSandboxResult,
@@ -886,5 +889,154 @@ describe('replayAttemptState', () => {
     expect(attempts.get('a-draft#e1')).toBeUndefined();
     expect(attempts.get('s-draft#e1')).toBeUndefined();
     expect(attempts.get('a-draft#e2')).toBe(3);
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-1: the Inngest step id is the memoization key, so it has to carry
+ * both the item and the attempt.
+ *
+ * Without the item, two items of one element step (both attempt 1) replayed each other's
+ * memoized `record:`/`dispatch:` step. Without the attempt, a rejection retry replayed attempt
+ * 1's recorded outcome — including for `fast`/`builtin_transform`, whose record step used to
+ * omit it. The whole-step shape is asserted too, because an existing run's recorded step ids
+ * must keep resolving.
+ */
+describe('stepId', () => {
+  it('keeps a whole-step id byte-identical to the pre-stage-B shape', () => {
+    expect(stepId('dispatch', 's-draft', undefined, 1)).toBe('dispatch:s-draft:1');
+    expect(stepId('record', 'a-draft', undefined, 1)).toBe('record:a-draft:1');
+    expect(stepId('record', 'a-draft')).toBe('record:a-draft');
+    expect(stepId('record', 'a-draft', '', 1)).toBe('record:a-draft:1');
+  });
+
+  it('separates two items of one node at the same attempt', () => {
+    const ids = [stepId('dispatch', 's-a', 'e1', 1), stepId('dispatch', 's-a', 'e2', 1)];
+    expect(ids).toEqual(['dispatch:s-a:e1:1', 'dispatch:s-a:e2:1']);
+    expect(new Set([...ids, stepId('record', 'a-mid', 'e1', 1), stepId('record', 'a-mid', 'e2', 1)]).size).toBe(4);
+  });
+
+  it('separates attempts of one item so a rejection retry is not served the old step', () => {
+    expect(stepId('record', 'a-mid', 'e1', 1)).not.toBe(stepId('record', 'a-mid', 'e1', 2));
+    expect(stepId('record', 'a-mid', 'e1', 2)).toBe('record:a-mid:e1:2');
+  });
+
+  it('appends the sandbox wait slice suffix', () => {
+    expect(stepId('sandbox-replay', 's-a', 'e1', 2, '3')).toBe('sandbox-replay:s-a:e1:2:3');
+    expect(stepId('sandbox-replay', 's-a', undefined, 1, '0')).toBe('sandbox-replay:s-a:1:0');
+  });
+});
+
+/**
+ * Issue #52 stage B review P0-5: per-item checkpoints are served by ONE run-level wait.
+ *
+ * The shape being pinned is the cost model: a parked item must not consume a step per polling
+ * slice. One delivered approval wakes every item that has a decision (the pump re-reads
+ * `approvals` rather than trusting which item the event named), and a timeout resolves the
+ * remainder as explicitly aborted — never as `null`, which the interpreter reads as "approved".
+ */
+describe('ItemApprovalPump', () => {
+  async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const started = Date.now();
+    while (!predicate()) {
+      if (Date.now() - started > timeoutMs) throw new Error('waitFor timed out');
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  }
+
+  function scriptedStep() {
+    const started: Array<{ id: string; params: { event: string; timeout: string; if: string } }> = [];
+    const waiters: Array<(value: { data: unknown } | null) => void> = [];
+    const step: ApprovalPumpStep = {
+      waitForEvent(id, params) {
+        started.push({ id, params });
+        return new Promise((resolve) => {
+          waiters.push(resolve);
+        });
+      },
+    };
+    return {
+      step,
+      started,
+      async deliver(data: { data: unknown } | null): Promise<void> {
+        const next = waiters.shift();
+        if (next === undefined) throw new Error('no parked wait to deliver to');
+        next(data);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      },
+    };
+  }
+
+  const approve = (itemKey: string) => ({
+    decision: 'approve' as const,
+    actorId: 'operator',
+    idempotencyKey: `approve:${itemKey}`,
+  });
+
+  it('serves every parked item from a single wait and consumes no slice steps', async () => {
+    const harness = scriptedStep();
+    const pump = new ItemApprovalPump({ step: harness.step, runId: 'run-1' });
+    const decisions = new Map<string, ReturnType<typeof approve>>();
+
+    const first = pump.register('s-a#e1:1', async () => decisions.get('e1') ?? null);
+    const second = pump.register('s-a#e2:1', async () => decisions.get('e2') ?? null);
+    await waitFor(() => harness.started.length === 1);
+    // Both items are parked behind ONE wait, not one slice each.
+    expect(pump.pendingKeys.sort()).toEqual(['s-a#e1:1', 's-a#e2:1']);
+    expect(harness.started).toHaveLength(1);
+    expect(harness.started[0]?.params.timeout).toBe('7d');
+    expect(harness.started[0]?.params.if).toBe('async.data.runId == "run-1"');
+
+    // One delivered approval answers both items: the decision comes from the rows, not the event.
+    decisions.set('e1', approve('e1'));
+    decisions.set('e2', approve('e2'));
+    await harness.deliver({ data: { itemKey: 'e1' } });
+
+    await expect(first).resolves.toMatchObject({ decision: 'approve', idempotencyKey: 'approve:e1' });
+    await expect(second).resolves.toMatchObject({ decision: 'approve', idempotencyKey: 'approve:e2' });
+    expect(pump.waits).toBe(1);
+    expect(pump.pendingKeys).toEqual([]);
+    // Every step id the pump consumes is its own wait — no abort probe, no per-item slice.
+    expect(harness.started.every((wait) => wait.id.startsWith('item-approval:'))).toBe(true);
+  });
+
+  it('re-arms one wait for the item that is still undecided', async () => {
+    const harness = scriptedStep();
+    const pump = new ItemApprovalPump({ step: harness.step, runId: 'run-1' });
+    const decisions = new Map<string, ReturnType<typeof approve>>();
+
+    const first = pump.register('e1', async () => decisions.get('e1') ?? null);
+    const second = pump.register('e2', async () => decisions.get('e2') ?? null);
+    await waitFor(() => harness.started.length === 1);
+
+    decisions.set('e1', approve('e1'));
+    await harness.deliver({ data: { itemKey: 'e1' } });
+    await expect(first).resolves.toMatchObject({ idempotencyKey: 'approve:e1' });
+    // e2 is still parked and immediately covered by the next wait.
+    await waitFor(() => harness.started.length === 2);
+    expect(pump.pendingKeys).toEqual(['e2']);
+
+    decisions.set('e2', approve('e2'));
+    await harness.deliver({ data: { itemKey: 'e2' } });
+    await expect(second).resolves.toMatchObject({ idempotencyKey: 'approve:e2' });
+    expect(pump.waits).toBe(2);
+  });
+
+  it('resolves a timed-out wait as explicitly aborted instead of automatic approval', async () => {
+    const harness = scriptedStep();
+    const pump = new ItemApprovalPump({ step: harness.step, runId: 'run-1' });
+    const first = pump.register('e1', async () => null);
+    const second = pump.register('e2', async () => null);
+    await waitFor(() => harness.started.length === 1);
+
+    await harness.deliver(null);
+
+    for (const decision of await Promise.all([first, second])) {
+      // `aborted` is the runtime signal the interpreter turns into a terminal `aborted` item; a
+      // `null` result would have been read as "nobody is attached" and released the item.
+      expect(decision.aborted).toBe(true);
+    }
+    expect(pump.waits).toBe(1);
+    expect(pump.pendingKeys).toEqual([]);
   });
 });
