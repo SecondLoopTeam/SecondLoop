@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { sandboxResults, skillEvolutionProposals, skillRunInsights } from './schema.js';
+import {
+  sandboxResults,
+  skillEvolutionAttempts,
+  skillEvolutionProposals,
+  skillRunInsights,
+} from './schema.js';
 
 /**
  * The Issue #42 schema additions must agree with their migration.
@@ -18,6 +23,10 @@ const migrationSql = readFileSync(
 // added by a later migration than 0011; the per-column check below searches both.
 const itemDimensionMigrationSql = readFileSync(
   new URL('../migrations/0015_item_dimension.sql', import.meta.url),
+  'utf8',
+);
+const issue68MigrationSql = readFileSync(
+  new URL('../migrations/0022_skill_evolution_records.sql', import.meta.url),
   'utf8',
 );
 
@@ -92,6 +101,60 @@ describe('skill evolution schema (Issue #42)', () => {
     expect(migrationSql).toContain(
       'ALTER TABLE "sandbox_results" ADD COLUMN IF NOT EXISTS "process_summary" jsonb;',
     );
+  });
+
+  it('defines skill_evolution_attempts and the Issue #68 proposal columns', () => {
+    const attemptNames = columnNames(
+      skillEvolutionAttempts as unknown as Record<string | symbol, unknown>,
+    );
+    for (const name of [
+      'id',
+      'workspace_id',
+      'graph_id',
+      'node_id',
+      'run_id',
+      'attempt',
+      'item_key',
+      'status',
+      'reason_code',
+      'reason_message',
+      'gate_status',
+      'gate_summary',
+      'insight_fingerprint',
+      'rounds',
+      'duration_ms',
+      'created_at',
+      'finished_at',
+    ]) {
+      expect(attemptNames).toContain(name);
+      expect(issue68MigrationSql).toContain(`"${name}"`);
+    }
+    expect(issue68MigrationSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "skill_evolution_attempts_graph_node_created_idx" ON "skill_evolution_attempts" USING btree ("graph_id","node_id","created_at" DESC)',
+    );
+    expect(issue68MigrationSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "skill_evolution_attempts_run_idx" ON "skill_evolution_attempts" USING btree ("run_id")',
+    );
+    expect(issue68MigrationSql).toContain(
+      'CREATE INDEX IF NOT EXISTS "skill_evolution_attempts_workspace_status_idx" ON "skill_evolution_attempts" USING btree ("workspace_id","status")',
+    );
+
+    const proposalNames = columnNames(
+      skillEvolutionProposals as unknown as Record<string | symbol, unknown>,
+    );
+    for (const name of [
+      'acknowledged_at',
+      'definition_fingerprint',
+      'base_variant',
+      'source_attempt_id',
+    ]) {
+      expect(proposalNames).toContain(name);
+      expect(issue68MigrationSql).toContain(
+        `ALTER TABLE "skill_evolution_proposals" ADD COLUMN IF NOT EXISTS "${name}"`,
+      );
+    }
+    // The proposal status default must stay as it was before Issue #68.
+    expect(skillEvolutionProposals.status.default).toBe('pending');
   });
 
   it('registers the migration in the drizzle journal as idx 11', () => {

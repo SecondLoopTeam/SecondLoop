@@ -34,12 +34,15 @@ describe('skill evolution constants', () => {
     expect(SKILL_EVOLVE_REQUESTED_EVENT).toBe('secondloop/skill.evolve.requested');
   });
 
-  it('pins the four evolution route paths WP6 implements and WP7 calls', () => {
+  it('pins the evolution route paths the server implements and the client calls', () => {
     expect(SKILL_EVOLUTION_ROUTES).toEqual({
       state: '/workbench/evolution',
       accept: '/workbench/evolution/proposals/:id/accept',
       reject: '/workbench/evolution/proposals/:id/reject',
       restore: '/workbench/evolution/restore',
+      records: '/workbench/evolution/records',
+      record: '/workbench/evolution/records/proposal',
+      markRecordsRead: '/workbench/evolution/records/read',
     });
   });
 });

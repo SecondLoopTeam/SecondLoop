@@ -112,7 +112,8 @@ describe('provider catalogue schema (Issue #62)', () => {
     const prev = journal.entries.find((e) => e.tag === '0020_proxy_and_antibot');
     expect(entry!.when).toBeGreaterThan(prev!.when);
     expect(journal.entries.map((e) => e.idx)).toEqual(journal.entries.map((_, i) => i));
-    expect(journal.entries.at(-1)?.tag).toBe('0021_provider_catalog');
+    // Later migrations append after 0021, so assert 0021 keeps its slot rather than being last.
+    expect(journal.entries.find((e) => e.idx === 21)?.tag).toBe('0021_provider_catalog');
   });
 
   it('does not put the drizzle splitter token inside a comment', () => {

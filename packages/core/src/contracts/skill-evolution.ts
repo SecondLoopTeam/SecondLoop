@@ -237,7 +237,48 @@ export interface SkillRunInsights {
 }
 
 /** Lifecycle of one `skill_evolution_proposals` row. Closed set. */
-export type SkillEvolutionProposalStatus = 'pending' | 'applied' | 'rejected';
+export type SkillEvolutionProposalStatus =
+  | 'pending'
+  | 'applied'
+  | 'rejected'
+  | 'superseded'
+  | 'rolled_back';
+
+/**
+ * Lifecycle of one `skill_evolution_attempts` row. Closed set.
+ *
+ * Execution states (`running`, `failed`, `skipped`) live on attempts, not on proposals:
+ * a proposal is a user-visible suggestion/decision, while an attempt records what the
+ * evolution engine actually did for one `(run, node, attempt, itemKey)`.
+ */
+export type SkillEvolutionAttemptStatus =
+  | 'running'
+  | 'applied'
+  | 'pending'
+  | 'failed'
+  | 'skipped';
+
+/** One execution attempt of the evolution engine, as the HTTP records surface returns it. */
+export interface SkillEvolutionAttemptView {
+  id: string;
+  nodeId: string;
+  runId: string;
+  attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for a whole-step attempt. */
+  itemKey?: string;
+  status: SkillEvolutionAttemptStatus;
+  /** Machine-readable reason code (e.g. `pending_unreviewed`, `repair_brake`). */
+  reasonCode?: string;
+  /** Operator-facing Chinese explanation of the reason/skip/failure. */
+  reasonMessage?: string;
+  gateStatus?: string;
+  /** Structured gate outcome (failures, degraded replay flag, manifest check, ...). */
+  gateSummary?: Record<string, unknown>;
+  rounds?: number;
+  durationMs?: number;
+  createdAt: string;
+  finishedAt?: string;
+}
 
 /**
  * One row of `skill_evolution_proposals`: a single node's proposed variant change.
@@ -281,6 +322,20 @@ export interface SkillEvolutionProposalView {
   summary: string;
   status: SkillEvolutionProposalStatus;
   createdAt: string;
+  /** ISO timestamp the operator acknowledged (read) this record; absent while unread. */
+  acknowledgedAt?: string;
+  /** The run whose insight asked for this evolution (joined from the source attempt). */
+  sourceRunId?: string;
+  /** The execution attempt that produced this proposal, pointing at `skill_evolution_attempts.id`. */
+  sourceAttemptId?: string;
+  /** Step-definition fingerprint when the proposal was generated (Issue #68). */
+  definitionFingerprint?: string;
+  /**
+   * The variant baseline frozen in the run snapshot this proposal was computed from.
+   * `previousVariant` remains the real pre-apply draft package, so a diff can tell
+   * "what the run used" apart from "what the draft held when apply landed".
+   */
+  baseVariant?: SkillVariantPackage;
 }
 
 /**
@@ -306,12 +361,21 @@ export interface SkillEvolutionAppliedState {
  *
  * `pending` is the single undecided proposal for the node; `applied` is the last proposal the
  * operator accepted and that is still in effect. `POST /workbench/evolution/restore` applies
- * `applied.previousVariant` to the node and marks that proposal `rejected` (no longer in
+ * `applied.previousVariant` to the node and marks that proposal `rolled_back` (no longer in
  * effect), so both fields can be absent afterwards.
  */
 export interface SkillEvolutionNodeState {
   applied?: SkillEvolutionAppliedState;
   pending?: SkillEvolutionProposalView;
+  /** In-flight evolution for this node (claim held and a `running` attempt exists). */
+  running?: {
+    attemptId: string;
+    startedAt: string;
+    /** Last lease that expired without releasing (previous attempt was interrupted). */
+    lastInterrupted?: { acquiredAt: string; expiredAt: string };
+  };
+  /** Count of unread proposals (`acknowledgedAt` absent) the node currently carries. */
+  unreadCount?: number;
 }
 
 /**
@@ -322,6 +386,9 @@ export interface SkillEvolutionNodeState {
  * - `POST /workbench/evolution/proposals/:id/accept` → {@link AcceptSkillEvolutionProposalResponse}
  * - `POST /workbench/evolution/proposals/:id/reject` → {@link RejectSkillEvolutionProposalResponse}
  * - `POST /workbench/evolution/restore` → {@link RestoreSkillEvolutionResponse}
+ * - `GET /workbench/evolution/records` → {@link ListSkillEvolutionRecordsResponse}
+ * - `GET /workbench/evolution/records/proposal?id=...` → {@link GetSkillEvolutionRecordResponse}
+ * - `POST /workbench/evolution/records/read` → {@link MarkSkillEvolutionRecordsReadResponse}
  *
  * WP6 implements these handlers; WP7 consumes them.
  */
@@ -334,6 +401,12 @@ export const SKILL_EVOLUTION_ROUTES = {
   reject: '/workbench/evolution/proposals/:id/reject',
   /** `POST`, body {@link RestoreSkillEvolutionRequest}. */
   restore: '/workbench/evolution/restore',
+  /** `GET`, query {@link ListSkillEvolutionRecordsRequest}; history records, newest first. */
+  records: '/workbench/evolution/records',
+  /** `GET`, query {@link GetSkillEvolutionRecordRequest}; one record plus its attempt detail. */
+  record: '/workbench/evolution/records/proposal',
+  /** `POST`, body {@link MarkSkillEvolutionRecordsReadRequest}; batch mark-as-read. */
+  markRecordsRead: '/workbench/evolution/records/read',
 } as const;
 
 /** `GET /workbench/evolution?graphId=<graphId>`. */
@@ -344,6 +417,45 @@ export interface GetSkillEvolutionStateRequest {
 export interface GetSkillEvolutionStateResponse {
   /** Keyed by step node id; a node with no evolution activity is absent. */
   nodes: Record<string, SkillEvolutionNodeState>;
+}
+
+/** `GET /workbench/evolution/records?graphId=<graphId>&cursor=<cursor>&unreadOnly=true`。 */
+export interface ListSkillEvolutionRecordsRequest {
+  graphId: string;
+  /** Opaque cursor returned as `nextCursor` by the previous page. */
+  cursor?: string;
+  /** When true, only unread (`acknowledgedAt` absent) records are returned. */
+  unreadOnly?: boolean;
+}
+
+export interface ListSkillEvolutionRecordsResponse {
+  records: SkillEvolutionProposalView[];
+  /** Opaque cursor for the next page; absent when this is the last page. */
+  nextCursor?: string;
+}
+
+/** `GET /workbench/evolution/records/proposal?id=<id>`（query 形式避免与列表路径歧义）。 */
+export interface GetSkillEvolutionRecordRequest {
+  id: string;
+}
+
+export interface GetSkillEvolutionRecordResponse {
+  record: SkillEvolutionProposalView;
+}
+
+/**
+ * `POST /workbench/evolution/records/read`。
+ *
+ * `ids` marks just those records read; when omitted, every unread record in `graphId`
+ * is marked read ("全部标为已读").
+ */
+export interface MarkSkillEvolutionRecordsReadRequest {
+  ids?: string[];
+  graphId?: string;
+}
+
+export interface MarkSkillEvolutionRecordsReadResponse {
+  updated: number;
 }
 
 /** `POST /workbench/evolution/proposals/:id/accept`. */

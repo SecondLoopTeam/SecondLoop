@@ -96,6 +96,16 @@ export function describeDurableRunnerPortContract(
       expect(await probe.countRuns(runId)).toBe(1);
     });
 
+    it('triggerRun accepts forceExecuteNodeIds as an event-only field', async () => {
+      const { runner, probe } = await factory();
+      const runId = uniqueId('run');
+
+      await expect(
+        runner.triggerRun(makeTriggerRunParams({ runId, forceExecuteNodeIds: ['node-a'] })),
+      ).resolves.toBeUndefined();
+      expect(await probe.countRuns(runId)).toBe(1);
+    });
+
     it('sendSandboxResult applies once for a repeated idempotencyKey', async () => {
       const { runner, probe } = await factory();
       const runId = uniqueId('run');

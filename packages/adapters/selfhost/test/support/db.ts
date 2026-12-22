@@ -56,6 +56,9 @@ const MIGRATIONS = [
   // legacy `provider_credentials` copy. The catalogue suite reads the real migration, so it must
   // be applied here like every other schema source.
   '0021_provider_catalog.sql',
+  // Issue #68: evolution attempt records plus proposal read/fingerprint/base-variant columns.
+  // Registered here so parallel workers' shared test database has the table and columns.
+  '0022_skill_evolution_records.sql',
 ];
 
 export interface TestDatabase {
@@ -168,6 +171,10 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0020_proxy_and_antibot.sql': 'browser_antibot_settings',
   // 0021 creates the provider catalogue tables; guard on `providers`.
   '0021_provider_catalog.sql': 'providers',
+  // 0022 creates `skill_evolution_attempts` and adds four columns to
+  // `skill_evolution_proposals`. Guard on the new table (every statement is IF NOT EXISTS) so
+  // a re-run of the whole file is a no-op and the shared suite database gets the table.
+  '0022_skill_evolution_records.sql': 'skill_evolution_attempts',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

@@ -43,7 +43,14 @@ export interface DataTypeSpec {
   cardinality: Cardinality;
   /** Free-form semantic contract, e.g. "xhs-note". Matched when both sides declare one. */
   semanticTag?: string;
-  /** Fields a downstream step needs to find in a structured artifact. */
+  /**
+   * Fields a downstream step needs to find in a structured artifact.
+   *
+   * A key is either a plain field name (`title`) or a field path addressing a field inside
+   * an array element: the single canonical spelling is `videos[].link`, where `[]` means
+   * "inside each element". A downstream path is satisfied by an upstream declaration of the
+   * same path or a longer prefix of it.
+   */
   requiredFields?: Record<string, FieldKind>;
   mediaConstraints?: {
     /** e.g. "3:4". Compared as a literal; no ratio arithmetic is implied. */
