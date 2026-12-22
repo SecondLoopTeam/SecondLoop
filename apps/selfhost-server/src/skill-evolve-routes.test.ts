@@ -857,12 +857,14 @@ describe('records routes (Issue #68)', () => {
 
       const all = await app.request(request('GET', '/workbench/evolution/records?graphId=g-1'));
       const allBody = (await all.json()) as { records: Array<{ id: string; acknowledgedAt?: string }> };
+      // The seeded running attempt is itself a record (Issue #68 P0-1); proposals follow.
       expect(allBody.records.map((record) => record.id)).toEqual([
+        'sea:run-42:s-1::1',
         'sep-newest',
         'sep-middle',
         'sep-oldest',
       ]);
-      expect(allBody.records[2]?.acknowledgedAt).toBe('2026-12-22T12:01:00.000Z');
+      expect(allBody.records[3]?.acknowledgedAt).toBe('2026-12-22T12:01:00.000Z');
     });
   });
 
@@ -919,6 +921,125 @@ describe('records routes (Issue #68)', () => {
       const afterBody = (await stateAfter.json()) as GetSkillEvolutionStateResponse;
       expect(afterBody.nodes['s-1']?.unreadCount).toBe(0);
       expect(afterBody.nodes['s-2']?.unreadCount).toBe(0);
+    });
+  });
+});
+
+describe('failed attempts on the state and records surfaces (Issue #68 P0-1)', () => {
+  const ATTEMPT_ID = 'sea:run-brake:s-1::1';
+  const CREATED_AT = new Date('2026-12-22T12:00:05Z');
+
+  async function seedFailedAttempt(db: Dependencies['db']): Promise<void> {
+    // A `repair_brake` failure has no proposal row: the brake writes only an attempt. Before
+    // the read surface carried attempts this was invisible in every API (tester probe F).
+    await db.insert(skillEvolutionAttempts).values({
+      id: ATTEMPT_ID,
+      workspaceId: 'ws-1',
+      graphId: 'g-1',
+      nodeId: 's-1',
+      runId: 'run-brake',
+      attempt: 1,
+      status: 'failed',
+      reasonCode: 'repair_brake',
+      reasonMessage: '连续自动修复未解决，请人工介入检查',
+      createdAt: CREATED_AT,
+      finishedAt: CREATED_AT,
+    });
+  }
+
+  it('exposes the newest attempt on the node and counts it as unread', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedFailedAttempt(deps.db);
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      const node = body.nodes['s-1'];
+      expect(node?.latestAttempt?.id).toBe(ATTEMPT_ID);
+      expect(node?.latestAttempt?.status).toBe('failed');
+      expect(node?.latestAttempt?.reasonCode).toBe('repair_brake');
+      expect(node?.attempts?.map((attempt) => attempt.id)).toEqual([ATTEMPT_ID]);
+      expect(node?.unreadCount).toBe(1);
+      // A node with only attempts (no proposal) still shows up on the canvas.
+      expect(body.nodes['s-2']).toBeUndefined();
+    });
+  });
+
+  it('lists the failed attempt as a merged record, marks it read and clears the counter', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedFailedAttempt(deps.db);
+
+      const list = await app.request(
+        request('GET', '/workbench/evolution/records?graphId=g-1&unreadOnly=true'),
+      );
+      const listBody = (await list.json()) as {
+        records: Array<{ kind: string; id: string; status?: string; acknowledgedAt?: string }>;
+      };
+      expect(listBody.records.map((record) => [record.kind, record.id])).toEqual([
+        ['attempt', ATTEMPT_ID],
+      ]);
+      expect(listBody.records[0]?.status).toBe('failed');
+
+      const detail = await app.request(
+        request(
+          `GET`,
+          `/workbench/evolution/records/proposal?id=${encodeURIComponent(ATTEMPT_ID)}`,
+        ),
+      );
+      expect(detail.status).toBe(200);
+      const detailBody = (await detail.json()) as {
+        record: { kind: string; id: string; nodeId: string; runId: string };
+      };
+      expect(detailBody.record).toMatchObject({
+        kind: 'attempt',
+        id: ATTEMPT_ID,
+        nodeId: 's-1',
+        runId: 'run-brake',
+      });
+
+      const mark = await app.request(
+        request('POST', '/workbench/evolution/records/read', { ids: [ATTEMPT_ID] }),
+      );
+      expect(await mark.json()).toEqual({ updated: 1 });
+
+      const after = await app.request(
+        request('GET', '/workbench/evolution/records?graphId=g-1&unreadOnly=true'),
+      );
+      expect(((await after.json()) as { records: unknown[] }).records).toEqual([]);
+
+      const state = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const stateBody = (await state.json()) as GetSkillEvolutionStateResponse;
+      expect(stateBody.nodes['s-1']?.unreadCount).toBe(0);
+      expect(typeof stateBody.nodes['s-1']?.latestAttempt?.acknowledgedAt).toBe('string');
+    });
+  });
+
+  it('merges proposals and failed attempts newest first and marks both with graphId', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedFailedAttempt(deps.db);
+      await deps.db.insert(skillEvolutionProposals).values({
+        id: 'sep-pending',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-2',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old2'),
+        proposedVariant: pkg('new2'),
+        summary: 'x',
+        status: 'pending',
+        createdAt: new Date('2026-12-22T12:00:04Z'),
+      });
+
+      const list = await app.request(request('GET', '/workbench/evolution/records?graphId=g-1'));
+      const records = ((await list.json()) as { records: Array<{ kind: string; id: string }> })
+        .records;
+      expect(records.map((record) => record.id)).toEqual([ATTEMPT_ID, 'sep-pending']);
+
+      const markAll = await app.request(
+        request('POST', '/workbench/evolution/records/read', { graphId: 'g-1' }),
+      );
+      // One proposal + one failed attempt.
+      expect(await markAll.json()).toEqual({ updated: 2 });
     });
   });
 });

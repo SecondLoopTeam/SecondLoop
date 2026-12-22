@@ -1259,6 +1259,9 @@ describe('run status across the history list and the detail view', () => {
       orderBy: () => chain,
       limit: () => chain,
       offset: () => chain,
+      // The history list groups insight trigger counts per run (Issue #68); this harness
+      // creates no insights, so the group resolves empty.
+      groupBy: () => Promise.resolve(rows),
       then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
     };
     return chain;

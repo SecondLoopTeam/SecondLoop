@@ -29,6 +29,10 @@ const issue68MigrationSql = readFileSync(
   new URL('../migrations/0022_skill_evolution_records.sql', import.meta.url),
   'utf8',
 );
+const issue68AckMigrationSql = readFileSync(
+  new URL('../migrations/0023_skill_evolution_attempts_ack.sql', import.meta.url),
+  'utf8',
+);
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -129,6 +133,11 @@ describe('skill evolution schema (Issue #42)', () => {
       expect(attemptNames).toContain(name);
       expect(issue68MigrationSql).toContain(`"${name}"`);
     }
+    // 0023 adds the read marker for the record surface (failed attempts are user-visible).
+    expect(attemptNames).toContain('acknowledged_at');
+    expect(issue68AckMigrationSql).toContain(
+      'ALTER TABLE "skill_evolution_attempts" ADD COLUMN IF NOT EXISTS "acknowledged_at" timestamp with time zone',
+    );
     expect(issue68MigrationSql).toContain(
       'CREATE INDEX IF NOT EXISTS "skill_evolution_attempts_graph_node_created_idx" ON "skill_evolution_attempts" USING btree ("graph_id","node_id","created_at" DESC)',
     );

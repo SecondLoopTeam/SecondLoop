@@ -713,6 +713,14 @@ export function toSkillEvolutionAttemptView(
             : new Date(row.finishedAt)
           ).toISOString(),
         }),
+    ...(row.acknowledgedAt == null
+      ? {}
+      : {
+          acknowledgedAt: (row.acknowledgedAt instanceof Date
+            ? row.acknowledgedAt
+            : new Date(row.acknowledgedAt)
+          ).toISOString(),
+        }),
   };
 }
 

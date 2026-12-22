@@ -845,6 +845,8 @@ export const skillEvolutionAttempts = pgTable(
     insightFingerprint: text('insight_fingerprint'),
     rounds: integer('rounds'),
     durationMs: integer('duration_ms'),
+    /** Read marker for the records drawer (Issue #68, 0023); `null` means unread. */
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
   },

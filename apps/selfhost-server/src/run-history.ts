@@ -1,6 +1,6 @@
-import { and, count, desc, eq, lt, lte, or } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNotNull, lt, lte, or } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
-import { approvals, runs } from '@secondloop/db/schema';
+import { approvals, runs, skillRunInsights } from '@secondloop/db/schema';
 import type {
   BlackboardSnapshot,
   GraphIR,
@@ -125,6 +125,29 @@ export async function listRunHistory(
   const page = rows.slice(0, limit);
   const hasMore = rows.length > limit;
 
+  // How many evolution requests each run on this page produced. One grouped count for the
+  // whole page, not one query per row: the history tag only needs the number, and the label
+  // is "触发了 N 次技能优化" (requests recorded in `skill_run_insights`, not applied proposals).
+  const triggersByRun = new Map<string, number>();
+  if (page.length > 0) {
+    const triggerRows = await deps.db
+      .select({ runId: skillRunInsights.runId, triggers: count() })
+      .from(skillRunInsights)
+      .where(
+        and(
+          inArray(
+            skillRunInsights.runId,
+            page.map((row) => row.id),
+          ),
+          isNotNull(skillRunInsights.triggerReason),
+        ),
+      )
+      .groupBy(skillRunInsights.runId);
+    for (const triggerRow of triggerRows) {
+      triggersByRun.set(triggerRow.runId, Number(triggerRow.triggers));
+    }
+  }
+
   const entries: RunHistoryEntry[] = await Promise.all(
     page.map(async (row) => {
       const events = await deps.eventBus.replayAfterSeq(row.id, 0);
@@ -183,6 +206,8 @@ export async function listRunHistory(
         // Issue #52: bookmark/lock survive a reload in the history dropdown.
         favorite: row.favorite ?? false,
         lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),
+        // Issue #68: the run-history tag that jumps to this run's evolution records.
+        ...(triggersByRun.has(row.id) ? { evolutionTriggers: triggersByRun.get(row.id) } : {}),
       };
     }),
   );

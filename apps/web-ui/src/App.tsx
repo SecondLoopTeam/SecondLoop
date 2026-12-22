@@ -27,7 +27,7 @@ import type {
   SharedAssetMeta,
   SharedParamMeta,
   SkillEvolutionNodeState,
-  SkillEvolutionProposalView,
+  SkillEvolutionRecordView,
   SkillSummary,
   SourceAttachment,
   SourceInput,
@@ -232,6 +232,7 @@ import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
 import { SkillEvolutionToast } from './shell/SkillEvolutionToast.js';
 import { SkillEvolutionRecordsDrawer } from './shell/SkillEvolutionRecordsDrawer.js';
+import type { EvolutionRecord } from './lib/evolution-status.js';
 import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
@@ -846,7 +847,7 @@ export function App() {
   evolutionRef.current = evolution;
   const evolutionRecordsRef = useRef<{
     graphId: string;
-    records: SkillEvolutionProposalView[];
+    records: SkillEvolutionRecordView[];
     nextCursor?: string;
   } | null>(null);
   const evolutionGraphIdRef = useRef<string | null>(null);
@@ -854,7 +855,7 @@ export function App() {
   /** Evolution history records for the draft on screen, newest first (Issue #68 D6). */
   const [evolutionRecords, setEvolutionRecords] = useState<{
     graphId: string;
-    records: SkillEvolutionProposalView[];
+    records: SkillEvolutionRecordView[];
     nextCursor?: string;
   } | null>(null);
   /** Whether the right-hand 「技能优化记录」 drawer is open. */
@@ -1805,7 +1806,9 @@ export function App() {
       ).attempts;
       const latest = attempts?.[attempts.length - 1];
       if (latest?.status === 'failed') {
-        const record = evolutionRecordList.find((item) => item.sourceAttemptId === latest.id);
+        const record = evolutionRecordList.find(
+          (item) => item.kind === 'proposal' && item.sourceAttemptId === latest.id,
+        );
         entries.push({
           key: `failed:${latest.id}`,
           nodeId,
@@ -7008,9 +7011,10 @@ export function App() {
         />
         ) : null}
 
+        {/* The drawer's renderer still types proposals only; F2 wires it to the union. */}
         {evolutionDrawerOpen && !newDraft ? (
           <SkillEvolutionRecordsDrawer
-            records={evolutionRecordList}
+            records={evolutionRecordList as unknown as readonly EvolutionRecord[]}
             unreadCount={evolutionUnreadCount}
             nodeLabel={evolutionNodeLabel}
             runNumber={evolutionRunNumber}

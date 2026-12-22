@@ -149,6 +149,7 @@ export type {
   SkillEvolutionProposal,
   SkillEvolutionProposalStatus,
   SkillEvolutionProposalView,
+  SkillEvolutionRecordView,
   SkillPackageDiff,
   SkillProcessStepKind,
   SkillProcessSummary,

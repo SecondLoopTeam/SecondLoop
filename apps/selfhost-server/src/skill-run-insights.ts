@@ -357,6 +357,11 @@ function evolveTriggerReason(
   if (outcome === 'failed') reasons.push('failed');
   if (outcome === 'timed_out') reasons.push('timed_out');
   if (reasons.length === 0 && signals.repeatedMechanicalOps) reasons.push('repeated_mechanical_ops');
+  // Issue #68 P1-1: a clean success right after the step definition changed is its own
+  // reason — the mechanical-repeat heuristic is intentionally quiet once a script exists.
+  if (reasons.length === 0 && signals.unlockedByDefinitionChange === true && outcome === 'succeeded') {
+    reasons.push('definition_changed');
+  }
   return reasons.length === 0 ? 'evolve' : reasons.join(',');
 }
 

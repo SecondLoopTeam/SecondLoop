@@ -298,6 +298,8 @@ export interface SkillEvolutionAttemptView {
   durationMs?: number;
   createdAt: string;
   finishedAt?: string;
+  /** ISO timestamp the operator acknowledged (read) this record; absent while unread. */
+  acknowledgedAt?: string;
 }
 
 /**
@@ -359,6 +361,19 @@ export interface SkillEvolutionProposalView {
 }
 
 /**
+ * One row of the merged records surface (Issue #68): a proposal or an attempt.
+ *
+ * The records list merges "every proposal, in any status" with "the attempts that have no
+ * proposal of their own" (`failed` and `running`), because those are the execution states
+ * the operator needs to see in the drawer. Applied/pending/skipped attempts are left out so
+ * they never duplicate the proposal row they produced; the detail route accepts either an
+ * `sep-…` proposal id or a `sea:…` attempt id.
+ */
+export type SkillEvolutionRecordView =
+  | ({ kind: 'proposal' } & SkillEvolutionProposalView)
+  | ({ kind: 'attempt' } & SkillEvolutionAttemptView);
+
+/**
  * The applied state of one node, as `GET /workbench/evolution` reports it.
  *
  * Carries the `previousVariant` snapshot so the canvas can show what "一键恢复上一版" would
@@ -391,10 +406,24 @@ export interface SkillEvolutionNodeState {
   running?: {
     attemptId: string;
     startedAt: string;
-    /** Last lease that expired without releasing (previous attempt was interrupted). */
+    /**
+     * Last lease that expired without releasing (previous attempt was interrupted). When
+     * present the run is no longer active; `latestAttempt` still names the newest record.
+     */
     lastInterrupted?: { acquiredAt: string; expiredAt: string };
   };
-  /** Count of unread proposals (`acknowledgedAt` absent) the node currently carries. */
+  /**
+   * The node's newest attempt, whatever its status (newest by `createdAt` desc). Lets the
+   * canvas card show the four states (`running` / `applied` / `pending` / `failed`) without a
+   * second request.
+   */
+  latestAttempt?: SkillEvolutionAttemptView;
+  /** The node's most recent attempts (newest first, at most 20). */
+  attempts?: SkillEvolutionAttemptView[];
+  /**
+   * Records the operator has not read yet: `applied`/`pending` proposals with no
+   * `acknowledgedAt`, plus `failed` attempts with no `acknowledgedAt`.
+   */
   unreadCount?: number;
 }
 
@@ -423,7 +452,10 @@ export const SKILL_EVOLUTION_ROUTES = {
   restore: '/workbench/evolution/restore',
   /** `GET`, query {@link ListSkillEvolutionRecordsRequest}; history records, newest first. */
   records: '/workbench/evolution/records',
-  /** `GET`, query {@link GetSkillEvolutionRecordRequest}; one record plus its attempt detail. */
+  /**
+   * `GET`, query {@link GetSkillEvolutionRecordRequest}; one merged record (`sep-…` proposal
+   * or `sea:…` attempt).
+   */
   record: '/workbench/evolution/records/proposal',
   /** `POST`, body {@link MarkSkillEvolutionRecordsReadRequest}; batch mark-as-read. */
   markRecordsRead: '/workbench/evolution/records/read',
@@ -449,7 +481,13 @@ export interface ListSkillEvolutionRecordsRequest {
 }
 
 export interface ListSkillEvolutionRecordsResponse {
-  records: SkillEvolutionProposalView[];
+  /**
+   * Merged newest-first (`createdAt` desc) rows: every proposal in any status, plus the
+   * attempts whose status is `failed` or `running`. `unreadOnly=true` keeps only
+   * proposals in `applied`/`pending` without `acknowledgedAt` and `failed` attempts without
+   * `acknowledgedAt`.
+   */
+  records: SkillEvolutionRecordView[];
   /** Opaque cursor for the next page; absent when this is the last page. */
   nextCursor?: string;
 }
@@ -460,7 +498,8 @@ export interface GetSkillEvolutionRecordRequest {
 }
 
 export interface GetSkillEvolutionRecordResponse {
-  record: SkillEvolutionProposalView;
+  /** A proposal (`sep-…`) or an attempt (`sea:…`) record. */
+  record: SkillEvolutionRecordView;
 }
 
 /**

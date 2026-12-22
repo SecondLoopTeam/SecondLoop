@@ -1154,9 +1154,19 @@ async function runSkillEvolutionOnce(
     });
 
     // Minimum interval: suppress the success class only; failure-class evolution may break it.
-    if (successClass) {
+    // A skipped row is this guard's own footprint — counting it as "the previous attempt"
+    // pushed the window forward on every run, so a workflow running more often than the
+    // interval could never evaluate again (Issue #68 P1-1). Only real attempts count, and a
+    // step-definition unlock is treated like a failure: it may break the cooldown.
+    const unlockedByDefinitionChange = insightSignals.unlockedByDefinitionChange === true;
+    if (successClass && !unlockedByDefinitionChange) {
       const previousAttempt = recentAttempts.find(
-        (row) => row.id !== context?.id && row.status !== 'running',
+        (row) =>
+          row.id !== context?.id &&
+          (row.status === 'running' ||
+            row.status === 'applied' ||
+            row.status === 'pending' ||
+            row.status === 'failed'),
       );
       if (previousAttempt !== undefined) {
         const previousTime =

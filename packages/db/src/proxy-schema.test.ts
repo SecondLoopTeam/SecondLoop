@@ -186,7 +186,7 @@ describe('proxy schema (Issue #57 M1)', () => {
       journal.entries.map((_, index) => index),
     );
     // Later migrations append after this one, so the assertion is on idx, not on "is the last entry".
-    expect(journal.entries.at(-1)?.tag).toBe('0022_skill_evolution_records');
+    expect(journal.entries.at(-1)?.tag).toBe('0023_skill_evolution_attempts_ack');
   });
 
   it('does not put the drizzle splitter token inside a comment', () => {

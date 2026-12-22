@@ -167,6 +167,7 @@ const DDL = [
     "insight_fingerprint" text,
     "rounds" integer,
     "duration_ms" integer,
+    "acknowledged_at" timestamp with time zone,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     "finished_at" timestamp with time zone
   )`,

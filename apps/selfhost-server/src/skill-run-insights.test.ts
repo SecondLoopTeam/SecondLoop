@@ -608,6 +608,28 @@ describe('fatalToolError and recoverable probe errors (Issue #68)', () => {
     );
     expect(locked.triggerReason).toBeNull();
   });
+
+  it('still triggers after a step-definition unlock when the old script actually ran', () => {
+    // The mechanical-repeat heuristic deliberately returns false as soon as a script step is
+    // present (the variant already has the script this run used), so the unlock must not
+    // depend on it (Issue #68 P1-1, tester probe C2-b).
+    const summary = processSummary([
+      { kind: 'script', name: 'collect.py', ok: true },
+      { kind: 'tool', name: 'browser_navigate', ok: true },
+    ]);
+    const unlocked = buildSkillRunInsights(
+      baseInput({
+        existingScriptCount: 1,
+        snapshotScriptCount: 1,
+        unlockedByDefinitionChange: true,
+        nodeOutcome: { status: 'succeeded' },
+        processSummary: summary,
+      }),
+    );
+    expect(unlocked.signals.repeatedMechanicalOps).toBe(false);
+    expect(unlocked.signals.unlockedByDefinitionChange).toBe(true);
+    expect(unlocked.triggerReason).toBe('definition_changed');
+  });
 });
 
 describe('resolveLatestVariantScriptCount (Issue #68 draft count)', () => {

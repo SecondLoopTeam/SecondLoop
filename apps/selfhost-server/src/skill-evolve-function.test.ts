@@ -1751,6 +1751,82 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
     });
   });
 
+  it('does not let its own skipped attempts push the minimum interval forward', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: { repeatedMechanicalOps: true, existingScriptCount: 1 },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        // A real attempt older than the interval, plus a `skipped` row this guard itself wrote
+        // one minute ago. Only the real attempt may count, otherwise every run re-arms the
+        // cooldown and a busy workflow never evaluates again (Issue #68 P1-1 / P2-3).
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-old',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 10 * 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-old:s-1::1',
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: 'x',
+        });
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-skipped',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-skipped:s-1::1',
+          status: 'skipped',
+          reasonCode: 'min_interval',
+          reasonMessage: 'x',
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
+      },
+    );
+  });
+
+  it('lets a step-definition unlock break the minimum interval', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: {
+          repeatedMechanicalOps: false,
+          existingScriptCount: 1,
+          unlockedByDefinitionChange: true,
+        },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-previous',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
+      },
+    );
+  });
+
   it('brakes after two consecutive same-evidence failures and resets when the step fingerprint moved', async () => {
     await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
       const fp = nodeFingerprint(graphWith(previousPackage()));

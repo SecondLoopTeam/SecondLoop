@@ -154,6 +154,30 @@ describe('shouldEvolve', () => {
       },
       expected: true,
     },
+    // Issue #68 P1-1: the unlock is independent of the mechanical-repeat heuristic, which is
+    // intentionally quiet once a script exists (a run that just executed the old script).
+    {
+      name: 'step-definition unlock triggers on a clean success without the repeated-ops hint',
+      outcome: 'succeeded',
+      overrides: {
+        repeatedMechanicalOps: false,
+        existingScriptCount: 1,
+        unlockedByDefinitionChange: true,
+      },
+      expected: true,
+    },
+    {
+      name: 'step-definition unlock stays silent when external noise is present',
+      outcome: 'succeeded',
+      overrides: { existingScriptCount: 1, unlockedByDefinitionChange: true, externalNoise: true },
+      expected: false,
+    },
+    {
+      name: 'step-definition unlock does not revive an aborted run',
+      outcome: 'aborted',
+      overrides: { existingScriptCount: 1, unlockedByDefinitionChange: true, aborted: true },
+      expected: false,
+    },
     {
       name: 'external noise plus recoverable probe error stays silent',
       outcome: 'succeeded',

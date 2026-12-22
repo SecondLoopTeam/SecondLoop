@@ -838,9 +838,9 @@ export async function acceptSkillEvolutionProposal(
     row.graphId,
     row.nodeId,
   );
+  const record = (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record;
   const proposalView =
-    (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record ??
-    toSkillEvolutionProposalView(updatedRow);
+    record?.kind === 'proposal' ? record : toSkillEvolutionProposalView(updatedRow);
   return {
     revision: applied.revision,
     graph: applied.graph,
@@ -868,9 +868,9 @@ export async function rejectSkillEvolutionProposal(
       status: 'rejected' as const,
     };
   const node = await loadSkillEvolutionNodeState(deps, workspaceId, row.graphId, row.nodeId);
+  const record = (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record;
   const proposalView =
-    (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record ??
-    toSkillEvolutionProposalView(updatedRow);
+    record?.kind === 'proposal' ? record : toSkillEvolutionProposalView(updatedRow);
   return {
     proposal: proposalView,
     node,
