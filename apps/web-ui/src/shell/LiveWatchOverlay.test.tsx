@@ -564,3 +564,93 @@ describe('LiveWatchOverlay step-ended takeover (Layer 2/3 + review rework)', () 
     expect(container.querySelector('[data-live-watch-log="true"]')).not.toBeNull();
   });
 });
+
+describe('实时执行日志 auto-follow', () => {
+  const entry = (ts: number, summaryZh: string): { ts: number; phase: string; tool: string; status: 'ok'; summaryZh: string } => ({
+    ts,
+    phase: '执行操作',
+    tool: 'browser_click',
+    status: 'ok',
+    summaryZh,
+  });
+
+  const longLog = [1, 2, 3, 4, 5, 6, 7, 8].map((ts) => entry(ts, `第 ${String(ts)} 步操作`));
+
+  /** happy-dom has no layout engine: give the list the box a real 8-row log would have. */
+  function stubBox(element: HTMLElement, box: { content: number; viewport: number }): void {
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, get: () => box.content });
+    Object.defineProperty(element, 'clientHeight', { configurable: true, get: () => box.viewport });
+  }
+
+  async function openLog(): Promise<HTMLElement> {
+    const { container } = await mount({ log: longLog });
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-live-watch-log-toggle="true"]')?.click();
+    });
+    await flush();
+    const list = container.querySelector<HTMLElement>('[data-live-watch-log-list="true"]');
+    if (list === null) throw new Error('live log list missing');
+    return list;
+  }
+
+  it('starts in follow-tail state and only offers 回到底部 once the operator scrolls up', async () => {
+    const list = await openLog();
+    stubBox(list, { content: 900, viewport: 300 });
+
+    expect(list.getAttribute('data-follow-tail')).toBe('true');
+    expect(list.parentElement?.textContent).not.toContain('回到底部');
+
+    act(() => {
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(list.getAttribute('data-follow-tail')).toBe('false');
+    const jump = list.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest="true"]');
+    expect(jump?.textContent).toContain('回到底部');
+  });
+
+  it('turns a wheel gesture over the pill into log scrolling', async () => {
+    const list = await openLog();
+    stubBox(list, { content: 900, viewport: 300 });
+    act(() => {
+      list.scrollTop = 200;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    const jump = list.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest="true"]');
+    expect(jump).not.toBeNull();
+
+    act(() => {
+      jump?.dispatchEvent(new WheelEvent('wheel', { deltaY: 90, bubbles: true }));
+    });
+
+    expect(list.scrollTop).toBe(290);
+
+    // The empty part of the reserved band forwards the wheel as well.
+    const strip = list.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest-strip="true"]');
+    expect(strip).not.toBeNull();
+    act(() => {
+      strip?.dispatchEvent(new WheelEvent('wheel', { deltaY: 50, bubbles: true }));
+    });
+
+    expect(list.scrollTop).toBe(340);
+  });
+
+  it('returns to the newest action and hides the button when 回到底部 is clicked', async () => {
+    const list = await openLog();
+    stubBox(list, { content: 900, viewport: 300 });
+    act(() => {
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+    });
+
+    act(() => {
+      list.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest="true"]')?.click();
+    });
+    await flush();
+
+    expect(list.scrollTop).toBe(900);
+    expect(list.getAttribute('data-follow-tail')).toBe('true');
+    expect(list.parentElement?.querySelector('[data-jump-to-latest="true"]')).toBeNull();
+  });
+});

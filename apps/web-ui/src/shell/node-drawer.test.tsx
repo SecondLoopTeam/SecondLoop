@@ -1194,3 +1194,86 @@ describe('技能参数 draft sync on external config change (stale-overwrite reg
     expect(onApplyDirect).not.toHaveBeenCalled();
   });
 });
+
+describe('执行记录 auto-follow', () => {
+  /** happy-dom has no layout engine: give the panel the box a real overflowing log would have. */
+  function stubBox(element: HTMLElement, box: { content: number; viewport: number }): void {
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, get: () => box.content });
+    Object.defineProperty(element, 'clientHeight', { configurable: true, get: () => box.viewport });
+  }
+
+  /** Mounting the 执行记录 tab fetches the trace; hold it pending so no test dials the network. */
+  async function mountTab(initialTab: DrawerTab): Promise<HTMLDivElement> {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (() => new Promise<Response>(() => undefined)) as unknown as typeof fetch;
+    try {
+      return await mount(<NodeDetailDrawer {...baseProps(step(), initialTab)} />);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  it('arms follow-tail on the 执行记录 panel only', async () => {
+    const history = await mountTab('history');
+    expect(
+      history.querySelector('[data-drawer-panel="history"]')?.getAttribute('data-follow-tail'),
+    ).toBe('true');
+
+    const settings = await mountTab('settings');
+    expect(
+      settings.querySelector('[data-drawer-panel="settings"]')?.getAttribute('data-follow-tail'),
+    ).toBeNull();
+  });
+
+  it('turns a wheel gesture over the pill into panel scrolling', async () => {
+    const container = await mountTab('history');
+    const panel = container.querySelector<HTMLElement>('[data-drawer-panel="history"]');
+    if (panel === null) throw new Error('execution log panel missing');
+    stubBox(panel, { content: 900, viewport: 300 });
+    act(() => {
+      panel.scrollTop = 200;
+      panel.dispatchEvent(new Event('scroll'));
+    });
+    const jump = panel.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest="true"]');
+    expect(jump).not.toBeNull();
+
+    act(() => {
+      jump?.dispatchEvent(new WheelEvent('wheel', { deltaY: 90, bubbles: true }));
+    });
+
+    expect(panel.scrollTop).toBe(290);
+
+    // The empty part of the reserved band forwards the wheel as well.
+    const strip = panel.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest-strip="true"]');
+    expect(strip).not.toBeNull();
+    act(() => {
+      strip?.dispatchEvent(new WheelEvent('wheel', { deltaY: 50, bubbles: true }));
+    });
+
+    expect(panel.scrollTop).toBe(340);
+  });
+
+  it('offers 回到底部 after the operator scrolls up and returns to the newest entry on click', async () => {
+    const container = await mountTab('history');
+    const panel = container.querySelector<HTMLElement>('[data-drawer-panel="history"]');
+    if (panel === null) throw new Error('execution log panel missing');
+    stubBox(panel, { content: 900, viewport: 300 });
+
+    act(() => {
+      panel.scrollTop = 0;
+      panel.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(panel.getAttribute('data-follow-tail')).toBe('false');
+    const jump = panel.parentElement?.querySelector<HTMLElement>('[data-jump-to-latest="true"]');
+    expect(jump?.textContent).toContain('回到底部');
+
+    act(() => {
+      jump?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(panel.scrollTop).toBe(900);
+    expect(panel.getAttribute('data-follow-tail')).toBe('true');
+    expect(panel.parentElement?.querySelector('[data-jump-to-latest="true"]')).toBeNull();
+  });
+});

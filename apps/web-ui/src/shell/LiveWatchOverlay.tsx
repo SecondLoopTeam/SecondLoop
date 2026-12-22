@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LiveLogEntry } from '@secondloop/core';
 import { describeRunError } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
+import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import {
   issueBrowserLiveViewTicket,
   requestBrowserTakeover,
@@ -357,6 +358,10 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   });
   const showTakeoverBar = takeover.show && !interactive && !finished && !challenge;
   const logVisible = expanded || showLog;
+  // 实时执行日志 follows its newest action line while it is on screen, and handing the
+  // scrollbar to the operator is permanent until they come back to the bottom. A new live
+  // session re-arms it (the overlay is remounted per session, and the key changes too).
+  const logFollow = useAutoFollowScroll({ resetKey: props.sessionId, enabled: logVisible });
   const shell = expanded
     ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
     : 'fixed bottom-4 right-4 z-[70] w-[460px] max-w-[calc(100vw-2rem)]';
@@ -626,50 +631,60 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                     暂无动作记录，稍候…
                   </p>
                 ) : (
-                  <ul className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-                    {logEntries.map((entry, index) => {
-                      const failed = entry.status === 'fail';
-                      const detail =
-                        entry.detailZh === undefined
-                          ? undefined
-                          : failed
-                            ? describeRunError(entry.detailZh)
-                            : entry.detailZh;
-                      return (
-                        <li
-                          key={`${String(entry.ts)}-${String(index)}`}
-                          data-live-watch-log-entry={entry.status}
-                          className="mb-1 rounded-lg px-2 py-1.5 last:mb-0 hover:bg-surface-sunken/40"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="shrink-0 rounded bg-surface-sunken px-1 py-0.5 font-label-sm text-label-sm text-text-secondary">
-                              {entry.phase}
-                            </span>
-                            <span
-                              className={`shrink-0 font-label-sm text-label-sm ${
-                                failed ? 'text-danger' : 'text-success'
-                              }`}
-                            >
-                              {failed ? '失败' : '成功'}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 break-words font-body-sm text-body-sm text-text-primary">
-                            {entry.summaryZh}
-                          </p>
-                          {detail === undefined || detail === '' ? null : (
-                            <p
-                              className={`mt-0.5 break-words font-body-sm text-body-sm ${
-                                failed ? 'text-danger' : 'text-text-secondary'
-                              }`}
-                              data-live-watch-log-detail="true"
-                            >
-                              {detail}
+                  <div className="relative flex min-h-0 flex-1 flex-col">
+                    {logFollow.showJumpToBottom ? (
+                      <JumpToLatestStrip onClick={logFollow.jumpToBottom} onWheel={logFollow.wheelToScroll} />
+                    ) : null}
+                    <ul
+                      ref={logFollow.containerRef}
+                      className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5"
+                      data-live-watch-log-list="true"
+                      data-follow-tail={String(logFollow.following)}
+                    >
+                      {logEntries.map((entry, index) => {
+                        const failed = entry.status === 'fail';
+                        const detail =
+                          entry.detailZh === undefined
+                            ? undefined
+                            : failed
+                              ? describeRunError(entry.detailZh)
+                              : entry.detailZh;
+                        return (
+                          <li
+                            key={`${String(entry.ts)}-${String(index)}`}
+                            data-live-watch-log-entry={entry.status}
+                            className="mb-1 rounded-lg px-2 py-1.5 last:mb-0 hover:bg-surface-sunken/40"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span className="shrink-0 rounded bg-surface-sunken px-1 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                                {entry.phase}
+                              </span>
+                              <span
+                                className={`shrink-0 font-label-sm text-label-sm ${
+                                  failed ? 'text-danger' : 'text-success'
+                                }`}
+                              >
+                                {failed ? '失败' : '成功'}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 break-words font-body-sm text-body-sm text-text-primary">
+                              {entry.summaryZh}
                             </p>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
+                            {detail === undefined || detail === '' ? null : (
+                              <p
+                                className={`mt-0.5 break-words font-body-sm text-body-sm ${
+                                  failed ? 'text-danger' : 'text-text-secondary'
+                                }`}
+                                data-live-watch-log-detail="true"
+                              >
+                                {detail}
+                              </p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
                 )}
               </aside>
             ) : null}
