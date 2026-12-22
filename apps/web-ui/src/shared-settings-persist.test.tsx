@@ -140,6 +140,16 @@ beforeEach(() => {
   h.mutateWorkbench.mockClear();
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 async function mountApp(): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -147,6 +157,22 @@ async function mountApp(): Promise<HTMLDivElement> {
   roots.push(root);
   await act(async () => {
     root.render(<App />);
+  });
+  await act(async () => { await Promise.resolve(); });
+  return container;
+}
+
+async function mountAppStrict(): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  await act(async () => {
+    root.render(
+      <React.StrictMode>
+        <App />
+      </React.StrictMode>,
+    );
   });
   await act(async () => { await Promise.resolve(); });
   return container;
@@ -276,6 +302,269 @@ describe('manual shared-settings edits persist directly (non-dry-run)', () => {
     expect(setBlackboard.removeKeys).toContain('slot-1');
     expect(h.server.current.blackboard.assets).toHaveLength(0);
     expect(container.querySelector('[data-diff-preview="true"]')).toBeNull();
+  });
+
+  it('keeps the newer revision when two same-graph reloads resolve old then new', async () => {
+    vi.useFakeTimers();
+    h.server.current.revision = 5;
+    const oldReload = deferred<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      positions: Record<string, { x: number; y: number }>;
+      revision: number;
+      canUndo: boolean;
+      canRedo: boolean;
+    }>();
+    const newReload = deferred<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      positions: Record<string, { x: number; y: number }>;
+      revision: number;
+      canUndo: boolean;
+      canRedo: boolean;
+    }>();
+    const container = await mountApp();
+    h.getWorkbench
+      .mockImplementationOnce(() => oldReload.promise)
+      .mockImplementationOnce(() => newReload.promise);
+
+    const header = container.querySelector('header button');
+    await click(header as HTMLButtonElement | undefined);
+    const menuItem = Array.from(container.querySelectorAll('button')).find(
+      (candidate) =>
+        (candidate.textContent ?? '').trim() === 'W' && candidate.closest('header') === null,
+    );
+    if (menuItem === undefined) throw new Error('workflow menu item missing');
+    await act(async () => {
+      menuItem.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      menuItem.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      oldReload.resolve({
+        graph: h.server.current.graph,
+        blackboard: h.server.current.blackboard,
+        positions: h.server.current.positions,
+        revision: 5,
+        canUndo: false,
+        canRedo: false,
+      });
+    });
+    await act(async () => {
+      newReload.resolve({
+        graph: h.server.current.graph,
+        blackboard: h.server.current.blackboard,
+        positions: h.server.current.positions,
+        revision: 6,
+        canUndo: false,
+        canRedo: false,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await openRail(container);
+    const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+    const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(keyInput, '报告语言');
+      setInputValue(valueInput, '简体中文');
+    });
+    const form = keyInput.closest('form');
+    if (form === null) throw new Error('new-param form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushDebouncedWrite();
+
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(1);
+    const request = h.mutateWorkbench.mock.calls[0]?.[0] as { baseRevision?: number };
+    expect(request.baseRevision).toBe(6);
+    expect(h.server.current.blackboard.entries['报告语言']).toBe('简体中文');
+  });
+
+  it('bare / uses the real revision when the initial load resolves after bootstrap chooses the default', async () => {
+    vi.useFakeTimers();
+    h.server.current.revision = 7;
+    const initial = deferred<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      positions: Record<string, { x: number; y: number }>;
+      revision: number;
+      canUndo: boolean;
+      canRedo: boolean;
+    }>();
+    h.getWorkbench.mockImplementationOnce(() => initial.promise);
+    const container = await mountApp();
+    await act(async () => {
+      initial.resolve({
+        graph: h.server.current.graph,
+        blackboard: h.server.current.blackboard,
+        positions: h.server.current.positions,
+        revision: 7,
+        canUndo: false,
+        canRedo: false,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await openRail(container);
+    const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+    const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(keyInput, '报告语言');
+      setInputValue(valueInput, '简体中文');
+    });
+    const form = keyInput.closest('form');
+    if (form === null) throw new Error('new-param form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushDebouncedWrite();
+
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(1);
+    const request = h.mutateWorkbench.mock.calls[0]?.[0] as { baseRevision?: number };
+    expect(request.baseRevision).toBe(7);
+    expect(h.server.current.blackboard.entries['报告语言']).toBe('简体中文');
+  });
+
+  it('bare / keeps the real revision when a strict-mode bootstrap load resolves late', async () => {
+    vi.useFakeTimers();
+    h.server.current.revision = 7;
+    const late = deferred<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      positions: Record<string, { x: number; y: number }>;
+      revision: number;
+      canUndo: boolean;
+      canRedo: boolean;
+    }>();
+    h.getWorkbench
+      .mockImplementationOnce(() =>
+        Promise.resolve({
+          graph: h.server.current.graph,
+          blackboard: h.server.current.blackboard,
+          positions: h.server.current.positions,
+          revision: 7,
+          canUndo: false,
+          canRedo: false,
+        }),
+      )
+      .mockImplementationOnce(() => late.promise);
+    const container = await mountAppStrict();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      late.resolve({
+        graph: h.server.current.graph,
+        blackboard: h.server.current.blackboard,
+        positions: h.server.current.positions,
+        revision: 7,
+        canUndo: false,
+        canRedo: false,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await openRail(container);
+    const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+    const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(keyInput, '报告语言');
+      setInputValue(valueInput, '简体中文');
+    });
+    const form = keyInput.closest('form');
+    if (form === null) throw new Error('new-param form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushDebouncedWrite();
+
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(1);
+    const request = h.mutateWorkbench.mock.calls[0]?.[0] as { baseRevision?: number };
+    expect(request.baseRevision).toBe(7);
+  });
+
+  it('does not roll back shared parameter edits when a strict-mode older initial load resolves late', async () => {
+    vi.useFakeTimers();
+    const late = deferred<{
+      graph: GraphIR;
+      blackboard: BlackboardSnapshot;
+      positions: Record<string, { x: number; y: number }>;
+      revision: number;
+      canUndo: boolean;
+      canRedo: boolean;
+    }>();
+    h.getWorkbench.mockImplementationOnce(() => late.promise);
+    const container = await mountAppStrict();
+    await openRail(container);
+
+    const addParam = async (key: string, value: string): Promise<void> => {
+      const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+      const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+      await act(async () => {
+        setInputValue(keyInput, key);
+        setInputValue(valueInput, value);
+      });
+      const form = keyInput.closest('form');
+      if (form === null) throw new Error('new-param form missing');
+      await act(async () => {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      await flushDebouncedWrite();
+    };
+
+    await addParam('报告语言', '简体中文');
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(1);
+    const first = h.mutateWorkbench.mock.calls[0]?.[0] as { baseRevision?: number };
+    expect(first.baseRevision).toBe(1);
+    expect(h.server.current.blackboard.entries['报告语言']).toBe('简体中文');
+
+    await act(async () => {
+      late.resolve({
+        graph: h.server.current.graph,
+        blackboard: h.emptyBoard(),
+        positions: {},
+        revision: 1,
+        canUndo: false,
+        canRedo: false,
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await addParam('输出格式', 'Markdown');
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(2);
+    const second = h.mutateWorkbench.mock.calls[1]?.[0] as { baseRevision?: number };
+    expect(second.baseRevision).toBe(2);
+    expect(h.server.current.blackboard.entries['报告语言']).toBe('简体中文');
+    expect(h.server.current.blackboard.entries['输出格式']).toBe('Markdown');
+  });
+
+  it('bare / first parameter uses the current revision under strict-mode bootstrap', async () => {
+    vi.useFakeTimers();
+    const container = await mountAppStrict();
+    await openRail(container);
+    const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+    const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(keyInput, '报告语言');
+      setInputValue(valueInput, '简体中文');
+    });
+    const form = keyInput.closest('form');
+    if (form === null) throw new Error('new-param form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushDebouncedWrite();
+
+    expect(h.mutateWorkbench).toHaveBeenCalledTimes(1);
+    const request = h.mutateWorkbench.mock.calls[0]?.[0] as { baseRevision?: number };
+    expect(request.baseRevision).toBe(1);
   });
 
   it('shows the saved value after a fresh reload (persisted, not optimistic-only)', async () => {

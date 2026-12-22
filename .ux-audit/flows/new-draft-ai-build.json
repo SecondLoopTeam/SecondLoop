@@ -1,0 +1,102 @@
+{
+  "targetType": "web",
+  "name": "new-draft-ai-build",
+  "description": "新建工作流 → 一句话 AI 建流路径回归：在 ?new=1 新建态提交一句话，mock-provider 流式建流定型并自动命名后，URL 退出 ?new=1 切到新工作流，顶栏与切换列表出现正式名称，且不残留「未命名工作流」。前置：node .ux-audit/mock-provider.mjs（4599）并把 Agent 通道指向它。剧本会新建 1 条工作流（演示数据，跑完可手工删除）。",
+  "url": "{{baseUrl}}",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open-new",
+      "action": "goto",
+      "url": "{{baseUrl}}/?new=1"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 1500
+    },
+    {
+      "name": "landing",
+      "action": "assert",
+      "expect": {
+        "text": "描述你想自动完成的任务"
+      }
+    },
+    {
+      "name": "fill-prompt",
+      "action": "fill",
+      "target": "textarea[placeholder^=\"例如：\"]",
+      "value": "抓取指定抖音账号最近 20 条视频点赞数并汇总成表格"
+    },
+    {
+      "name": "submit-build",
+      "action": "click",
+      "target": "生成工作流"
+    },
+    {
+      "name": "await-settle",
+      "action": "wait",
+      "ms": 8000
+    },
+    {
+      "name": "formal-name-visible",
+      "action": "assert",
+      "expect": {
+        "text": "抖音账号视频点赞数据汇总整理"
+      }
+    },
+    {
+      "name": "exit-new-draft",
+      "action": "assert",
+      "expect": {
+        "url": "?graph="
+      }
+    },
+    {
+      "name": "canvas-ready",
+      "action": "assert",
+      "expect": {
+        "text": "运行"
+      }
+    },
+    {
+      "name": "open-workflow-list",
+      "action": "click",
+      "target": "header > div:first-child > button:first-of-type"
+    },
+    {
+      "name": "list-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "formal-name-in-list",
+      "action": "assert",
+      "expect": {
+        "text": "抖音账号视频点赞数据汇总整理"
+      }
+    },
+    {
+      "name": "shot-menu",
+      "action": "assert",
+      "expect": {
+        "text": "抖音账号视频点赞数据汇总整理"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

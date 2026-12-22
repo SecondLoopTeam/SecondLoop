@@ -102,14 +102,15 @@ describe('pre-run check wiring (module D)', () => {
     expect(app).toMatch(/handleStartRun[\s\S]*?nonAccountBlocks\.length > 0/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?report\.suggestions\.length > 0 && !acknowledgeWarnings/u);
     expect(app).toMatch(/handleStartRun[\s\S]*?setPreflight\(null\)/u);
-    expect(app).toMatch(/handleStartRun[\s\S]*?listRuns\(graphId === null \? undefined : \{ graphId \}\)/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?captureDraftScope\(\)/u);
+    expect(app).toMatch(/handleStartRun[\s\S]*?listRuns\(\{ graphId \}\)/u);
   });
 
   it('keeps 运行 clickable on a graph with errors so the check can explain them', () => {
     // Still enabled on an error graph (the preflight check explains the errors); it is only
     // additionally disabled while a build job owns the canvas, because Run is meaningless
     // against a draft that has not settled yet.
-    expect(app).toContain('canRun={graph !== null && buildJob === null}');
+    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft}');
     expect(app).not.toContain('errors.length === 0');
   });
 

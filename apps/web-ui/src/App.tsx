@@ -31,6 +31,7 @@ import type {
   SkillSummary,
   SourceAttachment,
   SourceInput,
+  WorkbenchState,
   WorkflowSummary,
   WorkflowTemplate,
 } from '@secondloop/core';
@@ -502,23 +503,217 @@ async function sha256Hex(file: File): Promise<string | undefined> {
 
 type SkillRefreshResult = { skills: SkillSummary[]; skillsUnavailable: boolean };
 
+/** The graph and draft generation an async handler started against. */
+type DraftScope = { epoch: number; graphId: string };
+
 export function App() {
   // The active workflow has to be part of the load call, not just of the mutations: a bare
   // `GET /workbench` answers about the *most recently updated* workflow, so switching to B
   // and calling `reload()` would re-read A and leave the canvas showing the wrong draft.
   // Held in a ref rather than in the memo's dependency list so a switch does not rebuild
   // `workbench` and re-run its mount-time load.
-  const activeGraphIdRef = useRef<string | null>(readGraphIdFromUrl());
+  /**
+   * A purely local, not-yet-persisted new workflow (`?new=1`).
+   *
+   * Until the first real write (an AI build settling, a template instantiation or the first
+   * starter node) the shell has no graphId at all. The server's `resolveGraphId` treats a
+   * missing graphId as "the most recently updated workflow", so every graph-scoped request
+   * has to be gated on {@link hasValidGraphId} instead of letting an absent id fall through.
+   */
+  const newDraftRef = useRef<boolean>(readNewDraftFromUrl());
+  /**
+   * Bumped whenever the shown draft changes (enter/exit new draft, switch graph).
+   *
+   * Async handlers capture this together with their graphId before awaiting and drop their
+   * response if either moved: a slow undo/run/upload from the previous workflow must never
+   * write into the local new draft or another workflow.
+   */
+  const draftEpochRef = useRef(0);
+  const [newDraft, setNewDraft] = useState<boolean>(() => newDraftRef.current);
+  const activeGraphIdRef = useRef<string | null>(
+    newDraftRef.current ? null : readGraphIdFromUrl(),
+  );
   // Bumped when the canvas should re-frame: first load of a graph and after Tidy Up.
   const [fitViewKey, setFitViewKey] = useState(0);
+  const workbenchLoadSeqRef = useRef(0);
+  const latestWorkbenchLoadRef = useRef<{
+    seq: number;
+    promise: Promise<WorkbenchState>;
+    startedInNewDraft: boolean;
+    graphId: string | null;
+    epoch: number;
+    settled: boolean;
+    rejected: boolean;
+    resolvedState?: WorkbenchState;
+  } | null>(null);
   const workbenchApi = useMemo(
     () => ({
-      load: () =>
-        activeGraphIdRef.current === null
-          ? getWorkbench()
-          : getWorkbench(activeGraphIdRef.current),
+      load: (): Promise<WorkbenchState> => {
+        const seq = ++workbenchLoadSeqRef.current;
+        const startedInNewDraft = newDraftRef.current;
+        const graphId = activeGraphIdRef.current;
+        const epoch = draftEpochRef.current;
+        const request = startedInNewDraft
+          ? Promise.resolve(localNewDraftWorkbench())
+          : graphId === null
+            ? getWorkbench()
+            : getWorkbench(graphId);
+        /** An empty state tagged with the active graph, never the graphId-less new-draft shape. */
+        const emptyStateForGraph = (graphId: string): WorkbenchState => ({
+          graph: emptyLocalGraph(graphId),
+          blackboard: emptyLocalBlackboard(),
+          positions: {},
+          revision: 0,
+          canUndo: false,
+          canRedo: false,
+        });
+        // Keep the hook's current draft when a stale request lands after a local-only exit
+        // (e.g. the first starter node replaced the hook state without issuing a reload).
+        const currentHookState = (): WorkbenchState => {
+          if (newDraftRef.current) return localNewDraftWorkbench();
+          const activeGraphId = activeGraphIdRef.current;
+          const current = workbenchRef.current;
+          if (
+            activeGraphId !== null &&
+            current.graph !== null &&
+            current.blackboard !== null &&
+            current.graph.graphId === activeGraphId
+          ) {
+            return {
+              graph: current.graph,
+              blackboard: current.blackboard,
+              positions: current.positions,
+              revision: Math.max(current.loadedRevision, previewRevisionRef.current),
+              canUndo: current.canUndo,
+              canRedo: current.canRedo,
+            };
+          }
+          if (activeGraphId !== null) {
+            const settled = latestWorkbenchLoadRef.current?.resolvedState;
+            if (settled !== undefined && settled.graph.graphId === activeGraphId) return settled;
+            return emptyStateForGraph(activeGraphId);
+          }
+          return localNewDraftWorkbench();
+        };
+        /** Whether the hook holds committed local progress newer than a load result. */
+        const hookHasLocalProgressBeyond = (resolved: WorkbenchState): boolean => {
+          const current = workbenchRef.current;
+          const activeGraphId = activeGraphIdRef.current;
+          if (current.graph === null || current.blackboard === null) return false;
+          // A graph mismatch means the hook has not rendered the load we are comparing with
+          // (or the operator switched away); it is not local progress.
+          if (activeGraphId === null || current.graph.graphId !== activeGraphId) return false;
+          const currentRevision = Math.max(current.loadedRevision, previewRevisionRef.current);
+          // An older committed revision cannot be progress beyond the incoming load.
+          if (currentRevision < resolved.revision) return false;
+          if (currentRevision > resolved.revision) return true;
+          return current.graph !== resolved.graph || current.blackboard !== resolved.blackboard;
+        };
+        const ownStateMatchesCurrent = (state: WorkbenchState): boolean => {
+          if (newDraftRef.current) return false;
+          const activeGraphId = activeGraphIdRef.current;
+          return activeGraphId !== null && state.graph.graphId === activeGraphId;
+        };
+        const resolveLoadedState = async (state: WorkbenchState): Promise<WorkbenchState> => {
+          if (newDraftRef.current) return localNewDraftWorkbench();
+          const superseded = latestWorkbenchLoadRef.current;
+          if (superseded === null || superseded.seq === seq) {
+            if (startedInNewDraft) return currentHookState();
+            if (graphId !== null) {
+              if (draftEpochRef.current !== epoch || activeGraphIdRef.current !== graphId) {
+                return currentHookState();
+              }
+            }
+            // The unscoped initial load (graphId === null) intentionally adopts the server's
+            // default workflow; keep letting it settle while initial resolution picks that graph.
+            return state;
+          }
+          if (!superseded.settled) {
+            // A newer load owns the hook. Wait for it instead of briefly seeding the local
+            // empty draft at revision 0, but after it lands keep any local edit made meanwhile.
+            try {
+              const newerState = await superseded.promise;
+              if (newDraftRef.current) return localNewDraftWorkbench();
+              if (hookHasLocalProgressBeyond(newerState)) return currentHookState();
+              return newerState;
+            } catch {
+              return ownStateMatchesCurrent(state) ? state : currentHookState();
+            }
+          }
+          if (superseded.rejected) {
+            // Never replay a rejected request: use this request's valid state when it still
+            // describes the active graph, otherwise preserve the hook's current draft.
+            return ownStateMatchesCurrent(state) ? state : currentHookState();
+          }
+          const resolved = superseded.resolvedState;
+          if (resolved !== undefined) {
+            const scopeMatches = !superseded.startedInNewDraft &&
+              (superseded.graphId === null
+                ? activeGraphIdRef.current === null ||
+                  activeGraphIdRef.current === resolved.graph.graphId
+                : superseded.graphId === activeGraphIdRef.current &&
+                  superseded.epoch === draftEpochRef.current);
+            // Reuse the settled result only while the hook has not moved past it. A starter
+            // node replace or an optimistic blackboard edit happened after the newer load
+            // settled must never be overwritten by that older resolved state.
+            if (scopeMatches && !hookHasLocalProgressBeyond(resolved)) return resolved;
+          }
+          return currentHookState();
+        };
+        const record = {
+          seq,
+          promise: Promise.resolve(localNewDraftWorkbench()),
+          startedInNewDraft,
+          graphId,
+          epoch,
+          settled: false,
+          rejected: false,
+          resolvedState: undefined as WorkbenchState | undefined,
+        };
+        latestWorkbenchLoadRef.current = record;
+        const promise = (async (): Promise<WorkbenchState> => {
+          try {
+            const state = await request;
+            const resolved = await resolveLoadedState(state);
+            record.settled = true;
+            record.resolvedState = resolved;
+            return resolved;
+          } catch (cause) {
+            record.settled = true;
+            record.rejected = true;
+            throw cause;
+          }
+        })();
+        record.promise = promise;
+        return promise;
+      },
       save: saveWorkbench,
     }),
+    [],
+  );
+  /**
+   * Whether a graph-scoped request may leave the shell.
+   *
+   * Both halves matter: `newDraftRef` is the local draft that has no row yet, and a null
+   * `activeGraphIdRef` (before resolution, or after a delete) must never fall back to the
+   * server's "latest workflow" answer.
+   */
+  const hasValidGraphId = useCallback(
+    (): boolean => !newDraftRef.current && activeGraphIdRef.current !== null,
+    [],
+  );
+  /** Capture the current graph + draft generation, or null when no request may leave. */
+  const captureDraftScope = useCallback((): DraftScope | null => {
+    const graphId = activeGraphIdRef.current;
+    if (newDraftRef.current || graphId === null) return null;
+    return { epoch: draftEpochRef.current, graphId };
+  }, []);
+  /** Whether the captured scope is still the draft on screen (no new-draft entry, no switch). */
+  const isDraftScopeCurrent = useCallback(
+    (scope: DraftScope): boolean =>
+      !newDraftRef.current &&
+      draftEpochRef.current === scope.epoch &&
+      activeGraphIdRef.current === scope.graphId,
     [],
   );
   const workbench = useWorkbench(workbenchApi);
@@ -535,9 +730,25 @@ export function App() {
   previewRevisionRef.current = preview.revision;
   const workbenchRef = useRef(workbench);
   workbenchRef.current = workbench;
+  /** Clear the canvas after a create/settle when the follow-up reload fails; the URL keeps
+   * the new graphId so a refresh recovers, and a zero revision forces the next write to
+   * reload instead of overwriting the server draft with an empty local graph. */
+  const adoptUnloadedGraphFallback = useCallback((graphId: string, cause: unknown) => {
+    workbenchRef.current.replace(
+      emptyLocalGraph(graphId),
+      emptyLocalBlackboard(),
+      false,
+      false,
+      {},
+    );
+    dispatch(resetPreviewFromWorkbench({ revision: 0, canUndo: false, canRedo: false }));
+    setShellError(`工作流已就绪，但草稿加载失败，请刷新页面重试：${messageOf(cause)}`);
+  }, []);
 
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => readRunIdFromUrl());
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() =>
+    newDraftRef.current ? null : readRunIdFromUrl(),
+  );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   /** The selected connection, kept in sync from the canvas so ⌫ can break it (F3). */
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -693,6 +904,8 @@ export function App() {
   const renameNonceRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  /** Synchronous lock for the first-node write so a double click creates only one workflow. */
+  const starterNodeBusyRef = useRef(false);
   /**
    * The live build job for the "one sentence → workflow" path (Issue #35).
    *
@@ -784,7 +997,19 @@ export function App() {
   }, []);
 
   /** Which workflow the canvas is showing; `null` means "the newest", resolved by the server. */
-  const [activeGraphId, setActiveGraphId] = useState<string | null>(() => readGraphIdFromUrl());
+  const [activeGraphId, setActiveGraphId] = useState<string | null>(() =>
+    newDraftRef.current ? null : readGraphIdFromUrl(),
+  );
+  /** Leave the local new-draft state and drop `?new=1`; idempotent. */
+  const exitNewDraft = useCallback(() => {
+    if (!newDraftRef.current) return;
+    draftEpochRef.current += 1;
+    newDraftRef.current = false;
+    setNewDraft(false);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('new');
+    window.history.replaceState(null, '', url);
+  }, []);
   /**
    * The same value, written synchronously.
    *
@@ -794,6 +1019,14 @@ export function App() {
    */
   const chooseGraphId = useCallback((graphId: string | null) => {
     const switching = activeGraphIdRef.current !== graphId;
+    const leavingNewDraft = graphId !== null && newDraftRef.current;
+    // Initial resolution re-affirms the graph already named by `?graph=`; that is not a
+    // switch, so keep its epoch stable for the initial workbench load.
+    if (switching || leavingNewDraft) draftEpochRef.current += 1;
+    if (leavingNewDraft) {
+      newDraftRef.current = false;
+      setNewDraft(false);
+    }
     // Switching workflows must clear the previous workflow's run badge; a run only exists in
     // one graph, so the old selection cannot describe the newly shown canvas. Clearing the
     // runs list too stops the follow-newest effect from re-adopting the previous graph's
@@ -820,7 +1053,20 @@ export function App() {
     // walk back through one at a time.
     const url = new URL(window.location.href);
     if (graphId === null) url.searchParams.delete('graph');
-    else url.searchParams.set('graph', graphId);
+    else {
+      url.searchParams.set('graph', graphId);
+      url.searchParams.delete('new');
+    }
+    window.history.replaceState(null, '', url);
+  }, []);
+  // A reload of `?new=1&graph=old` keeps the new draft (graphId is ignored); drop the stale
+  // graph parameter so the URL cannot later be mistaken for a request for that workflow.
+  useEffect(() => {
+    if (!newDraftRef.current) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('new') === '1' && !url.searchParams.has('graph')) return;
+    url.searchParams.delete('graph');
+    url.searchParams.set('new', '1');
     window.history.replaceState(null, '', url);
   }, []);
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
@@ -1108,12 +1354,17 @@ export function App() {
   useEffect(() => {
     let active = true;
     const poll = (): void => {
+      if (!hasValidGraphId()) {
+        if (active) setRuns([]);
+        return;
+      }
       // Scoped to the workflow on screen: an unscoped call answers for "the most recently
       // updated workflow", so opening an older graph showed another graph's runs and the
       // newest run was never auto-selected — which is why a failed run's reason vanished
       // after a refresh.
       const graphId = activeGraphIdRef.current;
-      listRuns(graphId === null ? undefined : { graphId })
+      if (graphId === null) return;
+      listRuns({ graphId })
         .then((next) => {
           if (active) setRuns(next.runs);
         })
@@ -1130,7 +1381,7 @@ export function App() {
     // Re-poll as soon as the canvas switches workflows: without this the list stayed scoped to
     // the previous graph for up to one poll interval, and a cleared badge had nothing to fall
     // back to.
-  }, [activeGraphId]);
+  }, [activeGraphId, hasValidGraphId]);
 
   useEffect(() => {
     void refreshSkills();
@@ -1154,6 +1405,7 @@ export function App() {
 
   // Follow the newest run, but never override a selection made by hand.
   useEffect(() => {
+    if (!hasValidGraphId()) return;
     if (selectedRunId !== null) return;
     const newest = runs[0];
     if (newest === undefined) return;
@@ -1188,6 +1440,12 @@ export function App() {
         if (!active) return;
         setWorkflows(result.workflows);
         setDefaultGraphId(result.activeGraphId);
+        // A reload of `?new=1` stays on the local new draft; it must not adopt the default
+        // workflow or write anything.
+        if (newDraftRef.current) {
+          bootstrappingGraphRef.current = false;
+          return;
+        }
         // The URL wins when it names a workflow that still exists: a deep link or a reload
         // is an explicit request for that draft. Falling back to the server's "most
         // recently updated" answer is right only when the URL says nothing.
@@ -1226,11 +1484,17 @@ export function App() {
   useEffect(() => {
     let active = true;
     const poll = (): void => {
+      if (!hasValidGraphId()) {
+        if (active) {
+          setRunHistory([]);
+          setRunCursor(null);
+          setPendingApprovals([]);
+        }
+        return;
+      }
       const graphId = activeGraphId ?? undefined;
-      Promise.all([
-        listRuns(graphId === undefined ? {} : { graphId }),
-        listPendingApprovals(graphId),
-      ])
+      if (graphId === undefined) return;
+      Promise.all([listRuns({ graphId }), listPendingApprovals(graphId)])
         .then(([page, pending]) => {
           if (!active) return;
           setRunHistory(page.runs);
@@ -1247,7 +1511,7 @@ export function App() {
       active = false;
       clearInterval(timer);
     };
-  }, [activeGraphId]);
+  }, [activeGraphId, hasValidGraphId]);
 
   /*
    * The deliverables of the run on screen.
@@ -1345,11 +1609,11 @@ export function App() {
    * the revision, so its handler reloads explicitly. A failed read leaves the canvas usable
    * with no badges rather than blocking the draft.
    */
-  const evolutionGraphId = graph?.graphId ?? null;
+  const evolutionGraphId = newDraft ? null : (graph?.graphId ?? null) || null;
   evolutionGraphIdRef.current = evolutionGraphId;
   const reloadEvolution = useCallback(async (graphId: string | null): Promise<void> => {
     const seq = ++evolutionRequestSeqRef.current;
-    if (graphId === null) {
+    if (newDraftRef.current || graphId === null || graphId === '') {
       setEvolution(null);
       return;
     }
@@ -1365,8 +1629,8 @@ export function App() {
     }
   }, []);
   useEffect(() => {
-    void reloadEvolution(graph?.graphId ?? null);
-  }, [graph?.graphId, preview.revision, reloadEvolution]);
+    void reloadEvolution(evolutionGraphId);
+  }, [evolutionGraphId, preview.revision, reloadEvolution]);
   const evolutionNodes = useMemo(
     () => (evolution !== null && evolution.graphId === evolutionGraphId ? evolution.nodes : {}),
     [evolution, evolutionGraphId],
@@ -1381,6 +1645,9 @@ export function App() {
   useEffect(() => {
     if (selectedRunId === null || !selectedRunTerminal || evolutionGraphId === null) return;
     const graphId = evolutionGraphId;
+    const scope = captureDraftScope();
+    if (scope === null || scope.graphId !== graphId) return;
+    const activeScope = scope;
     let cancelled = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1407,14 +1674,14 @@ export function App() {
           getSkillEvolutionState(graphId),
           getWorkbench(graphId),
         ]);
-        if (cancelled) return;
+        if (cancelled || !isDraftScopeCurrent(activeScope)) return;
         const currentNodes =
           evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
         const changed = evolutionStateChanged(currentNodes, state.nodes ?? {});
         const revisionAdvanced = draft.revision > previewRevisionRef.current;
         if (revisionAdvanced) {
           const reloaded = await workbenchRef.current.reload();
-          if (cancelled) return;
+          if (cancelled || !isDraftScopeCurrent(activeScope)) return;
           dispatch(resetPreviewFromWorkbench(reloaded));
         }
         shouldRefreshEvolution = changed || revisionAdvanced;
@@ -1423,9 +1690,9 @@ export function App() {
       } finally {
         inFlight = false;
       }
-      if (cancelled) return;
+      if (cancelled || !isDraftScopeCurrent(activeScope)) return;
       if (shouldRefreshEvolution) await reloadEvolution(graphId);
-      if (cancelled) return;
+      if (cancelled || !isDraftScopeCurrent(activeScope)) return;
       schedule();
     }
 
@@ -1451,7 +1718,7 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
     };
-  }, [selectedRunId, selectedRunTerminal, evolutionGraphId, reloadEvolution]);
+  }, [captureDraftScope, isDraftScopeCurrent, selectedRunId, selectedRunTerminal, evolutionGraphId, reloadEvolution]);
 
   // A `RunView` fetched for the previous selection stays in state until the next fetch
   // resolves. Acting on it would post decisions to the run the operator just left.
@@ -1629,7 +1896,7 @@ export function App() {
    * usable test list already existed. The read is best-effort: a control plane that has not
    * shipped the route yet simply yields no badges, and the in-session map is untouched.
    */
-  const frozenListsGraphId = concurrencyGraph?.graphId ?? null;
+  const frozenListsGraphId = newDraft ? null : (concurrencyGraph?.graphId ?? null) || null;
   useEffect(() => {
     if (frozenListsGraphId === null) return;
     let cancelled = false;
@@ -1839,8 +2106,11 @@ export function App() {
    * a race that did not happen.
    */
   const resyncAfterExhausted = useCallback(async () => {
+    const scope = captureDraftScope();
+    if (scope === null) return;
     try {
       const state = await workbench.reload();
+      if (!isDraftScopeCurrent(scope)) return;
       dispatch({
         type: 'reset',
         revision: state.revision,
@@ -1848,16 +2118,20 @@ export function App() {
         canRedo: state.canRedo,
       });
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       reportError(cause);
     }
-  }, [reportError, workbench]);
+  }, [captureDraftScope, isDraftScopeCurrent, reportError, workbench]);
 
   const reloadAfterConflict = useCallback(async () => {
+    const scope = captureDraftScope();
+    if (scope === null) return;
     try {
       // The returned state, not `workbench.loadedRevision`: that field still holds the value
       // from the render that started this call, so seeding from it would re-arm the same
       // stale revision that just lost the race.
       const state = await workbench.reload();
+      if (!isDraftScopeCurrent(scope)) return;
       // The reloaded revision is the only one the client may build on now, so the preview
       // computed against the old one is dropped instead of being replayed. It is reported as
       // a conflict rather than an error: the operator's edit did not fail, it lost a race.
@@ -1869,15 +2143,17 @@ export function App() {
         error: 'revision_conflict',
       });
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       // Recovery is best-effort. The caller is already in a catch block for the original
       // 409, so letting this throw would replace "someone else saved first" with a raw
       // network error and hide what actually happened.
       dispatch({ type: 'conflicted', revision: preview.revision, error: messageOf(cause) });
     }
+    if (!isDraftScopeCurrent(scope)) return;
     // The server draft moved under us; re-read the skill list too so a skill that changed
     // with the winning write does not stay flagged from a stale snapshot.
     void refreshSkills();
-  }, [preview.revision, refreshSkills, workbench]);
+  }, [captureDraftScope, isDraftScopeCurrent, preview.revision, refreshSkills, workbench]);
 
   /**
    * Dry-run a batch and open the preview.
@@ -1896,6 +2172,8 @@ export function App() {
       // A frozen history snapshot is inspect-only (Issue #52 P1-4): the proposal would be a
       // draft preview that can be applied, so refuse it before any request leaves.
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       dispatch({ type: 'previewStarted' });
       try {
         const result = await mutateWorkbench({
@@ -1906,8 +2184,9 @@ export function App() {
           // The workflow this batch is about. Omitting it makes the server resolve "the
           // most recently updated workflow", so a preview could describe an edit to a
           // different draft than the one on screen.
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         const pending: PendingPreview = {
           baseRevision: preview.revision,
           mutations,
@@ -1921,6 +2200,7 @@ export function App() {
         };
         dispatch({ type: 'previewReady', preview: pending });
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return;
@@ -1928,7 +2208,7 @@ export function App() {
         dispatch({ type: 'previewFailed', error: messageOf(cause) });
       }
     },
-    [preview.revision, reloadAfterConflict],
+    [captureDraftScope, isDraftScopeCurrent, preview.revision, reloadAfterConflict],
   );
 
   /**
@@ -1942,6 +2222,8 @@ export function App() {
    */
   const commitAppliedBatch = useCallback(
     async (result: MutateWorkbenchResponse): Promise<void> => {
+      const scope = captureDraftScope();
+      if (scope === null) return;
       if (result.revision === undefined) {
         // A dry run that came back without a revision means the batch did not land; the
         // preview stays open so the operator can retry rather than silently losing it.
@@ -1979,6 +2261,7 @@ export function App() {
           const laid = relaxOverlaps(await layoutGraph(result.graph, { nodeSizes }), {
             nodeSizes,
           });
+          if (!isDraftScopeCurrent(scope)) return;
           positions = { ...laid, ...introduced };
           const saved = await saveWorkbench({
             graph: result.graph,
@@ -1986,15 +2269,18 @@ export function App() {
             positions,
             baseRevision: revision,
             pushUndo: false,
-            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+            graphId: scope.graphId,
           });
+          if (!isDraftScopeCurrent(scope)) return;
           revision = saved.revision;
         } catch {
+          if (!isDraftScopeCurrent(scope)) return;
           // A failed layout write is best-effort: the batch is still applied, just at default
           // positions the operator can drag or Tidy Up.
           positions = basePositions;
         }
       }
+      if (!isDraftScopeCurrent(scope)) return;
       workbench.replace(result.graph, appliedBlackboard, result.canUndo, result.canRedo, positions);
       dispatch({
         type: 'applied',
@@ -2020,7 +2306,7 @@ export function App() {
         void refreshSkills();
       }
     },
-    [workbench, sizeRuntimesFor, refreshSkills],
+    [captureDraftScope, isDraftScopeCurrent, workbench, sizeRuntimesFor, refreshSkills],
   );
   // The queue reads the *latest* commit routine, so a write that was enqueued before a render
   // still adopts what the server returned with the current workbench closures.
@@ -2032,23 +2318,27 @@ export function App() {
     // A frozen history snapshot is inspect-only (Issue #52 P1-4); a preview left open when
     // the operator switched to a past run must not be applicable to the current draft.
     if (viewingSnapshotRef.current) return;
+    const scope = captureDraftScope();
+    if (scope === null) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await mutateWorkbench({
         mutations: [...preview.preview.mutations],
         baseRevision: preview.preview.baseRevision,
         label: preview.preview.label,
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        graphId: scope.graphId,
       });
+      if (!isDraftScopeCurrent(scope)) return;
       await commitAppliedBatch(result);
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
         await reloadAfterConflict();
         return;
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [preview.preview, commitAppliedBatch, reloadAfterConflict]);
+  }, [captureDraftScope, isDraftScopeCurrent, preview.preview, commitAppliedBatch, reloadAfterConflict]);
 
   /**
    * Apply a validated agent proposal straight to the canvas.
@@ -2067,21 +2357,28 @@ export function App() {
       if (viewingSnapshotRef.current) {
         return { ok: false, message: '历史回看为只读，无法修改草稿' };
       }
+      const scope = captureDraftScope();
+      if (scope === null) {
+        return { ok: false, message: '新建工作流尚未保存，无法应用改动' };
+      }
       dispatch({ type: 'applyStarted' });
       try {
         const result = await mutateWorkbench({
           mutations,
           baseRevision: proposalBaseRevision(baseRevision, preview.revision),
           label: '应用 Agent 建议的修改',
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return { ok: false };
         if (result.revision === undefined) {
           dispatch({ type: 'applyFailed', error: '服务器没有提交这次改动，请重试' });
           return { ok: false, message: '服务器没有提交这次改动，请重试。' };
         }
         await commitAppliedBatch(result);
+        if (!isDraftScopeCurrent(scope)) return { ok: false };
         return { ok: true };
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return { ok: false };
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return {
@@ -2093,7 +2390,7 @@ export function App() {
         return { ok: false, message: messageOf(cause) };
       }
     },
-    [preview.revision, commitAppliedBatch, reloadAfterConflict],
+    [captureDraftScope, isDraftScopeCurrent, preview.revision, commitAppliedBatch, reloadAfterConflict],
   );
 
   /**
@@ -2110,6 +2407,9 @@ export function App() {
     async (mutations: GraphMutation[], label: string): Promise<void> => {
       // A frozen history snapshot is inspect-only (Issue #52 P1-4).
       if (viewingSnapshotRef.current) return;
+      // A new draft has no graphId yet; the server would resolve "latest" and edit another flow.
+      const scope = captureDraftScope();
+      if (scope === null) return;
       // Serialise structural gestures: overlapping writes carry the same `preview.revision`
       // and the second would race the first into a self-inflicted 409. A dropped gesture is
       // preferable to a stuck `applying` state.
@@ -2121,10 +2421,12 @@ export function App() {
           mutations,
           baseRevision: preview.revision,
           label,
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         await commitAppliedBatch(result);
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return;
@@ -2137,7 +2439,7 @@ export function App() {
         directApplyingRef.current = false;
       }
     },
-    [preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+    [captureDraftScope, isDraftScopeCurrent, preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
   );
 
   /* ---- Issue #52 stage B: per-item approval / trial / freeze handlers ---- */
@@ -2287,9 +2589,12 @@ export function App() {
     async (nodeId: string): Promise<void> => {
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       setFreezingNodeId(nodeId);
       try {
         const result = await freezeList(targetRunId, nodeId);
+        if (!isDraftScopeCurrent(scope)) return;
         const count = result.count ?? result.frozenCount ?? result.itemKeys?.length;
         const frozenNodeId = result.nodeId ?? nodeId;
         if (result.frozenListId !== undefined) {
@@ -2303,12 +2608,13 @@ export function App() {
             : `已冻结「${label}」${String(count)} 条为测试数据`,
         );
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       } finally {
         setFreezingNodeId(null);
       }
     },
-    [freezeCandidates, reportError],
+    [captureDraftScope, freezeCandidates, isDraftScopeCurrent, reportError],
   );
 
   const handleTrialToFull = useCallback(() => {
@@ -2331,6 +2637,7 @@ export function App() {
       canRedo: boolean;
       diff: GraphDiff;
     }): void => {
+      if (!hasValidGraphId()) return;
       previewRevisionRef.current = result.revision;
       workbench.replace(
         result.graph,
@@ -2346,7 +2653,7 @@ export function App() {
         diff: result.diff,
       });
     },
-    [workbench],
+    [workbench, hasValidGraphId],
   );
 
   const applyEvolutionNode = useCallback((nodeId: string, node: SkillEvolutionNodeState): void => {
@@ -2363,37 +2670,47 @@ export function App() {
   const handleAcceptEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       try {
         const result = await acceptSkillEvolutionProposal(proposalId, {
           baseRevision: previewRevisionRef.current,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         applyEvolutionNode(result.proposal.nodeId, result.node);
         adoptEvolutionWrite(result);
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (isEvolutionRevisionConflict(cause)) {
           await reloadAfterConflict();
+          if (!isDraftScopeCurrent(scope)) return;
           await reloadEvolution(evolutionGraphIdRef.current);
           throw new Error(EVOLUTION_CONFLICT_MESSAGE);
         }
         throw cause;
       }
     },
-    [adoptEvolutionWrite, applyEvolutionNode, reloadAfterConflict, reloadEvolution],
+    [adoptEvolutionWrite, applyEvolutionNode, captureDraftScope, isDraftScopeCurrent, reloadAfterConflict, reloadEvolution],
   );
 
   const handleRejectEvolution = useCallback(
     async (proposalId: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       const result = await rejectSkillEvolutionProposal(proposalId);
+      if (!isDraftScopeCurrent(scope)) return;
       applyEvolutionNode(result.proposal.nodeId, result.node);
       await reloadEvolution(result.proposal.graphId);
     },
-    [applyEvolutionNode, reloadEvolution],
+    [applyEvolutionNode, captureDraftScope, isDraftScopeCurrent, reloadEvolution],
   );
 
   const handleRestoreEvolution = useCallback(
     async (nodeId: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       const graphId = evolutionGraphIdRef.current;
       if (graphId === null) return;
       try {
@@ -2402,18 +2719,21 @@ export function App() {
           nodeId,
           baseRevision: previewRevisionRef.current,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         applyEvolutionNode(nodeId, result.node);
         adoptEvolutionWrite(result);
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (isEvolutionRevisionConflict(cause)) {
           await reloadAfterConflict();
+          if (!isDraftScopeCurrent(scope)) return;
           await reloadEvolution(evolutionGraphIdRef.current);
           throw new Error(EVOLUTION_CONFLICT_MESSAGE);
         }
         throw cause;
       }
     },
-    [adoptEvolutionWrite, applyEvolutionNode, reloadAfterConflict, reloadEvolution],
+    [adoptEvolutionWrite, applyEvolutionNode, captureDraftScope, isDraftScopeCurrent, reloadAfterConflict, reloadEvolution],
   );
 
   /**
@@ -2435,10 +2755,14 @@ export function App() {
   const flushSharedPersist = useCallback(async (): Promise<void> => {
     // A frozen history snapshot must never write the draft (Issue #52 P1-2).
     if (viewingSnapshotRef.current) return;
+    // A new draft has no graph row; writing would fall through to the server's latest workflow.
+    if (!hasValidGraphId()) return;
     if (sharedPersistRunningRef.current) return;
     sharedPersistRunningRef.current = true;
     try {
       while (sharedPersistPendingRef.current !== null) {
+        const scope = captureDraftScope();
+        if (scope === null) break;
         const pending = sharedPersistPendingRef.current;
         sharedPersistPendingRef.current = null;
         // Diff against the last server-acknowledged board (not the optimistic one) so a
@@ -2450,11 +2774,14 @@ export function App() {
             mutations: [mutation],
             baseRevision: previewRevisionRef.current,
             label: pending.label,
-            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+            graphId: scope.graphId,
           });
+          if (!isDraftScopeCurrent(scope)) break;
           if (result.revision !== undefined) previewRevisionRef.current = result.revision;
           await commitAppliedBatchRef.current(result);
+          if (!isDraftScopeCurrent(scope)) break;
         } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) break;
           if (cause instanceof ApiRequestError && cause.status === 409) {
             // Another writer moved the revision. Reload to adopt it and drop the stale
             // snapshot rather than replaying it onto a base it was not computed against.
@@ -2479,7 +2806,7 @@ export function App() {
     } finally {
       sharedPersistRunningRef.current = false;
     }
-  }, [reloadAfterConflict, reportError]);
+  }, [captureDraftScope, isDraftScopeCurrent, reloadAfterConflict, reportError, hasValidGraphId]);
 
   /**
    * Persist one manual shared-settings snapshot immediately (non-dry-run). Coalesces with any
@@ -2488,20 +2815,24 @@ export function App() {
   const persistSharedSettings = useCallback(
     (next: BlackboardSnapshot, label: string): void => {
       if (viewingSnapshotRef.current) return;
+      if (!hasValidGraphId()) return;
       sharedPersistPendingRef.current = { next, label };
       void flushSharedPersist();
     },
-    [flushSharedPersist],
+    [flushSharedPersist, hasValidGraphId],
   );
 
   const handleUndo = useCallback(async () => {
     if (viewingSnapshotRef.current) return;
+    const scope = captureDraftScope();
+    if (scope === null) return;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await undoWorkbench({
         baseRevision: preview.revision,
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        graphId: scope.graphId,
       });
+      if (!isDraftScopeCurrent(scope)) return;
       workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
       dispatch({
         type: 'undone',
@@ -2511,6 +2842,7 @@ export function App() {
         diff: result.diff,
       });
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
         if (cause.message === 'nothing_to_undo' || cause.message === 'nothing_to_redo') {
           await resyncAfterExhausted();
@@ -2521,9 +2853,13 @@ export function App() {
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [preview.revision, workbench, reloadAfterConflict, resyncAfterExhausted]);
+  }, [captureDraftScope, isDraftScopeCurrent, preview.revision, workbench, reloadAfterConflict, resyncAfterExhausted]);
 
   const handleBootstrap = useCallback(async () => {
+    const epoch = draftEpochRef.current;
+    const startedInNewDraft = newDraftRef.current;
+    const stillCurrent = (): boolean =>
+      newDraftRef.current === startedInNewDraft && draftEpochRef.current === epoch;
     setBootstrapping(true);
     setShellError(null);
     try {
@@ -2534,10 +2870,12 @@ export function App() {
         baseRevision: 0,
         ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
       });
+      if (!stillCurrent()) return;
       // The reload is what makes the bootstrap authoritative: the server may normalise the
       // graph (ids, defaults), and the client's copy must be the saved one, not the one it
       // just posted.
       const state = await workbench.reload();
+      if (!stillCurrent()) return;
       dispatch({
         type: 'reset',
         revision: state.revision,
@@ -2545,7 +2883,7 @@ export function App() {
         canRedo: state.canRedo,
       });
     } catch (cause) {
-      reportError(cause);
+      if (stillCurrent()) reportError(cause);
     } finally {
       setBootstrapping(false);
     }
@@ -2573,6 +2911,12 @@ export function App() {
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
       if (graph === null) return;
+      // Capture the draft generation and graph id before any await: entering the local new
+      // draft (or switching workflows) while skills/accounts/startRun are in flight must stop
+      // this handler from posting to "latest" or writing old-graph run state.
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const { graphId } = scope;
       // Ten clicks on 运行 used to start seven runs, one of them still queued: the button
       // never disabled and `starting` is state, so every click in the same frame passed.
       // The ref stops overlapping starts; the cooldown also swallows a burst of clicks that
@@ -2587,6 +2931,7 @@ export function App() {
         let latestSkills = skills;
         let skillsUnavailable = false;
         const refreshed = await refreshSkills();
+        if (!isDraftScopeCurrent(scope)) return;
         if (refreshed !== null) {
           if (refreshed.skillsUnavailable) skillsUnavailable = true;
           else latestSkills = refreshed.skills;
@@ -2607,6 +2952,7 @@ export function App() {
           accounts = [];
           variables = [];
         }
+        if (!isDraftScopeCurrent(scope)) return;
         // Issue #57: the egress snapshot feeds the pre-run check's proxy findings; absent means
         // the check adds no proxy items at all.
         const proxy = proxyFactsRef.current;
@@ -2659,17 +3005,20 @@ export function App() {
             ...(trialScope === undefined || Object.keys(frozenLists).length === 0
               ? {}
               : { frozenLists }),
-            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+            graphId,
           });
+          if (!isDraftScopeCurrent(scope)) return;
           if (trialScope !== undefined) {
             setTrialRunIds((current) => new Set(current).add(started.runId));
           }
           setPreflight(null);
           setAccountPreflight(null);
           setSelectedRunId(started.runId);
-          const graphId = activeGraphIdRef.current;
-          setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+          const page = await listRuns({ graphId });
+          if (!isDraftScopeCurrent(scope)) return;
+          setRuns(page.runs);
         } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) return;
           reportError(cause);
         } finally {
           setStarting(false);
@@ -2678,7 +3027,19 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [blackboard, browserProfiles, frozenLists, graph, refreshSkills, reportError, settings, skills, trialState],
+    [
+      blackboard,
+      browserProfiles,
+      captureDraftScope,
+      frozenLists,
+      graph,
+      isDraftScopeCurrent,
+      refreshSkills,
+      reportError,
+      settings,
+      skills,
+      trialState,
+    ],
   );
 
   /** Close the 3A environment dialog without starting. */
@@ -2706,6 +3067,9 @@ export function App() {
   const handleAccountPreflightConfirm = useCallback(
     async (selections: AccountSelection[]) => {
       if (startingRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const { graphId } = scope;
       const currentGraph = workbenchRef.current.graph;
       if (currentGraph === null) return;
       if (Date.now() - lastStartAtRef.current < 1500) return;
@@ -2717,9 +3081,11 @@ export function App() {
             mutations,
             baseRevision: previewRevisionRef.current,
             label: '确认运行的网站账号',
-            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+            graphId,
           });
+          if (!isDraftScopeCurrent(scope)) return;
           await commitAppliedBatchRef.current(result);
+          if (!isDraftScopeCurrent(scope)) return;
         }
         setAccountPreflight(null);
         lastStartAtRef.current = Date.now();
@@ -2734,27 +3100,31 @@ export function App() {
               ? {}
               : { frozenLists }),
             ...(Object.keys(overrides).length === 0 ? {} : { accountSelections: overrides }),
-            ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+            graphId,
           });
+          if (!isDraftScopeCurrent(scope)) return;
           if (trialScope !== undefined) {
             setTrialRunIds((current) => new Set(current).add(started.runId));
           }
           setPreflight(null);
           setSelectedRunId(started.runId);
-          const graphId = activeGraphIdRef.current;
-          setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+          const page = await listRuns({ graphId });
+          if (!isDraftScopeCurrent(scope)) return;
+          setRuns(page.runs);
         } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) return;
           reportError(cause);
         } finally {
           setStarting(false);
         }
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       } finally {
         startingRef.current = false;
       }
     },
-    [frozenLists, reportError, trialState],
+    [captureDraftScope, frozenLists, isDraftScopeCurrent, reportError, trialState],
   );
 
   /**
@@ -2767,6 +3137,9 @@ export function App() {
    */
   const handleReplay = useCallback(async () => {
     if (run === null || graph === null) return;
+    const scope = captureDraftScope();
+    if (scope === null) return;
+    const { graphId } = scope;
     // Reentrancy guard: `starting` is state and flips a frame late, so a burst of clicks on
     // 「用这次的输入再跑一遍」 would each slip past it and fire several `startRun` calls. The
     // ref holds the lock across the whole async start (F6).
@@ -2800,17 +3173,17 @@ export function App() {
       setStarting(true);
       setShellError(null);
       try {
-        const started = await startRun({
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
-          entryInputs,
-        });
+        const started = await startRun({ graphId, entryInputs });
+        if (!isDraftScopeCurrent(scope)) return;
         setSelectedRunId(started.runId);
-        const graphId = activeGraphIdRef.current;
-        setRuns((await listRuns(graphId === null ? undefined : { graphId })).runs);
+        const page = await listRuns({ graphId });
+        if (!isDraftScopeCurrent(scope)) return;
+        setRuns(page.runs);
         if (ignored > 0) {
           setToast('部分历史输入因流程已调整未带入，已按当前流程启动新运行');
         }
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       } finally {
         setStarting(false);
@@ -2818,7 +3191,7 @@ export function App() {
     } finally {
       startingRef.current = false;
     }
-  }, [run, graph, reportError]);
+  }, [captureDraftScope, graph, isDraftScopeCurrent, reportError, run]);
 
   /** Run the action a pre-flight item offers: locate on canvas, open settings, or retry skills. */
   const handlePreflightAction = useCallback(
@@ -2852,9 +3225,12 @@ export function App() {
       // the dialog; anything still outstanding stays on screen.
       void (async () => {
         if (graph === null) return;
+        const scope = captureDraftScope();
+        if (scope === null) return;
         let latestSkills = skills;
         let skillsUnavailable = false;
         const refreshed = await refreshSkills();
+        if (!isDraftScopeCurrent(scope)) return;
         if (refreshed !== null) {
           if (refreshed.skillsUnavailable) skillsUnavailable = true;
           else latestSkills = refreshed.skills;
@@ -2869,10 +3245,21 @@ export function App() {
           ...(blackboard === null ? {} : { blackboard }),
           ...(proxy === undefined ? {} : { proxy }),
         });
+        if (!isDraftScopeCurrent(scope)) return;
         setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
       })();
     },
-    [blackboard, browserProfiles, graph, openSettings, refreshSkills, settings, skills],
+    [
+      blackboard,
+      browserProfiles,
+      captureDraftScope,
+      graph,
+      isDraftScopeCurrent,
+      openSettings,
+      refreshSkills,
+      settings,
+      skills,
+    ],
   );
 
   /**
@@ -2917,6 +3304,8 @@ export function App() {
       const graph = workbench.graph;
       const blackboard = workbench.blackboard;
       if (graph === null || blackboard === null) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       try {
         const saved = await saveWorkbench({
           graph,
@@ -2924,10 +3313,12 @@ export function App() {
           positions,
           baseRevision: preview.revision,
           pushUndo: false,
-          ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         dispatch({ type: 'reset', revision: saved.revision, canUndo: preview.canUndo, canRedo: saved.canRedo });
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return;
@@ -2936,12 +3327,13 @@ export function App() {
         // operator dropped it, and the next drag retries.
       }
     },
-    [preview.revision, preview.canUndo, reloadAfterConflict, workbench.blackboard, workbench.graph],
+    [captureDraftScope, isDraftScopeCurrent, preview.revision, preview.canUndo, reloadAfterConflict, workbench.blackboard, workbench.graph],
   );
 
   const handlePositionsChange = useCallback(
     (positions: CanvasPositions) => {
       if (viewingSnapshotRef.current) return;
+      if (!hasValidGraphId()) return;
       workbench.setPositions(positions);
       pendingPositionsRef.current = positions;
       if (positionsTimer.current !== null) clearTimeout(positionsTimer.current);
@@ -2950,7 +3342,7 @@ export function App() {
         void flushPositions(positions);
       }, POSITIONS_DEBOUNCE_MS);
     },
-    [flushPositions, workbench],
+    [flushPositions, workbench, hasValidGraphId],
   );
 
   /*
@@ -2963,6 +3355,7 @@ export function App() {
    */
   useEffect(() => {
     const flushPending = (): void => {
+      if (!hasValidGraphId()) return;
       if (blackboardTimer.current !== null) {
         clearTimeout(blackboardTimer.current);
         blackboardTimer.current = null;
@@ -2989,11 +3382,13 @@ export function App() {
       window.removeEventListener('beforeunload', flushPending);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [flushPositions, persistSharedSettings]);
+  }, [flushPositions, persistSharedSettings, hasValidGraphId]);
 
   const handleTidy = useCallback(async () => {
     if (viewingSnapshotRef.current) return;
     if (graph === null) return;
+    const scope = captureDraftScope();
+    if (scope === null) return;
     setTidying(true);
     setShellError(null);
     try {
@@ -3009,16 +3404,19 @@ export function App() {
         measuredNodeSizes.current,
         sizeRuntimesFor(graph),
       );
-      handlePositionsChange(relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes }));
+      const laid = relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes });
+      if (!isDraftScopeCurrent(scope)) return;
+      handlePositionsChange(laid);
       // The whole point of Tidy Up is to see the new layout; without this the cards that
       // moved right simply leave the viewport.
       setFitViewKey((value) => value + 1);
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       reportError(cause);
     } finally {
       setTidying(false);
     }
-  }, [graph, handlePositionsChange, reportError, sizeRuntimesFor]);
+  }, [captureDraftScope, graph, handlePositionsChange, isDraftScopeCurrent, reportError, sizeRuntimesFor]);
 
   const withNode = useCallback(
     async (nodeId: string, action: (targetRunId: string, targetNodeId: string) => Promise<void>) => {
@@ -3204,33 +3602,37 @@ export function App() {
    * the canvas marks), while "重跑下游" continues through them.
    */
   const handleRerun = useCallback(
-    async (nodeId: string, scope: 'single' | 'downstream', revisionInstruction?: string) => {
+    async (nodeId: string, runScope: 'single' | 'downstream', revisionInstruction?: string) => {
       if (runId === null) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       const sourceRunId = runId;
       try {
         const result = await rerunNode(
           sourceRunId,
           nodeId,
           revisionInstruction === undefined || revisionInstruction.trim() === ''
-            ? { scope }
-            : { scope, revisionInstruction: revisionInstruction.trim() },
+            ? { scope: runScope }
+            : { scope: runScope, revisionInstruction: revisionInstruction.trim() },
         );
         if (result.runId === undefined || result.runId === '') return;
+        if (!isDraftScopeCurrent(scope)) return;
         // A rerun creates a fresh run record. Follow it — but only if the operator has not
         // picked another run in the meantime, and without dropping the node selection so the
         // drawer keeps describing the step they just retried.
         if (selectedRunIdRef.current !== sourceRunId) return;
         setSelectedRunId(result.runId);
-        const graphId = activeGraphIdRef.current;
-        const page = await listRuns(graphId === null ? undefined : { graphId });
+        const page = await listRuns({ graphId: scope.graphId });
+        if (!isDraftScopeCurrent(scope)) return;
         setRuns(page.runs);
         setRunHistory(page.runs);
         setRunCursor(page.nextCursor ?? null);
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       }
     },
-    [reportError, runId],
+    [captureDraftScope, isDraftScopeCurrent, reportError, runId],
   );
 
   /**
@@ -3330,11 +3732,14 @@ export function App() {
    */
   const handleRedo = useCallback(async () => {
     if (viewingSnapshotRef.current) return;
+    const scope = captureDraftScope();
+    if (scope === null) return;
     try {
       const state = await redoWorkbench({
         baseRevision: preview.revision,
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
+        graphId: scope.graphId,
       });
+      if (!isDraftScopeCurrent(scope)) return;
       workbench.replace(state.graph, state.blackboard, state.canUndo, state.canRedo);
       dispatch({
         type: 'reset',
@@ -3343,6 +3748,7 @@ export function App() {
         canRedo: state.canRedo,
       });
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
         if (cause.message === 'nothing_to_undo' || cause.message === 'nothing_to_redo') {
           await resyncAfterExhausted();
@@ -3353,7 +3759,7 @@ export function App() {
       }
       reportError(cause);
     }
-  }, [preview.revision, reloadAfterConflict, reportError, resyncAfterExhausted, workbench]);
+  }, [captureDraftScope, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, resyncAfterExhausted, workbench]);
 
   /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
   const switchWorkflow = useCallback(
@@ -3361,21 +3767,27 @@ export function App() {
       // Close the build overlay but let the background job keep running: switching away is how
       // the operator inspects another workflow while the 2B badge tracks the build.
       setBuildJob(null);
+      exitNewDraft();
       chooseGraphId(graphId);
       setSelectedRunId(null);
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
       setDrawerTab(null);
+      const scope = captureDraftScope();
+      if (scope === null) return;
       try {
         // Reset the preview machine to the freshly loaded draft. Without this, switching to
         // another workflow left `preview.revision` at the old graph's number, so the next
         // agent turn or edit carried a stale base and the server answered 409.
-        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
+        const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       }
     },
-    [reportError, workbench],
+    [captureDraftScope, exitNewDraft, isDraftScopeCurrent, reportError, workbench],
   );
 
   const adoptRecoveredWorkbench = useCallback(
@@ -3395,13 +3807,19 @@ export function App() {
 
   const handleOpenDefaultGraph = useCallback(async () => {
     if (defaultGraphId === null) return;
+    exitNewDraft();
     chooseGraphId(defaultGraphId);
+    const scope = captureDraftScope();
+    if (scope === null) return;
     try {
-      adoptRecoveredWorkbench(await workbench.reload());
+      const state = await workbench.reload();
+      if (!isDraftScopeCurrent(scope)) return;
+      adoptRecoveredWorkbench(state);
     } catch (cause) {
+      if (!isDraftScopeCurrent(scope)) return;
       reportError(cause);
     }
-  }, [adoptRecoveredWorkbench, chooseGraphId, defaultGraphId, reportError, workbench]);
+  }, [adoptRecoveredWorkbench, captureDraftScope, chooseGraphId, defaultGraphId, exitNewDraft, isDraftScopeCurrent, reportError, workbench]);
 
   const refreshWorkflows = useCallback(async () => {
     const result = await listWorkflows();
@@ -3474,22 +3892,84 @@ export function App() {
 
   useEffect(() => () => stopNameBackfill(), [stopNameBackfill]);
 
+  /**
+   * Enter the local, not-yet-persisted new workflow state.
+   *
+   * No `POST /api/workflows` happens here: the row is only created by the first real write
+   * (AI build settle, template instantiation or starter node). Everything scoped to the
+   * previous workflow is cleared synchronously so a poll or auto-popup can never bleed into
+   * the new draft, and the URL carries `?new=1` so a reload lands back here.
+   */
+  const enterNewDraft = useCallback(() => {
+    // A brand-new blank workflow replaces the build view; the build keeps running in the
+    // background and reappears through the 2B badge.
+    setBuildJob(null);
+    if (newDraftRef.current) return;
+    if (blackboardTimer.current !== null) {
+      clearTimeout(blackboardTimer.current);
+      blackboardTimer.current = null;
+    }
+    if (positionsTimer.current !== null) {
+      clearTimeout(positionsTimer.current);
+      positionsTimer.current = null;
+    }
+    pendingBlackboardRef.current = null;
+    pendingPositionsRef.current = null;
+    sharedPersistPendingRef.current = null;
+    setShellError(null);
+    setTrialState(DEFAULT_TRIAL_STATE);
+    setAgentNotice(null);
+    draftEpochRef.current += 1;
+    newDraftRef.current = true;
+    setNewDraft(true);
+    setSelectedRunId(null);
+    setRuns([]);
+    setRunHistory([]);
+    setRunCursor(null);
+    setPendingApprovals([]);
+    setDeliverables([]);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setDrawerTab(null);
+    setSnapshotGraph(null);
+    setSnapshotVersion(null);
+    setSnapshotDismissed(false);
+    setFrozenLists({});
+    setItemsByNode({});
+    setItemsLoading({});
+    setItemsError({});
+    setEvolutionStatusByNode({});
+    setCompletionToast(null);
+    setPreflight(null);
+    setAccountPreflight(null);
+    setLoginDrawer(null);
+    setLocalAccessDialog(null);
+    setSensitiveActionDialog(null);
+    setLiveWatch(null);
+    setStalledDialog(null);
+    setAgentSeed(null);
+    setAgentPanelOpen(false);
+    setRailOpen(false);
+    setWorkflowMenuOpen(false);
+    setRunMenuOpen(false);
+    setDataPanelExpanded(false);
+    chooseGraphId(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('graph');
+    url.searchParams.set('new', '1');
+    window.history.replaceState(null, '', url);
+    dispatch(resetPreviewFromWorkbench({ revision: 0, canUndo: false, canRedo: false }));
+    // The load seam answers the local empty draft while `newDraftRef` is true, so this makes
+    // the canvas paint EmptyWorkbench with no network request.
+    void workbench.reload().catch((cause: unknown) => reportError(cause));
+  }, [chooseGraphId, reportError, workbench]);
+
   const handleCreateWorkflow = useCallback(async () => {
     // A brand-new blank workflow replaces the build view; the build keeps running in the
     // background and reappears through the 2B badge.
     setBuildJob(null);
-    setBootstrapping(true);
-    try {
-      const created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
-      await refreshWorkflows();
-      chooseGraphId(created.workflow.graphId);
-      adoptRecoveredWorkbench(await workbench.reload());
-    } catch (cause) {
-      reportError(cause);
-    } finally {
-      setBootstrapping(false);
-    }
-  }, [adoptRecoveredWorkbench, refreshWorkflows, reportError, workbench]);
+    enterNewDraft();
+  }, [enterNewDraft]);
 
   const handleRenameWorkflow = useCallback(
     async (graphId: string, name: string) => {
@@ -3511,15 +3991,27 @@ export function App() {
         const result = await deleteWorkflow(graphId);
         if (nameBackfillRef.current?.graphId === graphId) stopNameBackfill();
         setWorkflows(result.workflows);
+        // Deleting another workflow from the switcher must not pull the operator out of the
+        // local new draft (there is no active row to replace).
+        if (newDraftRef.current) return;
         if (result.activeGraphId !== null && result.activeGraphId !== activeGraphId) {
           chooseGraphId(result.activeGraphId);
-          dispatch(resetPreviewFromWorkbench(await workbench.reload()));
+          const scope = captureDraftScope();
+          if (scope === null) return;
+          try {
+            const state = await workbench.reload();
+            if (!isDraftScopeCurrent(scope)) return;
+            dispatch(resetPreviewFromWorkbench(state));
+          } catch (cause) {
+            if (!isDraftScopeCurrent(scope)) return;
+            reportError(cause);
+          }
         }
       } catch (cause) {
         reportError(cause);
       }
     },
-    [activeGraphId, reportError, stopNameBackfill, workbench],
+    [activeGraphId, captureDraftScope, isDraftScopeCurrent, reportError, stopNameBackfill, workbench],
   );
 
   /**
@@ -3683,28 +4175,44 @@ export function App() {
     const placeholderName = buildJob?.name ?? '';
     void (async () => {
       try {
-        const refreshed = await refreshWorkflows();
-        chooseGraphId(summary?.graphId ?? buildJob.graphId);
-        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
-        // Fit once the Canvas actually mounts with the persisted graph (see the effect below).
-        fitAfterBuildRef.current = true;
-        if (summary !== null) {
-          setCompletionToast(summary);
-          const currentName = refreshed.workflows.find(
-            (workflow) => workflow.graphId === settledGraphId,
-          )?.name;
-          if (currentName === placeholderName) {
-            startNameBackfill(settledGraphId, placeholderName);
-          }
+        // A build started from the local new draft persists its workflow only now; leave the
+        // new-draft flag before choosing the settled graph so the reload reads the real row.
+        exitNewDraft();
+        chooseGraphId(settledGraphId);
+        const scope = captureDraftScope();
+        let refreshed: Awaited<ReturnType<typeof refreshWorkflows>> | null = null;
+        try {
+          refreshed = await refreshWorkflows();
+        } catch (cause) {
+          if (scope !== null && isDraftScopeCurrent(scope)) reportError(cause);
         }
-      } catch (cause) {
-        reportError(cause);
+        if (scope === null || !isDraftScopeCurrent(scope)) return;
+        try {
+          const state = await workbench.reload();
+          if (!isDraftScopeCurrent(scope)) return;
+          dispatch(resetPreviewFromWorkbench(state));
+          // Fit once the Canvas actually mounts with the persisted graph (see the effect below).
+          fitAfterBuildRef.current = true;
+          if (summary !== null) {
+            setCompletionToast(summary);
+            const currentName = refreshed?.workflows.find(
+              (workflow) => workflow.graphId === settledGraphId,
+            )?.name;
+            if (refreshed !== null && currentName === placeholderName) {
+              startNameBackfill(settledGraphId, placeholderName);
+            }
+          }
+        } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) return;
+          adoptUnloadedGraphFallback(scope.graphId, cause);
+        }
       } finally {
         setBuildJob(null);
         void refreshActiveBuilds();
       }
     })();
   }, [
+    adoptUnloadedGraphFallback,
     buildProgress.status,
     buildProgress.settled,
     buildJob,
@@ -3715,6 +4223,9 @@ export function App() {
     dispatch,
     reportError,
     startNameBackfill,
+    exitNewDraft,
+    captureDraftScope,
+    isDraftScopeCurrent,
   ]);
 
   // After a settled build hands the canvas back, trigger exactly one fitView once the real
@@ -3736,45 +4247,123 @@ export function App() {
    * usable at all.
    */
   const handleAddStarterNode = useCallback(async () => {
-    setShellError(null);
+    if (starterNodeBusyRef.current) return;
+    starterNodeBusyRef.current = true;
     try {
-      const result = await mutateWorkbench({
-        mutations: [
-          {
-            kind: 'addArtifact',
-            node: {
-              id: `entry-${Math.random().toString(36).slice(2, 8)}`,
-              label: '入口',
-              nodeType: 'artifact',
-              deliverable: false,
-              requiresApproval: false,
-              dataType: { media: 'markdown', cardinality: 'single' },
-              sourceInput: { value: '' },
-            },
-          },
-        ],
-        baseRevision: preview.revision,
-        label: '添加入口节点',
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
-      });
-      if (result.revision === undefined) {
-        setShellError('服务器没有提交这次改动，请重试');
-        return;
+      setShellError(null);
+      let targetGraphId = activeGraphIdRef.current;
+      let baseRevision = preview.revision;
+      let scope: DraftScope | null = null;
+      if (newDraftRef.current) {
+        // The first real write on a local draft is the moment it earns a row: create the blank
+        // workflow (the same POST the old eager button made), then write the entry node against
+        // the fresh draft's initial revision (packages/db/src/workbench.ts starts at 1).
+        const createEpoch = draftEpochRef.current;
+        const stillOwnNewDraft = (): boolean =>
+          newDraftRef.current && draftEpochRef.current === createEpoch;
+        setBootstrapping(true);
+        let created: Awaited<ReturnType<typeof createWorkflow>>;
+        try {
+          created = await createWorkflow({ name: '未命名工作流', seed: 'blank' });
+        } catch (cause) {
+          if (stillOwnNewDraft()) reportError(cause);
+          return;
+        }
+        if (!stillOwnNewDraft()) {
+          // The operator switched workflows while the row was being created; leave them where
+          // they are and let the new row show up in the switcher on the next list refresh.
+          void refreshWorkflows().catch(() => undefined);
+          return;
+        }
+        targetGraphId = created.workflow.graphId;
+        exitNewDraft();
+        chooseGraphId(targetGraphId);
+        workbench.replace(
+          emptyLocalGraph(targetGraphId),
+          emptyLocalBlackboard(),
+          false,
+          false,
+          {},
+        );
+        dispatch(resetPreviewFromWorkbench({ revision: 1, canUndo: false, canRedo: false }));
+        baseRevision = 1;
+        scope = captureDraftScope();
+        if (scope === null) return;
+        // Adopting a newly created workflow used to refresh the skill list; keep that.
+        void refreshSkills();
+        // Listing the workflows is best-effort: the draft row already exists, and a failed
+        // switcher refresh must not abort writing the first node.
+        try {
+          await refreshWorkflows();
+        } catch (cause) {
+          if (isDraftScopeCurrent(scope)) reportError(cause);
+        }
+        if (!isDraftScopeCurrent(scope)) return;
+      } else {
+        scope = captureDraftScope();
+        if (scope === null || targetGraphId === null) return;
       }
-      workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
-      // Keep `preview.revision` in step with what the server just wrote. Without this the
-      // next agent turn (or any edit) still carried the pre-insert revision and 409'd.
-      dispatch({
-        type: 'applied',
-        revision: result.revision,
-        canUndo: result.canUndo,
-        canRedo: result.canRedo,
-        diff: result.diff,
-      });
-    } catch (cause) {
-      reportError(cause);
+      if (scope === null) return;
+      const activeScope = scope;
+      try {
+        const result = await mutateWorkbench({
+          mutations: [
+            {
+              kind: 'addArtifact',
+              node: {
+                id: `entry-${Math.random().toString(36).slice(2, 8)}`,
+                label: '入口',
+                nodeType: 'artifact',
+                deliverable: false,
+                requiresApproval: false,
+                dataType: { media: 'markdown', cardinality: 'single' },
+                sourceInput: { value: '' },
+              },
+            },
+          ],
+          baseRevision,
+          label: '添加入口节点',
+          ...(targetGraphId === null ? {} : { graphId: targetGraphId }),
+        });
+        if (!isDraftScopeCurrent(activeScope)) return;
+        if (result.revision === undefined) {
+          setShellError('服务器没有提交这次改动，请重试');
+          return;
+        }
+        workbench.replace(result.graph, result.blackboard, result.canUndo, result.canRedo);
+        // Keep `preview.revision` in step with what the server just wrote. Without this the
+        // next agent turn (or any edit) still carried the pre-insert revision and 409'd.
+        dispatch({
+          type: 'applied',
+          revision: result.revision,
+          canUndo: result.canUndo,
+          canRedo: result.canRedo,
+          diff: result.diff,
+        });
+      } catch (cause) {
+        if (!isDraftScopeCurrent(activeScope)) return;
+        if (cause instanceof ApiRequestError && cause.status === 409) {
+          await reloadAfterConflict();
+          return;
+        }
+        reportError(cause);
+      }
+    } finally {
+      setBootstrapping(false);
+      starterNodeBusyRef.current = false;
     }
-  }, [preview.revision, workbench, reportError]);
+  }, [
+    captureDraftScope,
+    chooseGraphId,
+    exitNewDraft,
+    isDraftScopeCurrent,
+    preview.revision,
+    refreshSkills,
+    refreshWorkflows,
+    reloadAfterConflict,
+    reportError,
+    workbench,
+  ]);
 
   const handleCreateBlank = useCallback(async () => {
     await handleCreateWorkflow();
@@ -3785,18 +4374,60 @@ export function App() {
     async (templateId: string, name: string) => {
       setBuildJob(null);
       setBootstrapping(true);
+      const startEpoch = draftEpochRef.current;
+      const startedInNewDraft = newDraftRef.current;
+      const startGraphId = activeGraphIdRef.current;
+      const stillCurrent = (): boolean =>
+        startedInNewDraft
+          ? newDraftRef.current && draftEpochRef.current === startEpoch
+          : !newDraftRef.current &&
+            draftEpochRef.current === startEpoch &&
+            activeGraphIdRef.current === startGraphId;
       try {
-        const created = await createWorkflow({ name, seed: 'template', templateId });
-        await refreshWorkflows();
+        let created: Awaited<ReturnType<typeof createWorkflow>>;
+        try {
+          created = await createWorkflow({ name, seed: 'template', templateId });
+        } catch (cause) {
+          if (stillCurrent()) reportError(cause);
+          return;
+        }
+        if (!stillCurrent()) {
+          // The operator switched away while the template row was being created; keep the row
+          // in the list but do not hijack their canvas.
+          void refreshWorkflows().catch(() => undefined);
+          return;
+        }
+        exitNewDraft();
         chooseGraphId(created.workflow.graphId);
-        dispatch(resetPreviewFromWorkbench(await workbench.reload()));
-      } catch (cause) {
-        reportError(cause);
+        const scope = captureDraftScope();
+        try {
+          await refreshWorkflows();
+        } catch (cause) {
+          if (scope !== null && isDraftScopeCurrent(scope)) reportError(cause);
+        }
+        if (scope === null || !isDraftScopeCurrent(scope)) return;
+        try {
+          const state = await workbench.reload();
+          if (!isDraftScopeCurrent(scope)) return;
+          dispatch(resetPreviewFromWorkbench(state));
+        } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) return;
+          adoptUnloadedGraphFallback(scope.graphId, cause);
+        }
       } finally {
         setBootstrapping(false);
       }
     },
-    [refreshWorkflows, reportError, workbench],
+    [
+      adoptUnloadedGraphFallback,
+      captureDraftScope,
+      chooseGraphId,
+      exitNewDraft,
+      isDraftScopeCurrent,
+      refreshWorkflows,
+      reportError,
+      workbench,
+    ],
   );
 
   /**
@@ -3810,6 +4441,8 @@ export function App() {
   const handleUploadSharedAssets = useCallback(
     async (files: File[], options: SharedAssetUploadOptions = {}) => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       if (files.length === 0) return;
       // An upload is its own proposal; cancel a pending debounced blackboard edit so the two
       // snapshots cannot race and overwrite each other (Issue #33 P2-3).
@@ -3826,8 +4459,11 @@ export function App() {
           if (file === undefined) continue;
           const contentType = file.type === '' ? 'application/octet-stream' : file.type;
           const target = await createUploadTarget({ fileName: file.name, contentType });
+          if (!isDraftScopeCurrent(scope)) return;
           await uploadStorageBytes(target.uploadUrl, file, contentType);
+          if (!isDraftScopeCurrent(scope)) return;
           const contentSha256 = await sha256Hex(file);
+          if (!isDraftScopeCurrent(scope)) return;
 
           // Only the first file targets a specific/replacement slot; the rest become new slots.
           const first = index === 0;
@@ -3859,25 +4495,29 @@ export function App() {
             assetUris: { ...current.assetUris, [name]: target.storageUri },
           };
         }
+        if (!isDraftScopeCurrent(scope)) return;
         workbench.setBlackboard(next);
         // A manual upload is a real write, not an AI proposal: persist it immediately so it
         // survives a refresh instead of waiting on a preview sheet the operator must apply.
         persistSharedSettings(next, '上传共享素材');
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
       }
     },
-    [blackboard, persistSharedSettings, reportError, workbench],
+    [blackboard, captureDraftScope, isDraftScopeCurrent, persistSharedSettings, reportError, workbench],
   );
 
   /** Reveal one sensitive parameter's plaintext for the transient eye toggle (never cached). */
   const handleRevealSecret = useCallback(
     async (key: string): Promise<string> => {
-      const graphId = activeGraphIdRef.current;
-      const revealed = await revealSharedSecret(key, graphId === null ? undefined : graphId);
+      const scope = captureDraftScope();
+      if (scope === null) return '';
+      const revealed = await revealSharedSecret(key, scope.graphId);
+      if (!isDraftScopeCurrent(scope)) return '';
       return revealed.value ?? '';
     },
-    [],
+    [captureDraftScope, isDraftScopeCurrent],
   );
 
   /**
@@ -3889,6 +4529,8 @@ export function App() {
   const handleSaveSecret = useCallback(
     async (key: string, value: string, previousKey?: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       if (graph === null) return;
       const prev = previousKey ?? key;
       const base = normalizeBlackboard(
@@ -3901,6 +4543,7 @@ export function App() {
           : `vault-${String(Date.now())}`);
       try {
         const saved = await saveSharedSecret(vaultId, value);
+        if (!isDraftScopeCurrent(scope)) return;
         const current = normalizeBlackboard(workbench.blackboard ?? base);
         const entries = { ...current.entries };
         const secretRefs = { ...current.secretRefs };
@@ -3918,7 +4561,6 @@ export function App() {
         };
         const next: BlackboardSnapshot = { ...current, entries, params, secretRefs };
         workbench.setBlackboard(next);
-        const graphId = activeGraphIdRef.current;
         // The `secretRefs` pointer rides the whole-draft save, not a `setBlackboard` mutation:
         // the mutation fold preserves existing refs but cannot introduce a new/renamed one, so
         // `PUT /workbench` is the path that persists the vault pointer alongside the metadata.
@@ -3927,9 +4569,11 @@ export function App() {
           blackboard: next,
           positions: workbench.positions,
           baseRevision: preview.revision,
-          ...(graphId === null ? {} : { graphId }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
         dispatch({
           type: 'reset',
           revision: state.revision,
@@ -3937,6 +4581,7 @@ export function App() {
           canRedo: state.canRedo,
         });
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return;
@@ -3944,7 +4589,7 @@ export function App() {
         reportError(cause);
       }
     },
-    [blackboard, graph, preview.revision, reloadAfterConflict, reportError, workbench],
+    [blackboard, captureDraftScope, graph, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, workbench],
   );
 
   /**
@@ -3957,6 +4602,8 @@ export function App() {
   const handleRenameSecret = useCallback(
     async (oldKey: string, newKey: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       if (graph === null || oldKey === newKey) return;
       const base = normalizeBlackboard(
         blackboard ?? { version: 0, contentHash: '', entries: {}, assetUris: {} },
@@ -3970,15 +4617,16 @@ export function App() {
         const current = normalizeBlackboard(workbench.blackboard ?? base);
         const next = withRenamedSecret(current, { oldKey, newKey, vaultId });
         workbench.setBlackboard(next);
-        const graphId = activeGraphIdRef.current;
         await saveWorkbench({
           graph,
           blackboard: next,
           positions: workbench.positions,
           baseRevision: preview.revision,
-          ...(graphId === null ? {} : { graphId }),
+          graphId: scope.graphId,
         });
+        if (!isDraftScopeCurrent(scope)) return;
         const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
         dispatch({
           type: 'reset',
           revision: state.revision,
@@ -3986,6 +4634,7 @@ export function App() {
           canRedo: state.canRedo,
         });
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         if (cause instanceof ApiRequestError && cause.status === 409) {
           await reloadAfterConflict();
           return;
@@ -3993,7 +4642,7 @@ export function App() {
         reportError(cause);
       }
     },
-    [blackboard, graph, preview.revision, reloadAfterConflict, reportError, workbench],
+    [blackboard, captureDraftScope, graph, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, workbench],
   );
 
   const handleSaveSettings = useCallback(
@@ -4348,23 +4997,27 @@ export function App() {
       if (viewingSnapshotRef.current) return;
       const sourceRunId = runId;
       if (sourceRunId === null) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
       try {
         const result = await submitRelay(sourceRunId, nodeId, payload);
         if (result.runId === undefined || result.runId === '') return;
+        if (!isDraftScopeCurrent(scope)) return;
         if (selectedRunIdRef.current !== sourceRunId) return;
         setSelectedRunId(result.runId);
-        const graphId = activeGraphIdRef.current;
-        const page = await listRuns(graphId === null ? undefined : { graphId });
+        const page = await listRuns({ graphId: scope.graphId });
+        if (!isDraftScopeCurrent(scope)) return;
         setRuns(page.runs);
         setRunHistory(page.runs);
         setRunCursor(page.nextCursor ?? null);
       } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
         reportError(cause);
         // 上抛，让 useRelay 判定失败（返回 false）并保留用户手填内容。
         throw cause;
       }
     },
-    [reportError, runId],
+    [captureDraftScope, isDraftScopeCurrent, reportError, runId],
   );
 
   const handleDownloadZip = useCallback(async () => {
@@ -4546,13 +5199,16 @@ export function App() {
 
   /** Re-read the pending-approval badge after a checkpoint is resolved elsewhere (abort/login). */
   const refreshPendingApprovals = useCallback(async () => {
+    const scope = captureDraftScope();
+    if (scope === null) return;
     try {
-      const pending = await listPendingApprovals(activeGraphId ?? undefined);
+      const pending = await listPendingApprovals(scope.graphId);
+      if (!isDraftScopeCurrent(scope)) return;
       setPendingApprovals(pending.approvals.filter((entry) => !isHiddenSuspendedInterruption(entry)));
     } catch {
       // A transient poll failure is not worth a toast; the poll retries on its own.
     }
-  }, [activeGraphId]);
+  }, [captureDraftScope, isDraftScopeCurrent]);
 
   /** Record one checkpoint as resolved: remember it, drop it locally, refresh run + pending. */
   const markCheckpointResolved = useCallback(
@@ -4683,6 +5339,7 @@ export function App() {
    * fights them; the pending badge and step card remain the deliberate way to reopen it.
    */
   useEffect(() => {
+    if (!hasValidGraphId()) return;
     const modalBusy =
       settingsOpen ||
       preflight !== null ||
@@ -4717,6 +5374,7 @@ export function App() {
     loginDrawer,
     localAccessDialog,
     sensitiveActionDialog,
+    hasValidGraphId,
   ]);
 
   /**
@@ -4871,6 +5529,7 @@ export function App() {
   }, [pendingApprovals, sensitiveActionDialog, refreshRun]);
 
   const loadMoreRuns = useCallback(async () => {
+    if (!hasValidGraphId()) return;
     if (runCursor === null) return;
     try {
       const page = await listRuns({
@@ -4882,7 +5541,7 @@ export function App() {
     } catch (cause) {
       reportError(cause);
     }
-  }, [activeGraphId, reportError, runCursor]);
+  }, [activeGraphId, reportError, runCursor, hasValidGraphId]);
 
   /**
    * Toggle 「收藏锁定」 and persist it (`PUT /runs/:runId/favorite`).
@@ -5065,6 +5724,7 @@ export function App() {
       instruction: string,
       mode: AgentMode,
     ) => {
+      if (!hasValidGraphId()) return;
       setAgentPending(true);
       setAgentError(null);
       setAgentNotice(null);
@@ -5108,7 +5768,7 @@ export function App() {
         setAgentPending(false);
       }
     },
-    [preview.revision, propose, reloadAfterConflict, runId],
+    [preview.revision, propose, reloadAfterConflict, runId, hasValidGraphId],
   );
 
   /**
@@ -5124,6 +5784,7 @@ export function App() {
   const handleBlackboardChange = useCallback(
     (next: BlackboardSnapshot) => {
       if (viewingSnapshotRef.current) return;
+      if (!hasValidGraphId()) return;
       workbench.setBlackboard(next);
       pendingBlackboardRef.current = next;
       if (blackboardTimer.current !== null) clearTimeout(blackboardTimer.current);
@@ -5134,7 +5795,7 @@ export function App() {
         persistSharedSettings(next, '编辑共享设定');
       }, BLACKBOARD_DEBOUNCE_MS);
     },
-    [persistSharedSettings, workbench],
+    [persistSharedSettings, workbench, hasValidGraphId],
   );
 
   const highlight: FlowHighlight = useMemo(() => {
@@ -5628,16 +6289,20 @@ export function App() {
           pendingApprovals.filter((entry) => entry.checkpointKind === 'sensitive_action').length
         }
         deliverableCount={deliverables.length}
-        canRun={graph !== null && buildJob === null}
+        canRun={graph !== null && buildJob === null && !newDraft}
+        runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
+        canTidy={!newDraft}
         trialSlot={
-          <TrialRunControls
-            state={trialState}
-            onChange={setTrialState}
-            onSwitchToFull={handleTrialToFull}
-            itemCandidates={trialItemCandidates}
-          />
+          newDraft ? null : (
+            <TrialRunControls
+              state={trialState}
+              onChange={setTrialState}
+              onSwitchToFull={handleTrialToFull}
+              itemCandidates={trialItemCandidates}
+            />
+          )
         }
         pendingReview={pendingReview}
         onOpenPendingReview={
@@ -5669,8 +6334,8 @@ export function App() {
         onTidy={() => void handleTidy()}
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
-        canUndo={preview.canUndo && !viewingSnapshot}
-        canRedo={preview.canRedo && !viewingSnapshot}
+        canUndo={!newDraft && preview.canUndo && !viewingSnapshot}
+        canRedo={!newDraft && preview.canRedo && !viewingSnapshot}
         onOpenDeliverables={() => setDeliverablesOpen(true)}
         onToggleTheme={theme.toggle}
         onOpenSettings={() => openSettings()}
@@ -5700,23 +6365,25 @@ export function App() {
       />
 
       <div className="relative flex min-h-0 flex-1">
-        <SharedSettingsRail
-          blackboard={blackboard}
-          readOnly={viewingSnapshot}
-          onChange={handleBlackboardChange}
-          count={
-            normalizeBlackboard(blackboard).params.length +
-            normalizeBlackboard(blackboard).assets.length
-          }
-          expanded={railOpen}
-          onToggle={() => setRailOpen((open) => !open)}
-          onUploadAssets={(files, options) => void handleUploadSharedAssets(files, options)}
-          onRevealSecret={handleRevealSecret}
-          onSaveSecret={handleSaveSecret}
-          onRenameSecret={handleRenameSecret}
-          highlightKey={railHighlight?.key}
-          highlightNonce={railHighlight?.nonce}
-        />
+        {newDraft ? null : (
+          <SharedSettingsRail
+            blackboard={blackboard}
+            readOnly={viewingSnapshot}
+            onChange={handleBlackboardChange}
+            count={
+              normalizeBlackboard(blackboard).params.length +
+              normalizeBlackboard(blackboard).assets.length
+            }
+            expanded={railOpen}
+            onToggle={() => setRailOpen((open) => !open)}
+            onUploadAssets={(files, options) => void handleUploadSharedAssets(files, options)}
+            onRevealSecret={handleRevealSecret}
+            onSaveSecret={handleSaveSecret}
+            onRenameSecret={handleRenameSecret}
+            highlightKey={railHighlight?.key}
+            highlightNonce={railHighlight?.nonce}
+          />
+        )}
 
         <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
           {/* The live build surface (Issue #35). It fills the canvas as an overlay so the top
@@ -6106,7 +6773,7 @@ export function App() {
 
         {/* The "修改工作流" capsule hides while a build foreground owns the canvas, so the
             draft preview / recovery card is never sharing the floor with unrelated chrome. */}
-        {buildJob === null ? (
+        {buildJob === null && !newDraft ? (
         <WorkflowAgentPanel
           key={activeGraphId ?? 'default'}
           activeGraphId={activeGraphId}
@@ -6324,17 +6991,23 @@ export function App() {
           }}
           onAborted={() => {
             markCheckpointResolved(loginDrawer);
+            if (!hasValidGraphId()) return;
             void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
               .then((page) => setRuns(page.runs))
               .catch(() => undefined);
           }}
           onResumed={(newRunId) => {
             // Path B re-ran the step into a *new* run; jump the shell onto it so the operator
-            // sees the rerun progress instead of being left on the finished old run.
+            // sees the rerun progress instead of being left on the finished old run. Leave the
+            // new draft / switched workflow untouched if the drawer resumed after the operator
+            // moved on.
             markCheckpointResolved(loginDrawer);
+            if (!hasValidGraphId()) return;
+            const graphId = activeGraphIdRef.current;
+            if (graphId === null) return;
             setSelectedRunId(newRunId);
             void reloadBrowserProfiles();
-            void listRuns(activeGraphId === null ? {} : { graphId: activeGraphId })
+            void listRuns({ graphId })
               .then((page) => setRuns(page.runs))
               .catch(() => undefined);
           }}
@@ -6677,6 +7350,39 @@ export function App() {
 function readGraphIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get('graph');
   return value === null || value === '' ? null : value;
+}
+
+/** Whether the URL asks for the purely local new-workflow draft (`?new=1`). */
+function readNewDraftFromUrl(): boolean {
+  return new URLSearchParams(window.location.search).get('new') === '1';
+}
+
+function emptyLocalGraph(graphId: string): GraphIR {
+  return { graphId, version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 };
+}
+
+function emptyLocalBlackboard(): BlackboardSnapshot {
+  return normalizeBlackboard({
+    version: 2,
+    contentHash: '',
+    entries: {},
+    assetUris: {},
+    params: [],
+    secretRefs: {},
+    assets: [],
+  });
+}
+
+/** The local empty draft a new workflow renders until its first real write. */
+function localNewDraftWorkbench() {
+  return {
+    graph: emptyLocalGraph(''),
+    blackboard: emptyLocalBlackboard(),
+    positions: {},
+    revision: 0,
+    canUndo: false,
+    canRedo: false,
+  };
 }
 
 /**

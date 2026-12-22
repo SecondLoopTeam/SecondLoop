@@ -1,0 +1,111 @@
+{
+  "targetType": "web",
+  "name": "new-draft-blank-starter-node",
+  "description": "新建工作流 → 手工从空白画布添加首个入口节点路径回归：在 ?new=1 新建态点「或从空白画布开始，手工添加第一个入口节点」后，真正落库并退出 ?new=1 切到 ?graph=<newId>，画布出现 1 个「入口」节点，共享设定/编辑/运行面板恢复，列表出现 1 节点的「未命名工作流」。剧本会新建 1 条工作流（演示数据，跑完可手工删除）。",
+  "url": "{{baseUrl}}",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open-new",
+      "action": "goto",
+      "url": "{{baseUrl}}/?new=1"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 1500
+    },
+    {
+      "name": "landing",
+      "action": "assert",
+      "expect": {
+        "text": "描述你想自动完成的任务"
+      }
+    },
+    {
+      "name": "click-starter",
+      "action": "click",
+      "target": "或从空白画布开始，手工添加第一个入口节点"
+    },
+    {
+      "name": "starter-settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "exit-new-draft",
+      "action": "assert",
+      "expect": {
+        "url": "?graph="
+      }
+    },
+    {
+      "name": "canvas-entry",
+      "action": "assert",
+      "expect": {
+        "text": "入口"
+      }
+    },
+    {
+      "name": "shared-settings-back",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    },
+    {
+      "name": "agent-panel-back",
+      "action": "assert",
+      "expect": {
+        "text": "修改工作流"
+      }
+    },
+    {
+      "name": "shot-canvas",
+      "action": "assert",
+      "expect": {
+        "text": "入口"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "open-workflow-list",
+      "action": "click",
+      "target": "header > div:first-child > button:first-of-type"
+    },
+    {
+      "name": "list-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "unnamed-in-list",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      }
+    },
+    {
+      "name": "shot-menu",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

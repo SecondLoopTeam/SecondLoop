@@ -185,9 +185,11 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await act(async () => root.unmount());
   document.body.innerHTML = '';
   vi.useRealTimers();
+  window.history.replaceState(null, '', '/');
 });
 
 beforeEach(() => {
+  window.history.replaceState(null, '', '/');
   h.server.current = {
     graph: h.graph,
     blackboard: h.emptyBoard(),
@@ -418,7 +420,24 @@ describe('App skill availability refresh (Issue #51 P1-1)', () => {
     expect(container.querySelector('[data-skill-unavailable="true"]')).toBeNull();
   });
 
-  it('refreshes skills after adopting a newly created workflow', async () => {
+  it('enters the new draft state without creating a workflow', async () => {
+    const container = await mountApp();
+    expect(container.querySelector('[data-skill-unavailable="true"]')).not.toBeNull();
+
+    const workflowMenuButton = container.querySelector('header button');
+    if (workflowMenuButton === null) throw new Error('workflow menu button missing');
+    await act(async () => {
+      workflowMenuButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await clickButton(container, '新建工作流');
+    await flushTasks();
+
+    expect(h.createWorkflow).not.toHaveBeenCalled();
+    expect(h.listSkills).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('描述你想自动完成的任务');
+  });
+
+  it('refreshes skills after the first blank-canvas node creates a workflow', async () => {
     h.listSkills
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([skill('new-skill')]);
@@ -431,6 +450,15 @@ describe('App skill availability refresh (Issue #51 P1-1)', () => {
       workflowMenuButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     await clickButton(container, '新建工作流');
+    await flushTasks();
+    const startBlank = Array.from(container.querySelectorAll('button')).find((candidate) =>
+      (candidate.textContent ?? '').includes('或从空白画布开始'),
+    );
+    if (startBlank === undefined) throw new Error('start blank button missing');
+    await act(async () => {
+      startBlank.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
     await flushTasks();
 
     expect(h.createWorkflow).toHaveBeenCalledTimes(1);
