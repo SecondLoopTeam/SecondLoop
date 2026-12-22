@@ -1,10 +1,16 @@
-import type {
-  ApprovalPayload,
-  BlackboardSnapshot,
-  DurableRunnerPort,
-  GraphIR,
-  SendSandboxResultParams,
-  TriggerRunParams,
+import {
+  buildModelSnapshotV1,
+  resolveRunModels,
+  type ApprovalPayload,
+  type BlackboardSnapshot,
+  type DurableRunnerPort,
+  type GraphIR,
+  type ModelCatalogPort,
+  type ModelResolutionPort,
+  type RunModelCatalog,
+  type RunModelSnapshotV1,
+  type SendSandboxResultParams,
+  type TriggerRunParams,
 } from '@secondloop/core';
 import { approvals, runs, sandboxResults } from '@secondloop/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
@@ -42,6 +48,12 @@ export interface DurableRunnerProbe {
 export interface SelfhostDurableRunnerOptions {
   db: RepositoryDb;
   inngest: Inngest;
+  /**
+   * Issue #64 (Ticket 3): the workspace model catalogue used to freeze `runs.model_snapshot`
+   * in the same insert as `graph_snapshot`. Optional so historical unit doubles that only test
+   * the event payload keep working; production `deps.ts` always wires it.
+   */
+  catalog?: ModelCatalogPort & Pick<ModelResolutionPort, 'ready'>;
 }
 
 /**
@@ -62,7 +74,7 @@ export interface SelfhostDurableRunner {
 export function createSelfhostDurableRunner(
   options: SelfhostDurableRunnerOptions,
 ): SelfhostDurableRunner {
-  const { db, inngest } = options;
+  const { db, inngest, catalog } = options;
 
   /**
    * `onConflictDoNothing()` with no explicit target catches *any* unique violation,
@@ -94,7 +106,32 @@ export function createSelfhostDurableRunner(
         itemSeedKeys,
         frozenLists,
         forceExecuteNodeIds,
+        imageStepIds,
       } = params;
+
+      const workspaceId = workspaceIdFor(graphSnapshot);
+
+      // Idempotency first, snapshot second (review P2-4). A duplicate trigger — a replay, a
+      // concurrent retry, a double HTTP delivery — must stay a silent no-op even when the
+      // catalogue is momentarily unreadable. Building the snapshot before we know the row
+      // exists turned what `ON CONFLICT DO NOTHING` would have swallowed into a thrown error.
+      const existing = await db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
+        .limit(1);
+      if (existing.length > 0) return;
+
+      // Issue #64: freeze the model decisions at trigger time, in the same INSERT as the graph
+      // snapshot. A rerun/resume of an existing run reuses that run's snapshot verbatim, so a
+      // later settings change can never route mid-run or retried steps to a different model.
+      const modelSnapshot = await snapshotForTrigger({
+        db,
+        catalog,
+        graphSnapshot,
+        baseRunId,
+        imageStepIds,
+      });
 
       const inserted = await insertOnce(() =>
         db
@@ -103,7 +140,7 @@ export function createSelfhostDurableRunner(
             id: runId,
             // A run's workspace is fixed at trigger time; the graph snapshot is the
             // only record of what the run was asked to do, so it is frozen here.
-            workspaceId: workspaceIdFor(graphSnapshot),
+            workspaceId,
             graphId: graphSnapshot.graphId,
             graphVersion: graphSnapshot.version,
             graphSnapshot,
@@ -118,6 +155,8 @@ export function createSelfhostDurableRunner(
             ...(trialScope === undefined ? {} : { trialScope }),
             ...(itemSeedKeys === undefined ? {} : { retryItemKeys: itemSeedKeys }),
             ...(frozenLists === undefined ? {} : { frozenLists }),
+            // Same row insert as graph_snapshot: both columns commit or roll back together.
+            modelSnapshot,
             status: 'queued',
           })
           .onConflictDoNothing()
@@ -134,7 +173,7 @@ export function createSelfhostDurableRunner(
         name: RUN_REQUESTED_EVENT,
         data: {
           runId,
-          workspaceId: workspaceIdFor(graphSnapshot),
+          workspaceId,
           ...(startNodeIds === undefined ? {} : { startNodeIds }),
           ...(scope === undefined ? {} : { scope }),
           ...(baseRunId === undefined ? {} : { baseRunId }),
@@ -316,6 +355,95 @@ export function createSelfhostDurableRunner(
   };
 
   return { runner, probe };
+}
+
+/**
+ * Build (or reuse) the `runs.model_snapshot` written alongside `graph_snapshot`.
+ *
+ * - A rerun/resume continues `baseRunId`, so it copies that run's frozen snapshot unchanged
+ *   rather than re-resolving against the settings centre's current defaults.
+ * - A fresh run resolves every step once from one catalogue batch (using the skill-derived
+ *   `imageStepIds` the caller already folded into `graphSnapshot`), and delegates to the shared
+ *   pure `buildModelSnapshotV1` writer.
+ * - No catalogue (pre-#64 unit doubles) writes `null`; historical runs stay nullable.
+ */
+async function snapshotForTrigger(params: {
+  db: RepositoryDb;
+  catalog: (ModelCatalogPort & Pick<ModelResolutionPort, 'ready'>) | undefined;
+  graphSnapshot: GraphIR;
+  baseRunId: string | undefined;
+  imageStepIds: readonly string[] | undefined;
+}): Promise<RunModelSnapshotV1 | null> {
+  const { db, catalog, graphSnapshot, baseRunId, imageStepIds } = params;
+  if (catalog === undefined) return null;
+
+  if (baseRunId !== undefined) {
+    const rows = await db
+      .select({ modelSnapshot: runs.modelSnapshot })
+      .from(runs)
+      .where(and(eq(runs.id, baseRunId), eq(runs.workspaceId, workspaceIdFor(graphSnapshot))))
+      .limit(1);
+    const inherited = normalizeModelSnapshot(rows[0]?.modelSnapshot);
+    if (inherited !== null) return inherited;
+  }
+
+  const [models, providers, defaults] = await Promise.all([
+    catalog.listModels(),
+    catalog.listProviders().catch(() => []),
+    catalog.readDefaults(),
+  ]);
+  const providerEnabled = new Map(providers.map((provider) => [provider.id, provider.enabled]));
+  const modelCatalog: RunModelCatalog = {
+    models: models.map((model) => ({
+      modelId: model.id,
+      modelKey: model.modelKey,
+      displayName: model.displayName,
+      kind: model.kind,
+      providerId: model.providerId,
+      providerName: model.providerName,
+      protocol: model.protocol,
+      enabled: model.enabled,
+      ...(providerEnabled.has(model.providerId)
+        ? { providerEnabled: providerEnabled.get(model.providerId) }
+        : {}),
+      capabilities: model.capabilities,
+      defaults: model.defaults,
+      visionState: model.visionState,
+    })),
+    defaults: {
+      ...(defaults.llmModelId === undefined || defaults.llmModelId === null
+        ? {}
+        : { llm: defaults.llmModelId }),
+      ...(defaults.imageModelId === undefined || defaults.imageModelId === null
+        ? {}
+        : { image: defaults.imageModelId }),
+    },
+    ...(imageStepIds === undefined || imageStepIds.length === 0 ? {} : { imageStepIds }),
+  };
+  const refs = new Set<string>();
+  if (modelCatalog.defaults?.llm !== undefined) refs.add(modelCatalog.defaults.llm);
+  if (modelCatalog.defaults?.image !== undefined) refs.add(modelCatalog.defaults.image);
+  for (const model of modelCatalog.models) refs.add(model.modelId);
+  const readiness =
+    refs.size === 0 ? [] : await catalog.ready([...refs]).catch(() => []);
+  const resolved = resolveRunModels(graphSnapshot, modelCatalog, readiness);
+  return buildModelSnapshotV1(
+    graphSnapshot,
+    resolved,
+    { defaults: modelCatalog.defaults ?? {} },
+    new Date(),
+  );
+}
+
+/** Only a structurally valid v1 snapshot is reused; a null/legacy row builds fresh. */
+function normalizeModelSnapshot(value: unknown): RunModelSnapshotV1 | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const candidate = value as Partial<RunModelSnapshotV1>;
+  if (candidate.version !== 1) return null;
+  if (typeof candidate.resolvedAt !== 'string') return null;
+  if (typeof candidate.steps !== 'object' || candidate.steps === null) return null;
+  if (typeof candidate.defaults !== 'object' || candidate.defaults === null) return null;
+  return candidate as RunModelSnapshotV1;
 }
 
 /**

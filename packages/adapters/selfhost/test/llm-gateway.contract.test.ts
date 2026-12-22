@@ -6,6 +6,7 @@ import {
   describeLlmGatewayPortContract,
 } from '@secondloop/adapter-tests';
 import type { ModelCapabilities, ModelTarget } from '@secondloop/core';
+import { createEnvModelCatalog } from '../src/catalog.js';
 import {
   createSelfhostLlmGateway,
   type SelfhostLlmGateway,
@@ -83,6 +84,15 @@ beforeAll(async () => {
   const address = server.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${address.port}/v1`;
 
+  const envCatalog = createEnvModelCatalog({
+    baseUrl,
+    apiKey: FAKE_UPSTREAM_API_KEY,
+    model: 'fixture/fast-model',
+    imageModel: 'fixture/image-model',
+  });
+  // The contract suite names the model by its wire key; map that to the env catalogue entry so
+  // this fixture still exercises a concrete modelRef now that the gateway no longer silently
+  // falls back to the default for an unresolvable reference (Issue #64).
   gateway = createSelfhostLlmGateway({
     llm: {
       baseUrl,
@@ -92,6 +102,18 @@ beforeAll(async () => {
     },
     signingSecret: 'test-signing-secret',
     proxyTokenTtlSec: 60,
+    resolution: {
+      resolve: async (ref) => {
+        const direct = await envCatalog.resolve(ref).catch(() => null);
+        if (direct !== null) return direct;
+        const models = await envCatalog.listModels();
+        const named = models.find((model) => model.modelKey === ref);
+        return named === undefined ? null : envCatalog.resolve(named.id as 'default:llm').catch(() => null);
+      },
+      capabilities: (modelId) => envCatalog.capabilities(modelId),
+      ready: (refs) => envCatalog.ready(refs),
+    },
+    resolveSecret: (ref) => envCatalog.resolveSecret(ref),
   });
 });
 
@@ -376,21 +398,23 @@ describe('profile routing and the 4B light channel', () => {
     }
   });
 
-  it('falls back to the default llm when a legacy wire model name does not resolve', async () => {
+  it('fails explicitly instead of falling back when an explicit model reference does not resolve', async () => {
     const upstream = await startChatUpstream();
     try {
       const gateway = gatewayWithTarget({ baseUrl: upstream.baseUrl });
-      const result = await gateway.invokeFastNode({
-        actorId: 'operator',
-        // A wire name written before the model centre existed is not a `models.id`.
-        modelRef: 'legacy/gpt-4o-mini',
-        profile: 'light',
-        messages: [{ role: 'user', content: 'summarise' }],
-        budget: {},
-        onDelta: async () => {},
-      });
-      expect(result.outputText).toBe('ok');
-      expect(upstream.requests[0]?.body['model']).toBe('fixture/fast-model');
+      await expect(
+        gateway.invokeFastNode({
+          actorId: 'operator',
+          // An unresolvable reference must surface model_unavailable_at_runtime, never silently
+          // run on the default or the boot environment model (Issue #64).
+          modelRef: 'legacy/gpt-4o-mini',
+          profile: 'light',
+          messages: [{ role: 'user', content: 'summarise' }],
+          budget: {},
+          onDelta: async () => {},
+        }),
+      ).rejects.toMatchObject({ code: 'model_unavailable_at_runtime' });
+      expect(upstream.requests).toEqual([]);
     } finally {
       await upstream.close();
     }

@@ -1527,11 +1527,11 @@ export function createWorkflowAgentTools(
 /**
  * The request-body fields the legacy settings blob may tune, whitelisted.
  *
- * Retained for the one-release `GET /api/settings` shim and its tests (#62 T1-C): the agent chat
- * itself now reads the model's own defaults and the frozen {@link modelCallSettings}, so a
- * hand-edited JSON blob can no longer smuggle a wire field into the request. Only a small,
- * explicit set of sampling knobs was ever forwarded, and `reasoningEffort` was renamed to the
- * OpenAI wire field it belonged to.
+ * Retained for backward-compatible callers and its own tests (#62 T1-C) even after the legacy
+ * `/api/settings` shim was retired: the agent chat itself now reads the model's own defaults and
+ * the frozen {@link modelCallSettings}, so a hand-edited JSON blob can no longer smuggle a wire
+ * field into the request. Only a small, explicit set of sampling knobs was ever forwarded, and
+ * `reasoningEffort` was renamed to the OpenAI wire field it belonged to.
  */
 export function safeAdvancedParams(advanced: Record<string, unknown>): Record<string, unknown> {
   const safe: Record<string, unknown> = {};

@@ -1,0 +1,26 @@
+{
+  "targetType": "web",
+  "name": "preflight-model-block",
+  "description": "Issue #64 T3-B 运行前失效模型一键替换（S3A）：工作流 2（s-1 绑定已停用『旧版·待停用』）点击『运行整图』弹出运行前检查，展示受影响步骤、原模型与『已停用』原因、同类别替代下拉；s-2 浏览器抓图『模型可能不支持看图』为非阻断温和提醒；『同时保存为本工作流的默认模型』开关存在（默认未勾选）。取消不启动运行。非破坏、可重复。夹具：{{w2}}。",
+  "url": "{{baseUrl}}/?graph={{w2}}",
+  "liveVerifiedAt": "2026-12-22T20:30:00+08:00",
+  "steps": [
+    { "name": "viewport-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "settle", "action": "wait", "ms": 2000 },
+    { "name": "run-click", "action": "click", "target": "button[title=\"运行整图\"]" },
+    { "name": "preflight-settle", "action": "wait", "ms": 1200 },
+    { "name": "preflight-title", "action": "assert", "expect": { "text": "运行前检查" } },
+    { "name": "replace-heading", "action": "assert", "expect": { "text": "请为以下受影响步骤替换可用模型" } },
+    { "name": "old-model", "action": "assert", "expect": { "text": "旧版·待停用" } },
+    { "name": "disabled-flag", "action": "assert", "expect": { "text": "已停用" } },
+    { "name": "step-label", "action": "assert", "expect": { "text": "写作（旧模型已停用）" } },
+    { "name": "alt-select", "action": "assert", "expect": { "visible": "select[aria-label=\"选择可用语言模型\"]" } },
+    { "name": "save-default-checkbox", "action": "assert", "expect": { "visible": "input[data-model-save-default=\"true\"]" } },
+    { "name": "save-default-label", "action": "assert", "expect": { "text": "同时保存为本工作流的默认模型" } },
+    { "name": "vision-suggestion", "action": "assert", "expect": { "text": "模型可能不支持看图" } },
+    { "name": "suggest-nonblocking", "action": "assert", "expect": { "text": "建议检查（不阻断）" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] },
+    { "name": "cancel", "action": "click", "target": "取消" },
+    { "name": "cancel-settle", "action": "wait", "ms": 500 }
+  ]
+}

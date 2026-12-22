@@ -17,6 +17,7 @@ import type {
   InterpolateResolver,
   InterpolateWarning,
   MediaKind,
+  ModelTarget,
   NodeBudget,
   ProxyEgressRef,
   ProxyRuleView,
@@ -27,12 +28,19 @@ import type {
 import type {
   NodeExecutionContext,
   NodeOutcome,
+  ResolvedLlmSlot,
+  ResolvedMediaSlot,
   ResolvedStepModels,
+  RunModelSnapshotV1,
+  RunStepModelSnapshot,
   StepModelIndex,
   StepModelIndexEntry,
+  StepModelSnapshot,
 } from '@secondloop/core';
-import { registerRunSecret } from '@secondloop/adapters-selfhost';
+import { ModelUnavailableAtRuntimeError, registerRunSecret } from '@secondloop/adapters-selfhost';
 import type { EgressPolicySnapshot } from '@secondloop/adapters-selfhost';
+import { eq } from 'drizzle-orm';
+import { runs } from '@secondloop/db/schema';
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
@@ -105,9 +113,17 @@ function budgetFor(_context: NodeExecutionContext): NodeBudget {
  */
 let stepModelIndexCache: { runId: string; index: StepModelIndex } | null = null;
 
-/** Drop the cached index: for tests, and for a caller that just wrote the model centre. */
+/**
+ * Issue #64: the frozen model snapshot of the run currently executing, read once from
+ * `runs.model_snapshot` and reused for every step of that run (including a durable resume,
+ * where the row is unchanged while settings may have moved on).
+ */
+let runModelSnapshotCache: { runId: string; snapshot: RunModelSnapshotV1 | null } | null = null;
+
+/** Drop the cached index/snapshot: for tests, and for a caller that just wrote the model centre. */
 export function resetStepModelIndexCache(): void {
   stepModelIndexCache = null;
+  runModelSnapshotCache = null;
 }
 
 /**
@@ -182,6 +198,147 @@ async function stepModelsFor(
   if (index === null) return null;
   const { byStepId } = resolveStepModels({ nodes: [step] }, index);
   return { index, resolved: byStepId[step.id] };
+}
+
+function asRunModelSnapshot(value: unknown): RunModelSnapshotV1 | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const candidate = value as Partial<RunModelSnapshotV1>;
+  if (candidate.version !== 1 || typeof candidate.resolvedAt !== 'string') return null;
+  if (typeof candidate.steps !== 'object' || candidate.steps === null) return null;
+  if (typeof candidate.defaults !== 'object' || candidate.defaults === null) return null;
+  return candidate as RunModelSnapshotV1;
+}
+
+/**
+ * The frozen model snapshot for this run, or `null` for a pre-0022 run.
+ *
+ * Read once per run id and cached for the rest of that run's steps. The row is immutable once
+ * written by `triggerRun`, so a settings change during the run — or a durable resume after a
+ * human checkpoint — cannot move a step to a different model.
+ */
+async function runModelSnapshotFor(
+  deps: Dependencies,
+  runId: string,
+): Promise<RunModelSnapshotV1 | null> {
+  if (runModelSnapshotCache !== null && runModelSnapshotCache.runId === runId) {
+    return runModelSnapshotCache.snapshot;
+  }
+  let snapshot: RunModelSnapshotV1 | null = null;
+  const db = deps.db as unknown as
+    | { select?: (...args: unknown[]) => unknown }
+    | undefined;
+  if (typeof db?.select === 'function') {
+    const rows = (await deps.db
+      .select({ modelSnapshot: runs.modelSnapshot })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1)) as Array<{ modelSnapshot?: unknown }>;
+    snapshot = asRunModelSnapshot(rows[0]?.modelSnapshot);
+  }
+  runModelSnapshotCache = { runId, snapshot };
+  return snapshot;
+}
+
+/** One frozen slot plus the live catalogue target used to prove it is still runnable. */
+interface FrozenSlotInfo {
+  snapshot: StepModelSnapshot;
+  target: ModelTarget | null;
+}
+
+/** Runtime model inputs for one step, from either the frozen snapshot or the legacy live path. */
+interface RuntimeStepModels {
+  index: StepModelIndex | null;
+  resolved: ResolvedStepModels | undefined;
+  frozen: {
+    llm?: FrozenSlotInfo;
+    image?: FrozenSlotInfo;
+    usesAgentChannel?: boolean;
+  } | null;
+}
+
+function stepUsesAgentLlmChannel(step: StepNode, frozen: StepModelSnapshot): boolean {
+  const binding = step.models?.llm;
+  if (binding?.modelId !== undefined && binding.modelId.trim() !== '') return true;
+  if (binding?.reasoningEffort !== undefined || binding?.temperature !== undefined) return true;
+  const legacy = typeof step.config?.['model'] === 'string' ? step.config['model'].trim() : '';
+  if (step.executionTier === 'fast' && legacy !== '') {
+    return legacy === frozen.modelKey || legacy === frozen.modelId;
+  }
+  return false;
+}
+
+function assertFrozenSlotAvailable(
+  deps: Dependencies,
+  step: StepNode,
+  slot: 'llm' | 'image',
+  frozen: StepModelSnapshot,
+  target: ModelTarget | null,
+): void {
+  if (deps.catalog === undefined) return;
+  if (target !== null) return;
+  throw new ModelUnavailableAtRuntimeError({
+    modelId: frozen.modelId,
+    stepId: step.id,
+    stepLabel: step.label,
+    providerName: frozen.providerName,
+    displayName: frozen.displayName,
+    slot,
+    reason: '模型或所在渠道已不存在或已停用',
+  });
+}
+
+/**
+ * Resolve one step's model inputs.
+ *
+ * With a frozen snapshot (Issue #64) the snapshot's model ids and thinking/temperature values
+ * are authoritative; the catalogue is consulted only to prove the frozen model/channel still
+ * exists and is enabled, and a miss throws `model_unavailable_at_runtime`. Without a snapshot
+ * (pre-0022 run or a pure test double) the previous live-resolution path is preserved.
+ */
+async function stepModelsForContext(
+  deps: Dependencies,
+  step: StepNode,
+  runId: string,
+): Promise<RuntimeStepModels | null> {
+  const snapshot = await runModelSnapshotFor(deps, runId);
+  if (snapshot === null) {
+    const legacy = await stepModelsFor(deps, step, runId);
+    return legacy === null
+      ? null
+      : { index: legacy.index, resolved: legacy.resolved, frozen: null };
+  }
+  const frozenStep: RunStepModelSnapshot | undefined = snapshot.steps[step.id];
+  const isTransform = step.kind === 'light' && step.lightSpec?.mode === 'builtin_transform';
+  if (
+    frozenStep === undefined ||
+    (frozenStep.llm === undefined && frozenStep.image === undefined && !isTransform)
+  ) {
+    const legacy = await stepModelsFor(deps, step, runId);
+    return legacy === null
+      ? null
+      : { index: legacy.index, resolved: legacy.resolved, frozen: null };
+  }
+  const frozen: NonNullable<RuntimeStepModels['frozen']> = {};
+  if (frozenStep.llm !== undefined) {
+    const llmSnapshot = frozenStep.llm;
+    const target =
+      deps.catalog === undefined
+        ? null
+        : await deps.catalog.resolve(llmSnapshot.modelId).catch(() => null);
+    assertFrozenSlotAvailable(deps, step, 'llm', llmSnapshot, target);
+    frozen.llm = { snapshot: llmSnapshot, target };
+    frozen.usesAgentChannel = stepUsesAgentLlmChannel(step, llmSnapshot);
+  }
+  if (frozenStep.image !== undefined) {
+    const imageSnapshot = frozenStep.image;
+    const target =
+      deps.catalog === undefined
+        ? null
+        : await deps.catalog.resolve(imageSnapshot.modelId).catch(() => null);
+    assertFrozenSlotAvailable(deps, step, 'image', imageSnapshot, target);
+    frozen.image = { snapshot: imageSnapshot, target };
+  }
+  return { index: null, resolved: undefined, frozen };
 }
 
 /**
@@ -1086,15 +1243,56 @@ export async function executeFastStep(
   // run it *at that strength*, not on the light channel, or the drawer's switch is dead data.
   // A legacy `config.model` is matched against the model centre by the resolver instead of being
   // handed to the gateway as a raw string, which is what made an old pin silently dead.
-  const models = await stepModelsFor(deps, step, context.runId);
+  let models: RuntimeStepModels | null;
+  try {
+    models = await stepModelsForContext(deps, step, context.runId);
+  } catch (error) {
+    return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+  }
   await emitStepModelWarnings(context, models?.resolved);
-  const llm = models?.resolved?.llm;
-  const override = models?.resolved?.llmOverride;
+  const frozen = models?.frozen ?? null;
+  const frozenLlm = frozen?.llm;
+  const llm: ResolvedLlmSlot | undefined =
+    frozenLlm === undefined
+      ? models?.resolved?.llm
+      : {
+          modelId: frozenLlm.snapshot.modelId,
+          modelKey: frozenLlm.snapshot.modelKey,
+          source: 'user_selected',
+          ...(frozenLlm.snapshot.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: frozenLlm.snapshot.reasoningEffort as NonNullable<ResolvedLlmSlot['reasoningEffort']> }),
+          ...(typeof frozenLlm.snapshot.temperature === 'number'
+            ? { temperature: frozenLlm.snapshot.temperature }
+            : {}),
+        };
+  const override: ResolvedStepModels['llmOverride'] =
+    frozenLlm === undefined ? models?.resolved?.llmOverride : undefined;
   // An empty `modelRef` with `profile: 'agent'` asks the gateway to resolve `default:llm` itself —
-  // one resolution path, no extra catalogue read here.
-  const usesAgentChannel = llm !== undefined || override !== undefined;
-  const reasoningEffort = llm === undefined ? override?.reasoningEffort : llm.reasoningEffort;
-  const temperature = llm === undefined ? override?.temperature : llm.temperature;
+  // one resolution path, no extra catalogue read here. A frozen snapshot always names the model
+  // id, so the gateway resolves exactly what was frozen instead of the current default.
+  const usesAgentChannel =
+    frozenLlm !== undefined
+      ? frozen?.usesAgentChannel === true
+      : llm !== undefined || override !== undefined;
+  const reasoningEffort: ResolvedLlmSlot['reasoningEffort'] =
+    frozenLlm !== undefined
+      ? usesAgentChannel
+        ? (frozenLlm.snapshot.reasoningEffort as ResolvedLlmSlot['reasoningEffort'])
+        : undefined
+      : llm === undefined
+        ? override?.reasoningEffort
+        : llm.reasoningEffort;
+  const temperature =
+    frozenLlm !== undefined
+      ? usesAgentChannel && typeof frozenLlm.snapshot.temperature === 'number'
+        ? frozenLlm.snapshot.temperature
+        : undefined
+      : llm === undefined
+        ? override?.temperature
+        : llm.temperature;
+  const omitTemperature =
+    frozenLlm !== undefined && usesAgentChannel && frozenLlm.snapshot.temperature === null;
 
   const startedAtMs = Date.now();
   let knownSecrets: string[] = [];
@@ -1113,6 +1311,19 @@ export async function executeFastStep(
       profile: usesAgentChannel ? 'agent' : 'light',
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       ...(temperature === undefined ? {} : { temperature }),
+      ...(omitTemperature ? { omitTemperature: true } : {}),
+      ...(frozenLlm === undefined
+        ? {}
+        : {
+            modelInfo: {
+              stepId: step.id,
+              stepLabel: step.label,
+              slot: 'llm' as const,
+              providerName: frozenLlm.snapshot.providerName,
+              displayName: frozenLlm.snapshot.displayName,
+              protocol: frozenLlm.snapshot.protocol,
+            },
+          }),
       messages:
         skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
@@ -1335,32 +1546,75 @@ export async function startSandboxStep(
 
   // Issue #63: the step's own model slots travel inside the signed proxy-token claims, so the
   // sandbox container stays byte-for-byte unchanged and cannot choose — let alone forge — its
-  // model. A slot that cannot be used as bound is reported on the step event and the step runs the
-  // default, exactly as it did before the binding existed.
-  const stepModels = await stepModelsFor(deps, step, context.runId);
+  // model. Issue #64: a frozen snapshot's model ids and thinking/temperature/protocol are the
+  // authoritative claims; a frozen model that disappeared or was disabled throws explicitly.
+  const stepModels = await stepModelsForContext(deps, step, context.runId);
   await emitStepModelWarnings(context, stepModels?.resolved);
-  const stepLlm = stepModels?.resolved?.llm;
-  const stepOverride = stepModels?.resolved?.llmOverride;
-  const stepImage = stepModels?.resolved?.image;
+  const frozen = stepModels?.frozen ?? null;
+  const frozenLlm = frozen?.llm;
+  const frozenImage = frozen?.image;
+  const stepLlm: ResolvedLlmSlot | undefined =
+    frozenLlm === undefined
+      ? stepModels?.resolved?.llm
+      : {
+          modelId: frozenLlm.snapshot.modelId,
+          modelKey: frozenLlm.snapshot.modelKey,
+          source: 'user_selected',
+          ...(frozenLlm.snapshot.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: frozenLlm.snapshot.reasoningEffort as NonNullable<ResolvedLlmSlot['reasoningEffort']> }),
+          ...(typeof frozenLlm.snapshot.temperature === 'number'
+            ? { temperature: frozenLlm.snapshot.temperature }
+            : {}),
+        };
+  const stepOverride: ResolvedStepModels['llmOverride'] =
+    frozenLlm === undefined ? stepModels?.resolved?.llmOverride : undefined;
+  const stepImage: ResolvedMediaSlot | undefined =
+    frozenImage === undefined
+      ? stepModels?.resolved?.image
+      : {
+          modelId: frozenImage.snapshot.modelId,
+          modelKey: frozenImage.snapshot.modelKey,
+          source: 'user_selected',
+        };
   // The claims carry whichever of the two applies: a pinned model, or "default model at the step's
   // own strength". The gateway resolves `default:llm` for the latter — see `handleProxyRequest`.
-  const claimReasoningEffort =
-    stepLlm === undefined ? stepOverride?.reasoningEffort : stepLlm.reasoningEffort;
+  const claimReasoningEffort: ResolvedLlmSlot['reasoningEffort'] =
+    frozenLlm !== undefined
+      ? (frozenLlm.snapshot.reasoningEffort as ResolvedLlmSlot['reasoningEffort'])
+      : stepLlm === undefined
+        ? stepOverride?.reasoningEffort
+        : stepLlm.reasoningEffort;
   const claimTemperature =
-    stepLlm === undefined ? stepOverride?.temperature : stepLlm.temperature;
+    frozenLlm !== undefined
+      ? typeof frozenLlm.snapshot.temperature === 'number'
+        ? frozenLlm.snapshot.temperature
+        : undefined
+      : stepLlm === undefined
+        ? stepOverride?.temperature
+        : stepLlm.temperature;
+  const claimOmitTemperature =
+    frozenLlm !== undefined && frozenLlm.snapshot.temperature === null;
 
   // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
   // known text-only model's container skips image blocks from the very first turn. It is read
   // from the model catalogue's resolved default llm (Issue #62 P1-4) — the same source the
   // settings centre writes — so a save is live without a restart. Issue #63: when the step binds
   // its own model, *that* model's verdict is what the container must obey; sending the workspace
-  // default's verdict made a vision-capable step skip screenshots.
+  // default's verdict made a vision-capable step skip screenshots. Issue #64: a frozen step uses
+  // its frozen model's target verdict, never the now-changed workspace default.
   const agentTarget =
-    deps.catalog === undefined
+    frozenLlm !== undefined
       ? null
-      : await deps.catalog.resolve('default:llm').catch(() => null);
+      : deps.catalog === undefined
+        ? null
+        : await deps.catalog.resolve('default:llm').catch(() => null);
   const stepLlmCapabilities =
-    stepLlm === undefined ? undefined : stepModels?.index.byId.get(stepLlm.modelId)?.capabilities;
+    frozenLlm !== undefined
+      ? frozenLlm.target?.capabilities
+      : stepLlm === undefined
+        ? undefined
+        : stepModels?.index?.byId.get(stepLlm.modelId)?.capabilities;
   const supportsVision =
     stepLlmCapabilities?.vision ?? agentTarget?.capabilities.vision ?? 'unknown';
 
@@ -1378,7 +1632,23 @@ export async function startSandboxStep(
     ...(stepLlm === undefined ? {} : { modelId: stepLlm.modelId }),
     ...(claimReasoningEffort === undefined ? {} : { reasoningEffort: claimReasoningEffort }),
     ...(claimTemperature === undefined ? {} : { temperature: claimTemperature }),
+    ...(claimOmitTemperature ? { omitTemperature: true } : {}),
     ...(stepImage === undefined ? {} : { imageModelId: stepImage.modelId }),
+    ...(frozenLlm === undefined
+      ? {}
+      : {
+          stepLabel: step.label,
+          providerName: frozenLlm.snapshot.providerName,
+          displayName: frozenLlm.snapshot.displayName,
+          protocol: frozenLlm.snapshot.protocol,
+        }),
+    ...(frozenImage === undefined
+      ? {}
+      : {
+          imageProviderName: frozenImage.snapshot.providerName,
+          imageDisplayName: frozenImage.snapshot.displayName,
+          imageProtocol: frozenImage.snapshot.protocol,
+        }),
   });
 
   // A private variant has no directory on disk, so its body is materialised into the job's

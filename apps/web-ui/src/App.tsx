@@ -15,6 +15,7 @@ import type {
   GraphDiff,
   GraphIR,
   GraphMutation,
+  ImportWorkflowResult,
   MutateWorkbenchResponse,
   PendingApproval,
   PreflightAction,
@@ -109,6 +110,7 @@ import {
   createWorkflow,
   deleteWorkflow,
   deleteRun,
+  exportWorkflow,
   freezeList,
   getArtifactPreview,
   getNodeEvolutionStatus,
@@ -132,6 +134,7 @@ import {
   listWorkflows,
   listWorkflowTemplates,
   markSkillEvolutionRecordsRead,
+  modelPreflightFailureSteps,
   mutateWorkbench,
   operatorToken,
   renameWorkflow,
@@ -203,7 +206,14 @@ import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { buildStepModelBadges } from './shell/model-badge/catalog.js';
-import { loadModelCatalog } from './shell/model-badge/loader.js';
+import { loadModelCatalogAndPreflight } from './shell/model-replace-dialog/loader.js';
+import type { RunModelPreflightSource } from './shell/model-replace-dialog/model-preflight.js';
+import {
+  buildRunModelPreflightInput,
+  mergeModelPreflightFailure,
+  planModelReplacements,
+} from './shell/model-replace-dialog/model-preflight.js';
+import type { ModelReplacementDecision } from './shell/model-replace-dialog/model-preflight.js';
 import type { ModelCatalog } from './shell/model-badge/types.js';
 import { SettingsCenter } from './shell/SettingsCenter.js';
 import type { SettingsSection } from './shell/SettingsCenter.js';
@@ -217,6 +227,7 @@ import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
+import { ImportWorkflowWizard } from './shell/ImportWorkflowWizard.js';
 import { PreflightAccountDialog } from './shell/PreflightAccountDialog.js';
 import { toPreflightProxyInput } from './shell/antibot-utils.js';
 import type { AccountSelection, PreflightSettingsTarget } from './shell/PreflightAccountDialog.js';
@@ -511,6 +522,17 @@ type SkillRefreshResult = { skills: SkillSummary[]; skillsUnavailable: boolean }
 
 /** The graph and draft generation an async handler started against. */
 type DraftScope = { epoch: number; graphId: string };
+
+/**
+ * A Chinese line for a `POST /api/runs` 422 that is not the model-preflight gate (for example
+ * a replacement model disabled between the dialog opening and the click). The server usually
+ * sends a Chinese message; fall back rather than showing an English `invalid_request` code.
+ */
+function modelRejectedMessage(error: unknown): string {
+  const detail = error instanceof Error ? error.message.trim() : '';
+  if (/[\u4e00-\u9fff]/u.test(detail)) return detail;
+  return '所选模型当前不可用，请重新选择可用模型后再试';
+}
 
 export function App() {
   // The active workflow has to be part of the load call, not just of the mutations: a bare
@@ -998,6 +1020,8 @@ export function App() {
    * acknowledgement travels with the start request.
    */
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  /** A server rejection shown inside the preflight dialog (e.g. a 422 after a model was disabled). */
+  const [preflightError, setPreflightError] = useState<string | null>(null);
   /**
    * The 3A environment confirmation (Issue #47): ambiguous accounts, missing env vars and
    * accounts still pending login. When set, it takes the place of the generic pre-run dialog
@@ -1176,14 +1200,20 @@ export function App() {
    */
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
   const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
+  /**
+   * The same `/api/models` read in raw form (including per-model readiness) for the run
+   * preflight; a ref keeps the click handler's dependency list stable while settings refresh.
+   */
+  const runModelPreflightSourceRef = useRef<RunModelPreflightSource | null>(null);
   const modelCatalogRequestRef = useRef(0);
-  const reloadModelCatalog = useCallback((): void => {
+  const reloadModelCatalog = useCallback((): Promise<void> => {
     const request = modelCatalogRequestRef.current + 1;
     modelCatalogRequestRef.current = request;
-    loadModelCatalog()
-      .then((catalog) => {
+    return loadModelCatalogAndPreflight()
+      .then(({ modelCatalog: catalog, preflightSource }) => {
         // A slower, older read must not overwrite the list a newer one already handed back.
         if (modelCatalogRequestRef.current !== request) return;
+        runModelPreflightSourceRef.current = preflightSource;
         setModelCatalog(catalog);
         setModelCatalogError(null);
       })
@@ -1296,6 +1326,7 @@ export function App() {
   const branchReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const branchReplaceNodeIdRef = useRef<string | null>(null);
   const [deliverablesOpen, setDeliverablesOpen] = useState(false);
+  const [importWizardOpen, setImportWizardOpen] = useState(false);
   const [deliverables, setDeliverables] = useState<DeliverableEntry[]>([]);
 
   /**
@@ -3141,6 +3172,21 @@ export function App() {
   }, [graph]);
 
   /**
+   * Merge a server-side 409 `model_preflight_failed` into the same preflight dialog.
+   *
+   * Returns false for every other failure so callers keep their normal error handling; a
+   * model rejection opens/updates the dialog with the authoritative affected steps instead
+   * of silently doing nothing or dumping a bare error banner.
+   */
+  const handleModelPreflightFailure = useCallback((cause: unknown): boolean => {
+    const steps = modelPreflightFailureSteps(cause);
+    if (steps === null) return false;
+    setPreflightError(null);
+    setPreflight((current) => mergeModelPreflightFailure(current, steps));
+    return true;
+  }, []);
+
+  /**
    * Start a run, after the pre-run check.
    *
    * Clicking 运行 is what triggers the check: when everything passes the run starts straight
@@ -3167,6 +3213,7 @@ export function App() {
       // skill refresh is in flight would otherwise both pass the guard above and start two
       // runs, since `starting` only flips after the check returns.
       startingRef.current = true;
+      setPreflightError(null);
       try {
         let latestSkills = skills;
         let skillsUnavailable = false;
@@ -3196,6 +3243,11 @@ export function App() {
         // Issue #57: the egress snapshot feeds the pre-run check's proxy findings; absent means
         // the check adds no proxy items at all.
         const proxy = proxyFactsRef.current;
+        const modelSource = runModelPreflightSourceRef.current;
+        const modelPreflight =
+          modelSource === null
+            ? null
+            : buildRunModelPreflightInput({ source: modelSource, graph, skills: latestSkills });
         const report = evaluatePreflight({
           graph,
           settings,
@@ -3205,6 +3257,12 @@ export function App() {
           ...(blackboard === null ? {} : { blackboard }),
           ...(accounts.length === 0 ? {} : { accounts: accounts.map(toPreflightAccount) }),
           ...(proxy === undefined ? {} : { proxy }),
+          ...(modelPreflight === null
+            ? {}
+            : {
+                modelCatalog: modelPreflight.modelCatalog,
+                modelReadySet: modelPreflight.modelReadySet,
+              }),
         });
         const envModel = buildAccountPreflight({ report, graph, accounts, variables });
         const hasAccountFindings =
@@ -3259,6 +3317,7 @@ export function App() {
           setRuns(page.runs);
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
+          if (handleModelPreflightFailure(cause)) return;
           reportError(cause);
         } finally {
           setStarting(false);
@@ -3273,6 +3332,7 @@ export function App() {
       captureDraftScope,
       frozenLists,
       graph,
+      handleModelPreflightFailure,
       isDraftScopeCurrent,
       refreshSkills,
       reportError,
@@ -3353,6 +3413,10 @@ export function App() {
           setRuns(page.runs);
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
+          if (handleModelPreflightFailure(cause)) {
+            setAccountPreflight(null);
+            return;
+          }
           reportError(cause);
         } finally {
           setStarting(false);
@@ -3364,7 +3428,147 @@ export function App() {
         startingRef.current = false;
       }
     },
-    [captureDraftScope, frozenLists, isDraftScopeCurrent, reportError, trialState],
+    [
+      captureDraftScope,
+      frozenLists,
+      handleModelPreflightFailure,
+      isDraftScopeCurrent,
+      reportError,
+      trialState,
+    ],
+  );
+
+  /**
+   * Confirm the model replacement choices from the S3A preflight dialog.
+   *
+   * Unchecked (the default) writes `modelOverrides` onto this one `POST /api/runs` and never
+   * touches the draft. Checked writes a batched `updateStep` per affected step first (so the
+   * change lands in the undo stack), clears the overrides and starts with the saved models.
+   */
+  const handleConfirmModelReplacements = useCallback(
+    async (decision: ModelReplacementDecision) => {
+      if (startingRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const currentGraph = workbenchRef.current.graph;
+      if (currentGraph === null) return;
+      const { graphId } = scope;
+      const plan = planModelReplacements({
+        graph: currentGraph,
+        steps: decision.steps,
+        selectedModelIds: decision.selectedModelIds,
+        saveAsDefault: decision.saveAsDefault,
+      });
+      if (!plan.ok) {
+        setToast(plan.message ?? '模型替换方案无效，请重新选择');
+        return;
+      }
+      startingRef.current = true;
+      setPreflightError(null);
+      try {
+        if (decision.saveAsDefault && plan.mutations.length > 0) {
+          const result = await mutateWorkbench({
+            mutations: plan.mutations,
+            baseRevision: previewRevisionRef.current,
+            label: '替换运行模型',
+            graphId,
+          });
+          if (!isDraftScopeCurrent(scope)) return;
+          await commitAppliedBatchRef.current(result);
+          if (!isDraftScopeCurrent(scope)) return;
+        }
+        lastStartAtRef.current = Date.now();
+        setStarting(true);
+        setShellError(null);
+        const trialScope = buildTrialScope(trialState);
+        try {
+          const started = await startRun({
+            acknowledgeWarnings: true,
+            ...(trialScope === undefined ? {} : { trialScope }),
+            ...(trialScope === undefined || Object.keys(frozenLists).length === 0
+              ? {}
+              : { frozenLists }),
+            ...(decision.saveAsDefault || Object.keys(plan.overrides).length === 0
+              ? {}
+              : { modelOverrides: plan.overrides }),
+            graphId,
+          });
+          if (!isDraftScopeCurrent(scope)) return;
+          if (trialScope !== undefined) {
+            setTrialRunIds((current) => new Set(current).add(started.runId));
+          }
+          setPreflight(null);
+          setAccountPreflight(null);
+          setSelectedRunId(started.runId);
+          const page = await listRuns({ graphId });
+          if (!isDraftScopeCurrent(scope)) return;
+          setRuns(page.runs);
+          setRunHistory(page.runs);
+        } catch (cause) {
+          if (!isDraftScopeCurrent(scope)) return;
+          if (handleModelPreflightFailure(cause)) return;
+          if (cause instanceof ApiRequestError && cause.status === 422) {
+            // A replacement model can be disabled after the dialog opened. Refresh the list
+            // and rebuild the check so the stale alternative disappears, and show the
+            // server's Chinese reason in the dialog instead of leaving it stuck.
+            setPreflightError(modelRejectedMessage(cause));
+            await reloadModelCatalog();
+            if (!isDraftScopeCurrent(scope)) return;
+            const freshGraph = workbenchRef.current.graph;
+            if (freshGraph !== null) {
+              const source = runModelPreflightSourceRef.current;
+              const modelPreflight =
+                source === null
+                  ? null
+                  : buildRunModelPreflightInput({ source, graph: freshGraph, skills });
+              const proxy = proxyFactsRef.current;
+              const report = evaluatePreflight({
+                graph: freshGraph,
+                settings,
+                skills,
+                skillsUnavailable: false,
+                browserProfiles,
+                ...(blackboard === null ? {} : { blackboard }),
+                ...(proxy === undefined ? {} : { proxy }),
+                ...(modelPreflight === null
+                  ? {}
+                  : {
+                      modelCatalog: modelPreflight.modelCatalog,
+                      modelReadySet: modelPreflight.modelReadySet,
+                    }),
+              });
+              setPreflight((current) =>
+                report.blocks.length === 0 && report.suggestions.length === 0
+                  ? current
+                  : report,
+              );
+            }
+            return;
+          }
+          reportError(cause);
+        } finally {
+          setStarting(false);
+        }
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        reportError(cause);
+      } finally {
+        startingRef.current = false;
+      }
+    },
+    [
+      blackboard,
+      browserProfiles,
+      captureDraftScope,
+      frozenLists,
+      handleModelPreflightFailure,
+      isDraftScopeCurrent,
+      reloadModelCatalog,
+      reportError,
+      settings,
+      skills,
+      trialState,
+    ],
   );
 
   /**
@@ -3424,6 +3628,7 @@ export function App() {
         }
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return;
+        if (handleModelPreflightFailure(cause)) return;
         reportError(cause);
       } finally {
         setStarting(false);
@@ -3431,11 +3636,19 @@ export function App() {
     } finally {
       startingRef.current = false;
     }
-  }, [captureDraftScope, graph, isDraftScopeCurrent, reportError, run]);
+  }, [
+    captureDraftScope,
+    graph,
+    handleModelPreflightFailure,
+    isDraftScopeCurrent,
+    reportError,
+    run,
+  ]);
 
   /** Run the action a pre-flight item offers: locate on canvas, open settings, or retry skills. */
   const handlePreflightAction = useCallback(
     (_item: PreflightItem, action: PreflightAction) => {
+      setPreflightError(null);
       if (action.kind === 'focus') {
         setPreflight(null);
         focusNonceRef.current += 1;
@@ -3476,6 +3689,11 @@ export function App() {
           else latestSkills = refreshed.skills;
         }
         const proxy = proxyFactsRef.current;
+        const modelSource = runModelPreflightSourceRef.current;
+        const modelPreflight =
+          modelSource === null
+            ? null
+            : buildRunModelPreflightInput({ source: modelSource, graph, skills: latestSkills });
         const next = evaluatePreflight({
           graph,
           settings,
@@ -3484,6 +3702,12 @@ export function App() {
           browserProfiles,
           ...(blackboard === null ? {} : { blackboard }),
           ...(proxy === undefined ? {} : { proxy }),
+          ...(modelPreflight === null
+            ? {}
+            : {
+                modelCatalog: modelPreflight.modelCatalog,
+                modelReadySet: modelPreflight.modelReadySet,
+              }),
         });
         if (!isDraftScopeCurrent(scope)) return;
         setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
@@ -3510,6 +3734,7 @@ export function App() {
    * to and outlines the matching card for three seconds.
    */
   const handlePreflightGoFill = useCallback(() => {
+    setPreflightError(null);
     const first = preflight?.suggestions.find((item) => item.id.startsWith('suggest:shared:'));
     setPreflight(null);
     setRailOpen(true);
@@ -4670,6 +4895,72 @@ export function App() {
     ],
   );
 
+  /** Download the current workflow's credential-free v2 export as a JSON file. */
+  const handleExportWorkflow = useCallback(async () => {
+    const graphId = activeGraphIdRef.current;
+    if (graphId === null || newDraftRef.current) {
+      setToast('请先保存当前工作流再导出');
+      return;
+    }
+    try {
+      const exported = await exportWorkflow(graphId);
+      const name = workflows.find((workflow) => workflow.graphId === graphId)?.name ?? 'workflow';
+      if (typeof URL.createObjectURL === 'function') {
+        const blob = new Blob([JSON.stringify(exported, null, 2)], {
+          type: 'application/json',
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${name}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      }
+      setToast(`已导出工作流「${name}」`);
+    } catch (cause) {
+      reportError(cause);
+    }
+  }, [reportError, workflows]);
+
+  /** Open a workflow just created by the import wizard (list + draft + URL all move). */
+  const handleWorkflowImported = useCallback(
+    async (imported: ImportWorkflowResult) => {
+      setImportWizardOpen(false);
+      setBuildJob(null);
+      exitNewDraft();
+      chooseGraphId(imported.graphId);
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      try {
+        await refreshWorkflows();
+      } catch (cause) {
+        if (scope !== null && isDraftScopeCurrent(scope)) reportError(cause);
+      }
+      if (!isDraftScopeCurrent(scope)) return;
+      try {
+        const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
+        setToast(`已导入工作流「${imported.name}」`);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        adoptUnloadedGraphFallback(scope.graphId, cause);
+      }
+    },
+    [
+      adoptUnloadedGraphFallback,
+      captureDraftScope,
+      chooseGraphId,
+      exitNewDraft,
+      isDraftScopeCurrent,
+      refreshWorkflows,
+      reportError,
+      workbench,
+    ],
+  );
+
   /**
    * Upload one or more shared material files.
    *
@@ -5455,6 +5746,7 @@ export function App() {
     const modalBusy =
       settingsOpen ||
       preflight !== null ||
+      importWizardOpen ||
       reviewNodeId !== null ||
       branchCompare !== null ||
       deliverablesOpen;
@@ -5537,6 +5829,7 @@ export function App() {
     const modalBusy =
       settingsOpen ||
       preflight !== null ||
+      importWizardOpen ||
       reviewNodeId !== null ||
       branchCompare !== null ||
       deliverablesOpen;
@@ -5556,6 +5849,7 @@ export function App() {
     liveWatch,
     settingsOpen,
     preflight,
+    importWizardOpen,
     reviewNodeId,
     branchCompare,
     deliverablesOpen,
@@ -6160,6 +6454,7 @@ export function App() {
       modalOpen:
         settingsOpen ||
         preflight !== null ||
+        importWizardOpen ||
         reviewNodeId !== null ||
         branchCompare !== null ||
         deliverablesOpen ||
@@ -6607,6 +6902,14 @@ export function App() {
                 }}
                 onRename={(graphId, name) => void handleRenameWorkflow(graphId, name)}
                 onDelete={(graphId) => void handleDeleteWorkflow(graphId)}
+                onExport={() => {
+                  setWorkflowMenuOpen(false);
+                  void handleExportWorkflow();
+                }}
+                onImport={() => {
+                  setWorkflowMenuOpen(false);
+                  setImportWizardOpen(true);
+                }}
                 onClose={() => setWorkflowMenuOpen(false)}
               />
             </div>
@@ -7519,12 +7822,25 @@ export function App() {
         <RunPreflightDialog
           report={preflight}
           starting={starting}
-          onClose={() => setPreflight(null)}
+          error={preflightError}
+          onClose={() => {
+            setPreflight(null);
+            setPreflightError(null);
+          }}
           onRunAnyway={() => void handleStartRun(true)}
           onAction={handlePreflightAction}
           onGoFill={handlePreflightGoFill}
+          onConfirmModelReplacements={(decision) =>
+            void handleConfirmModelReplacements(decision)
+          }
         />
       )}
+
+      <ImportWorkflowWizard
+        open={importWizardOpen}
+        onClose={() => setImportWizardOpen(false)}
+        onImported={(imported) => void handleWorkflowImported(imported)}
+      />
 
       {accountPreflight === null ? null : (
         <PreflightAccountDialog

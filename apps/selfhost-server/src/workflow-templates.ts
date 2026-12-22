@@ -66,6 +66,8 @@ export function listTemplates(skills: readonly SkillSummary[]): WorkflowTemplate
       stepCount: graph.nodes.filter(isStepNode).length,
       artifactCount: graph.nodes.filter((node) => node.nodeType === 'artifact').length,
       requirements: {
+        // Advisory display metadata only: the run gate resolves each step's models through
+        // `loadRunModelCatalog` + `resolveRunModels`, not this graph-level role summary.
         roles: requiredRolesForGraph(graph, skills),
         browser,
         skills: [...spec.skills],

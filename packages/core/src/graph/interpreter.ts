@@ -1278,6 +1278,7 @@ export class GraphInterpreter {
             attempt,
             actualVariantHash: actualVariantHash(step),
             forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
+            modelBinding: step.models,
           });
           planned = {
             ...planned,
@@ -1311,6 +1312,7 @@ export class GraphInterpreter {
           attempt,
           actualVariantHash: actualVariantHash(step),
           forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
+          modelBinding: step.models,
         });
         planned = { ...planned, inputHash };
       }
@@ -1973,6 +1975,7 @@ export class GraphInterpreter {
             : {}),
         actualVariantHash: actualVariantHash(step),
         forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
+        modelBinding: step.models,
       });
       const cachedAggregateRow = await this.deps.repository.findCachedArtifactByInputHash(
         workspaceId,

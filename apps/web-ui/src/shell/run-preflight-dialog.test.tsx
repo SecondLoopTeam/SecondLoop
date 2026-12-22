@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type {
+  ModelPreflightAffectedStep,
   PreflightAction,
   PreflightCategory,
   PreflightItem,
@@ -241,5 +242,200 @@ describe('RunPreflightDialog shared-settings fill (Issue #33)', () => {
       />,
     );
     expect(markup).not.toContain('前往补齐');
+  });
+});
+
+
+const affectedLlm: ModelPreflightAffectedStep = {
+  stepId: 'step-research',
+  stepLabel: '抓取网页与视觉分析',
+  slot: 'llm',
+  modelId: 'dead-llm',
+  modelKey: 'claude-3-5-sonnet',
+  displayName: 'Claude 3.5 Sonnet',
+  status: 'missing',
+  reason: '步骤「抓取网页与视觉分析」绑定的语言模型「Claude 3.5 Sonnet」不存在或已被删除，请重新选择可用模型',
+  alternatives: [
+    {
+      modelId: 'alt-sonnet',
+      modelKey: 'claude-sonnet-4-5',
+      displayName: 'Claude Sonnet 4.5',
+      providerId: 'p-anthropic',
+      providerName: 'Anthropic 官方',
+      protocol: 'anthropic',
+      kind: 'llm',
+    },
+    {
+      modelId: 'alt-gpt',
+      modelKey: 'gpt-4o',
+      displayName: 'GPT-4o',
+      providerId: 'p-openai',
+      providerName: 'OpenAI 官方',
+      protocol: 'openai',
+      kind: 'llm',
+    },
+  ],
+};
+
+const affectedImage: ModelPreflightAffectedStep = {
+  stepId: 'step-cover',
+  stepLabel: '生成封面配图',
+  slot: 'image',
+  modelId: 'dead-image',
+  modelKey: 'flux-pro',
+  displayName: 'Flux Pro',
+  status: 'provider_disabled',
+  reason: '步骤「生成封面配图」绑定的生图模型「Flux Pro」所在的渠道已停用',
+  alternatives: [
+    {
+      modelId: 'alt-image',
+      modelKey: 'gpt-image-1',
+      displayName: 'GPT-Image-1',
+      providerId: 'p-openai',
+      providerName: 'OpenAI 官方',
+      protocol: 'openai',
+      kind: 'image',
+    },
+  ],
+};
+
+function modelReport(): PreflightReport {
+  return {
+    blocks: [
+      item(
+        'block:model:preflight:llm',
+        'block',
+        'model',
+        '步骤模型不可用',
+        '步骤「抓取网页与视觉分析」的语言模型：…',
+      ),
+      item(
+        'block:model:preflight:image',
+        'block',
+        'model',
+        '步骤模型不可用',
+        '步骤「生成封面配图」的生图模型：…',
+      ),
+    ].map((block, index) => ({
+      ...block,
+      affectedSteps: index === 0 ? [affectedLlm] : [affectedImage],
+      alternatives: index === 0 ? affectedLlm.alternatives : affectedImage.alternatives,
+      action: { kind: 'open-models' as const },
+    })),
+    suggestions: [],
+    blockedEdgeIds: [],
+  };
+}
+
+describe('RunPreflightDialog model replacement (Issue #64 S3A)', () => {
+  it('renders affected steps, original models, Chinese reasons and only same-kind alternatives', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={modelReport()}
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onConfirmModelReplacements={noop}
+      />,
+    );
+
+    expect(markup).toContain('请为以下受影响步骤替换可用模型');
+    expect(markup).toContain('抓取网页与视觉分析');
+    expect(markup).toContain('语言模型');
+    expect(markup).toContain('Claude 3.5 Sonnet');
+    expect(markup).toContain('已被删除');
+    expect(markup).toContain('生成封面配图');
+    expect(markup).toContain('生图模型');
+    expect(markup).toContain('Flux Pro');
+    expect(markup).toContain('渠道已停用');
+    // Every option comes from the affected step's alternatives; no invented model.
+    expect(markup).toContain('Claude Sonnet 4.5 · Anthropic 官方');
+    expect(markup).toContain('GPT-4o · OpenAI 官方');
+    expect(markup).toContain('GPT-Image-1 · OpenAI 官方');
+    expect(markup).not.toContain('DeepSeek-V3');
+    // Only the alternatives of each slot kind (no image alternative inside the llm select).
+    expect(markup).toContain('aria-label="选择可用语言模型"');
+    expect(markup).toContain('aria-label="选择可用生图模型"');
+    // The numbered marker uses the high-contrast solid accent + white pairing.
+    expect(markup).toContain('data-model-replace-index="1"');
+    expect(markup).toContain('bg-accent-solid');
+    expect(markup).toContain('text-white');
+  });
+
+  it('leaves the save-as-default checkbox unchecked by default and offers replace-and-run', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={modelReport()}
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onConfirmModelReplacements={noop}
+      />,
+    );
+    const checkbox = /<input[^>]*type="checkbox"[^>]*>/u.exec(markup)?.[0] ?? '';
+    expect(checkbox).not.toBe('');
+    expect(checkbox).not.toContain('checked');
+    expect(markup).toContain('同时保存为本工作流的默认模型');
+    expect(markup).toContain('勾选后将同步更新对应步骤的模型配置，下次运行不再提示');
+    expect(markup).toContain('替换并开始运行');
+    expect(markup).toContain('取消');
+    expect(markup).toContain('前往设置中心管理模型');
+    expect(markup).not.toContain('我知道了，先去处理');
+  });
+
+  it('hides 前往设置中心管理模型 when there is no action callback', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={modelReport()}
+        onRunAnyway={noop}
+        onClose={noop}
+        onConfirmModelReplacements={noop}
+      />,
+    );
+    expect(markup).toContain('替换并开始运行');
+    expect(markup).not.toContain('前往设置中心管理模型');
+  });
+
+  it('shows a server rejection inside the dialog instead of staying silent', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={modelReport()}
+        error="替代模型刚被停用，请重新选择"
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onConfirmModelReplacements={noop}
+      />,
+    );
+    expect(markup).toContain('data-preflight-error="true"');
+    expect(markup).toContain('替代模型刚被停用，请重新选择');
+  });
+
+  it('renders the vision suggestion gently and keeps run-anyway available', () => {
+    const markup = renderToStaticMarkup(
+      <RunPreflightDialog
+        report={{
+          blocks: [],
+          suggestions: [
+            item(
+              'suggest:model:vision:step-browser',
+              'suggest',
+              'model',
+              '模型可能不支持看图',
+              '步骤「看页面」需要查看图片，当前语言模型「DeepSeek V3」未确认支持多模态看图，可能影响执行效果',
+            ),
+          ],
+          blockedEdgeIds: [],
+        }}
+        onAction={noop}
+        onRunAnyway={noop}
+        onClose={noop}
+        onConfirmModelReplacements={noop}
+      />,
+    );
+    expect(markup).toContain('建议检查（不阻断）');
+    expect(markup).toContain('模型可能不支持看图');
+    expect(markup).not.toContain('必须解决（阻断运行）');
+    expect(markup).toContain('忽略提醒，仍然运行');
   });
 });

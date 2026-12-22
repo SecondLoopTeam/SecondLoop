@@ -46,17 +46,26 @@ import type {
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   ListRunsResponse,
+  ModelPreflightFailedErrorPayload,
+  ModelReadiness,
+  ModelReadySet,
+  ModelView,
+  ProviderView,
   RerunNodeRequest,
   RerunScope,
   RelayStepRequest,
   RelayStepResponse,
+  RunModelCatalog,
+  RunModelCatalogEntry,
   RunNodeState,
   SkillProcessSummary,
   UsageReport,
   RunNodeView,
   RunView,
+  StartRunModelOverrides,
   StartRunRequest,
   StartRunResponse,
+  StepModelOverride,
   StallReport,
   StallDecision,
   SubmitApprovalRequest,
@@ -69,8 +78,10 @@ import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   affectedSubtree,
+  applyModelOverridesToSteps,
   canRun,
   computeBlackboardContentHash,
+  evaluateModelPreflight,
   isArtifactNode,
   mergeSourceInput,
   normalizeBlackboard,
@@ -78,11 +89,13 @@ import {
   pickArtifactRow,
   registrableDomain,
   relayInputHash,
+  resolveRunModels,
   sourceInputAttachments,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
 import { listSkills } from './skills.js';
+import { parseSkillManifest } from '@secondloop/skill-runner';
 import {
   DraftMissing,
   RevisionConflict,
@@ -120,6 +133,8 @@ import {
   hasOwnTerminalEvent,
   stateFromEvents,
   stateFromProducedArtifacts,
+  withRunModelSnapshotDto,
+  readRunModelSnapshot,
 } from './run-status.js';
 import { registerRedoRoutes } from './redo-routes.js';
 import { registerSettingsRoutes } from './settings-routes.js';
@@ -765,6 +780,46 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json({ error: 'graph is not runnable', reasons: gate.reasons }, 400);
     }
 
+    // Issue #64 service-side model hard gate: even a caller bypassing the browser preflight
+    // dialog must not start a run whose step models are missing, disabled, on an incomplete
+    // channel or of the wrong kind. The catalogue + readiness facts are fetched in one batch
+    // (never per step) and the exact same pure resolution backs the UI preflight.
+    const modelCatalog = deps.catalog;
+    if (modelCatalog === undefined) {
+      return c.json(
+        { code: 'internal_error', message: '模型目录不可用，无法校验运行模型。' },
+        500,
+      );
+    }
+    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, draft.graph);
+    const modelGate = await loadRunModelCatalog(modelCatalog, stepNeeds);
+    const overrideValidation = validateModelOverrides({
+      graph: draft.graph,
+      raw: body.modelOverrides,
+      catalog: modelGate.catalog,
+      readySet: modelGate.readySet,
+    });
+    if (!overrideValidation.ok) {
+      return c.json({ code: 'invalid_request', message: overrideValidation.message }, 422);
+    }
+    const modelOverrides = overrideValidation.overrides;
+    const modelPreflight = evaluateModelPreflight({
+      graph: draft.graph,
+      catalog: modelGate.catalog,
+      readySet: modelGate.readySet,
+      ...(modelOverrides === undefined ? {} : { modelOverrides }),
+    });
+    if (modelPreflight.blocks.length > 0) {
+      const payload: ModelPreflightFailedErrorPayload = {
+        code: 'model_preflight_failed',
+        message: `运行前模型体检未通过：${modelPreflight.blocks
+          .map((block) => block.message)
+          .join('；')}`,
+        details: { steps: modelPreflight.affectedSteps },
+      };
+      return c.json(payload, 409);
+    }
+
     const runId = randomUUID();
 
     // `triggerRun` writes the frozen snapshot row itself, and treats an existing row as
@@ -779,9 +834,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // value into the draft would churn its undo history and make every run overwrite the
     // last run's input. Only nodes that exist in the graph and are actually entries (no
     // producing step) accept a value, so a stray key is ignored rather than creating a node.
-    const graphSnapshot = applyAccountSelections(
-      applyEntryInputs(draft.graph, body.entryInputs),
-      body.accountSelections,
+    const graphSnapshot = applyModelOverridesToSteps(
+      applyAccountSelections(
+        applyEntryInputs(draft.graph, body.entryInputs),
+        body.accountSelections,
+      ),
+      modelOverrides,
     );
 
     // Write the entry artifacts *before* the durable function starts.
@@ -797,6 +855,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       runId,
       graphSnapshot,
       blackboardSnapshot: draft.blackboard,
+      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
       ...(startNodeIds === undefined ? {} : { startNodeIds }),
       ...(trialScope === undefined ? {} : { trialScope }),
       ...(frozenListsBody.value === undefined ? {} : { frozenLists: frozenListsBody.value }),
@@ -1136,6 +1195,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ),
       );
 
+    // P2-5(a): a rerun that continues a pre-0022 run has no frozen snapshot to inherit, so the
+    // fresh rebuild needs the same skill-derived image steps the primary trigger passes; without
+    // them a `generate_image` step would rebuild without an image slot.
+    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
+
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
       graphSnapshot: rerunGraph,
@@ -1151,6 +1215,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       // and without this flag an unchanged input hash would just hit the cache and change
       // nothing (Issue #68 D1).
       forceExecuteNodeIds: resolved.forceExecuteNodeIds,
+      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
       ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
     });
 
@@ -1420,6 +1485,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
       enabled: true,
       updatedAt: new Date(),
     });
+    // P2-5(a): derive image steps from the patched graph the snapshot will freeze so a legacy
+    // run rebuilt from a null snapshot still carries the image slot for a generate_image step.
+    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, patchedGraph);
     await deps.durableRunner.runner.triggerRun({
       runId: newRunId,
       graphSnapshot: patchedGraph,
@@ -1429,6 +1497,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       baseRunId: runId,
       trialScope: { mode: 'specific', itemKeys: [body.itemKey] },
       itemSeedKeys: [body.itemKey],
+      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
       ...(frozenRefs === undefined ? {} : { frozenLists: frozenRefs }),
     });
     return c.json({ runId: newRunId } satisfies SampleTrialResponse, 201);
@@ -2118,6 +2187,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // instead of the bytes this run was judged against.
     const trialScope = (runRow.trialScope ?? undefined) as TrialScope | undefined;
     const frozenLists = (runRow.frozenLists ?? undefined) as Record<string, string> | undefined;
+    // P2-5(a): the retried child continues a pre-0022 run with no snapshot, so pass the derived
+    // image steps for the fresh rebuild just like the primary trigger.
+    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
       graphSnapshot: graph,
@@ -2126,6 +2198,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
       scope: 'downstream',
       baseRunId: runId,
       itemSeedKeys: itemKeys,
+      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
       ...(trialScope === undefined ? {} : { trialScope }),
       ...(frozenLists === undefined || Object.keys(frozenLists).length === 0
         ? {}
@@ -2328,6 +2401,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .onConflictDoNothing();
 
     try {
+      // P2-5(a): a relay child of a pre-0022 run has no snapshot to inherit, so derive the image
+      // steps for the fresh rebuild. Declared inside the try so a skills-read failure surfaces
+      // through the same compensation path as a trigger failure.
+      const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
       await deps.durableRunner.runner.triggerRun({
         runId: newRunId,
         graphSnapshot: graph,
@@ -2336,6 +2413,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         scope: 'downstream',
         baseRunId: runId,
         humanRelay: { nodeId: targetArtifactNodeId, artifact: relayEnvelope },
+        ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
       });
     } catch (error) {
       // Compensate: the relay row was attached to a run that was never triggered.
@@ -3083,13 +3161,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
   // from becoming the place every route lands.
   registerWorkflowRoutes(api, deps);
   registerStorageRoutes(api, deps);
-  registerSettingsRoutes(api, deps);
   registerSecretRoutes(api, deps);
   registerEnvironmentRoutes(api, deps);
   registerProxyRoutes(api, deps);
   registerApprovalRoutes(api, deps);
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);
+  registerSettingsRoutes(api, deps);
   registerAgentChat(api, deps);
   registerSkillEvolutionRoutes(api, deps);
 
@@ -3596,7 +3674,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     }
   }
 
-  return {
+  return withRunModelSnapshotDto({
     runId: row.id,
     workspaceId: row.workspaceId,
     graphId: row.graphId,
@@ -3619,7 +3697,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // Issue #52 stage B: echo the frozen trial scope so the 「试跑预览」 badge survives a
     // refresh / history reopen, not only the in-session POST response.
     ...(row.trialScope == null ? {} : { trialScope: row.trialScope }),
-  };
+  }, readRunModelSnapshot(row));
 }
 
 
@@ -4353,6 +4431,262 @@ export function applyEntryInputs(
   });
 
   return { ...graph, nodes };
+}
+
+/** Steps whose effective skill grants make the run resolve an image slot, and ones that read images. */
+interface SkillDerivedStepNeeds {
+  imageStepIds: string[];
+  visionStepIds: string[];
+}
+
+/** Tools that only make sense with a model that can actually see the page (drawer semantics). */
+const VISION_ONLY_TOOLS: ReadonlySet<string> = new Set(['browser_screenshot', 'browser_click_at']);
+
+/** Whether a variant's SKILL.md frontmatter declares `allowedTools` at a top level. */
+function declaresAllowedTools(markdown: string): boolean {
+  const lines = markdown.split(/\r?\n/u);
+  if ((lines[0] ?? '').trim() !== '---') return false;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (line.trim() === '---') return false;
+    if (!/^\s/u.test(line) && /^allowedTools\s*:/u.test(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * The `allowedTools` a draft-private variant's SKILL.md declares, or `undefined` when it declares
+ * none / cannot be parsed — the caller then falls back to the base skill's grants, exactly as the
+ * drawer's `variantAllowedTools` and the executor's manifest read do.
+ */
+function variantAllowedTools(markdown: string): readonly string[] | undefined {
+  if (!declaresAllowedTools(markdown)) return undefined;
+  try {
+    return parseSkillManifest(markdown, 'SKILL.md').frontmatter.allowedTools;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive the image/vision step sets the run gate and snapshot need, from the skills that actually
+ * govern each step.
+ *
+ * `imageStepIds` = a skill step whose effective `allowedTools` (variant frontmatter first, else the
+ * base SKILL.md) include `generate_image`. `visionStepIds` = a browser step or one whose tools need
+ * a model that can see the page. Passing these keeps the server's hard gate, `validateModelOverrides`
+ * and the frozen snapshot consistent with the frontend's `buildRunModelPreflightInput`.
+ */
+async function deriveRunModelStepNeeds(
+  skillsRoot: string | undefined,
+  graph: GraphIR,
+): Promise<SkillDerivedStepNeeds> {
+  const skillSteps = graph.nodes.filter((node) => node.nodeType === 'step');
+  if (skillSteps.length === 0) return { imageStepIds: [], visionStepIds: [] };
+  const skills =
+    typeof skillsRoot === 'string' && skillsRoot !== ''
+      ? await listSkills(skillsRoot).catch(() => [])
+      : [];
+  const byName = new Map(skills.map((skill) => [skill.name, skill]));
+  const imageStepIds: string[] = [];
+  const visionStepIds: string[] = [];
+  for (const step of skillSteps) {
+    if (step.kind !== 'skill') continue;
+    const skillId = step.skillRef?.skillId;
+    const base = skillId === undefined ? undefined : byName.get(skillId);
+    const variantMarkdown = step.skillRef?.variant?.skillMarkdown;
+    const tools =
+      (variantMarkdown === undefined ? undefined : variantAllowedTools(variantMarkdown)) ??
+      base?.allowedTools;
+    if (tools !== undefined && tools.includes('generate_image')) imageStepIds.push(step.id);
+    const needsVision =
+      skillId === 'browser-agent' ||
+      (tools !== undefined &&
+        tools.some((tool) => VISION_ONLY_TOOLS.has(tool) || tool.startsWith('mcp__browser')));
+    if (needsVision) visionStepIds.push(step.id);
+  }
+  return { imageStepIds, visionStepIds };
+}
+
+/** One batched snapshot of the model catalogue and readiness the run gate reasons about. */
+async function loadRunModelCatalog(
+  catalog: NonNullable<Dependencies['catalog']>,
+  stepNeeds: SkillDerivedStepNeeds,
+): Promise<{ catalog: RunModelCatalog; readySet: ModelReadySet }> {
+  const [providers, models, defaults] = await Promise.all([
+    catalog.listProviders(),
+    catalog.listModels(),
+    catalog.readDefaults(),
+  ]);
+  const providerEnabled = new Map<string, boolean>(
+    providers.map((provider: ProviderView) => [provider.id, provider.enabled]),
+  );
+  const runModels: RunModelCatalogEntry[] = models.map((model: ModelView) => ({
+    modelId: model.id,
+    modelKey: model.modelKey,
+    displayName: model.displayName,
+    kind: model.kind,
+    providerId: model.providerId,
+    providerName: model.providerName,
+    protocol: model.protocol,
+    enabled: model.enabled,
+    ...(providerEnabled.has(model.providerId)
+      ? { providerEnabled: providerEnabled.get(model.providerId) }
+      : {}),
+    capabilities: model.capabilities,
+    defaults: model.defaults,
+    visionState: model.visionState,
+  }));
+  const runDefaults: RunModelCatalog['defaults'] = {
+    ...(typeof defaults.llmModelId === 'string' && defaults.llmModelId !== ''
+      ? { llm: defaults.llmModelId }
+      : {}),
+    ...(typeof defaults.imageModelId === 'string' && defaults.imageModelId !== ''
+      ? { image: defaults.imageModelId }
+      : {}),
+  };
+  const readySet = await catalog.ready(runModels.map((model) => model.modelId));
+  return {
+    catalog: {
+      models: runModels,
+      defaults: runDefaults,
+      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
+      ...(stepNeeds.visionStepIds.length === 0 ? {} : { visionStepIds: stepNeeds.visionStepIds }),
+    },
+    readySet,
+  };
+}
+
+type ModelOverrideValidation =
+  | { ok: true; overrides?: StartRunModelOverrides }
+  | { ok: false; message: string };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate `StartRunRequest.modelOverrides` before it can touch the run graph view.
+ *
+ * Only existing step ids and slots the step actually resolves may be overridden, and every
+ * replacement must be enabled, ready and of the matching kind. Invalid payloads answer 422
+ * with a readable Chinese line instead of silently being ignored or failing mid-run.
+ */
+function validateModelOverrides(params: {
+  graph: GraphIR;
+  raw: unknown;
+  catalog: RunModelCatalog;
+  readySet: ModelReadySet;
+}): ModelOverrideValidation {
+  const { graph, raw, catalog, readySet } = params;
+  if (raw === undefined) return { ok: true };
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      message: 'modelOverrides 必须是 { 步骤ID: { llmModelId?, imageModelId? } } 形式的对象',
+    };
+  }
+  const base = resolveRunModels(graph, catalog, readySet);
+  const modelsById = new Map(catalog.models.map((entry) => [entry.modelId, entry]));
+  const readiness = new Map<string, ModelReadiness>();
+  if (typeof (readySet as ReadonlyMap<string, ModelReadiness>).get === 'function') {
+    for (const [ref, reading] of readySet as ReadonlyMap<string, ModelReadiness>) {
+      readiness.set(ref, reading);
+    }
+  } else {
+    for (const reading of readySet as readonly ModelReadiness[]) {
+      readiness.set(reading.ref, reading);
+    }
+  }
+
+  const slotKeys: ReadonlyArray<['llm' | 'image', 'llmModelId' | 'imageModelId', string]> = [
+    ['llm', 'llmModelId', '语言模型'],
+    ['image', 'imageModelId', '生图模型'],
+  ];
+  const allowedKeys = new Set<string>(slotKeys.map(([, key]) => key));
+  const normalized: StartRunModelOverrides = {};
+
+  for (const [stepId, value] of Object.entries(raw)) {
+    const resolvedStep = base.byStepId[stepId];
+    if (resolvedStep === undefined) {
+      return { ok: false, message: `modelOverrides 指向的步骤「${stepId}」不存在于当前工作流` };
+    }
+    if (!isPlainRecord(value)) {
+      return { ok: false, message: `步骤「${resolvedStep.stepLabel}」的 modelOverrides 必须是对象` };
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 0) {
+      return {
+        ok: false,
+        message: `步骤「${resolvedStep.stepLabel}」的 modelOverrides 至少需要指定 llmModelId 或 imageModelId`,
+      };
+    }
+    for (const key of keys) {
+      if (!allowedKeys.has(key)) {
+        return {
+          ok: false,
+          message: `步骤「${resolvedStep.stepLabel}」的 modelOverrides 包含不支持的槽位「${key}」`,
+        };
+      }
+    }
+    const override: StepModelOverride = {};
+    for (const [slot, key, slotLabel] of slotKeys) {
+      const rawId = value[key];
+      if (rawId === undefined) continue;
+      if (typeof rawId !== 'string' || rawId.trim() === '') {
+        return {
+          ok: false,
+          message: `步骤「${resolvedStep.stepLabel}」的${slotLabel}模型 ID 必须是非空字符串`,
+        };
+      }
+      const modelId = rawId.trim();
+      if (resolvedStep[slot] === undefined) {
+        return {
+          ok: false,
+          message: `步骤「${resolvedStep.stepLabel}」没有${slotLabel}槽位，不能覆盖`,
+        };
+      }
+      const entry = modelsById.get(modelId);
+      if (entry === undefined) {
+        return {
+          ok: false,
+          message: `步骤「${resolvedStep.stepLabel}」选择的${slotLabel}模型「${modelId}」不存在`,
+        };
+      }
+      if (entry.kind !== slot) {
+        return {
+          ok: false,
+          message: `模型「${entry.displayName}」的类型与步骤「${resolvedStep.stepLabel}」的${slotLabel}槽位不匹配`,
+        };
+      }
+      if (!entry.enabled) {
+        return {
+          ok: false,
+          message: `模型「${entry.displayName}」已停用，不能作为本次运行的替换模型`,
+        };
+      }
+      if (entry.providerEnabled === false) {
+        return {
+          ok: false,
+          message: `模型「${entry.displayName}」所在的渠道「${entry.providerName}」已停用，不能作为本次运行的替换模型`,
+        };
+      }
+      const reading = readiness.get(modelId);
+      if (reading === undefined || !reading.ok) {
+        const detail = reading?.message ?? '模型当前未就绪';
+        return {
+          ok: false,
+          message: `步骤「${resolvedStep.stepLabel}」选择的${slotLabel}模型「${entry.displayName}」未就绪：${detail}`,
+        };
+      }
+      override[key] = modelId;
+    }
+    normalized[stepId] = override;
+  }
+
+  return Object.keys(normalized).length === 0
+    ? { ok: true }
+    : { ok: true, overrides: normalized };
 }
 
 /**

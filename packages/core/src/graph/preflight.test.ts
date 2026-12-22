@@ -5,13 +5,17 @@ import type {
   DataTypeSpec,
   GraphIR,
   GraphNode,
+  ModelCapabilities,
+  ModelReadiness,
   PortSpec,
   ProviderSettingsView,
+  RunModelCatalog,
+  RunModelCatalogEntry,
   SettingsResponse,
   SkillSummary,
   StepNode,
 } from '../index.js';
-import type { PreflightInput } from '../contracts/preflight.js';
+import type { EvaluatePreflightInput } from './preflight.js';
 import { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
 
 const MD: DataTypeSpec = { media: 'markdown', cardinality: 'single' };
@@ -171,12 +175,43 @@ function profile(
   };
 }
 
-function input(overrides: Partial<PreflightInput> & Pick<PreflightInput, 'graph'>): PreflightInput {
+function input(
+  overrides: Partial<EvaluatePreflightInput> & Pick<EvaluatePreflightInput, 'graph'>,
+): EvaluatePreflightInput {
   return {
     settings: settings(),
     skills: [skill('writer'), skill('browser-skill', { allowedTools: ['browser_goto'], executionTier: 'fast' })],
     skillsUnavailable: false,
     browserProfiles: [],
+    ...overrides,
+  };
+}
+
+function modelCaps(overrides: Partial<ModelCapabilities> = {}): ModelCapabilities {
+  return {
+    vision: 'unknown',
+    toolCall: true,
+    reasoning: { supported: false, tiers: [] },
+    inputModalities: ['text'],
+    outputModalities: ['text'],
+    ...overrides,
+  };
+}
+
+function modelEntry(
+  overrides: Partial<RunModelCatalogEntry> &
+    Pick<RunModelCatalogEntry, 'modelId' | 'modelKey'>,
+): RunModelCatalogEntry {
+  return {
+    displayName: overrides.modelKey,
+    kind: 'llm',
+    providerId: 'p-main',
+    providerName: '主渠道',
+    protocol: 'openai',
+    enabled: true,
+    providerEnabled: true,
+    capabilities: modelCaps(),
+    visionState: 'unknown',
     ...overrides,
   };
 }
@@ -468,99 +503,304 @@ describe('requiredRolesForGraph', () => {
 });
 
 describe('evaluatePreflight model readiness', () => {
-  it('blocks when the agent credential is not ready', () => {
-    const stepNode = step({ id: 'step-agent', label: '写作步骤' });
-    const report = evaluatePreflight(
-      input({ graph: stepGraph(stepNode), settings: settings({ agent: false }) }),
-    );
-    expect(report.blocks).toHaveLength(1);
-    expect(report.blocks[0]).toMatchObject({
-      id: 'block:model:agent',
-      category: 'model',
-      title: '模型凭据未配置',
-      message: '当前流程包含需要 AI 模型执行的步骤（如「写作步骤」），请先配置模型凭据',
-      action: { kind: 'open-models', role: 'agent' },
-    });
+  const OK_LLM = modelEntry({ modelId: 'm-ok', modelKey: 'ok-llm', displayName: '可用语言模型' });
+  const OK_IMAGE = modelEntry({
+    modelId: 'm-image',
+    modelKey: 'ok-image',
+    displayName: '可用生图模型',
+    kind: 'image',
+    capabilities: modelCaps({ outputModalities: ['image'] }),
   });
 
-  it('explains when settings could not be read at all', () => {
-    const stepNode = step({ id: 'step-agent', label: '写作步骤' });
-    const report = evaluatePreflight(
-      input({ graph: stepGraph(stepNode), settings: null }),
-    );
-    expect(report.blocks).toHaveLength(1);
-    expect(report.blocks[0]?.id).toBe('block:model:agent');
-    expect(report.blocks[0]?.message).toContain('尚未读取到模型设置');
-  });
+  function readyAll(catalog: RunModelCatalog): ModelReadiness[] {
+    return catalog.models.map((entry) => ({ ref: entry.modelId, ok: true }));
+  }
 
-  it('blocks an inline prompt step when fast text is not ready', () => {
-    const stepNode = lightStep('step-prompt', '改写文案', 'inline_prompt');
+  it('reports no model findings when every step slot is ready', () => {
+    const stepNode = step({ id: 's-ok', label: '写作步骤' });
+    const catalog: RunModelCatalog = { models: [OK_LLM], defaults: { llm: 'm-ok' } };
     const report = evaluatePreflight(
       input({
         graph: stepGraph(stepNode),
-        settings: settings({ fastText: false }),
+        modelCatalog: catalog,
+        modelReadySet: readyAll(catalog),
       }),
+    );
+    expect(report.blocks).toEqual([]);
+    expect(report.suggestions).toEqual([]);
+  });
+
+  it('blocks a step whose default language model is missing', () => {
+    const stepNode = step({ id: 's-missing', label: '写作步骤' });
+    const catalog: RunModelCatalog = { models: [], defaults: {} };
+    const report = evaluatePreflight(
+      input({ graph: stepGraph(stepNode), modelCatalog: catalog, modelReadySet: [] }),
     );
     expect(report.blocks).toHaveLength(1);
     expect(report.blocks[0]).toMatchObject({
-      id: 'block:model:fast_text',
+      id: 'block:model:preflight:llm',
+      severity: 'block',
       category: 'model',
-      title: '文本模型未配置',
-      message: '当前流程包含需要文本模型执行的步骤（如「改写文案」），请先配置文本模型',
-      action: { kind: 'open-models', role: 'fast_text' },
+      title: '步骤模型不可用',
+      action: { kind: 'open-models' },
     });
+    const affected = report.blocks[0]?.affectedSteps?.[0];
+    expect(affected).toMatchObject({
+      stepId: 's-missing',
+      stepLabel: '写作步骤',
+      slot: 'llm',
+      status: 'missing',
+    });
+    expect(affected?.reason).toContain('尚未设置默认语言模型');
+    expect(report.blocks[0]?.alternatives).toEqual([]);
   });
 
-  it('does not block a builtin transform when fast text is not ready', () => {
+  it('blocks a step bound to a deleted model', () => {
+    const stepNode = step({
+      id: 's-gone',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-gone', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = { models: [OK_LLM], defaults: { llm: 'm-ok' } };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: readyAll(catalog),
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    expect(report.blocks[0]?.affectedSteps?.[0]).toMatchObject({
+      stepId: 's-gone',
+      modelId: 'm-gone',
+      status: 'missing',
+    });
+    expect(report.blocks[0]?.affectedSteps?.[0]?.reason).toContain('不存在');
+  });
+
+  it('blocks a step bound to a disabled model', () => {
+    const disabled = modelEntry({
+      modelId: 'm-dead',
+      modelKey: 'dead',
+      displayName: '旧模型',
+      enabled: false,
+    });
+    const stepNode = step({
+      id: 's-dead',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-dead', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = { models: [disabled, OK_LLM], defaults: { llm: 'm-ok' } };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: [
+          { ref: 'm-dead', ok: false, reason: 'disabled' },
+          { ref: 'm-ok', ok: true },
+        ],
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    expect(report.blocks[0]?.affectedSteps?.[0]).toMatchObject({
+      stepId: 's-dead',
+      slot: 'llm',
+      status: 'disabled',
+    });
+    expect(report.blocks[0]?.affectedSteps?.[0]?.reason).toContain('已停用');
+  });
+
+  it('blocks a step whose channel is disabled', () => {
+    const providerOff = modelEntry({
+      modelId: 'm-off',
+      modelKey: 'off-channel',
+      displayName: '停用渠道模型',
+      providerEnabled: false,
+    });
+    const stepNode = step({
+      id: 's-off',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-off', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = { models: [providerOff, OK_LLM], defaults: { llm: 'm-ok' } };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: readyAll(catalog),
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    expect(report.blocks[0]?.affectedSteps?.[0]).toMatchObject({
+      stepId: 's-off',
+      status: 'provider_disabled',
+    });
+    expect(report.blocks[0]?.affectedSteps?.[0]?.reason).toContain('渠道');
+  });
+
+  it('blocks a step whose channel has no API key', () => {
+    const noKey = modelEntry({
+      modelId: 'm-nokey',
+      modelKey: 'nokey',
+      displayName: '缺凭据模型',
+    });
+    const stepNode = step({
+      id: 's-nokey',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-nokey', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = { models: [noKey, OK_LLM], defaults: { llm: 'm-ok' } };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: [
+          { ref: 'm-nokey', ok: false, reason: 'no_key', message: '该渠道还没有配置 API Key。' },
+          { ref: 'm-ok', ok: true },
+        ],
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    expect(report.blocks[0]?.affectedSteps?.[0]).toMatchObject({
+      stepId: 's-nokey',
+      status: 'provider_incomplete',
+    });
+    expect(report.blocks[0]?.affectedSteps?.[0]?.reason).toContain('API Key');
+  });
+
+  it('blocks a slot whose bound model kind does not match', () => {
+    const stepNode = step({
+      id: 's-kind',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-image', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = {
+      models: [OK_LLM, OK_IMAGE],
+      defaults: { llm: 'm-ok' },
+    };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: readyAll(catalog),
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    expect(report.blocks[0]?.affectedSteps?.[0]).toMatchObject({
+      stepId: 's-kind',
+      slot: 'llm',
+      modelId: 'm-image',
+      status: 'kind_mismatch',
+    });
+    expect(report.blocks[0]?.affectedSteps?.[0]?.reason).toContain('不匹配');
+  });
+
+  it('offers only same-kind enabled ready alternatives, excluding the original', () => {
+    const dead = modelEntry({
+      modelId: 'm-dead',
+      modelKey: 'dead',
+      displayName: '旧模型',
+      enabled: false,
+    });
+    const okOther = modelEntry({ modelId: 'm-ok-2', modelKey: 'ok-2', displayName: '备用语言模型' });
+    const providerOff = modelEntry({
+      modelId: 'm-provider-off',
+      modelKey: 'provider-off',
+      providerEnabled: false,
+    });
+    const noKey = modelEntry({ modelId: 'm-nokey', modelKey: 'nokey' });
+    const stepNode = step({
+      id: 's-alt',
+      label: '写作步骤',
+      models: { llm: { modelId: 'm-dead', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = {
+      models: [dead, OK_LLM, okOther, providerOff, noKey, OK_IMAGE],
+      defaults: { llm: 'm-ok' },
+    };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode),
+        modelCatalog: catalog,
+        modelReadySet: [
+          { ref: 'm-dead', ok: false, reason: 'disabled' },
+          { ref: 'm-ok', ok: true },
+          { ref: 'm-ok-2', ok: true },
+          { ref: 'm-provider-off', ok: true },
+          { ref: 'm-nokey', ok: false, reason: 'no_key' },
+          { ref: 'm-image', ok: true },
+        ],
+      }),
+    );
+    expect(report.blocks).toHaveLength(1);
+    const affected = report.blocks[0]?.affectedSteps?.[0];
+    expect(affected?.alternatives.map((candidate) => candidate.modelId)).toEqual([
+      'm-ok',
+      'm-ok-2',
+    ]);
+    expect(affected?.alternatives.every((candidate) => candidate.kind === 'llm')).toBe(true);
+    expect(affected?.alternatives.some((candidate) => candidate.modelId === 'm-dead')).toBe(false);
+    expect(report.blocks[0]?.alternatives?.every((candidate) => candidate.kind === 'llm')).toBe(
+      true,
+    );
+  });
+
+  it('only suggests (never blocks) when an image-reading step uses a text-only model', () => {
+    const textOnly = modelEntry({
+      modelId: 'm-text',
+      modelKey: 'deepseek-v3',
+      displayName: 'DeepSeek V3',
+      visionState: 'false',
+      capabilities: modelCaps({ vision: 'false' }),
+    });
+    const stepNode = step({
+      id: 's-vision',
+      label: '看图写作',
+      inputs: [port('in', 'image')],
+      models: { llm: { modelId: 'm-text', source: 'user_selected' } },
+    });
+    const catalog: RunModelCatalog = { models: [textOnly], defaults: { llm: 'm-text' } };
+    const report = evaluatePreflight(
+      input({
+        graph: stepGraph(stepNode, { entryData: IMG }),
+        modelCatalog: catalog,
+        modelReadySet: readyAll(catalog),
+      }),
+    );
+    expect(report.blocks).toEqual([]);
+    expect(report.suggestions).toHaveLength(1);
+    expect(report.suggestions[0]).toMatchObject({
+      id: 'suggest:model:vision:s-vision',
+      severity: 'suggest',
+      category: 'model',
+      title: '模型可能不支持看图',
+      stepId: 's-vision',
+      stepLabel: '看图写作',
+      modelId: 'm-text',
+      displayName: 'DeepSeek V3',
+    });
+    expect(report.suggestions[0]?.message).toContain('看图写作');
+  });
+
+  it('does not block a builtin transform even when no model is configured', () => {
     const stepNode = lightStep('step-transform', '整理文案', 'builtin_transform');
     const report = evaluatePreflight(
       input({
         graph: stepGraph(stepNode),
-        settings: settings({ fastText: false }),
+        modelCatalog: { models: [], defaults: {} },
+        modelReadySet: [],
       }),
     );
     expect(report.blocks).toEqual([]);
+    expect(report.suggestions).toEqual([]);
   });
 
-  it('blocks when a skill needs image generation and the image channel is not ready', () => {
-    const stepNode = step({
-      id: 'step-image',
-      label: '生成封面配图',
-      executionTier: 'fast',
-    });
+  it('does not fall back to the deprecated global role check without a model catalogue', () => {
+    const stepNode = step({ id: 'step-agent', label: '写作步骤' });
     const report = evaluatePreflight(
-      input({
-        graph: stepGraph(stepNode),
-        settings: settings({ image: false }),
-        skills: [skill('writer', { allowedTools: ['generate_image'], executionTier: 'fast' })],
-      }),
+      input({ graph: stepGraph(stepNode), settings: null }),
     );
-    expect(report.blocks).toHaveLength(1);
-    expect(report.blocks[0]).toMatchObject({
-      id: 'block:model:image',
-      category: 'model',
-      title: '生图渠道未配置',
-      message: '「生成封面配图」需要生图模型，当前尚未配置',
-      action: { kind: 'open-models', role: 'image' },
-    });
-  });
-
-  it('blocks when a step produces an image artifact and the image channel is not ready', () => {
-    const stepNode = step({
-      id: 'step-image',
-      label: '生成封面配图',
-      executionTier: 'fast',
-      outputs: [port('out', 'image')],
-    });
-    const report = evaluatePreflight(
-      input({
-        graph: stepGraph(stepNode, { outputData: IMG }),
-        settings: settings({ image: false }),
-      }),
-    );
-    expect(report.blocks).toHaveLength(1);
-    expect(report.blocks[0]?.id).toBe('block:model:image');
-    expect(report.blocks[0]?.message).toBe('「生成封面配图」需要生图模型，当前尚未配置');
+    expect(report.blocks).toEqual([]);
   });
 });
 
@@ -707,11 +947,14 @@ describe('evaluatePreflight ordering and stable ids', () => {
       ],
     );
 
+    const emptyModelCatalog: RunModelCatalog = { models: [], defaults: {} };
     const report = evaluatePreflight(
       input({
         graph: graphUnderTest,
         settings: settings({ agent: false, fastText: false, image: false }),
         browserProfiles: [],
+        modelCatalog: emptyModelCatalog,
+        modelReadySet: [],
       }),
     );
 
@@ -719,15 +962,13 @@ describe('evaluatePreflight ordering and stable ids', () => {
       'block:structure:unknown_slot:e-bad-structure',
       'block:type:e-type:media',
       'block:skill:step-skill',
-      'block:model:agent',
-      'block:model:fast_text',
-      'block:model:image',
+      'block:model:preflight:llm',
+      'block:model:preflight:image',
     ]);
     expect(report.blocks.map((block) => block.category)).toEqual([
       'structure',
       'type',
       'skill',
-      'model',
       'model',
       'model',
     ]);
@@ -758,6 +999,8 @@ describe('evaluatePreflight ordering and stable ids', () => {
           graph: graphUnderTest,
           settings: settings({ agent: false, fastText: false, image: false }),
           browserProfiles: [],
+          modelCatalog: emptyModelCatalog,
+          modelReadySet: [],
         }),
       ),
     ).toEqual(report);

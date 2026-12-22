@@ -70,6 +70,32 @@ function harness(accounts: ReadonlyArray<Record<string, unknown>>) {
     },
     workflows: { latest: async () => null },
     browserAccount: { list: async () => accounts },
+    // The Issue #64 run gate requires a model catalogue; this step follows the default llm.
+    catalog: {
+      listProviders: async () => [
+        { id: 'p-default', name: '默认渠道', protocol: 'openai', baseUrl: '', hasApiKey: true, enabled: true, sortOrder: 0, source: 'db', modelCounts: { llm: 1, image: 0, tts: 0, asr: 0, video: 0 }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      ],
+      listModels: async () => [
+        {
+          id: 'm-default',
+          providerId: 'p-default',
+          providerName: '默认渠道',
+          modelKey: 'gpt-4o-mini',
+          displayName: 'GPT-4o mini',
+          kind: 'llm',
+          protocol: 'openai',
+          protocolInherited: true,
+          capabilities: { vision: 'unknown', toolCall: true, reasoning: { supported: false, tiers: [] }, inputModalities: ['text'], outputModalities: ['text'] },
+          defaults: {},
+          visionState: 'unknown',
+          enabled: true,
+          sortOrder: 0,
+          source: 'db',
+        },
+      ],
+      readDefaults: async () => ({ llmModelId: 'm-default' }),
+      ready: async (refs: string[]) => refs.map((ref) => ({ ref, ok: true })),
+    },
     durableRunner: { runner: { triggerRun } },
   } as unknown as Dependencies;
   return { app: createApiRoutes(deps), triggerRun, current };

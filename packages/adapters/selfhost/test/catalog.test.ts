@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { models } from '@secondloop/db/schema';
+import { models, workbenchDrafts, workflows } from '@secondloop/db/schema';
 import type { ModelCapabilities, VisionState } from '@secondloop/core';
 import { randomUUID } from 'node:crypto';
 import { createEnvModelCatalog, createSelfhostModelCatalog } from '../src/catalog.js';
@@ -95,6 +95,25 @@ describe('provider and model CRUD', () => {
     expect(secret?.baseUrl).toBe('https://api.openai.com/v1');
   });
 
+  it('defaults a missing reasoning block instead of throwing (Issue #64)', async () => {
+    const { catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'No reasoning',
+      protocol: 'openai',
+      baseUrl: 'https://nr.example/v1',
+      apiKey: 'k-nr',
+    });
+    const model = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'plain-model',
+      displayName: '无思考字段',
+      kind: 'llm',
+      // Capabilities posted without `reasoning` (an older client / direct API call).
+      capabilities: { vision: 'false', toolCall: true, inputModalities: ['text'], outputModalities: ['text'] } as never,
+    });
+    expect(model.capabilities.reasoning).toEqual({ supported: false, tiers: [] });
+  });
+
   it('keeps the stored key when an update omits apiKey', async () => {
     const { catalog } = catalogFor();
     const provider = await catalog.createProvider({
@@ -144,8 +163,8 @@ describe('provider and model CRUD', () => {
     });
 
     await expect(catalog.deleteProvider(provider.id)).rejects.toMatchObject({
-      code: 'provider_in_use',
-      message: expect.stringContaining('仍有 2 个模型'),
+      code: 'provider_has_models',
+      message: expect.stringContaining('已启用'),
     });
   });
 
@@ -931,5 +950,251 @@ describe('probe', () => {
     expect(result.ok).toBe(false);
     expect(result.message).not.toContain(key);
     expect(result.message).toContain('***');
+  });
+});
+/** Insert one workflow index row plus its draft graph JSON (the reference scan reads both). */
+async function insertWorkflow(
+  ws: string,
+  graphId: string,
+  name: string,
+  graph: unknown,
+): Promise<void> {
+  await database.db.insert(workflows).values({ workspaceId: ws, graphId, name });
+  await database.db.insert(workbenchDrafts).values({
+    workspaceId: ws,
+    graphId,
+    graph: graph as never,
+    blackboard: {} as never,
+  });
+}
+
+/** A minimal step node carrying `models`; the reference scan only reads `nodeType` + `models`. */
+function stepNode(id: string, slotModels: Record<string, unknown>): unknown {
+  return {
+    id,
+    nodeType: 'step',
+    label: id,
+    kind: 'light',
+    executionTier: 'fast',
+    inputs: [],
+    outputs: [],
+    config: {},
+    models: slotModels,
+  };
+}
+
+describe('countReferences (Issue #64 T3-A)', () => {
+  it('maps model slots to workflow ids/names, de-duplicates, and counts media slots', async () => {
+    const { workspaceId: ws, catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Refs',
+      protocol: 'openai',
+      baseUrl: 'https://refs.example/v1',
+    });
+    const llm = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'llm-a',
+      displayName: 'LLM A',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    const image = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'img-b',
+      displayName: 'IMG B',
+      kind: 'image',
+      capabilities: capabilities(),
+    });
+    const tts = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'tts-c',
+      displayName: 'TTS C',
+      kind: 'tts',
+      capabilities: capabilities(),
+    });
+    const untouched = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'llm-unused',
+      displayName: '未引用',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+
+    // 写作流 binds LLM A twice (two steps) → still one workflow reference.
+    await insertWorkflow(ws, 'g-write', '写作流', {
+      nodes: [
+        stepNode('s1', { llm: { modelId: llm.id, source: 'user_selected' } }),
+        stepNode('s2', { llm: { modelId: llm.id, source: 'user_selected' } }),
+      ],
+    });
+    // 配图流 binds IMG B in the image slot, LLM A in llm, TTS C in tts.
+    await insertWorkflow(ws, 'g-image', '配图流', {
+      nodes: [
+        stepNode('s3', {
+          llm: { modelId: llm.id, source: 'user_selected' },
+          image: { modelId: image.id, source: 'user_selected' },
+          tts: { modelId: tts.id, source: 'user_selected' },
+        }),
+      ],
+    });
+    // 空流 has no step models at all.
+    await insertWorkflow(ws, 'g-empty', '空流', { nodes: [] });
+
+    const llmRefs = await catalog.countReferences!(llm.id);
+    expect([...llmRefs.workflowIds].sort()).toEqual(['g-image', 'g-write']);
+    expect([...llmRefs.workflowNames].sort()).toEqual(['写作流', '配图流'].sort());
+    expect(llmRefs.isDefault).toBe(false);
+    expect(llmRefs.defaultRoles).toEqual([]);
+
+    const imageRefs = await catalog.countReferences!(image.id);
+    expect(imageRefs.workflowIds).toEqual(['g-image']);
+    expect(imageRefs.workflowNames).toEqual(['配图流']);
+
+    const ttsRefs = await catalog.countReferences!(tts.id);
+    expect(ttsRefs.workflowIds).toEqual(['g-image']);
+
+    const unusedRefs = await catalog.countReferences!(untouched.id);
+    expect(unusedRefs).toEqual({
+      workflowIds: [],
+      workflowNames: [],
+      isDefault: false,
+      defaultRoles: [],
+    });
+  });
+
+  it('marks workspace defaults and their roles even when no workflow binds the model', async () => {
+    const { workspaceId: ws, catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Defaults',
+      protocol: 'openai',
+      baseUrl: 'https://defaults.example/v1',
+    });
+    const llm = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'llm-default',
+      displayName: 'Default LLM',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    const image = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'img-default',
+      displayName: 'Default IMG',
+      kind: 'image',
+      capabilities: capabilities(),
+    });
+    await catalog.writeDefaults({ llmModelId: llm.id, imageModelId: image.id });
+    // A workflow that references neither default, so the default flag stands on its own.
+    await insertWorkflow(ws, 'g-other', '无关流', { nodes: [] });
+
+    const llmRefs = await catalog.countReferences!(llm.id);
+    expect(llmRefs.isDefault).toBe(true);
+    expect(llmRefs.defaultRoles).toEqual(['llm']);
+    expect(llmRefs.workflowIds).toEqual([]);
+
+    const imageRefs = await catalog.countReferences!(image.id);
+    expect(imageRefs.isDefault).toBe(true);
+    expect(imageRefs.defaultRoles).toEqual(['image']);
+  });
+
+  it('countAllReferences returns every referenced model in one scan', async () => {
+    const { workspaceId: ws, catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Batch',
+      protocol: 'openai',
+      baseUrl: 'https://batch.example/v1',
+    });
+    const a = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'a',
+      displayName: 'A',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    const b = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'b',
+      displayName: 'B',
+      kind: 'image',
+      capabilities: capabilities(),
+    });
+    await insertWorkflow(ws, 'g1', '流一', {
+      nodes: [
+        stepNode('s1', {
+          llm: { modelId: a.id, source: 'user_selected' },
+          image: { modelId: b.id, source: 'user_selected' },
+        }),
+      ],
+    });
+
+    const all = await catalog.countAllReferences!();
+    expect(all.get(a.id)?.workflowNames).toEqual(['流一']);
+    expect(all.get(b.id)?.workflowNames).toEqual(['流一']);
+    expect(all.size).toBe(2);
+  });
+});
+
+describe('delete guards (Issue #64 T3-A)', () => {
+  async function seed() {
+    const { workspaceId: ws, catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Guarded',
+      protocol: 'openai',
+      baseUrl: 'https://guarded.example/v1',
+    });
+    const llm = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'guarded-llm',
+      displayName: 'Guarded LLM',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    return { ws, catalog, provider, llm };
+  }
+
+  it('refuses to delete a model referenced by a workflow', async () => {
+    const { ws, catalog, llm } = await seed();
+    await insertWorkflow(ws, 'g-ref', '被引工作流', {
+      nodes: [stepNode('s1', { llm: { modelId: llm.id, source: 'user_selected' } })],
+    });
+    await expect(catalog.deleteModel(llm.id)).rejects.toMatchObject({
+      code: 'model_referenced',
+      details: { workflowNames: ['被引工作流'], defaultRoles: [] },
+    });
+  });
+
+  it('refuses to delete a workspace default model', async () => {
+    const { catalog, llm } = await seed();
+    await catalog.writeDefaults({ llmModelId: llm.id });
+    await expect(catalog.deleteModel(llm.id)).rejects.toMatchObject({
+      code: 'model_is_default',
+      details: { isDefault: true, defaultRoles: ['llm'] },
+    });
+  });
+
+  it('deletes an unreferenced, non-default model', async () => {
+    const { catalog, llm } = await seed();
+    await expect(catalog.deleteModel(llm.id)).resolves.toEqual({ deleted: true });
+  });
+
+  it('cascade-deletes a channel whose only models are disabled and unreferenced', async () => {
+    const { catalog, provider, llm } = await seed();
+    await catalog.updateModel(llm.id, { enabled: false });
+    await expect(catalog.deleteProvider(provider.id)).resolves.toEqual({ deleted: true });
+    // With every provider row gone the catalogue falls back to the env-synth card; what matters
+    // is that the deleted channel and its cascaded model are no longer present.
+    expect((await catalog.listProviders()).map((row) => row.id)).not.toContain(provider.id);
+  });
+
+  it('blocks a channel delete when a referenced model remains', async () => {
+    const { ws, catalog, provider, llm } = await seed();
+    await insertWorkflow(ws, 'g-ref', '被引工作流', {
+      nodes: [stepNode('s1', { llm: { modelId: llm.id, source: 'user_selected' } })],
+    });
+    await catalog.updateModel(llm.id, { enabled: false });
+    await expect(catalog.deleteProvider(provider.id)).rejects.toMatchObject({
+      code: 'provider_has_models',
+      details: { referencedModelIds: [llm.id] },
+    });
   });
 });

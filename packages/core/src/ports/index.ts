@@ -22,7 +22,7 @@ import type { CredentialPort } from './credentials.js';
 import type { AccessAuditPort } from './audit.js';
 import type { ProxyCredentialPort, ProxySettingsPort } from './proxy.js';
 import type { ModelCatalogPort, ModelResolutionPort } from './catalog.js';
-import type { ReasoningEffort } from '../models/types.js';
+import type { ProviderProtocol, ReasoningEffort } from '../models/types.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -60,6 +60,15 @@ export interface TriggerRunParams {
    * 随事件 payload 透传，不落 runs 列（与 `scope`/`revisionInstruction` 同理）。
    */
   forceExecuteNodeIds?: readonly string[];
+  /**
+   * Issue #64: the skill-derived steps whose `allowedTools` include `generate_image`.
+   *
+   * The server computes this once from the skill catalogue and threads it in so
+   * `snapshotForTrigger` resolves (and freezes) an image slot for a step that needs one without
+   * binding `models.image` — the same input the `POST /api/runs` gate reasons about. Absent on
+   * reruns/resumes, which reuse the base run's snapshot verbatim.
+   */
+  imageStepIds?: readonly string[];
 }
 
 export interface SendSandboxResultParams {
@@ -422,6 +431,17 @@ export interface InvokeFastNodeParams {
    * thinking request and a temperature are mutually exclusive on some protocols.
    */
   temperature?: number;
+  /** Issue #64：冻结模型元数据，仅用于 model_unavailable_at_runtime 错误文案与冻结参数。 */
+  modelInfo?: {
+    stepId?: string;
+    stepLabel?: string;
+    providerName?: string;
+    displayName?: string;
+    protocol?: ProviderProtocol;
+    slot?: 'llm' | 'image';
+  };
+  /** Issue #64：冻结快照里 temperature=null 时显式不发送温度，不借用当前模型默认值。 */
+  omitTemperature?: boolean;
   /**
    * Which configured role this call spends.
    *
@@ -489,7 +509,17 @@ export interface IssueSandboxProxyTokenParams {
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
   temperature?: number;
+  /** Issue #64：冻结快照里 temperature=null 时显式不发送温度。 */
+  omitTemperature?: boolean;
   imageModelId?: string;
+  /** Issue #64：冻结快照的公开标签与协议，仅用于运行时不可用错误与冻结参数。 */
+  stepLabel?: string;
+  providerName?: string;
+  displayName?: string;
+  protocol?: ProviderProtocol;
+  imageProviderName?: string;
+  imageDisplayName?: string;
+  imageProtocol?: ProviderProtocol;
 }
 
 export interface LlmGatewayPort {

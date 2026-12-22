@@ -28,10 +28,17 @@ import type {
 } from '../models/types.js';
 import type {
   ModelDefaultsView,
+  ModelReadiness,
   ModelView,
   ProbeResult,
   ProviderView,
 } from '../ports/catalog.js';
+import type {
+  ModelLifecycleErrorCode,
+  RunModelSnapshotV1,
+  RunStepModelSnapshot,
+  StartRunModelOverrides,
+} from '../contracts/model-lifecycle.js';
 
 /**
  * The wire protocol lives in `models/types.ts` now that the model centre owns it; re-exported
@@ -165,6 +172,11 @@ export interface RunNodeView {
    * 现有单图展示直接读取；无截图时缺省。
    */
   screenshotUrl?: string;
+  /**
+   * 该步骤在本次运行启动时冻结的模型快照（Issue #64）。只含模型与渠道元数据，绝不含
+   * API Key 或接口地址；历史运行（0022 之前）缺省或为 null。
+   */
+  modelSnapshot?: RunStepModelSnapshot | null;
 }
 
 export interface RunView {
@@ -204,6 +216,11 @@ export interface RunView {
    * response. Same shape as the stored scope: `{ mode, n?, itemKeys? }`.
    */
   trialScope?: TrialScope;
+  /**
+   * 本次运行启动时冻结的全步骤模型决策（Issue #64，`runs.model_snapshot`）。展示运行历史里
+   * 每步「本次使用」的渠道名与模型显示名；旧运行缺省或为 null。
+   */
+  modelSnapshot?: RunModelSnapshotV1 | null;
 }
 
 export interface RunSummary {
@@ -402,6 +419,11 @@ export interface StartRunRequest {
    * element edge fans a list out; absent means a formal full run.
    */
   trialScope?: TrialScope;
+  /**
+   * 仅本次运行的步骤模型替换（Issue #64）：key 为 stepNodeId，只影响本次运行的模型门禁与
+   * 冻结快照，不改写工作流草稿。缺省时按草稿及工作区默认模型解析。
+   */
+  modelOverrides?: StartRunModelOverrides;
   /**
    * Frozen intermediate lists to reuse (Issue #52 stage B), keyed by artifact node id ->
    * frozen list id. Downstream trial runs skip the frozen producer and consume these bytes.
@@ -769,7 +791,8 @@ export type ApiErrorCode =
    * `model_kind_unsupported`). Kept in the union only because the current model-centre UI still
    * carries a switch arm for it; remove together with that arm.
    */
-  | 'protocol_unsupported';
+  | 'protocol_unsupported'
+  | ModelLifecycleErrorCode;
 
 /** `GET /api/providers` — the channels plus whether this deployment lets the UI edit them. */
 export interface ProvidersResponse {
@@ -797,9 +820,25 @@ export interface UpdateProviderRequest {
   sortOrder?: number;
 }
 
-/** `GET /api/models` — the model library. */
+/** One model's workflow-reference summary (Issue #64 T3-A). */
+export interface ModelReferencesView {
+  count: number;
+  workflowNames: string[];
+  isDefault: boolean;
+  defaultRoles: ('llm' | 'image')[];
+}
+
+/**
+ * `GET /api/models` — the model library.
+ *
+ * `references` and `readiness` are additive (Issue #64): the settings list shows the reference
+ * badge and the workbench preflight needs a per-model runnability verdict without a second call.
+ */
 export interface ModelsResponse {
-  models: ModelView[];
+  models: (ModelView & {
+    references?: ModelReferencesView;
+    readiness?: ModelReadiness;
+  })[];
 }
 
 export interface CreateModelRequest {

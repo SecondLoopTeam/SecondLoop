@@ -298,3 +298,53 @@ describe('computeInputHash item dimension (Issue #52 stage B)', () => {
     expect(v1).not.toBe(v2);
   });
 });
+
+describe('computeInputHash model binding (Issue #64)', () => {
+  const base: Parameters<typeof computeInputHash>[0] = {
+    upstreamArtifactHashes: ['h1'],
+    sourceIdentity: 'skill:x@1.0.0',
+    nodeConfig: { tone: 'x' },
+    blackboardContentHash: 'bb',
+    humanRevisionInstructions: [],
+    loopIteration: 0,
+  };
+
+  it('keeps the hash byte-identical when the binding is omitted', () => {
+    // An omitted binding is dropped by canonicalJson, so a step with no models keeps the exact
+    // pre-#64 key its cached artifacts were stored under.
+    expect(computeInputHash(base)).toBe(
+      computeInputHash({ ...base, modelBinding: undefined }),
+    );
+  });
+
+  it('misses the cache when only the step model binding changes', () => {
+    const text = computeInputHash({
+      ...base,
+      modelBinding: { llm: { modelId: 'mid-text', source: 'user_selected' } },
+    });
+    const vision = computeInputHash({
+      ...base,
+      modelBinding: { llm: { modelId: 'mid-vision', source: 'user_selected' } },
+    });
+    expect(text).not.toBe(vision);
+    expect(text).not.toBe(computeInputHash(base));
+  });
+
+  it('canonicalizes key order so an equivalent binding hashes the same', () => {
+    const one = computeInputHash({
+      ...base,
+      modelBinding: {
+        llm: { modelId: 'mid-text', source: 'user_selected' },
+        image: { modelId: 'img-a', source: 'default' },
+      },
+    });
+    const reordered = computeInputHash({
+      ...base,
+      modelBinding: {
+        image: { source: 'default', modelId: 'img-a' },
+        llm: { source: 'user_selected', modelId: 'mid-text' },
+      },
+    });
+    expect(one).toBe(reordered);
+  });
+});

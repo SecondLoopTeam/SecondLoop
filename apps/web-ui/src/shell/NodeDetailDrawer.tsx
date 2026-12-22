@@ -42,6 +42,7 @@ import type { ItemApprovalBody, NodeItemsResponse, SampleTrialResponse } from '.
 import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
 import { StepModelSection } from './model-badge/StepModelSection.js';
 import { stepConfig } from './model-badge/catalog.js';
+import { RunStepModelUsage } from './run-history-model/RunStepModelUsage.js';
 import type { ModelCatalog } from './model-badge/types.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
@@ -652,11 +653,14 @@ function StepOverview(
   const concurrencyLane = laneForStep(graph, node.id);
   const itemsResponse = props.itemsByNode?.[node.id];
 
+  const runNode = props.run?.nodes.find((entry) => entry.nodeId === node.id);
+
   return (
     <div className="space-y-space-lg">
       <p className="font-body-md text-body-md leading-relaxed text-text-secondary">
         {stepPurpose(node, skill)}
       </p>
+      <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
 
       {concurrencyLane === undefined ? null : (
         <ConcurrencyStepPanel
@@ -1798,6 +1802,7 @@ function StepHistory(props: {
 
   return (
     <div className="flex flex-col gap-3" data-step-process="true">
+      <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
       <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />
       <ProcessLogs
         nodeId={node.id}

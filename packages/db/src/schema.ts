@@ -35,6 +35,7 @@ import type {
   SkillVariantPackage,
   TrialScope,
   VisionState,
+  RunModelSnapshotV1,
 } from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
@@ -83,6 +84,12 @@ export const runs = pgTable(
      * row id. A run carrying one skips that upstream producer and reuses the frozen list.
      */
     frozenLists: jsonb('frozen_lists').$type<Record<string, string> | null>(),
+    /**
+     * Frozen per-step model binding snapshot (Issue #64, Ticket 3), shape
+     * `RunModelSnapshotV1`. Nullable: runs created before 0022 have none. Never carries an
+     * API key or endpoint — only the resolved model metadata and effective thinking params.
+     */
+    modelSnapshot: jsonb('model_snapshot').$type<RunModelSnapshotV1 | null>(),
     status: text('status').notNull(),
     /**
      * Operator bookmark (Issue #52 milestone 1). A favourite run is never pruned by the

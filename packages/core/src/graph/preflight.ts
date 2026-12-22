@@ -1,8 +1,8 @@
 import type {
   ProviderRole,
-  SettingsResponse,
   SkillSummary,
 } from '../api/contract.js';
+import type { StartRunModelOverrides } from '../contracts/model-lifecycle.js';
 import type { BrowserProfileSummary } from '../contracts/browser.js';
 import { normalizeHostname, skillDeclaresBrowserTools } from '../contracts/browser.js';
 import type { GraphIR, StepNode } from '../contracts/graph.js';
@@ -19,7 +19,24 @@ import { registrableDomain } from '../contracts/site-domain.js';
 import { matchesProxyDomainPattern } from '../ports/proxy-rules.js';
 import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 import { describeGraphIssue, describeTypeDiagnostic, graphIssueCategoryLabel } from './humanize.js';
+import {
+  evaluateModelPreflight,
+  type ModelReadySet,
+  type RunModelCatalog,
+} from './model-preflight.js';
 import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topology.js';
+
+/**
+ * The preflight input with the Issue #64 model catalogue attached.
+ *
+ * `modelCatalog` and `modelReadySet` are optional so older callers keep compiling; when absent
+ * the run gate emits no model items (the deprecated global role check is no longer consulted).
+ */
+export interface EvaluatePreflightInput extends PreflightInput {
+  modelCatalog?: RunModelCatalog;
+  modelReadySet?: ModelReadySet;
+  modelOverrides?: StartRunModelOverrides;
+}
 
 /**
  * Pure pre-run check over the current draft and the environment it depends on.
@@ -47,30 +64,13 @@ function skillForStep(
   return skills.find((skill) => skill.name === skillId);
 }
 
-function stepProducesImage(step: StepNode, graph: GraphIR): boolean {
-  return graph.edges.some((edge) => {
-    if (edge.source !== step.id || edge.direction !== 'step_to_artifact') return false;
-    const target = graph.nodes.find((node) => node.id === edge.target);
-    return target !== undefined && isArtifactNode(target) && target.dataType.media === 'image';
-  });
-}
-
-function firstStepForRole(
-  graph: GraphIR,
-  skills: readonly SkillSummary[],
-  role: ProviderRole,
-): StepNode | undefined {
-  const steps = graph.nodes.filter(isStepNode);
-  if (role === 'agent') return steps.find((step) => step.executionTier === 'agentic');
-  if (role === 'fast_text') return steps.find(stepNeedsFastText);
-  return steps.find(
-    (step) =>
-      (step.kind === 'skill' &&
-        skillForStep(step, skills)?.allowedTools.includes('generate_image') === true) ||
-      stepProducesImage(step, graph),
-  );
-}
-
+/**
+ * @deprecated Ticket 2/3 transition. Global three-role readiness is superseded by per-step
+ * model resolution (`resolveRunModels` + `ModelResolutionPort.ready()`); the run gate no longer
+ * consults it. The only remaining caller is `workflow-templates.ts`, which uses it to populate a
+ * template's advisory `requirements.roles` display metadata — not as a gate. Kept exported for
+ * that metadata and so existing callers compile.
+ */
 export function requiredRolesForGraph(
   graph: GraphIR,
   skills: readonly SkillSummary[],
@@ -98,41 +98,6 @@ export function requiredRolesForGraph(
   if (needsImage) roles.push('image');
 
   return roles;
-}
-
-function readyKeyForRole(role: ProviderRole): keyof SettingsResponse['ready'] {
-  if (role === 'fast_text') return 'fastText';
-  return role;
-}
-
-function modelCopy(
-  role: ProviderRole,
-  stepLabel: string,
-  settings: SettingsResponse | null,
-): { title: string; message: string } {
-  const missing = settings === null;
-  if (role === 'agent') {
-    return {
-      title: '模型凭据未配置',
-      message: missing
-        ? `当前流程包含需要 AI 模型执行的步骤（如「${stepLabel}」），尚未读取到模型设置，请检查后重试`
-        : `当前流程包含需要 AI 模型执行的步骤（如「${stepLabel}」），请先配置模型凭据`,
-    };
-  }
-  if (role === 'fast_text') {
-    return {
-      title: '文本模型未配置',
-      message: missing
-        ? `当前流程包含需要文本模型执行的步骤（如「${stepLabel}」），尚未读取到模型设置，请检查后重试`
-        : `当前流程包含需要文本模型执行的步骤（如「${stepLabel}」），请先配置文本模型`,
-    };
-  }
-  return {
-    title: '生图渠道未配置',
-    message: missing
-      ? `「${stepLabel}」需要生图模型，尚未读取到模型设置，请检查后重试`
-      : `「${stepLabel}」需要生图模型，当前尚未配置`,
-  };
 }
 
 function uniqueTypeId(
@@ -427,13 +392,14 @@ function proxyFindings(
   return { blocks, suggestions };
 }
 
-export function evaluatePreflight(input: PreflightInput): PreflightReport {
-  const { graph, settings, skills, skillsUnavailable, browserProfiles, accounts, proxy } = input;
+export function evaluatePreflight(input: EvaluatePreflightInput): PreflightReport {
+  const { graph, skills, skillsUnavailable, browserProfiles, accounts, proxy } = input;
 
   const structureBlocks: PreflightItem[] = [];
   const typeBlocks: PreflightItem[] = [];
   const skillBlocks: PreflightItem[] = [];
   const modelBlocks: PreflightItem[] = [];
+  const modelSuggestions: PreflightItem[] = [];
   const typeSuggestions: PreflightItem[] = [];
   const browserSuggestions: PreflightItem[] = [];
   const accountBlocks: PreflightItem[] = [];
@@ -536,23 +502,17 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
     }
   }
 
-  for (const role of requiredRolesForGraph(graph, skills)) {
-    const step = firstStepForRole(graph, skills, role);
-    const stepLabel = step?.label ?? '相关步骤';
-    const ready = settings === null ? false : settings.ready[readyKeyForRole(role)];
-    if (settings !== null && ready !== false) continue;
-    const copy = modelCopy(role, stepLabel, settings);
-    modelBlocks.push({
-      id: `block:model:${role}`,
-      severity: 'block',
-      category: 'model',
-      title: copy.title,
-      message: copy.message,
-      action: {
-        kind: 'open-models',
-        role: role === 'fast_text' ? 'fast_text' : role,
-      },
+  // Issue #64: per-step model readiness replaces the Ticket 1 global role gate. The same
+  // pure resolution the server hard gate and the runtime use drives blocks and vision hints.
+  if (input.modelCatalog !== undefined && input.modelReadySet !== undefined) {
+    const modelReport = evaluateModelPreflight({
+      graph,
+      catalog: input.modelCatalog,
+      readySet: input.modelReadySet,
+      ...(input.modelOverrides === undefined ? {} : { modelOverrides: input.modelOverrides }),
     });
+    modelBlocks.push(...modelReport.blocks);
+    modelSuggestions.push(...modelReport.suggestions);
   }
 
   // Named-account findings (3A). When the caller supplies `accounts`, the richer account
@@ -662,6 +622,7 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
     input.blackboard === undefined ? [] : sharedSettingsSuggestions(input.blackboard);
   const suggestions = [
     ...typeSuggestions,
+    ...modelSuggestions,
     ...sharedSuggestions,
     ...browserSuggestions,
     ...accountSuggestions,

@@ -1,0 +1,19 @@
+{
+  "targetType": "web",
+  "name": "run-history-model",
+  "description": "Issue #64 T3-C 运行历史模型快照：工作流 4 打开『运行数据』面板，每个步骤行清晰展示『本次使用：频道 A（Mock 上游） · 模型（思考档）』快照，不含任何密钥/地址。夹具：{{w4}} 有 5 条成功历史 Run；默认展示最近一次（#5，s-1 轻快·纯文本 低）。可重复。",
+  "url": "{{baseUrl}}/?graph={{w4}}",
+  "liveVerifiedAt": "2026-12-22T20:30:00+08:00",
+  "steps": [
+    { "name": "viewport-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "settle", "action": "wait", "ms": 2000 },
+    { "name": "open-run-data", "action": "click", "target": "运行数据" },
+    { "name": "panel-settle", "action": "wait", "ms": 900 },
+    { "name": "usage-line-present", "action": "assert", "expect": { "visible": "[data-run-model-usage=\"true\"]" } },
+    { "name": "usage-channel", "action": "assert", "expect": { "text": "本次使用：频道 A（Mock 上游）" } },
+    { "name": "usage-model", "action": "assert", "expect": { "text": "轻快·纯文本（低）" } },
+    { "name": "usage-default-model", "action": "assert", "expect": { "text": "强推理·多模态" } },
+    { "name": "no-secret-url", "action": "assert", "expect": { "text": "频道 A（Mock 上游）" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

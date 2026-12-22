@@ -60,6 +60,7 @@ export function rehashPlannedStepForVariant(
     ...(planned.itemKey === undefined ? {} : { itemKey: planned.itemKey }),
     ...(params.attempt === undefined ? {} : { attempt: params.attempt }),
     actualVariantHash: actualVariantHash(node),
+    modelBinding: node.models,
   });
   return { ...planned, node, inputHash };
 }

@@ -1,0 +1,31 @@
+{
+  "targetType": "web",
+  "name": "model-guard",
+  "description": "Issue #64 T3-A 模型引用保护：设置中心『模型与外观』模型卡显示真实『被 N 个工作流引用』徽标与『主 Agent 默认 / 已停用』标识；点击被引用模型的启用开关弹出受影响工作流清单二次确认（含『仍要停用』，非删除语义），取消后模型保持启用。非破坏、可重复。夹具：频道A 下 mid-text 被 3 个工作流引用、mid-vision 为主 Agent 默认、mid-retired 已停用。",
+  "url": "{{baseUrl}}/",
+  "liveVerifiedAt": "2026-12-22T20:30:00+08:00",
+  "steps": [
+    { "name": "viewport-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "settle", "action": "wait", "ms": 1800 },
+    { "name": "open-settings", "action": "click", "target": "button[aria-label=\"设置\"]" },
+    { "name": "settings-settle", "action": "wait", "ms": 900 },
+    { "name": "models-heading", "action": "assert", "expect": { "text": "模型与外观" } },
+    { "name": "ref-badge-generic", "action": "assert", "expect": { "text": "个工作流引用" } },
+    { "name": "ref-count-3", "action": "assert", "expect": { "text": "被 3 个工作流引用" } },
+    { "name": "ref-title-tooltip", "action": "assert", "expect": { "visible": "[aria-label^=\"被 3 个工作流引用：\"]" } },
+    { "name": "default-badge", "action": "assert", "expect": { "text": "主 Agent 默认" } },
+    { "name": "retired-badge", "action": "assert", "expect": { "text": "已停用" } },
+    { "name": "open-disable-guard", "action": "click", "target": "button[aria-label=\"启用 轻快·纯文本\"]" },
+    { "name": "guard-settle", "action": "wait", "ms": 700 },
+    { "name": "guard-title", "action": "assert", "expect": { "text": "确认停用模型 轻快·纯文本" } },
+    { "name": "guard-affected", "action": "assert", "expect": { "text": "受影响的工作流" } },
+    { "name": "guard-count", "action": "assert", "expect": { "text": "3 个工作流引用" } },
+    { "name": "guard-list-name", "action": "assert", "expect": { "text": "运行前失效替换（S3A）" } },
+    { "name": "guard-confirm-verb", "action": "assert", "expect": { "text": "仍要停用" } },
+    { "name": "probe-guard-overlap", "action": "assert", "probe": ["overlap"] },
+    { "name": "cancel-guard", "action": "click", "target": "取消" },
+    { "name": "cancel-settle", "action": "wait", "ms": 500 },
+    { "name": "still-enabled", "action": "assert", "expect": { "text": "被 3 个工作流引用" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

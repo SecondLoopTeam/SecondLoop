@@ -176,6 +176,7 @@ export {
 } from './humanize.js';
 
 export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
+export type { EvaluatePreflightInput } from './preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
 
@@ -213,6 +214,27 @@ export {
   applyStepModelPatch,
   resolveStepModels,
 } from './step-models.js';
+
+export type {
+  ModelPreflightBlockItem,
+  ModelPreflightInput,
+  ModelPreflightReport,
+  ModelPreflightSuggestItem,
+  ModelReadySet,
+  ResolvedRunStepModels,
+  ResolveRunModelsResult,
+  RunModelCatalog,
+  RunModelCatalogDefaults,
+  RunModelCatalogEntry,
+  RunModelResolution,
+} from './model-preflight.js';
+export {
+  applyModelOverridesToSteps,
+  buildModelSnapshotV1,
+  evaluateModelPreflight,
+  modelCapabilitiesFingerprint,
+  resolveRunModels,
+} from './model-preflight.js';
 
 export { resolveEnvironmentRef } from './env-resolution.js';
 export type {

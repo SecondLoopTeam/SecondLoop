@@ -22,6 +22,7 @@ import type {
   ReasoningEffort,
   VisionState,
 } from '../models/types.js';
+import type { ModelReferenceSummary } from '../contracts/model-lifecycle.js';
 
 /** Per-model-count summary shown on a provider card. */
 export interface ProviderModelCounts {
@@ -207,8 +208,14 @@ export interface ModelCatalogPort {
   readDefaults(): Promise<ModelDefaultsView>;
   writeDefaults(patch: ModelDefaultsView): Promise<ModelDefaultsView>;
   listForAgent(): Promise<ModelDescriptor[]>;
-  /** #64 will implement reference counting; optional this cycle. */
-  countReferences?(): Promise<Record<string, number>>;
+  /**
+   * Issue #64 delete/disable guards (T3-A implements): count the workflows whose step model
+   * bindings and the workspace defaults still reference `modelId`.
+   *
+   * Optional during the Ticket 3 contract-lock step so every existing adapter keeps compiling;
+   * absent means the catalogue cannot answer the guard question yet.
+   */
+  countReferences?(modelId: string): Promise<ModelReferenceSummary>;
 }
 
 /** One requirement's readiness result. */

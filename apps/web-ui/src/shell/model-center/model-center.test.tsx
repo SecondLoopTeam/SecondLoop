@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ModelView, ProviderView } from '@secondloop/core';
+import type { ModelsResponse, ModelView, ProviderView } from '@secondloop/core';
 
 const api = vi.hoisted(() => ({
   listProviders: vi.fn(),
@@ -68,7 +68,13 @@ function provider(over: Partial<ProviderView> = {}): ProviderView {
   };
 }
 
-function model(over: Partial<ModelView> = {}): ModelView {
+/** A model row with the additive Issue #64 fields the settings list now renders. */
+type ModelFixture = ModelView & {
+  references?: NonNullable<ModelsResponse['models'][number]['references']>;
+  readiness?: NonNullable<ModelsResponse['models'][number]['readiness']>;
+};
+
+function model(over: Partial<ModelFixture> = {}): ModelFixture {
   return {
     id: 'm1',
     providerId: 'p1',
@@ -242,13 +248,18 @@ describe('供应商渠道 · CRUD, toggle, probe', () => {
     });
   });
 
-  it('toggles a provider off through updateProvider', async () => {
+  it('toggles a provider off through the disable confirmation', async () => {
     const container = await mount();
     const sw = container.querySelector(
       '[role="switch"][aria-label="启用 OpenAI 官方"]',
     ) as HTMLButtonElement;
     await act(async () => {
       sw.click();
+    });
+    const dialog = container.querySelector('[role="alertdialog"]');
+    if (dialog === null) throw new Error('disable dialog not shown');
+    await act(async () => {
+      buttonWithin(dialog, '仍要停用').click();
     });
     await flush();
     expect(api.updateProvider).toHaveBeenCalledWith('p1', { enabled: false });
@@ -274,14 +285,17 @@ describe('供应商渠道 · CRUD, toggle, probe', () => {
     expect(container.textContent).toContain('鉴权失败：API Key 无效');
   });
 
-  it('deletes a provider after confirmation', async () => {
+  it('deletes a channel whose models are all disabled and unreferenced after confirmation', async () => {
+    api.listModels.mockResolvedValue({
+      models: [model({ enabled: false }), imageModel({ enabled: false })],
+    });
     const container = await mount();
     await act(async () => {
       buttonByText(container, '删除').click();
     });
     const dialog = container.querySelector('[role="alertdialog"]');
     if (dialog === null) throw new Error('confirm dialog not shown');
-    expect(dialog.textContent).toContain('该渠道下仍有模型时无法删除，请先删除或迁移模型。');
+    expect(dialog.textContent).toContain('确定删除渠道「OpenAI 官方」？此操作不可撤销。');
     await act(async () => {
       buttonWithin(dialog, '删除').click();
     });
@@ -860,5 +874,213 @@ describe('R3 polish', () => {
     expect(describeModelError(new Error('Failed to fetch'))).toBe(
       '无法连接服务器，请检查网络后重试',
     );
+  });
+});
+
+describe('S3B 引用徽标、停用保护与硬删 409', () => {
+  const referencedModel = (over: Partial<ModelFixture> = {}): ModelFixture =>
+    model({
+      references: {
+        count: 2,
+        workflowNames: ['小红书爆款图文', '每日抖音采集'],
+        isDefault: false,
+        defaultRoles: [],
+      },
+      readiness: { ref: 'm1', ok: true },
+      ...over,
+    });
+
+  function dialogOf(container: HTMLElement): HTMLElement {
+    const dialog = container.querySelector('[role="alertdialog"]');
+    if (dialog === null) throw new Error('guard dialog not shown');
+    return dialog as HTMLElement;
+  }
+
+  function buttonTexts(root: ParentNode): string[] {
+    return Array.from(root.querySelectorAll('button')).map(
+      (button) => button.textContent?.trim() ?? '',
+    );
+  }
+
+  it('renders the reference-count badge with its workflow list and the default-role badge', async () => {
+    api.listModels.mockResolvedValue({
+      models: [
+        referencedModel({
+          references: {
+            count: 2,
+            workflowNames: ['小红书爆款图文', '每日抖音采集'],
+            isDefault: true,
+            defaultRoles: ['llm'],
+          },
+        }),
+      ],
+    });
+    const container = await mount();
+    expect(container.textContent).toContain('被 2 个工作流引用');
+    expect(container.textContent).toContain('主 Agent 默认');
+    const badge = Array.from(container.querySelectorAll('[title]')).find((element) =>
+      (element.getAttribute('title') ?? '').includes('小红书爆款图文'),
+    );
+    expect(badge).toBeTruthy();
+    expect(badge?.getAttribute('aria-label')).toContain('每日抖音采集');
+  });
+
+  it('shows 已停用 for a disabled model and the Chinese readiness reason for an unavailable one', async () => {
+    api.listModels.mockResolvedValue({
+      models: [
+        model({ id: 'm1', enabled: false, displayName: '已停模型', readiness: { ref: 'm1', ok: false, reason: 'disabled' } }),
+        model({
+          id: 'm3',
+          displayName: '无密钥模型',
+          modelKey: 'gpt-keyless',
+          enabled: true,
+          readiness: {
+            ref: 'm3',
+            ok: false,
+            reason: 'no_key',
+            message: '该渠道还没有配置 API Key。',
+          },
+        }),
+      ],
+    });
+    const container = await mount();
+    expect(container.textContent).toContain('已停用');
+    expect(container.textContent).toContain('该渠道还没有配置 API Key。');
+  });
+
+  it('lists affected workflows in the disable confirmation and PATCHes only after 仍要停用', async () => {
+    api.listModels.mockResolvedValue({ models: [referencedModel()] });
+    const container = await mount();
+    const sw = container.querySelector(
+      '[role="switch"][aria-label="启用 GPT-4.1"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sw.click();
+    });
+    expect(api.updateModel).not.toHaveBeenCalled();
+    const dialog = dialogOf(container);
+    expect(dialog.textContent).toContain('确认停用模型 GPT-4.1？');
+    expect(dialog.textContent).toContain('该模型当前正在被 2 个工作流使用');
+    expect(dialog.textContent).toContain('小红书爆款图文');
+    expect(dialog.textContent).toContain('每日抖音采集');
+    expect(dialog.textContent).toContain('2 个工作流引用');
+    await act(async () => {
+      buttonWithin(dialog, '仍要停用').click();
+    });
+    await flush();
+    expect(api.updateModel).toHaveBeenCalledWith('m1', { enabled: false });
+  });
+
+  it('opens the blocked dialog directly from local references without calling DELETE', async () => {
+    api.listModels.mockResolvedValue({
+      models: [referencedModel({ references: { count: 0, workflowNames: [], isDefault: true, defaultRoles: ['llm'] } })],
+    });
+    const container = await mount();
+    const del = container.querySelector('button[aria-label="删除"]') as HTMLButtonElement;
+    await act(async () => {
+      del.click();
+    });
+    expect(api.deleteModel).not.toHaveBeenCalled();
+    const dialog = dialogOf(container);
+    expect(dialog.textContent).toContain('无法删除默认模型 GPT-4.1');
+    expect(dialog.textContent).toContain('主 Agent 默认模型');
+    expect(buttonTexts(dialog)).not.toContain('强制删除');
+  });
+
+  it('renders a model_referenced 409 with its workflows and no force-delete button', async () => {
+    api.deleteModel.mockRejectedValue(
+      new ModelHttpError(
+        409,
+        'model_referenced',
+        '该模型仍被 2 个工作流引用（小红书爆款图文、每日抖音采集），请先解除绑定或停用后再删除。',
+        {
+          workflowIds: ['g1', 'g2'],
+          workflowNames: ['小红书爆款图文', '每日抖音采集'],
+          isDefault: false,
+          defaultRoles: [],
+        },
+      ),
+    );
+    const container = await mount();
+    await act(async () => {
+      (container.querySelector('button[aria-label="删除"]') as HTMLButtonElement).click();
+    });
+    const confirm = dialogOf(container);
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    const dialog = dialogOf(container);
+    expect(dialog.textContent).toContain('无法删除被引用的模型 GPT-4.1');
+    expect(dialog.textContent).toContain('该模型仍被 2 个工作流引用');
+    expect(dialog.textContent).toContain('小红书爆款图文');
+    expect(dialog.textContent).toContain('请先在工作流中解除对该模型的绑定');
+    const labels = buttonTexts(dialog);
+    expect(labels).not.toContain('强制删除');
+    expect(labels).not.toContain('删除');
+  });
+
+  it('renders a model_is_default 409 guiding the operator to switch the default first', async () => {
+    api.deleteModel.mockRejectedValue(
+      new ModelHttpError(
+        409,
+        'model_is_default',
+        '该模型正作为主 Agent 默认模型使用，请先切换默认模型后再删除。',
+        { workflowIds: [], workflowNames: [], isDefault: true, defaultRoles: ['llm'] },
+      ),
+    );
+    const container = await mount();
+    await act(async () => {
+      (container.querySelector('button[aria-label="删除"]') as HTMLButtonElement).click();
+    });
+    const confirm = dialogOf(container);
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    const dialog = dialogOf(container);
+    expect(dialog.textContent).toContain('无法删除默认模型 GPT-4.1');
+    expect(dialog.textContent).toContain('请先在「系统默认模型」中切换默认模型后再删除');
+    expect(buttonTexts(dialog)).not.toContain('强制删除');
+  });
+
+  it('renders a provider_has_models 409 listing models, marking referenced ones, no force delete', async () => {
+    api.listModels.mockResolvedValue({
+      models: [model({ enabled: false }), imageModel({ enabled: false })],
+    });
+    api.deleteProvider.mockRejectedValue(
+      new ModelHttpError(
+        409,
+        'provider_has_models',
+        '该渠道下仍有 1 个已启用模型、1 个被工作流或默认设置引用的模型，请先停用并解除引用、或迁移后再删除渠道。',
+        { modelIds: ['m1', 'm2'], referencedModelIds: ['m1'] },
+      ),
+    );
+    const container = await mount();
+    await act(async () => {
+      buttonByText(container, '删除').click();
+    });
+    const confirm = dialogOf(container);
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    const dialog = dialogOf(container);
+    expect(dialog.textContent).toContain('无法删除渠道 OpenAI 官方');
+    expect(dialog.textContent).toContain('GPT-4.1');
+    expect(dialog.textContent).toContain('GPT-Image-1');
+    expect(dialog.textContent).toContain('被引用');
+    expect(buttonTexts(dialog)).not.toContain('强制删除');
+  });
+
+  it('keeps a disabled default model selectable and warns in the defaults section', async () => {
+    api.listModels.mockResolvedValue({ models: [model({ enabled: false })] });
+    api.getModelDefaults.mockResolvedValue({ defaults: { llmModelId: 'm1' } });
+    const container = await mount();
+    const select = container.querySelector('#default-agent-model') as HTMLSelectElement;
+    expect(select.value).toBe('m1');
+    const option = select.querySelector('option[value="m1"]') as HTMLOptionElement;
+    expect(option.textContent).toContain('（已停用）');
+    expect(container.textContent).toContain('当前默认模型已停用');
   });
 });
