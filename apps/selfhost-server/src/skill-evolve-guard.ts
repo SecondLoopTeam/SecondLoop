@@ -1436,7 +1436,10 @@ function decorateSkillEvolutionState(
     }
     const attemptViews = attemptsByNode.get(nodeId);
     if (attemptViews !== undefined && attemptViews.attempts.length > 0) {
-      const latest = attemptViews.attempts[0];
+      // `latestAttempt` drives the canvas card's four states. A `skipped` row is a guard
+      // footprint (e.g. `min_interval` right after a failed attempt), not an execution
+      // outcome; letting it win would hide the failure the operator still has to read.
+      const latest = attemptViews.attempts.find((view) => view.status !== 'skipped');
       if (latest !== undefined) state.latestAttempt = latest;
       state.attempts = attemptViews.attempts;
       // The proposal rows contributed their own applied/pending unread count above; a failed
@@ -1448,6 +1451,7 @@ function decorateSkillEvolutionState(
       state.pending !== undefined ||
       state.running !== undefined ||
       state.latestAttempt !== undefined ||
+      state.attempts !== undefined ||
       (state.unreadCount ?? 0) > 0
     ) {
       nodes[nodeId] = state;

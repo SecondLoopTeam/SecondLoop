@@ -413,12 +413,17 @@ export interface SkillEvolutionNodeState {
     lastInterrupted?: { acquiredAt: string; expiredAt: string };
   };
   /**
-   * The node's newest attempt, whatever its status (newest by `createdAt` desc). Lets the
-   * canvas card show the four states (`running` / `applied` / `pending` / `failed`) without a
-   * second request.
+   * The node's newest non-`skipped` execution attempt (newest by `createdAt` desc). `skipped`
+   * rows are guard footprints (e.g. `min_interval`), not outcomes, so they never become
+   * `latestAttempt`; absent when the node has no non-skipped attempt. Lets the canvas card
+   * show the four states (`running` / `applied` / `pending` / `failed`) without a second
+   * request.
    */
   latestAttempt?: SkillEvolutionAttemptView;
-  /** The node's most recent attempts (newest first, at most 20). */
+  /**
+   * The node's most recent attempts (newest first, at most 20), including `skipped` rows for
+   * history/debugging (`latestAttempt` is the newest non-skipped one).
+   */
   attempts?: SkillEvolutionAttemptView[];
   /**
    * Records the operator has not read yet: `applied`/`pending` proposals with no

@@ -964,6 +964,60 @@ describe('failed attempts on the state and records surfaces (Issue #68 P0-1)', (
     });
   });
 
+  it('keeps the failed attempt as latestAttempt when a later skipped guard row exists', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedFailedAttempt(deps.db);
+      // A rerun inside the 5-minute interval writes a `skipped(min_interval)` row newer than
+      // the failure. It must stay in `attempts` but never become `latestAttempt`, or the
+      // card's 「优化失败」 badge and unread dot disappear (WP6b regression).
+      await deps.db.insert(skillEvolutionAttempts).values({
+        id: 'sea:run-skip:s-1::1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-skip',
+        attempt: 1,
+        status: 'skipped',
+        reasonCode: 'min_interval',
+        reasonMessage: '距离上次自动优化不足 5 分钟，已跳过本次优化',
+        createdAt: new Date('2026-12-22T12:00:09Z'),
+        finishedAt: new Date('2026-12-22T12:00:09Z'),
+      });
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      const node = body.nodes['s-1'];
+      expect(node?.latestAttempt?.id).toBe(ATTEMPT_ID);
+      expect(node?.latestAttempt?.status).toBe('failed');
+      expect(node?.attempts?.map((attempt) => attempt.status)).toEqual(['skipped', 'failed']);
+      expect(node?.unreadCount).toBe(1);
+    });
+  });
+
+  it('omits latestAttempt when the node only has skipped attempts', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await deps.db.insert(skillEvolutionAttempts).values({
+        id: 'sea:run-skip-only:s-1::1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-skip-only',
+        attempt: 1,
+        status: 'skipped',
+        reasonCode: 'min_interval',
+        reasonMessage: '距离上次自动优化不足 5 分钟，已跳过本次优化',
+        createdAt: new Date('2026-12-22T12:00:09Z'),
+      });
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      expect(body.nodes['s-1']?.latestAttempt).toBeUndefined();
+      // The skipped row itself stays visible in `attempts` for history/debugging.
+      expect(body.nodes['s-1']?.attempts?.map((attempt) => attempt.status)).toEqual(['skipped']);
+      expect(body.nodes['s-1']?.unreadCount ?? 0).toBe(0);
+    });
+  });
+
   it('lists the failed attempt as a merged record, marks it read and clears the counter', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
       await seedFailedAttempt(deps.db);
