@@ -435,6 +435,216 @@ describe('GraphInterpreter cache', () => {
     expect(hashOf(reordered)).toBe(hashOf(base));
     expect(hashOf(base)).toBeDefined();
   });
+
+  it('forces the target step to execute while unrelated steps stay cached', async () => {
+    const { interpreter, repository, eventBus } = harness();
+    const g = fanOutGraph();
+
+    const first = await interpreter.run({
+      runId: 'run-force-1',
+      graph: g,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: succeed(),
+    });
+    seedCache(repository, first);
+    eventBus.events.length = 0;
+
+    const executions: string[] = [];
+    const second = await interpreter.run({
+      runId: 'run-force-2',
+      graph: g,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      forceExecuteNodeIds: new Set(['s-left']),
+      executeNode: async (context) => {
+        executions.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...envelope(context.planned.node.id, context.planned.inputHash),
+            artifactId: `forced-${context.planned.node.id}`,
+            runId: 'run-force-2',
+          },
+        };
+      },
+    });
+
+    // The untouched sibling stays cached; the target and its downstream re-run because the
+    // target's forced input hash changed.
+    expect([...second.cacheHits].sort()).toEqual(['a-brief', 'a-right']);
+    expect(executions).toEqual(['s-left', 's-join']);
+    expect(second.executed).toEqual(['s-left', 's-join']);
+    expect(second.artifactsByNode.get('a-brief')?.artifactId).toBe(
+      first.artifactsByNode.get('a-brief')?.artifactId,
+    );
+    expect(second.artifactsByNode.get('a-left')?.inputHash).not.toBe(
+      first.artifactsByNode.get('a-left')?.inputHash,
+    );
+
+    // Cache hits carry the run the cached bytes came from; fresh outputs do not.
+    const briefHit = eventBus.events.find(
+      (event) => event.nodeId === 'a-brief' && event.kind === 'artifact_ready',
+    );
+    expect(briefHit?.payload['sourceRunId']).toBe('run-tests');
+    const leftReady = eventBus.events
+      .filter((event) => event.nodeId === 'a-left' && event.kind === 'artifact_ready')
+      .at(-1);
+    expect(leftReady?.payload['fromCache']).toBe(false);
+    expect(leftReady?.payload).not.toHaveProperty('sourceRunId');
+  });
+
+  it('forces element items, the whole-step path, and the aggregate lookup in an element graph', async () => {
+    const { interpreter, repository, eventBus } = harness();
+    const LIST: DataTypeSpec = {
+      media: 'json',
+      cardinality: 'list',
+      elementType: { media: 'json', cardinality: 'single' },
+    };
+    const JSON_SINGLE: DataTypeSpec = { media: 'json', cardinality: 'single' };
+    const g = graphOf(
+      [
+        artifactNode('a-src', { dataType: { ...LIST } }),
+        stepNode('s-elem', {
+          inputs: [{ slot: 'item', label: 'item', required: true, dataType: { ...JSON_SINGLE } }],
+          outputs: [{ slot: 'out', label: 'out', required: true, dataType: { ...LIST } }],
+        }),
+        artifactNode('a-mid', { dataType: { ...LIST } }),
+        stepNode('s-after', {
+          inputs: [{ slot: 'items', label: 'items', required: true, dataType: { ...LIST } }],
+          outputs: [{ slot: 'final', label: 'final', required: true, dataType: { ...MD } }],
+        }),
+        artifactNode('a-final'),
+      ],
+      [
+        {
+          ...into('e-src', 'a-src', 's-elem', 'item'),
+          fanout: 'element' as const,
+        },
+        produced('e-mid', 's-elem', 'a-mid', 'out'),
+        into('e-after', 'a-mid', 's-after', 'items'),
+        produced('e-final', 's-after', 'a-final', 'final'),
+      ],
+      'graph-element-force',
+    );
+    const source: ArtifactEnvelope = {
+      ...envelope('a-src', 'source-list-hash'),
+      artifactId: 'artifact-src',
+      type: 'json',
+      items: [
+        { elementId: 'e1', title: 'one' },
+        { elementId: 'e2', title: 'two' },
+      ],
+    };
+    const executeWith = (runId: string, calls: string[]): NodeExecutor => async (context) => {
+      const step = context.planned.node.id;
+      calls.push(`${step}${context.itemKey === undefined ? '' : `#${context.itemKey}`}`);
+      return {
+        status: 'succeeded',
+        artifact: {
+          ...envelope(step, context.planned.inputHash),
+          artifactId: `${runId}:${step}:${context.itemKey ?? 'all'}:${context.planned.inputHash.slice(0, 6)}`,
+          runId,
+          nodeId: context.outputArtifact.id,
+          ...(context.itemKey === undefined ? {} : { itemKey: context.itemKey }),
+          type: context.outputArtifact.id === 'a-mid' ? 'json' : 'markdown',
+        },
+      };
+    };
+
+    const firstCalls: string[] = [];
+    const first = await interpreter.run({
+      runId: 'run-force-elem-1',
+      graph: g,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: executeWith('run-force-elem-1', firstCalls),
+    });
+    expect(first.status).toBe('succeeded');
+    for (const artifact of first.artifactsByNode.values()) {
+      repository.cache.set(artifact.inputHash, artifact);
+    }
+    for (const artifact of first.itemArtifacts?.values() ?? []) {
+      repository.cache.set(artifact.inputHash, artifact);
+    }
+    eventBus.events.length = 0;
+
+    // Forcing the whole step after the aggregate: item and aggregate cache hits still apply.
+    const afterCalls: string[] = [];
+    const wholeForced = await interpreter.run({
+      runId: 'run-force-elem-2',
+      graph: g,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      seedArtifacts: new Map([['a-src', source]]),
+      forceExecuteNodeIds: new Set(['s-after']),
+      executeNode: executeWith('run-force-elem-2', afterCalls),
+    });
+    expect(afterCalls).toEqual(['s-after']);
+    expect(wholeForced.executed).toEqual(['s-after']);
+    expect(wholeForced.cacheHits).toEqual(
+      expect.arrayContaining(['a-mid', 'a-mid#e1', 'a-mid#e2']),
+    );
+
+    // Forcing the element step bypasses both per-item lookups and the aggregate lookup.
+    eventBus.events.length = 0;
+    const elemCalls: string[] = [];
+    const elemForced = await interpreter.run({
+      runId: 'run-force-elem-3',
+      graph: g,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      seedArtifacts: new Map([['a-src', source]]),
+      forceExecuteNodeIds: new Set(['s-elem']),
+      executeNode: executeWith('run-force-elem-3', elemCalls),
+    });
+    // The forced items re-run (bypassing the item lookup), the aggregate is rebuilt (bypassing
+    // the aggregate lookup), and its downstream step invalidates on the new aggregate hash.
+    expect(elemCalls.sort()).toEqual(['s-after', 's-elem#e1', 's-elem#e2']);
+    expect([...elemForced.executed].sort()).toEqual(
+      expect.arrayContaining(['s-elem#e1', 's-elem#e2']),
+    );
+    const aggregateReady = eventBus.events
+      .filter((event) => event.nodeId === 'a-mid' && event.kind === 'artifact_ready')
+      .at(-1);
+    expect(aggregateReady?.payload['fromCache']).toBe(false);
+    expect(elemForced.artifactsByNode.get('a-mid')?.inputHash).not.toBe(
+      first.artifactsByNode.get('a-mid')?.inputHash,
+    );
+  });
+});
+
+describe('GraphInterpreter missing required upstream', () => {
+  it('fails the seeded step in Chinese naming the upstream step and slot', async () => {
+    const { interpreter, eventBus } = harness();
+    const base = linearGraph();
+    const labelled: GraphIR = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.id === 's-draft' ? { ...node, label: '写初稿' } : node,
+      ),
+    };
+
+    const result = await interpreter.run({
+      runId: 'run-missing-port',
+      graph: labelled,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-final'],
+      executeNode: succeed(),
+    });
+
+    const expected =
+      '上游步骤「写初稿」的产物「draft」未产出，无法执行本步骤；请先重跑上游步骤或补齐入口参数。';
+    expect(result.status).toBe('failed');
+    expect(result.executed).toEqual([]);
+    expect(result.errors).toEqual([{ nodeId: 's-final', error: expected }]);
+    const failed = eventBus.events.find(
+      (event) => event.nodeId === 's-final' && event.kind === 'node_failed',
+    );
+    expect(failed?.payload['error']).toBe(expected);
+  });
 });
 
 describe('GraphInterpreter single-node and downstream re-runs', () => {
@@ -464,6 +674,9 @@ describe('GraphInterpreter single-node and downstream re-runs', () => {
       blackboard: blackboard(),
       workspaceId: 'ws-tests',
       startNodeIds: ['s-final'],
+      // Upstream of a partial re-run comes from the ancestor chain; a required input port
+      // with no upstream artifact now fails the seed explicitly (Issue #68 D1).
+      seedArtifacts: new Map([['a-draft', envelope('a-draft', 'base-draft')]]),
       executeNode: succeed(),
     });
 
@@ -1024,8 +1237,12 @@ describe('GraphInterpreter human relay', () => {
       // The relay continuation is seeded at the failed producer step and reaches downstream.
       startNodeIds: ['s-draft'],
       scope: 'downstream',
-      // What `loadExistingArtifacts` seeds: the relay row at the target artifact node.
-      seedArtifacts: new Map([['a-draft', relay]]),
+      // What `loadExistingArtifacts` seeds: the ancestor entry input and the relay row at the
+      // target artifact node.
+      seedArtifacts: new Map([
+        ['a-topic', envelope('a-topic', 'entry-topic')],
+        ['a-draft', relay],
+      ]),
       executeNode: async (context) => {
         const id = context.planned.node.id;
         executed.push(id);
@@ -1077,7 +1294,10 @@ describe('GraphInterpreter human relay', () => {
       workspaceId: 'ws-tests',
       startNodeIds: ['s-draft'],
       scope: 'downstream',
-      seedArtifacts: new Map([['a-draft', manual]]),
+      seedArtifacts: new Map([
+        ['a-topic', envelope('a-topic', 'entry-topic')],
+        ['a-draft', manual],
+      ]),
       executeNode: async (context) => {
         executed.push(context.planned.node.id);
         return {
@@ -1113,7 +1333,10 @@ describe('GraphInterpreter human relay', () => {
       workspaceId: 'ws-tests',
       startNodeIds: ['s-draft'],
       scope: 'downstream',
-      seedArtifacts: new Map([['a-draft', baseRelay]]),
+      seedArtifacts: new Map([
+        ['a-topic', envelope('a-topic', 'entry-topic')],
+        ['a-draft', baseRelay],
+      ]),
       executeNode: async (context) => {
         const id = context.planned.node.id;
         executed.push(id);
@@ -1177,7 +1400,10 @@ describe('GraphInterpreter human relay', () => {
       workspaceId: 'ws-tests',
       startNodeIds: ['s-multi'],
       scope: 'downstream',
-      seedArtifacts: new Map([['a-y', relay]]),
+      seedArtifacts: new Map([
+        ['a-topic', envelope('a-topic', 'entry-topic')],
+        ['a-y', relay],
+      ]),
       executeNode: async (context) => {
         const id = context.planned.node.id;
         executed.push(id);

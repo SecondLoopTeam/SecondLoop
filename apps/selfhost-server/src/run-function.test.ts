@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createSelfhostRepository } from '@secondloop/adapters-selfhost';
 import {
   GraphInterpreter,
   SKILL_EVOLVE_REQUESTED_EVENT,
@@ -17,6 +18,8 @@ import {
 import type { Dependencies } from './deps.js';
 import {
   ItemApprovalPump,
+  MAX_BASE_RUN_DEPTH,
+  resolveBaseRunChain,
   type ApprovalPumpStep,
   loadExistingArtifacts,
   replayOnceOnlyKeys,
@@ -31,6 +34,8 @@ import {
 } from './run-function.js';
 import { usageFromEvents } from './routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
+import { withDb, type SqlClient } from '../test/run-lifecycle-support.js';
+import { resolveLatestVariantScriptCount } from './skill-run-insights.js';
 
 /**
  * Which stored row a rerun or continuation seeds downstream.
@@ -1087,5 +1092,283 @@ describe('ItemApprovalPump', () => {
     }
     expect(pump.waits).toBe(1);
     expect(pump.pendingKeys).toEqual([]);
+  });
+});
+
+
+const noopSandbox: SandboxPort = {
+  async dispatchSkillJob() {
+    return { jobId: 'unused' };
+  },
+  async steerRunningJob() {},
+  async abortJob() {},
+  async killJob() {},
+};
+
+/**
+ * Issue #68 D1: a forced re-run must produce a NEW artifact row.
+ *
+ * `artifacts_cache_idx` is `(workspace_id, input_hash)` and `seedArtifact` upserts on it. If a
+ * forced execution reused the old hash it would rewrite the old row's `id`/`run_id`, breaking
+ * the source run's `artifact_ready.artifactId` link. Folding `forcedRerunToken` into the forced
+ * step's hash keeps the old row intact and inserts a distinct new one.
+ */
+describe('forced re-run artifact row isolation', () => {
+  it('writes a new artifact row and leaves the old row id/run_id unchanged', async () => {
+    await withDb(async (db, sql) => {
+      const workspaceId = 'ws-force';
+      const repo = createSelfhostRepository({ db, workspaceId });
+      const entry: ArtifactEnvelope = {
+        artifactId: 'entry-art',
+        runId: 'run-old',
+        nodeId: 'a-topic',
+        attempt: 1,
+        inputHash: 'entry-hash',
+        type: 'markdown',
+        summary: 'entry',
+        storageUri: 'sl://local/entry.md',
+        sizeBytes: 10,
+      };
+
+      const runOnce = async (
+        runId: string,
+        artifactId: string,
+        forceExecuteNodeIds?: ReadonlySet<string>,
+      ) => {
+        const eventBus = recordingBus();
+        const interpreter = new GraphInterpreter({
+          sandbox: noopSandbox,
+          eventBus,
+          repository: repo.repository,
+        });
+        return interpreter.run({
+          runId,
+          graph: tinyGraph(),
+          blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+          workspaceId,
+          seedArtifacts: new Map([['a-topic', entry]]),
+          ...(forceExecuteNodeIds === undefined ? {} : { forceExecuteNodeIds }),
+          executeNode: async (context) => {
+            const artifact: ArtifactEnvelope = {
+              artifactId,
+              runId,
+              nodeId: context.outputArtifact.id,
+              attempt: 1,
+              inputHash: context.planned.inputHash,
+              type: 'markdown',
+              summary: `${runId} summary`,
+              storageUri: `sl://local/${runId}.md`,
+              sizeBytes: 12,
+            };
+            await repo.seed.seedArtifact(workspaceId, artifact);
+            return { status: 'succeeded', artifact };
+          },
+        });
+      };
+
+      const first = await runOnce('run-old', 'old-artifact');
+      const oldHash = first.artifactsByNode.get('a-draft')?.inputHash;
+      if (oldHash === undefined) throw new Error('expected old artifact');
+
+      const second = await runOnce('run-new', 'new-artifact', new Set(['s-draft']));
+      const newHash = second.artifactsByNode.get('a-draft')?.inputHash;
+      expect(newHash).toBeDefined();
+      expect(newHash).not.toBe(oldHash);
+
+      const rows = await sql<Array<{ id: string; run_id: string; input_hash: string }>>`
+        SELECT id, run_id, input_hash FROM artifacts WHERE workspace_id = ${workspaceId}
+      `;
+      const oldRow = rows.find((row) => row.id === 'old-artifact');
+      expect(oldRow).toMatchObject({ run_id: 'run-old', input_hash: oldHash });
+      const newRow = rows.find((row) => row.id === 'new-artifact');
+      expect(newRow).toMatchObject({ run_id: 'run-new', input_hash: newHash });
+      expect(rows).toHaveLength(2);
+    });
+  });
+});
+
+async function insertChainRun(
+  sql: SqlClient,
+  id: string,
+  baseRunId: string | null,
+  workspaceId = 'ws-chain',
+): Promise<void> {
+  const graph = { graphId: 'graph-chain', version: 1, blackboardSchemaVersion: 1, nodes: [], edges: [] };
+  const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+  await sql`
+    INSERT INTO runs (
+      id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot,
+      base_run_id, status
+    ) VALUES (
+      ${id}, ${workspaceId}, 'graph-chain', 1,
+      ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb,
+      ${baseRunId}, 'succeeded'
+    )
+  `;
+}
+
+async function insertArtifactRow(
+  sql: SqlClient,
+  input: { id: string; workspaceId: string; runId: string; nodeId: string; inputHash: string },
+): Promise<void> {
+  await sql`
+    INSERT INTO artifacts (
+      id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri,
+      size_bytes, origin, item_key, partial
+    ) VALUES (
+      ${input.id}, ${input.workspaceId}, ${input.runId}, ${input.nodeId}, 1,
+      ${input.inputHash}, 'markdown', ${input.id}, ${`sl://local/${input.id}.md`},
+      10, 'run', '', false
+    )
+  `;
+}
+
+/**
+ * Issue #68 D1: artifact inheritance follows the whole `base_run_id` chain, nearest run first,
+ * and stops at a cycle or after `MAX_BASE_RUN_DEPTH` hops instead of looping forever.
+ */
+describe('resolveBaseRunChain and ancestor artifact inheritance', () => {
+  it('inherits from a three-generation chain, nearest ancestor winning', async () => {
+    await withDb(async (db, sql) => {
+      await insertChainRun(sql, 'run-1', null);
+      await insertChainRun(sql, 'run-2', 'run-1');
+      await insertChainRun(sql, 'run-3', 'run-2');
+      await insertArtifactRow(sql, {
+        id: 'art-run-1',
+        workspaceId: 'ws-chain',
+        runId: 'run-1',
+        nodeId: 'note',
+        inputHash: 'hash-run-1',
+      });
+      await insertArtifactRow(sql, {
+        id: 'art-run-2',
+        workspaceId: 'ws-chain',
+        runId: 'run-2',
+        nodeId: 'note',
+        inputHash: 'hash-run-2',
+      });
+
+      const deps = { db } as unknown as Dependencies;
+      const chain = await resolveBaseRunChain(deps, 'run-3');
+      expect(chain).toEqual(['run-3', 'run-2', 'run-1']);
+
+      const inherited = await loadExistingArtifacts(deps, 'run-3', chain);
+      // No row in run-3 itself; the nearest ancestor (run-2) beats run-1.
+      expect(inherited.get('note')?.artifactId).toBe('art-run-2');
+
+      await insertArtifactRow(sql, {
+        id: 'art-run-3',
+        workspaceId: 'ws-chain',
+        runId: 'run-3',
+        nodeId: 'note',
+        inputHash: 'hash-run-3',
+      });
+      const own = await loadExistingArtifacts(deps, 'run-3', chain);
+      expect(own.get('note')?.artifactId).toBe('art-run-3');
+    });
+  });
+
+  it('stops at a cycle instead of looping forever', async () => {
+    await withDb(async (db, sql) => {
+      await insertChainRun(sql, 'cycle-a', 'cycle-b');
+      await insertChainRun(sql, 'cycle-b', 'cycle-a');
+      const deps = { db } as unknown as Dependencies;
+      const chain = await resolveBaseRunChain(deps, 'cycle-a');
+      expect(chain).toEqual(['cycle-a', 'cycle-b']);
+    });
+  });
+
+  it('caps the chain at MAX_BASE_RUN_DEPTH hops', async () => {
+    await withDb(async (db, sql) => {
+      const total = MAX_BASE_RUN_DEPTH + 4;
+      for (let index = 0; index < total; index += 1) {
+        await insertChainRun(
+          sql,
+          `deep-${String(index)}`,
+          index === 0 ? null : `deep-${String(index - 1)}`,
+        );
+      }
+      const deps = { db } as unknown as Dependencies;
+      const tip = `deep-${String(total - 1)}`;
+      const chain = await resolveBaseRunChain(deps, tip);
+      expect(chain).toHaveLength(MAX_BASE_RUN_DEPTH + 1);
+      expect(chain[0]).toBe(tip);
+      expect(chain.at(-1)).toBe(`deep-${String(total - 1 - MAX_BASE_RUN_DEPTH)}`);
+    });
+  });
+});
+
+/**
+ * Issue #68 D3.1 (C5): `existingScriptCount` reads the node's latest draft variant, falling
+ * back to the run snapshot when the draft or the node is missing.
+ */
+describe('resolveLatestVariantScriptCount', () => {
+  const snapshotVariant = {
+    baseSkillId: 'skill',
+    baseSkillVersion: '1',
+    variantId: 'snap',
+    skillMarkdown: 'snap',
+    scripts: { 'one.sh': 'echo 1' },
+    inputs: [],
+    outputs: [],
+  };
+
+  function depsWithDraft(draft: unknown) {
+    const chain: Record<string, unknown> = {
+      from: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: async () => [],
+    };
+    return {
+      db: { select: () => chain },
+      workbench: {
+        load: async () => draft,
+      },
+    } as unknown as Parameters<typeof resolveLatestVariantScriptCount>[0];
+  }
+
+  it('prefers the current draft node variant over the snapshot', async () => {
+    const draft = {
+      graph: {
+        nodes: [
+          {
+            id: 's-step',
+            nodeType: 'step',
+            skillRef: {
+              skillId: 'skill',
+              skillVersion: '1',
+              variant: { ...snapshotVariant, variantId: 'draft', scripts: { 'a.sh': '1', 'b.sh': '2' } },
+            },
+          },
+        ],
+      },
+    };
+    const counts = await resolveLatestVariantScriptCount(depsWithDraft(draft), {
+      workspaceId: 'ws',
+      graphId: 'g',
+      nodeId: 's-step',
+      snapshotVariant,
+    });
+    expect(counts).toEqual({ existingScriptCount: 2, snapshotScriptCount: 1 });
+  });
+
+  it('falls back to the snapshot when the draft or node is missing', async () => {
+    const params = {
+      workspaceId: 'ws',
+      graphId: 'g',
+      nodeId: 's-step',
+      snapshotVariant,
+    };
+    expect(await resolveLatestVariantScriptCount(depsWithDraft(null), params)).toEqual({
+      existingScriptCount: 1,
+      snapshotScriptCount: 1,
+    });
+    expect(
+      await resolveLatestVariantScriptCount(
+        depsWithDraft({ graph: { nodes: [{ id: 'other', nodeType: 'step' }] } }),
+        params,
+      ),
+    ).toEqual({ existingScriptCount: 1, snapshotScriptCount: 1 });
   });
 });

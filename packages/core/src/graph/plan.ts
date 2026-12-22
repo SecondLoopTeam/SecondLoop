@@ -115,11 +115,19 @@ export interface ExecutionPlan {
   /** Nodes excluded from this run, with the reason, for the canvas to explain itself. */
   skipped: Array<{ nodeId: string; reason: SkipReason }>;
   /**
-   * Element steps in scope whose upstream list artifact was not available at plan time
-   * (Issue #52 stage B R1). The interpreter fails a seeded start node explicitly instead of
-   * letting a single-node trial "succeed" with zero items and zero run_items rows.
+   * In-scope steps whose required upstream is unavailable at plan time.
+   *
+   * The element-edge case (Issue #52 stage B R1) is what the interpreter fails a seeded start
+   * node on so a single-node trial cannot "succeed" with zero items. Issue #68 adds the scalar
+   * `required: true` port case through the same channel: `slot` is present only for that case
+   * so the runtime can name the missing upstream product in the error.
    */
-  missingUpstream: Array<{ nodeId: string; sourceNodeId: string }>;
+  missingUpstream: Array<{
+    nodeId: string;
+    sourceNodeId: string;
+    /** Required scalar input slot with no upstream artifact (Issue #68 D1). */
+    slot?: string;
+  }>;
 }
 
 export interface PlanOptions {
@@ -179,6 +187,48 @@ export interface PlanOptions {
   itemSeedKeys?: readonly string[];
   /** Frozen intermediate lists, keyed by the artifact node they replace. */
   frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
+  /** Steps forced to execute (Issue #68 D1); their input hash folds {@link forcedRerunToken}. */
+  forceExecuteNodeIds?: ReadonlySet<string>;
+  /** Per-run cache namespace token for forced steps; omitted keeps existing hashes unchanged. */
+  forcedRerunToken?: string;
+}
+
+/**
+ * Record a required scalar input port that has no upstream artifact to read.
+ *
+ * The producer step (or the entry artifact when nothing produces it) is named so the runtime's
+ * failure can tell the operator which upstream product is missing instead of handing the
+ * container an empty `/workspace/input` (Issue #68 D1).
+ */
+function recordMissingRequiredPorts(
+  graph: GraphIR,
+  node: StepNode,
+  upstreamBySlot: ReadonlyMap<string, ArtifactEnvelope[]>,
+  missingUpstream: ExecutionPlan['missingUpstream'],
+  excludeSlot?: string,
+): void {
+  for (const port of node.inputs) {
+    if (port.required !== true) continue;
+    if (excludeSlot !== undefined && port.slot === excludeSlot) continue;
+    if ((upstreamBySlot.get(port.slot)?.length ?? 0) > 0) continue;
+    const inbound = graph.edges.find(
+      (edge) =>
+        edge.target === node.id &&
+        edge.direction === 'artifact_to_step' &&
+        edge.slot === port.slot,
+    );
+    let sourceNodeId = node.id;
+    if (inbound !== undefined) {
+      const producer = graph.edges.find(
+        (edge) =>
+          edge.target === inbound.source &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+      sourceNodeId = producer ?? inbound.source;
+    }
+    missingUpstream.push({ nodeId: node.id, sourceNodeId, slot: port.slot });
+  }
 }
 
 function collectStepBlackboardReferences(
@@ -332,6 +382,8 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
   const plannedWaves: ExecutionPlan['waves'] = [];
   const skipped: ExecutionPlan['skipped'] = [];
   const missingUpstream: ExecutionPlan['missingUpstream'] = [];
+  const forcedToken = (nodeId: string): string | undefined =>
+    options.forceExecuteNodeIds?.has(nodeId) === true ? options.forcedRerunToken : undefined;
 
   for (const node of graph.nodes) {
     if (!reachable.has(node.id)) {
@@ -416,8 +468,9 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         const lineageId = deriveLineageId(graph, elementEdge.source);
         const variantHash = actualVariantHash(node);
         const sourceElementIds = sourceItems.map((item) => item.elementId);
+        const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, artifactsByNode);
+        recordMissingRequiredPorts(graph, node, rawBySlot, missingUpstream, elementEdge.slot);
         for (const item of selected) {
-          const rawBySlot = groupUpstreamByInputSlot(graph, nodeId, artifactsByNode);
           const upstreamBySlot = new Map<string, ArtifactEnvelope[]>();
           for (const [slot, slotArtifacts] of rawBySlot) {
             const kept = dropRejected
@@ -442,6 +495,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
             lineageId,
             itemKey: item.elementId,
             actualVariantHash: variantHash,
+            forcedRerunToken: forcedToken(nodeId),
           });
           const partial =
             truncated || upstreamArtifacts.some((artifact) => artifact.partial === true);
@@ -481,6 +535,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
       for (const slot of [...upstreamBySlot.keys()].sort()) {
         for (const artifact of upstreamBySlot.get(slot) ?? []) upstreamArtifacts.push(artifact);
       }
+      recordMissingRequiredPorts(graph, node, upstreamBySlot, missingUpstream);
 
       const inputHash = computeInputHash({
         upstreamArtifactHashes: upstreamArtifacts.map((artifact) => artifact.inputHash),
@@ -489,6 +544,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         blackboardContentHash: blackboardContributionHash,
         humanRevisionInstructions: options.revisionInstructionsByNode?.get(nodeId) ?? [],
         loopIteration,
+        forcedRerunToken: forcedToken(nodeId),
       });
 
       const partial = upstreamArtifacts.some((artifact) => artifact.partial === true);

@@ -209,6 +209,19 @@ export interface RunGraphParams {
   itemSeedKeys?: readonly string[];
   /** Frozen intermediate lists, keyed by artifact node id (or producer step id). */
   frozenLists?: ReadonlyMap<string, ArtifactEnvelope>;
+  /**
+   * Steps whose own result cache must be bypassed for this run (Issue #68 D1).
+   *
+   * Scoped per step id: an unrelated step still hits its cache. A forced step's input hash
+   * also folds {@link forcedRerunToken}, so its fresh artifact is written as a new row rather
+   * than overwriting the cached one; downstream steps therefore miss naturally.
+   */
+  forceExecuteNodeIds?: ReadonlySet<string>;
+  /**
+   * Cache namespace token folded into forced steps' input hashes. Defaults to `runId`, which is
+   * already a fresh uuid per run and stays stable across durable replays of the same run.
+   */
+  forcedRerunToken?: string;
   /** Light-step concurrency for item pipelining; defaults to `SECONDLOOP_ITEM_CONCURRENCY`. */
   itemConcurrency?: number;
   /** Steps whose items release without a per-item checkpoint (persisted auto-release). */
@@ -312,6 +325,9 @@ export class GraphInterpreter {
 
   private async runWaveBased(params: RunGraphParams): Promise<RunGraphResult> {
     const { runId, graph, blackboard, executeNode } = params;
+    const forcedRerunToken = params.forcedRerunToken ?? runId;
+    const forcedStep = (stepId: string): boolean =>
+      params.forceExecuteNodeIds?.has(stepId) === true;
 
     // The frozen snapshot is authoritative. If a caller mutated `entries` without
     // refreshing `contentHash`, recompute so a changed blackboard cannot hit the cache
@@ -389,6 +405,10 @@ export class GraphInterpreter {
         ...(params.trialScope === undefined ? {} : { trialScope: params.trialScope }),
         ...(params.itemSeedKeys === undefined ? {} : { itemSeedKeys: params.itemSeedKeys }),
         ...(params.frozenLists === undefined ? {} : { frozenLists: params.frozenLists }),
+        ...(params.forceExecuteNodeIds === undefined
+          ? {}
+          : { forceExecuteNodeIds: params.forceExecuteNodeIds }),
+        forcedRerunToken,
       });
 
     /** Steps already entered. A rebuild must never re-enter one. */
@@ -505,10 +525,12 @@ export class GraphInterpreter {
       // The cache check is async, so it cannot happen during planning. A hit still
       // registers its artifact for downstream fan-in but must not re-run — this is the
       // "unchanged input, 100% cache hit" rule from the acceptance criteria.
-      const cached = await this.deps.repository.findCachedArtifactByInputHash(
-        params.workspaceId,
-        planned.inputHash,
-      );
+      const cached = forcedStep(step.id)
+        ? null
+        : await this.deps.repository.findCachedArtifactByInputHash(
+            params.workspaceId,
+            planned.inputHash,
+          );
       if (cached !== null) {
         // A manual row outranks the cache hit. The cache key describes what the *AI* step
         // produced, so a hit here means "the model's draft is unchanged" — it says nothing
@@ -523,6 +545,7 @@ export class GraphInterpreter {
           await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
             artifactId: existing.artifactId,
             fromCache: true,
+            sourceRunId: existing.runId,
           });
           return null;
         }
@@ -531,6 +554,7 @@ export class GraphInterpreter {
         await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
           artifactId: cached.artifactId,
           fromCache: true,
+          sourceRunId: cached.runId,
         });
         return null;
       }
@@ -654,6 +678,26 @@ export class GraphInterpreter {
     };
 
     let plan = buildPlan(selectedBranchNodeId);
+    // Required scalar port with no upstream artifact: fail the seeded step explicitly before
+    // the walk starts (Issue #68 D1). Only start seeds are checked — a downstream step's
+    // upstream may simply not have run yet in this pass, and gets replanned once it lands.
+    if (params.startNodeIds !== undefined && params.startNodeIds.length > 0) {
+      const startSeeds = new Set(params.startNodeIds);
+      const reported = new Set<string>();
+      for (const missing of plan.missingUpstream) {
+        if (missing.slot === undefined) continue;
+        if (!startSeeds.has(missing.nodeId) || reported.has(missing.nodeId)) continue;
+        reported.add(missing.nodeId);
+        const sourceLabel =
+          graph.nodes.find((node) => node.id === missing.sourceNodeId)?.label ??
+          missing.sourceNodeId;
+        const message = `上游步骤「${sourceLabel}」的产物「${missing.slot}」未产出，无法执行本步骤；请先重跑上游步骤或补齐入口参数。`;
+        errors.push({ nodeId: missing.nodeId, error: message });
+        failedSteps.add(missing.nodeId);
+        attempted.add(missing.nodeId);
+        await emit(missing.nodeId, 1, 'node_failed', { error: message });
+      }
+    }
     for (let waveIndex = 0; ; waveIndex += 1) {
       const wave = plan.waves[waveIndex];
       if (wave === undefined) break;
@@ -754,9 +798,39 @@ export class GraphInterpreter {
    */
   private async runItemPipeline(params: RunGraphParams): Promise<RunGraphResult> {
     const { runId, graph, blackboard, executeNode } = params;
+    const forcedRerunToken = params.forcedRerunToken ?? runId;
+    const forcedStep = (stepId: string): boolean =>
+      params.forceExecuteNodeIds?.has(stepId) === true;
     const workspaceId = params.workspaceId;
     const repository = this.deps.repository;
     const contentHash = computeBlackboardContentHash(blackboard.entries, blackboard.assetUris);
+
+    /** Fold the per-run forced token into a re-hashed planned step for a forced node. */
+    const withForcedRerunToken = (
+      planned: PlannedStep,
+      node: StepNode,
+      revisionForItem: readonly string[],
+      attempt?: number,
+    ): PlannedStep => {
+      if (!forcedStep(node.id)) return { ...planned, node };
+      return {
+        ...planned,
+        node,
+        inputHash: computeInputHash({
+          upstreamArtifactHashes: planned.upstreamArtifacts.map((artifact) => artifact.inputHash),
+          sourceIdentity: stepSourceIdentity(node),
+          nodeConfig: planned.effectiveConfig,
+          blackboardContentHash: contentHash,
+          humanRevisionInstructions: revisionForItem,
+          loopIteration: planned.loopIteration,
+          ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+          ...(planned.itemKey === undefined ? {} : { itemKey: planned.itemKey }),
+          ...(attempt === undefined ? {} : { attempt }),
+          actualVariantHash: actualVariantHash(node),
+          forcedRerunToken,
+        }),
+      };
+    };
 
     const artifactsByNode = new Map<string, ArtifactEnvelope>();
     const itemArtifacts = new Map<string, ArtifactEnvelope>();
@@ -867,6 +941,10 @@ export class GraphInterpreter {
         ...(params.trialScope === undefined ? {} : { trialScope: params.trialScope }),
         ...(params.itemSeedKeys === undefined ? {} : { itemSeedKeys: params.itemSeedKeys }),
         ...(params.frozenLists === undefined ? {} : { frozenLists: params.frozenLists }),
+        ...(params.forceExecuteNodeIds === undefined
+          ? {}
+          : { forceExecuteNodeIds: params.forceExecuteNodeIds }),
+        forcedRerunToken,
       });
 
     const outputArtifactOf = (step: StepNode): ArtifactNode | undefined => {
@@ -924,11 +1002,14 @@ export class GraphInterpreter {
       };
       for (const missing of preflight.missingUpstream) {
         if (!startSeeds.has(missing.nodeId)) continue;
-        await failSeed(
-          missing.nodeId,
-          missing.sourceNodeId,
-          `upstream list ${missing.sourceNodeId} is unavailable for ${missing.nodeId}`,
-        );
+        const sourceLabel =
+          graph.nodes.find((node) => node.id === missing.sourceNodeId)?.label ??
+          missing.sourceNodeId;
+        const message =
+          missing.slot === undefined
+            ? `upstream list ${missing.sourceNodeId} is unavailable for ${missing.nodeId}`
+            : `上游步骤「${sourceLabel}」的产物「${missing.slot}」未产出，无法执行本步骤；请先重跑上游步骤或补齐入口参数。`;
+        await failSeed(missing.nodeId, missing.sourceNodeId, message);
       }
       for (const nodeId of startSeeds) {
         if (reported.has(nodeId)) continue;
@@ -1060,15 +1141,17 @@ export class GraphInterpreter {
         return target;
       }
       if (override === null) return target;
-      return rehashPlannedStepForVariant(
+      const overridden = nodeWithRuntimeVariant(node, override);
+      const rehashed = rehashPlannedStepForVariant(
         target,
-        nodeWithRuntimeVariant(node, override),
+        overridden,
         {
           blackboardContentHash: contentHash,
           revisionInstructions: revisionForItem,
           ...(attempt === undefined ? {} : { attempt }),
         },
       );
+      return withForcedRerunToken(rehashed, overridden, revisionForItem, attempt);
     };
 
     async function runItemTask(plannedIn: PlannedStep, attempt: number): Promise<void> {
@@ -1156,6 +1239,7 @@ export class GraphInterpreter {
             itemKey,
             attempt,
             actualVariantHash: actualVariantHash(step),
+            forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
           });
           planned = {
             ...planned,
@@ -1188,14 +1272,17 @@ export class GraphInterpreter {
           itemKey,
           attempt,
           actualVariantHash: actualVariantHash(step),
+          forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
         });
         planned = { ...planned, inputHash };
       }
 
-      const cached = await repository.findCachedArtifactByInputHash(
-        workspaceId,
-        planned.inputHash,
-      );
+      const cached = forcedStep(step.id)
+        ? null
+        : await repository.findCachedArtifactByInputHash(
+            workspaceId,
+            planned.inputHash,
+          );
       // Strict node identity check: an item cache hit for another artifact node is cross-talk.
       if (
         cached !== null &&
@@ -1225,7 +1312,7 @@ export class GraphInterpreter {
           outputArtifact.id,
           chosen.attempt,
           'artifact_ready',
-          { artifactId: chosen.artifactId, fromCache: true },
+          { artifactId: chosen.artifactId, fromCache: true, sourceRunId: chosen.runId },
           itemKey,
         );
         return;
@@ -1520,11 +1607,16 @@ export class GraphInterpreter {
       // input hash and serve attempt 1's artifact as attempt 2's result (review P0-1).
       const planned =
         attempt > 1
-          ? rehashPlannedStepForVariant(inherited, inherited.node, {
-              blackboardContentHash: contentHash,
-              revisionInstructions: wholeRevisionInstructions,
+          ? withForcedRerunToken(
+              rehashPlannedStepForVariant(inherited, inherited.node, {
+                blackboardContentHash: contentHash,
+                revisionInstructions: wholeRevisionInstructions,
+                attempt,
+              }),
+              inherited.node,
+              wholeRevisionInstructions,
               attempt,
-            })
+            )
           : inherited;
       const step = planned.node;
       const outputArtifact = outputArtifactOf(step);
@@ -1545,10 +1637,12 @@ export class GraphInterpreter {
         return;
       }
 
-      const cached = await this.deps.repository.findCachedArtifactByInputHash(
-        workspaceId,
-        planned.inputHash,
-      );
+      const cached = forcedStep(step.id)
+        ? null
+        : await this.deps.repository.findCachedArtifactByInputHash(
+            workspaceId,
+            planned.inputHash,
+          );
       if (cached !== null && cached.nodeId === outputArtifact.id) {
         const existing = artifactsByNode.get(outputArtifact.id);
         if (existing?.origin === 'manual') {
@@ -1556,6 +1650,7 @@ export class GraphInterpreter {
           await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
             artifactId: existing.artifactId,
             fromCache: true,
+            sourceRunId: existing.runId,
           });
           return;
         }
@@ -1564,6 +1659,7 @@ export class GraphInterpreter {
         await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
           artifactId: cached.artifactId,
           fromCache: true,
+          sourceRunId: cached.runId,
         });
         return;
       }
@@ -1825,11 +1921,14 @@ export class GraphInterpreter {
             ? { partialNamespace: 'subset' }
             : {}),
         actualVariantHash: actualVariantHash(step),
+        forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
       });
-      const cachedAggregate = await this.deps.repository.findCachedArtifactByInputHash(
-        workspaceId,
-        aggregateHash,
-      );
+      const cachedAggregate = forcedStep(step.id)
+        ? null
+        : await this.deps.repository.findCachedArtifactByInputHash(
+            workspaceId,
+            aggregateHash,
+          );
       let aggregate: ArtifactEnvelope;
       if (cachedAggregate !== null && cachedAggregate.nodeId === outputArtifact.id) {
         aggregate = cachedAggregate;
@@ -1869,6 +1968,7 @@ export class GraphInterpreter {
       await emit(outputArtifact.id, aggregate.attempt, 'artifact_ready', {
         artifactId: aggregate.artifactId,
         fromCache: cachedAggregate !== null,
+        ...(cachedAggregate === null ? {} : { sourceRunId: cachedAggregate.runId }),
         ...(aggregate.items === undefined ? {} : { itemCount: aggregate.items.length }),
         ...(aggregate.partial ? { partial: true } : {}),
       });
