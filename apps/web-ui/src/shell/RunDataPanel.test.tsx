@@ -403,3 +403,40 @@ describe('RunDataPanel shared artifact preview (WP-B)', () => {
     expect(img?.getAttribute('alt')).toBe('首图文案');
   });
 });
+
+describe('RunDataPanel model snapshot display (Issue #64)', () => {
+  it('shows 本次使用 per step from node.modelSnapshot and — for old runs', async () => {
+    const run = runView();
+    run.nodes = run.nodes.map((node) =>
+      node.nodeId === 's-1'
+        ? {
+            ...node,
+            modelSnapshot: {
+              llm: {
+                modelId: 'm1',
+                modelKey: 'gpt-4.1',
+                displayName: 'GPT-4.1',
+                providerId: 'p1',
+                providerName: 'OpenAI 官方',
+                protocol: 'openai',
+                reasoningEffort: 'high',
+                temperature: 0.7,
+                capabilitiesFingerprint: 'fp',
+              },
+            },
+          }
+        : node,
+    );
+    const container = await mount(<RunDataPanel {...props({ run })} />);
+    const stepRow = container.querySelector('[data-run-node="s-1"]');
+    expect(stepRow?.textContent).toContain('本次使用：OpenAI 官方 · GPT-4.1（高）');
+    // Artifact rows have no model slot; old-run step nodes show the — fallback.
+    expect(container.querySelector('[data-run-node="a-out"]')?.textContent).not.toContain('本次使用');
+    expect(container.querySelectorAll('[data-run-model-usage]').length).toBe(1);
+  });
+
+  it('renders — without throwing for a run created before model snapshots existed', async () => {
+    const container = await mount(<RunDataPanel {...props()} />);
+    expect(container.querySelector('[data-run-node="s-1"]')?.textContent).toContain('本次使用：—');
+  });
+});

@@ -4,12 +4,12 @@ import type {
   ModelCapabilities,
   ModelDefaultsView,
   ModelKind,
-  ModelView,
   ProviderView,
 } from '@secondloop/core';
 import type { ThemePreference } from '../../theme.js';
 import { ConfirmDialog } from '../ConfirmDialog.js';
 import {
+  ModelHttpError,
   createModel,
   createProvider,
   deleteModel,
@@ -23,13 +23,19 @@ import {
   updateModel,
   updateProvider,
 } from './api.js';
+import {
+  DeleteBlockedDialog,
+  DisableGuardDialog,
+  type BlockedModelEntry,
+  type DeleteBlockCode,
+} from './ModelGuardDialog.js';
+import type { LibraryModel, ModelTestState } from './ModelLibrary.js';
 import { ModelDrawer } from './ModelDrawer.js';
 import { ModelLibrary } from './ModelLibrary.js';
 import { ProbeImportModal, type ImportSelection, type ProbeModelOption } from './ProbeImportModal.js';
 import { ProviderFormModal, type ProviderDraft } from './ProviderFormModal.js';
 import { ProvidersSection, type ProviderTestState } from './ProvidersSection.js';
 import { SystemDefaultsSection } from './SystemDefaultsSection.js';
-import type { ModelTestState } from './ModelLibrary.js';
 
 export interface ModelCenterPanelProps {
   theme: ThemePreference;
@@ -39,10 +45,160 @@ export interface ModelCenterPanelProps {
 type ProviderFormState = { mode: 'create' } | { mode: 'edit'; provider: ProviderView };
 type DrawerState =
   | { mode: 'create'; kind: ModelKind }
-  | { mode: 'edit'; kind: ModelKind; model: ModelView };
+  | { mode: 'edit'; kind: ModelKind; model: LibraryModel };
 type ConfirmState =
   | { kind: 'provider'; id: string; name: string }
   | { kind: 'model'; id: string; name: string };
+
+/** A pending disable confirmation, carrying the references the dialog has to show. */
+type DisableTarget =
+  | { kind: 'model'; model: LibraryModel }
+  | { kind: 'provider'; provider: ProviderView };
+
+/** The data one blocked-delete dialog renders (from local references or a server 409). */
+interface BlockedDeleteState {
+  name: string;
+  code: DeleteBlockCode;
+  message: string;
+  workflowNames: string[];
+  defaultRoles: ('llm' | 'image')[];
+  models: BlockedModelEntry[];
+}
+
+const DEFAULT_ROLE_TEXT: Record<'llm' | 'image', string> = {
+  llm: '主 Agent 默认模型',
+  image: '默认生图模型',
+};
+
+/** The default role(s) a model kind would occupy, used when the list omitted `defaultRoles`. */
+function kindDefaultRoles(kind: ModelKind): ('llm' | 'image')[] {
+  if (kind === 'llm') return ['llm'];
+  if (kind === 'image') return ['image'];
+  return [];
+}
+
+/** The S3B disable-confirmation copy, built from the row's reference summary. */
+function buildDisableView(
+  target: DisableTarget,
+  models: LibraryModel[],
+): {
+  target: 'model' | 'provider';
+  name: string;
+  intro: string;
+  workflowNames: string[];
+  referenceCount: number;
+  defaultRoles: ('llm' | 'image')[];
+} {
+  if (target.kind === 'model') {
+    const refs = target.model.references;
+    const count = refs?.count ?? 0;
+    const workflowNames = refs?.workflowNames ?? [];
+    const defaultRoles = refs?.defaultRoles ?? [];
+    const intro =
+      count > 0
+        ? `该模型当前正在被 ${String(count)} 个工作流使用。停用后这些工作流下次运行前需重新指定模型；也可以继续停用，稍后再恢复。`
+        : defaultRoles.length > 0
+          ? '该模型当前是系统默认模型。停用后相关工作流在重新指定模型前将不可用；也可以继续停用，稍后再恢复。'
+          : '停用后该模型将不再出现在可选列表中，随时可以重新启用。';
+    return {
+      target: 'model',
+      name: target.model.displayName,
+      intro,
+      workflowNames,
+      referenceCount: count,
+      defaultRoles,
+    };
+  }
+  const owned = models.filter((model) => model.providerId === target.provider.id);
+  const nameSet = new Set<string>();
+  const roleSet = new Set<'llm' | 'image'>();
+  for (const model of owned) {
+    for (const name of model.references?.workflowNames ?? []) nameSet.add(name);
+    for (const role of model.references?.defaultRoles ?? []) roleSet.add(role);
+  }
+  const workflowNames = [...nameSet];
+  const intro =
+    workflowNames.length > 0
+      ? `该渠道下的模型当前正在被 ${String(workflowNames.length)} 个工作流使用。停用后这些工作流下次运行前需重新指定模型；也可以继续停用，稍后再恢复。`
+      : '停用后该渠道下的模型将不可用，随时可以重新启用。';
+  return {
+    target: 'provider',
+    name: target.provider.name,
+    intro,
+    workflowNames,
+    referenceCount: workflowNames.length,
+    defaultRoles: [...roleSet],
+  };
+}
+
+/** The backend's model_is_default wording, rebuilt locally when the block is known in advance. */
+function localDefaultDeleteMessage(model: LibraryModel): string {
+  const refs = model.references;
+  const roles = refs?.defaultRoles ?? kindDefaultRoles(model.kind);
+  const roleText =
+    roles.length === 0 ? '系统默认模型' : roles.map((role) => DEFAULT_ROLE_TEXT[role]).join('和');
+  const base = `该模型正作为${roleText}使用，请先切换默认模型后再删除。`;
+  const count = refs?.count ?? 0;
+  if (count === 0) return base;
+  return `${base}此外它仍被 ${String(count)} 个工作流引用（${(refs?.workflowNames ?? []).join('、')}）。`;
+}
+
+/** Turn a server 409 into the dialog state, or null when it is not a lifecycle block. */
+function blockedFromError(
+  error: unknown,
+  target: ConfirmState,
+  models: LibraryModel[],
+): BlockedDeleteState | null {
+  if (!(error instanceof ModelHttpError) || error.status !== 409) return null;
+  const code = error.code;
+  const details =
+    typeof error.details === 'object' && error.details !== null
+      ? (error.details as Record<string, unknown>)
+      : {};
+  const readNames = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+  const readRoles = (value: unknown): ('llm' | 'image')[] =>
+    Array.isArray(value)
+      ? value.filter((entry): entry is 'llm' | 'image' => entry === 'llm' || entry === 'image')
+      : [];
+  const workflowNames = readNames(details['workflowNames']);
+  const defaultRoles = readRoles(details['defaultRoles']);
+  if (code === 'model_referenced' || code === 'model_is_default') {
+    return {
+      name: target.name,
+      code,
+      message: error.message,
+      workflowNames,
+      defaultRoles,
+      models: [],
+    };
+  }
+  if (code === 'provider_has_models') {
+    const modelIds = readNames(details['modelIds']);
+    const referencedIds = new Set(readNames(details['referencedModelIds']));
+    const entries = modelIds.map((id) => {
+      const model = models.find((entry) => entry.id === id);
+      return { id, name: model?.displayName ?? id, referenced: referencedIds.has(id) };
+    });
+    const names = new Set<string>(workflowNames);
+    const roles = new Set<'llm' | 'image'>(defaultRoles);
+    for (const entry of entries) {
+      const model = models.find((candidate) => candidate.id === entry.id);
+      for (const name of model?.references?.workflowNames ?? []) names.add(name);
+      for (const role of model?.references?.defaultRoles ?? []) roles.add(role);
+    }
+    return {
+      name: target.name,
+      code,
+      message: error.message,
+      workflowNames: [...names],
+      defaultRoles: [...roles],
+      models: entries,
+    };
+  }
+  return null;
+}
+
 interface ProbeImportState {
   provider: ProviderView;
   models: ProbeModelOption[];
@@ -67,7 +223,7 @@ const APPEARANCE: Array<{ value: ThemePreference; label: string }> = [
 export function ModelCenterPanel(props: ModelCenterPanelProps) {
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [writable, setWritable] = useState(true);
-  const [models, setModels] = useState<ModelView[]>([]);
+  const [models, setModels] = useState<LibraryModel[]>([]);
   const [defaults, setDefaults] = useState<ModelDefaultsView>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -93,6 +249,11 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  const [disableTarget, setDisableTarget] = useState<DisableTarget | null>(null);
+  const [disableBusy, setDisableBusy] = useState(false);
+  const [disableError, setDisableError] = useState<string | null>(null);
+  const [blockedDelete, setBlockedDelete] = useState<BlockedDeleteState | null>(null);
 
   const [providerTest, setProviderTest] = useState<Record<string, ProviderTestState>>({});
   const [modelTest, setModelTest] = useState<Record<string, ModelTestState>>({});
@@ -195,8 +356,14 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
   };
 
   const toggleProvider = async (provider: ProviderView, enabled: boolean) => {
+    if (!enabled) {
+      // Disabling a channel is allowed, but show the workflows its models still feed first.
+      setDisableError(null);
+      setDisableTarget({ kind: 'provider', provider });
+      return;
+    }
     try {
-      await updateProvider(provider.id, { enabled });
+      await updateProvider(provider.id, { enabled: true });
       await refreshProviders();
     } catch (error) {
       showToast(describeModelError(error));
@@ -316,16 +483,22 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
     }
   };
 
-  const toggleModel = async (model: ModelView, enabled: boolean) => {
+  const toggleModel = async (model: LibraryModel, enabled: boolean) => {
+    if (!enabled) {
+      // Disabling is allowed but guarded: confirm after showing the affected workflows.
+      setDisableError(null);
+      setDisableTarget({ kind: 'model', model });
+      return;
+    }
     try {
-      await updateModel(model.id, { enabled });
+      await updateModel(model.id, { enabled: true });
       await refreshModels();
     } catch (error) {
       showToast(describeModelError(error));
     }
   };
 
-  const testModel = async (model: ModelView) => {
+  const testModel = async (model: LibraryModel) => {
     setModelTest((current) => ({ ...current, [model.id]: { busy: true } }));
     try {
       const result = await probe({ scope: 'model', providerId: model.providerId, modelId: model.id });
@@ -362,7 +535,95 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
     }
   };
 
+  /* ----- disable ----- */
+
+  const confirmDisable = async () => {
+    if (disableTarget === null) return;
+    setDisableBusy(true);
+    setDisableError(null);
+    try {
+      if (disableTarget.kind === 'model') {
+        await updateModel(disableTarget.model.id, { enabled: false });
+      } else {
+        await updateProvider(disableTarget.provider.id, { enabled: false });
+      }
+      await Promise.all([refreshProviders(), refreshModels()]);
+      if (!mountedRef.current) return;
+      setDisableTarget(null);
+      showToast('已停用');
+    } catch (error) {
+      if (mountedRef.current) setDisableError(describeModelError(error));
+    } finally {
+      if (mountedRef.current) setDisableBusy(false);
+    }
+  };
+
   /* ----- delete ----- */
+
+  // Deleting a model whose references are already known opens the guidance dialog directly; the
+  // server would answer a guaranteed 409, so there is no point in a round trip or a plain confirm.
+  const requestDeleteModel = (model: LibraryModel) => {
+    const refs = model.references;
+    const count = refs?.count ?? 0;
+    if (refs?.isDefault === true) {
+      setBlockedDelete({
+        name: model.displayName,
+        code: 'model_is_default',
+        message: localDefaultDeleteMessage(model),
+        workflowNames: refs?.workflowNames ?? [],
+        defaultRoles: refs?.defaultRoles ?? kindDefaultRoles(model.kind),
+        models: [],
+      });
+      return;
+    }
+    if (count > 0) {
+      setBlockedDelete({
+        name: model.displayName,
+        code: 'model_referenced',
+        message: `该模型仍被 ${String(count)} 个工作流引用（${(refs?.workflowNames ?? []).join('、')}），请先解除绑定或停用后再删除。`,
+        workflowNames: refs?.workflowNames ?? [],
+        defaultRoles: refs?.defaultRoles ?? [],
+        models: [],
+      });
+      return;
+    }
+    setConfirmError(null);
+    setConfirm({ kind: 'model', id: model.id, name: model.displayName });
+  };
+
+  // A channel blocks when any of its models is enabled or still referenced/默认 — the same rule
+  // the server enforces (`provider_has_models`), computed here so the dialog opens without a call.
+  const requestDeleteProvider = (provider: ProviderView) => {
+    const owned = models.filter((model) => model.providerId === provider.id);
+    const enabled = owned.filter((model) => model.enabled);
+    const referenced = owned.filter(
+      (model) => (model.references?.count ?? 0) > 0 || model.references?.isDefault === true,
+    );
+    if (enabled.length > 0 || referenced.length > 0) {
+      const affected = new Set<string>();
+      const roles = new Set<'llm' | 'image'>();
+      for (const model of owned) {
+        for (const name of model.references?.workflowNames ?? []) affected.add(name);
+        for (const role of model.references?.defaultRoles ?? []) roles.add(role);
+      }
+      setBlockedDelete({
+        name: provider.name,
+        code: 'provider_has_models',
+        message: `该渠道下仍有 ${String(enabled.length)} 个已启用模型、${String(referenced.length)} 个被工作流或默认设置引用的模型，请先停用并解除引用、或迁移后再删除渠道。`,
+        workflowNames: [...affected],
+        defaultRoles: [...roles],
+        models: owned.map((model) => ({
+          id: model.id,
+          name: model.displayName,
+          referenced:
+            (model.references?.count ?? 0) > 0 || model.references?.isDefault === true,
+        })),
+      });
+      return;
+    }
+    setConfirmError(null);
+    setConfirm({ kind: 'provider', id: provider.id, name: provider.name });
+  };
 
   const runDelete = async () => {
     if (confirm === null) return;
@@ -381,11 +642,37 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
       setConfirm(null);
       setDrawer(null);
     } catch (error) {
+      const blocked = blockedFromError(error, confirm, models);
+      if (blocked !== null) {
+        if (mountedRef.current) {
+          setConfirm(null);
+          setBlockedDelete(blocked);
+        }
+        return;
+      }
       if (mountedRef.current) setConfirmError(describeModelError(error));
     } finally {
       if (mountedRef.current) setConfirmBusy(false);
     }
   };
+
+  /** Jump from a blocked-delete dialog to the partition that can resolve it. */
+  const goResolve = () => {
+    if (blockedDelete === null) return;
+    const onlyImageDefault =
+      blockedDelete.defaultRoles.length === 1 && blockedDelete.defaultRoles[0] === 'image';
+    const targetId =
+      blockedDelete.code === 'model_is_default'
+        ? onlyImageDefault
+          ? 'default-image-model'
+          : 'default-agent-model'
+        : 'model-library-section';
+    if (mountedRef.current) setBlockedDelete(null);
+    const element = document.getElementById(targetId);
+    element?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  };
+
+  const disableView = disableTarget === null ? null : buildDisableView(disableTarget, models);
 
   if (loading) {
     return <p className="font-body-sm text-body-sm text-text-secondary">正在加载模型配置…</p>;
@@ -460,10 +747,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           setProviderForm({ mode: 'edit', provider });
         }}
         onToggle={(provider, enabled) => void toggleProvider(provider, enabled)}
-        onDelete={(provider) => {
-          setConfirmError(null);
-          setConfirm({ kind: 'provider', id: provider.id, name: provider.name });
-        }}
+        onDelete={requestDeleteProvider}
         onTest={(provider) => void testProvider(provider)}
         onPull={(provider) => void openPull(provider)}
       />
@@ -482,10 +766,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           setDrawer({ mode: 'edit', kind: model.kind, model });
         }}
         onToggle={(model, enabled) => void toggleModel(model, enabled)}
-        onDelete={(model) => {
-          setConfirmError(null);
-          setConfirm({ kind: 'model', id: model.id, name: model.displayName });
-        }}
+        onDelete={requestDeleteModel}
         onTest={(model) => void testModel(model)}
         onPull={() => {
           const provider = providers.find((entry) => entry.enabled) ?? providers[0];
@@ -532,10 +813,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           onSubmit={(body) => void submitModel(body)}
           {...(drawer.mode === 'edit'
             ? {
-                onDelete: () => {
-                  setConfirmError(null);
-                  setConfirm({ kind: 'model', id: drawer.model.id, name: drawer.model.displayName });
-                },
+                onDelete: () => requestDeleteModel(drawer.model),
               }
             : {})}
           onClose={() => setDrawer(null)}
@@ -547,8 +825,8 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           title={confirm.kind === 'provider' ? '删除供应商渠道' : '删除模型'}
           message={
             confirm.kind === 'provider'
-              ? `确定删除渠道「${confirm.name}」？该渠道下仍有模型时无法删除，请先删除或迁移模型。`
-              : `确定删除模型「${confirm.name}」？`
+              ? `确定删除渠道「${confirm.name}」？此操作不可撤销。`
+              : `确定删除模型「${confirm.name}」？此操作不可撤销。`
           }
           confirmLabel="删除"
           tone="danger"
@@ -556,6 +834,34 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           error={confirmError}
           onConfirm={() => void runDelete()}
           onCancel={() => setConfirm(null)}
+        />
+      ) : null}
+
+      {disableView !== null ? (
+        <DisableGuardDialog
+          target={disableView.target}
+          name={disableView.name}
+          intro={disableView.intro}
+          workflowNames={disableView.workflowNames}
+          referenceCount={disableView.referenceCount}
+          defaultRoles={disableView.defaultRoles}
+          busy={disableBusy}
+          error={disableError}
+          onConfirm={() => void confirmDisable()}
+          onCancel={() => setDisableTarget(null)}
+        />
+      ) : null}
+
+      {blockedDelete !== null ? (
+        <DeleteBlockedDialog
+          name={blockedDelete.name}
+          code={blockedDelete.code}
+          message={blockedDelete.message}
+          workflowNames={blockedDelete.workflowNames}
+          defaultRoles={blockedDelete.defaultRoles}
+          models={blockedDelete.models}
+          onClose={() => setBlockedDelete(null)}
+          onResolve={goResolve}
         />
       ) : null}
 

@@ -496,6 +496,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
             itemKey: item.elementId,
             actualVariantHash: variantHash,
             forcedRerunToken: forcedToken(nodeId),
+            modelBinding: node.models,
           });
           const partial =
             truncated || upstreamArtifacts.some((artifact) => artifact.partial === true);
@@ -545,6 +546,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         humanRevisionInstructions: options.revisionInstructionsByNode?.get(nodeId) ?? [],
         loopIteration,
         forcedRerunToken: forcedToken(nodeId),
+        modelBinding: node.models,
       });
 
       const partial = upstreamArtifacts.some((artifact) => artifact.partial === true);

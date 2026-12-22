@@ -194,6 +194,7 @@ const EXTRA_DDL = [
     "trial_scope" jsonb,
     "retry_item_keys" jsonb,
     "frozen_lists" jsonb,
+    "model_snapshot" jsonb,
     "status" text NOT NULL,
     "favorite" boolean DEFAULT false NOT NULL,
     "locked_at" timestamp with time zone,

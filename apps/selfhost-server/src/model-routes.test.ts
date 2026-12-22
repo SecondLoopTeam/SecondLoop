@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
 import type {
+  ModelReferenceSummary,
   ModelView,
   ProbeInput,
   ProviderView,
@@ -85,6 +86,8 @@ interface FakeOptions {
   probe?: (input: ProbeInput) => Promise<unknown>;
   readDefaults?: () => Promise<{ llmModelId?: string; imageModelId?: string }>;
   writeDefaults?: (patch: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  countReferences?: (modelId: string) => Promise<ModelReferenceSummary>;
+  countAllReferences?: () => Promise<Map<string, ModelReferenceSummary>>;
 }
 
 interface FakeCatalog extends SelfhostModelCatalog {
@@ -157,6 +160,12 @@ function fakeCatalog(options: FakeOptions = {}): FakeCatalog {
     ready: async () => [],
     resolve: async () => null,
     resolveSecret: async () => null,
+    ...(options.countReferences === undefined
+      ? {}
+      : { countReferences: options.countReferences }),
+    ...(options.countAllReferences === undefined
+      ? {}
+      : { countAllReferences: options.countAllReferences }),
   } as unknown as FakeCatalog;
   return catalog;
 }
@@ -728,3 +737,154 @@ describe('error mapping', () => {
     });
   });
 });
+
+function referenceSummary(overrides: Partial<ModelReferenceSummary> = {}): ModelReferenceSummary {
+  return { workflowIds: [], workflowNames: [], isDefault: false, defaultRoles: [], ...overrides };
+}
+
+describe('model reference info (Issue #64 T3-A)', () => {
+  it('attaches a reference summary to every model in one scan', async () => {
+    const app = appWith(
+      fakeCatalog({
+        listModels: async () => [modelView({ id: 'm1' }), modelView({ id: 'm2' })],
+        countAllReferences: async () =>
+          new Map([
+            [
+              'm1',
+              referenceSummary({
+                workflowIds: ['g1', 'g2'],
+                workflowNames: ['流一', '流二'],
+                isDefault: true,
+                defaultRoles: ['llm'],
+              }),
+            ],
+          ]),
+      }),
+    );
+    const body = await json(await app.request(req('/models')));
+    const models = body['models'] as { references: Record<string, unknown> }[];
+    expect(models[0]?.references).toEqual({
+      count: 2,
+      workflowNames: ['流一', '流二'],
+      isDefault: true,
+      defaultRoles: ['llm'],
+    });
+    expect(models[1]?.references).toEqual({
+      count: 0,
+      workflowNames: [],
+      isDefault: false,
+      defaultRoles: [],
+    });
+  });
+
+  it('returns affected workflows when disabling a model', async () => {
+    const app = appWith(
+      fakeCatalog({
+        countReferences: async () =>
+          referenceSummary({ workflowIds: ['g1'], workflowNames: ['写作流'] }),
+      }),
+    );
+    const body = await json(
+      await app.request(req('/models/m1', { method: 'PATCH', body: { enabled: false } })),
+    );
+    expect(body['affectedWorkflows']).toEqual([{ id: 'g1', name: '写作流' }]);
+  });
+});
+
+describe('delete guards at the route (Issue #64 T3-A)', () => {
+  it('maps model_referenced to 409 with the affected workflows', async () => {
+    const app = appWith(
+      fakeCatalog({
+        deleteModel: async () => {
+          throw new CatalogError(
+            'model_referenced',
+            '该模型仍被 1 个工作流引用（写作流），请先解除绑定或停用后再删除。',
+            referenceSummary({ workflowIds: ['g1'], workflowNames: ['写作流'] }),
+          );
+        },
+      }),
+    );
+    const response = await app.request(req('/models/m1', { method: 'DELETE' }));
+    expect(response.status).toBe(409);
+    const body = await json(response);
+    expect(body['code']).toBe('model_referenced');
+    expect((body['details'] as { workflowNames: string[] }).workflowNames).toEqual(['写作流']);
+  });
+
+  it('maps model_is_default to 409 with the default roles', async () => {
+    const app = appWith(
+      fakeCatalog({
+        deleteModel: async () => {
+          throw new CatalogError(
+            'model_is_default',
+            '该模型正作为主 Agent 默认模型使用，请先切换默认模型后再删除。',
+            referenceSummary({ isDefault: true, defaultRoles: ['llm'] }),
+          );
+        },
+      }),
+    );
+    const response = await app.request(req('/models/m1', { method: 'DELETE' }));
+    expect(response.status).toBe(409);
+    const body = await json(response);
+    expect(body['code']).toBe('model_is_default');
+    expect((body['details'] as { defaultRoles: string[] }).defaultRoles).toEqual(['llm']);
+  });
+
+  it('deletes a model with no references', async () => {
+    const app = appWith(fakeCatalog({ countReferences: async () => referenceSummary() }));
+    const response = await app.request(req('/models/m1', { method: 'DELETE' }));
+    expect(response.status).toBe(200);
+    expect((await json(response))['deleted']).toBe(true);
+  });
+
+  it('maps provider_has_models to 409 with the blocking model ids', async () => {
+    const app = appWith(
+      fakeCatalog({
+        deleteProvider: async () => {
+          throw new CatalogError(
+            'provider_has_models',
+            '该渠道下仍有 1 个已启用模型、1 个被引用的模型，请先停用并解除引用或迁移后再删除渠道。',
+            { modelIds: ['m1'], referencedModelIds: ['m1'] },
+          );
+        },
+      }),
+    );
+    const response = await app.request(req('/providers/p1', { method: 'DELETE' }));
+    expect(response.status).toBe(409);
+    const body = await json(response);
+    expect(body['code']).toBe('provider_has_models');
+    expect((body['details'] as { referencedModelIds: string[] }).referencedModelIds).toEqual([
+      'm1',
+    ]);
+  });
+
+  it('maps the new lifecycle codes to 409', () => {
+    for (const code of ['model_referenced', 'model_is_default', 'provider_has_models'] as const) {
+      expect(mapCatalogError(new CatalogError(code, ''))).toEqual({ status: 409, code });
+    }
+  });
+});
+
+describe('channel disable hint (Issue #64 T3-A)', () => {
+  it('returns the affected workflows of every model under the channel', async () => {
+    const app = appWith(
+      fakeCatalog({
+        listModels: async () => [modelView({ id: 'm1' }), modelView({ id: 'm2' })],
+        countAllReferences: async () =>
+          new Map([
+            ['m1', referenceSummary({ workflowIds: ['g1'], workflowNames: ['写作流'] })],
+            ['m2', referenceSummary({ workflowIds: ['g1', 'g2'], workflowNames: ['写作流', '配图流'], defaultRoles: ['image'] })],
+          ]),
+      }),
+    );
+    const body = await json(
+      await app.request(req('/providers/p1', { method: 'PATCH', body: { enabled: false } })),
+    );
+    expect(body['affectedWorkflows']).toEqual([
+      { id: 'g1', name: '写作流' },
+      { id: 'g2', name: '配图流' },
+    ]);
+    expect(body['defaultRoles']).toEqual(['image']);
+  });
+});
+

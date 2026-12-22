@@ -15,6 +15,7 @@ import {
   SANDBOX_RESULT_EVENT,
   awaitApproval,
   clearRunSecrets,
+  isModelUnavailableAtRuntimeError,
   scrubRunText,
   type ApprovalSubmittedData,
   type RunRequestedData,
@@ -312,7 +313,21 @@ export function createRunFunction(deps: Dependencies) {
           itemKey,
           context.attempt,
         );
-        await step.run(dispatchId, async () => startSandboxStep(deps, context));
+        const dispatched = await step.run(dispatchId, async () => {
+          try {
+            return { ok: true as const, result: await startSandboxStep(deps, context) };
+          } catch (error) {
+            // Issue #64: a frozen model deleted/disabled mid-run is a step failure with the
+            // explicit `model_unavailable_at_runtime` message, not an infrastructure retry.
+            if (isModelUnavailableAtRuntimeError(error)) {
+              return { ok: false as const, error: error.message };
+            }
+            throw error;
+          }
+        });
+        if (!dispatched.ok) {
+          return { status: 'failed', error: dispatched.error };
+        }
 
         // The container reports over the signed callback, which records the row and emits
         // `secondloop/sandbox.result`.

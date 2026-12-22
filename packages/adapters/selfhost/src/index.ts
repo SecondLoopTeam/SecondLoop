@@ -39,6 +39,13 @@ export {
 } from './llm-gateway.js';
 
 export {
+  ModelUnavailableAtRuntimeError,
+  isModelUnavailableAtRuntimeError,
+  modelUnavailableAtRuntimePayload,
+  type ModelUnavailableAtRuntimeInfo,
+} from './model-runtime-error.js';
+
+export {
   CatalogError,
   ENV_IMAGE_MODEL_ID,
   ENV_LLM_MODEL_ID,

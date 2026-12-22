@@ -1,5 +1,12 @@
 import { isArtifactNode } from '@secondloop/core';
-import type { CanvasStreamEvent, GraphIR, RunSummary, RunView } from '@secondloop/core';
+import type {
+  CanvasStreamEvent,
+  GraphIR,
+  RunModelSnapshotV1,
+  RunStepModelSnapshot,
+  RunSummary,
+  RunView,
+} from '@secondloop/core';
 
 /**
  * Deriving a run's *state* — not its stored column — from the event log.
@@ -433,4 +440,77 @@ export function deriveStatusFromEvents(
     return stateFromEvents(events, node.id, awaiting, answered, false);
   });
   return deriveRunStatus(storedStatus, states);
+}
+
+
+/* ------------------------------------------------------------------------- *
+ * Issue #64 (Ticket 3): run history model snapshot DTO projection
+ * ------------------------------------------------------------------------- */
+
+/** The `runs` row fields the model-snapshot DTO reads; legacy rows have no column value. */
+export interface RunModelSnapshotRow {
+  modelSnapshot?: unknown;
+  model_snapshot?: unknown;
+}
+
+function isModelSnapshotV1(value: unknown): value is RunModelSnapshotV1 {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Partial<RunModelSnapshotV1>;
+  return (
+    candidate.version === 1 &&
+    typeof candidate.resolvedAt === 'string' &&
+    typeof candidate.defaults === 'object' &&
+    candidate.defaults !== null &&
+    typeof candidate.steps === 'object' &&
+    candidate.steps !== null
+  );
+}
+
+/**
+ * Read the frozen run model snapshot from a `runs` row for the DTO.
+ *
+ * Pre-0022 runs return `null` (the contract's backward-compatible absent value); a malformed
+ * value is treated the same way rather than leaking an untyped blob into `RunView`.
+ */
+export function readRunModelSnapshot(row: RunModelSnapshotRow): RunModelSnapshotV1 | null {
+  const raw = row.modelSnapshot ?? row.model_snapshot;
+  return isModelSnapshotV1(raw) ? raw : null;
+}
+
+/**
+ * The per-node slice of the run snapshot.
+ *
+ * Only step nodes have an entry (`steps` is keyed by step node id); artifact nodes and old runs
+ * yield `null`. A step entry is returned as-is — including its frozen `providerName`,
+ * `displayName` and `reasoningEffort` for each `llm`/`image` slot — with no credential fields.
+ */
+export function modelSnapshotForNode(
+  snapshot: RunModelSnapshotV1 | null | undefined,
+  nodeId: string,
+): RunStepModelSnapshot | null {
+  if (snapshot === null || snapshot === undefined) return null;
+  if (!Object.prototype.hasOwnProperty.call(snapshot.steps, nodeId)) return null;
+  return snapshot.steps[nodeId] ?? null;
+}
+
+/**
+ * Project the frozen model snapshot onto a `RunView` and each `RunNodeView`.
+ *
+ * Kept as one pure projection so the run detail route, the rerun response and the history list
+ * expose the exact same shape. `RunView.modelSnapshot` is the full snapshot (defaults + every
+ * step); `RunNodeView.modelSnapshot` is that node's `llm`/`image` slice, or `null` for an old
+ * run / artifact node.
+ */
+export function withRunModelSnapshotDto(
+  view: RunView,
+  snapshot: RunModelSnapshotV1 | null,
+): RunView {
+  return {
+    ...view,
+    modelSnapshot: snapshot,
+    nodes: view.nodes.map((node) => ({
+      ...node,
+      modelSnapshot: modelSnapshotForNode(snapshot, node.nodeId),
+    })),
+  };
 }

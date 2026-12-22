@@ -1,6 +1,7 @@
 import type { ProviderRole, SettingsResponse, SkillSummary } from '../api/contract.js';
 import type { BrowserProfileSummary } from './browser.js';
 import type { BlackboardSnapshot, GraphIR } from './graph.js';
+import type { ModelAlternative, ModelPreflightAffectedStep } from './model-lifecycle.js';
 
 /**
  * The pure contracts behind the pre-run check.
@@ -41,6 +42,13 @@ export interface PreflightItem {
    * in-place choice without re-parsing the message.
    */
   candidates?: readonly string[];
+  /**
+   * For a model preflight block (Issue #64): the affected steps with their Chinese reason and
+   * same-kind ready replacements. Optional and additive so every older preflight caller keeps
+   * compiling and existing item shapes are unchanged.
+   */
+  affectedSteps?: ModelPreflightAffectedStep[];
+  alternatives?: ModelAlternative[];
 }
 
 /**

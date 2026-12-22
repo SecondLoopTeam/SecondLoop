@@ -33,12 +33,15 @@ const BASE = '/api';
 export class ModelHttpError extends Error {
   readonly status: number;
   readonly code: string | undefined;
+  /** The `details` object a lifecycle 409 carries (affected workflows, default roles, models). */
+  readonly details: unknown;
 
-  constructor(status: number, code: string | undefined, message: string) {
+  constructor(status: number, code: string | undefined, message: string, details?: unknown) {
     super(message);
     this.name = 'ModelHttpError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -60,16 +63,24 @@ function statusMessageZh(status: number): string {
   return '请求失败，请重试';
 }
 
-async function readError(response: Response): Promise<{ code?: string; message: string }> {
-  let body: { code?: string; message?: string; error?: string } = {};
+async function readError(
+  response: Response,
+): Promise<{ code?: string; message: string; details?: unknown }> {
+  let body: { code?: string; message?: string; error?: string; details?: unknown } = {};
   try {
-    body = (await response.json()) as { code?: string; message?: string; error?: string };
+    body = (await response.json()) as {
+      code?: string;
+      message?: string;
+      error?: string;
+      details?: unknown;
+    };
   } catch {
     // A proxy or crash can answer non-JSON; the status is still the fact that matters.
   }
   return {
     ...(typeof body.code === 'string' ? { code: body.code } : {}),
     message: body.message ?? statusMessageZh(response.status),
+    ...(body.details === undefined ? {} : { details: body.details }),
   };
 }
 
@@ -85,8 +96,8 @@ async function request<T>(path: string, method: string, body?: unknown): Promise
     throw new ModelHttpError(0, 'network', '无法连接服务器，请检查网络后重试');
   }
   if (!response.ok) {
-    const { code, message } = await readError(response);
-    throw new ModelHttpError(response.status, code, message);
+    const { code, message, details } = await readError(response);
+    throw new ModelHttpError(response.status, code, message, details);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;

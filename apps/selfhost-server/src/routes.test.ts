@@ -8,7 +8,12 @@ import type {
   ArtifactEnvelope,
   CanvasStreamEvent,
   GraphIR,
+  ModelDefaultsView,
+  ModelReadiness,
+  ModelView,
+  ProviderView,
   SkillProcessSummary,
+  StepNode,
   UsageReport,
 } from '@secondloop/core';
 import {
@@ -2270,7 +2275,12 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
   }
 
   function harness(
-    options: { draft?: GraphIR | null; revision?: number; snapshot?: GraphIR } = {},
+    options: {
+      draft?: GraphIR | null;
+      revision?: number;
+      snapshot?: GraphIR;
+      skillsRoot?: string;
+    } = {},
   ) {
     const deletes: Array<Record<string, unknown>> = [];
     const triggerRun = vi.fn(async (_params: Record<string, unknown>) => {});
@@ -2298,7 +2308,7 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
       }),
     };
     const deps = {
-      config: { workspaceId: 'ws-test', signingSecret: 'secret', llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' }, imageModel: 'gpt-image-2' },
+      config: { workspaceId: 'ws-test', signingSecret: 'secret', skillsRoot: options.skillsRoot, llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' }, imageModel: 'gpt-image-2' },
       db,
       workbench,
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
@@ -2541,6 +2551,36 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     expect(prep?.nodeType === 'step' ? prep.config : undefined).toEqual({ objective: '旧准备' });
     expect(target?.nodeType === 'step' ? target.config : undefined).toEqual({ objective: '新草稿' });
     expect(graphSnapshot.version).toBe(9);
+  });
+
+  it('derives and forwards imageStepIds so a legacy rerun keeps the image slot (P2-5a)', async () => {
+    const skillsRoot = await mkdtemp(join(tmpdir(), 'sl-rerun-skills-'));
+    try {
+      await mkdir(join(skillsRoot, 'x'), { recursive: true });
+      await writeFile(
+        join(skillsRoot, 'x', 'SKILL.md'),
+        [
+          '---',
+          'name: x',
+          'description: x',
+          'executionTier: fast',
+          'allowedTools:',
+          '  - read_file',
+          '  - generate_image',
+          '---',
+          '',
+          '# x',
+        ].join('\n'),
+        'utf8',
+      );
+      const { app, triggerRun } = harness({ skillsRoot });
+      const response = await app.request(rerunRequest({}));
+      expect(response.status).toBe(201);
+      const call = triggerRun.mock.calls[0]![0];
+      expect(call['imageStepIds']).toEqual(['s-draft']);
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -4101,5 +4141,760 @@ describe('PUT /workbench rejects device.* profile bindings (R9 P2)', () => {
     const response = await app.request(saveRequest('profile.acc-1'));
     expect(response.status).toBe(200);
     expect(save).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('POST /runs model preflight gate (Issue #64)', () => {
+  function provider(overrides: Partial<ProviderView> = {}): ProviderView {
+    return {
+      id: 'p-main',
+      name: '主渠道',
+      protocol: 'openai',
+      baseUrl: 'https://api.example/v1',
+      hasApiKey: true,
+      enabled: true,
+      sortOrder: 0,
+      source: 'db',
+      modelCounts: { llm: 1, image: 0, tts: 0, asr: 0, video: 0 },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      ...overrides,
+    };
+  }
+
+  function model(id: string, overrides: Partial<ModelView> = {}): ModelView {
+    return {
+      id,
+      providerId: 'p-main',
+      providerName: '主渠道',
+      modelKey: id,
+      displayName: id,
+      kind: 'llm',
+      protocol: 'openai',
+      protocolInherited: true,
+      capabilities: {
+        vision: 'unknown',
+        toolCall: true,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+      defaults: {},
+      visionState: 'unknown',
+      enabled: true,
+      sortOrder: 0,
+      source: 'db',
+      ...overrides,
+    };
+  }
+
+  function modelRunGraph(
+    opts: {
+      stepModels?: StepNode['models'];
+      inputMedia?: 'markdown' | 'image';
+      outputMedia?: 'markdown' | 'image';
+      stepId?: string;
+      stepLabel?: string;
+      skillRef?: NonNullable<StepNode['skillRef']>;
+    } = {},
+  ): GraphIR {
+    const stepId = opts.stepId ?? 's-write';
+    const inputMedia = opts.inputMedia ?? 'markdown';
+    const outputMedia = opts.outputMedia ?? 'markdown';
+    return {
+      graphId: 'g-model',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a-entry',
+          nodeType: 'artifact',
+          label: '入口素材',
+          dataType: { media: inputMedia, cardinality: 'single' },
+        },
+        {
+          id: stepId,
+          nodeType: 'step',
+          label: opts.stepLabel ?? '写作步骤',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: opts.skillRef ?? { skillId: 'writer', skillVersion: '1.0.0' },
+          inputs: [
+            { slot: 'in', label: 'in', required: true, dataType: { media: inputMedia, cardinality: 'single' } },
+          ],
+          outputs: [
+            { slot: 'out', label: 'out', required: true, dataType: { media: outputMedia, cardinality: 'single' } },
+          ],
+          config: {},
+          budget: { maxTokens: 8192 },
+          ...(opts.stepModels === undefined ? {} : { models: opts.stepModels }),
+        },
+        {
+          id: 'a-out',
+          nodeType: 'artifact',
+          label: '产物',
+          dataType: { media: outputMedia, cardinality: 'single' },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-in',
+          source: 'a-entry',
+          target: stepId,
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+        },
+        {
+          id: 'e-out',
+          source: stepId,
+          target: 'a-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    };
+  }
+
+  function transformGraph(): GraphIR {
+    const base = modelRunGraph();
+    return {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.id === 's-write' && node.nodeType === 'step'
+          ? {
+              ...node,
+              kind: 'light',
+              executionTier: 'fast',
+              skillRef: undefined,
+              lightSpec: { mode: 'builtin_transform', transformOp: 'format_transform' },
+            }
+          : node,
+      ),
+    };
+  }
+
+  function runHarness(opts: {
+    graph: GraphIR;
+    models: ModelView[];
+    providers?: ProviderView[];
+    defaults?: ModelDefaultsView;
+    skillsRoot?: string;
+    ready?: (refs: string[]) => ModelReadiness[];
+  }) {
+    const triggerRun = vi.fn(async (_params: Record<string, unknown>) => undefined);
+    const save = vi.fn(async () => ({ ok: true as const, revision: 2, canUndo: true, canRedo: false }));
+    const mutate = vi.fn(async () => ({}));
+    const current = {
+      graph: opts.graph,
+      blackboard: { version: 1, contentHash: 'bb', entries: {}, assetUris: {} },
+      positions: {},
+      revision: 1,
+      canUndo: false,
+      canRedo: false,
+    };
+    const readyCalls: string[][] = [];
+    const catalog = {
+      listProviders: async () => opts.providers ?? [provider()],
+      listModels: async () => opts.models,
+      readDefaults: async () => opts.defaults ?? {},
+      ready: async (refs: string[]) => {
+        readyCalls.push([...refs]);
+        return (opts.ready ?? ((entries: string[]) => entries.map((ref) => ({ ref, ok: true }))))(refs);
+      },
+    } as unknown as Dependencies['catalog'];
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        actorId: 'operator',
+        signingSecret: 'secret',
+        skillsRoot: opts.skillsRoot,
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: {
+        verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }),
+      },
+      workbench: {
+        load: async () => current,
+        canUndo: async () => false,
+        canRedo: async () => false,
+        save,
+        mutate,
+      },
+      workflows: { latest: async () => null },
+      durableRunner: { runner: { triggerRun } },
+      catalog,
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), triggerRun, save, mutate, current, readyCalls };
+  }
+
+  function runRequest(body: Record<string, unknown>): Request {
+    return new Request('http://127.0.0.1/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function makeSkillsRoot(
+    skills: ReadonlyArray<{ dir: string; markdown: string }>,
+  ): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), 'sl-run-skills-'));
+    for (const skill of skills) {
+      await mkdir(join(root, skill.dir), { recursive: true });
+      await writeFile(join(root, skill.dir, 'SKILL.md'), skill.markdown, 'utf8');
+    }
+    return root;
+  }
+
+  const imageModelView = (id: string): ModelView =>
+    model(id, {
+      kind: 'image',
+      capabilities: {
+        vision: 'unknown',
+        toolCall: false,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['image'],
+      },
+    });
+
+  it('409 blocks a direct POST when a step binds a deleted model, with Chinese details and alternatives', async () => {
+    const { app, triggerRun } = runHarness({
+      graph: modelRunGraph({
+        stepModels: { llm: { modelId: 'm-gone', source: 'user_selected' } },
+      }),
+      models: [model('m-ok')],
+      defaults: { llmModelId: 'm-ok' },
+      ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+    });
+    const response = await app.request(runRequest({ graphId: 'g-model' }));
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as {
+      code: string;
+      message: string;
+      details: { steps: Array<Record<string, unknown>> };
+    };
+    expect(body.code).toBe('model_preflight_failed');
+    expect(body.message).toMatch(/运行前模型体检未通过/u);
+    expect(body.message).toContain('写作步骤');
+    expect(body.details.steps).toHaveLength(1);
+    expect(body.details.steps[0]).toMatchObject({
+      stepId: 's-write',
+      stepLabel: '写作步骤',
+      slot: 'llm',
+      modelId: 'm-gone',
+      status: 'missing',
+    });
+    expect(String(body.details.steps[0]?.reason)).toContain('不存在');
+    expect(
+      (body.details.steps[0]?.alternatives as Array<{ modelId: string }>).map(
+        (entry) => entry.modelId,
+      ),
+    ).toEqual(['m-ok']);
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['disabled model', 'm-dead', 'disabled', '已停用'],
+    ['disabled channel', 'm-provider-off', 'provider_disabled', '已停用'],
+    ['channel without key', 'm-nokey', 'provider_incomplete', 'API Key'],
+  ] as const)(
+    '409 blocks a direct POST when the step model is %s',
+    async (_name, modelId, expectedStatus, expectedFragment) => {
+      const models = [
+        model('m-dead', { enabled: false }),
+        model('m-provider-off', { providerId: 'p-off', providerName: '停用渠道' }),
+        model('m-nokey'),
+        model('m-ok'),
+      ];
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({
+          stepModels: { llm: { modelId, source: 'user_selected' } },
+        }),
+        models,
+        providers: [provider(), provider({ id: 'p-off', name: '停用渠道', enabled: false })],
+        defaults: { llmModelId: 'm-ok' },
+        ready: (refs) =>
+          refs.map((ref) => {
+            if (ref === 'm-dead') return { ref, ok: false, reason: 'disabled' as const };
+            if (ref === 'm-nokey') {
+              return {
+                ref,
+                ok: false,
+                reason: 'no_key' as const,
+                message: '该渠道还没有配置 API Key。',
+              };
+            }
+            return { ref, ok: true };
+          }),
+      });
+      const response = await app.request(runRequest({ graphId: 'g-model' }));
+      expect(response.status).toBe(409);
+      const body = (await response.json()) as {
+        code: string;
+        details: { steps: Array<Record<string, unknown>> };
+      };
+      expect(body.code).toBe('model_preflight_failed');
+      expect(body.details.steps[0]).toMatchObject({ modelId, status: expectedStatus });
+      expect(String(body.details.steps[0]?.reason)).toContain(expectedFragment);
+      expect(triggerRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it('409 blocks when the workspace default language model is missing', async () => {
+    const { app, triggerRun } = runHarness({
+      graph: modelRunGraph(),
+      models: [],
+      defaults: {},
+      ready: () => [],
+    });
+    const response = await app.request(runRequest({ graphId: 'g-model' }));
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as {
+      code: string;
+      details: { steps: Array<Record<string, unknown>> };
+    };
+    expect(body.code).toBe('model_preflight_failed');
+    expect(body.details.steps[0]).toMatchObject({ status: 'missing' });
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('answers 422 with a clear error for malformed or illegal modelOverrides', async () => {
+    const cases: Array<{ label: string; body: Record<string, unknown>; fragment: string }> = [
+      { label: 'string overrides', body: { modelOverrides: 'bad' }, fragment: 'modelOverrides' },
+      { label: 'array overrides', body: { modelOverrides: [] }, fragment: 'modelOverrides' },
+      { label: 'null overrides', body: { modelOverrides: null }, fragment: 'modelOverrides' },
+      {
+        label: 'unknown step',
+        body: { modelOverrides: { 's-missing': { llmModelId: 'm-ok' } } },
+        fragment: '不存在',
+      },
+      {
+        label: 'non-object step override',
+        body: { modelOverrides: { 's-write': 'bad' } },
+        fragment: '必须是对象',
+      },
+      {
+        label: 'empty step override',
+        body: { modelOverrides: { 's-write': {} } },
+        fragment: '至少需要指定',
+      },
+      {
+        label: 'unsupported slot key',
+        body: { modelOverrides: { 's-write': { ttsModelId: 'm-ok' } } },
+        fragment: '不支持',
+      },
+      {
+        label: 'blank model id',
+        body: { modelOverrides: { 's-write': { llmModelId: '  ' } } },
+        fragment: '非空字符串',
+      },
+      {
+        label: 'deleted model',
+        body: { modelOverrides: { 's-write': { llmModelId: 'm-gone' } } },
+        fragment: '不存在',
+      },
+      {
+        label: 'kind mismatch',
+        body: { modelOverrides: { 's-write': { llmModelId: 'm-image' } } },
+        fragment: '不匹配',
+      },
+      {
+        label: 'disabled model',
+        body: { modelOverrides: { 's-write': { llmModelId: 'm-dead' } } },
+        fragment: '已停用',
+      },
+      {
+        label: 'model without key',
+        body: { modelOverrides: { 's-write': { llmModelId: 'm-nokey' } } },
+        fragment: '未就绪',
+      },
+    ];
+    const models = [
+      model('m-ok'),
+      model('m-image', {
+        kind: 'image',
+        capabilities: {
+          vision: 'unknown',
+          toolCall: true,
+          reasoning: { supported: false, tiers: [] },
+          inputModalities: ['text'],
+          outputModalities: ['image'],
+        },
+      }),
+      model('m-dead', { enabled: false }),
+      model('m-nokey'),
+    ];
+    for (const entry of cases) {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({
+          stepModels: { llm: { modelId: 'm-ok', source: 'user_selected' } },
+        }),
+        models,
+        defaults: { llmModelId: 'm-ok' },
+        ready: (refs) =>
+          refs.map((ref) => {
+            if (ref === 'm-dead') return { ref, ok: false, reason: 'disabled' as const };
+            if (ref === 'm-nokey') {
+              return { ref, ok: false, reason: 'no_key' as const, message: '该渠道还没有配置 API Key。' };
+            }
+            return { ref, ok: true };
+          }),
+      });
+      const response = await app.request(
+        runRequest({ graphId: 'g-model', ...entry.body }),
+      );
+      expect(response.status, entry.label).toBe(422);
+      const body = (await response.json()) as { message: string };
+      expect(body.message, entry.label).toContain(entry.fragment);
+      expect(triggerRun, entry.label).not.toHaveBeenCalled();
+    }
+  });
+
+  it('422 rejects overriding a slot a builtin transform step does not have', async () => {
+    const { app, triggerRun } = runHarness({
+      graph: transformGraph(),
+      models: [model('m-ok')],
+      defaults: { llmModelId: 'm-ok' },
+      ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+    });
+    const response = await app.request(
+      runRequest({ graphId: 'g-model', modelOverrides: { 's-write': { llmModelId: 'm-ok' } } }),
+    );
+    expect(response.status).toBe(422);
+    const body = (await response.json()) as { message: string };
+    expect(body.message).toContain('没有语言模型槽位');
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('applies a valid modelOverrides only to this run and never rewrites the draft', async () => {
+    const graph = modelRunGraph({
+      stepModels: { llm: { modelId: 'm-dead', source: 'user_selected' } },
+    });
+    const before = JSON.stringify(graph);
+    const { app, triggerRun, save, mutate, current, readyCalls } = runHarness({
+      graph,
+      models: [model('m-dead', { enabled: false }), model('m-ok')],
+      defaults: { llmModelId: 'm-ok' },
+      ready: (refs) =>
+        refs.map((ref) => {
+          if (ref === 'm-dead') return { ref, ok: false, reason: 'disabled' as const };
+          return { ref, ok: true };
+        }),
+    });
+    const response = await app.request(
+      runRequest({
+        graphId: 'g-model',
+        modelOverrides: { 's-write': { llmModelId: 'm-ok' } },
+      }),
+    );
+    expect(response.status).toBe(201);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+    const call = triggerRun.mock.calls[0]![0];
+    const snapshot = call['graphSnapshot'] as GraphIR;
+    const snapshotStep = snapshot.nodes.find((node) => node.id === 's-write');
+    expect(
+      snapshotStep?.nodeType === 'step' ? snapshotStep.models?.llm?.modelId : undefined,
+    ).toBe('m-ok');
+    // The saved draft is untouched: no override write-back, no mutation/save record.
+    expect(JSON.stringify(current.graph)).toBe(before);
+    const draftStep = current.graph.nodes.find((node) => node.id === 's-write');
+    expect(
+      draftStep?.nodeType === 'step' ? draftStep.models?.llm?.modelId : undefined,
+    ).toBe('m-dead');
+    expect(save).not.toHaveBeenCalled();
+    expect(mutate).not.toHaveBeenCalled();
+    // Catalogue and readiness were loaded once (no per-step N+1 queries).
+    expect(readyCalls).toHaveLength(1);
+    expect(readyCalls[0]).toEqual(['m-dead', 'm-ok']);
+  });
+
+  it('does not block a vision suggestion when an image-reading step uses a text-only model', async () => {
+    const textOnly = model('m-text', {
+      visionState: 'false',
+      capabilities: {
+        vision: 'false',
+        toolCall: true,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+    });
+    const { app, triggerRun } = runHarness({
+      graph: modelRunGraph({
+        inputMedia: 'image',
+        stepModels: { llm: { modelId: 'm-text', source: 'user_selected' } },
+      }),
+      models: [textOnly],
+      defaults: { llmModelId: 'm-text' },
+      ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+    });
+    const response = await app.request(runRequest({ graphId: 'g-model' }));
+    expect(response.status).toBe(201);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+  });
+
+  const imageWriterSkill = [
+    '---',
+    'name: image-writer',
+    'description: 根据文案生成封面配图',
+    'executionTier: agentic',
+    'allowedTools:',
+    '  - read_file',
+    '  - generate_image',
+    '---',
+    '',
+    '# image writer',
+  ].join('\n');
+
+  it('409 blocks a skill step whose generate_image grant needs an image model it cannot resolve', async () => {
+    const skillsRoot = await makeSkillsRoot([{ dir: 'image-writer', markdown: imageWriterSkill }]);
+    try {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({ skillRef: { skillId: 'image-writer', skillVersion: '1.0.0' } }),
+        models: [model('m-ok'), imageModelView('m-image')],
+        // No workspace image default: the skill grant is what makes an image slot mandatory.
+        defaults: { llmModelId: 'm-ok' },
+        skillsRoot,
+        ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+      });
+      const response = await app.request(runRequest({ graphId: 'g-model' }));
+      expect(response.status).toBe(409);
+      const body = (await response.json()) as {
+        code: string;
+        details: { steps: Array<Record<string, unknown>> };
+      };
+      expect(body.code).toBe('model_preflight_failed');
+      const imageStep = body.details.steps.find((step) => step['slot'] === 'image');
+      expect(imageStep).toMatchObject({ stepId: 's-write', slot: 'image', status: 'missing' });
+      expect(String(imageStep?.['reason'])).toContain('生图模型');
+      expect(
+        (imageStep?.['alternatives'] as Array<{ modelId: string }>).map((entry) => entry.modelId),
+      ).toEqual(['m-image']);
+      expect(triggerRun).not.toHaveBeenCalled();
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('allows a one-run imageModelId override for a generate_image skill step and freezes it', async () => {
+    const skillsRoot = await makeSkillsRoot([{ dir: 'image-writer', markdown: imageWriterSkill }]);
+    try {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({ skillRef: { skillId: 'image-writer', skillVersion: '1.0.0' } }),
+        models: [model('m-ok'), imageModelView('m-image')],
+        defaults: { llmModelId: 'm-ok' },
+        skillsRoot,
+        ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+      });
+      const response = await app.request(
+        runRequest({
+          graphId: 'g-model',
+          modelOverrides: { 's-write': { imageModelId: 'm-image' } },
+        }),
+      );
+      expect(response.status).toBe(201);
+      expect(triggerRun).toHaveBeenCalledTimes(1);
+      const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+      // The server tells the snapshot builder which steps need an image slot.
+      expect(call['imageStepIds']).toEqual(['s-write']);
+      const snapshot = call['graphSnapshot'] as GraphIR;
+      const step = snapshot.nodes.find((node) => node.id === 's-write');
+      expect(step?.nodeType === 'step' ? step.models?.image?.modelId : undefined).toBe('m-image');
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reads generate_image from a private variant frontmatter over the base skill grant', async () => {
+    const baseSkill = [
+      '---',
+      'name: image-writer',
+      'description: base',
+      'executionTier: agentic',
+      'allowedTools:',
+      '  - read_file',
+      '---',
+      '',
+      '# base',
+    ].join('\n');
+    const variantMarkdown = [
+      '---',
+      'name: image-writer',
+      'description: variant',
+      'executionTier: agentic',
+      'allowedTools:',
+      '  - read_file',
+      '  - generate_image',
+      '---',
+      '',
+      '# variant',
+    ].join('\n');
+    const skillsRoot = await makeSkillsRoot([{ dir: 'image-writer', markdown: baseSkill }]);
+    try {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({
+          skillRef: {
+            skillId: 'image-writer',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'image-writer',
+              baseSkillVersion: '1.0.0',
+              variantId: 'v1',
+              skillMarkdown: variantMarkdown,
+              inputs: [],
+              outputs: [],
+            },
+          },
+        }),
+        models: [model('m-ok'), imageModelView('m-image')],
+        defaults: { llmModelId: 'm-ok' },
+        skillsRoot,
+        ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+      });
+      const response = await app.request(runRequest({ graphId: 'g-model' }));
+      expect(response.status).toBe(409);
+      const body = (await response.json()) as {
+        details: { steps: Array<Record<string, unknown>> };
+      };
+      expect(body.details.steps.some((step) => step['slot'] === 'image')).toBe(true);
+      expect(triggerRun).not.toHaveBeenCalled();
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not block when a private variant narrows the base skill grant to drop generate_image', async () => {
+    // Review P2-2(a): the effective grant is the variant's `allowedTools` when it declares one,
+    // so dropping `generate_image` from a base that had it must lift the image-slot requirement.
+    const baseSkill = [
+      '---',
+      'name: image-writer',
+      'description: base',
+      'executionTier: agentic',
+      'allowedTools:',
+      '  - read_file',
+      '  - generate_image',
+      '---',
+      '',
+      '# base',
+    ].join('\n');
+    const narrowedVariant = [
+      '---',
+      'name: image-writer',
+      'description: narrowed',
+      'executionTier: agentic',
+      'allowedTools:',
+      '  - read_file',
+      '---',
+      '',
+      '# narrowed',
+    ].join('\n');
+    const skillsRoot = await makeSkillsRoot([{ dir: 'image-writer', markdown: baseSkill }]);
+    try {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({
+          skillRef: {
+            skillId: 'image-writer',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'image-writer',
+              baseSkillVersion: '1.0.0',
+              variantId: 'narrow',
+              skillMarkdown: narrowedVariant,
+              inputs: [],
+              outputs: [],
+            },
+          },
+        }),
+        models: [model('m-ok'), imageModelView('m-image')],
+        defaults: { llmModelId: 'm-ok' },
+        skillsRoot,
+        ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+      });
+      const response = await app.request(runRequest({ graphId: 'g-model' }));
+      expect(response.status).toBe(201);
+      expect(triggerRun).toHaveBeenCalledTimes(1);
+      const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+      expect(call['imageStepIds']).toBeUndefined();
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to a base skill grant that includes generate_image when the variant declares none', async () => {
+    // Review P2-2(b): a variant without `allowedTools` in frontmatter cannot narrow the grant,
+    // so the base's `generate_image` still makes an image slot mandatory (409 here since none resolves).
+    const baseSkill = [
+      '---',
+      'name: image-writer',
+      'description: base',
+      'executionTier: agentic',
+      'allowedTools:',
+      '  - read_file',
+      '  - generate_image',
+      '---',
+      '',
+      '# base',
+    ].join('\n');
+    const variantWithoutFrontmatter = '# variant with no frontmatter at all';
+    const skillsRoot = await makeSkillsRoot([{ dir: 'image-writer', markdown: baseSkill }]);
+    try {
+      const { app, triggerRun } = runHarness({
+        graph: modelRunGraph({
+          skillRef: {
+            skillId: 'image-writer',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'image-writer',
+              baseSkillVersion: '1.0.0',
+              variantId: 'no-frontmatter',
+              skillMarkdown: variantWithoutFrontmatter,
+              inputs: [],
+              outputs: [],
+            },
+          },
+        }),
+        models: [model('m-ok'), imageModelView('m-image')],
+        defaults: { llmModelId: 'm-ok' },
+        skillsRoot,
+        ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+      });
+      const response = await app.request(runRequest({ graphId: 'g-model' }));
+      expect(response.status).toBe(409);
+      const body = (await response.json()) as {
+        details: { steps: Array<Record<string, unknown>> };
+      };
+      expect(body.details.steps.some((step) => step['slot'] === 'image')).toBe(true);
+      expect(triggerRun).not.toHaveBeenCalled();
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not block a browser-agent step on a text-only model (vision is only a suggestion)', async () => {
+    const textOnly = model('m-text', {
+      visionState: 'false',
+      capabilities: {
+        vision: 'false',
+        toolCall: true,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+    });
+    const { app, triggerRun } = runHarness({
+      graph: modelRunGraph({ skillRef: { skillId: 'browser-agent', skillVersion: '1.0.0' } }),
+      models: [textOnly],
+      defaults: { llmModelId: 'm-text' },
+      ready: (refs) => refs.map((ref) => ({ ref, ok: true })),
+    });
+    const response = await app.request(runRequest({ graphId: 'g-model' }));
+    expect(response.status).toBe(201);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
   });
 });

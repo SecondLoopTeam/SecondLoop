@@ -20,6 +20,7 @@ import { getArtifactPreview } from '../api.js';
 import { Icon } from '../icons/Icon.js';
 import { formatDurationZh } from './node-detail-helpers.js';
 import { formatRunTime } from './run-time-format.js';
+import { RunStepModelUsage } from './run-history-model/RunStepModelUsage.js';
 
 /**
  * The run-data panel.
@@ -517,8 +518,8 @@ export function RunDataPanel(props: RunDataPanelProps) {
               // `stepDurationMs` is the same fallback the run total uses, so a failed or
               // aborted step that reported no usage shows the wall-clock span here instead of
               // "0 ms" while the header claims real seconds for the same run.
-              const durationMs =
-                nodeKindOf(graph, node) === 'step' ? stepDurationMs(node) : undefined;
+              const isStep = nodeKindOf(graph, node) === 'step';
+              const durationMs = isStep ? stepDurationMs(node) : undefined;
               return (
                 <div
                   key={node.nodeId}
@@ -535,8 +536,13 @@ export function RunDataPanel(props: RunDataPanelProps) {
                     className={`h-2 w-2 shrink-0 rounded-full ${STATE_DOT[node.state] ?? 'bg-text-muted'}`}
                     aria-label={STATE_LABEL[node.state] ?? node.state}
                   />
-                  <span className="min-w-0 flex-1 truncate font-body-sm text-body-sm text-text-primary">
-                    {nodeLabelOf(graph, node.nodeId)}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-body-sm text-body-sm text-text-primary">
+                      {nodeLabelOf(graph, node.nodeId)}
+                    </span>
+                    {isStep ? (
+                      <RunStepModelUsage snapshot={node.modelSnapshot ?? null} compact />
+                    ) : null}
                   </span>
                   {node.fromCache ? (
                     <span

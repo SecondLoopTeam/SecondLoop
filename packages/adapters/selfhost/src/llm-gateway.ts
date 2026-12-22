@@ -7,6 +7,7 @@ import {
   type ModelTarget,
   type ModelKind,
   type NodeBudget,
+  type ProviderProtocol,
   type ReasoningEffort,
   type UsageReport,
   lightProfile,
@@ -22,6 +23,7 @@ import {
   type TransportSecret,
   createModelTransport,
 } from './model-transport.js';
+import { ModelUnavailableAtRuntimeError } from './model-runtime-error.js';
 import { scrubAnyRunText, scrubRunText } from './secret-registry.js';
 import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
 
@@ -106,7 +108,16 @@ export interface SandboxProxyTokenClaims {
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
   temperature?: number;
+  omitTemperature?: boolean;
   imageModelId?: string;
+  /** Issue #64 frozen model labels/protocol, used only for runtime-unavailable errors/wire. */
+  stepLabel?: string;
+  providerName?: string;
+  displayName?: string;
+  protocol?: ProviderProtocol;
+  imageProviderName?: string;
+  imageDisplayName?: string;
+  imageProtocol?: ProviderProtocol;
   /** Unix seconds. */
   expiresAtSec: number;
 }
@@ -211,6 +222,11 @@ function claimedReasoningEffort(value: unknown): ReasoningEffort | undefined {
     value === 'default'
     ? value
     : undefined;
+}
+
+/** A claimed protocol, ignored unless it is one of the frozen wire protocols. */
+function claimedProtocol(value: unknown): ProviderProtocol | undefined {
+  return value === 'openai' || value === 'anthropic' || value === 'gemini' ? value : undefined;
 }
 
 export function createSelfhostLlmGateway(
@@ -318,42 +334,89 @@ export function createSelfhostLlmGateway(
   }
 
   /**
-   * Resolve a reference, falling back to the workspace default.
+   * Resolve a concrete model reference, or the workspace default when the reference is empty.
    *
-   * A legacy wire model name (`config.model` written before the model centre existed) is not a
-   * `models.id`, so it does not resolve; falling back to the default language model keeps an old
-   * workflow running on the main agent's model instead of failing the step. Callers that care
-   * (the executors) add a visible note about it.
+   * Issue #64: a non-empty reference is a binding decision (normally the frozen snapshot's
+   * `modelId`). If it no longer resolves — model deleted, model disabled or its channel off —
+   * this throws `model_unavailable_at_runtime` instead of silently falling back to the current
+   * default or the boot environment. Only an empty reference legitimately asks for `default:llm`,
+   * whose own catalogue resolution keeps the single allowed `source='env'` fallback.
    */
   async function resolveCall(params: {
     modelRef: string;
     light: boolean;
     reasoningEffort?: ReasoningEffort;
     temperature?: number;
+    omitTemperature?: boolean;
+    modelInfo?: {
+      stepId?: string;
+      stepLabel?: string;
+      providerName?: string;
+      displayName?: string;
+      protocol?: ProviderProtocol;
+      slot?: 'llm' | 'image';
+    };
   }): Promise<ResolvedCall | null> {
+    const ref = params.modelRef.trim();
     let target: ModelTarget | null = null;
-    if (params.modelRef.trim() !== '') {
-      target = await resolution.resolve(params.modelRef.trim()).catch(() => null);
+    const unavailable = (
+      modelId: string,
+      providerName?: string,
+      displayName?: string,
+      reason?: string,
+    ): ModelUnavailableAtRuntimeError => {
+      const resolvedProvider = providerName ?? params.modelInfo?.providerName;
+      const resolvedDisplay = displayName ?? params.modelInfo?.displayName;
+      return new ModelUnavailableAtRuntimeError({
+        modelId,
+        ...(params.modelInfo?.stepId === undefined ? {} : { stepId: params.modelInfo.stepId }),
+        ...(params.modelInfo?.stepLabel === undefined
+          ? {}
+          : { stepLabel: params.modelInfo.stepLabel }),
+        ...(resolvedProvider === undefined ? {} : { providerName: resolvedProvider }),
+        ...(resolvedDisplay === undefined ? {} : { displayName: resolvedDisplay }),
+        slot: params.modelInfo?.slot ?? 'llm',
+        ...(reason === undefined ? {} : { reason }),
+      });
+    };
+    if (ref !== '') {
+      target = await resolution.resolve(ref).catch(() => null);
+      if (target === null) {
+        throw unavailable(ref, undefined, undefined, '模型不存在或已停用');
+      }
+    } else {
+      target = await resolution.resolve('default:llm').catch(() => null);
+      if (target === null) return null;
     }
-    if (target === null) target = await resolution.resolve('default:llm').catch(() => null);
-    if (target === null) return null;
     const secret = await resolveSecret(target.modelId).catch(() => null);
-    if (secret === null) return null;
-
-    const light = params.light ? lightProfile(target) : null;
+    if (secret === null) {
+      if (ref !== '') {
+        throw unavailable(target.modelId, target.providerName, target.displayName, '模型或所在渠道已停用或渠道凭据缺失');
+      }
+      return null;
+    }
+    const frozenProtocol = params.modelInfo?.protocol;
+    const resolvedTarget: ModelTarget =
+      frozenProtocol === undefined || frozenProtocol === target.protocol
+        ? target
+        : { ...target, protocol: frozenProtocol };
+    const light = params.light ? lightProfile(resolvedTarget) : null;
     const reasoningEffort: ReasoningEffort =
       params.reasoningEffort ??
       light?.reasoningEffort ??
-      target.defaults.reasoningEffort ??
+      resolvedTarget.defaults.reasoningEffort ??
       'default';
+    const omitTemperature = light !== null || params.omitTemperature === true;
     return {
-      target,
+      target: resolvedTarget,
       secret,
       reasoningEffort,
       // The lightweight channel never sends a temperature: on some protocols thinking and
       // temperature are mutually exclusive, and the transport drops it there anyway.
-      temperature: light === null ? (params.temperature ?? target.defaults.temperature) : undefined,
-      omitTemperature: light !== null,
+      temperature: omitTemperature
+        ? undefined
+        : (params.temperature ?? resolvedTarget.defaults.temperature),
+      omitTemperature,
     };
   }
 
@@ -488,6 +551,8 @@ export function createSelfhostLlmGateway(
           ? {}
           : { reasoningEffort: params.reasoningEffort }),
         ...(params.temperature === undefined ? {} : { temperature: params.temperature }),
+        ...(params.omitTemperature === true ? { omitTemperature: true } : {}),
+        ...(params.modelInfo === undefined ? {} : { modelInfo: params.modelInfo }),
       });
       if (call === null) {
         throw new Error('还没有可用的模型凭据，请先在设置中心配置主 Agent 默认模型。');
@@ -562,9 +627,28 @@ export function createSelfhostLlmGateway(
         ...(params.temperature === undefined || !Number.isFinite(params.temperature)
           ? {}
           : { temperature: params.temperature }),
+        ...(params.omitTemperature === true ? { omitTemperature: true } : {}),
         ...(params.imageModelId === undefined || params.imageModelId.trim() === ''
           ? {}
           : { imageModelId: params.imageModelId.trim() }),
+        // Issue #64 frozen snapshot labels: optional so pre-snapshot tokens keep their byte layout.
+        ...(params.stepLabel === undefined || params.stepLabel.trim() === ''
+          ? {}
+          : { stepLabel: params.stepLabel.trim() }),
+        ...(params.providerName === undefined || params.providerName.trim() === ''
+          ? {}
+          : { providerName: params.providerName.trim() }),
+        ...(params.displayName === undefined || params.displayName.trim() === ''
+          ? {}
+          : { displayName: params.displayName.trim() }),
+        ...(params.protocol === undefined ? {} : { protocol: params.protocol }),
+        ...(params.imageProviderName === undefined || params.imageProviderName.trim() === ''
+          ? {}
+          : { imageProviderName: params.imageProviderName.trim() }),
+        ...(params.imageDisplayName === undefined || params.imageDisplayName.trim() === ''
+          ? {}
+          : { imageDisplayName: params.imageDisplayName.trim() }),
+        ...(params.imageProtocol === undefined ? {} : { imageProtocol: params.imageProtocol }),
         expiresAtSec: Math.floor(Date.now() / 1000) + options.proxyTokenTtlSec,
       };
       const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
@@ -615,12 +699,35 @@ export function createSelfhostLlmGateway(
       const modelRef =
         claimString(claims.modelId) ??
         (followsDefault || typeof body.modelRef !== 'string' ? '' : body.modelRef);
-      const call = await resolveCall({
-        modelRef,
-        light: false,
-        ...(claimedReasoning === undefined ? {} : { reasoningEffort: claimedReasoning }),
-        ...(claimedTemperature === undefined ? {} : { temperature: claimedTemperature }),
-      }).catch(() => null);
+      const claimedProtocolValue = claimedProtocol(claims.protocol);
+      const claimedStepLabel = claimString(claims.stepLabel);
+      const claimedProviderName = claimString(claims.providerName);
+      const claimedDisplayName = claimString(claims.displayName);
+      let call: ResolvedCall | null;
+      try {
+        call = await resolveCall({
+          modelRef,
+          light: false,
+          ...(claimedReasoning === undefined ? {} : { reasoningEffort: claimedReasoning }),
+          ...(claimedTemperature === undefined ? {} : { temperature: claimedTemperature }),
+          ...(claims.omitTemperature === true ? { omitTemperature: true } : {}),
+          modelInfo: {
+            stepId: claims.nodeId,
+            slot: 'llm',
+            ...(claimedStepLabel === undefined ? {} : { stepLabel: claimedStepLabel }),
+            ...(claimedProviderName === undefined ? {} : { providerName: claimedProviderName }),
+            ...(claimedDisplayName === undefined ? {} : { displayName: claimedDisplayName }),
+            ...(claimedProtocolValue === undefined ? {} : { protocol: claimedProtocolValue }),
+          },
+        });
+      } catch (error) {
+        if (error instanceof ModelUnavailableAtRuntimeError) {
+          return sseResponse(async function* unavailableModel() {
+            yield { error: scrubRunText(claims.runId, error.message) };
+          });
+        }
+        throw error;
+      }
       if (call === null) {
         return sseResponse(async function* noModel() {
           yield {
@@ -740,18 +847,49 @@ export function createSelfhostLlmGateway(
       const size = typeof body.size === 'string' && body.size !== '' ? body.size : undefined;
 
       // Issue #63: the step's own image slot wins, then the sandbox's own hint (the `generate_image`
-      // tool sends the wire model name as `model`), then the workspace default. A name that no
-      // longer resolves falls through to the default rather than failing a step whose channel was
-      // renamed — the step already reported the dead binding at dispatch time.
-      const imageRefs = [
-        claimString(claims.imageModelId),
-        claimString(body.imageModelRef),
-        claimString(body.model),
-      ].filter((ref): ref is string => ref !== undefined);
+      // tool sends the wire model name as `model`), then the workspace default.
+      // Issue #64: a frozen `claims.imageModelId` is a binding decision — if it was deleted or
+      // disabled mid-run the step must fail explicitly instead of silently falling back.
+      const claimedImageId = claimString(claims.imageModelId);
       let resolved: ModelTarget | null = null;
-      for (const ref of [...imageRefs, 'default:image']) {
-        resolved = await resolveImageRef(ref);
-        if (resolved !== null) break;
+      if (claimedImageId !== undefined) {
+        resolved = await resolveImageRef(claimedImageId);
+        if (resolved === null) {
+          const claimedImageProtocol = claimedProtocol(claims.imageProtocol);
+          const error = new ModelUnavailableAtRuntimeError({
+            modelId: claimedImageId,
+            stepId: claims.nodeId,
+            ...(claimString(claims.stepLabel) === undefined
+              ? {}
+              : { stepLabel: claimString(claims.stepLabel)! }),
+            ...(claimString(claims.imageProviderName) === undefined
+              ? {}
+              : { providerName: claimString(claims.imageProviderName)! }),
+            ...(claimString(claims.imageDisplayName) === undefined
+              ? {}
+              : { displayName: claimString(claims.imageDisplayName)! }),
+            slot: 'image',
+            reason: '模型不存在或已停用',
+          });
+          void claimedImageProtocol;
+          return imageFailure(scrubRunText(claims.runId, error.message));
+        }
+        const claimedImageProtocol = claimedProtocol(claims.imageProtocol);
+        if (
+          claimedImageProtocol !== undefined &&
+          claimedImageProtocol !== resolved.protocol
+        ) {
+          resolved = { ...resolved, protocol: claimedImageProtocol };
+        }
+      } else {
+        const imageRefs = [
+          claimString(body.imageModelRef),
+          claimString(body.model),
+        ].filter((ref): ref is string => ref !== undefined);
+        for (const ref of [...imageRefs, 'default:image']) {
+          resolved = await resolveImageRef(ref);
+          if (resolved !== null) break;
+        }
       }
       const secret =
         resolved === null ? null : await resolveSecret(resolved.modelId).catch(() => null);

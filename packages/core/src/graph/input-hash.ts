@@ -32,7 +32,8 @@ import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 export interface InputHashComponents {
   /** `ArtifactEnvelope.inputHash` of every upstream artifact. Order-insensitive. */
   upstreamArtifactHashes: readonly string[];
-  /** Stable identity of what will actually run: `skill:<id>@<ver>`, `variant:<id>@<hash>`, `light:<mode>:<hash>`. */
+  /**
+   * Stable identity of what will actually run: `skill:<id>@<ver>`, `variant:<id>@<hash>`, `light:<mode>:<hash>`. */
   sourceIdentity: string;
   /** The step's effective config: skill-declared defaults already merged with overrides. */
   nodeConfig: Record<string, unknown>;
@@ -41,6 +42,13 @@ export interface InputHashComponents {
   humanRevisionInstructions: readonly string[];
   /** 0 for the first pass; incremented per quality-loop iteration. */
   loopIteration: number;
+  /**
+   * The step's effective model bindings, folded so a re-bound model (e.g. `mid-text` →
+   * `mid-vision`) misses the cache instead of reusing the old model's artifact while the
+   * snapshot claims the new model. Canonicalized like every other component; omitted callers
+   * (and a step with no binding at all) keep the pre-#64 hash byte-identical.
+   */
+  modelBinding?: unknown;
   /**
    * Item-dimension identity (Issue #52 stage B). Derived by the runtime from the source item;
    * never on the canvas / in a mutation. Two runs of the same step over different items must
@@ -94,6 +102,7 @@ export function computeInputHash(components: InputHashComponents): string {
       loopIteration: components.loopIteration,
       // `canonicalJson` drops `undefined` entries, so whole-step callers that omit these
       // produce exactly the pre-stage-B bytes while item callers fold their identity in.
+      modelBinding: components.modelBinding,
       lineageId: components.lineageId,
       itemKey: components.itemKey,
       attempt:

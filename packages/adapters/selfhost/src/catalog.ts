@@ -12,6 +12,7 @@ import {
   type ModelDescriptor,
   type ModelKind,
   type ModelReadiness,
+  type ModelReferenceSummary,
   type ModelResolutionPort,
   type ModelTarget,
   type ModelView,
@@ -25,7 +26,7 @@ import {
   type UpdateProviderParams,
   type VisionState,
 } from '@secondloop/core';
-import { models, providers, workspaceModelDefaults } from '@secondloop/db/schema';
+import { models, providers, workbenchDrafts, workflows, workspaceModelDefaults } from '@secondloop/db/schema';
 import { decryptSecret, encryptSecret } from './credential-crypto.js';
 import {
   createModelTransport,
@@ -52,6 +53,9 @@ import { probeVision, VISION_PROBE_TIMEOUT_MS } from './vision-probe.js';
 
 export type CatalogErrorCode =
   | 'provider_in_use'
+  | 'provider_has_models'
+  | 'model_referenced'
+  | 'model_is_default'
   | 'default_llm_required'
   | 'default_kind_mismatch'
   | 'model_kind_unsupported'
@@ -68,11 +72,18 @@ export type CatalogErrorCode =
  */
 export class CatalogError extends Error {
   readonly code: CatalogErrorCode;
+  /**
+   * Machine-readable details for the lifecycle rejections (Issue #64 T3-A): the affected
+   * workflows/default roles for a model delete, or the model ids still under a channel. Never
+   * carries credentials — only ids and public names.
+   */
+  readonly details?: unknown;
 
-  constructor(code: CatalogErrorCode, message: string) {
+  constructor(code: CatalogErrorCode, message: string, details?: unknown) {
     super(message);
     this.name = 'CatalogError';
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -85,6 +96,96 @@ const MODEL_KINDS: ModelKind[] = ['llm', 'image', 'tts', 'asr', 'video'];
 const PROTOCOLS: ProviderProtocol[] = ['openai', 'anthropic', 'gemini'];
 /** Kinds the execution path can actually run this cycle (2A). */
 const RUNNABLE_KINDS: ModelKind[] = ['llm', 'image'];
+
+/** The step model slots a workflow graph can bind; every one counts as a reference. */
+const REFERENCE_SLOTS = ['llm', 'image', 'tts', 'asr', 'video'] as const;
+
+/** One workflow's graph, as the reference scan needs it. `graph` is the stored draft JSON. */
+interface ReferenceWorkflowRow {
+  id: string;
+  name: string;
+  graph: unknown;
+}
+
+function emptyReferenceSummary(): ModelReferenceSummary {
+  return { workflowIds: [], workflowNames: [], isDefault: false, defaultRoles: [] };
+}
+
+function defaultRoleLabel(role: 'llm' | 'image'): string {
+  return role === 'llm' ? '主 Agent 默认模型' : '默认生图模型';
+}
+
+/** "该模型正作为主 Agent 默认模型使用" (both roles joined when a model serves two). */
+function defaultRoleSentence(roles: readonly ('llm' | 'image')[]): string {
+  if (roles.length === 0) return '该模型正作为系统默认模型使用';
+  return `该模型正作为${roles.map(defaultRoleLabel).join('和')}使用`;
+}
+
+/** Append the referenced-workflow list to a default-delete message, when there is one. */
+function referencedSuffix(summary: ModelReferenceSummary): string {
+  if (summary.workflowIds.length === 0) return '';
+  return `此外它仍被 ${String(summary.workflowIds.length)} 个工作流引用（${summary.workflowNames.join('、')}）。`;
+}
+
+/**
+ * Count which workflows and workspace defaults still reference a model (Issue #64 T3-A).
+ *
+ * Pure over the already-loaded rows: the adapter runs one query for the workflow/draft graph
+ * pairs and one for the defaults, then folds them here. The graph's steps bind models as
+ * `node.models[slot].modelId`, so a model is referenced when any step slot names it. Workflow
+ * ids/names are de-duplicated (a workflow binding one model in two steps counts once), and a
+ * workspace default marks the model even when no workflow binds it.
+ */
+function collectReferences(
+  rows: readonly ReferenceWorkflowRow[],
+  defaults: { llmModelId?: string | null; imageModelId?: string | null } | null,
+): Map<string, ModelReferenceSummary> {
+  const map = new Map<string, ModelReferenceSummary>();
+  const ensure = (id: string): ModelReferenceSummary => {
+    let summary = map.get(id);
+    if (summary === undefined) {
+      summary = emptyReferenceSummary();
+      map.set(id, summary);
+    }
+    return summary;
+  };
+
+  for (const row of rows) {
+    const graph = row.graph as { nodes?: unknown } | null;
+    const nodes = Array.isArray(graph?.nodes) ? (graph.nodes as unknown[]) : [];
+    for (const node of nodes) {
+      if (typeof node !== 'object' || node === null) continue;
+      const step = node as { nodeType?: unknown; models?: unknown };
+      if (step.nodeType !== 'step') continue;
+      const models = step.models;
+      if (typeof models !== 'object' || models === null) continue;
+      for (const slot of REFERENCE_SLOTS) {
+        const binding = (models as Record<string, unknown>)[slot];
+        if (typeof binding !== 'object' || binding === null) continue;
+        const modelId = (binding as { modelId?: unknown }).modelId;
+        if (typeof modelId !== 'string' || modelId.trim() === '') continue;
+        const summary = ensure(modelId.trim());
+        if (!summary.workflowIds.includes(row.id)) {
+          summary.workflowIds.push(row.id);
+          summary.workflowNames.push(row.name);
+        }
+      }
+    }
+  }
+
+  if (defaults !== null) {
+    const roles: ('llm' | 'image')[] = ['llm', 'image'];
+    for (const role of roles) {
+      const id = role === 'llm' ? defaults.llmModelId : defaults.imageModelId;
+      if (typeof id !== 'string' || id === '') continue;
+      const summary = ensure(id);
+      summary.isDefault = true;
+      if (!summary.defaultRoles.includes(role)) summary.defaultRoles.push(role);
+    }
+  }
+
+  return map;
+}
 
 /** The environment-derived fallback values a zero-configuration deployment runs on. */
 export interface CatalogEnv {
@@ -103,6 +204,13 @@ export interface SelfhostModelCatalog extends ModelCatalogPort, ModelResolutionP
    * a keyless local endpoint rather than null, because "no key configured" is a valid state.
    */
   resolveSecret(ref: string | 'default:llm' | 'default:image'): Promise<TransportSecret | null>;
+  /**
+   * Issue #64 T3-A: one scan of the workspace's workflow graphs and defaults, keyed by model id.
+   * Lets `GET /api/models` attach a reference count for every model in a single pass instead of
+   * asking {@link ModelCatalogPort.countReferences} once per model (N+1). Optional so the
+   * env-only and hand-built test catalogues need not implement it.
+   */
+  countAllReferences?(): Promise<Map<string, ModelReferenceSummary>>;
 }
 
 export interface SelfhostModelCatalogOptions {
@@ -451,7 +559,7 @@ function withDerivedReasoning(
   capabilities: ModelCapabilities,
 ): ModelCapabilities {
   const incoming = capabilities.reasoning;
-  if (typeof incoming.floorNote === 'string' && incoming.floorNote !== '') {
+  if (incoming !== undefined && incoming !== null && typeof incoming.floorNote === 'string' && incoming.floorNote !== '') {
     return { ...capabilities, reasoning: incoming };
   }
   return {
@@ -488,6 +596,33 @@ export function createSelfhostModelCatalog(
       .where(eq(workspaceModelDefaults.workspaceId, workspaceId))
       .limit(1)) as DefaultsRow[];
     return rows[0] ?? null;
+  }
+
+  /**
+   * One query for every workflow's graph and one for the defaults; no per-model scan.
+   *
+   * The graph lives on `workbench_drafts`, not `workflows`, so the two are joined by
+   * `(workspace_id, graph_id)`. A workflow with no draft (never opened in the canvas) has a
+   * null graph and is skipped. Self-host scale is small, so scanning the JSON in memory is
+   * simpler and far easier to read/test than a multi-slot jsonb path expression.
+   */
+  async function loadReferenceRows(): Promise<ReferenceWorkflowRow[]> {
+    return (await db
+      .select({ id: workflows.graphId, name: workflows.name, graph: workbenchDrafts.graph })
+      .from(workflows)
+      .leftJoin(
+        workbenchDrafts,
+        and(
+          eq(workbenchDrafts.workspaceId, workflows.workspaceId),
+          eq(workbenchDrafts.graphId, workflows.graphId),
+        ),
+      )
+      .where(eq(workflows.workspaceId, workspaceId))) as ReferenceWorkflowRow[];
+  }
+
+  async function allReferenceSummaries(): Promise<Map<string, ModelReferenceSummary>> {
+    const [rows, defaults] = await Promise.all([loadReferenceRows(), loadDefaults()]);
+    return collectReferences(rows, defaults);
   }
 
   function envMode(providerRows: ProviderRow[]): boolean {
@@ -677,10 +812,25 @@ export function createSelfhostModelCatalog(
       if (existing === undefined) throw new CatalogError('not_found', '渠道不存在。');
       const owned = (await loadModels()).filter((row) => row.providerId === id);
       if (owned.length > 0) {
-        throw new CatalogError(
-          'provider_in_use',
-          `该渠道下仍有 ${String(owned.length)} 个模型，请先删除或迁移。`,
-        );
+        // Issue #64 T3-A: only an *enabled* or *referenced* model blocks a channel delete. A
+        // channel whose remaining models are all disabled and unbound may be removed, cascading
+        // those dead rows (the `models` FK is `on delete restrict`, so they must go first).
+        const refs = await allReferenceSummaries();
+        const referenced = owned.filter((row) => {
+          const summary = refs.get(row.id);
+          return summary !== undefined && (summary.workflowIds.length > 0 || summary.isDefault);
+        });
+        const enabled = owned.filter((row) => row.enabled);
+        if (enabled.length > 0 || referenced.length > 0) {
+          throw new CatalogError(
+            'provider_has_models',
+            `该渠道下仍有 ${String(enabled.length)} 个已启用模型、${String(referenced.length)} 个被工作流或默认设置引用的模型，请先停用并解除引用、或迁移后再删除渠道。`,
+            { modelIds: owned.map((row) => row.id), referencedModelIds: referenced.map((row) => row.id) },
+          );
+        }
+        await db
+          .delete(models)
+          .where(and(eq(models.workspaceId, workspaceId), eq(models.providerId, id)));
       }
       await db
         .delete(providers)
@@ -868,10 +1018,35 @@ export function createSelfhostModelCatalog(
     async deleteModel(id: string): Promise<{ deleted: boolean }> {
       const row = (await loadModels()).find((candidate) => candidate.id === id);
       if (row === undefined) throw new CatalogError('not_found', '模型不存在。');
+      // Issue #64 T3-A: a model that is a workspace default or still bound by a workflow cannot
+      // be hard-deleted. Disabling stays allowed; only the irreversible delete is guarded.
+      const summary = (await allReferenceSummaries()).get(id) ?? emptyReferenceSummary();
+      if (summary.isDefault) {
+        throw new CatalogError(
+          'model_is_default',
+          `${defaultRoleSentence(summary.defaultRoles)}，请先切换默认模型后再删除。${referencedSuffix(summary)}`,
+          summary,
+        );
+      }
+      if (summary.workflowIds.length > 0) {
+        throw new CatalogError(
+          'model_referenced',
+          `该模型仍被 ${String(summary.workflowIds.length)} 个工作流引用（${summary.workflowNames.join('、')}），请先解除绑定或停用后再删除。`,
+          summary,
+        );
+      }
       await db
         .delete(models)
         .where(and(eq(models.id, id), eq(models.workspaceId, workspaceId)));
       return { deleted: true };
+    },
+
+    async countReferences(modelId: string): Promise<ModelReferenceSummary> {
+      return (await allReferenceSummaries()).get(modelId) ?? emptyReferenceSummary();
+    },
+
+    async countAllReferences(): Promise<Map<string, ModelReferenceSummary>> {
+      return allReferenceSummaries();
     },
 
     async probe(input: ProbeInput): Promise<ProbeResult> {

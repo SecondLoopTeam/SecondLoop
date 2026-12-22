@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { ModelKind, ModelView, ProviderView } from '@secondloop/core';
+import type { ModelKind, ModelView, ModelsResponse, ProviderView } from '@secondloop/core';
 import { Icon } from '../../icons/Icon.js';
 import { SearchIcon } from '../env-icons.js';
 import {
@@ -10,6 +10,40 @@ import {
 } from './labels.js';
 import { Badge, InlineStatus, Toggle } from './primitives.js';
 
+/**
+ * A model row exactly as `GET /api/models` returns it: the base `ModelView` plus the additive
+ * Issue #64 fields. `references` drives the reference-count badge and default-role chips;
+ * `readiness` carries a credential-free runnability verdict with a Chinese reason.
+ */
+export type LibraryModel = ModelView & {
+  references?: NonNullable<ModelsResponse['models'][number]['references']>;
+  readiness?: NonNullable<ModelsResponse['models'][number]['readiness']>;
+};
+
+/** The compact default badge text a model's `defaultRoles` map to. */
+const DEFAULT_ROLE_BADGE: Record<'llm' | 'image', string> = {
+  llm: '主 Agent 默认',
+  image: '默认生图',
+};
+
+/** Turn a failed readiness verdict into the short Chinese reason the card shows. */
+function readinessLabel(readiness: LibraryModel['readiness']): string | undefined {
+  if (readiness === undefined || readiness.ok) return undefined;
+  if (readiness.message !== undefined && readiness.message !== '') return readiness.message;
+  switch (readiness.reason) {
+    case 'missing':
+      return '模型不存在';
+    case 'disabled':
+      return '已停用';
+    case 'no_key':
+      return '未配置密钥';
+    case 'unsupported_protocol':
+      return '协议不支持该模型类型';
+    default:
+      return '不可用';
+  }
+}
+
 export interface ModelTestState {
   busy: boolean;
   ok?: boolean;
@@ -17,15 +51,15 @@ export interface ModelTestState {
 }
 
 export interface ModelLibraryProps {
-  models: ModelView[];
+  models: LibraryModel[];
   providers: ProviderView[];
   writable: boolean;
   testState: Record<string, ModelTestState>;
   onAdd(kind: ModelKind): void;
-  onEdit(model: ModelView): void;
-  onToggle(model: ModelView, enabled: boolean): void;
-  onDelete(model: ModelView): void;
-  onTest(model: ModelView): void;
+  onEdit(model: LibraryModel): void;
+  onToggle(model: LibraryModel, enabled: boolean): void;
+  onDelete(model: LibraryModel): void;
+  onTest(model: LibraryModel): void;
   onPull(kind: ModelKind): void;
 }
 
@@ -67,7 +101,7 @@ export function ModelLibrary(props: ModelLibraryProps) {
   const imageBlocked = tab === 'image' && !hasImageProvider;
 
   return (
-    <section className="flex flex-col gap-3 pb-6">
+    <section id="model-library-section" className="flex flex-col gap-3 pb-6">
       <h3 className="font-headline-sm text-headline-sm text-text-primary">模型库</h3>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -214,13 +248,13 @@ function ModelRow({
   onDelete,
   onTest,
 }: {
-  model: ModelView;
+  model: LibraryModel;
   writable: boolean;
   test: ModelTestState | undefined;
-  onEdit(model: ModelView): void;
-  onToggle(model: ModelView, enabled: boolean): void;
-  onDelete(model: ModelView): void;
-  onTest(model: ModelView): void;
+  onEdit(model: LibraryModel): void;
+  onToggle(model: LibraryModel, enabled: boolean): void;
+  onDelete(model: LibraryModel): void;
+  onTest(model: LibraryModel): void;
 }) {
   const readOnly = !writable || model.source === 'env';
   const context = formatContext(model.capabilities.contextWindow);
@@ -228,6 +262,15 @@ function ModelRow({
   const overrideProtocol = model.protocolInherited ? undefined : PROTOCOL_LABEL[model.protocol];
   const reasoning =
     model.kind === 'llm' ? REASONING_LABEL[model.defaults.reasoningEffort ?? 'default'] : undefined;
+  const references = model.references;
+  const referenceCount = references?.count ?? 0;
+  const defaultRoles = references?.defaultRoles ?? [];
+  const unavailable = model.enabled ? readinessLabel(model.readiness) : undefined;
+  const workflowNames = references?.workflowNames ?? [];
+  const referenceTitle =
+    referenceCount > 0
+      ? `被 ${String(referenceCount)} 个工作流引用：${workflowNames.join('、')}`
+      : '未被任何工作流引用';
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface-raised px-4 py-3 transition-colors hover:border-text-muted/50">
@@ -239,6 +282,27 @@ function ModelRow({
           </code>
           <span className="font-body-sm text-body-sm text-text-secondary">· {model.providerName}</span>
           <div className="flex items-center gap-1.5">
+            {referenceCount > 0 ? (
+              <span
+                tabIndex={0}
+                title={referenceTitle}
+                aria-label={referenceTitle}
+                className="rounded-lg focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:outline-none"
+              >
+                <Badge tone="neutral">被 {referenceCount} 个工作流引用</Badge>
+              </span>
+            ) : null}
+            {defaultRoles.map((role) => (
+              <Badge key={role} tone="accent">
+                {DEFAULT_ROLE_BADGE[role]}
+              </Badge>
+            ))}
+            {model.enabled ? null : <Badge>已停用</Badge>}
+            {unavailable === undefined ? null : (
+              <Badge tone="warning" dot>
+                {unavailable}
+              </Badge>
+            )}
             {multimodal ? <Badge tone="accent">多模态</Badge> : null}
             {context === undefined ? null : (
               <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary">
@@ -264,8 +328,6 @@ function ModelRow({
       </div>
 
       <div className="flex shrink-0 items-center gap-3">
-        {/* #64 will render a reference-count badge here; reserved, never fabricated. */}
-        <div aria-hidden="true" className="hidden w-[96px] shrink-0 md:block" />
         {test?.busy === true ? (
           <span role="status" aria-live="polite" className="font-mono-sm text-mono-sm text-text-secondary">
             测试中…

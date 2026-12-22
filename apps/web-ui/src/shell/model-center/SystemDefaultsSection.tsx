@@ -20,11 +20,20 @@ export interface SystemDefaultsSectionProps {
  * channel now reuses the main agent model at its lowest reasoning tier.
  */
 export function SystemDefaultsSection(props: SystemDefaultsSectionProps) {
-  const llmOptions = props.models.filter((model) => model.kind === 'llm' && model.enabled);
-  const imageOptions = props.models.filter((model) => model.kind === 'image' && model.enabled);
-
   const [llmModelId, setLlmModelId] = useState(props.defaults.llmModelId ?? '');
   const [imageModelId, setImageModelId] = useState(props.defaults.imageModelId ?? '');
+
+  // Enabled models are always offered. A model already bound as the default is kept in the list
+  // even after it is disabled, so the selector shows the real assignment instead of a blank — it
+  // is flagged as 已停用 rather than silently dropped, and can be switched at any time.
+  const selectable = (kind: ModelView['kind'], selectedId: string): ModelView[] =>
+    props.models.filter((model) => model.kind === kind && (model.enabled || model.id === selectedId));
+  const llmOptions = selectable('llm', llmModelId);
+  const imageOptions = selectable('image', imageModelId);
+  const llmDisabled = props.models.some((model) => model.id === llmModelId && !model.enabled);
+  const imageDisabled = props.models.some(
+    (model) => model.id === imageModelId && !model.enabled,
+  );
 
   // Re-sync after a save round-trips through the server (the parent hands back fresh defaults).
   useEffect(() => {
@@ -78,7 +87,7 @@ export function SystemDefaultsSection(props: SystemDefaultsSectionProps) {
               </option>
               {llmOptions.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.displayName}（{model.providerName}）
+                  {model.displayName}（{model.providerName}）{model.enabled ? '' : '（已停用）'}
                 </option>
               ))}
             </select>
@@ -91,6 +100,11 @@ export function SystemDefaultsSection(props: SystemDefaultsSectionProps) {
           <p className="mt-0.5 font-body-sm text-body-sm text-text-secondary">
             工作流自动命名、非公共技能跑后优化及未单独选模型的轻量步骤，将自动复用此模型的最低思考档位
           </p>
+          {llmDisabled ? (
+            <p role="status" className="font-body-sm text-body-sm text-warning-ink">
+              当前默认模型已停用，工作流运行前请改选其他模型或重新启用。
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-col gap-1.5">
@@ -117,7 +131,7 @@ export function SystemDefaultsSection(props: SystemDefaultsSectionProps) {
               <option value="">不设置</option>
               {imageOptions.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.displayName}（{model.providerName}）
+                  {model.displayName}（{model.providerName}）{model.enabled ? '' : '（已停用）'}
                 </option>
               ))}
             </select>
@@ -127,6 +141,11 @@ export function SystemDefaultsSection(props: SystemDefaultsSectionProps) {
               className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-secondary"
             />
           </div>
+          {imageDisabled ? (
+            <p role="status" className="font-body-sm text-body-sm text-warning-ink">
+              当前默认生图模型已停用，生成图片前请改选其他模型或重新启用。
+            </p>
+          ) : null}
         </div>
       </div>
 

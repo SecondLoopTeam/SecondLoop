@@ -24,10 +24,12 @@ import type { Dependencies } from './deps.js';
  * The legacy `/api/settings` compatibility shim (Issue #62, Ticket 1-C).
  *
  * The settings centre now writes through the provider/model routes; this module keeps the two
- * legacy reads the old workbench flow still makes: `GET /settings` (the readiness the run gate
- * consults) and `POST /settings/test` (the dialog's "test connection" button). Both are derived
- * from the new {@link SelfhostModelCatalog} rather than the retired three-role resolver, so the
- * old views and the new catalogue always describe the same configuration.
+ * legacy reads the old workbench flow still makes: `GET /settings` (a legacy readiness view the
+ * old workbench paints; the run gate no longer consults it — `POST /api/runs` uses
+ * `loadRunModelCatalog` + `resolveRunModels`) and `POST /settings/test` (the dialog's "test
+ * connection" button). Both are derived from the new {@link SelfhostModelCatalog} rather than the
+ * retired three-role resolver, so the old views and the new catalogue always describe the same
+ * configuration.
  *
  * `PUT /settings` is gone: the new panel never saves through it. It answers `410` rather than
  * `404` so an old tab that still posts a save gets a readable "use the new interface" instead of

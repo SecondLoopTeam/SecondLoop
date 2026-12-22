@@ -8,6 +8,7 @@ import type {
   CreateProviderParams,
   ModelDefaultsView,
   ModelKind,
+  ModelReferenceSummary,
   ProviderProtocol,
   UpdateModelParams,
   UpdateProviderParams,
@@ -39,6 +40,48 @@ function isKind(value: unknown): value is ModelKind {
   return typeof value === 'string' && (KINDS as readonly string[]).includes(value);
 }
 
+/** The per-model reference summary `GET /api/models` attaches (Issue #64 T3-A). */
+export interface ModelReferencesView {
+  count: number;
+  workflowNames: string[];
+  isDefault: boolean;
+  defaultRoles: ('llm' | 'image')[];
+}
+
+function referenceView(summary: ModelReferenceSummary | undefined): ModelReferencesView {
+  return {
+    count: summary?.workflowIds.length ?? 0,
+    workflowNames: summary?.workflowNames ?? [],
+    isDefault: summary?.isDefault ?? false,
+    defaultRoles: summary?.defaultRoles ?? [],
+  };
+}
+
+/** The deduped workflows and default roles a whole channel's models still feed. */
+async function channelAffected(
+  catalog: SelfhostModelCatalog,
+  providerId: string,
+): Promise<{ affectedWorkflows: { id: string; name: string }[]; defaultRoles: ('llm' | 'image')[] }> {
+  const models = await catalog.listModels({ providerId });
+  const all = catalog.countAllReferences ? await catalog.countAllReferences() : undefined;
+  const seen = new Map<string, string>();
+  const roles = new Set<'llm' | 'image'>();
+  for (const model of models) {
+    const summary =
+      all?.get(model.id) ??
+      (catalog.countReferences ? await catalog.countReferences(model.id) : undefined);
+    if (summary === undefined) continue;
+    summary.workflowIds.forEach((id, index) => {
+      seen.set(id, summary.workflowNames[index] ?? '');
+    });
+    for (const role of summary.defaultRoles) roles.add(role);
+  }
+  return {
+    affectedWorkflows: [...seen].map(([id, name]) => ({ id, name })),
+    defaultRoles: [...roles],
+  };
+}
+
 /** A parsed body that failed validation carries the Chinese line to show the operator. */
 type Parsed<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -51,6 +94,12 @@ export function mapCatalogError(error: CatalogError): { status: 403 | 404 | 409;
   switch (error.code) {
     case 'provider_in_use':
       return { status: 409, code: 'provider_in_use' };
+    case 'provider_has_models':
+      return { status: 409, code: 'provider_has_models' };
+    case 'model_referenced':
+      return { status: 409, code: 'model_referenced' };
+    case 'model_is_default':
+      return { status: 409, code: 'model_is_default' };
     case 'duplicate_provider':
       // The wire contract calls a name clash `duplicate_name`; the port keeps `duplicate_provider`
       // because it also covers the DB unique index, which is the same rule.
@@ -104,7 +153,16 @@ export function createModelRoutes(deps: Dependencies): Hono {
   ): Response => {
     if (error instanceof CatalogError) {
       const { status, code } = mapCatalogError(error);
-      return c.json({ code, message: error.message }, status);
+      return c.json(
+        {
+          code,
+          message: error.message,
+          // Issue #64 T3-A: the delete/disable guards attach the affected workflows/default roles
+          // (or the channel's still-blocking models) so the UI can show them without a second call.
+          ...(error.details === undefined ? {} : { details: error.details }),
+        },
+        status,
+      );
     }
     if (error instanceof CatalogUnavailableError) {
       return c.json({ code: 'internal_error', message: error.message }, 500);
@@ -160,7 +218,13 @@ export function createModelRoutes(deps: Dependencies): Hono {
     const parsed = parseUpdateProvider(body);
     if (!parsed.ok) return badRequest(c, parsed.message);
     try {
-      const view = await requireCatalog().updateProvider(c.req.param('id'), parsed.value);
+      const catalog = requireCatalog();
+      const view = await catalog.updateProvider(c.req.param('id'), parsed.value);
+      // Issue #64 T3-A: disabling a channel is allowed outright, but the operator is shown which
+      // workflows its models still feed (a hint, not the model-delete 409 semantics).
+      if (parsed.value.enabled === false) {
+        return c.json({ id: view.id, ...(await channelAffected(catalog, view.id)) });
+      }
       return c.json({ id: view.id });
     } catch (error) {
       return errorResponse(c, error);
@@ -200,8 +264,29 @@ export function createModelRoutes(deps: Dependencies): Hono {
         : { providerId: rawProviderId }),
     };
     try {
-      const models = await requireCatalog().listModels(filter);
-      return c.json({ models });
+      const catalog = requireCatalog();
+      const models = await catalog.listModels(filter);
+      // One scan for every model when the catalogue supports it; otherwise fall back to a
+      // per-model lookup for the env-only catalogue (which has at most two models). Each model
+      // gets its reference summary so the settings list can show an accurate badge.
+      const allReferences = catalog.countAllReferences
+        ? await catalog.countAllReferences()
+        : undefined;
+      const readiness = await catalog.ready(models.map((model) => model.id));
+      const readinessById = new Map(readiness.map((entry) => [entry.ref, entry]));
+      const withReferences = await Promise.all(
+        models.map(async (model) => {
+          const summary =
+            allReferences?.get(model.id) ??
+            (catalog.countReferences ? await catalog.countReferences(model.id) : undefined);
+          return {
+            ...model,
+            references: referenceView(summary),
+            readiness: readinessById.get(model.id),
+          };
+        }),
+      );
+      return c.json({ models: withReferences });
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -231,6 +316,27 @@ export function createModelRoutes(deps: Dependencies): Hono {
     if (!parsed.ok) return badRequest(c, parsed.message);
     try {
       const view = await requireCatalog().updateModel(c.req.param('id'), parsed.value);
+      // Issue #64 T3-A: disabling is allowed, but the operator is shown which workflows it will
+      // affect. Only a disable asks for it; other patches keep the minimal `{ id }` response.
+      if (parsed.value.enabled === false) {
+        const catalog = requireCatalog();
+        const summary = catalog.countReferences
+          ? await catalog.countReferences(view.id)
+          : undefined;
+        return c.json({
+          id: view.id,
+          ...(summary === undefined
+            ? {}
+            : {
+                affectedWorkflows: summary.workflowIds.map((id, index) => ({
+                  id,
+                  name: summary.workflowNames[index] ?? '',
+                })),
+                isDefault: summary.isDefault,
+                defaultRoles: summary.defaultRoles,
+              }),
+        });
+      }
       return c.json({ id: view.id });
     } catch (error) {
       return errorResponse(c, error);

@@ -62,6 +62,8 @@ const MIGRATIONS = [
   // Issue #68: read marker on `skill_evolution_attempts`, so a failed attempt can be
   // acknowledged like a proposal record.
   '0023_skill_evolution_attempts_ack.sql',
+  // Issue #64 T3-0: runs.model_snapshot (nullable jsonb) added by migration 0024.
+  '0024_run_model_snapshot.sql',
 ];
 
 export interface TestDatabase {
@@ -184,6 +186,8 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
     table: 'skill_evolution_attempts',
     column: 'acknowledged_at',
   },
+  // 0024 only adds `runs.model_snapshot`; guard on the column so a re-run is a no-op.
+  '0024_run_model_snapshot.sql': { table: 'runs', column: 'model_snapshot' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

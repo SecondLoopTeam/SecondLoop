@@ -1610,7 +1610,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const stepControl = stepControlRef;
 
   const inngest = createInngestClient(config.inngest);
-  const durableRunner = createSelfhostDurableRunner({ db, inngest });
+  const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog });
 
   const auth = createSelfhostAuth({
     db,

@@ -58,11 +58,11 @@ describe('preflight → settings jump', () => {
     expect(handler).toContain('setPreflight(null)');
   });
 
-  it('feeds both evaluatePreflight call sites the overview snapshot', () => {
+  it('feeds every evaluatePreflight call site the overview snapshot', () => {
     const calls = app.split('evaluatePreflight({').length - 1;
-    expect(calls).toBe(2);
-    expect(app.match(/const proxy = proxyFactsRef\.current;/gu)).toHaveLength(2);
-    expect(app.match(/\.\.\.\(proxy === undefined \? \{\} : \{ proxy \}\),/gu)).toHaveLength(2);
+    expect(calls).toBe(3);
+    expect(app.match(/const proxy = proxyFactsRef\.current;/gu)).toHaveLength(3);
+    expect(app.match(/\.\.\.\(proxy === undefined \? \{\} : \{ proxy \}\),/gu)).toHaveLength(3);
     expect(app).toContain('toPreflightProxyInput(await getProxyOverview())');
   });
 });

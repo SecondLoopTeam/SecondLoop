@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 运行前请确认运行环境</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary": "#ffffff",
+            "secondary": "#006e2d",
+            "surface-container-low": "#f2f3ff",
+            "on-error": "#ffffff",
+            "tertiary": "#824500",
+            "surface-tint": "#0053db",
+            "on-tertiary-container": "#ffede1",
+            "on-secondary": "#ffffff",
+            "on-surface": "#131b2e",
+            "on-error-container": "#93000a",
+            "on-primary-container": "#eeefff",
+            "tertiary-fixed": "#ffdcc3",
+            "outline": "#737686",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-variant": "#dae2fd",
+            "inverse-on-surface": "#eef0ff",
+            "background": "#faf8ff",
+            "primary": "#004ac6",
+            "on-secondary-fixed": "#002109",
+            "outline-variant": "#c3c6d7",
+            "error-container": "#ffdad6",
+            "error": "#ba1a1a",
+            "on-surface-variant": "#434655",
+            "primary-fixed": "#dbe1ff",
+            "tertiary-container": "#a65900",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "primary-fixed-dim": "#b4c5ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-container-high": "#e2e7ff",
+            "inverse-primary": "#b4c5ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-container-highest": "#dae2fd",
+            "on-primary": "#ffffff",
+            "surface-container-lowest": "#ffffff",
+            "on-background": "#131b2e",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-bright": "#faf8ff",
+            "on-primary-fixed": "#00174b",
+            "surface-dim": "#d2d9f4",
+            "primary-container": "#2563eb",
+            "secondary-fixed": "#7ffc97",
+            "inverse-surface": "#283044",
+            "surface-container": "#eaedff",
+            "surface": "#faf8ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "title-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background antialiased selection:bg-primary-fixed selection:text-on-primary-fixed overflow-hidden h-screen w-screen relative">
+<!-- Background Workbench Layer -->
+<div class="flex flex-col h-full w-full">
+<!-- TopNavBar -->
+<header class="bg-surface-container-lowest flex justify-between items-center w-full px-space-lg h-12 z-20 border-b border-outline-variant">
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-space-sm">
+<span class="font-title-md text-title-md text-on-surface">小红书爆款图文与配图流水线</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-tertiary-fixed text-tertiary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+            待确认
+          </span>
+</div>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+          运行
+        </button>
+</div>
+</header>
+<!-- Infinite Dot-Grid Canvas -->
+<main class="flex-1 dot-grid-canvas relative flex items-center justify-center px-12 overflow-hidden">
+<!-- Horizontal Workflow Nodes -->
+<div class="flex items-center gap-6">
+<!-- Node 1: Trigger -->
+<div class="w-48 bg-surface-container-lowest border border-outline-variant rounded-xl p-3">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary">bolt</span>
+<span class="font-title-md text-title-md text-on-surface">触发器</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">READY</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">输入主题关键词与参考链接</p>
+</div>
+<div class="w-8 h-px bg-outline-variant relative">
+<div class="absolute right-0 -top-1 w-2 h-2 border-t border-r border-outline-variant rotate-45"></div>
+</div>
+<!-- Node 2: Affected LLM Node -->
+<div class="w-56 bg-surface-container-lowest border-2 border-tertiary rounded-xl p-3 shadow-sm">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-tertiary">travel_explore</span>
+<span class="font-title-md text-title-md text-on-surface">抓取网页与视觉分析</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-tertiary font-label-sm text-label-sm">待确认</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-error truncate">Claude 3.5 Sonnet · 已删除</p>
+</div>
+<div class="w-8 h-px bg-outline-variant relative">
+<div class="absolute right-0 -top-1 w-2 h-2 border-t border-r border-outline-variant rotate-45"></div>
+</div>
+<!-- Node 3: Copywriting -->
+<div class="w-48 bg-surface-container-lowest border border-outline-variant rounded-xl p-3">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary">edit_note</span>
+<span class="font-title-md text-title-md text-on-surface">文案大纲生成</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">READY</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">GPT-4o · 爆款标题与正文</p>
+</div>
+<div class="w-8 h-px bg-outline-variant relative">
+<div class="absolute right-0 -top-1 w-2 h-2 border-t border-r border-outline-variant rotate-45"></div>
+</div>
+<!-- Node 4: Affected Image Gen Node -->
+<div class="w-56 bg-surface-container-lowest border-2 border-tertiary rounded-xl p-3 shadow-sm">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-tertiary">image</span>
+<span class="font-title-md text-title-md text-on-surface">生成封面配图</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-tertiary font-label-sm text-label-sm">待确认</span>
+</div>
+<p class="font-mono-sm text-mono-sm text-tertiary truncate">Flux Pro (OneAPI) · 渠道已停用</p>
+</div>
+<div class="w-8 h-px bg-outline-variant relative">
+<div class="absolute right-0 -top-1 w-2 h-2 border-t border-r border-outline-variant rotate-45"></div>
+</div>
+<!-- Node 5: Output -->
+<div class="w-44 bg-surface-container-lowest border border-outline-variant rounded-xl p-3">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-secondary">publish</span>
+<span class="font-title-md text-title-md text-on-surface">输出发布</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">IDLE</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">导出图文草稿箱</p>
+</div>
+</div>
+</main>
+</div>
+<!-- Frosted Glass Backdrop Overlay -->
+<div class="fixed inset-0 z-40 backdrop-blur-sm bg-white/40 flex items-center justify-center p-4">
+<!-- Centered Focused Modal Card (580px width, 12px radius, #ffffff bg, 1px #c3c6d7 border) -->
+<div aria-labelledby="modal-title" aria-modal="true" class="max-w-full bg-surface-container-lowest border border-outline-variant rounded-full shadow-[0_16px_40px_rgba(19,27,46,0.10)] overflow-hidden flex flex-col w-[620px]" role="dialog">
+<!-- Modal Header -->
+<div class="px-6 pt-5 pb-4 flex items-start justify-between border-b border-outline-variant/60">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface" id="modal-title">运行前请确认运行环境</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-1">检测到 2 个步骤所使用的模型已不可用，请替换后开始运行</p>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- Modal Content -->
+<div class="px-6 py-5 space-y-4">
+<!-- Section Title with Blue Numbered Circle -->
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm flex items-center justify-center shrink-0">1</span>
+<h3 class="font-title-md text-title-md text-on-surface">请为以下受影响步骤替换可用模型</h3>
+</div>
+<!-- Affected Steps List -->
+<div class="space-y-3">
+<!-- Step Row 1: LLM -->
+<div class="p-3.5 rounded-xl border border-outline-variant bg-surface-bright flex items-center justify-between gap-4">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface truncate">抓取网页与视觉分析</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm shrink-0">语言模型</span>
+</div>
+<div class="flex items-center gap-2 mt-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">Claude 3.5 Sonnet</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-error-container text-error font-label-sm text-label-sm shrink-0">已删除</span>
+</div>
+</div>
+<div class="w-[260px] shrink-0 relative"><select aria-label="选择可用语言模型" class="w-full h-8 pl-2.5 pr-8 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-sm text-body-sm text-on-surface appearance-none focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15"><option selected="" value="claude-sonnet-4-5">Claude Sonnet 4.5 (多模态)</option><option value="gpt-4o">GPT-4o (OpenAI 官方 · 多模态)</option><option value="deepseek-v3">DeepSeek-V3 (深度求索)</option></select><span class="material-symbols-outlined text-[18px] text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">expand_more</span></div>
+</div>
+<!-- Step Row 2: Image Gen -->
+<div class="p-3.5 rounded-xl border border-outline-variant bg-surface-bright flex items-center justify-between gap-4">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface truncate">生成封面配图</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm shrink-0">生图模型</span>
+</div>
+<div class="flex items-center gap-2 mt-1.5">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">Flux Pro (OneAPI)</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-tertiary font-label-sm text-label-sm shrink-0">渠道已停用</span>
+</div>
+</div>
+<div class="w-[260px] shrink-0 relative"><select aria-label="选择可用生图模型" class="w-full h-8 pl-2.5 pr-8 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-sm text-body-sm text-on-surface appearance-none focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15"><option selected="" value="gpt-image-1">GPT-Image-1 (OpenAI 官方)</option><option value="imagen-3">Imagen 3 (Google Vertex)</option><option value="midjourney-v6">Midjourney v6.1 (官方代理)</option></select><span class="material-symbols-outlined text-[18px] text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">expand_more</span></div>
+</div>
+</div>
+<!-- Persistence Option -->
+<div class="pt-1">
+<label class="inline-flex items-start gap-2.5 cursor-pointer select-none">
+<input class="mt-0.5 w-4 h-4 rounded-lg border-outline-variant text-primary-container focus:ring-primary-container/20" type="checkbox"/>
+<div>
+<span class="font-label-md text-label-md text-on-surface block">同时保存为本工作流的默认模型</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant block mt-0.5">勾选后将同步更新对应步骤的模型配置，下次运行不再提示</span>
+</div>
+</label>
+</div>
+</div>
+<!-- Modal Footer -->
+<div class="px-6 py-4 bg-surface-bright border-t border-outline-variant/60 flex items-center justify-between">
+<a class="font-label-md text-label-md text-primary hover:underline" href="#">前往设置中心管理模型</a>
+<div class="flex items-center gap-2.5">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container-low transition-colors" type="button">
+            取消
+          </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors active:scale-95" type="button">
+            替换并开始运行
+          </button>
+</div>
+</div>
+</div>
+</div>
+</body></html>

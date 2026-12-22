@@ -1,8 +1,16 @@
 import type { PreflightAction, PreflightItem, PreflightReport } from '@secondloop/core';
-import { useEffect, useRef, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
+import { ModelReplaceSection } from './model-replace-dialog/ModelReplaceSection.js';
+import {
+  collectModelAffectedSteps,
+  isModelReplaceBlock,
+  modelChoiceKey,
+  resolveModelChoice,
+} from './model-replace-dialog/model-preflight.js';
+import type { ModelReplacementDecision } from './model-replace-dialog/model-preflight.js';
 
 /**
  * The pre-run check dialog.
@@ -10,11 +18,15 @@ import { useModalFocusTrap } from './useModalFocusTrap.js';
  * A blocking item is not the operator's call: the footer only points them back to the
  * canvas or settings. When there is nothing blocking, the reminder is theirs to skip, so
  * the dialog offers "忽略提醒，仍然运行" with a cancel next to it.
+ *
+ * Model blocks with affected steps render the S3A replacement rows in place: choose a
+ * same-kind alternative per step, then either apply it to this run only (unchecked, the
+ * default) or save it back into the workflow (checked) before starting.
  */
 
 export interface RunPreflightDialogProps {
   report: PreflightReport;
-  onAction(item: PreflightItem, action: PreflightAction): void;
+  onAction?(item: PreflightItem, action: PreflightAction): void;
   onRunAnyway(): void;
   onClose(): void;
   /**
@@ -22,7 +34,11 @@ export interface RunPreflightDialogProps {
    * Shown as 「前往补齐」 when the report carries `suggest:shared:*` items.
    */
   onGoFill?(): void;
+  /** Confirm the model replacements and start the run (or write them back when checked). */
+  onConfirmModelReplacements?(decision: ModelReplacementDecision): void;
   starting?: boolean;
+  /** A server rejection (e.g. a 422 after an alternative was just disabled) to show in-dialog. */
+  error?: string | null;
 }
 
 const PREFLIGHT_ESCAPE_SCOPE = 'run-preflight-dialog';
@@ -39,7 +55,7 @@ interface PreflightGroupProps {
   tone: 'block' | 'suggest';
   title: string;
   items: readonly PreflightItem[];
-  onAction(item: PreflightItem, action: PreflightAction): void;
+  onAction?(item: PreflightItem, action: PreflightAction): void;
 }
 
 function PreflightGroup(props: PreflightGroupProps): JSX.Element {
@@ -86,10 +102,10 @@ function PreflightGroup(props: PreflightGroupProps): JSX.Element {
                   {item.message}
                 </div>
               </div>
-              {action === undefined ? null : (
+              {action === undefined || props.onAction === undefined ? null : (
                 <button
                   type="button"
-                  onClick={() => props.onAction(item, action)}
+                  onClick={() => props.onAction?.(item, action)}
                   className="h-7 shrink-0 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
                 >
                   {ACTION_LABELS[action.kind]}
@@ -110,6 +126,9 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
   const closeRef = useRef(props.onClose);
   closeRef.current = props.onClose;
 
+  const [selectedModelIds, setSelectedModelIds] = useState<Record<string, string>>({});
+  const [saveAsDefault, setSaveAsDefault] = useState(false);
+
   useEffect(() => {
     const release = pushEscapeScope(PREFLIGHT_ESCAPE_SCOPE);
     const onKeyDown = (event: KeyboardEvent) => {
@@ -127,13 +146,38 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
 
   const blocks = props.report.blocks;
   const suggestions = props.report.suggestions;
+  const modelBlocks = blocks.filter(isModelReplaceBlock);
+  const genericBlocks = blocks.filter((item) => !isModelReplaceBlock(item));
+  const modelSteps = collectModelAffectedSteps(modelBlocks);
+  const resolvedModelIds: Record<string, string> = {};
+  let modelChoicesComplete = modelSteps.length > 0;
+  for (const step of modelSteps) {
+    const choice = resolveModelChoice(step, selectedModelIds);
+    if (choice === undefined) {
+      modelChoicesComplete = false;
+    } else {
+      resolvedModelIds[modelChoiceKey(step.stepId, step.slot)] = choice;
+    }
+  }
   const hasSharedSuggestions = suggestions.some((item) => item.id.startsWith('suggest:shared:'));
+  const onlyModelBlocks = modelBlocks.length > 0 && genericBlocks.length === 0;
+  const modelSettingsLinkItem =
+    modelBlocks.find((item) => item.action?.kind === 'open-models') ?? modelBlocks[0];
   const subtitle =
     blocks.length > 0
       ? `发现 ${blocks.length} 项阻断问题${
           suggestions.length > 0 ? `、${suggestions.length} 项提醒` : ''
         }，修复后即可顺畅运行`
       : `发现 ${suggestions.length} 项提醒`;
+
+  const confirmModelReplacements = (): void => {
+    if (!modelChoicesComplete || props.onConfirmModelReplacements === undefined) return;
+    props.onConfirmModelReplacements({
+      steps: modelSteps,
+      selectedModelIds: resolvedModelIds,
+      saveAsDefault,
+    });
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[2px]">
@@ -142,7 +186,7 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="run-preflight-title"
-        className="flex w-full max-w-[540px] flex-col overflow-hidden rounded-xl border border-border bg-surface modal-shadow"
+        className="flex w-full max-w-[620px] flex-col overflow-hidden rounded-xl border border-border bg-surface modal-shadow"
       >
         <header className="flex items-start justify-between gap-space-md border-b border-border px-space-xl pb-space-lg pt-space-xl">
           <div className="min-w-0">
@@ -167,11 +211,35 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
         </header>
 
         <div className="max-h-[calc(100vh-240px)] space-y-space-lg overflow-y-auto overflow-x-hidden px-space-xl py-space-lg">
-          {blocks.length > 0 ? (
+          {props.error === undefined || props.error === null || props.error === '' ? null : (
+            <p
+              role="alert"
+              data-preflight-error="true"
+              className="rounded-lg border border-danger/40 bg-danger-soft/50 px-3 py-2 font-body-sm text-body-sm text-danger-ink"
+            >
+              {props.error}
+            </p>
+          )}
+          {modelBlocks.length > 0 ? (
+            <ModelReplaceSection
+              steps={modelSteps}
+              selectedModelIds={resolvedModelIds}
+              onSelect={(stepId, slot, modelId) =>
+                setSelectedModelIds((current) => ({
+                  ...current,
+                  [modelChoiceKey(stepId, slot)]: modelId,
+                }))
+              }
+              saveAsDefault={saveAsDefault}
+              onToggleSaveAsDefault={setSaveAsDefault}
+              disabled={props.starting === true}
+            />
+          ) : null}
+          {genericBlocks.length > 0 ? (
             <PreflightGroup
               tone="block"
               title="必须解决（阻断运行）"
-              items={blocks}
+              items={genericBlocks}
               onAction={props.onAction}
             />
           ) : null}
@@ -186,7 +254,38 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
         </div>
 
         <footer className="flex items-center justify-end gap-2 border-t border-border bg-surface-sunken/40 px-space-xl py-space-md">
-          {blocks.length > 0 ? (
+          {onlyModelBlocks ? (
+            <>
+              {props.onAction === undefined || modelSettingsLinkItem === undefined ? null : (
+                <button
+                  type="button"
+                  onClick={() => props.onAction?.(modelSettingsLinkItem, { kind: 'open-models' })}
+                  className="mr-auto font-label-md text-label-md text-accent hover:underline"
+                >
+                  前往设置中心管理模型
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={props.onClose}
+                className="h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmModelReplacements}
+                disabled={
+                  props.starting === true ||
+                  !modelChoicesComplete ||
+                  props.onConfirmModelReplacements === undefined
+                }
+                className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+              >
+                {props.starting ? '启动中…' : '替换并开始运行'}
+              </button>
+            </>
+          ) : blocks.length > 0 ? (
             <button
               type="button"
               onClick={props.onClose}
@@ -229,6 +328,12 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
 }
 
 export function RunPreflightDialog(props: RunPreflightDialogProps): JSX.Element | null {
-  if (props.report.blocks.length === 0 && props.report.suggestions.length === 0) return null;
+  if (
+    props.report.blocks.length === 0 &&
+    props.report.suggestions.length === 0 &&
+    (props.error === undefined || props.error === null || props.error === '')
+  ) {
+    return null;
+  }
   return <RunPreflightDialogContent {...props} />;
 }

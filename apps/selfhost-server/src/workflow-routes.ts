@@ -8,9 +8,12 @@ import type {
   CreateWorkflowResponse,
   FrozenListSummary,
   GraphIR,
+  ImportWorkflowResult,
   ListFrozenListsResponse,
   ListWorkflowsResponse,
   ListWorkflowTemplatesResponse,
+  ModelView,
+  ProviderView,
   WorkflowSummary,
 } from '@secondloop/core';
 import { computeBlackboardContentHash, mergeSharedSettings } from '@secondloop/core';
@@ -19,6 +22,11 @@ import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
 import { deleteRunCascade } from './run-cleanup.js';
+import {
+  WorkflowImportError,
+  buildWorkflowExportV2,
+  planWorkflowImport,
+} from './workflow-export.js';
 
 /**
  * The workflow switcher's four routes.
@@ -75,6 +83,47 @@ async function listResponse(deps: Dependencies): Promise<ListWorkflowsResponse> 
  * The operator's website-account connections now live in `workbench-routes.ts` as
  * `readBrowserProfiles`, shared with the drawer's one-shot mutate and the streaming chat.
  */
+/** A pasted export document is at most a few hundred KB; 4 MB leaves ample headroom. */
+const MAX_IMPORT_BODY_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Read a request body up to `maxBytes`, aborting the stream rather than buffering a hostile
+ * payload. Returns `ok: false` as soon as the declared length (or the bytes seen) exceed the cap.
+ */
+async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > maxBytes) return { ok: false };
+  }
+  const body = request.body;
+  if (body === null) return { ok: true, text: '' };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value === undefined) continue;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return { ok: false };
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
 export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
   const requireIdentity = async (context: {
     req: { raw: Request };
@@ -206,6 +255,130 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       createdAt: row.createdAt.toISOString(),
     }));
     return c.json({ lists } satisfies ListFrozenListsResponse);
+  });
+
+  /**
+   * Credential-free v2 export of one workflow. Model bindings are replaced by public model
+   * requirements (`{kind, modelKey, displayName, capabilities}`) and the private channel
+   * catalogue is never serialised, so no API key, base URL or local model id can leave.
+   */
+  api.get('/workflows/:graphId/export', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const graphId = c.req.param('graphId');
+    const workflow = await deps.workflows.get(deps.config.workspaceId, graphId);
+    if (workflow === null) return c.json({ error: 'not found' }, 404);
+    const draft = await deps.workbench
+      .load(deps.config.workspaceId, graphId)
+      .catch(() => null);
+    if (draft === null) return c.json({ error: 'not found' }, 404);
+
+    const models: ModelView[] =
+      deps.catalog === undefined ? [] : await deps.catalog.listModels();
+    const providers: ProviderView[] =
+      deps.catalog === undefined
+        ? []
+        : await deps.catalog.listProviders().catch(() => []);
+    const document = buildWorkflowExportV2({
+      name: workflow.name,
+      graph: draft.graph,
+      blackboard: draft.blackboard,
+      positions: draft.positions,
+      catalogModels: models,
+      catalogProviders: providers,
+    });
+    return c.json(document, 200, {
+      'content-disposition': `attachment; filename="workflow.json"; filename*=UTF-8''${encodeURIComponent(`${workflow.name}.json`)}`,
+    });
+  });
+
+  /**
+   * Import a v1/v2 workflow export as a brand-new workflow. v2 requirements are auto-matched
+   * against enabled local models by `kind + modelKey`; unmatched requirements are reported in
+   * `unmapped` and can be bound (or pointed back at the default with `null`) through `remap`.
+   */
+  api.post('/workflows/import', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+
+    const bodyResult = await readBodyWithLimit(c.req.raw, MAX_IMPORT_BODY_BYTES);
+    if (!bodyResult.ok) {
+      return c.json({ error: '导入文件过大，最大支持 4MB' }, 413);
+    }
+    let rawBody: unknown;
+    try {
+      rawBody = JSON.parse(bodyResult.text);
+    } catch {
+      rawBody = null;
+    }
+    if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: '导入请求体必须是 JSON 对象' }, 400);
+    }
+    const body = rawBody as { export?: unknown; remap?: unknown; dryRun?: unknown };
+    const models: ModelView[] =
+      deps.catalog === undefined ? [] : await deps.catalog.listModels();
+    const providers: ProviderView[] =
+      deps.catalog === undefined
+        ? []
+        : await deps.catalog.listProviders().catch(() => []);
+
+    let plan: ReturnType<typeof planWorkflowImport>;
+    try {
+      plan = planWorkflowImport({
+        rawExport: body.export,
+        remap: body.remap,
+        models,
+        providers,
+      });
+    } catch (error) {
+      if (error instanceof WorkflowImportError) {
+        return c.json(
+          {
+            error: error.message,
+            ...(error.code === undefined ? {} : { code: error.code }),
+          },
+          error.status,
+        );
+      }
+      throw error;
+    }
+
+    const graphId = randomUUID();
+    // Dry run: every check above (and `planWorkflowImport`) already ran, so the response is the
+    // exact same shape a real import returns — minus the create/save. The `graphId` is a
+    // throwaway: nothing is persisted, and the `dryRun: true` marker tells the caller so.
+    if (body.dryRun === true) {
+      const preview: ImportWorkflowResult = {
+        graphId,
+        name: plan.name,
+        matched: plan.matched,
+        unmapped: plan.unmapped,
+        dryRun: true,
+      };
+      return c.json(preview, 200);
+    }
+
+    const graph: GraphIR = { ...plan.graph, graphId };
+    await deps.workflows.create({
+      workspaceId: deps.config.workspaceId,
+      graphId,
+      name: plan.name,
+    });
+    await deps.workbench.save({
+      workspaceId: deps.config.workspaceId,
+      graphId,
+      graph,
+      blackboard: plan.blackboard,
+      positions: plan.positions,
+    });
+    const response: ImportWorkflowResult = {
+      graphId,
+      name: plan.name,
+      matched: plan.matched,
+      unmapped: plan.unmapped,
+    };
+    return c.json(response, 201);
   });
 
   api.put('/workflows/:graphId', async (c) => {

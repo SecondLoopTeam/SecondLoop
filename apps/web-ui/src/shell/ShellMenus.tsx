@@ -50,6 +50,10 @@ export interface WorkflowMenuProps {
   onCreate(): void;
   onRename(graphId: string, name: string): void;
   onDelete(graphId: string): void;
+  /** Download the active workflow's credential-free export; absent hides the entry. */
+  onExport?(): void;
+  /** Open the local-file import wizard; absent hides the entry. */
+  onImport?(): void;
   onClose(): void;
 }
 
@@ -182,6 +186,27 @@ export function WorkflowMenu(props: WorkflowMenuProps) {
             <Icon name="add" size={14} />
             <span>新建工作流</span>
           </button>
+          {props.onImport === undefined ? null : (
+            <button
+              type="button"
+              onClick={props.onImport}
+              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+            >
+              <Icon name="upload_file" size={14} className="text-text-secondary" />
+              <span>导入工作流…</span>
+            </button>
+          )}
+          {props.onExport === undefined ? null : (
+            <button
+              type="button"
+              onClick={props.onExport}
+              disabled={props.activeGraphId === null}
+              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+            >
+              <Icon name="download" size={14} className="text-text-secondary" />
+              <span>导出当前工作流</span>
+            </button>
+          )}
         </div>
       </MenuShell>
       {deleteTarget === null ? null : (

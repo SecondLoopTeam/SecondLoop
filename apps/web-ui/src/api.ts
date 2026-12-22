@@ -56,6 +56,12 @@ import type {
   BrowserProfileSummary,
   BrowserCheckpointKind,
   LocalAccessGrant,
+  ImportWorkflowRequest,
+  ImportWorkflowResult,
+  ModelDefaultsResponse,
+  ModelPreflightAffectedStep,
+  ModelReadiness,
+  ModelsResponse,
   EnvironmentVariableMeta,
   EnvironmentVariableHistoryEntry,
   EnvKind,
@@ -79,6 +85,9 @@ import type {
   ProxyRuleScope,
   ProxyEgressKind,
   ProxyProbeStage,
+  StartRunModelOverrides,
+  WorkflowExportV1,
+  WorkflowExportV2,
 } from '@secondloop/core';
 import { SKILL_EVOLUTION_ROUTES } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
@@ -113,10 +122,20 @@ function headers(json: boolean): HeadersInit {
   };
 }
 
+export type ApiRequestFailure = ApiRequestError & {
+  code?: string;
+  details?: unknown;
+};
+
 export async function parseFailure(response: Response): Promise<ApiRequestError> {
-  let body: { error?: string; message?: string } = {};
+  let body: { error?: string; message?: string; code?: string; details?: unknown } = {};
   try {
-    body = (await response.json()) as { error?: string; message?: string };
+    body = (await response.json()) as {
+      error?: string;
+      message?: string;
+      code?: string;
+      details?: unknown;
+    };
   } catch {
     // A proxy or a crash can answer with a non-JSON body; the status is still the fact
     // that matters, so the message falls back to it rather than throwing a parse error.
@@ -126,9 +145,40 @@ export async function parseFailure(response: Response): Promise<ApiRequestError>
   // (nothing_to_undo / revision_conflict) keep working. Only when the body carries neither
   // do we fall back to the HTTP status — mapped to a Chinese phrase, never the English
   // `response.statusText` (`Internal Server Error`) that used to leak to the operator.
-  return new ApiRequestError(response.status, {
+  const failure = new ApiRequestError(response.status, {
     error: body.message ?? body.error ?? statusMessageZh(response.status),
-  });
+  }) as ApiRequestFailure;
+  if (typeof body.code === 'string') failure.code = body.code;
+  if (body.details !== undefined) failure.details = body.details;
+  return failure;
+}
+
+/** Stable machine code carried by a failed request, when the server sent one. */
+export function requestFailureCode(error: unknown): string | undefined {
+  return error instanceof ApiRequestError ? (error as ApiRequestFailure).code : undefined;
+}
+
+/** Machine-readable details object carried by a failed request, when present. */
+export function requestFailureDetails(error: unknown): unknown {
+  return error instanceof ApiRequestError ? (error as ApiRequestFailure).details : undefined;
+}
+
+/**
+ * The affected steps carried by a 409 `model_preflight_failed` response.
+ *
+ * Returning `null` for every other failure keeps callers from mistaking a revision conflict or
+ * a 500 for the model gate; a server preflight rejection always carries `details.steps`.
+ */
+export function modelPreflightFailureSteps(
+  error: unknown,
+): ModelPreflightAffectedStep[] | null {
+  if (!(error instanceof ApiRequestError) || error.status !== 409) return null;
+  if (requestFailureCode(error) !== 'model_preflight_failed') return null;
+  const details = requestFailureDetails(error);
+  if (typeof details !== 'object' || details === null) return null;
+  const steps = (details as { steps?: unknown }).steps;
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  return steps as ModelPreflightAffectedStep[];
 }
 
 /** A Chinese, operator-readable line for a failure body that carries no message of its own. */
@@ -402,6 +452,49 @@ export function createWorkflow(request: CreateWorkflowRequest): Promise<CreateWo
   return sendJson<CreateWorkflowResponse>('/workflows', 'POST', request);
 }
 
+/** Credential-free v2 export of one workflow for the download entry. */
+export function exportWorkflow(graphId: string): Promise<WorkflowExportV2> {
+  return sendJson<WorkflowExportV2>(
+    `/workflows/${encodeURIComponent(graphId)}/export`,
+    'GET',
+  );
+}
+
+/**
+ * `POST /api/workflows/import` accepts a top-level `dryRun`: with `dryRun: true` it only
+ * returns the match plan and creates no workflow, so the wizard can discover which slots
+ * need a decision before anything is persisted. The real import keeps the old behaviour.
+ */
+export interface ImportWorkflowRequestWithDryRun extends ImportWorkflowRequest {
+  dryRun?: boolean;
+}
+
+/**
+ * A `dryRun: true` response mirrors a real import and only adds `dryRun: true`: its
+ * `graphId`/`name` are placeholders, and no workflow or draft was written.
+ */
+export type ImportWorkflowPreviewResult = ImportWorkflowResult & { dryRun: true };
+
+/** Create a new workflow from a v1/v2 export document, optionally previewing or remapping. */
+export function importWorkflow(
+  request: ImportWorkflowRequest & { dryRun: true },
+): Promise<ImportWorkflowPreviewResult>;
+export function importWorkflow(
+  request: ImportWorkflowRequest & { dryRun?: false },
+): Promise<ImportWorkflowResult>;
+export function importWorkflow(
+  request: ImportWorkflowRequestWithDryRun,
+): Promise<ImportWorkflowResult | ImportWorkflowPreviewResult>;
+export function importWorkflow(
+  request: ImportWorkflowRequestWithDryRun,
+): Promise<ImportWorkflowResult | ImportWorkflowPreviewResult> {
+  return sendJson<ImportWorkflowResult | ImportWorkflowPreviewResult>(
+    '/workflows/import',
+    'POST',
+    request,
+  );
+}
+
 /* ------------------------------------------------------------------ *
  * Build jobs (Issue #35): the background, resumable "build a workflow
  * from a sentence" task. The prompt path POSTs a job, subscribes to its
@@ -667,9 +760,23 @@ export function cleanupStorage(mode: 'temp_dirs' | 'expired_runs'): Promise<Clea
  * `POST /runs` with the stage-B trial scope + frozen list refs (both are on the frozen
  * `StartRunRequest` contract now; re-exporting TrialScope keeps existing imports working).
  */
-export type StartRunRequestWithTrial = StartRunRequest & { trialScope?: TrialScope };
+export type StartRunRequestWithTrial = StartRunRequest & {
+  trialScope?: TrialScope;
+  modelOverrides?: StartRunModelOverrides;
+};
 export type { TrialScope };
 export type { RunNodeEvolutionStatusResponse };
+export type {
+  ImportWorkflowRequest,
+  ImportWorkflowResult,
+  ModelDefaultsResponse,
+  ModelPreflightAffectedStep,
+  ModelReadiness,
+  ModelsResponse,
+  StartRunModelOverrides,
+  WorkflowExportV1,
+  WorkflowExportV2,
+};
 
 export function startRun(request: StartRunRequestWithTrial): Promise<StartRunResponse> {
   return sendJson<StartRunResponse>('/runs', 'POST', request);

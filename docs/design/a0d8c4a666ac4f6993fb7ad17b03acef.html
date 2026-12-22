@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 设置中心 · 模型与外观</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#93000a",
+            "surface-container-highest": "#dae2fd",
+            "inverse-surface": "#283044",
+            "primary-fixed": "#dbe1ff",
+            "surface-bright": "#faf8ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-container": "#a65900",
+            "secondary-fixed-dim": "#62df7d",
+            "on-tertiary-fixed": "#2f1500",
+            "on-secondary-fixed-variant": "#005320",
+            "on-secondary": "#ffffff",
+            "on-error": "#ffffff",
+            "error-container": "#ffdad6",
+            "surface": "#faf8ff",
+            "on-tertiary": "#ffffff",
+            "on-surface-variant": "#434655",
+            "inverse-primary": "#b4c5ff",
+            "surface-container-low": "#f2f3ff",
+            "on-primary-container": "#eeefff",
+            "on-primary": "#ffffff",
+            "surface-dim": "#d2d9f4",
+            "tertiary-fixed": "#ffdcc3",
+            "primary-container": "#2563eb",
+            "secondary-fixed": "#7ffc97",
+            "outline-variant": "#c3c6d7",
+            "surface-variant": "#dae2fd",
+            "tertiary": "#824500",
+            "on-tertiary-container": "#ffede1",
+            "outline": "#737686",
+            "on-secondary-fixed": "#002109",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "background": "#faf8ff",
+            "surface-container": "#eaedff",
+            "surface-container-high": "#e2e7ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "surface-tint": "#0053db",
+            "tertiary-fixed-dim": "#ffb77d",
+            "error": "#ba1a1a",
+            "secondary": "#006e2d",
+            "on-primary-fixed": "#00174b",
+            "primary": "#004ac6",
+            "on-surface": "#131b2e",
+            "on-background": "#131b2e",
+            "surface-container-lowest": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md antialiased selection:bg-primary-fixed selection:text-on-primary-fixed overflow-hidden">
+<div class="flex flex-col h-screen w-screen overflow-hidden">
+<header class="flex justify-between items-center w-full px-space-lg h-12 bg-surface-container-lowest border-b border-outline-variant shrink-0 z-10">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface">SecondLoop</span>
+</div>
+<span class="text-outline-variant">/</span>
+<span class="font-label-md text-label-md text-on-surface-variant">设置中心</span>
+</div>
+<button class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">arrow_back</span>
+<span>返回工作台</span>
+</button>
+</header>
+<div class="flex flex-1 overflow-hidden">
+<aside class="w-56 bg-surface-container-lowest border-r border-outline-variant p-space-md flex flex-col gap-space-xs shrink-0">
+<div class="px-space-sm py-1.5 font-label-sm text-label-sm text-outline">工作区配置</div>
+<a class="flex items-center gap-space-sm px-space-sm h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">tune</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">language</span>
+<span>网站账号</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">vpn_key</span>
+<span>网络代理</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm h-8 rounded-lg font-label-md text-label-md bg-surface-container-low text-primary font-semibold" href="#">
+<span class="material-symbols-outlined text-[17px]">auto_awesome</span>
+<span>模型与外观</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">hard_drive</span>
+<span>存储管理</span>
+</a>
+</aside>
+<main class="flex-1 bg-surface p-space-xl overflow-y-auto">
+<div class="max-w-4xl mx-auto flex flex-col gap-space-lg">
+<div class="flex items-center justify-between">
+<div>
+<h1 class="font-headline-md text-headline-md text-on-surface">模型与外观</h1>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">管理工作流默认推理模型、供应商 API 渠道及本地可用模型库。</p>
+</div>
+</div>
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">系统默认模型</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant">全局兜底配置</span>
+</div>
+<div class="grid grid-cols-2 gap-space-md">
+<div class="p-space-md rounded-lg bg-surface-container-low border border-outline-variant/60 flex items-center justify-between">
+<div>
+<div class="font-label-sm text-label-sm text-on-surface-variant">主 Agent 默认模型</div>
+<div class="font-mono-md text-mono-md text-on-surface mt-1">Claude Sonnet 4.5</div>
+</div>
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-primary">Anthropic</span>
+</div>
+<div class="p-space-md rounded-lg bg-surface-container-low border border-outline-variant/60 flex items-center justify-between">
+<div>
+<div class="font-label-sm text-label-sm text-on-surface-variant">轻量摘要模型</div>
+<div class="font-mono-md text-mono-md text-on-surface mt-1">GPT-4o-mini</div>
+</div>
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">OpenAI</span>
+</div>
+</div>
+</section>
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">供应商渠道</h2>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface" type="button">添加渠道</button>
+</div>
+<div class="divide-y divide-outline-variant/40">
+<div class="py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span class="font-body-md text-body-md text-on-surface font-medium">Anthropic Official</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">api.anthropic.com</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-secondary bg-secondary-container/40 px-2 py-0.5 rounded-lg">已连接</span>
+</div>
+<div class="py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span class="font-body-md text-body-md text-on-surface font-medium">OpenAI Direct</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">api.openai.com</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-secondary bg-secondary-container/40 px-2 py-0.5 rounded-lg">已连接</span>
+</div>
+</div>
+</section>
+<section class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">模型库</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">共 4 个可用模型</span>
+</div>
+<div class="divide-y divide-outline-variant/40">
+<div class="py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-md">
+<span class="font-mono-md text-mono-md text-on-surface">Claude Sonnet 4.5</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed font-label-sm text-label-sm">主 Agent 默认</span>
+</div>
+<button class="text-error p-1 rounded-lg hover:bg-error-container/50" type="button">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+</button>
+</div>
+<div class="py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-md">
+<span class="font-mono-md text-mono-md text-on-surface">GPT-4o</span>
+</div>
+<button class="text-on-surface-variant p-1 rounded-lg" type="button">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+</button>
+</div>
+<div class="py-2.5 flex items-center justify-between">
+<div class="flex items-center gap-space-md">
+<span class="font-mono-md text-mono-md text-on-surface">DeepSeek-R1</span>
+</div>
+<button class="text-on-surface-variant p-1 rounded-lg" type="button">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+</button>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+</div>
+<div class="fixed inset-0 z-50 bg-on-surface/35 backdrop-blur-sm flex items-center justify-center p-space-lg">
+<div aria-labelledby="modal-title" aria-modal="true" class="w-[460px] max-w-full bg-surface-container-lowest border border-outline-variant rounded-full shadow-2xl overflow-hidden" role="dialog">
+<div class="flex items-start justify-between gap-space-md px-space-xl pt-space-xl pb-space-md">
+<div class="flex items-center gap-space-md">
+<div class="w-9 h-9 rounded-full bg-error-container text-error flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px]">warning</span>
+</div>
+<h2 class="font-headline-sm text-headline-sm text-on-surface" id="modal-title">确认停用模型 Claude Sonnet 4.5？</h2>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors shrink-0" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<div class="px-space-xl pb-space-lg flex flex-col gap-space-md">
+<p class="font-body-md text-body-md text-on-surface-variant">
+          该模型当前正在被 3 个工作流使用。停用后这些工作流下次运行前需重新指定模型；也可以继续停用，稍后再恢复。
+        </p>
+<div class="bg-surface-container-low rounded-xl p-space-md flex flex-col gap-space-sm border border-outline-variant/50">
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-body-sm text-body-sm text-on-surface font-medium truncate">小红书爆款图文与配图流水线</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-lowest px-2 py-0.5 rounded-lg border border-outline-variant/60 shrink-0">2 个步骤引用</span>
+</div>
+<div class="h-px bg-outline-variant/30"></div>
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-body-sm text-body-sm text-on-surface font-medium truncate">每日抖音竞品数据采集</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-lowest px-2 py-0.5 rounded-lg border border-outline-variant/60 shrink-0">1 个步骤引用</span>
+</div>
+<div class="h-px bg-outline-variant/30"></div>
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-body-sm text-body-sm text-on-surface font-medium truncate">周报自动汇总与发邮件</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-lowest px-2 py-0.5 rounded-lg border border-outline-variant/60 shrink-0">1 个步骤引用</span>
+</div>
+</div>
+<div class="bg-tertiary-fixed/60 border border-tertiary-fixed text-tertiary rounded-xl px-space-md py-space-sm flex items-start gap-space-sm">
+<span class="material-symbols-outlined text-[16px] text-tertiary mt-0.5 shrink-0">info</span>
+<p class="font-body-sm text-body-sm text-tertiary">
+            同时也是当前「主 Agent 默认模型」：被引用或作为默认模型时不允许直接删除（服务端 409 拦截），必须先解除引用并切换默认模型后再删除。
+          </p>
+</div>
+</div>
+<div class="flex items-center justify-end gap-space-sm px-space-xl py-space-md bg-surface-container-lowest border-t border-outline-variant/50">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-colors" type="button">
+          取消
+        </button>
+<button class="h-8 px-3.5 rounded-lg bg-error text-on-error font-label-md text-label-md hover:bg-on-error-container transition-colors" type="button">
+          仍要停用
+        </button>
+</div>
+</div>
+</div>
+</body></html>

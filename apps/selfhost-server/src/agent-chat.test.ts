@@ -1055,9 +1055,9 @@ describe('POST /workbench/agent/chat', () => {
       defaults: { temperature: 0.25, reasoningEffort: 'high' },
       enabled: true,
     };
-    // The legacy blob is still stored for the `/api/settings` shim, but the chat no longer reads
-    // it: only the model's own defaults decide sampling, so a stored `stream:false` or `tools`
-    // key can no longer hijack the request.
+    // The legacy blob may still exist in storage, but the chat no longer reads it: only the
+    // model's own defaults decide sampling, so a stored `stream:false` or `tools` key can no
+    // longer hijack the request.
     const db = rowDb([
       {
         provider: 'agent',
