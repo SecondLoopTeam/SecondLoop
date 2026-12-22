@@ -41,6 +41,7 @@ import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extra
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
+import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
 import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
 import type { HotInheritView } from './NodeConcurrencyPanel.js';
@@ -400,6 +401,12 @@ function lightPromptForUnavailable(node: StepNode): string {
 function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
   const { node, graph, run, runtimes, streams, skills } = props;
   const [tab, setTab] = useState<DrawerTab>(props.initialTab ?? 'overview');
+  // 执行记录 keeps its newest line in view (and gives the scrollbar back the moment the operator
+  // scrolls up); switching tab or step re-arms it, which is the "switch resets" contract.
+  const historyFollow = useAutoFollowScroll({
+    resetKey: `${node.id}:${tab}`,
+    enabled: tab === 'history',
+  });
   // A card's "查看改动对比" / "查看过程" can request a tab on a drawer already open for this
   // node; without following the request, a new `initialTab` would only apply on remount.
   useEffect(() => {
@@ -448,23 +455,38 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
         </div>
       ) : null}
       <Tabs active={tab} onChange={setTab} />
-      <div className="min-h-0 flex-1 overflow-y-auto p-space-lg" data-drawer-panel={tab}>
-        {tab === 'overview' ? (
-          <StepOverview
-            {...props}
-            node={node}
-            status={status}
-            loginWaiting={loginWaiting}
-            usage={usage}
-            stream={stream}
-            runNodeError={runNode?.error}
-            runAvailable={run !== null}
-          />
-        ) : tab === 'settings' ? (
-          <StepSettings {...props} node={node} skill={skill} />
-        ) : (
-          <StepHistory node={node} graph={graph} run={run} liveEvents={props.events} />
-        )}
+      {/*
+       * The panel is the 执行记录's scroll surface, so the follow-tail hook is attached here
+       * rather than inside StepHistory: on the other two tabs it is switched off and the panel
+       * behaves exactly as before.
+       */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={historyFollow.containerRef}
+          className="min-h-0 flex-1 overflow-y-auto p-space-lg"
+          data-drawer-panel={tab}
+          {...(tab === 'history' ? { 'data-follow-tail': String(historyFollow.following) } : {})}
+        >
+          {tab === 'overview' ? (
+            <StepOverview
+              {...props}
+              node={node}
+              status={status}
+              loginWaiting={loginWaiting}
+              usage={usage}
+              stream={stream}
+              runNodeError={runNode?.error}
+              runAvailable={run !== null}
+            />
+          ) : tab === 'settings' ? (
+            <StepSettings {...props} node={node} skill={skill} />
+          ) : (
+            <StepHistory node={node} graph={graph} run={run} liveEvents={props.events} />
+          )}
+        </div>
+        {tab === 'history' && historyFollow.showJumpToBottom ? (
+          <JumpToLatestStrip onClick={historyFollow.jumpToBottom} onWheel={historyFollow.wheelToScroll} />
+        ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-space-sm border-t border-border bg-surface px-space-lg py-space-md">
         <button
