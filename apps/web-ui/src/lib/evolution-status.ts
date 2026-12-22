@@ -55,7 +55,7 @@ export const EVOLUTION_CARD_LABEL = {
 
 export const EVOLUTION_TOAST_TEXT = {
   applied: (stepName: string) => `步骤「${stepName}」已完成自动优化`,
-  failed: (stepName: string) => `步骤「${stepName}」自动优化失败 · 查看原因`,
+  failed: (stepName: string) => `步骤「${stepName}」自动优化失败`,
 } as const;
 
 const KNOWN_PROPOSAL_STATUSES: readonly string[] = [
@@ -96,6 +96,10 @@ export function evolutionRecordStatus(
         ? 'running'
         : 'interrupted';
     }
+    // The backend converges an expired-claim `running` attempt to `failed` with
+    // reasonCode `interrupted` (Issue #68 F1c); show the interruption wording rather than a
+    // generic failure while keeping its unread count (evolutionRecordUnread reads status).
+    if (record.status === 'failed' && record.reasonCode === 'interrupted') return 'interrupted';
     // Attempt statuses are a wider closed set than the display badges: a `skipped` attempt
     // never reaches the records list (only `latestAttempt` can carry it), and it is history
     // rather than a live state, so it reads as expired.

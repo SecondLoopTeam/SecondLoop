@@ -198,5 +198,19 @@ describe('evolutionNodeActive (P2-7 ③)', () => {
         },
       }),
     ).toBe(false);
+    expect(
+      evolutionNodeActive({
+        running: { attemptId: 'att-1', startedAt: '2026-01-01T00:00:00.000Z' },
+        latestAttempt: {
+          id: 'sea:run-1:s-1::1',
+          nodeId: 's-1',
+          runId: 'run-1',
+          attempt: 1,
+          status: 'failed',
+          reasonCode: 'interrupted',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      }),
+    ).toBe(false);
   });
 });

@@ -72,6 +72,9 @@ describe('evolution status wording (P2 ①)', () => {
     expect(evolutionRecordStatus(proposal({ status: 'superseded' }))).toBe('superseded');
     expect(evolutionRecordStatus(attempt('running'))).toBe('running');
     expect(evolutionRecordStatus(attempt('failed'))).toBe('failed');
+    expect(
+      evolutionRecordStatus(attempt('failed', { reasonCode: 'interrupted' })),
+    ).toBe('interrupted');
     // A skipped attempt never reaches the list; it reads as history if it ever does.
     expect(evolutionRecordStatus(attempt('skipped'))).toBe('superseded');
   });

@@ -207,18 +207,133 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
     expect(html).toContain('data-evolution-unread="true"');
   });
 
-  it('lays the footer as a full-width single horizontal row without squeezing', () => {
+  it('lays the footer flush to the card edges as a single horizontal row without squeezing', () => {
     const html = render({ evolution: { n1: appliedState } });
     const root = classOf(html, 'data-node-kind="step"');
     expect(root).toContain('flex-col');
     expect(root).not.toContain('items-center');
     const group = classOf(html, 'data-evolution-badge-group="true"');
     expect(group).toContain('flex-row');
-    expect(group).toContain('w-full');
     expect(group).toContain('min-w-0');
+    expect(group).toContain('self-stretch');
+    expect(group).toContain('-mx-3.5');
+    expect(group).toContain('-mb-3.5');
+    expect(group).toContain('rounded-b-[20px]');
     expect(group).toContain('whitespace-nowrap');
     expect(group).not.toContain('flex-col');
+    expect(group).not.toContain('w-full');
     expect(html).toContain('whitespace-nowrap font-label-sm');
+  });
+
+  it('prefers a newer failed attempt over a historical applied proposal and paints the dot red', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          applied: appliedState.applied,
+          unreadCount: 1,
+          latestAttempt: {
+            id: 'sea:run-2:n1::1',
+            nodeId: 'n1',
+            runId: 'run-2',
+            attempt: 1,
+            status: 'failed',
+            reasonCode: 'repair_brake',
+            reasonMessage: '连续自动修复未解决，请人工介入检查',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).not.toContain('data-evolution-badge="applied"');
+    expect(html).toContain('优化失败');
+    expect(html).toContain('查看原因');
+    expect(html).toContain('连续自动修复未解决，请人工介入检查');
+    expect(html).not.toContain('rounded-full bg-success');
+    expect(html).toContain('rounded-full bg-danger');
+    expect(html).toContain('data-evolution-unread="true"');
+  });
+
+  it('prefers a newer failed attempt over a pending proposal', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          pending: proposal,
+          unreadCount: 2,
+          latestAttempt: {
+            id: 'sea:run-3:n1::1',
+            nodeId: 'n1',
+            runId: 'run-3',
+            attempt: 1,
+            status: 'failed',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).not.toContain('data-evolution-badge="pending"');
+    expect(html).toContain('查看原因');
+  });
+
+  it('keeps the historical applied state when no newer event exists', () => {
+    const html = render({ evolution: { n1: appliedState } });
+    expect(html).toContain('data-evolution-badge="applied"');
+    expect(html).toContain('✨ 已自动优化');
+    expect(html).not.toContain('data-evolution-badge="failed"');
+  });
+
+  it('lets a newer applied proposal win over an older expired claim lease', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          running: {
+            attemptId: 'sea:run-1:n1::1',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            lastInterrupted: {
+              acquiredAt: '2026-01-01T00:00:00.000Z',
+              expiredAt: '2026-01-01T00:10:00.000Z',
+            },
+          },
+          applied: {
+            ...appliedState.applied!,
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+          unreadCount: 1,
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="applied"');
+    expect(html).not.toContain('data-evolution-badge="interrupted"');
+    expect(html).not.toContain('上次优化已中断');
+    expect(html).not.toContain('animate-ping');
+  });
+
+  it('renders a backend-converged interrupted failed attempt as interrupted without a pulse', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          unreadCount: 1,
+          latestAttempt: {
+            id: 'sea:run-4:n1::1',
+            nodeId: 'n1',
+            runId: 'run-4',
+            attempt: 1,
+            status: 'failed',
+            reasonCode: 'interrupted',
+            reasonMessage: '优化已中断（后台进程未完成）',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).toContain('上次优化已中断');
+    expect(html).toContain('优化已中断（后台进程未完成）');
+    expect(html).toContain('查看记录');
+    expect(html).not.toContain('正在后台优化技能…');
+    expect(html).not.toContain('animate-ping');
+    expect(html).toContain('rounded-full bg-danger');
   });
 
   it('paints the applied footer with the green success semantics (design 409c:278-284)', () => {
@@ -254,6 +369,8 @@ describe('StepCard cache reuse pill (Issue #68 D1)', () => {
     });
     expect(html).toContain('data-cache-pill="true"');
     expect(html).toContain('已复用缓存结果（未重跑）');
+    const pill = /<span[^>]*data-cache-pill="true"[^>]*>([\s\S]*?)<\/span>/u.exec(html)?.[1] ?? '';
+    expect(pill).toContain('<svg');
   });
 
   it('hides the cache pill when the step ran fresh', () => {

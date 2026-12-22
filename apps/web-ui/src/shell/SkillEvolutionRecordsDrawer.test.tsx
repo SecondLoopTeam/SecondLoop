@@ -4,7 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
-import { SkillEvolutionRecordsDrawer } from './SkillEvolutionRecordsDrawer.js';
+import {
+  SkillEvolutionRecordsDrawer,
+  formatGateStatus,
+} from './SkillEvolutionRecordsDrawer.js';
 import type { SkillEvolutionRecordsDrawerProps } from './SkillEvolutionRecordsDrawer.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -75,6 +78,7 @@ function baseProps(
 
 async function mount(props: SkillEvolutionRecordsDrawerProps): Promise<{
   container: HTMLDivElement;
+  rerender(next: SkillEvolutionRecordsDrawerProps): Promise<void>;
   unmount(): Promise<void>;
 }> {
   const container = document.createElement('div');
@@ -85,6 +89,11 @@ async function mount(props: SkillEvolutionRecordsDrawerProps): Promise<{
   });
   return {
     container,
+    rerender: async (next: SkillEvolutionRecordsDrawerProps) => {
+      await act(async () => {
+        root.render(<SkillEvolutionRecordsDrawer {...next} />);
+      });
+    },
     unmount: async () => {
       await act(async () => root.unmount());
       container.remove();
@@ -439,6 +448,184 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
       container.querySelector('[data-evolution-record="other-run"]')?.getAttribute('aria-current'),
     ).toBeNull();
     await unmount();
+  });
+
+  it('keeps focus consumed once so records refreshes do not steal a manually selected row', async () => {
+    const records = [
+      makeRecord({
+        id: 'other-run',
+        status: 'pending',
+        createdAt: '2026-01-03T00:00:00.000Z',
+        sourceRunId: 'run-99',
+        acknowledgedAt: undefined,
+      }),
+      makeRecord({
+        id: 'run12-rec',
+        status: 'applied',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        sourceRunId: 'run-12',
+      }),
+    ];
+    const props = baseProps({
+      focusRunId: 'run-12',
+      records,
+      unreadCount: 1,
+    });
+    const { container, rerender, unmount } = await mount(props);
+    expect(
+      container.querySelector('[data-evolution-record="run12-rec"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+    const otherRow = container.querySelector<HTMLButtonElement>(
+      '[data-evolution-record="other-run"]',
+    );
+    await act(async () => {
+      otherRow?.click();
+    });
+    expect(
+      container.querySelector('[data-evolution-record="other-run"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+
+    // Poll / mark-read refresh delivers a new array with the same content + updated read flag.
+    await rerender({
+      ...props,
+      records: records.map((record) =>
+        record.id === 'other-run'
+          ? { ...record, acknowledgedAt: '2026-01-04T00:00:00.000Z' }
+          : record,
+      ),
+      unreadCount: 0,
+    });
+    expect(
+      container.querySelector('[data-evolution-record="other-run"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+    expect(
+      container.querySelector('[data-evolution-record="run12-rec"]')?.getAttribute('aria-current'),
+    ).toBeNull();
+
+    // A changed focus key is applied again.
+    await rerender({
+      ...props,
+      records,
+      focusRunId: null,
+      focusRecordId: 'run12-rec',
+    });
+    expect(
+      container.querySelector('[data-evolution-record="run12-rec"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+    await unmount();
+  });
+
+  it('selects and marks read the focused failed attempt while showing its reason', async () => {
+    const onMarkRecordRead = vi.fn(async () => undefined);
+    const attemptRecord = makeAttempt({
+      id: 'sea:run-12:n1::1',
+      runId: 'run-12',
+      reasonMessage: '连续自动修复未解决，请人工介入检查',
+    });
+    const props = baseProps({
+      focusRecordId: 'sea:run-12:n1::1',
+      records: [attemptRecord],
+      unreadCount: 1,
+      onMarkRecordRead,
+    });
+    const { container, rerender, unmount } = await mount(props);
+    expect(
+      container
+        .querySelector('[data-evolution-record="sea:run-12:n1::1"]')
+        ?.getAttribute('aria-current'),
+    ).toBe('true');
+    expect(container.querySelector('[data-evolution-detail-summary="true"]')?.textContent).toContain(
+      '连续自动修复未解决，请人工介入检查',
+    );
+    expect(onMarkRecordRead).toHaveBeenCalledTimes(1);
+    expect(onMarkRecordRead).toHaveBeenCalledWith('sea:run-12:n1::1');
+
+    await rerender({
+      ...props,
+      records: [{ ...attemptRecord, acknowledgedAt: '2026-01-05T00:00:00.000Z' }],
+      unreadCount: 0,
+    });
+    expect(onMarkRecordRead).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('shows every record beyond the first page and can focus the 21st+ record', async () => {
+    const records = Array.from({ length: 25 }, (_, index) =>
+      makeRecord({
+        id: `rec-${String(index + 1)}`,
+        status: index % 2 === 0 ? 'applied' : 'pending',
+        createdAt: new Date(Date.UTC(2026, 0, 25 - index)).toISOString(),
+        acknowledgedAt: index < 5 ? '2026-02-01T00:00:00.000Z' : undefined,
+      }),
+    );
+    const expectedUnread = 20;
+    const { container, unmount } = await mount(
+      baseProps({
+        records,
+        unreadCount: expectedUnread,
+        focusRecordId: 'rec-21',
+      }),
+    );
+    expect(container.querySelectorAll('[data-evolution-record]')).toHaveLength(25);
+    expect(container.querySelector('[data-evolution-record="rec-21"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-unread-count="true"]')?.textContent).toBe(
+      `${String(expectedUnread)} 条未读`,
+    );
+    expect(container.querySelectorAll('[data-evolution-unread-dot="true"]')).toHaveLength(
+      expectedUnread,
+    );
+    expect(
+      container.querySelector('[data-evolution-record="rec-21"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+    await unmount();
+  });
+
+  it('renders the gate status in Chinese instead of the raw enum', async () => {
+    expect(formatGateStatus('passed')).toBe('通过');
+    expect(formatGateStatus('failed')).toBe('未通过');
+    expect(formatGateStatus('degraded')).toBe('已降级');
+    const { container, unmount } = await mount(
+      baseProps({
+        records: [makeAttempt({ gateStatus: 'failed' })],
+      }),
+    );
+    const gate = container.querySelector('[data-evolution-gate-status="failed"]');
+    expect(gate?.textContent).toBe('自测门禁：未通过');
+    expect(container.textContent).not.toContain('自测门禁：failed');
+    await unmount();
+  });
+
+  it('disables decision buttons with an explanation while replaying a snapshot', async () => {
+    const { container, unmount } = await mount(
+      baseProps({
+        readOnly: true,
+        records: [makeRecord({ id: 'pend-1', status: 'pending', acknowledgedAt: undefined })],
+      }),
+    );
+    const accept = container.querySelector<HTMLButtonElement>(
+      '[data-evolution-action="accept"]',
+    );
+    const reject = container.querySelector<HTMLButtonElement>(
+      '[data-evolution-action="reject"]',
+    );
+    expect(accept?.disabled).toBe(true);
+    expect(reject?.disabled).toBe(true);
+    expect(accept?.getAttribute('title')).toContain('只读');
+    expect(container.textContent).toContain('历史回看为只读');
+    await unmount();
+
+    const applied = await mount(
+      baseProps({
+        readOnly: true,
+        records: [makeRecord({ id: 'applied-1', status: 'applied' })],
+      }),
+    );
+    const restore = applied.container.querySelector<HTMLButtonElement>(
+      '[data-evolution-action="restore"]',
+    );
+    expect(restore?.disabled).toBe(true);
+    expect(restore?.getAttribute('title')).toContain('只读');
+    await applied.unmount();
   });
 
   it('surfaces a 409/stale error message in the drawer', async () => {

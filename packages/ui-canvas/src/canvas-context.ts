@@ -133,6 +133,12 @@ export interface CanvasActions {
   ): Promise<void> | void;
   /** Open the node drawer on the Skill evolution comparison for this node. */
   onOpenEvolution?(nodeId: string): void;
+  /**
+   * Open the 「技能优化记录」 drawer focused on one record/run (Issue #68 F2c P1-2).
+   * The four-state card footer calls this instead of the node-settings drawer so a failed
+   * attempt's plain-language reason is shown before its unread dot is cleared.
+   */
+  onOpenEvolutionRecord?(focus: { nodeId: string; recordId?: string; runId?: string }): void;
   /** Restore this node to the variant snapshot before its applied evolution proposal. */
   onRestoreEvolution?(nodeId: string): void;
   /**

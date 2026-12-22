@@ -83,7 +83,13 @@ function sameAttempt(
  * 「正在后台优化技能…」 pulse (Issue #68 P2-7 ③).
  */
 export function evolutionNodeActive(state: SkillEvolutionNodeState | undefined): boolean {
-  return state?.running !== undefined && state.running.lastInterrupted === undefined;
+  if (state?.running === undefined || state.running.lastInterrupted !== undefined) return false;
+  // F1c converges an expired-claim running attempt to a failed attempt with reasonCode
+  // `interrupted`; if a legacy payload still carries `running`, that interrupted outcome is
+  // still not an active optimisation and must not pulse or keep the poll alive.
+  const latest = state.latestAttempt;
+  if (latest?.status === 'failed' && latest.reasonCode === 'interrupted') return false;
+  return true;
 }
 
 function sameRunning(

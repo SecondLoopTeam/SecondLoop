@@ -223,6 +223,68 @@ describe('PortFieldsEditor add/remove immutability', () => {
   });
 });
 
+describe('PortFieldsEditor rapid input (P2-7)', () => {
+  it('locks add/delete while a write is pending and drops an in-flight repeat instead of losing the next edit', async () => {
+    const ports = makePorts();
+    const onChange = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const render = async (nextPorts: PortSpec[]) => {
+      await act(async () => {
+        root.render(<PortFieldsEditor ports={nextPorts} onChange={onChange} />);
+      });
+    };
+    await render(ports);
+    const report = row(container, 'report');
+    const keyInput = control<HTMLInputElement>(report, 'input[data-field-input="key"]');
+
+    await typeValue(keyInput, 'videos[].link');
+    const form = report.querySelector('form');
+    if (form === null) throw new Error('add-field form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-port-fields-editor="true"]')?.getAttribute('data-port-fields-applying')).toBe('true');
+    const add = container.querySelector<HTMLButtonElement>('button[data-field-action="add"]');
+    const del = container.querySelector<HTMLButtonElement>('[data-field-key="videos"] button[data-field-action="delete"]');
+    expect(add?.disabled).toBe(true);
+    expect(del?.disabled).toBe(true);
+
+    // Clicking delete while the first write is in flight must not fire a colliding second write.
+    await act(async () => {
+      del?.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    // Parent confirmation delivers the updated ports; controls unlock for the next edit.
+    const next = onChange.mock.calls[0]?.[0] as PortSpec[];
+    await render(next);
+    expect(container.querySelector('[data-port-fields-editor="true"]')?.getAttribute('data-port-fields-applying')).toBe('false');
+    const nextAdd = container.querySelector<HTMLButtonElement>('button[data-field-action="add"]');
+    expect(nextAdd?.disabled).toBe(false);
+  });
+
+  it('fires only one onChange when delete is double-clicked before the parent confirms', async () => {
+    const ports = makePorts();
+    const onChange = vi.fn();
+    const container = await mount(ports, onChange);
+    const report = row(container, 'report');
+    const del = report.querySelector<HTMLButtonElement>(
+      '[data-field-key="videos"] button[data-field-action="delete"]',
+    );
+    if (del === null) throw new Error('delete button missing');
+    await act(async () => {
+      del.click();
+      del.click();
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('PortFieldsEditor validation', () => {
   it('rejects an invalid key with a Chinese inline message and does not call onChange', async () => {
     const onChange = vi.fn();

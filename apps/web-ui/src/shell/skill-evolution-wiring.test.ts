@@ -30,11 +30,12 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(app).toContain('evolutionPollDelayMs');
     expect(app).toContain('evolutionStateChanged');
     expect(app).toContain('isTerminalRunStatus');
-    expect(app).toMatch(/Promise\.allSettled\(\[\s*getSkillEvolutionState\(graphId\),[\s\S]*?getWorkbench\(graphId\),[\s\S]*?listSkillEvolutionRecords\(\{ graphId \}\),/u);
+    expect(app).toMatch(/Promise\.allSettled\(\[\s*getSkillEvolutionState\(graphId\),[\s\S]*?getWorkbench\(graphId\),[\s\S]*?listAllSkillEvolutionRecords\(\{ graphId \}\),/u);
     expect(app).toContain('draft.revision > previewRevisionRef.current');
     expect(app).toContain('dispatch(resetPreviewFromWorkbench(reloaded))');
     expect(app).toContain("document.addEventListener('visibilitychange', onVisibilityChange)");
     expect(app).toContain("window.addEventListener('focus', onFocus)");
+    expect(app).toContain('pollSeq === evolutionRequestSeqRef.current');
   });
 
   it('reloads draft and evolution state when accept/restore lose the revision race (P1-5)', () => {
@@ -60,6 +61,8 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(canvas).toContain('onRestoreEvolution');
     expect(app).toContain('evolution={evolutionNodes}');
     expect(app).toMatch(/onOpenEvolution=\{\(nodeId\) => \{[\s\S]*?setDrawerTab\('settings'\)/u);
+    expect(app).toContain('onOpenEvolutionRecord={(focus) => {');
+    expect(app).toMatch(/onOpenEvolutionRecord=\{\(focus\) => \{[\s\S]*?openEvolutionRecords\(/u);
     expect(app).toMatch(/onRestoreEvolution=\{\(nodeId\) => \{[\s\S]*?handleRestoreEvolution\(nodeId\)/u);
   });
 
@@ -73,6 +76,9 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(stepCard).toContain('data-evolution-badge="pending"');
     expect(stepCard).toContain('data-evolution-badge="evolving"');
     expect(stepCard).toContain('data-evolution-badge="failed"');
+    expect(stepCard).toContain('onOpenEvolutionRecord');
+    expect(stepCard).toContain('resolveEvolutionCardDisplay');
+    expect(stepCard).toContain('-mx-3.5 -mb-3.5');
   });
 
   it('mounts the top-bar entry, toast, records drawer and run-history tag (Issue #68)', () => {
@@ -84,18 +90,20 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(app).toContain('onOpenEvolutionRecords=');
     expect(app).toContain('<SkillEvolutionRecordsDrawer');
     expect(app).toContain('<SkillEvolutionToast');
-    expect(app).toContain('listSkillEvolutionRecords');
+    expect(app).toContain('listAllSkillEvolutionRecords');
     expect(app).toContain('markSkillEvolutionRecordsRead');
     expect(recordsDrawer).toContain('全部标为已读');
     expect(recordsDrawer).toContain('data-evolution-unread-count="true"');
     expect(panel).toContain('overflow-x-auto');
     expect(toast).toContain('EVOLUTION_TOAST_AUTO_DISMISS_MS = 6000');
     expect(toast).toContain('EVOLUTION_TOAST_TEXT');
+    expect(app).toContain('key={`${evolutionToast.kind}:${evolutionToast.nodeId}:${evolutionToast.recordId ?? \'\'}`}');
     expect(evolutionStatus).toContain('已完成自动优化');
     expect(shellMenus).toContain('data-evolution-trigger-tag');
     expect(shellMenus).toContain('触发了');
     expect(shellMenus).toContain('position: \'fixed\'');
     expect(shellMenus).toContain('props.anchor.left');
+    expect(app).toContain('setRunMenuAnchor(null)');
   });
 
   it('wires PortFieldsEditor into the drawer settings tab (Issue #68 D5)', () => {

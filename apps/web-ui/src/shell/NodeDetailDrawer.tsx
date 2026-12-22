@@ -1345,6 +1345,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
         nodeId={node.id}
         state={props.evolutionState}
         currentVariant={variant ?? { skillMarkdown: body, scripts }}
+        readOnly={props.readOnly === true}
         onAccept={props.onAcceptEvolution}
         onReject={props.onRejectEvolution}
         onRestore={props.onRestoreEvolution}

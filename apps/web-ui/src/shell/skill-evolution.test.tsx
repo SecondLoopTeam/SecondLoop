@@ -216,6 +216,33 @@ describe('SkillEvolutionPanel', () => {
     expect(html).toContain('一键恢复上一版');
     expect(html).toContain('data-skill-package-diff="true"');
     expect(html).toContain('data-script-name="collect.py"');
+    // P2-3: applied uses the same success semantics as the card and drawer badges.
+    const root = /<section[^>]*data-evolution-panel="applied"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(root).toContain('bg-success-soft');
+    expect(root).toContain('border-success');
+    expect(root).not.toContain('bg-accent-soft');
+    expect(html).toContain('text-success-ink');
+    const restore = /<button[^>]*data-evolution-action="restore"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(restore).toContain('border-success/40');
+    expect(restore).toContain('text-success-ink');
+    expect(restore).not.toContain('text-accent-ink');
+  });
+
+  it('disables panel decisions with an explanation while replaying a snapshot', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ pending: pendingProposal() }}
+        onAccept={() => undefined}
+        onReject={() => undefined}
+        readOnly
+      />,
+    );
+    const accept = /<button[^>]*data-evolution-action="accept"[^>]*>/u.exec(html)?.[0] ?? '';
+    const reject = /<button[^>]*data-evolution-action="reject"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(accept).toContain('disabled');
+    expect(reject).toContain('disabled');
+    expect(accept).toContain('历史回看为只读');
   });
 
   it('renders nothing when the node has no evolution state', () => {

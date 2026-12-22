@@ -100,4 +100,12 @@ describe('RunHistoryMenu evolution trigger tag (Issue #68 F1 / P2 ②)', () => {
     expect(html).toContain('top:84px');
     expect(html).not.toContain('right-0');
   });
+
+  it('falls back to right-0 instead of spilling off-screen when no anchor is available', () => {
+    const html = renderToStaticMarkup(
+      <RunHistoryMenu {...props({ runs: [run()], anchor: null })} />,
+    );
+    expect(html).toContain('right-0');
+    expect(html).not.toContain('left-0');
+  });
 });

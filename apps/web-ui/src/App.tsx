@@ -127,7 +127,7 @@ import {
   listEnvironmentVariables,
   listPendingApprovals,
   listRuns,
-  listSkillEvolutionRecords,
+  listAllSkillEvolutionRecords,
   listSkills,
   listWorkflows,
   listWorkflowTemplates,
@@ -232,7 +232,6 @@ import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
 import { SkillEvolutionToast } from './shell/SkillEvolutionToast.js';
 import { SkillEvolutionRecordsDrawer } from './shell/SkillEvolutionRecordsDrawer.js';
-import { evolutionRecordUnread } from './lib/evolution-status.js';
 import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
@@ -1685,13 +1684,14 @@ export function App() {
       );
     }
     // Records are a separate surface: a failure here must not blank the node badges.
+    // Issue #68 F2c P1-4: walk every page so unread counts, focus-by-id and mark-read cover
+    // the whole history rather than only the server's first 20 rows.
     try {
-      const page = await listSkillEvolutionRecords({ graphId });
+      const page = await listAllSkillEvolutionRecords({ graphId });
       if (seq !== evolutionRequestSeqRef.current) return;
       setEvolutionRecords({
         graphId,
         records: page.records ?? [],
-        ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
       });
     } catch {
       if (seq !== evolutionRequestSeqRef.current) return;
@@ -1858,12 +1858,13 @@ export function App() {
     async function poll(): Promise<void> {
       if (cancelled || inFlight) return;
       inFlight = true;
+      const pollSeq = evolutionRequestSeqRef.current;
       let shouldRefreshEvolution = false;
       try {
         const [stateResult, draftResult, recordsResult] = await Promise.allSettled([
           getSkillEvolutionState(graphId),
           getWorkbench(graphId),
-          listSkillEvolutionRecords({ graphId }),
+          listAllSkillEvolutionRecords({ graphId }),
         ]);
         if (cancelled || !isDraftScopeCurrent(activeScope)) return;
         if (stateResult.status === 'fulfilled') {
@@ -1875,17 +1876,17 @@ export function App() {
             evolutionRecordsRef.current?.graphId === graphId
               ? evolutionRecordsRef.current.records
               : [];
-          const nextRecords =
-            recordsResult.status === 'fulfilled'
-              ? (recordsResult.value.records ?? [])
-              : currentRecords;
-          if (recordsResult.status === 'fulfilled') {
+          // P2-6: a mark-read reload bumps `evolutionRequestSeqRef`; do not let this older
+          // poll response overwrite the fresher read-state payload with stale unread rows.
+          const recordsFresh =
+            recordsResult.status === 'fulfilled' && pollSeq === evolutionRequestSeqRef.current;
+          const nextRecords = recordsFresh
+            ? (recordsResult.value.records ?? [])
+            : currentRecords;
+          if (recordsFresh) {
             setEvolutionRecords({
               graphId,
               records: nextRecords,
-              ...(recordsResult.value.nextCursor === undefined
-                ? {}
-                : { nextCursor: recordsResult.value.nextCursor }),
             });
           }
           const changed = evolutionStateChanged(
@@ -6458,6 +6459,9 @@ export function App() {
           if (trigger !== null) {
             const rect = trigger.getBoundingClientRect();
             setRunMenuAnchor({ left: rect.left, bottom: rect.bottom });
+          } else {
+            // P2-10: never reuse a previous run's anchor when the trigger cannot be measured.
+            setRunMenuAnchor(null);
           }
           setRunMenuOpen((open) => !open);
         }}
@@ -6559,8 +6563,10 @@ export function App() {
 
           {evolutionToast === null ? null : (
             <SkillEvolutionToast
+              key={`${evolutionToast.kind}:${evolutionToast.nodeId}:${evolutionToast.recordId ?? ''}`}
               stepName={evolutionNodeLabel(evolutionToast.nodeId)}
               variant={evolutionToast.kind}
+              readOnly={viewingSnapshot}
               onViewDiff={() => {
                 const focus =
                   evolutionToast.recordId === undefined
@@ -6822,14 +6828,12 @@ export function App() {
                   setDrawerTabNonce((value) => value + 1);
                   setAgentPanelOpen(false);
                   setEvolutionDrawerOpen(false);
-                  const unreadIds = evolutionRecordList
-                    .filter(
-                      (record) => record.nodeId === nodeId && evolutionRecordUnread(record),
-                    )
-                    .map((record) => record.id);
-                  if (unreadIds.length > 0) {
-                    void handleMarkEvolutionRecordsRead({ ids: unreadIds }).catch(() => undefined);
-                  }
+                }}
+                onOpenEvolutionRecord={(focus) => {
+                  openEvolutionRecords({
+                    ...(focus.recordId === undefined ? {} : { recordId: focus.recordId }),
+                    ...(focus.runId === undefined ? {} : { runId: focus.runId }),
+                  });
                 }}
                 onRestoreEvolution={(nodeId) => {
                   void handleRestoreEvolution(nodeId).catch((cause: unknown) => reportError(cause));
@@ -6996,6 +7000,7 @@ export function App() {
             runNumber={evolutionRunNumber}
             focusRecordId={evolutionDrawerFocus?.recordId ?? null}
             focusRunId={evolutionDrawerFocus?.runId ?? null}
+            readOnly={viewingSnapshot}
             onMarkAllRead={() => {
               if (evolutionGraphId === null) return;
               return handleMarkEvolutionRecordsRead({ graphId: evolutionGraphId });

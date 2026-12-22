@@ -409,6 +409,8 @@ export interface SkillEvolutionPanelProps {
   onAccept?(proposalId: string): Promise<void> | void;
   onReject?(proposalId: string): Promise<void> | void;
   onRestore?(nodeId: string): Promise<void> | void;
+  /** History snapshot replay is inspect-only: decisions disable with an explanation. */
+  readOnly?: boolean;
 }
 
 type EvolutionAction = 'accept' | 'reject' | 'restore';
@@ -443,19 +445,20 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
         <section
           data-evolution-panel="applied"
           aria-label="已自动优化"
-          className="space-y-2 rounded-xl border border-accent/30 bg-accent-soft/30 p-space-md"
+          className="space-y-2 rounded-xl border border-success/30 bg-success-soft/35 p-space-md"
         >
           <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 font-label-md text-label-md text-accent-ink">
+            <div className="flex items-center gap-1.5 font-label-md text-label-md text-success-ink">
               <Icon name="auto_awesome" size={14} />
               <span>已自动优化</span>
             </div>
             <button
               type="button"
               data-evolution-action="restore"
-              disabled={submitting !== null || props.onRestore === undefined}
-              onClick={() => void runAction('restore', props.onRestore === undefined ? undefined : () => props.onRestore?.(props.nodeId))}
-              className="flex h-7 items-center justify-center gap-1 rounded-lg border border-accent/40 bg-surface px-2.5 font-label-sm text-label-sm text-accent-ink hover:bg-accent-soft/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
+              disabled={submitting !== null || props.onRestore === undefined || props.readOnly === true}
+              title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
+              onClick={() => void runAction('restore', props.onRestore === undefined || props.readOnly === true ? undefined : () => props.onRestore?.(props.nodeId))}
+              className="flex h-7 items-center justify-center gap-1 rounded-lg border border-success/40 bg-surface px-2.5 font-label-sm text-label-sm text-success-ink hover:bg-success-soft/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
             >
               <Icon name="history" size={13} />
               {submitting === 'restore' ? '恢复中…' : '一键恢复上一版'}
@@ -505,11 +508,14 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             <button
               type="button"
               data-evolution-action="accept"
-              disabled={submitting !== null || props.onAccept === undefined}
+              disabled={submitting !== null || props.onAccept === undefined || props.readOnly === true}
+              title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
               onClick={() =>
                 void runAction(
                   'accept',
-                  props.onAccept === undefined ? undefined : () => props.onAccept?.(pending.id),
+                  props.onAccept === undefined || props.readOnly === true
+                    ? undefined
+                    : () => props.onAccept?.(pending.id),
                 )
               }
               className="flex h-7 items-center justify-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
@@ -519,11 +525,14 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             <button
               type="button"
               data-evolution-action="reject"
-              disabled={submitting !== null || props.onReject === undefined}
+              disabled={submitting !== null || props.onReject === undefined || props.readOnly === true}
+              title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
               onClick={() =>
                 void runAction(
                   'reject',
-                  props.onReject === undefined ? undefined : () => props.onReject?.(pending.id),
+                  props.onReject === undefined || props.readOnly === true
+                    ? undefined
+                    : () => props.onReject?.(pending.id),
                 )
               }
               className="flex h-7 items-center justify-center gap-1 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"

@@ -17,6 +17,7 @@ afterEach(() => {
 
 async function mount(element: React.ReactElement): Promise<{
   container: HTMLDivElement;
+  rerender(next: React.ReactElement): Promise<void>;
   unmount(): Promise<void>;
 }> {
   const container = document.createElement('div');
@@ -27,6 +28,11 @@ async function mount(element: React.ReactElement): Promise<{
   });
   return {
     container,
+    rerender: async (next: React.ReactElement) => {
+      await act(async () => {
+        root.render(next);
+      });
+    },
     unmount: async () => {
       await act(async () => root.unmount());
       container.remove();
@@ -62,9 +68,77 @@ describe('SkillEvolutionToast (Issue #68 E1)', () => {
         onClose={() => undefined}
       />,
     );
-    expect(html).toContain('步骤「导出结构化摘要」自动优化失败 · 查看原因');
+    expect(html).toContain('步骤「导出结构化摘要」自动优化失败');
+    expect(html).not.toContain('自动优化失败 · 查看原因');
     expect(html).toContain('data-evolution-toast-action="view-reason"');
     expect(html).not.toContain('一键恢复');
+  });
+
+  it('uses a solid light-blue capsule for 查看改动 and an outlined button for 一键恢复', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionToast
+        stepName="抓取视频点赞"
+        variant="applied"
+        onViewDiff={() => undefined}
+        onRestore={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toMatch(/data-evolution-toast-action="view-diff"[^>]*bg-accent-soft/gu);
+    expect(html).toMatch(
+      /data-evolution-toast-action="restore"[^>]*rounded-full border border-border bg-surface/gu,
+    );
+  });
+
+  it('gives a replacement toast a full 6 seconds from its arrival (P2-2)', async () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    const first = (
+      <SkillEvolutionToast
+        stepName="抓取视频点赞"
+        variant="applied"
+        onViewDiff={() => undefined}
+        onClose={onClose}
+      />
+    );
+    const { rerender, unmount } = await mount(first);
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    await rerender(
+      <SkillEvolutionToast
+        stepName="导出结构化摘要"
+        variant="failed"
+        onViewDiff={() => undefined}
+        onViewReason={() => undefined}
+        onClose={onClose}
+      />,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(EVOLUTION_TOAST_AUTO_DISMISS_MS - 1);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('disables 一键恢复 with an explanation while replaying a snapshot', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionToast
+        stepName="抓取视频点赞"
+        variant="applied"
+        readOnly
+        onViewDiff={() => undefined}
+        onRestore={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    const restoreTag = /<button[^>]*data-evolution-toast-action="restore"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(restoreTag).toContain('disabled');
+    expect(restoreTag).toContain('历史回看为只读');
   });
 
   it('auto-dismisses after 6 seconds', async () => {

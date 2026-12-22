@@ -3,6 +3,7 @@ import {
   acceptSkillEvolutionProposal,
   getSkillEvolutionRecord,
   getSkillEvolutionState,
+  listAllSkillEvolutionRecords,
   listSkillEvolutionRecords,
   markSkillEvolutionRecordsRead,
   rejectSkillEvolutionProposal,
@@ -85,6 +86,38 @@ describe('Skill evolution API client', () => {
       '/api/workbench/evolution/records/proposal?id=rec%2F1',
     ]);
     expect(calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET']);
+  });
+
+
+  it('walks every records page so histories over 20 rows are fully collected (P1-4)', async () => {
+    const pages = [
+      {
+        records: Array.from({ length: 20 }, (_, index) => ({ id: `rec-${String(index + 1)}` })),
+        nextCursor: '20',
+      },
+      {
+        records: Array.from({ length: 5 }, (_, index) => ({ id: `rec-${String(index + 21)}` })),
+      },
+    ];
+    let call = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      const body = pages[call] ?? { records: [] };
+      call += 1;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await listAllSkillEvolutionRecords({ graphId: 'g1' });
+    expect(result.records).toHaveLength(25);
+    expect(result.records[20]?.id).toBe('rec-21');
+    const urls = (fetchMock.mock.calls as Array<[string, RequestInit]>).map(([url]) => url);
+    expect(urls).toEqual([
+      '/api/workbench/evolution/records?graphId=g1',
+      '/api/workbench/evolution/records?graphId=g1&cursor=20',
+    ]);
   });
 
   it('posts batch mark-as-read with ids or graphId', async () => {

@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { FieldKind, PortSpec } from '@secondloop/core';
 
 /**
@@ -25,9 +25,12 @@ export interface PortFieldsEditorProps {
   /** The step's input ports whose `dataType.requiredFields` this editor edits. */
   ports: PortSpec[];
   /** Called with a new `PortSpec[]`; the passed-in `ports` and its nested objects are never mutated. */
-  onChange: (next: PortSpec[]) => void;
+  onChange: (next: PortSpec[]) => void | Promise<void>;
   disabled?: boolean;
 }
+
+/** Safety valve for a dropped parent write: never leave the editor latched busy forever. */
+export const PORT_FIELDS_BUSY_FALLBACK_MS = 1500;
 
 function normalizedKey(key: string): string {
   return key.trim().toLowerCase();
@@ -203,8 +206,54 @@ function PortFieldRow(props: PortFieldRowProps) {
 
 export function PortFieldsEditor(props: PortFieldsEditorProps) {
   const { ports, disabled = false } = props;
+  // P2-7: a rapid second add/remove while the shell's direct-apply write is in flight was
+  // dropped by `directApplyingRef` while the form had already cleared itself. Hold the
+  // editor briefly busy until the parent confirms by delivering new `ports`, with a timer
+  // fallback so a rejected write cannot latch the form shut.
+  const [applying, setApplying] = useState(false);
+  const applyingRef = useRef(false);
+  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearApplying = (): void => {
+    if (fallbackTimerRef.current !== null) {
+      clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+    applyingRef.current = false;
+    setApplying(false);
+  };
+
+  useEffect(() => {
+    // The parent confirms a write by handing down the new ports array.
+    clearApplying();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ports]);
+
+  useEffect(
+    () => () => {
+      if (fallbackTimerRef.current !== null) clearTimeout(fallbackTimerRef.current);
+    },
+    [],
+  );
+
+  const commit = (next: PortSpec[]): void => {
+    if (disabled || applyingRef.current) return;
+    applyingRef.current = true;
+    setApplying(true);
+    if (fallbackTimerRef.current !== null) clearTimeout(fallbackTimerRef.current);
+    fallbackTimerRef.current = setTimeout(() => {
+      fallbackTimerRef.current = null;
+      applyingRef.current = false;
+      setApplying(false);
+    }, PORT_FIELDS_BUSY_FALLBACK_MS);
+    const result = props.onChange(next);
+    if (result !== undefined) {
+      void Promise.resolve(result).finally(clearApplying);
+    }
+  };
 
   const addField = (portIndex: number, key: string, kind: FieldKind) => {
+    if (disabled || applyingRef.current) return;
     const next = ports.map((port, index) => {
       if (index !== portIndex) return port;
       return {
@@ -218,10 +267,11 @@ export function PortFieldsEditor(props: PortFieldsEditorProps) {
         },
       };
     });
-    props.onChange(next);
+    commit(next);
   };
 
   const removeField = (portIndex: number, key: string) => {
+    if (disabled || applyingRef.current) return;
     const next = ports.map((port, index) => {
       if (index !== portIndex) return port;
       const rest = { ...(port.dataType.requiredFields ?? {}) };
@@ -234,13 +284,17 @@ export function PortFieldsEditor(props: PortFieldsEditorProps) {
         },
       };
     });
-    props.onChange(next);
+    commit(next);
   };
+
+  const controlsDisabled = disabled || applying;
 
   return (
     <section
       data-port-fields-editor="true"
+      data-port-fields-applying={applying ? 'true' : 'false'}
       aria-label="期望输入字段"
+      aria-busy={applying || undefined}
       className="flex flex-col gap-3"
     >
       <div className="flex flex-col gap-1">
@@ -263,7 +317,7 @@ export function PortFieldsEditor(props: PortFieldsEditorProps) {
             <PortFieldRow
               key={`${port.slot}:${String(index)}`}
               port={port}
-              disabled={disabled}
+              disabled={controlsDisabled}
               onAdd={(key, kind) => addField(index, key, kind)}
               onRemove={(key) => removeField(index, key)}
             />

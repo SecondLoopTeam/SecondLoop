@@ -22,6 +22,7 @@ import type {
   GetSkillEvolutionRecordResponse,
   ListSkillEvolutionRecordsRequest,
   ListSkillEvolutionRecordsResponse,
+  SkillEvolutionRecordView,
   MarkSkillEvolutionRecordsReadRequest,
   MarkSkillEvolutionRecordsReadResponse,
   RejectSkillEvolutionProposalResponse,
@@ -277,6 +278,44 @@ export function listSkillEvolutionRecords(
     `${SKILL_EVOLUTION_ROUTES.records}?${query.toString()}`,
     'GET',
   );
+}
+
+/** Hard cap on pages walked by {@link listAllSkillEvolutionRecords} (safety guard). */
+export const SKILL_EVOLUTION_RECORDS_MAX_PAGES = 20;
+
+/**
+ * Every evolution record of one draft graph, walking `nextCursor` to the end (Issue #68
+ * F2c P1-4).
+ *
+ * The server pages the merged records list (default 20 rows). The drawer's unread total,
+ * focus-by-record lookup and per-node mark-read all need the whole history, and the records
+ * volume is small, so the client collects every page instead of silently dropping
+ * `nextCursor`. Duplicate ids across offset pages (a row inserted between requests) are
+ * removed; the page count is capped as a runaway guard.
+ */
+export async function listAllSkillEvolutionRecords(request: {
+  graphId: string;
+  unreadOnly?: boolean;
+}): Promise<{ records: SkillEvolutionRecordView[] }> {
+  const records: SkillEvolutionRecordView[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < SKILL_EVOLUTION_RECORDS_MAX_PAGES; pageIndex += 1) {
+    const page = await listSkillEvolutionRecords({
+      graphId: request.graphId,
+      ...(request.unreadOnly === true ? { unreadOnly: true } : {}),
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const record of page.records ?? []) {
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      records.push(record);
+    }
+    const next = page.nextCursor;
+    if (next === undefined || next === '' || next === cursor) break;
+    cursor = next;
+  }
+  return { records };
 }
 
 /** One evolution record plus its attempt detail (Issue #68 D6). */

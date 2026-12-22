@@ -22,12 +22,16 @@ export interface SkillEvolutionToastProps {
   /** Opens the failure reason in the records drawer (failed toast only). */
   onViewReason?(): void;
   onClose(): void;
+  /** History snapshot replay is inspect-only: restore disables with an explanation. */
+  readOnly?: boolean;
 }
 
 export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const remainingRef = useRef(EVOLUTION_TOAST_AUTO_DISMISS_MS);
   const startedAtRef = useRef(0);
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
 
   const clear = (): void => {
     if (timerRef.current !== null) {
@@ -39,15 +43,17 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
   const start = (): void => {
     clear();
     startedAtRef.current = Date.now();
-    timerRef.current = setTimeout(props.onClose, remainingRef.current);
+    timerRef.current = setTimeout(() => onCloseRef.current(), remainingRef.current);
   };
 
   useEffect(() => {
+    // P2-2: a replacement toast must get a full 6 seconds even if React reused the mount
+    // (the shell also keys it by kind:node:record); a prop change restarts the countdown.
+    remainingRef.current = EVOLUTION_TOAST_AUTO_DISMISS_MS;
     start();
     return clear;
-    // The toast is mounted once per settled evolution; the timer is set on mount only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [props.variant, props.stepName]);
 
   const applied = props.variant === 'applied';
   const text = applied
@@ -90,7 +96,7 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
               type="button"
               data-evolution-toast-action="view-diff"
               onClick={props.onViewDiff}
-              className="shrink-0 whitespace-nowrap rounded px-1 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              className="shrink-0 whitespace-nowrap rounded-full bg-accent-soft px-2.5 py-1 font-label-sm text-label-sm font-medium text-accent-ink transition-colors hover:bg-accent-soft/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
             >
               查看改动
             </button>
@@ -98,8 +104,10 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
               <button
                 type="button"
                 data-evolution-toast-action="restore"
+                disabled={props.readOnly === true}
+                title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
                 onClick={props.onRestore}
-                className="shrink-0 whitespace-nowrap rounded px-1 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                className="shrink-0 whitespace-nowrap rounded-full border border-border bg-surface px-2.5 py-1 font-label-sm text-label-sm font-medium text-text-primary transition-colors hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
               >
                 一键恢复
               </button>
@@ -110,7 +118,7 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
             type="button"
             data-evolution-toast-action="view-reason"
             onClick={props.onViewReason}
-            className="shrink-0 whitespace-nowrap rounded px-1 font-label-sm text-label-sm font-medium text-danger-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            className="shrink-0 whitespace-nowrap rounded-full border border-danger/40 bg-surface px-2.5 py-1 font-label-sm text-label-sm font-medium text-danger-ink transition-colors hover:bg-danger-soft/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
           >
             查看原因
           </button>

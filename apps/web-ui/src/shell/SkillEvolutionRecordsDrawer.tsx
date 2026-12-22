@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
@@ -72,6 +72,24 @@ export interface SkillEvolutionRecordsDrawerProps {
   onReject(proposalId: string): Promise<void> | void;
   onRestore(nodeId: string): Promise<void> | void;
   onClose(): void;
+  /** History snapshot replay is inspect-only: decision buttons disable with an explanation. */
+  readOnly?: boolean;
+}
+
+/** Display the self-test gate result in Chinese instead of the raw server enum (P2-5). */
+export function formatGateStatus(status: string): string {
+  switch (status) {
+    case 'passed':
+      return '通过';
+    case 'failed':
+      return '未通过';
+    case 'degraded':
+      return '已降级';
+    case 'skipped':
+      return '已跳过';
+    default:
+      return status;
+  }
 }
 
 type ActionKind = 'accept' | 'reject' | 'restore' | 'read';
@@ -135,29 +153,58 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     [sorted, filter, props.nodeStates],
   );
 
-  // Pick the focused record when the drawer is opened from a toast / run-history tag, else
-  // keep the current selection if it still exists, else default to the newest record.
-  useEffect(() => {
-    if (props.focusRecordId !== null && props.focusRecordId !== undefined) {
-      if (records.some((record) => record.id === props.focusRecordId)) {
-        setSelectedId(props.focusRecordId);
-        return;
-      }
+  const focusKey = `${props.focusRecordId ?? ''}|${props.focusRunId ?? ''}`;
+  const appliedFocusKeyRef = useRef<string | null>(null);
+
+  const markRecordRead = (record: SkillEvolutionRecordView): void => {
+    if (evolutionRecordUnread(record) && props.onMarkRecordRead !== undefined) {
+      void Promise.resolve(props.onMarkRecordRead(record.id)).catch(() => undefined);
     }
-    if (props.focusRunId !== null && props.focusRunId !== undefined) {
-      const match = sorted.find(
-        (record) => recordRunId(record) === props.focusRunId,
-      );
-      if (match !== undefined) {
-        setSelectedId(match.id);
+  };
+
+  // P1-3: consume a focus request once. Polling or mark-read reloads replace the records
+  // array; without this guard they kept snapping the selection back to the focus row.
+  useEffect(() => {
+    const hasFocusRecord =
+      props.focusRecordId !== null &&
+      props.focusRecordId !== undefined &&
+      props.focusRecordId !== '';
+    const hasFocusRun =
+      props.focusRunId !== null && props.focusRunId !== undefined && props.focusRunId !== '';
+    if (hasFocusRecord || hasFocusRun) {
+      if (appliedFocusKeyRef.current === focusKey) {
+        setSelectedId((current) => {
+          if (current !== null && records.some((record) => record.id === current)) return current;
+          return sorted[0]?.id ?? null;
+        });
         return;
       }
+      let match: SkillEvolutionRecordView | undefined;
+      if (hasFocusRecord) {
+        match = records.find((record) => record.id === props.focusRecordId);
+      }
+      if (match === undefined && hasFocusRun) {
+        match = sorted.find((record) => recordRunId(record) === props.focusRunId);
+      }
+      if (match !== undefined) {
+        appliedFocusKeyRef.current = focusKey;
+        setSelectedId(match.id);
+        // The focused row's detail is now on screen, which is exactly when an unread record
+        // may be marked read (P1-2).
+        markRecordRead(match);
+        return;
+      }
+      // Focus target not loaded yet: keep any current/default selection, but leave the key
+      // unconsumed so it can apply when the record arrives.
+    } else {
+      appliedFocusKeyRef.current = focusKey;
     }
     setSelectedId((current) => {
       if (current !== null && records.some((record) => record.id === current)) return current;
       return sorted[0]?.id ?? null;
     });
-  }, [props.focusRecordId, props.focusRunId, records, sorted]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusKey, records, sorted, props.focusRecordId, props.focusRunId]);
 
   const selected = useMemo(
     () =>
@@ -189,11 +236,12 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
   };
 
   const selectRecord = (record: SkillEvolutionRecordView): void => {
+    // A manual click consumes the pending focus request so a later records refresh cannot
+    // pull the selection back to the originally focused row.
+    appliedFocusKeyRef.current = focusKey;
     setSelectedId(record.id);
     setActionError(null);
-    if (evolutionRecordUnread(record) && props.onMarkRecordRead !== undefined) {
-      void Promise.resolve(props.onMarkRecordRead(record.id)).catch(() => undefined);
-    }
+    markRecordRead(record);
   };
 
   const selectedStatus = selected === null ? null : evolutionRecordStatus(selected, stateOf(selected));
@@ -400,8 +448,11 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   {attemptMeta(selected).join(' · ')}
                 </p>
                 {selected.gateStatus === undefined ? null : (
-                  <p className="font-body-sm text-body-sm text-text-secondary">
-                    自测门禁：{selected.gateStatus}
+                  <p
+                    data-evolution-gate-status={selected.gateStatus}
+                    className="font-body-sm text-body-sm text-text-secondary"
+                  >
+                    自测门禁：{formatGateStatus(selected.gateStatus)}
                   </p>
                 )}
                 <p className="font-body-sm text-body-sm text-text-muted">
@@ -439,12 +490,15 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
           ) : selectedStatus === 'applied' ? (
             <>
               <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
-                单节点回退不影响工作流其他步骤
+                {props.readOnly === true
+                  ? '历史回看为只读，无法修改草稿'
+                  : '单节点回退不影响工作流其他步骤'}
               </span>
               <button
                 type="button"
                 data-evolution-action="restore"
-                disabled={busy !== null}
+                disabled={busy !== null || props.readOnly === true}
+                title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
                 onClick={() => void run('restore', () => props.onRestore(selected.nodeId))}
                 className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md font-medium text-text-primary transition-all duration-150 hover:border-danger hover:bg-danger-soft/40 active:scale-95 disabled:opacity-40"
               >
@@ -455,13 +509,16 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
           ) : selectedStatus === 'pending' ? (
             <>
               <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
-                尚未生效，请核对后决定
+                {props.readOnly === true
+                  ? '历史回看为只读，无法修改草稿'
+                  : '尚未生效，请核对后决定'}
               </span>
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   data-evolution-action="reject"
-                  disabled={busy !== null}
+                  disabled={busy !== null || props.readOnly === true}
+                  title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
                   onClick={() => void run('reject', () => props.onReject(selected.id))}
                   className="flex h-8 items-center justify-center rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
                 >
@@ -470,7 +527,8 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                 <button
                   type="button"
                   data-evolution-action="accept"
-                  disabled={busy !== null}
+                  disabled={busy !== null || props.readOnly === true}
+                  title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
                   onClick={() => void run('accept', () => props.onAccept(selected.id))}
                   className="flex h-8 items-center justify-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
                 >

@@ -242,7 +242,7 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
 
   return (
     <>
-    <MenuShell width="w-[360px]" align="left" anchor={props.anchor ?? null}>
+    <MenuShell width="w-[360px]" align="right" anchor={props.anchor ?? null}>
       <div className="max-h-[360px] min-h-0 overflow-y-auto overscroll-contain p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
