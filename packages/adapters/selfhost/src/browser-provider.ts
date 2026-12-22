@@ -3495,7 +3495,10 @@ export function createSelfhostBrowserProvider(
       user: options.containerUser ?? '10001',
       memoryMb: options.memoryMb ?? 1024,
       cpus: options.cpus ?? 1,
-      pidsLimit: options.pidsLimit ?? 256,
+      // Matches the control-plane default (config.ts): headful Chrome 159 needs ~185 tasks
+      // at idle and ~280 with loaded pages, so 256 starved renderer forks (Issue #57
+      // regression: `Target crashed`). Keep this fallback in sync with the config default.
+      pidsLimit: options.pidsLimit ?? 1024,
       mounts: [],
       ...(networkName === undefined ? {} : { network: networkName }),
       shmSizeMb: options.shmSizeMb ?? 512,

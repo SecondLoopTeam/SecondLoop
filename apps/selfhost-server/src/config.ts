@@ -300,7 +300,13 @@ export function loadConfig(): ServerConfig {
     browserLimits: {
       memoryMb: optionalNumber('SECONDLOOP_BROWSER_MEMORY_MB', 1024),
       cpus: optionalNumber('SECONDLOOP_BROWSER_CPUS', 1),
-      pidsLimit: optionalNumber('SECONDLOOP_BROWSER_PIDS_LIMIT', 256),
+      // Issue #57 switched the browser image to Chrome for Testing 159 in headful mode
+      // (Xvfb + crashpad + GPU/SwiftShader + network/storage/audio services). That baseline
+      // is ~185 tasks before any page loads and ~260-280 with a heavy page (douyin) plus a
+      // second tab/screenshot; 256 left no headroom, so renderer forks failed with EAGAIN
+      // (`Zygote could not fork`) and Playwright reported `Target crashed`. 1024 restores
+      // the headroom Chromium needs without changing any product capability.
+      pidsLimit: optionalNumber('SECONDLOOP_BROWSER_PIDS_LIMIT', 1024),
       shmSizeMb: optionalNumber('SECONDLOOP_BROWSER_SHM_SIZE_MB', 512),
     },
     // A dedicated network keeps the browser off the Skill sandbox's network. Empty falls back

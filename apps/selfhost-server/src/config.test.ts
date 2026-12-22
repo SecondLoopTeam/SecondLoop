@@ -118,7 +118,7 @@ describe('browser concurrency and container resource config (Issue #52 B-2)', ()
     expect(config.browserLimits).toEqual({
       memoryMb: 1024,
       cpus: 1,
-      pidsLimit: 256,
+      pidsLimit: 1024,
       shmSizeMb: 512,
     });
   });
