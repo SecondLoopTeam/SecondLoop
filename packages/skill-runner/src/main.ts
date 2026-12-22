@@ -93,11 +93,19 @@ export function buildOutputManifestRetryPrompt(rejection: string): string {
 /** A POSIX absolute path on the host, excluding the container's own `/workspace` tree. */
 const HOST_ABSOLUTE_PATH =
   /(?<![\w./:-])\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
+/**
+ * A `file:///` URL whose path is a host path (Node ESM stack traces use these), excluding
+ * the container's `/workspace` tree. Handled separately because the generic path regex
+ * deliberately ignores `/` after `:` or `/` (to leave `https://` URLs alone).
+ */
+const FILE_URL_HOST_PATH =
+  /file:\/\/\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
 export const HOST_PATH_PLACEHOLDER = '<本机路径>';
 
 /**
  * Map the real workspace directory to the container's `/workspace` and scrub any other
- * host absolute path (e.g. `/Volumes/...`, `/tmp/...`) to `<本机路径>`.
+ * host absolute path (e.g. `/Volumes/...`, `/tmp/...`, including `file:///…` URLs) to
+ * `<本机路径>`.
  */
 export function scrubHostPaths(text: string, workspaceDir?: string): string {
   if (text === '') return text;
@@ -108,6 +116,7 @@ export function scrubHostPaths(text: string, workspaceDir?: string): string {
       out = out.split(normalized).join('/workspace');
     }
   }
+  out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
   return out.replace(HOST_ABSOLUTE_PATH, HOST_PATH_PLACEHOLDER);
 }
 

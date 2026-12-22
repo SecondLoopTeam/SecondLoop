@@ -236,6 +236,37 @@ describe('failure payload path scrubbing', () => {
       ),
     ).toBe('left alone: /workspace/input/index.json, input/rel.txt, http://host:3000/api/x');
   });
+
+  it('scrubs file:/// host URLs without touching https:// or /workspace paths', () => {
+    const workspaceDir = '/tmp/host-workspace-123';
+    expect(scrubHostPaths('open file:///tmp/sl-probe/foo.json failed', workspaceDir)).toBe(
+      `open file:///${HOST_PATH_PLACEHOLDER} failed`,
+    );
+    expect(
+      scrubHostPaths(
+        'at file:///Volumes/LogicExt/Git/SecondLoop/.worktrees/x/workdirs/run-1/output/manifest.json',
+        workspaceDir,
+      ),
+    ).toBe(`at file:///${HOST_PATH_PLACEHOLDER}`);
+    expect(
+      scrubHostPaths(
+        "Error: ENOENT: no such file or directory, open 'file:///tmp/sl-probe/foo.json'",
+        workspaceDir,
+      ),
+    ).toBe(`Error: ENOENT: no such file or directory, open 'file:///${HOST_PATH_PLACEHOLDER}'`);
+    expect(scrubHostPaths('https://example.com/report.json', workspaceDir)).toBe(
+      'https://example.com/report.json',
+    );
+    expect(scrubHostPaths('file:///workspace/input/index.json', workspaceDir)).toBe(
+      'file:///workspace/input/index.json',
+    );
+    expect(scrubHostPaths('/workspace/output/manifest.json', workspaceDir)).toBe(
+      '/workspace/output/manifest.json',
+    );
+    expect(
+      scrubHostPaths('file:///tmp/host-workspace-123/output/manifest.json', workspaceDir),
+    ).toBe('file:///workspace/output/manifest.json');
+  });
 });
 
 describe('collectOutputWithManifestRetry — retry-round diagnosis', () => {
@@ -435,20 +466,24 @@ describe('collectOutputWithManifestRetry — retry-round diagnosis', () => {
         workspaceDir,
         skillDir,
         streamFn: scriptedStream([
-          { text: 'stopped after reading /Volumes/Secret/workdirs/foo and /tmp/other/x' },
+          {
+            text: 'stopped after reading /Volumes/Secret/workdirs/foo, /tmp/other/x and file:///tmp/other/bundle.js',
+          },
         ]),
       });
       await harness.run('do the work');
       const payload = buildFailurePayload(
         new Error(
-          `boom at /Volumes/Secret/workdirs/foo and /tmp/other/x (${workspaceDir}/output/manifest.json)`,
+          `boom at /Volumes/Secret/workdirs/foo and /tmp/other/x (file:///tmp/other/bundle.js) (${workspaceDir}/output/manifest.json)`,
         ),
         harness,
       );
       expect(payload.error).toContain(HOST_PATH_PLACEHOLDER);
+      expect(payload.error).toContain(`file:///${HOST_PATH_PLACEHOLDER}`);
       expect(payload.error).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
       expect(payload.details).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
       expect(payload.diagnosis?.assistantText).toContain(HOST_PATH_PLACEHOLDER);
+      expect(payload.diagnosis?.assistantText).toContain(`file:///${HOST_PATH_PLACEHOLDER}`);
       expect(JSON.stringify(payload)).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
     } finally {
       await rm(workspaceDir, { recursive: true, force: true });
