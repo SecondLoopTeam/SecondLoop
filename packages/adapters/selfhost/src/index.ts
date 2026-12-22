@@ -180,6 +180,10 @@ export {
 
 export {
   createBrowserMcpGateway,
+  DEFAULT_BROWSER_CRASH_FAIL_THRESHOLD,
+  DEFAULT_CAPTURE_STEP_SHOT_TIMEOUT_MS,
+  isBrowserCrashError,
+  resolveBrowserCrashFailThreshold,
   type BrowserMcpGateway,
   type BrowserMcpGatewayOptions,
   type BrowserMcpTokenClaims,

@@ -928,6 +928,13 @@ function replayAttemptKeys(graph: GraphIR, nodeId: string, itemKey?: string | nu
  * Only settled `run_items` rows contribute. A `running` row names the attempt a replay is
  * resuming; feeding it back would make the scheduler ask for attempt N+1 and dispatch a second
  * container for work already in flight.
+ *
+ * A `sandbox_results` row is a *result for attempt N*, not a rejection of it: on a durable
+ * replay the interpreter must re-enter the very same attempt N and walk its memoized steps to
+ * the result branch (collect/record on success, `node_failed` on failure). Seeding N here made
+ * the scheduler compute N+1 and dispatch a brand-new container for work that had already
+ * finished (the ba9abf0b replay regression). Publishing N-1 keeps the next computed attempt at
+ * N while still letting an explicit rejection (approval row at attempt N) advance to N+1.
  */
 export function replayAttemptState(params: {
   graph: GraphIR;
@@ -937,12 +944,21 @@ export function replayAttemptState(params: {
 }): ReplayAttemptState {
   const highest = new Map<string, number>();
   const bump = (nodeId: string, itemKey: string | null | undefined, attempt: number): void => {
+    if (attempt <= 0) return;
     for (const key of replayAttemptKeys(params.graph, nodeId, itemKey)) {
       highest.set(key, Math.max(highest.get(key) ?? 0, attempt));
     }
   };
-  for (const entry of params.approvalRows) bump(entry.nodeId, entry.itemKey, entry.attempt);
-  for (const entry of params.sandboxResultRows) bump(entry.nodeId, entry.itemKey, entry.attempt);
+  // Only an explicit rejection advances the attempt: it is the operator asking for a redo.
+  // Approve / branch_select / exclude are decisions about the existing attempt N and replay
+  // re-enters N to observe them, not N+1.
+  for (const entry of params.approvalRows) {
+    if (entry.decision !== 'reject') continue;
+    bump(entry.nodeId, entry.itemKey, entry.attempt);
+  }
+  for (const entry of params.sandboxResultRows) {
+    bump(entry.nodeId, entry.itemKey, entry.attempt - 1);
+  }
   const settled = new Set(['succeeded', 'approved', 'rejected', 'failed', 'aborted', 'excluded']);
   for (const entry of params.runItemRows) {
     if (entry.state !== undefined && !settled.has(entry.state)) continue;

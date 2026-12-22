@@ -336,6 +336,37 @@ export type BrowserInterruptionOutcome =
   /** Issue #57 M5: a challenge was solved in Live View and the operator chose this-run only. */
   | 'challenge_solved_once';
 
+/**
+ * Default number of consecutive crash-class tool failures before the gateway fails fast.
+ *
+ * A crashed renderer (OOM / `Target crashed` / `Page crashed`) cannot recover on its own:
+ * every subsequent call fails against the same dead page. This is a deterministic health
+ * check on an already-broken page, not a task budget — a single transient failure is still
+ * tolerated and a successful call resets the counter.
+ */
+export const DEFAULT_BROWSER_CRASH_FAIL_THRESHOLD = 3;
+
+/** Default timeout for one key-screenshot capture, so a hung page cannot block Stop. */
+export const DEFAULT_CAPTURE_STEP_SHOT_TIMEOUT_MS = 4_000;
+
+/** Whether a browser tool error describes a dead/crashed page or browser connection. */
+export function isBrowserCrashError(message: string): boolean {
+  return /Target crashed|Page crashed|browser has disconnected|Browser has been closed|Target page, context or browser has been closed|Target closed|Session closed/iu.test(
+    message,
+  );
+}
+
+/** Resolve the consecutive-crash threshold from an option/env value (default 3, min 1). */
+export function resolveBrowserCrashFailThreshold(raw: unknown): number {
+  const value =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : Number.NaN;
+  return Number.isInteger(value) && value >= 1 ? value : DEFAULT_BROWSER_CRASH_FAIL_THRESHOLD;
+}
+
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
@@ -465,6 +496,13 @@ export interface BrowserMcpGatewayOptions {
    * returns a clear "不支持" error and no host file is ever read.
    */
   resolveSharedAssetPaths?: ResolveSharedAssetPaths;
+  /**
+   * Consecutive crash-class tool failures before the gateway releases the dead session and
+   * fails fast. Defaults to {@link DEFAULT_BROWSER_CRASH_FAIL_THRESHOLD} (3).
+   */
+  crashFailThreshold?: number;
+  /** Timeout for one key-screenshot capture in ms (default 4000). */
+  captureStepShotTimeoutMs?: number;
 }
 
 export interface BrowserMcpGateway {
@@ -605,6 +643,10 @@ interface GatewaySession {
   deviceTrustPersisted?: boolean;
   /** R3 P0-4: URL for which a low-confidence challenge hint was already emitted (no park). */
   lowConfidenceChallengeNotified?: string;
+  /** Consecutive crash-class tool failures on this page; reset by any non-crash outcome. */
+  consecutiveCrashErrors: number;
+  /** Set once a crash-class failure proved the renderer/page is dead. */
+  pageCrashed?: boolean;
 }
 
 /** One key screenshot persisted for a browser step (Issue #52 A-3). */
@@ -1624,6 +1666,28 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   };
   const tokenKey = deriveSecret(options.signingSecret, TOKEN_PURPOSE);
   const tokenTtlSec = options.tokenTtlSec ?? 600;
+  const crashFailThreshold = resolveBrowserCrashFailThreshold(options.crashFailThreshold);
+  const captureStepShotTimeoutMs = Math.max(
+    1,
+    options.captureStepShotTimeoutMs ?? DEFAULT_CAPTURE_STEP_SHOT_TIMEOUT_MS,
+  );
+  /**
+   * Race a best-effort capture against a short timeout. A crashed/hung renderer can leave
+   * Playwright's screenshot promise pending forever; the capture must never block Stop.
+   */
+  async function withCaptureTimeout<T>(work: Promise<T>): Promise<T | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), captureStepShotTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
   // A dismissed SPA login modal often runs a 150–300ms exit animation; re-snapshot only after a
   // short settle so an in-flight unmount is not mistaken for a still-blocked page (Issue #25 P1 #3).
   const AUTH_WALL_DISMISS_SETTLE_MS = 280;
@@ -1903,6 +1967,47 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   const injectedDomains = new Map<string, Set<string>>();
 
   /**
+   * Track consecutive crash-class tool failures for the live session.
+   *
+   * A non-crash outcome (success or ordinary tool error) resets the streak. On the threshold
+   * the page is deterministically dead: release its session/container immediately so the next
+   * call rebuilds a fresh one instead of spinning on a crashed renderer. Returns the threshold
+   * when it tripped so the caller can fail this tool call fast.
+   */
+  async function noteCrashOutcome(
+    claims: BrowserMcpTokenClaims,
+    crashText: string | undefined,
+    toolSucceeded: boolean,
+  ): Promise<number | undefined> {
+    const identity = claimIdentity(claims);
+    const session = sessions.get(identity);
+    if (session === undefined) return undefined;
+    if (crashText === undefined) {
+      session.consecutiveCrashErrors = 0;
+      // A successful call proves the page is usable again; an ordinary tool error does not.
+      if (toolSucceeded) session.pageCrashed = false;
+      return undefined;
+    }
+    session.pageCrashed = true;
+    session.consecutiveCrashErrors += 1;
+    if (session.consecutiveCrashErrors < crashFailThreshold) return undefined;
+    sessions.delete(identity);
+    plainEnvByJob.delete(identity);
+    for (const [key, pending] of [...pendingInterruptions.entries()]) {
+      if (pending.sessionId !== session.sessionId) continue;
+      pendingInterruptions.delete(key);
+      pending.resolve({
+        outcome: 'suspended_for_later',
+        message: '浏览器页面已崩溃，会话已释放，可重新开始浏览器会话。',
+      });
+    }
+    sensitiveApprovals.delete(session.sessionId);
+    injectedDomains.delete(session.sessionId);
+    await provider.releaseSession(session.sessionId, 'browser_crashed_failed').catch(() => undefined);
+    return crashFailThreshold;
+  }
+
+  /**
    * The item identity a checkpoint belongs to (Issue #52 stage B review P0-4).
    *
    * Spread into every checkpoint's `runId`/`nodeId`/`attempt` block so a decision taken from the
@@ -2082,6 +2187,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           pageVersion: 0,
           lastCaptures: new Map(),
           keyShots: [],
+          consecutiveCrashErrors: 0,
           ...(initialTrustCookieDomains.length === 0
             ? {}
             : { trustCookieDomainsApplied: initialTrustCookieDomains }),
@@ -2890,6 +2996,16 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     let ok = true;
     let endDetail = actionDetail;
     let landedUrl: string | undefined;
+    const crashFastFail = (tripped: number): Record<string, unknown> =>
+      toolResult(
+        {
+          status: 'failed',
+          reason: 'page_crashed',
+          message: `浏览器页面已崩溃（连续 ${String(tripped)} 次崩溃类失败），已释放并重建浏览器会话；请重新调用 browser_snapshot 获取最新页面后再继续。`,
+          nextStep: '请重新调用 browser_snapshot 获取最新页面元素引用后再继续。',
+        },
+        true,
+      );
     try {
       // 双闸 (Issue #23 WP4): a pause requested while the step was idle parks here *before* the
       // tool runs. After an operator takeover the element refs the model held are stale, so the
@@ -2925,9 +3041,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       }
       // A tool can report failure without throwing (`isError` in the MCP result), e.g. a
       // rejected navigation or a missing required argument.
+      let crashText: string | undefined;
       if (tracked && result['isError'] === true) {
+        const text = resultText(result);
         ok = false;
-        endDetail = summariseToolError(resultText(result));
+        endDetail = summariseToolError(text);
+        if (isBrowserCrashError(text)) crashText = text;
+      }
+      if (tracked) {
+        const tripped = await noteCrashOutcome(claims, crashText, ok);
+        if (tripped !== undefined) {
+          ok = false;
+          endDetail = `浏览器页面已崩溃（连续 ${String(tripped)} 次崩溃类失败），已释放并重建浏览器会话`;
+          return crashFastFail(tripped);
+        }
       }
       if (postGate === 'resumed') {
         const gateSession = sessions.get(claimIdentity(claims));
@@ -2938,6 +3065,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     } catch (error) {
       ok = false;
       endDetail = summariseToolError(error);
+      if (tracked) {
+        const message = error instanceof Error ? error.message : String(error);
+        const tripped = await noteCrashOutcome(
+          claims,
+          isBrowserCrashError(message) ? message : undefined,
+          false,
+        );
+        if (tripped !== undefined) {
+          endDetail = `浏览器页面已崩溃（连续 ${String(tripped)} 次崩溃类失败），已释放并重建浏览器会话`;
+          return crashFastFail(tripped);
+        }
+      }
       throw error;
     } finally {
       if (tracked) {
@@ -2996,6 +3135,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   ): Promise<void> {
     if (options.storage === undefined) return;
     if (extras.screenshot === undefined) return;
+    // A crashed page cannot produce a screenshot; trying can hang for minutes on a dead
+    // renderer (the ba9abf0b Stop path blocked ~216s here).
+    if (session.pageCrashed === true) return;
     if (session.keyShots.length >= KEY_SHOT_MAX_PER_STEP) return;
     if (
       session.keyShots.some(
@@ -3004,15 +3146,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     ) {
       return;
     }
-    let shot: BrowserScreenshotResult;
+    let shot: BrowserScreenshotResult | undefined;
     try {
       // Mask sensitive inputs so a password/token/OTP value never reaches disk (Issue #52 P1-6b).
-      shot = await extras.screenshot.call(provider, session.sessionId, {
-        mask: SENSITIVE_SCREENSHOT_MASK_SELECTORS,
-      });
+      shot = await withCaptureTimeout(
+        extras.screenshot.call(provider, session.sessionId, {
+          mask: SENSITIVE_SCREENSHOT_MASK_SELECTORS,
+        }),
+      );
     } catch {
       return;
     }
+    if (shot === undefined) return;
     if (typeof shot.base64 !== 'string' || shot.base64 === '') return;
     const claims = session.claims;
     const seq = session.keyShots.filter((entry) => entry.kind === kind).length;
@@ -4159,6 +4304,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         params.itemKey,
       );
       if (session === undefined) return;
+      // Skip a dead page or an already closed/aborted session instead of waiting on a
+      // screenshot that cannot succeed.
+      if (session.pageCrashed === true) return;
+      const handle = await provider.getSession(session.sessionId).catch(() => null);
+      if (
+        handle === null ||
+        handle.status === 'closed' ||
+        handle.status === 'releasing' ||
+        handle.status === 'failed'
+      ) {
+        return;
+      }
       const kind: KeyScreenshotKind = params.status === 'succeeded' ? 'final' : 'failure';
       await captureKeyShot(session, kind);
     },

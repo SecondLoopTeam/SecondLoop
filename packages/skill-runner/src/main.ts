@@ -62,6 +62,22 @@ export const DEFAULT_BROWSER_MCP_TIMEOUT_MS = 2_400_000;
 const BROWSER_MCP_TIMEOUT_MS =
   Number(process.env.SECONDLOOP_BROWSER_MCP_TIMEOUT_MS ?? '') || DEFAULT_BROWSER_MCP_TIMEOUT_MS;
 
+/**
+ * The one correction turn after `/workspace/output/manifest.json` failed validation.
+ *
+ * The legal `type` enum is spelled out explicitly: a model that only saw the top-level key
+ * list guessed `data` / `report` and burned the whole run on a manifest naming error.
+ */
+export function buildOutputManifestRetryPrompt(rejection: string): string {
+  return (
+    `The output manifest was rejected: ${rejection}\n` +
+    'Rewrite /workspace/output/manifest.json so it matches the required shape exactly ' +
+    '(top-level keys: schemaVersion: 1, summary, artifacts[] with relativePath, type, ' +
+    'mimeType). `type` must be exactly one of: markdown, text, json, image, audio, ' +
+    'video, bundle. Do not invent other key names or type values.'
+  );
+}
+
 async function main(): Promise<void> {
   // The non-browser tool/phase reporter (Issue #23 WP5). Fire-and-forget; when there is no
   // endpoint it is absent and the harness reports nothing.
@@ -205,12 +221,7 @@ async function main(): Promise<void> {
       if (initialDiagnosis.toolError !== undefined && error.message.includes('cannot read output manifest')) {
         throw new Error(initialDiagnosis.toolError);
       }
-      const retryRun = await harness.run(
-        `The output manifest was rejected: ${error.message}\n` +
-          'Rewrite /workspace/output/manifest.json so it matches the required shape exactly ' +
-          '(top-level keys: schemaVersion: 1, summary, artifacts[] with relativePath, type, ' +
-          'mimeType). Do not invent other key names.',
-      );
+      const retryRun = await harness.run(buildOutputManifestRetryPrompt(error.message));
       const retryDiagnosis = diagnoseRunFailure(retryRun.messages);
       if (retryDiagnosis.streamError !== undefined) {
         throw new Error(`LLM stream failed: ${retryDiagnosis.streamError}`);

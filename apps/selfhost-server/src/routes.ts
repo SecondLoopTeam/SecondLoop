@@ -3871,6 +3871,86 @@ export interface FinalizeAbortParams {
  */
 const abortFinalizations = new WeakMap<Dependencies, Map<string, Promise<void>>>();
 
+/** Short bound for the abort-time key screenshot: Stop must never hang on a dead page. */
+export const ABORT_SCREENSHOT_TIMEOUT_MS = 4_000;
+
+/**
+ * Best-effort terminal screenshot for an aborted node.
+ *
+ * Skips entirely when the session is already gone/aborted or the attempt already has a
+ * terminal abort event, and always races a 4s timeout: a crashed renderer can leave
+ * Playwright's screenshot pending indefinitely (the ba9abf0b Stop path blocked ~216s here,
+ * keeping the browser container and the HTTP Stop request alive for 3.5 extra minutes).
+ */
+async function captureAbortedStepShot(
+  deps: Dependencies,
+  params: {
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    itemKey?: string;
+    priorEvents: readonly CanvasStreamEvent[];
+  },
+): Promise<void> {
+  const gateway = deps.browserGateway;
+  if (gateway === undefined) return;
+  const matchesItem = (event: CanvasStreamEvent): boolean =>
+    params.itemKey === undefined ||
+    event.itemKey === params.itemKey ||
+    event.payload?.['itemKey'] === params.itemKey;
+  const alreadyAborted = params.priorEvents.some(
+    (event) =>
+      event.nodeId === params.nodeId &&
+      event.attempt === params.attempt &&
+      event.kind === 'node_aborted' &&
+      matchesItem(event),
+  );
+  if (alreadyAborted) return;
+  const listSessions = (
+    gateway as {
+      listSessions?: () => Array<{
+        workspaceId: string;
+        runId: string;
+        nodeId: string;
+        attempt: number;
+        itemKey?: string;
+      }>;
+    }
+  ).listSessions;
+  if (typeof listSessions === 'function') {
+    const live = listSessions.call(gateway).some(
+      (session) =>
+        session.workspaceId === deps.config.workspaceId &&
+        session.runId === params.runId &&
+        session.nodeId === params.nodeId &&
+        session.attempt === params.attempt &&
+        (params.itemKey === undefined || (session.itemKey ?? '') === params.itemKey),
+    );
+    if (!live) return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      gateway
+        .captureStepShots({
+          workspaceId: deps.config.workspaceId,
+          runId: params.runId,
+          nodeId: params.nodeId,
+          attempt: params.attempt,
+          ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
+          status: 'aborted',
+        })
+        .catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ABORT_SCREENSHOT_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function finalizeAbortedNode(
   deps: Dependencies,
   params: FinalizeAbortParams,
@@ -3935,17 +4015,15 @@ async function finalizeAbortedNodeOnce(
   // Write the row after the container is gone: abort posts no callback, so without it an
   // aborted node would leave no result record at all. The unique (run,node,attempt) index
   // makes a repeated/racing abort idempotent.
-  // Issue #52 A-3: grab the page at abort while the browser session still lives; best-effort.
-  await deps.browserGateway
-    ?.captureStepShots({
-      workspaceId: deps.config.workspaceId,
-      runId,
-      nodeId,
-      attempt,
-      ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
-      status: 'aborted',
-    })
-    .catch(() => undefined);
+  // Issue #52 A-3: grab the page at abort while the browser session still lives; best-effort,
+  // skipped for a dead/aborted session and bounded by a short timeout so Stop cannot hang.
+  await captureAbortedStepShot(deps, {
+    runId,
+    nodeId,
+    attempt,
+    ...(params.itemKey === undefined ? {} : { itemKey: params.itemKey }),
+    priorEvents,
+  });
   try {
     await deps.durableRunner?.runner?.sendSandboxResult?.({
       runId,

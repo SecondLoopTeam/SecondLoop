@@ -20,6 +20,7 @@ import {
   createSelfhostBrowserProvider,
   createSelfhostSecretVault,
   createBrowserMcpGateway,
+  resolveBrowserCrashFailThreshold,
   storageUriFor,
   type BrowserMcpGateway,
   type BrowserMcpGatewayOptions,
@@ -1489,6 +1490,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       }
     },
   };
+  browserGatewayOptions.crashFailThreshold = resolveBrowserCrashFailThreshold(
+    process.env['SECONDLOOP_BROWSER_CRASH_FAIL_THRESHOLD'],
+  );
   const browserGateway = createBrowserMcpGateway(browserGatewayOptions);
   browserGatewayRef = browserGateway;
 

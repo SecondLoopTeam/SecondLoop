@@ -116,7 +116,7 @@ describe('browser concurrency and container resource config (Issue #52 B-2)', ()
     const config = loadConfig();
     expect(config.browserMaxConcurrency).toBe(2);
     expect(config.browserLimits).toEqual({
-      memoryMb: 1024,
+      memoryMb: 2048,
       cpus: 1,
       pidsLimit: 1024,
       shmSizeMb: 512,

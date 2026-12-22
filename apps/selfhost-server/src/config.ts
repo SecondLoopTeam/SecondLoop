@@ -298,7 +298,11 @@ export function loadConfig(): ServerConfig {
     browserImage: process.env.SECONDLOOP_BROWSER_IMAGE ?? 'secondloop-browser-image:dev',
     browserMaxConcurrency,
     browserLimits: {
-      memoryMb: optionalNumber('SECONDLOOP_BROWSER_MEMORY_MB', 1024),
+      // Headful Chrome 159 + Xvfb + SwiftShader on a heavy SPA (douyin home -> /jingxuan
+      // redirect, account profile, video detail, back) peaked at the old 1 GiB cap and the
+      // kernel OOM-killed the renderer (`container oom`, `memory.peak=1073741824`), which
+      // Playwright then reported as `Target crashed`. 2048 leaves headroom for that flow.
+      memoryMb: optionalNumber('SECONDLOOP_BROWSER_MEMORY_MB', 2048),
       cpus: optionalNumber('SECONDLOOP_BROWSER_CPUS', 1),
       // Issue #57 switched the browser image to Chrome for Testing 159 in headful mode
       // (Xvfb + crashpad + GPU/SwiftShader + network/storage/audio services). That baseline

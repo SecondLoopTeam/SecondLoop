@@ -393,6 +393,44 @@ export class GraphInterpreter {
 
     /** Steps already entered. A rebuild must never re-enter one. */
     const attempted = new Set<string>();
+    /**
+     * Steps whose outcome was failed/aborted, and steps blocked because an upstream one failed.
+     *
+     * The wave walk used to keep running later waves after a failure; a downstream step then
+     * ran against an empty input slot and produced a plausible-looking artifact built on
+     * nothing (the ba9abf0b `likes-table` garbage artifact). Blocking mirrors the item
+     * pipeline: the step is skipped with `upstream_failed` and never executed.
+     */
+    const failedSteps = new Set<string>();
+    const blockedSteps = new Set<string>();
+    const producerStepOfArtifact = (artifactId: string): string | undefined =>
+      graph.edges.find(
+        (edge) =>
+          edge.target === artifactId &&
+          edge.direction === 'step_to_artifact' &&
+          edge.kind === 'data',
+      )?.source;
+    const upstreamFailed = (stepId: string): boolean => {
+      const upstreamEdges = graph.edges.filter(
+        (edge) =>
+          edge.target === stepId &&
+          edge.direction === 'artifact_to_step' &&
+          (edge.kind === 'data' || edge.kind === 'branch'),
+      );
+      return upstreamEdges.some((edge) => {
+        const producer = producerStepOfArtifact(edge.source);
+        return (
+          producer !== undefined &&
+          (failedSteps.has(producer) || blockedSteps.has(producer))
+        );
+      });
+    };
+    const markBlocked = async (stepId: string): Promise<void> => {
+      attempted.add(stepId);
+      if (blockedSteps.has(stepId)) return;
+      blockedSteps.add(stepId);
+      await emit(stepId, 1, 'node_skipped', { reason: 'upstream_failed' });
+    };
 
     /** The artifact node a step writes. Every step has exactly one output port. */
     const outputArtifactOf = (step: StepNode): ArtifactNode | undefined => {
@@ -433,6 +471,7 @@ export class GraphInterpreter {
         // A step with no output cannot be planned into a run; `validateGraph` reports it as
         // an unknown slot, and reaching here means the graph changed mid-run.
         errors.push({ nodeId: step.id, error: 'step has no output artifact to fill' });
+        failedSteps.add(step.id);
         await emit(step.id, attempt, 'node_failed', { error: 'step has no output artifact' });
         return null;
       }
@@ -577,6 +616,7 @@ export class GraphInterpreter {
       // downstream step cannot consume the bytes of a run that was stopped (review 复审 #4).
       artifactsByNode.delete(outputArtifact.id);
       errors.push({ nodeId: step.id, error: outcome.error });
+      failedSteps.add(step.id);
       const kind: CanvasStreamEventKind =
         outcome.status === 'aborted' ? 'node_aborted' : 'node_failed';
       // A failed step still burned tokens and sandbox time; dropping its usage would make a
@@ -596,8 +636,16 @@ export class GraphInterpreter {
      * attempt already wrote.
      */
     const runWave = async (steps: readonly PlannedStep[]): Promise<void> => {
+      const runnable: PlannedStep[] = [];
+      for (const planned of steps) {
+        if (upstreamFailed(planned.node.id)) {
+          await markBlocked(planned.node.id);
+          continue;
+        }
+        runnable.push(planned);
+      }
       await Promise.all(
-        steps.map((planned) => {
+        runnable.map((planned) => {
           const artifactId = outputArtifactOf(planned.node)?.id ?? planned.node.id;
           const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
           return runOne(planned, attempt);
@@ -613,17 +661,29 @@ export class GraphInterpreter {
       const pending = wave.steps.filter((planned) => !attempted.has(planned.node.id));
       if (pending.length === 0) continue;
 
+      // Blocked downstream nodes are skipped before queuing, so the canvas never sees them
+      // "running" and no executor is asked to run them against a missing upstream.
+      const runnable: PlannedStep[] = [];
       for (const planned of pending) {
+        if (upstreamFailed(planned.node.id)) {
+          await markBlocked(planned.node.id);
+          continue;
+        }
+        runnable.push(planned);
+      }
+      if (runnable.length === 0) continue;
+
+      for (const planned of runnable) {
         await emit(planned.node.id, 1, 'node_queued', { wave: wave.index });
       }
 
       // A checkpoint gates the rest of its own wave. Running the whole wave in parallel
       // would start the siblings before the human answered, and a `branch_select` could
       // then no longer stop work it was supposed to prune.
-      const checkpoints = pending.filter(
+      const checkpoints = runnable.filter(
         (planned) => outputArtifactOf(planned.node)?.requiresApproval === true,
       );
-      const rest = pending.filter(
+      const rest = runnable.filter(
         (planned) => outputArtifactOf(planned.node)?.requiresApproval !== true,
       );
 

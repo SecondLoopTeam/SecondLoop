@@ -896,6 +896,49 @@ describe('replayAttemptState', () => {
     expect(attempts.get('s-draft#e1')).toBeUndefined();
     expect(attempts.get('a-draft#e2')).toBe(3);
   });
+
+  it('re-enters the same attempt when a sandbox result already exists', () => {
+    // ba9abf0b replay regression: a failed (or succeeded) sandbox_results row at attempt N
+    // must not push the next attempt to N+1, which dispatched a fresh container each replay.
+    for (const state of ['failed', 'succeeded', 'aborted'] as const) {
+      const replay = replayAttemptState({
+        graph: tinyGraph(),
+        approvalRows: [],
+        sandboxResultRows: [{ nodeId: 's-draft', attempt: 1, state }],
+        runItemRows: [],
+      });
+      const attempts = new Map(replay.nextAttemptByNode);
+      expect(attempts.get('a-draft') ?? 0).toBe(0);
+      expect((attempts.get('a-draft') ?? 0) + 1).toBe(1);
+      expect((attempts.get('s-draft') ?? 0) + 1).toBe(1);
+    }
+
+    // An attempt 2 result (after an attempt 1 rejection) still re-enters attempt 2.
+    const afterReject = replayAttemptState({
+      graph: tinyGraph(),
+      approvalRows: [
+        { nodeId: 'a-draft', attempt: 1, decision: 'reject', revisionInstruction: 'redo' },
+      ],
+      sandboxResultRows: [{ nodeId: 's-draft', attempt: 2, state: 'failed' }],
+      runItemRows: [],
+    });
+    const attempts = new Map(afterReject.nextAttemptByNode);
+    expect((attempts.get('a-draft') ?? 0) + 1).toBe(2);
+    expect((attempts.get('s-draft') ?? 0) + 1).toBe(2);
+
+    // An approval decision about attempt 1 (approve / branch_select / exclude) is not a retry.
+    for (const decision of ['approve', 'branch_select', 'exclude'] as const) {
+      const approved = replayAttemptState({
+        graph: tinyGraph(),
+        approvalRows: [{ nodeId: 'a-draft', attempt: 1, decision }],
+        sandboxResultRows: [{ nodeId: 's-draft', attempt: 1, state: 'succeeded' }],
+        runItemRows: [],
+      });
+      const approvedAttempts = new Map(approved.nextAttemptByNode);
+      expect((approvedAttempts.get('a-draft') ?? 0) + 1).toBe(1);
+      expect((approvedAttempts.get('s-draft') ?? 0) + 1).toBe(1);
+    }
+  });
 });
 
 /**

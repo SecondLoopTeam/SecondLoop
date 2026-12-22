@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_BROWSER_MCP_TIMEOUT_MS, deriveAgentEventUrl } from './main.js';
+import {
+  DEFAULT_BROWSER_MCP_TIMEOUT_MS,
+  buildOutputManifestRetryPrompt,
+  deriveAgentEventUrl,
+} from './main.js';
 
 /**
  * The event endpoint is derived from the control URL so a deployment that already wired
@@ -28,6 +32,15 @@ describe('deriveAgentEventUrl', () => {
     expect(deriveAgentEventUrl('http://control.test/api/internal/stall')).toBe(
       'http://control.test/api/internal/stall',
     );
+  });
+});
+
+describe('output manifest retry prompt', () => {
+  it('lists the complete legal type enum explicitly', () => {
+    const prompt = buildOutputManifestRetryPrompt('artifacts[0]: type must be one of ...');
+    expect(prompt).toContain('markdown, text, json, image, audio, video, bundle');
+    expect(prompt).toContain('schemaVersion: 1');
+    expect(prompt).toContain('relativePath, type, mimeType');
   });
 });
 

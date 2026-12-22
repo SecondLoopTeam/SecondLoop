@@ -194,6 +194,41 @@ function validateArtifactList(
   );
 }
 
+/**
+ * Deterministically map a common, security-neutral semantic alias onto a canonical media kind.
+ *
+ * Skills repeatedly wrote `data` for a JSON file and `report` for a Markdown report; those
+ * names carry no security meaning, so normalising them keeps the whole run from failing on
+ * naming alone. Path traversal, symlink containment, duplicate paths and size checks below are
+ * deliberately untouched.
+ */
+function normalizeArtifactType(
+  rawType: string,
+  mimeType: unknown,
+  relativePath: string,
+): string {
+  const normalized = rawType.trim().toLowerCase();
+  if (ARTIFACT_TYPES.includes(normalized as ArtifactType)) return normalized;
+  if (normalized === 'data') {
+    const dot = relativePath.lastIndexOf('.');
+    const extension = dot < 0 ? '' : relativePath.slice(dot).toLowerCase();
+    const mime = typeof mimeType === 'string' ? mimeType.toLowerCase() : '';
+    if (
+      extension === '.csv' ||
+      extension === '.tsv' ||
+      extension === '.txt' ||
+      mime === 'text/csv' ||
+      mime.startsWith('text/plain')
+    ) {
+      return 'text';
+    }
+    return 'json';
+  }
+  if (normalized === 'report' || normalized === 'md') return 'markdown';
+  if (normalized === 'txt') return 'text';
+  return rawType;
+}
+
 function validateDeclaredArtifact(value: unknown, where: string): DeclaredArtifact {
   if (!isRecord(value)) {
     throw new OutputManifestError(`${where}: artifact must be a JSON object`);
@@ -203,7 +238,9 @@ function validateDeclaredArtifact(value: unknown, where: string): DeclaredArtifa
   if (typeof relativePath !== 'string' || relativePath === '') {
     throw new OutputManifestError(`${where}: relativePath must be a non-empty string`);
   }
-  if (typeof type !== 'string' || !ARTIFACT_TYPES.includes(type as ArtifactType)) {
+  const normalizedType =
+    typeof type === 'string' ? normalizeArtifactType(type, mimeType, relativePath) : type;
+  if (typeof normalizedType !== 'string' || !ARTIFACT_TYPES.includes(normalizedType as ArtifactType)) {
     throw new OutputManifestError(
       `${where}: type must be one of ${ARTIFACT_TYPES.join(', ')}, got ${JSON.stringify(type)}`,
     );
@@ -223,7 +260,7 @@ function validateDeclaredArtifact(value: unknown, where: string): DeclaredArtifa
 
   const artifact: DeclaredArtifact = {
     relativePath,
-    type: type as ArtifactType,
+    type: normalizedType as ArtifactType,
     mimeType,
   };
   if (typeof sizeBytes === 'number') artifact.sizeBytes = sizeBytes;

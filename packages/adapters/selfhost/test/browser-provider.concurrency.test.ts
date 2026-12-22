@@ -282,7 +282,7 @@ describe('browser provider concurrency pool (Issue #52 B-2)', () => {
       cpus: spec?.cpus,
       pidsLimit: spec?.pidsLimit,
       shmSizeMb: spec?.shmSizeMb,
-    }).toEqual({ memoryMb: 1024, cpus: 1, pidsLimit: 1024, shmSizeMb: 512 });
+    }).toEqual({ memoryMb: 2048, cpus: 1, pidsLimit: 1024, shmSizeMb: 512 });
     await provider.releaseSession(handle.sessionId, 'test');
   });
 });

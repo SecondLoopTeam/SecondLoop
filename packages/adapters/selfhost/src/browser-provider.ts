@@ -3493,7 +3493,10 @@ export function createSelfhostBrowserProvider(
           : {}),
       },
       user: options.containerUser ?? '10001',
-      memoryMb: options.memoryMb ?? 1024,
+      // Matches the control-plane default (config.ts): 1 GiB OOM-killed the renderer on a
+      // heavy headful flow (douyin home -> profile -> video detail), surfacing as
+      // `Target crashed`. Keep this fallback in sync with the config default.
+      memoryMb: options.memoryMb ?? 2048,
       cpus: options.cpus ?? 1,
       // Matches the control-plane default (config.ts): headful Chrome 159 needs ~185 tasks
       // at idle and ~280 with loaded pages, so 256 starved renderer forks (Issue #57

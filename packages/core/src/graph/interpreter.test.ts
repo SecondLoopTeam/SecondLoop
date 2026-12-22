@@ -723,6 +723,40 @@ describe('GraphInterpreter checkpoints', () => {
     expect(result.artifactsByNode.has('a-draft')).toBe(false);
   });
 
+  it('blocks downstream steps after a failure and emits node_skipped(upstream_failed)', async () => {
+    const { interpreter, eventBus } = harness();
+    const ran: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-failure-blocks-downstream',
+      graph: linearGraph(false),
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        ran.push(id);
+        if (id === 's-draft') {
+          return { status: 'failed', error: 'manifest rejected' };
+        }
+        return {
+          status: 'succeeded',
+          artifact: envelope(id, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(ran).toEqual(['s-draft']);
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-draft')).toBe(false);
+    expect(result.artifactsByNode.has('a-final')).toBe(false);
+    expect(result.errors.map((entry) => entry.nodeId)).toEqual(['s-draft']);
+    const skipped = eventBus.events.filter((event) => event.kind === 'node_skipped');
+    expect(skipped.map((event) => ({ nodeId: event.nodeId, reason: event.payload['reason'] }))).toEqual([
+      { nodeId: 's-final', reason: 'upstream_failed' },
+    ]);
+    expect(eventBus.events.some((event) => event.nodeId === 's-final' && event.kind === 'node_started')).toBe(false);
+  });
+
   it('does not wait when the artifact does not require approval', async () => {
     const { interpreter, eventBus } = harness();
     let approvals = 0;

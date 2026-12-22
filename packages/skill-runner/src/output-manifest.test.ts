@@ -224,6 +224,49 @@ describe('collectOutput — structural validation', () => {
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/type must be one of/);
   });
 
+  it('normalises the safe semantic aliases data -> json and report -> markdown', async () => {
+    await writeFile(join(outputDir, 'likes.json'), '[]', 'utf8');
+    await writeFile(join(outputDir, 'report.md'), '# report', 'utf8');
+    await writeManifest(
+      manifestWith([
+        artifact('likes.json', { type: 'data', mimeType: 'application/json' }),
+        artifact('report.md', { type: 'report', mimeType: 'text/markdown' }),
+      ]),
+    );
+
+    const { manifest, artifacts } = await collectOutput({ outputDir });
+
+    expect(manifest.artifacts.map((entry) => entry.type)).toEqual(['json', 'markdown']);
+    expect(artifacts.map((entry) => entry.type)).toEqual(['json', 'markdown']);
+  });
+
+  it('uses mimeType/extension to pick text when a data alias is not JSON', async () => {
+    await writeFile(join(outputDir, 'likes.csv'), 'a,b', 'utf8');
+    await writeManifest(
+      manifestWith([artifact('likes.csv', { type: 'data', mimeType: 'text/csv' })]),
+    );
+
+    const { artifacts } = await collectOutput({ outputDir });
+
+    expect(artifacts[0]?.type).toBe('text');
+  });
+
+  it('still rejects path traversal and symlink escapes after alias normalisation', async () => {
+    await writeFile(join(outsideDir, 'secret.json'), '{}', 'utf8');
+    await writeManifest(
+      manifestWith([artifact('../outside/secret.json', { type: 'data', mimeType: 'application/json' })]),
+    );
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/must not contain "\.\."/);
+
+    await symlink(join(outsideDir, 'secret.json'), join(outputDir, 'leak.json'));
+    await writeManifest(
+      manifestWith([artifact('leak.json', { type: 'data', mimeType: 'application/json' })]),
+    );
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(
+      /resolves outside the output directory/,
+    );
+  });
+
   it('rejects a declared sizeBytes that disagrees with the disk', async () => {
     await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
     await writeManifest(manifestWith([artifact('story.md', { sizeBytes: 999 })]));
