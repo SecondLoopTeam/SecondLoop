@@ -273,8 +273,10 @@ function normalizeDynamicText(value: string): string {
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gu, '<timestamp>')
     .replace(/\b\d{1,2}:\d{2}:\d{2}\b/gu, '<clock>')
     .replace(/\b\d{1,2}:\d{2}\b/gu, '<clock>')
-    .replace(/\b\d+\s*(?:秒|s|secs?|seconds?|分钟|mins?|minutes?)\b/giu, '<duration>')
-    .replace(/\b\d+\s*(?:小时|hours?|hrs?|天|days?)\b/giu, '<duration>');
+    // Chinese units are \W, so a trailing \b after them never matches; keep the English
+    // unit branch boundary-delimited and the Chinese one unanchored on the right.
+    .replace(/\b\d+\s*(?:秒|分钟|小时|天)/gu, '<duration>')
+    .replace(/\b\d+\s*(?:s|secs?|seconds?|mins?|minutes?|hours?|hrs?|days?)\b/giu, '<duration>');
 }
 
 /**
@@ -310,7 +312,7 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
       const elementSig = elements
         .map((entry, index) => {
           const el = entry as Record<string, unknown>;
-          return `${String(index)}:${String(el.role ?? '')}:${String(el.name ?? '')}`;
+          return `${String(index)}:${normalizeDynamicText(String(el.role ?? ''))}:${normalizeDynamicText(String(el.name ?? ''))}`;
         })
         .join('|');
       const visible =
@@ -1111,6 +1113,11 @@ export class SkillHarness {
           outputDir: join(workspaceDir, OUTPUT_DIR_NAME),
           nowMs: Date.now(),
         });
+        // Re-check after the awaits: sibling calls in the same batch entered together, and one
+        // may have tripped/stopped while this call was awaiting disk/fingerprint work. From
+        // here to progress.record()/trippedBatches.add() there must be no await.
+        if (guard.stalled) return { terminate: true };
+        if (trippedBatches.has(stepKey)) return undefined;
         const outcome = self!.progress.record({
           toolName: name,
           isError: context.isError,

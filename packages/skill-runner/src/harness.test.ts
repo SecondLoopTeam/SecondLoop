@@ -1981,6 +1981,33 @@ describe('same-page sliding-window stall (harness side)', () => {
     };
   }
 
+  function mixedToolCallMessage(
+    calls: ReadonlyArray<{ name: string; id: string; args?: Record<string, unknown> }>,
+  ) {
+    return {
+      role: 'assistant' as const,
+      content: calls.map((call) => ({
+        type: 'toolCall' as const,
+        id: call.id,
+        name: call.name,
+        arguments: call.args ?? {},
+      })),
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
   const extractCard = (card: number) => ({
     content: [
       {
@@ -2248,6 +2275,163 @@ describe('same-page sliding-window stall (harness side)', () => {
     expect(result.outputText).toBe('done');
     expect(reports).toHaveLength(1);
     expect(reports[0]?.stallReason).toMatch(/没有变化/u);
+  });
+
+  it('normalizes Chinese countdown text in snapshot element names and axSummary', async () => {
+    const dir = await writeBrowserSkill('countdown-snapshot', ['browser_snapshot']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_snapshot', {}, `cd-snap-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let tick = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 6,
+        scrollNoProgress: 8,
+        stallWindowSteps: 4,
+        stallWindowMs: 45_000,
+      },
+      extraTools: [
+        {
+          name: 'browser_snapshot',
+          label: 'Snapshot',
+          description: 'snapshot',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            tick += 1;
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  // ref rotates every snapshot and both name/axSummary carry a Chinese countdown.
+                  text: JSON.stringify({
+                    url,
+                    title: 'blocked',
+                    elements: [
+                      {
+                        ref: `e${String(tick)}`,
+                        role: 'button',
+                        name: `剩余 ${String(60 - tick)}秒后重新获取`,
+                      },
+                    ],
+                    axSummary: `验证码倒计时：${String(60 - tick)} 秒`,
+                  }),
+                },
+              ],
+              details: undefined,
+            };
+          },
+        },
+      ] as never,
+    });
+    await expect(harness.run('wait on a countdown page')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('normalizes Chinese countdown text in extract content', async () => {
+    const dir = await writeBrowserSkill('countdown-extract', ['browser_extract']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_extract', {}, `cd-ext-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let tick = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 6,
+        scrollNoProgress: 8,
+        stallWindowSteps: 4,
+        stallWindowMs: 45_000,
+      },
+      extraTools: [
+        extractTool(async () => {
+          tick += 1;
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  url,
+                  title: 'blocked',
+                  content: `剩余 ${String(60 - tick)} 秒后可重新获取`,
+                }),
+              },
+            ],
+            details: undefined,
+          };
+        }),
+      ],
+    });
+    await expect(harness.run('wait on an extract countdown page')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('re-checks guard state after its awaits so late siblings cannot trip again after stop', async () => {
+    const dir = await writeBrowserSkill('toctou-stop', ['browser_extract', 'write_file']);
+    const bigPath = join(workspaceDir, 'toctou-big.bin');
+    // A large file makes the write_file fingerprint's readFile genuinely outlive the stop
+    // decision, so sibling hooks are still inside afterToolCall when guard.stalled flips.
+    await writeFile(bigPath, Buffer.alloc(32 * 1024 * 1024, 'x'));
+
+    const calls: Array<{ name: string; id: string }> = [];
+    for (let i = 0; i < 6; i += 1) calls.push({ name: 'browser_extract', id: `fast-${String(i)}` });
+    for (let i = 0; i < 7; i += 1) calls.push({ name: 'write_file', id: `slow-${String(i)}` });
+
+    let streamCalls = 0;
+    const streamFn = (() => {
+      streamCalls += 1;
+      if (streamCalls === 1) return fakeStream(mixedToolCallMessage(calls) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const reports: StallReport[] = [];
+    let reported = false;
+    const control: ControlPoller = {
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+      },
+      async pollCommands() {
+        if (!reported) return [];
+        return [{ id: 'stop-recheck', kind: 'stop', reason: '用户已停止' }];
+      },
+    };
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      control,
+      sleep: async () => new Promise((resolve) => setTimeout(resolve, 1)),
+      controlPollIntervalMs: 1,
+      extraTools: [
+        extractTool(async () => extractCard(1)),
+        {
+          name: 'write_file',
+          label: 'Write',
+          description: 'write',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => ({
+            content: [{ type: 'text' as const, text: 'Wrote output/x' }],
+            details: { path: bigPath },
+          }),
+        },
+      ] as never,
+    });
+
+    await expect(harness.run('stop while sibling IO is in flight')).rejects.toThrow(/用户已停止/u);
+    expect(reports).toHaveLength(1);
+    expect(streamCalls).toBe(1);
   });
 
   const tightWindow = {
