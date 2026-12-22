@@ -828,6 +828,8 @@ export class SkillHarness {
    * Single-flight so one operator decision releases the whole parallel batch.
    */
   private stallWait?: Promise<{ stop: boolean; reason?: string }>;
+  /** Index in `agent.state.messages` where the most recent `run()` turn started. */
+  private turnStartIndex = 0;
 
   private constructor(params: {
     workspaceDir: string;
@@ -1296,11 +1298,19 @@ export class SkillHarness {
     }
   }
 
+  /** Where the most recent turn started in the cumulative `agent.state.messages` array. */
+  get lastTurnStartIndex(): number {
+    return this.turnStartIndex;
+  }
+
   /** Run one prompt to completion and return the final assistant text. */
   async run(prompt: string): Promise<HarnessRunResult> {
     // Each `run` is a fresh turn (the initial run, or a manifest-correction retry). A
     // surviving streak from the previous turn would mis-count a repeat against this one.
     if (!this.guard.stalled) this.progress.reset();
+    // Record the turn boundary before prompting: every diagnosis for this turn (including a
+    // failure thrown mid-turn) must only read the messages this turn added.
+    this.turnStartIndex = this.agent.state.messages.length;
     await this.agent.prompt(prompt);
     // The guard tripped: an operator stop ended the run.
     if (this.guard.stalled) {
@@ -1540,7 +1550,10 @@ function lastAssistantText(messages: readonly AgentMessage[]): string {
  * image 554) often explains why it stopped instead of writing a manifest. Without inspecting
  * the transcript, `collectOutput()` hides both behind `ENOENT: output/manifest.json`.
  */
-export function diagnoseRunFailure(messages: readonly AgentMessage[]): {
+export function diagnoseRunFailure(
+  messages: readonly AgentMessage[],
+  sinceIndex = 0,
+): {
   streamError?: string;
   toolError?: string;
   assistantText?: string;
@@ -1548,8 +1561,9 @@ export function diagnoseRunFailure(messages: readonly AgentMessage[]): {
   let streamError: string | undefined;
   let toolError: string | undefined;
   let assistantText: string | undefined;
+  const start = Math.max(0, Math.floor(sinceIndex));
 
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
+  for (let index = messages.length - 1; index >= start; index -= 1) {
     const message = messages[index];
     if (message === undefined) continue;
     if (message.role === 'assistant') {

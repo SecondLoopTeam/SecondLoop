@@ -14,6 +14,173 @@ import { ARTIFACT_TYPES } from './artifact-types.js';
 
 export const OUTPUT_MANIFEST_FILE_NAME = 'manifest.json';
 
+/** One field in the output-manifest contract (key, type, enum, required flag). */
+export interface ManifestFieldContract {
+  readonly key: string;
+  readonly type: 'number' | 'string' | 'array';
+  readonly required: boolean;
+  readonly description: string;
+  readonly const?: unknown;
+  readonly enum?: readonly string[];
+  readonly items?: Readonly<Record<string, ManifestFieldContract>>;
+}
+
+interface ManifestArrayFieldContract extends ManifestFieldContract {
+  readonly type: 'array';
+  readonly items: Readonly<Record<string, ManifestFieldContract>>;
+}
+
+export interface OutputManifestContract {
+  readonly schemaVersion: ManifestFieldContract;
+  readonly summary: ManifestFieldContract;
+  readonly artifacts: ManifestArrayFieldContract;
+}
+
+/**
+ * The single source of truth for `/workspace/output/manifest.json`'s shape.
+ *
+ * Key names, types, the artifact type enum and required flags live here once: the validator
+ * rejects against it, and the retry prompt is generated from it, so a field the validator
+ * rejects is always named in the correction turn the model sees.
+ */
+export const OUTPUT_MANIFEST_CONTRACT: OutputManifestContract = {
+  schemaVersion: {
+    key: 'schemaVersion',
+    type: 'number',
+    required: true,
+    const: 1,
+    description: '固定为数字 1',
+  },
+  summary: {
+    key: 'summary',
+    type: 'string',
+    required: true,
+    description: '纯文本，不要写对象',
+  },
+  artifacts: {
+    key: 'artifacts',
+    type: 'array',
+    required: true,
+    description: '产出文件列表',
+    items: {
+      relativePath: {
+        key: 'relativePath',
+        type: 'string',
+        required: true,
+        description: '相对 output/ 的文件路径',
+      },
+      type: {
+        key: 'type',
+        type: 'string',
+        required: true,
+        enum: ARTIFACT_TYPES,
+        description: '产物类型',
+      },
+      mimeType: {
+        key: 'mimeType',
+        type: 'string',
+        required: true,
+        description: 'MIME 类型',
+      },
+    },
+  },
+};
+
+/** Human-readable required shape generated from {@link OUTPUT_MANIFEST_CONTRACT}. */
+export function describeManifestContract(): string {
+  const lines: string[] = [];
+  const contractFields = Object.values(OUTPUT_MANIFEST_CONTRACT) as ManifestFieldContract[];
+  for (const field of contractFields) {
+    if (field.type === 'array' && field.items !== undefined) {
+      const itemFields = Object.values(field.items) as ManifestFieldContract[];
+      const itemKeys = itemFields.map((item) => item.key).join(', ');
+      const itemDetails = itemFields
+        .map((item) => `${item.key}: ${item.type}${item.required ? ' required' : ''}`)
+        .join('; ');
+      lines.push(
+        `- ${field.key}: ${field.type}${field.required ? ' (required)' : ''} of objects, each with keys ${itemKeys} (${itemDetails}) — ${field.description}`,
+      );
+      for (const item of itemFields) {
+        if (item.enum !== undefined) {
+          lines.push(`  - ${item.key} must be one of: ${item.enum.join(', ')}`);
+        }
+      }
+      continue;
+    }
+    const value =
+      field.const !== undefined
+        ? `${field.key}: ${String(field.const)}`
+        : `${field.key}: ${field.type}`;
+    lines.push(
+      `- ${value}${field.required ? ' (required)' : ''} — ${field.description}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A complete, valid manifest example generated from {@link OUTPUT_MANIFEST_CONTRACT}. */
+export function manifestExample(): string {
+  const example: Record<string, unknown> = {};
+  const contractFields = Object.values(OUTPUT_MANIFEST_CONTRACT) as ManifestFieldContract[];
+  for (const field of contractFields) {
+    example[field.key] = exampleValueFor(field);
+  }
+  return JSON.stringify(example, null, 2);
+}
+
+function exampleValueFor(field: ManifestFieldContract): unknown {
+  if (field.const !== undefined) return field.const;
+  if (field.type === 'array' && field.items !== undefined) {
+    const item: Record<string, unknown> = {};
+    const itemFields = Object.values(field.items) as ManifestFieldContract[];
+    for (const itemField of itemFields) {
+      item[itemField.key] = exampleValueFor(itemField);
+    }
+    return [item];
+  }
+  if (field.enum !== undefined && field.enum.length > 0) return field.enum[0];
+  if (field.key === 'summary') return '一句话说明本次产出';
+  if (field.key === 'relativePath') return 'report.md';
+  if (field.key === 'mimeType') return 'text/markdown';
+  if (field.type === 'number') return 0;
+  if (field.type === 'array') return [];
+  return '';
+}
+
+const MANIFEST_ERROR_MESSAGES: ReadonlyArray<{
+  readonly match: string;
+  readonly message: string;
+}> = [
+  {
+    match: `${OUTPUT_MANIFEST_CONTRACT.summary.key} must be a ${OUTPUT_MANIFEST_CONTRACT.summary.type}`,
+    message: '结果清单的 summary 必须是纯文本字符串，当前写成了对象',
+  },
+  {
+    match: `${OUTPUT_MANIFEST_CONTRACT.schemaVersion.key} must be ${String(OUTPUT_MANIFEST_CONTRACT.schemaVersion.const)}`,
+    message: '结果清单的 schemaVersion 必须是 1',
+  },
+  {
+    match: `${OUTPUT_MANIFEST_CONTRACT.artifacts.key} must be an ${OUTPUT_MANIFEST_CONTRACT.artifacts.type}`,
+    message: '结果清单的 artifacts 必须是数组',
+  },
+  {
+    match: 'cannot read output manifest',
+    message: '没有找到 /workspace/output/manifest.json，本次步骤没有产出结果清单',
+  },
+];
+
+/**
+ * Translate a manifest validation/read failure into the Chinese operator-facing main
+ * sentence. Unknown messages fall through unchanged; the raw English text is kept in the
+ * failure payload's `details` for diagnosis.
+ */
+export function humanizeManifestError(message: string): string {
+  for (const entry of MANIFEST_ERROR_MESSAGES) {
+    if (message.includes(entry.match)) return entry.message;
+  }
+  return message;
+}
+
 /**
  * A manifest artifact as written by the Skill. `sizeBytes` is not part of
  * `OutputManifestArtifact`, but a Skill may declare it; when it does it must match the disk.
@@ -169,13 +336,24 @@ function validateManifestEnvelope(
   if (!isRecord(parsed)) {
     throw new OutputManifestError(`${manifestPath}: manifest must be a JSON object`);
   }
-  if (parsed.schemaVersion !== 1) {
-    throw new OutputManifestError(
-      `${manifestPath}: schemaVersion must be 1, got ${JSON.stringify(parsed.schemaVersion)}`,
-    );
-  }
-  if (typeof parsed.summary !== 'string') {
-    throw new OutputManifestError(`${manifestPath}: summary must be a string`);
+  for (const field of Object.values(OUTPUT_MANIFEST_CONTRACT)) {
+    const value = parsed[field.key];
+    if (value === undefined && !field.required) continue;
+    if (field.type === 'number') {
+      if (typeof value !== 'number' || (field.const !== undefined && value !== field.const)) {
+        throw new OutputManifestError(
+          `${manifestPath}: ${field.key} must be ${String(field.const ?? field.type)}, got ${JSON.stringify(value)}`,
+        );
+      }
+    } else if (field.type === 'string') {
+      if (typeof value !== 'string') {
+        throw new OutputManifestError(`${manifestPath}: ${field.key} must be a string`);
+      }
+    } else if (field.type === 'array') {
+      if (!Array.isArray(value)) {
+        throw new OutputManifestError(`${manifestPath}: ${field.key} must be an array`);
+      }
+    }
   }
   return parsed;
 }
@@ -185,12 +363,13 @@ function validateArtifactList(
   parsed: Record<string, unknown>,
   manifestPath: string,
 ): DeclaredArtifact[] {
-  const raw = parsed.artifacts;
+  const artifactsField = OUTPUT_MANIFEST_CONTRACT.artifacts;
+  const raw = parsed[artifactsField.key];
   if (!Array.isArray(raw)) {
-    throw new OutputManifestError(`${manifestPath}: artifacts must be an array`);
+    throw new OutputManifestError(`${manifestPath}: ${artifactsField.key} must be an array`);
   }
   return raw.map((value, index) =>
-    validateDeclaredArtifact(value, `${manifestPath}: artifacts[${index}]`),
+    validateDeclaredArtifact(value, `${manifestPath}: ${artifactsField.key}[${index}]`),
   );
 }
 
@@ -233,20 +412,48 @@ function validateDeclaredArtifact(value: unknown, where: string): DeclaredArtifa
   if (!isRecord(value)) {
     throw new OutputManifestError(`${where}: artifact must be a JSON object`);
   }
-  const { relativePath, type, mimeType, sizeBytes, previewMeta } = value;
-
-  if (typeof relativePath !== 'string' || relativePath === '') {
-    throw new OutputManifestError(`${where}: relativePath must be a non-empty string`);
+  const itemFields = OUTPUT_MANIFEST_CONTRACT.artifacts.items;
+  const relativePathField = itemFields['relativePath'];
+  const typeField = itemFields['type'];
+  const mimeTypeField = itemFields['mimeType'];
+  if (relativePathField === undefined || typeField === undefined || mimeTypeField === undefined) {
+    throw new OutputManifestError(`${where}: manifest contract is missing artifact fields`);
   }
-  const normalizedType =
-    typeof type === 'string' ? normalizeArtifactType(type, mimeType, relativePath) : type;
-  if (typeof normalizedType !== 'string' || !ARTIFACT_TYPES.includes(normalizedType as ArtifactType)) {
+  const relativePath = value[relativePathField.key];
+  const type = value[typeField.key];
+  const mimeType = value[mimeTypeField.key];
+  const sizeBytes = value['sizeBytes'];
+  const previewMeta = value['previewMeta'];
+
+  if (
+    relativePathField.type !== 'string' ||
+    typeof relativePath !== 'string' ||
+    relativePath === ''
+  ) {
     throw new OutputManifestError(
-      `${where}: type must be one of ${ARTIFACT_TYPES.join(', ')}, got ${JSON.stringify(type)}`,
+      `${where}: ${relativePathField.key} must be a non-empty ${relativePathField.type}`,
     );
   }
-  if (typeof mimeType !== 'string' || mimeType.trim() === '') {
-    throw new OutputManifestError(`${where}: mimeType must be a non-empty string`);
+  const allowedTypes = typeField.enum ?? [];
+  if (typeField.type !== 'string' || typeof type !== 'string') {
+    throw new OutputManifestError(
+      `${where}: ${typeField.key} must be one of ${allowedTypes.join(', ')}, got ${JSON.stringify(type)}`,
+    );
+  }
+  const normalizedType = normalizeArtifactType(type, value['mimeType'], relativePath);
+  if (!allowedTypes.includes(normalizedType as ArtifactType)) {
+    throw new OutputManifestError(
+      `${where}: ${typeField.key} must be one of ${allowedTypes.join(', ')}, got ${JSON.stringify(type)}`,
+    );
+  }
+  if (
+    mimeTypeField.type !== 'string' ||
+    typeof mimeType !== 'string' ||
+    mimeType.trim() === ''
+  ) {
+    throw new OutputManifestError(
+      `${where}: ${mimeTypeField.key} must be a non-empty ${mimeTypeField.type}`,
+    );
   }
   if (
     sizeBytes !== undefined &&

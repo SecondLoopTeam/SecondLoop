@@ -1,9 +1,96 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import type { StreamFn } from '@earendil-works/pi-agent-core';
 import {
   DEFAULT_BROWSER_MCP_TIMEOUT_MS,
+  HOST_PATH_PLACEHOLDER,
+  RunFailureError,
+  buildFailurePayload,
   buildOutputManifestRetryPrompt,
+  collectOutputWithManifestRetry,
   deriveAgentEventUrl,
+  scrubHostPaths,
 } from './main.js';
+import { SkillHarness, diagnoseRunFailure } from './harness.js';
+import { createFileTools } from './file-tools.js';
+import {
+  OUTPUT_MANIFEST_CONTRACT,
+  validateOutputManifest,
+} from './output-manifest.js';
+
+function assistantTextMessage(text: string) {
+  return {
+    role: 'assistant' as const,
+    content: [{ type: 'text' as const, text }],
+    api: 'faux',
+    provider: 'faux',
+    model: 'faux-1',
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'stop' as const,
+    timestamp: Date.now(),
+  };
+}
+
+function assistantToolCallMessage(name: string, args: Record<string, unknown>, index: number) {
+  return {
+    role: 'assistant' as const,
+    content: [{ type: 'toolCall' as const, id: `call-${String(index)}`, name, arguments: args }],
+    api: 'faux',
+    provider: 'faux',
+    model: 'faux-1',
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'toolUse' as const,
+    timestamp: Date.now(),
+  };
+}
+
+function fakeStream(message: unknown) {
+  const events = [
+    { type: 'start' as const, partial: message },
+    { type: 'done' as const, reason: 'stop' as const, message },
+  ];
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const event of events) yield event;
+    },
+    async result() {
+      return message;
+    },
+  };
+}
+
+type ScriptStep =
+  | { toolCall: { name: string; args: Record<string, unknown> } }
+  | { text: string };
+
+function scriptedStream(steps: ScriptStep[]): StreamFn {
+  let turn = 0;
+  return (() => {
+    const index = turn;
+    turn += 1;
+    const step = steps[index] ?? { text: 'done' };
+    if ('toolCall' in step) {
+      return fakeStream(assistantToolCallMessage(step.toolCall.name, step.toolCall.args, index));
+    }
+    return fakeStream(assistantTextMessage(step.text));
+  }) as unknown as StreamFn;
+}
 
 /**
  * The event endpoint is derived from the control URL so a deployment that already wired
@@ -41,6 +128,331 @@ describe('output manifest retry prompt', () => {
     expect(prompt).toContain('markdown, text, json, image, audio, video, bundle');
     expect(prompt).toContain('schemaVersion: 1');
     expect(prompt).toContain('relativePath, type, mimeType');
+  });
+
+  it('spells out summary: string and includes a complete valid JSON example', () => {
+    const prompt = buildOutputManifestRetryPrompt('summary must be a string');
+    expect(prompt).toContain('summary: string');
+    expect(prompt).toContain('纯文本，不要写对象');
+    const exampleStart = prompt.indexOf('{');
+    const exampleEnd = prompt.lastIndexOf('}');
+    expect(exampleStart).toBeGreaterThanOrEqual(0);
+    const example = JSON.parse(prompt.slice(exampleStart, exampleEnd + 1)) as Record<
+      string,
+      unknown
+    >;
+    expect(example).toMatchObject({
+      schemaVersion: 1,
+      summary: expect.any(String),
+      artifacts: [
+        {
+          relativePath: expect.any(String),
+          type: expect.any(String),
+          mimeType: expect.any(String),
+        },
+      ],
+    });
+  });
+});
+
+describe('output manifest contract drift guard', () => {
+  it('names every key/type/enum the validator rejects in the retry prompt', async () => {
+    const prompt = buildOutputManifestRetryPrompt('schemaVersion must be 1');
+    const manifestPath = '/workspace/output/manifest.json';
+    const outputDir = '/tmp/unused-contract-output';
+    const invalidEnvelopes: Array<{ raw: string; key: string; promptText: string }> = [
+      {
+        raw: JSON.stringify({ schemaVersion: 2, summary: 'ok', artifacts: [] }),
+        key: 'schemaVersion',
+        promptText: 'schemaVersion: 1',
+      },
+      {
+        raw: JSON.stringify({ schemaVersion: 1, summary: { bad: true }, artifacts: [] }),
+        key: 'summary',
+        promptText: 'summary: string',
+      },
+      {
+        raw: JSON.stringify({ schemaVersion: 1, summary: 'ok', artifacts: {} }),
+        key: 'artifacts',
+        promptText: 'artifacts: array',
+      },
+      {
+        raw: JSON.stringify({
+          schemaVersion: 1,
+          summary: 'ok',
+          artifacts: [{ relativePath: '', type: 'markdown', mimeType: 'text/markdown' }],
+        }),
+        key: 'relativePath',
+        promptText: 'relativePath: string',
+      },
+      {
+        raw: JSON.stringify({
+          schemaVersion: 1,
+          summary: 'ok',
+          artifacts: [{ relativePath: 'a.md', type: 'executable', mimeType: 'text/markdown' }],
+        }),
+        key: 'type',
+        promptText: 'type must be one of',
+      },
+      {
+        raw: JSON.stringify({
+          schemaVersion: 1,
+          summary: 'ok',
+          artifacts: [{ relativePath: 'a.md', type: 'markdown', mimeType: '' }],
+        }),
+        key: 'mimeType',
+        promptText: 'mimeType: string',
+      },
+    ];
+
+    for (const item of invalidEnvelopes) {
+      await expect(
+        validateOutputManifest(item.raw, outputDir, manifestPath),
+      ).rejects.toThrowError(new RegExp(item.key));
+      expect(prompt).toContain(item.promptText);
+    }
+    for (const value of OUTPUT_MANIFEST_CONTRACT.artifacts.items['type']?.enum ?? []) {
+      expect(prompt).toContain(value);
+    }
+  });
+});
+
+describe('failure payload path scrubbing', () => {
+  it('maps the workspace to /workspace and other host paths to <本机路径>', () => {
+    const workspaceDir = '/tmp/host-workspace-123';
+    expect(
+      scrubHostPaths(`${workspaceDir}/output/manifest.json: summary must be a string`, workspaceDir),
+    ).toBe('/workspace/output/manifest.json: summary must be a string');
+    expect(
+      scrubHostPaths(
+        'failed at /Volumes/LogicExt/Git/SecondLoop/.worktrees/x/workdirs/run-1/output/manifest.json',
+        workspaceDir,
+      ),
+    ).toBe(`failed at ${HOST_PATH_PLACEHOLDER}`);
+    expect(
+      scrubHostPaths(
+        'left alone: /workspace/input/index.json, input/rel.txt, http://host:3000/api/x',
+        workspaceDir,
+      ),
+    ).toBe('left alone: /workspace/input/index.json, input/rel.txt, http://host:3000/api/x');
+  });
+});
+
+describe('collectOutputWithManifestRetry — retry-round diagnosis', () => {
+  let workspaceDir: string;
+  let skillDir: string;
+
+  async function prepareWorkspace(prefix: string): Promise<void> {
+    workspaceDir = await mkdtemp(join(tmpdir(), prefix));
+    skillDir = join(workspaceDir, 'skill');
+    await mkdir(skillDir, { recursive: true });
+    await mkdir(join(workspaceDir, 'input'), { recursive: true });
+    await mkdir(join(workspaceDir, 'output'), { recursive: true });
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: manifest-retry',
+        'description: exercises retry diagnosis',
+        'prefetchInputs: false',
+        'allowedTools:',
+        '  - read_file',
+        '  - write_file',
+        '---',
+        '',
+        '# Role',
+        'Write the manifest.',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(workspaceDir, 'input', 'blackboard.json'),
+      JSON.stringify({ version: 1, contentHash: 'sha256:abc', entries: {}, assetUris: {} }),
+      'utf8',
+    );
+    await writeFile(join(workspaceDir, 'input', 'index.json'), '{}', 'utf8');
+  }
+
+  async function createHarness(steps: ScriptStep[]): Promise<SkillHarness> {
+    const tools = createFileTools({
+      workspaceDir,
+      outputDir: join(workspaceDir, 'output'),
+    });
+    const writeTool = tools.find((tool) => tool.name === 'write_file');
+    const readTool = {
+      name: 'read_file',
+      label: 'Read file',
+      description: 'fake read_file that reports ENOENT',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({
+        content: [
+          {
+            type: 'text',
+            text: `ENOENT: no such file or directory, open '${workspaceDir}/input/upstream/account/account.txt'`,
+          },
+        ],
+        details: undefined,
+        isError: true,
+      }),
+    } as never;
+    return SkillHarness.create({
+      workspaceDir,
+      skillDir,
+      streamFn: scriptedStream(steps),
+      extraTools: [readTool, ...(writeTool === undefined ? [] : [writeTool])],
+    });
+  }
+
+  it('keeps the round-1 ENOENT out of the main sentence and only in details', async () => {
+    await prepareWorkspace('skill-runner-main-');
+    try {
+      const harness = await createHarness([
+        {
+          toolCall: {
+            name: 'read_file',
+            args: { path: '/workspace/input/upstream/account/account.txt' },
+          },
+        },
+        {
+          toolCall: {
+            name: 'write_file',
+            args: {
+              path: 'manifest.json',
+              content: JSON.stringify({ schemaVersion: 2, summary: 'ok', artifacts: [] }),
+            },
+          },
+        },
+        { text: 'done round 1' },
+        {
+          toolCall: {
+            name: 'write_file',
+            args: {
+              path: 'manifest.json',
+              content: JSON.stringify({ schemaVersion: 1, summary: { run: 1 }, artifacts: [] }),
+            },
+          },
+        },
+        { text: 'done retry' },
+      ]);
+
+      const run = await harness.run('do the work');
+      const initialDiagnosis = diagnoseRunFailure(run.messages);
+      expect(initialDiagnosis.toolError).toContain('ENOENT');
+
+      let failure: unknown;
+      try {
+        await collectOutputWithManifestRetry(harness, run, initialDiagnosis);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toBeInstanceOf(RunFailureError);
+
+      const payload = buildFailurePayload(failure, harness, harness.processSummarySnapshot());
+      expect(payload.error).toBe('结果清单的 summary 必须是纯文本字符串，当前写成了对象');
+      expect(payload.error).not.toContain('ENOENT');
+      expect(payload.error).not.toContain('summary must be a string');
+      expect(payload.error).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+
+      expect(payload.details).toContain('ENOENT');
+      expect(payload.details).toContain('summary must be a string');
+      expect(payload.details).toContain('/workspace/output/manifest.json');
+      expect(payload.cause).toContain('ENOENT');
+      expect(payload.diagnosis?.toolError).toBeUndefined();
+
+      expect(payload.details).not.toContain(workspaceDir);
+      expect(JSON.stringify(payload)).not.toContain(workspaceDir);
+      expect(JSON.stringify(payload)).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a missing manifest as the Chinese main sentence and keeps the tool error as cause', async () => {
+    await prepareWorkspace('skill-runner-main-missing-');
+    try {
+      const harness = await createHarness([
+        {
+          toolCall: {
+            name: 'read_file',
+            args: { path: '/workspace/input/upstream/account/account.txt' },
+          },
+        },
+        { text: 'could not write the manifest' },
+      ]);
+      const run = await harness.run('do the work');
+      const initialDiagnosis = diagnoseRunFailure(run.messages);
+      expect(initialDiagnosis.toolError).toContain('ENOENT');
+
+      let failure: unknown;
+      try {
+        await collectOutputWithManifestRetry(harness, run, initialDiagnosis);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toBeInstanceOf(RunFailureError);
+      const payload = buildFailurePayload(failure, harness);
+      expect(payload.error).toBe('没有找到 /workspace/output/manifest.json，本次步骤没有产出结果清单');
+      expect(payload.error).not.toContain('ENOENT');
+      expect(payload.error).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+      expect(payload.cause).toContain('ENOENT');
+      expect(payload.details).toContain('cannot read output manifest');
+      expect(payload.details).toContain('ENOENT');
+      expect(payload.details).toContain('/workspace/output/manifest.json');
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('scrubs host paths from a plain failure payload and its diagnosis', async () => {
+    workspaceDir = await mkdtemp(join(tmpdir(), 'skill-runner-main-path-'));
+    skillDir = join(workspaceDir, 'skill');
+    try {
+      await mkdir(skillDir, { recursive: true });
+      await mkdir(join(workspaceDir, 'input'), { recursive: true });
+      await mkdir(join(workspaceDir, 'output'), { recursive: true });
+      await writeFile(
+        join(skillDir, 'SKILL.md'),
+        [
+          '---',
+          'name: path-scrub',
+          'description: exercises host path scrubbing',
+          'prefetchInputs: false',
+          '---',
+          '',
+          '# Role',
+          'Report.',
+        ].join('\n'),
+        'utf8',
+      );
+      await writeFile(
+        join(workspaceDir, 'input', 'blackboard.json'),
+        JSON.stringify({ version: 1, contentHash: 'sha256:abc', entries: {}, assetUris: {} }),
+        'utf8',
+      );
+      await writeFile(join(workspaceDir, 'input', 'index.json'), '{}', 'utf8');
+
+      const harness = await SkillHarness.create({
+        workspaceDir,
+        skillDir,
+        streamFn: scriptedStream([
+          { text: 'stopped after reading /Volumes/Secret/workdirs/foo and /tmp/other/x' },
+        ]),
+      });
+      await harness.run('do the work');
+      const payload = buildFailurePayload(
+        new Error(
+          `boom at /Volumes/Secret/workdirs/foo and /tmp/other/x (${workspaceDir}/output/manifest.json)`,
+        ),
+        harness,
+      );
+      expect(payload.error).toContain(HOST_PATH_PLACEHOLDER);
+      expect(payload.error).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+      expect(payload.details).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+      expect(payload.diagnosis?.assistantText).toContain(HOST_PATH_PLACEHOLDER);
+      expect(JSON.stringify(payload)).not.toMatch(/\/Volumes|\/tmp\/|workdirs\//);
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
   });
 });
 
