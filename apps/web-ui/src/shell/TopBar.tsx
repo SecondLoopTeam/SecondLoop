@@ -33,6 +33,8 @@ export interface TopBarProps {
   pendingSensitiveActions?: number;
   deliverableCount: number;
   canRun: boolean;
+  /** Neutral reason shown on the disabled Run button when the shell (not graph errors) blocks it. */
+  runDisabledTitle?: string;
   isRunning: boolean;
   isDark: boolean;
   /** The build status pill + resume badge, when a build job is live (Issue #35). */
@@ -54,6 +56,8 @@ export interface TopBarProps {
   onStop(): void;
   onFocusApprovals(): void;
   onTidy(): void;
+  /** False while a local new draft has nothing to lay out yet. */
+  canTidy?: boolean;
   onUndo(): void;
   onRedo(): void;
   canUndo: boolean;
@@ -210,7 +214,11 @@ export function TopBar(props: TopBarProps) {
           onClick={props.onRun}
           primary
           disabled={!props.canRun || props.isRunning}
-          title={props.canRun ? '运行整图' : '存在阻断性错误，先修好连线'}
+          title={
+            props.canRun
+              ? '运行整图'
+              : (props.runDisabledTitle ?? '存在阻断性错误，先修好连线')
+          }
         >
           <Icon name="play_arrow" size={14} filled />
           <span>运行</span>
@@ -235,7 +243,7 @@ export function TopBar(props: TopBarProps) {
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 
-        <BarButton onClick={props.onTidy} title="重新排布卡片">
+        <BarButton onClick={props.onTidy} disabled={props.canTidy === false} title="重新排布卡片">
           <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
           <span className="hidden lg:inline">整理画布</span>
         </BarButton>

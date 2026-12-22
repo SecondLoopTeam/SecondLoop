@@ -16,7 +16,8 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
   it('loads GET /workbench/evolution by the current draft graph and refreshes on revision', () => {
     expect(app).toContain('getSkillEvolutionState(graphId)');
     expect(app).toMatch(/getSkillEvolutionState\(graphId\)[\s\S]*?setEvolution\(\{ graphId, nodes: result\.nodes \?\? \{\} \}\)/u);
-    expect(app).toMatch(/useEffect\(\(\) => \{\s*void reloadEvolution\(graph\?\.graphId \?\? null\);\s*\}, \[graph\?\.graphId, preview\.revision, reloadEvolution\]\);/u);
+    expect(app).toMatch(/const evolutionGraphId = newDraft \? null : \(graph\?\.graphId \?\? null\) \|\| null;/u);
+    expect(app).toMatch(/useEffect\(\(\) => \{\s*void reloadEvolution\(evolutionGraphId\);\s*\}, \[evolutionGraphId, preview\.revision, reloadEvolution\]\);/u);
   });
 
   it('polls evolution with backoff after a terminal run and catches up on focus/visibility (P1-5)', () => {

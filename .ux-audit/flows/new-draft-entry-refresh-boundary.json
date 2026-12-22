@@ -1,0 +1,219 @@
+{
+  "targetType": "web",
+  "name": "new-draft-entry-refresh-boundary",
+  "description": "新建工作流改为前端未落库新建态（?new=1）的入口与边界回归：从已有工作流顶栏菜单点「新建工作流」进入空白新建页，URL 变 ?new=1、标题占位「未命名工作流」、不出现未落库行；重复进入与刷新仍停留在新建页；新建态切换器只列已有工作流、无草稿行；直接切回已有工作流画布正常。前置：node .ux-audit/p0-fixtures.mjs seed（p0-run-path 已有待拍板数据）。",
+  "url": "{{baseUrl}}",
+  "steps": [
+    {
+      "name": "desktop-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open-existing",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=p0-run-path"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2200
+    },
+    {
+      "name": "existing-has-data",
+      "action": "assert",
+      "expect": {
+        "text": "2 处待拍板"
+      }
+    },
+    {
+      "name": "open-menu-1",
+      "action": "click",
+      "target": "header > div:first-child > button:first-of-type"
+    },
+    {
+      "name": "menu-settle-1",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "click-new-1",
+      "action": "click",
+      "target": "button:has-text(\"新建工作流\")"
+    },
+    {
+      "name": "new-settle-1",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "url-new-1",
+      "action": "assert",
+      "expect": {
+        "url": "?new=1"
+      }
+    },
+    {
+      "name": "title-placeholder",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      }
+    },
+    {
+      "name": "landing-1",
+      "action": "assert",
+      "expect": {
+        "text": "描述你想自动完成的任务"
+      }
+    },
+    {
+      "name": "shot-new-draft",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "open-menu-in-new",
+      "action": "click",
+      "target": "header > div:first-child > button:first-of-type"
+    },
+    {
+      "name": "menu-in-new-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "existing-still-listed",
+      "action": "assert",
+      "expect": {
+        "text": "运行态全景（P0 验收）"
+      }
+    },
+    {
+      "name": "shot-menu-in-new",
+      "action": "assert",
+      "expect": {
+        "text": "运行态全景（P0 验收）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "switch-back",
+      "action": "click",
+      "target": "button:has-text(\"运行态全景（P0 验收）\")"
+    },
+    {
+      "name": "switch-settle",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "back-canvas",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    },
+    {
+      "name": "back-url",
+      "action": "assert",
+      "expect": {
+        "url": "?graph=p0-run-path"
+      }
+    },
+    {
+      "name": "shot-switched-back",
+      "action": "assert",
+      "expect": {
+        "text": "运行态全景（P0 验收）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "open-menu-2",
+      "action": "click",
+      "target": "header > div:first-child > button:first-of-type"
+    },
+    {
+      "name": "menu-settle-2",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "click-new-2",
+      "action": "click",
+      "target": "button:has-text(\"新建工作流\")"
+    },
+    {
+      "name": "new-settle-2",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "url-new-2",
+      "action": "assert",
+      "expect": {
+        "url": "?new=1"
+      }
+    },
+    {
+      "name": "landing-2",
+      "action": "assert",
+      "expect": {
+        "text": "描述你想自动完成的任务"
+      }
+    },
+    {
+      "name": "reload-new",
+      "action": "goto",
+      "url": "{{baseUrl}}/?new=1"
+    },
+    {
+      "name": "reload-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "url-new-after-reload",
+      "action": "assert",
+      "expect": {
+        "url": "?new=1"
+      }
+    },
+    {
+      "name": "title-after-reload",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      }
+    },
+    {
+      "name": "landing-after-reload",
+      "action": "assert",
+      "expect": {
+        "text": "描述你想自动完成的任务"
+      }
+    },
+    {
+      "name": "shot-after-reload",
+      "action": "assert",
+      "expect": {
+        "text": "未命名工作流"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

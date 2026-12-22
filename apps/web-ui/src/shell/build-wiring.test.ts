@@ -62,7 +62,7 @@ describe('R1 UX fixes', () => {
   it('hides the floor chrome (modify-workflow, run data, zoom) while a build owns the canvas', () => {
     expect(app).toMatch(/buildJob === null \? \(\s*<ZoomCluster/u);
     expect(app).toMatch(/buildJob !== null \? null : \(\s*<div\s+data-canvas-bottom-dock=""/u);
-    expect(app).toMatch(/buildJob === null \? \(\s*<WorkflowAgentPanel/u);
+    expect(app).toMatch(/buildJob === null && !newDraft \? \(\s*<WorkflowAgentPanel/u);
     expect(app).toContain('buildJob === null && !isBlankGraph && dataPanelExpanded ? (');
   });
 

@@ -21,7 +21,7 @@ const storageSettings = readFileSync(new URL('./shell/StorageSettings.tsx', impo
 describe('URL run restore + sync', () => {
   it('reads ?run= and initialises the selection from it', () => {
     expect(app).toMatch(/function readRunIdFromUrl\(/u);
-    expect(app).toMatch(/useState<string \| null>\(\(\) => readRunIdFromUrl\(\)\)/u);
+    expect(app).toMatch(/useState<string \| null>\(\(\) =>\s*newDraftRef\.current \? null : readRunIdFromUrl\(\)/u);
   });
 
   it('writes the selected run back to ?run= with replaceState', () => {
