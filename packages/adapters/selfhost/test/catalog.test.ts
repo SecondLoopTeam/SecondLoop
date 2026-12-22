@@ -1,7 +1,9 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import type { ModelCapabilities } from '@secondloop/core';
+import { eq } from 'drizzle-orm';
+import { models } from '@secondloop/db/schema';
+import type { ModelCapabilities, VisionState } from '@secondloop/core';
 import { randomUUID } from 'node:crypto';
 import { createEnvModelCatalog, createSelfhostModelCatalog } from '../src/catalog.js';
 import { createModelTransport } from '../src/model-transport.js';
@@ -298,15 +300,137 @@ describe('provider and model CRUD', () => {
 
     const renamed = await catalog.updateModel(model.id, { modelKey: 'vision-model-2' });
     expect(renamed.visionState).toBe('unknown');
+    // Outward too: the capability projection must not keep claiming the old identity's verdict.
+    expect(renamed.capabilities.vision).toBe('unknown');
 
     await catalog.updateModel(model.id, { visionState: 'true' });
     // A channel-level endpoint change invalidates every model's verdict under it.
     await catalog.updateProvider(provider.id, { baseUrl: 'https://vision.example/v2' });
     expect((await catalog.listModels())[0]?.visionState).toBe('unknown');
+    expect((await catalog.listModels())[0]?.capabilities.vision).toBe('unknown');
 
     await catalog.updateModel(model.id, { visionState: 'true' });
     await catalog.updateProvider(provider.id, { apiKey: 'rotated' });
     expect((await catalog.listModels())[0]?.visionState).toBe('unknown');
+  });
+});
+
+/**
+ * The vision verdict lives in two places — the `vision_state` column (`capabilitiesOf` reads it) and
+ * the `capabilities.vision` mirror in the jsonb blob — and a manual selection must win over both a
+ * stale column and a probe verdict.
+ *
+ * These cases read the raw row as well as the DTO: asserting only through `listModels()` would pass
+ * with a mirror that still holds the opposite value.
+ */
+describe('vision verdict consistency', () => {
+  /** The stored row, so "the two places agree" is asserted on the bytes, not on the projection. */
+  async function storedVision(
+    modelId: string,
+  ): Promise<{ column: VisionState; capability: VisionState }> {
+    const rows = await database.db
+      .select({ visionState: models.visionState, capabilitiesJson: models.capabilitiesJson })
+      .from(models)
+      .where(eq(models.id, modelId));
+    const row = rows[0] as
+      | { visionState: VisionState; capabilitiesJson: { vision?: VisionState } }
+      | undefined;
+    if (row === undefined) throw new Error(`model row ${modelId} missing`);
+    return { column: row.visionState, capability: row.capabilitiesJson.vision ?? 'unknown' };
+  }
+
+  async function createVisionModel(
+    catalog: ReturnType<typeof catalogFor>['catalog'],
+    params: { capabilitiesVision?: VisionState; visionState?: VisionState } = {},
+  ) {
+    const provider = await catalog.createProvider({
+      name: 'Vision sync',
+      protocol: 'openai',
+      baseUrl: 'https://vision-sync.example/v1',
+    });
+    const model = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'vision-sync-model',
+      displayName: 'Vision sync model',
+      kind: 'llm',
+      capabilities: capabilities(
+        params.capabilitiesVision === undefined ? {} : { vision: params.capabilitiesVision },
+      ),
+      ...(params.visionState === undefined ? {} : { visionState: params.visionState }),
+    });
+    return { provider, model };
+  }
+
+  it('stores a capability-only vision selection as the column on create', async () => {
+    const { catalog } = catalogFor();
+    // The drawer always sends `visionState` too; a caller that only sets the capability must not
+    // be left with an `unknown` column (which would silently read as "not decided").
+    const { model } = await createVisionModel(catalog, { capabilitiesVision: 'false' });
+
+    expect(await storedVision(model.id)).toEqual({ column: 'false', capability: 'false' });
+    const view = (await catalog.listModels()).find((candidate) => candidate.id === model.id);
+    expect(view?.visionState).toBe('false');
+    expect(view?.capabilities.vision).toBe('false');
+    expect((await catalog.resolve(model.id))?.capabilities.vision).toBe('false');
+  });
+
+  it('syncs the capability mirror when create only names visionState', async () => {
+    const { catalog } = catalogFor();
+    const { model } = await createVisionModel(catalog, { visionState: 'true' });
+
+    expect(await storedVision(model.id)).toEqual({ column: 'true', capability: 'true' });
+    const view = (await catalog.listModels()).find((candidate) => candidate.id === model.id);
+    expect(view?.capabilities.vision).toBe('true');
+  });
+
+  it('lets a manual capability change win over a stored probe verdict', async () => {
+    const { catalog } = catalogFor();
+    const { model } = await createVisionModel(catalog, { visionState: 'true' });
+
+    // The acceptance fixture: the drawer switched the model to text-only and sent
+    // `capabilities.vision: 'false'` without `visionState`; the stored `true` used to survive and
+    // the model kept showing as multimodal.
+    await catalog.updateModel(model.id, { capabilities: capabilities({ vision: 'false' }) });
+
+    expect(await storedVision(model.id)).toEqual({ column: 'false', capability: 'false' });
+    const view = (await catalog.listModels()).find((candidate) => candidate.id === model.id);
+    expect(view?.visionState).toBe('false');
+    expect(view?.capabilities.vision).toBe('false');
+    expect((await catalog.resolve(model.id))?.capabilities.vision).toBe('false');
+  });
+
+  it('syncs the capability mirror when update only names visionState', async () => {
+    const { catalog } = catalogFor();
+    const { model } = await createVisionModel(catalog, { capabilitiesVision: 'true' });
+
+    await catalog.updateModel(model.id, { visionState: 'false' });
+
+    expect(await storedVision(model.id)).toEqual({ column: 'false', capability: 'false' });
+  });
+
+  it('resets both places to unknown when the model identity changes', async () => {
+    const { catalog } = catalogFor();
+    const { model } = await createVisionModel(catalog, { capabilitiesVision: 'true' });
+
+    const renamed = await catalog.updateModel(model.id, { modelKey: 'vision-sync-renamed' });
+
+    expect(renamed.visionState).toBe('unknown');
+    expect(renamed.capabilities.vision).toBe('unknown');
+    expect(await storedVision(model.id)).toEqual({ column: 'unknown', capability: 'unknown' });
+  });
+
+  it('keeps a real verdict when an unrelated edit carries the same vision value', async () => {
+    const { catalog } = catalogFor();
+    const { model } = await createVisionModel(catalog, { visionState: 'false' });
+
+    // A plain capabilities edit that restates the current verdict must not be read as a change
+    // (that would let a stale blob resurrect an old value on a model whose column was reset).
+    await catalog.updateModel(model.id, {
+      displayName: 'Renamed only',
+      capabilities: capabilities({ vision: 'false' }),
+    });
+
+    expect(await storedVision(model.id)).toEqual({ column: 'false', capability: 'false' });
   });
 });
 
@@ -678,6 +802,38 @@ describe('probe', () => {
     // The verdict for a saved model is written back to `models.vision_state` (Issue #62 P2-13).
     const stored = (await catalog.listModels()).find((candidate) => candidate.id === model.id);
     expect(stored?.visionState).toBe('true');
+  });
+
+  it('lets a manual vision change override a probe verdict, and keeps both places in step', async () => {
+    const { catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Probe then manual',
+      protocol: 'openai',
+      baseUrl,
+      apiKey: 'k',
+    });
+    const model = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'probe-then-manual',
+      displayName: 'Probe then manual',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+
+    const result = await catalog.probe({
+      kind: 'model',
+      providerId: provider.id,
+      modelId: model.id,
+    });
+    expect(result.vision).toBe('true');
+
+    // The operator now says "this model cannot see". The probe verdict is a guess; the manual
+    // selection is a decision, so it must win instead of being overwritten on the next read.
+    await catalog.updateModel(model.id, { capabilities: capabilities({ vision: 'false' }) });
+    const stored = (await catalog.listModels()).find((candidate) => candidate.id === model.id);
+    expect(stored?.visionState).toBe('false');
+    expect(stored?.capabilities.vision).toBe('false');
+    expect((await catalog.resolve(model.id))?.capabilities.vision).toBe('false');
   });
 
   it('probes a model with a protocol override using the override protocol and owner key', async () => {

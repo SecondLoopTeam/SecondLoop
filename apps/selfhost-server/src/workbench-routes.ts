@@ -49,7 +49,12 @@ import {
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
 import { listSkillCatalog, listSkills } from './skills.js';
-import { proposeMutations, summarizeBrowserAccounts, summarizeEnvironmentVariables } from './agent.js';
+import {
+  loadAgentModelContext,
+  proposeMutations,
+  summarizeBrowserAccounts,
+  summarizeEnvironmentVariables,
+} from './agent.js';
 import {
   findForbiddenAgentPayload,
   validateEnvBindingKinds,
@@ -435,6 +440,9 @@ export async function agentMutate(
     provenanceSkills,
     scope: params.scope,
     instruction: params.instruction,
+    // Issue #63: the drawer's single-node / whole-graph proposer plans against the same model
+    // list and index the streaming chat does, so its `models` writes are checked the same way.
+    modelContext: await loadAgentModelContext(deps.catalog),
     // Without this the drawer's "bind the douyin test account" instruction ran against an
     // empty account context and the model could never pick a real profileKey.
     browserProfiles: await readBrowserProfiles(deps),

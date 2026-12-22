@@ -18,7 +18,7 @@ import { clearRunSecrets, scrubRunText, scrubRunValue } from '@secondloop/adapte
 import { BUILD_JOB_TTL_MS } from '@secondloop/db';
 import { listSkillCatalog } from './skills.js';
 import { mergeBlackboard, readBrowserProfiles, loadEnvironmentAndAccountSummaries } from './workbench-routes.js';
-import { runBuildAgent } from './agent.js';
+import { loadAgentModelContext, runBuildAgent } from './agent.js';
 import { runNamingTask } from './workflow-naming/naming-task.js';
 import type { Dependencies } from './deps.js';
 
@@ -228,10 +228,12 @@ export async function runBuildJob(
       await publish({ kind: 'stage', phase: 'loading_capabilities', status: 'started' });
     }
     const capStart = Date.now();
-    const [catalog, profiles, envAccount] = await Promise.all([
+    const [catalog, profiles, envAccount, agentModels] = await Promise.all([
       listSkillCatalog(deps.config.skillsRoot),
       readBrowserProfiles(deps),
       loadEnvironmentAndAccountSummaries(deps),
+      // Issue #63: the model centre view the build agent plans against (allow-list + index).
+      loadAgentModelContext(deps.catalog),
     ]);
     const { skills, provenanceSkills } = catalog;
     const capDuration = Date.now() - capStart;
@@ -282,6 +284,7 @@ export async function runBuildJob(
       browserProfiles: profiles,
       ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
       ...(envAccount.accounts === undefined ? {} : { accounts: envAccount.accounts }),
+      modelContext: agentModels,
       signal: controller.signal,
       ...(opts.initialRound === undefined ? {} : { initialRound: opts.initialRound }),
       ...(opts.initialRepair === undefined ? {} : { initialRepair: opts.initialRepair }),
@@ -345,6 +348,18 @@ export async function runBuildJob(
           reason: scrubRunText(creationId, reason),
         });
       },
+      onModelNotice: async (notice, round) => {
+        if (aborted()) return;
+        // Issue #63: a model slot the agent may not rewrite was dropped from this round's batch.
+        // Published on the existing validation channel (ok: true — the rest of the batch stands)
+        // so the notice is an event in the build log rather than a silent difference.
+        await publish({
+          kind: 'validation',
+          round,
+          ok: true,
+          conflicts: [scrubRunText(creationId, notice)],
+        });
+      },
       onRoundResult: async (outcome) => {
         if (aborted()) return;
         // Persist the audit trail + last valid draft BEFORE deciding the terminal state, so a
@@ -405,7 +420,10 @@ export async function runBuildJob(
       }
       let graph: GraphIR;
       try {
-        graph = applyMutationsLenient(baseGraph, mutations).graph;
+        graph = applyMutationsLenient(baseGraph, mutations, {
+          origin: 'agent',
+          ...(agentModels.index === undefined ? {} : { modelIndex: agentModels.index }),
+        }).graph;
       } catch (error: unknown) {
         if (error instanceof MutationError) {
           abortNaming();

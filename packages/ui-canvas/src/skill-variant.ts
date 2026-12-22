@@ -329,6 +329,10 @@ export function configFields(
   node: StepNode,
   schema: readonly ConfigSchemaEntry[],
 ): ConfigField[] {
+  // A node whose jsonb `config` never arrived reads as "no config": both loops below walk it,
+  // and `Object.entries(undefined)` used to take the whole drawer down (Issue #63 R2 P0).
+  const config: Record<string, unknown> =
+    typeof node.config === 'object' && node.config !== null ? node.config : {};
   const fields: ConfigField[] = schema
     .filter((entry) => !RESERVED_CONFIG_KEYS.has(entry.key) && !LEGACY_CONFIG_KEYS.has(entry.key))
     .map((entry) => ({
@@ -336,13 +340,13 @@ export function configFields(
       label: entry.label,
       type: entry.type,
       required: entry.required,
-      value: node.config[entry.key] ?? entry.default,
+      value: config[entry.key] ?? entry.default,
       ...(entry.description === undefined ? {} : { description: entry.description }),
       declared: true,
     }));
 
   const declared = new Set(schema.map((entry) => entry.key));
-  for (const [key, value] of Object.entries(node.config)) {
+  for (const [key, value] of Object.entries(config)) {
     if (declared.has(key)) continue;
     if (RESERVED_CONFIG_KEYS.has(key)) continue;
     if (LEGACY_CONFIG_KEYS.has(key)) continue;

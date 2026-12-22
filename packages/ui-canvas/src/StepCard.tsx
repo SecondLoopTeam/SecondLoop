@@ -2,7 +2,7 @@ import { Handle, Position, useUpdateNodeInternals } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
-import type { BranchOutput, StepFlowNode } from './graph-to-flow.js';
+import type { BranchOutput, StepFlowNode, StepModelBadge } from './graph-to-flow.js';
 import { describeSkipReason, formatCost, formatDuration, toolActionSummary } from './run-state.js';
 import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
@@ -415,12 +415,17 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             {data.label}
           </h3>
-          <span
-            className={`mt-0.5 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${subtitle.className}`}
-            title={subtitle.text}
-          >
-            {subtitle.text}
-          </span>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5" data-step-status-line="true">
+            <span
+              className={`min-w-0 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${subtitle.className}`}
+              title={subtitle.text}
+            >
+              {subtitle.text}
+            </span>
+            {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
+              <ModelBadgeChip badge={data.modelBadge} />
+            ) : null}
+          </div>
           {diffBadge === null ? null : (
             <span
               className={`mt-1 inline-flex w-fit items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
@@ -872,6 +877,33 @@ function diffBadgeLabel(badge: 'added' | 'modified' | 'removed'): string {
   if (badge === 'added') return '新增';
   if (badge === 'modified') return '已修改';
   return '将移除';
+}
+
+/**
+ * The pinned model, on the card's existing status line.
+ *
+ * One truncated mono chip, sized to the same 14px line box as the subtitle (`leading-[14px]`,
+ * no vertical padding or border) so a bound step is never a taller step: the card keeps the
+ * canvas density the design asks for. `source` survives only as the one-character mark and
+ * the tooltip — an agent's recommendation and the operator's own choice must be told apart
+ * at a glance, but neither earns a badge library of its own.
+ */
+function ModelBadgeChip(props: { badge: StepModelBadge }) {
+  const { badge } = props;
+  const mark = badge.source === 'agent_recommended' ? '荐' : '选';
+  const meaning = badge.source === 'agent_recommended' ? '主 Agent 推荐' : '手动指定';
+  return (
+    <span
+      data-model-badge={badge.source}
+      title={`使用模型：${badge.label}（${meaning}）`}
+      className="max-w-[96px] shrink-0 truncate rounded-[3px] bg-card-artifact px-1 font-mono-sm text-mono-sm leading-[14px] text-text-secondary"
+    >
+      <span aria-hidden="true" className="mr-0.5 text-text-muted">
+        {mark}·
+      </span>
+      {badge.label}
+    </span>
+  );
 }
 
 function FloatingAction(props: {

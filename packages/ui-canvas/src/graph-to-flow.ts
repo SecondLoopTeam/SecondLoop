@@ -18,6 +18,7 @@ import type {
   RunView,
   SourceAttachment,
   StepNode,
+  StepModelSource,
   TypeMatchState,
 } from '@secondloop/core';
 import { deriveEdgeRuntimes } from './edge-runtime.js';
@@ -108,9 +109,30 @@ export type StepFlowData = {
   portHint?: TypeMatchState;
   /** The slot the port hint refers to, when known. */
   portHintSlot?: string;
+  /**
+   * The step's pinned model, printed as one truncated mono line under the title.
+   *
+   * Fed from the shell's model catalogue by `graphToFlow`, never looked up here: the canvas
+   * package has no IO and must not learn the model-centre API.
+   */
+  modelBadge?: StepModelBadge;
 };
 
 export type BranchTone = 'success' | 'danger' | 'neutral';
+
+/**
+ * The step's own model pin, as the card prints it in one truncated line (Issue #63, T2-C).
+ *
+ * `source` is the binding's origin, kept apart from `label` so the card can mark an
+ * agent-chosen model differently from one the operator picked without re-deriving either
+ * from the graph. The field is absent when every slot follows the workspace default, which
+ * is what keeps an unbound card exactly as quiet as it was before the model centre.
+ */
+export interface StepModelBadge {
+  /** `displayName` of the pinned model, already composed by the shell (e.g. `X · +生图`). */
+  label: string;
+  source: StepModelSource;
+}
 
 /** One named fork handle, as the step card draws it. */
 export interface BranchOutput {
@@ -399,6 +421,7 @@ function stepData(
   branchOutputs: readonly BranchOutput[] = [],
   portHint?: TypeMatchState,
   skillAvailability?: SkillAvailability,
+  modelBadge?: StepModelBadge,
 ): StepFlowData {
   return {
     nodeType: 'step',
@@ -421,6 +444,7 @@ function stepData(
     branchOutputs,
     ...(portHint === undefined ? {} : { portHint }),
     ...(isSkillUnavailable(node, skillAvailability) ? { skillUnavailable: true } : {}),
+    ...(modelBadge === undefined ? {} : { modelBadge }),
     ghost,
   };
 }
@@ -523,6 +547,13 @@ export interface GraphToFlowOptions {
   portHints?: Readonly<Record<string, TypeMatchState>>;
   /** Which public skills currently exist, for flagging steps whose skill was deleted. */
   skillAvailability?: SkillAvailability;
+  /**
+   * Per-step model badges, keyed by step node id (Issue #63, T2-C).
+   *
+   * The shell derives them from the model catalogue it already holds; a step with no entry
+   * here simply draws no badge, which is the "follows the default" case.
+   */
+  stepModelBadges?: Readonly<Record<string, StepModelBadge>>;
 }
 
 export function graphToFlow(
@@ -586,6 +617,7 @@ export function graphToFlow(
       fork.outputs.get(node.id) ?? [],
       portHint,
       options.skillAvailability,
+      options.stepModelBadges?.[node.id],
     );
     const flow: StepFlowNode = {
       id: node.id,

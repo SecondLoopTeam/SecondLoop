@@ -9,11 +9,18 @@ import type {
   SkillVariantOverride,
   SourceAttachment,
   SourceInput,
+  StepModelBinding,
   StepNode,
 } from '../contracts/graph.js';
 import { sourceInputAttachments } from '../contracts/graph.js';
 import type { GraphDiff, GraphMutation, VariantPackageChange } from '../contracts/mutation.js';
 import { diffSkillVariants } from '../contracts/skill-evolution.js';
+import type {
+  StepModelIndex,
+  StepModelMutationOrigin,
+  StepModelPatchErrorCode,
+} from './step-models.js';
+import { applyStepModelPatch } from './step-models.js';
 import { DEFAULT_STEP_BUDGET, isArtifactNode, isStepNode, validateGraph } from './topology.js';
 
 /**
@@ -31,12 +38,44 @@ import { DEFAULT_STEP_BUDGET, isArtifactNode, isStepNode, validateGraph } from '
 
 export class MutationError extends Error {
   readonly mutation: GraphMutation;
+  /**
+   * A stable machine code when the failure has one the caller must branch on without
+   * matching a message. Only the model-binding rejections carry one today
+   * (`user_selected_protected`, `invalid_source_for_agent`, `model_not_found`,
+   * `model_kind_mismatch`).
+   */
+  readonly code?: StepModelPatchErrorCode;
 
-  constructor(mutation: GraphMutation, message: string) {
+  constructor(mutation: GraphMutation, message: string, code?: StepModelPatchErrorCode) {
     super(message);
     this.name = 'MutationError';
     this.mutation = mutation;
+    if (code !== undefined) this.code = code;
   }
+}
+
+/** Who is asking for a change. Recorded on the mutation, not on the graph. */
+export type GraphMutationOrigin = StepModelMutationOrigin;
+
+/**
+ * The extras a batch may carry besides the graph itself.
+ *
+ * Both fields are optional so every existing call site keeps compiling and keeps its exact
+ * behaviour: `origin` defaults to `'user'` (a UI edit), and without a `modelIndex` no
+ * existence/kind check on `models` bindings is possible — the caller owns it then.
+ */
+export interface ApplyMutationsOptions {
+  validate?: boolean;
+  /** Defaults to `'user'`. The main agent's proposal path must pass `'agent'`. */
+  origin?: GraphMutationOrigin;
+  /** The model centre's index, used to validate `updateStep`'s `models` patch. */
+  modelIndex?: StepModelIndex;
+}
+
+/** The part of the options every mutation arm may need. */
+interface MutationContext {
+  origin: GraphMutationOrigin;
+  modelIndex?: StepModelIndex;
 }
 
 export interface ApplyResult {
@@ -66,7 +105,7 @@ type EdgeChange =
 export function applyMutations(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
-  options: { validate?: boolean } = {},
+  options: ApplyMutationsOptions = {},
 ): ApplyResult {
   const nodeChanges: NodeChange[] = [];
   const edgeChanges: EdgeChange[] = [];
@@ -74,12 +113,14 @@ export function applyMutations(
   const promotedSkillIds: string[] = [];
   let blackboardChanged = false;
 
+  const context = mutationContext(options);
+
   let nodes = [...graph.nodes];
   let edges = [...graph.edges];
   let version = graph.version;
 
   for (const mutation of mutations) {
-    const outcome = applyOne(mutation, nodes, edges);
+    const outcome = applyOne(mutation, nodes, edges, context);
     nodes = outcome.nodes;
     edges = outcome.edges;
     if (outcome.nodeChange) nodeChanges.push(outcome.nodeChange);
@@ -187,9 +228,10 @@ function isTargetKindMismatch(error: MutationError, nodes: readonly GraphNode[])
 export function applyMutationsLenient(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
-  options: { validate?: boolean } = {},
+  options: ApplyMutationsOptions = {},
 ): LenientApplyResult {
   const skipped: SkippedMutation[] = [];
+  const context = mutationContext(options);
 
   let nodes = [...graph.nodes];
   let edges = [...graph.edges];
@@ -205,7 +247,7 @@ export function applyMutationsLenient(
     }
 
     try {
-      const outcome = applyOne(mutation, nodes, edges);
+      const outcome = applyOne(mutation, nodes, edges, context);
       nodes = outcome.nodes;
       edges = outcome.edges;
       if (outcome.versionBump) version += 1;
@@ -249,10 +291,55 @@ interface OneOutcome {
   versionBump?: boolean;
 }
 
+/** Write the merged bindings onto a node, dropping the field entirely when nothing is pinned. */
+function assignModels(node: StepNode, models: StepModelBinding | undefined): StepNode {
+  if (models === undefined) {
+    const { models: _cleared, ...withoutModels } = node;
+    return withoutModels;
+  }
+  return { ...node, models };
+}
+
+/**
+ * Stamp and validate the bindings a step is created or edited with.
+ *
+ * Returns the merged bindings (`undefined` = every slot follows the default), throwing the same
+ * `MutationError` codes `updateStep` produces. Split out of the two mutation arms so a freshly
+ * added step and an edited one can never disagree on what a legal binding is.
+ */
+function normalizedModels(
+  mutation: GraphMutation,
+  stepId: string,
+  existing: StepModelBinding | undefined,
+  patch: StepModelBinding | null,
+  context: MutationContext,
+): StepModelBinding | undefined {
+  const merged = applyStepModelPatch({
+    stepId,
+    ...(existing === undefined ? {} : { existing }),
+    patch,
+    origin: context.origin,
+    ...(context.modelIndex === undefined ? {} : { index: context.modelIndex }),
+  });
+  const rejection = merged.errors[0];
+  if (rejection !== undefined) {
+    throw new MutationError(mutation, rejection.message, rejection.code);
+  }
+  return merged.models;
+}
+
+function mutationContext(options: ApplyMutationsOptions): MutationContext {
+  return {
+    origin: options.origin ?? 'user',
+    ...(options.modelIndex === undefined ? {} : { modelIndex: options.modelIndex }),
+  };
+}
+
 function applyOne(
   mutation: GraphMutation,
   nodes: GraphNode[],
   edges: BipartiteEdge[],
+  context: MutationContext,
 ): OneOutcome {
   switch (mutation.kind) {
     case 'addArtifact':
@@ -264,10 +351,26 @@ function applyOne(
       if (nodes.some((node) => node.id === mutation.node.id)) {
         throw new MutationError(mutation, `node "${mutation.node.id}" already exists`);
       }
+      // A step may be born with its model bindings already chosen: a one-sentence build hands
+      // the agent's picks straight into `addStep`. Without the same validation `updateStep` gets,
+      // a new step would store a model that does not exist and a source of `undefined` (which the
+      // drawer reads as "follow the default" while the runtime sees a pin).
+      let node = mutation.node;
+      if (node.nodeType === 'step') {
+        // A brand-new node has no stored bindings, so nothing can be "locked" on it yet.
+        const models = normalizedModels(
+          mutation,
+          node.id,
+          undefined,
+          node.models ?? null,
+          context,
+        );
+        node = assignModels({ ...node }, models);
+      }
       return {
-        nodes: [...nodes, mutation.node],
+        nodes: [...nodes, node],
         edges,
-        nodeChange: { type: 'add', node: mutation.node },
+        nodeChange: { type: 'add', node },
         versionBump: true,
       };
     }
@@ -319,6 +422,15 @@ function applyOne(
       if (patch.outputs !== undefined) after = { ...after, outputs: patch.outputs };
       if (patch.executionTier !== undefined) {
         after = { ...after, executionTier: patch.executionTier };
+      }
+
+      if (patch.models !== undefined) {
+        // Bindings are written only through this arm: the undo/redo stack replays the same
+        // mutations, so a side channel would make a model change survive an undo.
+        after = assignModels(
+          after,
+          normalizedModels(mutation, node.id, node.models, patch.models, context),
+        );
       }
 
       if (patch.skillId !== undefined) {

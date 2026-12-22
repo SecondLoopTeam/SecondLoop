@@ -4,6 +4,7 @@ import type {
   ModelView,
   ProbeInput,
   ProviderView,
+  UpdateModelParams,
 } from '@secondloop/core';
 import { CatalogError, type SelfhostModelCatalog } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
@@ -79,7 +80,7 @@ interface FakeOptions {
   updateProvider?: () => Promise<ProviderView>;
   deleteProvider?: () => Promise<{ deleted: boolean }>;
   createModel?: () => Promise<ModelView>;
-  updateModel?: () => Promise<ModelView>;
+  updateModel?: (id: string, patch: UpdateModelParams) => Promise<ModelView>;
   deleteModel?: () => Promise<{ deleted: boolean }>;
   probe?: (input: ProbeInput) => Promise<unknown>;
   readDefaults?: () => Promise<{ llmModelId?: string; imageModelId?: string }>;
@@ -424,6 +425,33 @@ describe('PATCH /models/:id', () => {
       req('/models/m1', { method: 'PATCH', body: { kind: 'audio' } }),
     );
     expect(bad.status).toBe(400);
+  });
+
+  it('forwards the manual vision fields verbatim so the catalogue can keep them in step', async () => {
+    // The drawer sends `capabilities.vision` *and* `visionState`; the route must not normalise
+    // either one away — which of them is authoritative is a catalogue rule, not a HTTP one.
+    const patches: UpdateModelParams[] = [];
+    const app = appWith(
+      fakeCatalog({
+        updateModel: async (_id, patch) => {
+          patches.push(patch);
+          return modelView({ visionState: 'false' });
+        },
+      }),
+    );
+    const visionOff = { ...capabilities, vision: 'false' as const };
+    const both = await app.request(
+      req('/models/m1', {
+        method: 'PATCH',
+        body: { capabilities: visionOff, visionState: 'false' },
+      }),
+    );
+    expect(both.status).toBe(200);
+    await app.request(req('/models/m1', { method: 'PATCH', body: { capabilities: visionOff } }));
+
+    expect(patches[0]).toEqual({ capabilities: visionOff, visionState: 'false' });
+    // Sent on its own, the capability survives untouched and no `visionState` is invented.
+    expect(patches[1]).toEqual({ capabilities: visionOff });
   });
 
   it('maps not_found to 404', async () => {

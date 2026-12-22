@@ -24,7 +24,13 @@ import type {
   SharedAssetMeta,
   StepNode,
 } from '@secondloop/core';
-import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
+import type {
+  NodeExecutionContext,
+  NodeOutcome,
+  ResolvedStepModels,
+  StepModelIndex,
+  StepModelIndexEntry,
+} from '@secondloop/core';
 import { registerRunSecret } from '@secondloop/adapters-selfhost';
 import type { EgressPolicySnapshot } from '@secondloop/adapters-selfhost';
 import {
@@ -36,6 +42,7 @@ import {
   interpolate,
   normalizeBlackboard,
   resolveEnvironmentRef,
+  resolveStepModels,
   runBuiltinTransform,
   scrubKnownSecrets,
   scrubPatterns,
@@ -83,6 +90,118 @@ export function stepPath(step: StepNode): StepPath {
  */
 function budgetFor(_context: NodeExecutionContext): NodeBudget {
   return { ...DEFAULT_BUDGET };
+}
+
+/**
+ * The model index a step's bindings resolve against, tagged with the run it was built for.
+ *
+ * Bounded by **run identity**, not by time. The first step of a run pays the two catalogue reads
+ * (`listModels` + `listProviders`) and every later step of the same run reuses them, while a *new*
+ * run always rebuilds: a model or channel switched off in the settings centre is honoured by the
+ * very next run and by a manual re-run (which triggers a new run id), with no window in which a
+ * stale index could route a step. A TTL was the wrong shape here — it left a time slice where the
+ * operator's change was silently ignored — and one slot is deliberate: interleaved runs then merely
+ * rebuild rather than growing an unbounded map.
+ */
+let stepModelIndexCache: { runId: string; index: StepModelIndex } | null = null;
+
+/** Drop the cached index: for tests, and for a caller that just wrote the model centre. */
+export function resetStepModelIndexCache(): void {
+  stepModelIndexCache = null;
+}
+
+/**
+ * The model index a step's bindings resolve against, or `null` when no catalogue is wired.
+ *
+ * `null` means "nothing to resolve against" — a hand-built test double, or a deployment with no
+ * model rows — and every caller then behaves exactly as it did before #63: the fast channel runs
+ * light and the sandbox token carries no model claims.
+ */
+async function stepModelIndex(
+  deps: Dependencies,
+  runId: string,
+): Promise<StepModelIndex | null> {
+  if (deps.catalog === undefined) return null;
+  if (stepModelIndexCache !== null && stepModelIndexCache.runId === runId) {
+    return stepModelIndexCache.index;
+  }
+  // A double wired with only `resolve` (hand-built test deps, or a resolution-only deployment) has
+  // no list to index; the caller then keeps the pre-#63 behaviour instead of failing.
+  const listModels = deps.catalog.listModels;
+  if (typeof listModels !== 'function') return null;
+  const views = await listModels.call(deps.catalog).catch(() => null);
+  if (views === null) return null;
+  // `ModelView.enabled` is the model row only. A model on a switched-off channel cannot be called
+  // either, so the channel's own verdict has to join the index or the runtime silently falls back
+  // to the default with no warning (R1 P1-2). Absent list (a partial double) means "unknown",
+  // which is treated as usable rather than reported as a defect.
+  const listProviders = deps.catalog.listProviders;
+  const providers =
+    typeof listProviders === 'function'
+      ? await listProviders.call(deps.catalog).catch(() => null)
+      : null;
+  const providerEnabled = new Map<string, boolean>();
+  for (const provider of providers ?? []) providerEnabled.set(provider.id, provider.enabled);
+
+  const index: StepModelIndex = { byId: new Map(), byKey: new Map() };
+  for (const view of views) {
+    const channel = providerEnabled.get(view.providerId);
+    const entry: StepModelIndexEntry = {
+      modelId: view.id,
+      modelKey: view.modelKey,
+      kind: view.kind,
+      enabled: view.enabled,
+      ...(channel === undefined ? {} : { providerEnabled: channel }),
+      capabilities: view.capabilities,
+    };
+    index.byId.set(entry.modelId, entry);
+    index.byKey.set(entry.modelKey, entry);
+  }
+  stepModelIndexCache = { runId, index };
+  return index;
+}
+
+/** One step's resolved slots, plus the index they came from (the caller may read capabilities). */
+interface StepModels {
+  index: StepModelIndex;
+  resolved: ResolvedStepModels | undefined;
+}
+
+/**
+ * Resolve one step's `models` slots (Issue #63).
+ *
+ * The resolver is fed a one-node graph rather than the run's: it is a pure per-step lookup, and
+ * every caller here already knows which step it is executing.
+ */
+async function stepModelsFor(
+  deps: Dependencies,
+  step: StepNode,
+  runId: string,
+): Promise<StepModels | null> {
+  const index = await stepModelIndex(deps, runId);
+  if (index === null) return null;
+  const { byStepId } = resolveStepModels({ nodes: [step] }, index);
+  return { index, resolved: byStepId[step.id] };
+}
+
+/**
+ * Surface a slot that could not be used as bound.
+ *
+ * A fallback is never silent: an operator who pinned a model that is gone — or disabled, or of the
+ * wrong kind — must see both that the step ran on the default and why. `message` is Chinese and
+ * safe to render verbatim, because the resolver writes it for exactly this purpose.
+ */
+async function emitStepModelWarnings(
+  context: NodeExecutionContext,
+  resolved: ResolvedStepModels | undefined,
+): Promise<void> {
+  for (const issue of resolved?.issues ?? []) {
+    await context.emit('tool_update', {
+      toolName: 'model_binding',
+      status: 'warning',
+      message: issue.message,
+    });
+  }
 }
 
 /**
@@ -960,24 +1079,22 @@ export async function executeFastStep(
   context: NodeExecutionContext,
 ): Promise<NodeOutcome> {
   const step = context.planned.node;
-  const configured = context.planned.effectiveConfig['model'];
-  // A step may pin a model from the provider/model centre (#62). Anything else — including a wire
-  // model name written before the model centre existed — is not a `models.id`, so it must not be
-  // passed through: the gateway would fail to resolve it. Falling back to the main agent's default
-  // model keeps an old workflow running, and the note tells the operator why their pin is gone.
-  let modelRef = '';
-  if (typeof configured === 'string' && configured.trim() !== '') {
-    const pinned = await deps.catalog?.resolve(configured.trim()).catch(() => null);
-    if (pinned === null || pinned === undefined) {
-      await context.emit('tool_update', {
-        toolName: 'model_binding',
-        status: 'warning',
-        message: '旧模型名不再生效，已使用主 Agent 默认模型',
-      });
-    } else {
-      modelRef = pinned.modelId;
-    }
-  }
+  // Issue #63: the step's own model slot decides the call. A step with nothing bound keeps the 4B
+  // light channel (the default llm at its lowest tier); one that binds a model runs that model at
+  // its own channel default unless the step also overrode the thinking tier or temperature; and one
+  // that only overrides the strength — 「跟随默认」+「思考强度：高」 — keeps the default model but must
+  // run it *at that strength*, not on the light channel, or the drawer's switch is dead data.
+  // A legacy `config.model` is matched against the model centre by the resolver instead of being
+  // handed to the gateway as a raw string, which is what made an old pin silently dead.
+  const models = await stepModelsFor(deps, step, context.runId);
+  await emitStepModelWarnings(context, models?.resolved);
+  const llm = models?.resolved?.llm;
+  const override = models?.resolved?.llmOverride;
+  // An empty `modelRef` with `profile: 'agent'` asks the gateway to resolve `default:llm` itself —
+  // one resolution path, no extra catalogue read here.
+  const usesAgentChannel = llm !== undefined || override !== undefined;
+  const reasoningEffort = llm === undefined ? override?.reasoningEffort : llm.reasoningEffort;
+  const temperature = llm === undefined ? override?.temperature : llm.temperature;
 
   const startedAtMs = Date.now();
   let knownSecrets: string[] = [];
@@ -989,10 +1106,13 @@ export async function executeFastStep(
     const messages = built.messages;
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
-      modelRef,
-      // Issue #62/4B: a light step runs on the main agent's default llm at its *lowest* reasoning
-      // tier. The model ref above still wins when the step named a model explicitly.
-      profile: 'light',
+      modelRef: llm?.modelId ?? '',
+      // Issue #62/4B: a step with no binding and no strength override runs on the main agent's
+      // default llm at its *lowest* reasoning tier. Issue #63: a bound — or strength-overridden —
+      // step runs the agent channel instead, so the tier/temperature reaches the model.
+      profile: usesAgentChannel ? 'agent' : 'light',
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(temperature === undefined ? {} : { temperature }),
       messages:
         skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
@@ -1213,15 +1333,36 @@ export async function startSandboxStep(
   const step = context.planned.node;
   const attempt = context.attempt;
 
+  // Issue #63: the step's own model slots travel inside the signed proxy-token claims, so the
+  // sandbox container stays byte-for-byte unchanged and cannot choose — let alone forge — its
+  // model. A slot that cannot be used as bound is reported on the step event and the step runs the
+  // default, exactly as it did before the binding existed.
+  const stepModels = await stepModelsFor(deps, step, context.runId);
+  await emitStepModelWarnings(context, stepModels?.resolved);
+  const stepLlm = stepModels?.resolved?.llm;
+  const stepOverride = stepModels?.resolved?.llmOverride;
+  const stepImage = stepModels?.resolved?.image;
+  // The claims carry whichever of the two applies: a pinned model, or "default model at the step's
+  // own strength". The gateway resolves `default:llm` for the latter — see `handleProxyRequest`.
+  const claimReasoningEffort =
+    stepLlm === undefined ? stepOverride?.reasoningEffort : stepLlm.reasoningEffort;
+  const claimTemperature =
+    stepLlm === undefined ? stepOverride?.temperature : stepLlm.temperature;
+
   // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
   // known text-only model's container skips image blocks from the very first turn. It is read
   // from the model catalogue's resolved default llm (Issue #62 P1-4) — the same source the
-  // settings centre writes — so a save is live without a restart.
+  // settings centre writes — so a save is live without a restart. Issue #63: when the step binds
+  // its own model, *that* model's verdict is what the container must obey; sending the workspace
+  // default's verdict made a vision-capable step skip screenshots.
   const agentTarget =
     deps.catalog === undefined
       ? null
       : await deps.catalog.resolve('default:llm').catch(() => null);
-  const supportsVision = agentTarget?.capabilities.vision ?? 'unknown';
+  const stepLlmCapabilities =
+    stepLlm === undefined ? undefined : stepModels?.index.byId.get(stepLlm.modelId)?.capabilities;
+  const supportsVision =
+    stepLlmCapabilities?.vision ?? agentTarget?.capabilities.vision ?? 'unknown';
 
   const budget = budgetFor(context);
 
@@ -1234,6 +1375,10 @@ export async function startSandboxStep(
       : { itemKey: context.itemKey }),
     attempt,
     budget,
+    ...(stepLlm === undefined ? {} : { modelId: stepLlm.modelId }),
+    ...(claimReasoningEffort === undefined ? {} : { reasoningEffort: claimReasoningEffort }),
+    ...(claimTemperature === undefined ? {} : { temperature: claimTemperature }),
+    ...(stepImage === undefined ? {} : { imageModelId: stepImage.modelId }),
   });
 
   // A private variant has no directory on disk, so its body is materialised into the job's
