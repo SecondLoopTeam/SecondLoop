@@ -188,6 +188,59 @@ describe('enforceStepProvenance business and variant rules', () => {
     expect(markdown).toContain('# 我的微调文案规范\n\n更短。');
   });
 
+  it('re-forking an existing private variant updates the body and preserves its scripts (prompt path)', () => {
+    // The tuning rule tells the model to revise a private step's body with forkSkillVariant,
+    // even when the step already has a variant. Prove that exact path validates and keeps the
+    // variant's attached scripts instead of silently clearing them.
+    const variant = {
+      baseSkillId: 'xhs-note-writer',
+      baseSkillVersion: '1',
+      variantId: 's-write-variant',
+      skillMarkdown: '# 旧正文\n\n先搜索再访问。',
+      scripts: { 'run.ts': 'console.log("keep me");' },
+      inputs: [port('brief')],
+      outputs: [port('note')],
+    };
+    const baseGraph: GraphIR = {
+      ...EMPTY_GRAPH,
+      nodes: [
+        {
+          ...newStepNode({
+            id: 's-write',
+            label: '写文案',
+            skillId: 'xhs-note-writer',
+            skillVersion: '1',
+            inputs: [port('brief')],
+            outputs: [port('note')],
+          }),
+          skillRef: { skillId: 'xhs-note-writer', skillVersion: '1', variant },
+        },
+      ],
+    };
+    const mutations: GraphMutation[] = [
+      {
+        kind: 'forkSkillVariant',
+        nodeId: 's-write',
+        skillMarkdown: '# 新正文\n\n不要搜索，直接把 URL 拼好访问。',
+      },
+    ];
+
+    const result = enforceStepProvenance(mutations, {
+      graph: baseGraph,
+      skills: SKILLS,
+      allowMeta: false,
+    });
+    const applied = applyMutations(baseGraph, result.mutations, { validate: false });
+    const node = applied.graph.nodes.find((candidate): candidate is StepNode => candidate.id === 's-write');
+    if (node === undefined) throw new Error('expected s-write');
+
+    expect(node.skillRef?.variant?.skillMarkdown).toContain('不要搜索，直接把 URL 拼好访问');
+    expect(node.skillRef?.variant?.skillMarkdown).not.toContain('先搜索再访问');
+    expect(node.skillRef?.variant?.scripts).toEqual({ 'run.ts': 'console.log("keep me");' });
+    expect(node.skillRef?.variant?.baseSkillId).toBe('xhs-note-writer');
+    expect(node.skillRef?.variant?.variantId).toBe('s-write-variant');
+  });
+
   it('accepts a business step that already carries an inline variant', () => {
     const variant = {
       baseSkillId: 'xhs-note-writer',

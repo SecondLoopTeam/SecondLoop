@@ -754,7 +754,7 @@ export function summarizeBrowserProfiles(
  */
 export const PRIVATE_STEP_TUNING_RULES: readonly string[] = [
   '微调私有/定制步骤时的正文一致性（仅针对已带 variant / skillMarkdown 的本图私有步骤）：',
-  '- 当用户改变某个私有步骤的具体执行做法（例如「不要搜索，直接把 URL 拼好访问」），不能只改 config.objective：必须在同一批 mutations 中同步修订该步骤的私有 skillMarkdown，删除或改写其中与新做法相矛盾的旧操作步骤，使正文步骤与 objective 表达一致；已有 variant 用 updateStep 的 patch.variant.skillMarkdown 改，尚无 variant 时用 forkSkillVariant。',
+  '- 当用户改变某个私有步骤的具体执行做法（例如「不要搜索，直接把 URL 拼好访问」），不能只改 config.objective：必须在同一批 mutations 中同步修订该步骤的私有 skillMarkdown，删除或改写其中与新做法相矛盾的旧操作步骤，使正文步骤与 objective 表达一致。修订正文统一用 forkSkillVariant（即使该步骤已有 variant，也再次用 forkSkillVariant 覆盖）：系统会自动保留原随附脚本与端口、复用 baseSkillId 与确定性 variantId，无需也不要传 scripts。不要用 updateStep 的 patch.variant 改写正文（那是整对象覆盖，且会丢失未传的 scripts）。',
   '- 只对私有/定制步骤（skillRef.variant 存在且 skillMarkdown 非空）适用。公共只读步骤（无 variant、直接复用公共技能原文）保持只读：不得改写其正文；若用户要对某公共步骤改执行做法，按「步骤来源三态分流」用 forkSkillVariant 落为本图私有副本后再改，公共原文保持不变。',
 ];
 
