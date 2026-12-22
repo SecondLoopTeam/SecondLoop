@@ -2377,7 +2377,8 @@ describe('same-page sliding-window stall (harness side)', () => {
     await expect(harness.run('wait on an extract countdown page')).rejects.toThrow(/停留在同一页面/u);
   });
 
-  it('re-checks guard state after its awaits so late siblings cannot trip again after stop', async () => {
+  // 该用例写 32MB 夹具并做 13 路并发指纹读，CI 负载下实测 4.5–5.8s，默认 5s 过紧属测试稳定性缺陷，仅放宽超时上限，不改任何断言与业务语义。
+  it('re-checks guard state after its awaits so late siblings cannot trip again after stop', { timeout: 30000 }, async () => {
     const dir = await writeBrowserSkill('toctou-stop', ['browser_extract', 'write_file']);
     const bigPath = join(workspaceDir, 'toctou-big.bin');
     // A large file makes the write_file fingerprint's readFile genuinely outlive the stop
