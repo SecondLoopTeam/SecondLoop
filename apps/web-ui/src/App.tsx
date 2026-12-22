@@ -27,6 +27,7 @@ import type {
   SharedAssetMeta,
   SharedParamMeta,
   SkillEvolutionNodeState,
+  SkillEvolutionProposalView,
   SkillSummary,
   SourceAttachment,
   SourceInput,
@@ -126,9 +127,11 @@ import {
   listEnvironmentVariables,
   listPendingApprovals,
   listRuns,
+  listSkillEvolutionRecords,
   listSkills,
   listWorkflows,
   listWorkflowTemplates,
+  markSkillEvolutionRecordsRead,
   mutateWorkbench,
   operatorToken,
   renameWorkflow,
@@ -227,6 +230,8 @@ import type { AccountPreflightModel } from './shell/preflight-account-issues.js'
 import { EmptyWorkbench } from './shell/EmptyWorkbench.js';
 import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
+import { SkillEvolutionToast } from './shell/SkillEvolutionToast.js';
+import { SkillEvolutionRecordsDrawer } from './shell/SkillEvolutionRecordsDrawer.js';
 import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
@@ -250,6 +255,7 @@ import {
 import { alignedRunStatus, deliverablesRefreshKey, isTerminalRunStatus } from './run-refresh.js';
 import {
   EVOLUTION_CONFLICT_MESSAGE,
+  evolutionFollowAnchorMs,
   evolutionPollDelayMs,
   evolutionStateChanged,
   isEvolutionRevisionConflict,
@@ -838,8 +844,38 @@ export function App() {
   } | null>(null);
   const evolutionRef = useRef(evolution);
   evolutionRef.current = evolution;
+  const evolutionRecordsRef = useRef<{
+    graphId: string;
+    records: SkillEvolutionProposalView[];
+    nextCursor?: string;
+  } | null>(null);
   const evolutionGraphIdRef = useRef<string | null>(null);
   const evolutionRequestSeqRef = useRef(0);
+  /** Evolution history records for the draft on screen, newest first (Issue #68 D6). */
+  const [evolutionRecords, setEvolutionRecords] = useState<{
+    graphId: string;
+    records: SkillEvolutionProposalView[];
+    nextCursor?: string;
+  } | null>(null);
+  /** Whether the right-hand 「技能优化记录」 drawer is open. */
+  const [evolutionDrawerOpen, setEvolutionDrawerOpen] = useState(false);
+  /** Focus target when the drawer opens from a toast / run-history tag. */
+  const [evolutionDrawerFocus, setEvolutionDrawerFocus] = useState<{
+    recordId?: string;
+    runId?: string;
+  } | null>(null);
+  /** In-place toast for a newly settled evolution attempt. */
+  const [evolutionToast, setEvolutionToast] = useState<{
+    nodeId: string;
+    kind: 'applied' | 'failed';
+    recordId?: string;
+  } | null>(null);
+  /** Records already toasted / primed, so old records do not re-toast on load. */
+  const evolutionNotifiedRef = useRef<Set<string>>(new Set());
+  const evolutionPrimedGraphRef = useRef<string | null>(null);
+  /** Viewport anchor of the run-history trigger, for left-aligned menu placement (P2 ②). */
+  const [runMenuAnchor, setRunMenuAnchor] = useState<{ left: number; bottom: number } | null>(null);
+  evolutionRecordsRef.current = evolutionRecords;
   const [agentPending, setAgentPending] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
   /** A one-line success/explanation note from the last single-node turn, shown in the inspector. */
@@ -1633,6 +1669,7 @@ export function App() {
     const seq = ++evolutionRequestSeqRef.current;
     if (newDraftRef.current || graphId === null || graphId === '') {
       setEvolution(null);
+      setEvolutionRecords(null);
       return;
     }
     try {
@@ -1645,6 +1682,19 @@ export function App() {
         current?.graphId === graphId ? { graphId, nodes: {} } : current,
       );
     }
+    // Records are a separate surface: a failure here must not blank the node badges.
+    try {
+      const page = await listSkillEvolutionRecords({ graphId });
+      if (seq !== evolutionRequestSeqRef.current) return;
+      setEvolutionRecords({
+        graphId,
+        records: page.records ?? [],
+        ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+      });
+    } catch {
+      if (seq !== evolutionRequestSeqRef.current) return;
+      setEvolutionRecords((current) => (current?.graphId === graphId ? current : null));
+    }
   }, []);
   useEffect(() => {
     void reloadEvolution(evolutionGraphId);
@@ -1653,15 +1703,146 @@ export function App() {
     () => (evolution !== null && evolution.graphId === evolutionGraphId ? evolution.nodes : {}),
     [evolution, evolutionGraphId],
   );
+  const evolutionRecordList = useMemo(
+    () =>
+      evolutionRecords !== null && evolutionRecords.graphId === evolutionGraphId
+        ? evolutionRecords.records
+        : [],
+    [evolutionRecords, evolutionGraphId],
+  );
+  const evolutionRecordsLoaded =
+    evolutionRecords !== null && evolutionRecords.graphId === evolutionGraphId;
+  const evolutionUnreadCount = useMemo(() => {
+    if (evolutionRecordsLoaded) {
+      return evolutionRecordList.filter((record) => record.acknowledgedAt === undefined).length;
+    }
+    return Object.values(evolutionNodes).reduce((sum, node) => sum + (node.unreadCount ?? 0), 0);
+  }, [evolutionRecordList, evolutionRecordsLoaded, evolutionNodes]);
+  const evolutionRunning = useMemo(
+    () => Object.values(evolutionNodes).some((node) => node.running !== undefined),
+    [evolutionNodes],
+  );
+
+  const handleMarkEvolutionRecordsRead = useCallback(
+    async (request: { ids?: string[]; graphId?: string }): Promise<void> => {
+      await markSkillEvolutionRecordsRead(request);
+      const stamp = new Date().toISOString();
+      const ids = request.ids;
+      setEvolutionRecords((current) => {
+        if (current === null || current.graphId !== evolutionGraphIdRef.current) return current;
+        return {
+          ...current,
+          records: current.records.map((record) =>
+            (ids === undefined || ids.includes(record.id)) && record.acknowledgedAt === undefined
+              ? { ...record, acknowledgedAt: stamp }
+              : record,
+          ),
+        };
+      });
+      setEvolution((current) => {
+        if (current === null || current.graphId !== evolutionGraphIdRef.current) return current;
+        const nextNodes: Record<string, SkillEvolutionNodeState> = {};
+        for (const [nodeId, node] of Object.entries(current.nodes)) {
+          const next: SkillEvolutionNodeState = { ...node };
+          if (ids === undefined) {
+            if (next.pending !== undefined) {
+              next.pending = { ...next.pending, acknowledgedAt: next.pending.acknowledgedAt ?? stamp };
+            }
+            if (next.unreadCount !== undefined) next.unreadCount = 0;
+          } else if (next.pending !== undefined && ids.includes(next.pending.id)) {
+            next.pending = { ...next.pending, acknowledgedAt: next.pending.acknowledgedAt ?? stamp };
+            if (next.unreadCount !== undefined) next.unreadCount = Math.max(0, next.unreadCount - 1);
+          }
+          nextNodes[nodeId] = next;
+        }
+        return { ...current, nodes: nextNodes };
+      });
+    },
+    [],
+  );
+
+  const openEvolutionRecords = useCallback(
+    (focus?: { recordId?: string; runId?: string } | null) => {
+      setEvolutionDrawerOpen(true);
+      setEvolutionDrawerFocus(focus ?? null);
+      // The node drawer and the records drawer share the right dock; close one for the other.
+      setSelectedNodeId(null);
+      setDrawerTab(null);
+      setAgentPanelOpen(false);
+    },
+    [],
+  );
+
+  /*
+   * In-place toast when a new evolution attempt settles (applied or failed). The first load
+   * of a graph primes the seen set so historical records do not re-toast.
+   */
+  useEffect(() => {
+    if (evolutionGraphId === null) {
+      evolutionPrimedGraphRef.current = null;
+      return;
+    }
+    if (evolution === null || evolution.graphId !== evolutionGraphId) return;
+    const notified = evolutionNotifiedRef.current;
+    const entries: Array<{
+      key: string;
+      nodeId: string;
+      kind: 'applied' | 'failed';
+      recordId?: string;
+    }> = [];
+    for (const [nodeId, state] of Object.entries(evolutionNodes)) {
+      if (state.applied !== undefined) {
+        const record = evolutionRecordList.find((item) => item.id === state.applied?.proposalId);
+        entries.push({
+          key: `applied:${state.applied.proposalId}`,
+          nodeId,
+          kind: 'applied',
+          ...(record === undefined ? {} : { recordId: record.id }),
+        });
+      }
+      const attempts = (
+        state as unknown as { attempts?: readonly { id: string; status?: string }[] }
+      ).attempts;
+      const latest = attempts?.[attempts.length - 1];
+      if (latest?.status === 'failed') {
+        const record = evolutionRecordList.find((item) => item.sourceAttemptId === latest.id);
+        entries.push({
+          key: `failed:${latest.id}`,
+          nodeId,
+          kind: 'failed',
+          ...(record === undefined ? {} : { recordId: record.id }),
+        });
+      }
+    }
+    if (evolutionPrimedGraphRef.current !== evolutionGraphId) {
+      for (const entry of entries) notified.add(entry.key);
+      evolutionPrimedGraphRef.current = evolutionGraphId;
+      return;
+    }
+    for (const entry of entries) {
+      if (notified.has(entry.key)) continue;
+      notified.add(entry.key);
+      setEvolutionToast({
+        nodeId: entry.nodeId,
+        kind: entry.kind,
+        ...(entry.recordId === undefined ? {} : { recordId: entry.recordId }),
+      });
+    }
+  }, [evolution, evolutionGraphId, evolutionNodes, evolutionRecordList]);
 
   /*
    * Background evolution runs after the selected run reaches a terminal status and changes
-   * the draft silently on the server. Poll with escalating backoff inside a bounded window
-   * (plus an immediate catch-up on focus/visibility) so the canvas shows the applied badge or
-   * pending suggestion without a manual refresh (Issue #42 P1-5).
+   * the draft silently on the server. Poll with escalating backoff inside a 10-minute follow
+   * window anchored at the later of node finish / run terminal (plus an immediate catch-up on
+   * focus/visibility). A live `running` attempt keeps the poll going past the window edge
+   * (Issue #68 D6).
    */
   useEffect(() => {
-    if (selectedRunId === null || !selectedRunTerminal || evolutionGraphId === null) return;
+    if (selectedRunId === null || evolutionGraphId === null) return;
+    const runningNow =
+      evolutionRef.current?.graphId === evolutionGraphId &&
+      Object.values(evolutionRef.current.nodes).some((node) => node.running !== undefined);
+    if (!selectedRunTerminal && !runningNow) return;
     const graphId = evolutionGraphId;
     const scope = captureDraftScope();
     if (scope === null || scope.graphId !== graphId) return;
@@ -1670,11 +1851,22 @@ export function App() {
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
-    const startedAt = Date.now();
+    let active = runningNow;
+    const runForAnchor = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
+    const anchorMs =
+      evolutionFollowAnchorMs({
+        runTerminalAt:
+          runForAnchor !== null && isTerminalRunStatus(runForAnchor.status)
+            ? Date.parse(runForAnchor.updatedAt)
+            : null,
+        nodeFinishedAts: (runForAnchor?.nodes ?? []).map((node) =>
+          node.finishedAt === undefined ? null : Date.parse(node.finishedAt),
+        ),
+      }) ?? Date.now();
 
     function schedule(): void {
       if (cancelled) return;
-      const delay = evolutionPollDelayMs(Date.now() - startedAt, attempt);
+      const delay = evolutionPollDelayMs(Date.now() - anchorMs, attempt, { active });
       if (delay === null) return;
       attempt += 1;
       timer = setTimeout(() => {
@@ -1688,21 +1880,52 @@ export function App() {
       inFlight = true;
       let shouldRefreshEvolution = false;
       try {
-        const [state, draft] = await Promise.all([
+        const [stateResult, draftResult, recordsResult] = await Promise.allSettled([
           getSkillEvolutionState(graphId),
           getWorkbench(graphId),
+          listSkillEvolutionRecords({ graphId }),
         ]);
         if (cancelled || !isDraftScopeCurrent(activeScope)) return;
-        const currentNodes =
-          evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
-        const changed = evolutionStateChanged(currentNodes, state.nodes ?? {});
-        const revisionAdvanced = draft.revision > previewRevisionRef.current;
-        if (revisionAdvanced) {
-          const reloaded = await workbenchRef.current.reload();
-          if (cancelled || !isDraftScopeCurrent(activeScope)) return;
-          dispatch(resetPreviewFromWorkbench(reloaded));
+        if (stateResult.status === 'fulfilled') {
+          const state = stateResult.value;
+          active = Object.values(state.nodes ?? {}).some((node) => node.running !== undefined);
+          const currentNodes =
+            evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
+          const currentRecords =
+            evolutionRecordsRef.current?.graphId === graphId
+              ? evolutionRecordsRef.current.records
+              : [];
+          const nextRecords =
+            recordsResult.status === 'fulfilled'
+              ? (recordsResult.value.records ?? [])
+              : currentRecords;
+          if (recordsResult.status === 'fulfilled') {
+            setEvolutionRecords({
+              graphId,
+              records: nextRecords,
+              ...(recordsResult.value.nextCursor === undefined
+                ? {}
+                : { nextCursor: recordsResult.value.nextCursor }),
+            });
+          }
+          const changed = evolutionStateChanged(
+            currentNodes,
+            state.nodes ?? {},
+            currentRecords,
+            nextRecords,
+          );
+          if (changed) shouldRefreshEvolution = true;
         }
-        shouldRefreshEvolution = changed || revisionAdvanced;
+        if (draftResult.status === 'fulfilled') {
+          const draft = draftResult.value;
+          const revisionAdvanced = draft.revision > previewRevisionRef.current;
+          if (revisionAdvanced) {
+            const reloaded = await workbenchRef.current.reload();
+            if (cancelled || !isDraftScopeCurrent(activeScope)) return;
+            dispatch(resetPreviewFromWorkbench(reloaded));
+            shouldRefreshEvolution = true;
+          }
+        }
       } catch {
         // Best-effort polling: a transient read failure must not disturb the canvas.
       } finally {
@@ -1736,7 +1959,15 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onFocus);
     };
-  }, [captureDraftScope, isDraftScopeCurrent, selectedRunId, selectedRunTerminal, evolutionGraphId, reloadEvolution]);
+  }, [
+    captureDraftScope,
+    isDraftScopeCurrent,
+    selectedRunId,
+    selectedRunTerminal,
+    evolutionGraphId,
+    reloadEvolution,
+    fetchedRun,
+  ]);
 
   // A `RunView` fetched for the previous selection stays in state until the next fetch
   // resolves. Acting on it would post decisions to the run the operator just left.
@@ -5958,6 +6189,23 @@ export function App() {
     },
   );
 
+  const evolutionNodeLabel = useCallback(
+    (nodeId: string): string => {
+      const target = displayGraph ?? graph;
+      const node = target?.nodes.find((candidate) => candidate.id === nodeId);
+      if (node !== undefined && node.label.trim() !== '') return node.label;
+      return nodeId;
+    },
+    [displayGraph, graph],
+  );
+  const evolutionRunNumber = useCallback(
+    (targetRunId: string): number | undefined => {
+      if (run?.runId === targetRunId) return run.runNumber;
+      return runHistory.find((entry) => entry.runId === targetRunId)?.runNumber;
+    },
+    [run, runHistory],
+  );
+
   if (workbench.loading) {
     return (
       <main className="flex h-full w-full items-center justify-center bg-canvas-bg">
@@ -6226,6 +6474,11 @@ export function App() {
         }}
         onOpenRunMenu={() => {
           setAgentPanelOpen(false);
+          const trigger = document.querySelector<HTMLElement>('[data-run-menu-trigger="true"]');
+          if (trigger !== null) {
+            const rect = trigger.getBoundingClientRect();
+            setRunMenuAnchor({ left: rect.left, bottom: rect.bottom });
+          }
           setRunMenuOpen((open) => !open);
         }}
         onRun={() => void handleStartRun(false)}
@@ -6239,6 +6492,13 @@ export function App() {
         onOpenDeliverables={() => setDeliverablesOpen(true)}
         onToggleTheme={theme.toggle}
         onOpenSettings={() => openSettings()}
+        evolutionUnreadCount={evolutionUnreadCount}
+        evolutionRunning={evolutionRunning}
+        evolutionDrawerOpen={evolutionDrawerOpen}
+        onOpenEvolutionRecords={() => {
+          if (evolutionDrawerOpen) setEvolutionDrawerOpen(false);
+          else openEvolutionRecords(null);
+        }}
       />
 
       {preview.preview === null ? null : (
@@ -6317,6 +6577,35 @@ export function App() {
             />
           ) : null}
 
+          {evolutionToast === null ? null : (
+            <SkillEvolutionToast
+              stepName={evolutionNodeLabel(evolutionToast.nodeId)}
+              variant={evolutionToast.kind}
+              onViewDiff={() => {
+                const focus =
+                  evolutionToast.recordId === undefined
+                    ? null
+                    : { recordId: evolutionToast.recordId };
+                setEvolutionToast(null);
+                openEvolutionRecords(focus);
+              }}
+              onRestore={() => {
+                const nodeId = evolutionToast.nodeId;
+                setEvolutionToast(null);
+                void handleRestoreEvolution(nodeId).catch((cause: unknown) => reportError(cause));
+              }}
+              onViewReason={() => {
+                const focus =
+                  evolutionToast.recordId === undefined
+                    ? null
+                    : { recordId: evolutionToast.recordId };
+                setEvolutionToast(null);
+                openEvolutionRecords(focus);
+              }}
+              onClose={() => setEvolutionToast(null)}
+            />
+          )}
+
           {workflowMenuOpen ? (
             <div className="absolute left-3 top-14 z-[60]">
               <WorkflowMenu
@@ -6341,6 +6630,11 @@ export function App() {
               <RunHistoryMenu
                 runs={runHistory}
                 activeRunId={selectedRunId}
+                anchor={runMenuAnchor}
+                onOpenEvolutionRun={(runId) => {
+                  setRunMenuOpen(false);
+                  openEvolutionRecords({ runId });
+                }}
                 onSelect={(runId) => {
                   setRunMenuOpen(false);
                   setSelectedRunId(runId);
@@ -6499,9 +6793,10 @@ export function App() {
                   // A single-node notice belongs to the node it was produced for.
                   setAgentNotice(null);
                   setAgentError(null);
-                  // The drawer docks on the same right edge as the agent panel; opening
-                  // one must not leave the other showing underneath it.
+                  // The node drawer docks on the same right edge as the agent panel and the
+                  // evolution records drawer; opening one must not leave the others showing.
                   if (nodeId !== null) setAgentPanelOpen(false);
+                  if (nodeId !== null) setEvolutionDrawerOpen(false);
                 }}
                 onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
                 onAbort={(nodeId) => void withNode(nodeId, abortNode)}
@@ -6546,6 +6841,16 @@ export function App() {
                   setDrawerTab('settings');
                   setDrawerTabNonce((value) => value + 1);
                   setAgentPanelOpen(false);
+                  setEvolutionDrawerOpen(false);
+                  const unreadIds = evolutionRecordList
+                    .filter(
+                      (record) =>
+                        record.nodeId === nodeId && record.acknowledgedAt === undefined,
+                    )
+                    .map((record) => record.id);
+                  if (unreadIds.length > 0) {
+                    void handleMarkEvolutionRecordsRead({ ids: unreadIds }).catch(() => undefined);
+                  }
                 }}
                 onRestoreEvolution={(nodeId) => {
                   void handleRestoreEvolution(nodeId).catch((cause: unknown) => reportError(cause));
@@ -6701,6 +7006,26 @@ export function App() {
           seedInstruction={agentSeed?.text}
           seedNonce={agentSeed?.nonce}
         />
+        ) : null}
+
+        {evolutionDrawerOpen && !newDraft ? (
+          <SkillEvolutionRecordsDrawer
+            records={evolutionRecordList}
+            unreadCount={evolutionUnreadCount}
+            nodeLabel={evolutionNodeLabel}
+            runNumber={evolutionRunNumber}
+            focusRecordId={evolutionDrawerFocus?.recordId ?? null}
+            focusRunId={evolutionDrawerFocus?.runId ?? null}
+            onMarkAllRead={() => {
+              if (evolutionGraphId === null) return;
+              return handleMarkEvolutionRecordsRead({ graphId: evolutionGraphId });
+            }}
+            onMarkRecordRead={(recordId) => handleMarkEvolutionRecordsRead({ ids: [recordId] })}
+            onAccept={handleAcceptEvolution}
+            onReject={handleRejectEvolution}
+            onRestore={handleRestoreEvolution}
+            onClose={() => setEvolutionDrawerOpen(false)}
+          />
         ) : null}
 
         {selectedNode === undefined ? null : (

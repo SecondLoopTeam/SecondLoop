@@ -21,6 +21,8 @@ export interface TextDiffResult {
   /** 文本连续改动块数。 */
   count: number;
   segments: TextDiffSegment[];
+  /** 超过字符/行数上限时降级为行块级比较（无行内 token）。 */
+  degraded: boolean;
 }
 
 export interface JsonDiffResult {
@@ -281,7 +283,7 @@ export function diffText(ai: string, current: string): TextDiffResult {
     }
   });
 
-  return { count, segments };
+  return { count, segments, degraded };
 }
 
 // ---------------------------------------------------------------------------

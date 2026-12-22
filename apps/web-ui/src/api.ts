@@ -18,6 +18,12 @@ import type {
   ListRunsResponse,
   ListWorkflowsResponse,
   GetSkillEvolutionStateResponse,
+  GetSkillEvolutionRecordRequest,
+  GetSkillEvolutionRecordResponse,
+  ListSkillEvolutionRecordsRequest,
+  ListSkillEvolutionRecordsResponse,
+  MarkSkillEvolutionRecordsReadRequest,
+  MarkSkillEvolutionRecordsReadResponse,
   RejectSkillEvolutionProposalResponse,
   RestoreSkillEvolutionRequest,
   RestoreSkillEvolutionResponse,
@@ -253,6 +259,50 @@ export function restoreSkillEvolutionNode(
   request: RestoreSkillEvolutionRequest,
 ): Promise<RestoreSkillEvolutionResponse> {
   return sendJson<RestoreSkillEvolutionResponse>(SKILL_EVOLUTION_ROUTES.restore, 'POST', request);
+}
+
+/**
+ * Evolution history records for the draft graph, newest first (Issue #68 D6).
+ *
+ * `cursor` and `unreadOnly` are optional; the default lists every record of the graph.
+ */
+export function listSkillEvolutionRecords(
+  request: ListSkillEvolutionRecordsRequest,
+): Promise<ListSkillEvolutionRecordsResponse> {
+  const query = new URLSearchParams();
+  query.set('graphId', request.graphId);
+  if (request.cursor !== undefined) query.set('cursor', request.cursor);
+  if (request.unreadOnly === true) query.set('unreadOnly', 'true');
+  return sendJson<ListSkillEvolutionRecordsResponse>(
+    `${SKILL_EVOLUTION_ROUTES.records}?${query.toString()}`,
+    'GET',
+  );
+}
+
+/** One evolution record plus its attempt detail (Issue #68 D6). */
+export function getSkillEvolutionRecord(
+  request: GetSkillEvolutionRecordRequest,
+): Promise<GetSkillEvolutionRecordResponse> {
+  return sendJson<GetSkillEvolutionRecordResponse>(
+    `${SKILL_EVOLUTION_ROUTES.record}?id=${encodeURIComponent(request.id)}`,
+    'GET',
+  );
+}
+
+/**
+ * Batch mark evolution records read (Issue #68 D6).
+ *
+ * `ids` marks just those records; omitting it marks every unread record of `graphId`
+ * (「全部标为已读」).
+ */
+export function markSkillEvolutionRecordsRead(
+  request: MarkSkillEvolutionRecordsReadRequest,
+): Promise<MarkSkillEvolutionRecordsReadResponse> {
+  return sendJson<MarkSkillEvolutionRecordsReadResponse>(
+    SKILL_EVOLUTION_ROUTES.markRecordsRead,
+    'POST',
+    request,
+  );
 }
 
 export function listRuns(params?: {

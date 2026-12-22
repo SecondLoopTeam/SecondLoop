@@ -1,5 +1,6 @@
 import { Handle, Position, useUpdateNodeInternals } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
+import type { SkillEvolutionNodeState } from '@secondloop/core';
 import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { BranchOutput, StepFlowNode, StepModelBadge } from './graph-to-flow.js';
@@ -90,8 +91,51 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const node = runtimes[id];
   const stream = streams[id];
   const evolutionState = runtime.evolution?.[id];
-  const evolutionApplied = evolutionState?.applied !== undefined;
+  const evolutionWithExtras = evolutionState as
+    | (SkillEvolutionNodeState & {
+        attempts?: readonly { id: string; status?: string }[];
+        failed?: unknown;
+      })
+    | undefined;
+  const evolutionAttempts = evolutionWithExtras?.attempts;
+  const latestEvolutionAttempt =
+    evolutionAttempts === undefined || evolutionAttempts.length === 0
+      ? undefined
+      : evolutionAttempts[evolutionAttempts.length - 1];
+  const evolutionRunning = evolutionState?.running !== undefined;
   const evolutionPending = evolutionState?.pending !== undefined;
+  const evolutionApplied = evolutionState?.applied !== undefined;
+  const evolutionFailed =
+    !evolutionRunning &&
+    !evolutionPending &&
+    !evolutionApplied &&
+    (latestEvolutionAttempt?.status === 'failed' || evolutionWithExtras?.failed !== undefined);
+  const evolutionVisible =
+    evolutionRunning || evolutionPending || evolutionApplied || evolutionFailed;
+  const evolutionUnread =
+    (evolutionState?.unreadCount ?? 0) > 0 ||
+    (evolutionState?.pending !== undefined && evolutionState.pending.acknowledgedAt === undefined);
+  const nodeWithCache = node as
+    | (typeof node & { fromCache?: boolean; cacheSourceRunId?: string })
+    | undefined;
+  const streamWithCache = stream as (typeof stream & { cacheSourceRunId?: string }) | undefined;
+  const fromCache = stream?.fromCache === true || nodeWithCache?.fromCache === true;
+  const cacheSourceRunId = streamWithCache?.cacheSourceRunId ?? nodeWithCache?.cacheSourceRunId;
+  const fieldGap = data.typeState === 'warning';
+  const missingField = (data.inputPorts ?? [])
+    .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))
+    .find((key) => key.trim() !== '');
+  const fieldGapText =
+    missingField === undefined
+      ? '字段缺口：下游需要的字段上游未声明输出 · 点击定位'
+      : `字段缺口：下游需要「${missingField}」，上游未声明输出 · 点击定位`;
+  const evolutionFooterTone = evolutionRunning
+    ? 'border-accent/20 bg-accent-soft/50'
+    : evolutionPending
+      ? 'border-warning/30 bg-warning-soft/70'
+      : evolutionApplied
+        ? 'border-accent/25 bg-accent-soft/35'
+        : 'border-danger/30 bg-danger-soft/70';
   const [steering, setSteering] = useState(false);
   const [instruction, setInstruction] = useState('');
 
@@ -196,8 +240,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     hasBrowserCheckpoint ||
     stalled ||
     operatorTakeover ||
-    evolutionApplied ||
-    evolutionPending;
+    evolutionVisible;
 
   /*
    * The per-item progress line belongs *inside* the card it describes (Issue #52 stage B).
@@ -309,6 +352,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     skillUnavailable,
     evolutionApplied,
     evolutionPending,
+    evolutionRunning,
+    evolutionFailed,
+    evolutionUnread,
+    fromCache,
+    fieldGap,
   ]);
 
   const iconBg =
@@ -426,6 +474,19 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <ModelBadgeChip badge={data.modelBadge} />
             ) : null}
           </div>
+          {fromCache ? (
+            <span
+              data-cache-pill="true"
+              title={
+                cacheSourceRunId === undefined
+                  ? '已复用缓存结果（未重跑）'
+                  : `来源运行：${cacheSourceRunId}`
+              }
+              className="mt-1 inline-flex w-fit max-w-full items-center gap-1 rounded-full border border-border bg-card-artifact px-2 py-0.5 font-label-sm text-label-sm text-text-secondary"
+            >
+              <span className="truncate">已复用缓存结果（未重跑）</span>
+            </span>
+          ) : null}
           {diffBadge === null ? null : (
             <span
               className={`mt-1 inline-flex w-fit items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
@@ -445,61 +506,139 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         />
       ) : null}
 
-      {evolutionApplied || evolutionPending ? (
+      {fieldGap ? (
+        <button
+          type="button"
+          data-field-gap-warning="true"
+          title={fieldGapText}
+          className="nodrag nopan flex w-full min-w-0 flex-row items-center gap-1.5 rounded-[8px] border border-warning/40 bg-warning-soft px-2 py-1 text-left font-label-sm text-label-sm text-warning-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          onClick={() => {
+            if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+            else runtime.onSelectNode(id);
+          }}
+        >
+          <CardIcon name="warning" size={13} />
+          <span className="min-w-0 truncate">{fieldGapText}</span>
+        </button>
+      ) : null}
+
+      {evolutionVisible ? (
         <div
-          className="flex w-full min-w-0 flex-row flex-wrap items-center gap-1.5"
+          className={`flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap border-t px-3 py-1.5 ${evolutionFooterTone}`}
           data-evolution-badge-group="true"
         >
-          {evolutionApplied ? (
+          {evolutionRunning ? (
             <div
-              data-evolution-badge="applied"
-              className="nodrag nopan flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 rounded-[8px] border border-accent/30 bg-accent-soft/50 px-2 py-1 font-label-sm text-label-sm leading-tight text-accent-ink"
+              data-evolution-badge="evolving"
+              className="flex w-full min-w-0 flex-row items-center gap-1.5"
             >
-              <span className="whitespace-nowrap font-medium">已自动优化</span>
-              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
-                ·
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent-solid opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-accent-solid" />
               </span>
+              <span className="min-w-0 truncate font-label-sm text-label-sm font-medium text-accent-ink">
+                正在后台优化技能…
+              </span>
+            </div>
+          ) : evolutionPending ? (
+            <div
+              data-evolution-badge="pending"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-warning-ink">
+                  ⚠ 待确认优化
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                  />
+                ) : null}
+              </div>
               <button
                 type="button"
-                data-evolution-action="view-diff"
-                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                data-evolution-action="review"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-warning-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                 onClick={() => {
                   if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
                   else runtime.onSelectNode(id);
                 }}
               >
-                查看改动对比
+                去核对
               </button>
-              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
-                /
-              </span>
+            </div>
+          ) : evolutionApplied ? (
+            <div
+              data-evolution-badge="applied"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-accent-ink">
+                  ✨ 已自动优化
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-diff"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => {
+                  if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+                  else runtime.onSelectNode(id);
+                }}
+              >
+                查看改动
+              </button>
               <button
                 type="button"
                 data-evolution-action="restore"
                 disabled={readOnly}
-                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-inherit"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:no-underline"
                 onClick={() => {
                   if (!readOnly) runtime.onRestoreEvolution?.(id);
                 }}
               >
-                一键恢复上一版
+                一键恢复
               </button>
             </div>
-          ) : null}
-          {evolutionPending ? (
-            <button
-              type="button"
-              data-evolution-badge="pending"
-              className="nodrag nopan inline-flex w-fit items-center gap-1 whitespace-nowrap rounded-full border border-accent/30 bg-accent-soft/50 px-2 py-0.5 font-label-sm text-label-sm text-accent-ink hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-              onClick={() => {
-                if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
-                else runtime.onSelectNode(id);
-              }}
+          ) : (
+            <div
+              data-evolution-badge="failed"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
             >
-              <CardIcon name="auto_awesome" size={11} />
-              待查看优化建议
-            </button>
-          ) : null}
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-danger-ink">
+                  优化失败
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-reason"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-danger-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => {
+                  if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+                  else runtime.onSelectNode(id);
+                }}
+              >
+                查看原因
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
 

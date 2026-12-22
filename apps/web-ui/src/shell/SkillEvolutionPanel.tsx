@@ -108,7 +108,15 @@ function ScriptDiffDetails(props: { row: ScriptDiffRow }) {
           {CHANGE_LABEL[row.change]}
         </span>
       </summary>
-      <div className="mt-1.5 max-h-[180px] overflow-y-auto rounded-md border border-border/70 bg-surface p-2">
+      {updatedDiff?.degraded === true ? (
+        <p
+          data-skill-diff-degraded="true"
+          className="mt-1.5 font-body-sm text-body-sm text-warning-ink"
+        >
+          内容过长，已按行块展示
+        </p>
+      ) : null}
+      <div className="mt-1.5 max-h-[180px] overflow-x-auto overflow-y-auto rounded-md border border-border/70 bg-surface p-2">
         {updatedDiff !== null ? (
           <pre className="whitespace-pre-wrap break-words font-mono-sm text-mono-sm leading-relaxed text-text-primary">
             <DiffSegments segments={updatedDiff.segments} />
@@ -131,6 +139,8 @@ export function SkillPackageDiffView(props: {
   before: SkillVariantSnapshot | undefined;
   after: SkillVariantSnapshot | undefined;
   diff?: SkillPackageDiff | undefined;
+  /** The run's frozen variant baseline, when known; noted as 「本次运行实际版本」. */
+  baseVariant?: SkillVariantSnapshot | undefined;
 }) {
   const resolved = resolveSkillPackageDiff(props.before, props.after, props.diff);
   const beforeMarkdown = props.before?.skillMarkdown ?? '';
@@ -147,6 +157,15 @@ export function SkillPackageDiffView(props: {
 
   return (
     <div data-skill-package-diff="true" className="space-y-2">
+      {props.baseVariant === undefined ? null : (
+        <p
+          data-evolution-base-variant="true"
+          title="本次运行实际版本"
+          className="rounded-lg border border-border bg-surface-sunken/50 px-2 py-1 font-body-sm text-body-sm text-text-secondary"
+        >
+          本次运行实际版本（对比基线为生效前草稿）
+        </p>
+      )}
       {markdownDiff === null ? (
         <p
           data-skill-markdown-diff="unchanged"
@@ -160,10 +179,18 @@ export function SkillPackageDiffView(props: {
           data-skill-markdown-diff="changed"
           className="rounded-lg border border-border bg-surface-sunken/50 px-2 py-1.5"
         >
-          <summary className="cursor-pointer font-label-md text-label-md text-text-primary">
+          <summary className="cursor-pointer whitespace-nowrap font-label-md text-label-md text-text-primary">
             规范正文改动（共 {String(markdownDiff.count)} 处）
           </summary>
-          <div className="mt-1.5 max-h-[220px] overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-surface p-2 font-body-sm text-body-sm leading-relaxed text-text-primary">
+          {markdownDiff.degraded ? (
+            <p
+              data-skill-diff-degraded="true"
+              className="mt-1.5 font-body-sm text-body-sm text-warning-ink"
+            >
+              内容过长，已按行块展示
+            </p>
+          ) : null}
+          <div className="mt-1.5 max-h-[220px] overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-surface p-2 font-body-sm text-body-sm leading-relaxed text-text-primary">
             <DiffSegments segments={markdownDiff.segments} />
           </div>
         </details>
@@ -291,6 +318,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             before={pending.previousVariant}
             after={pending.proposedVariant}
             diff={pending.skillPackageDiff}
+            baseVariant={pending.baseVariant}
           />
           <div className="flex flex-wrap items-center gap-1.5">
             <button

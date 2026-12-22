@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   acceptSkillEvolutionProposal,
+  getSkillEvolutionRecord,
   getSkillEvolutionState,
+  listSkillEvolutionRecords,
+  markSkillEvolutionRecordsRead,
   rejectSkillEvolutionProposal,
   restoreSkillEvolutionNode,
 } from './api.js';
@@ -59,5 +62,50 @@ describe('Skill evolution API client', () => {
       nodeId: 'step-1',
       baseRevision: 5,
     });
+  });
+
+  it('lists records with graphId/cursor/unreadOnly and fetches one record by id', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ records: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await listSkillEvolutionRecords({ graphId: 'g 1' });
+    await listSkillEvolutionRecords({ graphId: 'g1', cursor: 'c2', unreadOnly: true });
+    await getSkillEvolutionRecord({ id: 'rec/1' });
+
+    const calls = fetchMock.mock.calls as Array<[string, RequestInit]>;
+    expect(calls.map(([url]) => url)).toEqual([
+      '/api/workbench/evolution/records?graphId=g+1',
+      '/api/workbench/evolution/records?graphId=g1&cursor=c2&unreadOnly=true',
+      '/api/workbench/evolution/records/proposal?id=rec%2F1',
+    ]);
+    expect(calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET']);
+  });
+
+  it('posts batch mark-as-read with ids or graphId', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ updated: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await markSkillEvolutionRecordsRead({ ids: ['rec-1', 'rec-2'] });
+    await markSkillEvolutionRecordsRead({ graphId: 'g1' });
+
+    const calls = fetchMock.mock.calls as Array<[string, RequestInit]>;
+    expect(calls.map(([url]) => url)).toEqual([
+      '/api/workbench/evolution/records/read',
+      '/api/workbench/evolution/records/read',
+    ]);
+    expect(JSON.parse(String(calls[0]?.[1].body))).toEqual({ ids: ['rec-1', 'rec-2'] });
+    expect(JSON.parse(String(calls[1]?.[1].body))).toEqual({ graphId: 'g1' });
   });
 });

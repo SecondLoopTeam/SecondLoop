@@ -1,0 +1,410 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Icon } from '../icons/Icon.js';
+import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
+import {
+  EVOLUTION_STATUS_LABEL,
+  EVOLUTION_STATUS_TONE,
+  evolutionRecordStatus,
+  evolutionRecordSummary,
+} from '../lib/evolution-status.js';
+import type { EvolutionDisplayStatus, EvolutionRecord } from '../lib/evolution-status.js';
+
+/**
+ * The right-hand 「技能优化记录」 drawer (Issue #68 D6 / E2).
+ *
+ * Lists every evolution record of the active draft newest-first with its status badge,
+ * source run tag and unread dot; clicking a row shows the precise diff (baseline is always
+ * the real pre-apply draft `previousVariant`) and a fixed bottom action bar whose buttons
+ * depend on the record's status. It shares the right dock with `NodeDetailDrawer`; the shell
+ * closes one before opening the other.
+ */
+
+export type EvolutionFilter = 'all' | 'unread' | 'pending' | 'applied' | 'rolled_back';
+
+const FILTER_LABEL: Record<EvolutionFilter, string> = {
+  all: '全部',
+  unread: '未读',
+  pending: '待确认',
+  applied: '已自动优化',
+  rolled_back: '已回退',
+};
+
+const FILTERS: readonly EvolutionFilter[] = [
+  'all',
+  'unread',
+  'pending',
+  'applied',
+  'rolled_back',
+];
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/** A locale-independent timestamp so tests and both themes render the same string. */
+export function formatEvolutionTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return `${String(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export interface SkillEvolutionRecordsDrawerProps {
+  records: readonly EvolutionRecord[];
+  unreadCount: number;
+  loading?: boolean;
+  error?: string | null;
+  /** Resolve a step node id to its display label. */
+  nodeLabel(nodeId: string): string;
+  /** Resolve a run id to its 1-based ordinal, when the run list already has it. */
+  runNumber?(runId: string): number | undefined;
+  /** A record to select on open (from a toast or run-history tag). */
+  focusRecordId?: string | null;
+  /** All records of a run to focus on open (from the run-history tag). */
+  focusRunId?: string | null;
+  onMarkAllRead(): Promise<void> | void;
+  onMarkRecordRead?(recordId: string): Promise<void> | void;
+  onAccept(proposalId: string): Promise<void> | void;
+  onReject(proposalId: string): Promise<void> | void;
+  onRestore(nodeId: string): Promise<void> | void;
+  onClose(): void;
+}
+
+type ActionKind = 'accept' | 'reject' | 'restore' | 'read';
+
+function matchesFilter(record: EvolutionRecord, filter: EvolutionFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'unread') return record.acknowledgedAt === undefined;
+  const status = evolutionRecordStatus(record);
+  if (filter === 'pending') return status === 'pending';
+  if (filter === 'applied') return status === 'applied';
+  return status === 'rolled_back';
+}
+
+function StatusBadge(props: { status: EvolutionDisplayStatus }) {
+  return (
+    <span
+      data-evolution-status-badge={props.status}
+      className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 font-label-sm text-label-sm font-medium ${EVOLUTION_STATUS_TONE[props.status]}`}
+    >
+      {EVOLUTION_STATUS_LABEL[props.status]}
+    </span>
+  );
+}
+
+export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerProps) {
+  const { records, nodeLabel } = props;
+  const [filter, setFilter] = useState<EvolutionFilter>('all');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<ActionKind | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const sorted = useMemo(
+    () =>
+      [...records].sort(
+        (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
+      ),
+    [records],
+  );
+
+  const visible = useMemo(
+    () => sorted.filter((record) => matchesFilter(record, filter)),
+    [sorted, filter],
+  );
+
+  // Pick the focused record when the drawer is opened from a toast / run-history tag, else
+  // keep the current selection if it still exists, else default to the newest record.
+  useEffect(() => {
+    if (props.focusRecordId !== null && props.focusRecordId !== undefined) {
+      if (records.some((record) => record.id === props.focusRecordId)) {
+        setSelectedId(props.focusRecordId);
+        return;
+      }
+    }
+    if (props.focusRunId !== null && props.focusRunId !== undefined) {
+      const match = sorted.find((record) => record.sourceRunId === props.focusRunId);
+      if (match !== undefined) {
+        setSelectedId(match.id);
+        return;
+      }
+    }
+    setSelectedId((current) => {
+      if (current !== null && records.some((record) => record.id === current)) return current;
+      return sorted[0]?.id ?? null;
+    });
+  }, [props.focusRecordId, props.focusRunId, records, sorted]);
+
+  const selected = useMemo(
+    () => visible.find((record) => record.id === selectedId) ?? sorted.find((record) => record.id === selectedId) ?? null,
+    [selectedId, sorted, visible],
+  );
+
+  const sourceRunLabel = (record: EvolutionRecord): string | null => {
+    if (record.sourceRunId === undefined || record.sourceRunId === '') return null;
+    const ordinal = props.runNumber?.(record.sourceRunId);
+    if (ordinal !== undefined) return `第 ${String(ordinal)} 次运行`;
+    return `运行 ${record.sourceRunId.slice(0, 8)}`;
+  };
+
+  const run = async (kind: ActionKind, action: () => Promise<void> | void): Promise<void> => {
+    if (busy !== null) return;
+    setBusy(kind);
+    setActionError(null);
+    try {
+      await action();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const selectRecord = (record: EvolutionRecord): void => {
+    setSelectedId(record.id);
+    setActionError(null);
+    if (record.acknowledgedAt === undefined && props.onMarkRecordRead !== undefined) {
+      void Promise.resolve(props.onMarkRecordRead(record.id)).catch(() => undefined);
+    }
+  };
+
+  const selectedStatus = selected === null ? null : evolutionRecordStatus(selected);
+
+  return (
+    <aside
+      data-skill-evolution-records-drawer="true"
+      aria-label="技能优化记录"
+      className="z-20 flex h-full w-[520px] max-w-[92vw] shrink-0 flex-col border-l border-border bg-surface-raised shadow-[-4px_0_16px_rgba(15,23,42,0.05)]"
+    >
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+        <div className="flex items-center gap-2">
+          <h2 className="font-headline-sm text-headline-sm font-semibold text-text-primary">
+            技能优化记录
+          </h2>
+          <span
+            data-evolution-unread-count="true"
+            className="rounded-full bg-accent-soft px-2 py-0.5 font-label-sm text-label-sm font-semibold text-accent-ink"
+          >
+            {String(props.unreadCount)} 条未读
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-evolution-action="mark-all-read"
+            disabled={props.unreadCount === 0 || busy !== null}
+            onClick={() => void run('read', () => props.onMarkAllRead())}
+            className="flex items-center gap-1 rounded-lg px-2 py-1 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Icon name="check_circle" size={15} />
+            <span>全部标为已读</span>
+          </button>
+          <button
+            type="button"
+            aria-label="关闭技能优化记录"
+            title="关闭抽屉"
+            onClick={props.onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+          >
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+      </header>
+
+      <div className="flex shrink-0 flex-col border-b border-border">
+        <div
+          role="tablist"
+          aria-label="状态筛选"
+          className="flex flex-wrap items-center gap-1.5 border-b border-border/60 bg-surface-sunken/40 px-4 py-2"
+        >
+          {FILTERS.map((item) => (
+            <button
+              key={item}
+              type="button"
+              role="tab"
+              aria-selected={filter === item}
+              data-evolution-filter={item}
+              onClick={() => setFilter(item)}
+              className={
+                filter === item
+                  ? 'rounded-full bg-accent-solid px-2.5 py-1 font-label-sm text-label-sm font-medium text-white'
+                  : 'rounded-full border border-border bg-surface px-2.5 py-1 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken'
+              }
+            >
+              {FILTER_LABEL[item]}
+            </button>
+          ))}
+        </div>
+
+        <div className="max-h-[290px] divide-y divide-border/50 overflow-y-auto">
+          {props.loading === true ? (
+            <p className="px-4 py-3 font-body-sm text-body-sm text-text-muted">正在加载记录…</p>
+          ) : null}
+          {props.loading !== true && props.error !== null && props.error !== undefined ? (
+            <p role="alert" className="px-4 py-3 font-body-sm text-body-sm text-danger-ink">
+              {props.error}
+            </p>
+          ) : null}
+          {props.loading !== true && visible.length === 0 ? (
+            <p data-evolution-records-empty="true" className="px-4 py-3 font-body-sm text-body-sm text-text-muted">
+              暂无技能优化记录。
+            </p>
+          ) : null}
+          {visible.map((record) => {
+            const status = evolutionRecordStatus(record);
+            const unread = record.acknowledgedAt === undefined;
+            const isSelected = record.id === selectedId;
+            const summary = evolutionRecordSummary(record);
+            const runLabel = sourceRunLabel(record);
+            return (
+              <button
+                key={record.id}
+                type="button"
+                data-evolution-record={record.id}
+                data-evolution-record-status={status}
+                aria-current={isSelected ? 'true' : undefined}
+                onClick={() => selectRecord(record)}
+                className={`flex w-full items-start gap-2.5 px-4 py-2.5 text-left transition-colors ${
+                  isSelected ? 'border-l-2 border-accent-solid bg-accent-soft/35' : 'hover:bg-surface-sunken/60'
+                }`}
+              >
+                <span
+                  data-evolution-unread-dot={unread ? 'true' : 'false'}
+                  title={unread ? '未读' : undefined}
+                  className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                    unread ? 'bg-accent-solid' : 'bg-transparent'
+                  }`}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="mb-0.5 flex items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5 truncate">
+                      <span className="truncate font-title-md text-title-md text-text-primary">
+                        {nodeLabel(record.nodeId)}
+                      </span>
+                      {runLabel === null ? null : (
+                        <span className="shrink-0 whitespace-nowrap font-mono-sm text-mono-sm text-text-secondary">
+                          · {runLabel}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-2">
+                      <StatusBadge status={status} />
+                      <span className="whitespace-nowrap font-body-sm text-body-sm text-text-secondary">
+                        {formatEvolutionTime(record.createdAt)}
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    data-evolution-record-summary="true"
+                    title={summary}
+                    className="block truncate font-body-sm text-body-sm text-text-secondary"
+                  >
+                    {summary}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col bg-surface">
+        {selected === null ? (
+          <p className="px-4 py-4 font-body-sm text-body-sm text-text-muted">
+            选择一条记录查看改动对比。
+          </p>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-title-md text-title-md text-text-primary">
+                  {nodeLabel(selected.nodeId)}
+                </span>
+                {selectedStatus === null ? null : <StatusBadge status={selectedStatus} />}
+              </div>
+              {sourceRunLabel(selected) === null ? null : (
+                <span className="whitespace-nowrap font-mono-sm text-mono-sm text-text-secondary">
+                  {sourceRunLabel(selected)}
+                </span>
+              )}
+            </div>
+            <p
+              data-evolution-detail-summary="true"
+              className="mb-2 break-words font-body-sm text-body-sm leading-snug text-text-primary"
+            >
+              {evolutionRecordSummary(selected)}
+            </p>
+            <SkillPackageDiffView
+              before={selected.previousVariant}
+              after={selected.proposedVariant}
+              diff={selected.skillPackageDiff}
+              baseVariant={selected.baseVariant}
+            />
+          </div>
+        )}
+
+        {actionError === null ? null : (
+          <p
+            role="alert"
+            data-evolution-drawer-error="true"
+            className="mx-4 mb-2 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+          >
+            {actionError}
+          </p>
+        )}
+
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-sunken/40 px-4">
+          {selected === null ? (
+            <span className="font-body-sm text-body-sm text-text-muted">无选中记录</span>
+          ) : selectedStatus === 'applied' ? (
+            <>
+              <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+                单节点回退不影响工作流其他步骤
+              </span>
+              <button
+                type="button"
+                data-evolution-action="restore"
+                disabled={busy !== null}
+                onClick={() =>
+                  void run('restore', () => props.onRestore(selected.nodeId))
+                }
+                className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md font-medium text-text-primary transition-all duration-150 hover:border-danger hover:bg-danger-soft/40 active:scale-95 disabled:opacity-40"
+              >
+                <Icon name="undo" size={16} />
+                <span>{busy === 'restore' ? '恢复中…' : '一键恢复上一版'}</span>
+              </button>
+            </>
+          ) : selectedStatus === 'pending' ? (
+            <>
+              <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+                尚未生效，请核对后决定
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  data-evolution-action="reject"
+                  disabled={busy !== null}
+                  onClick={() => void run('reject', () => props.onReject(selected.id))}
+                  className="flex h-8 items-center justify-center rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+                >
+                  {busy === 'reject' ? '忽略中…' : '忽略'}
+                </button>
+                <button
+                  type="button"
+                  data-evolution-action="accept"
+                  disabled={busy !== null}
+                  onClick={() => void run('accept', () => props.onAccept(selected.id))}
+                  className="flex h-8 items-center justify-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+                >
+                  {busy === 'accept' ? '采纳中…' : '采纳'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <span data-evolution-readonly="true" className="font-body-sm text-body-sm text-text-muted">
+              该记录为只读，无可用操作
+            </span>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}

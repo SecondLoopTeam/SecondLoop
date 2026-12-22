@@ -65,6 +65,11 @@ export interface TopBarProps {
   onOpenDeliverables(): void;
   onToggleTheme(): void;
   onOpenSettings(): void;
+  /** Evolution records entry (Issue #68): unread badge count, running pulse and drawer state. */
+  evolutionUnreadCount?: number;
+  evolutionRunning?: boolean;
+  evolutionDrawerOpen?: boolean;
+  onOpenEvolutionRecords?(): void;
 }
 
 const RUN_TONE_DOT: Record<TopBarProps['runTone'], string> = {
@@ -185,6 +190,7 @@ export function TopBar(props: TopBarProps) {
         {props.buildSlot ?? null}
         <button
           type="button"
+          data-run-menu-trigger="true"
           onClick={props.onOpenRunMenu}
           className="flex h-11 min-w-0 max-w-[52%] items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-xs font-label-md text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7 md:max-w-[128px] md:min-w-[72px] md:shrink-0"
         >
@@ -240,6 +246,42 @@ export function TopBar(props: TopBarProps) {
             }
           />
         )}
+
+        <button
+          type="button"
+          data-evolution-entry="true"
+          data-evolution-active={props.evolutionDrawerOpen === true ? 'true' : 'false'}
+          aria-label={
+            (props.evolutionUnreadCount ?? 0) > 0
+              ? `技能优化，${String(props.evolutionUnreadCount)} 条未读`
+              : '技能优化'
+          }
+          title="打开技能优化记录"
+          onClick={() => props.onOpenEvolutionRecords?.()}
+          className={`flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 md:h-7 md:min-w-0 md:justify-start ${
+            props.evolutionDrawerOpen === true
+              ? 'border border-accent/30 bg-accent-soft text-accent-ink'
+              : 'border border-border bg-surface text-text-primary hover:bg-surface-sunken'
+          }`}
+        >
+          <Icon name="auto_awesome" size={14} />
+          {props.evolutionRunning === true ? (
+            <span
+              data-evolution-running="true"
+              aria-label="正在后台优化技能"
+              className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-solid"
+            />
+          ) : null}
+          <span>技能优化</span>
+          {(props.evolutionUnreadCount ?? 0) > 0 ? (
+            <span
+              data-evolution-unread-badge="true"
+              className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent-solid px-1 font-label-sm text-label-sm font-semibold text-white"
+            >
+              {props.evolutionUnreadCount}
+            </span>
+          ) : null}
+        </button>
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 

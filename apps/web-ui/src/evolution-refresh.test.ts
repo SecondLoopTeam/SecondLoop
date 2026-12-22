@@ -2,13 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { SkillEvolutionNodeState } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 import {
-  EVOLUTION_POLL_WINDOW_MS,
+  EVOLUTION_FOLLOW_WINDOW_MS,
+  evolutionFollowAnchorMs,
   evolutionPollDelayMs,
   evolutionStateChanged,
   isEvolutionRevisionConflict,
 } from './evolution-refresh.js';
 
-describe('evolutionPollDelayMs (P1-5)', () => {
+describe('evolutionPollDelayMs (P1-5 / Issue #68 D6)', () => {
   it('uses the 2s/4s/8s/15s backoff and clamps at 15s', () => {
     expect(evolutionPollDelayMs(0, 0)).toBe(2_000);
     expect(evolutionPollDelayMs(2_000, 1)).toBe(4_000);
@@ -18,14 +19,44 @@ describe('evolutionPollDelayMs (P1-5)', () => {
     expect(evolutionPollDelayMs(30_000, 99)).toBe(15_000);
   });
 
-  it('stops once the bounded window has elapsed', () => {
-    expect(evolutionPollDelayMs(EVOLUTION_POLL_WINDOW_MS - 1, 0)).toBe(2_000);
-    expect(evolutionPollDelayMs(EVOLUTION_POLL_WINDOW_MS, 0)).toBeNull();
-    expect(evolutionPollDelayMs(EVOLUTION_POLL_WINDOW_MS + 1, 0)).toBeNull();
+  it('does not stop early at the old 90s bound — keeps tracking past 90s', () => {
+    expect(evolutionPollDelayMs(90_001, 0)).toBe(2_000);
+    expect(evolutionPollDelayMs(5 * 60_000, 3)).toBe(15_000);
+  });
+
+  it('stops once the 10-minute follow window has elapsed', () => {
+    expect(evolutionPollDelayMs(EVOLUTION_FOLLOW_WINDOW_MS - 1, 0)).toBe(2_000);
+    expect(evolutionPollDelayMs(EVOLUTION_FOLLOW_WINDOW_MS, 0)).toBeNull();
+    expect(evolutionPollDelayMs(EVOLUTION_FOLLOW_WINDOW_MS + 1, 0)).toBeNull();
+  });
+
+  it('keeps polling while an attempt is still running, even past the window', () => {
+    expect(
+      evolutionPollDelayMs(EVOLUTION_FOLLOW_WINDOW_MS + 1, 4, { active: true }),
+    ).toBe(15_000);
+    expect(evolutionPollDelayMs(EVOLUTION_FOLLOW_WINDOW_MS + 1, 4, { active: false })).toBeNull();
+  });
+
+  it('has a 10 minute follow window', () => {
+    expect(EVOLUTION_FOLLOW_WINDOW_MS).toBe(600_000);
   });
 });
 
-describe('evolutionStateChanged (P1-5)', () => {
+describe('evolutionFollowAnchorMs', () => {
+  it('takes the later of run terminal and node finish times', () => {
+    expect(evolutionFollowAnchorMs({ runTerminalAt: 1_000, nodeFinishedAts: [500, 2_000] })).toBe(
+      2_000,
+    );
+    expect(evolutionFollowAnchorMs({ runTerminalAt: 3_000, nodeFinishedAts: [500, 2_000] })).toBe(
+      3_000,
+    );
+    expect(evolutionFollowAnchorMs({ runTerminalAt: 1_000 })).toBe(1_000);
+    expect(evolutionFollowAnchorMs({ nodeFinishedAts: [null, 2_500] })).toBe(2_500);
+    expect(evolutionFollowAnchorMs({})).toBeNull();
+  });
+});
+
+describe('evolutionStateChanged (P1-5 / Issue #68 D6)', () => {
   const base: Record<string, SkillEvolutionNodeState> = {
     's-1': {
       pending: {
@@ -69,6 +100,60 @@ describe('evolutionStateChanged (P1-5)', () => {
     };
     expect(evolutionStateChanged({}, applied)).toBe(true);
     expect(evolutionStateChanged(base, applied)).toBe(true);
+  });
+
+  it('detects unreadCount changes and read acknowledgements', () => {
+    const unread: Record<string, SkillEvolutionNodeState> = {
+      's-1': { ...base['s-1']!, unreadCount: 1 },
+    };
+    expect(evolutionStateChanged(base, unread)).toBe(true);
+
+    const acknowledged: Record<string, SkillEvolutionNodeState> = {
+      's-1': {
+        pending: { ...base['s-1']!.pending!, acknowledgedAt: '2026-01-02T00:00:00.000Z' },
+      },
+    };
+    expect(evolutionStateChanged(base, acknowledged)).toBe(true);
+  });
+
+  it('detects a new or changed running attempt and the latest attempt status', () => {
+    const running: Record<string, SkillEvolutionNodeState> = {
+      's-1': {
+        ...base['s-1']!,
+        running: { attemptId: 'att-1', startedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    };
+    expect(evolutionStateChanged(base, running)).toBe(true);
+    expect(evolutionStateChanged(running, structuredClone(running))).toBe(false);
+
+    const changedAttempt: Record<string, SkillEvolutionNodeState> = {
+      's-1': {
+        ...base['s-1']!,
+        running: { attemptId: 'att-2', startedAt: '2026-01-01T00:00:01.000Z' },
+      },
+    };
+    expect(evolutionStateChanged(running, changedAttempt)).toBe(true);
+
+    const attemptFailed = {
+      's-1': {
+        ...base['s-1']!,
+        attempts: [{ id: 'att-1', status: 'failed' }],
+      },
+    } as unknown as Record<string, SkillEvolutionNodeState>;
+    const attemptRunning = {
+      's-1': {
+        ...base['s-1']!,
+        attempts: [{ id: 'att-1', status: 'running' }],
+      },
+    } as unknown as Record<string, SkillEvolutionNodeState>;
+    expect(evolutionStateChanged(attemptRunning, attemptFailed)).toBe(true);
+  });
+
+  it('detects a new first record id in the records list', () => {
+    const before = [{ id: 'rec-1' }];
+    const after = [{ id: 'rec-2' }, { id: 'rec-1' }];
+    expect(evolutionStateChanged(base, structuredClone(base), before, after)).toBe(true);
+    expect(evolutionStateChanged(base, structuredClone(base), before, before)).toBe(false);
   });
 });
 
