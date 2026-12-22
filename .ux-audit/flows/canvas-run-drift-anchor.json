@@ -1,0 +1,30 @@
+{
+  "targetType": "web",
+  "name": "canvas-run-drift-anchor",
+  "description": "整理画布后运行工作流连线保持水平（方案 A：固定头部锚点 ANCHOR_Y=24px）：demo 图点「整理画布」→ 点「运行整图」→ 等待运行结束，校验画布无重叠、节点文案与运行完成；fork 图点「整理画布」后校验分支 pill 文案、hover 分支 pill 无报错、画布无重叠。前置：隔离库存在 canvas-drift-demo 与 canvas-drift-fork 两张图，模型指向 mock（避免真实额度）。",
+  "url": "{{baseUrl}}/?graph=canvas-drift-demo",
+  "steps": [
+    { "name": "viewport-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open-demo", "action": "goto", "url": "{{baseUrl}}/?graph=canvas-drift-demo" },
+    { "name": "settle-demo", "action": "wait", "ms": 3000 },
+    { "name": "tidy-demo", "action": "click", "target": "整理画布" },
+    { "name": "tidy-wait", "action": "wait", "ms": 1500 },
+    { "name": "demo-nodes", "action": "assert", "expect": { "text": "写小红书文案" } },
+    { "name": "demo-overlap-idle", "action": "assert", "probe": ["overlap"], "screenshot": "viewport" },
+    { "name": "run-demo", "action": "click", "target": "button[title=\"运行整图\"]" },
+    { "name": "run-wait", "action": "wait", "ms": 1500 },
+    { "name": "run-shot", "action": "assert", "expect": { "text": "运行" }, "screenshot": "viewport" },
+    { "name": "run-finish-wait", "action": "wait", "ms": 12000 },
+    { "name": "run-done", "action": "assert", "expect": { "text": "已完成" } },
+    { "name": "demo-overlap-done", "action": "assert", "probe": ["overlap"], "screenshot": "viewport" },
+    { "name": "open-fork", "action": "goto", "url": "{{baseUrl}}/?graph=canvas-drift-fork" },
+    { "name": "settle-fork", "action": "wait", "ms": 3000 },
+    { "name": "tidy-fork", "action": "click", "target": "整理画布" },
+    { "name": "tidy-fork-wait", "action": "wait", "ms": 1500 },
+    { "name": "fork-pill-ok", "action": "assert", "expect": { "text": "审核通过" } },
+    { "name": "fork-pill-redo", "action": "assert", "expect": { "text": "退回重写" } },
+    { "name": "fork-overlap", "action": "assert", "probe": ["overlap"], "screenshot": "viewport" },
+    { "name": "fork-hover-pill", "action": "hover", "target": "[data-fork-handles=\"true\"] > div:nth-child(1)" },
+    { "name": "fork-hover-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

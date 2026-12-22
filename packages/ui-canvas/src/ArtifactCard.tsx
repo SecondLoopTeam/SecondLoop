@@ -20,6 +20,7 @@ import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import { CardIcon } from './icons.js';
+import { NODE_ANCHOR_Y } from './node-size.js';
 import type { CardIconName } from './icons.js';
 
 /**
@@ -439,7 +440,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
   if (foldedReason && !expandedPruned) {
     return (
-      <article
+      <div className="relative">
+        <article
         className="slc-node--pruned group relative flex h-[44px] w-[276px] items-center rounded-[8px] border border-dashed border-border-step bg-surface-sunken/70 px-3"
         data-node-id={id}
         data-node-kind="artifact"
@@ -448,16 +450,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         aria-label={`${data.label} — 已跳过`}
         onClick={stopControlClick}
       >
-        <Handle
-          type="target"
-          position={Position.Left}
-          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
-        />
-        <Handle
-          type="source"
-          position={Position.Right}
-          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
-        />
         <div className="flex w-full items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             <CardIcon name="call_split" size={14} className="shrink-0 text-skip-ink" />
@@ -488,7 +480,20 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             </button>
           </div>
         </div>
-      </article>
+        </article>
+        <Handle
+          type="target"
+          position={Position.Left}
+          style={{ top: NODE_ANCHOR_Y }}
+          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
+        />
+        <Handle
+          type="source"
+          position={Position.Right}
+          style={{ top: NODE_ANCHOR_Y }}
+          className="!h-2.5 !w-2.5 !border-2 !border-border-step !bg-surface"
+        />
+      </div>
     );
   }
 
@@ -501,7 +506,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const mediaBadge = mediaCornerBadge(data);
 
   return (
-    <article
+    <div className="relative">
+      <article
       className={[
         'group relative w-[276px] rounded-[6px] bg-card-artifact',
         surface,
@@ -519,17 +525,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       aria-label={`${data.label} — ${MEDIA_LABEL[data.media]}`}
       onClick={stopControlClick}
     >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
-        style={
-          receivesConnection
-            ? { boxShadow: '0 0 0 3px var(--sl-success-soft), 0 0 0 1px var(--sl-success)' }
-            : undefined
-        }
-      />
-
       {/*
        * The floating action bar, hidden until the card is hovered or selected.
        *
@@ -978,12 +973,31 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         </footer>
       )}
 
+      </article>
+
+      {/*
+       * Handles live beside the bordered article in a borderless relative wrapper, so their
+       * fixed top offset is measured from the node's outer top edge and a 1px/2px border
+       * (or the selected state's wider border) cannot shift the anchor.
+       */}
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
+        style={{
+          top: NODE_ANCHOR_Y,
+          ...(receivesConnection
+            ? { boxShadow: '0 0 0 3px var(--sl-success-soft), 0 0 0 1px var(--sl-success)' }
+            : {}),
+        }}
+      />
       <Handle
         type="source"
         position={Position.Right}
+        style={{ top: NODE_ANCHOR_Y }}
         className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
       />
-    </article>
+    </div>
   );
 }
 
