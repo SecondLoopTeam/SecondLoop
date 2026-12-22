@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
-import { artifacts, runs, skillRunInsights } from '@secondloop/db/schema';
+import { readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { and, desc, eq } from 'drizzle-orm';
+import {
+  artifacts,
+  runs,
+  skillEvolutionProposals,
+  skillRunInsights,
+} from '@secondloop/db/schema';
 import { knownRunSecrets } from '@secondloop/adapters-selfhost';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import {
@@ -23,7 +30,10 @@ import {
   type SkillEvolutionCandidate,
   type SkillEvolutionGateFailure,
   type SkillEvolutionGateOptions,
+  type SkillEvolutionGateResult,
+  type SkillEvolutionSelfTestReplay,
 } from './skill-evolve-guard.js';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import {
   buildSkillEvolvePrompt,
   normalizeProposedSkillVariant,
@@ -31,10 +41,14 @@ import {
   SkillEvolveOutputError,
 } from './skill-evolve-prompt.js';
 import {
+  EVOLUTION_BRAKE_FAILURE_THRESHOLD,
+  EVOLUTION_MIN_INTERVAL_MS,
   appliedProposalForFingerprint,
   claimNextAbsorbEntry,
   enqueueAbsorbEntry,
+  finishSkillEvolutionAttempt,
   insightFingerprint,
+  listRecentSkillEvolutionAttempts,
   loadAbsorbEntryStatus,
   loadRunNodeVariantOverride,
   markAbsorbEntry,
@@ -42,9 +56,13 @@ import {
   recordRunNodeVariantOverride,
   releaseEvolutionClaim,
   renewEvolutionClaim,
+  startSkillEvolutionAttempt,
+  supersedeStalePendingProposals,
   tryAcquireEvolutionClaim,
   type AbsorbEntryStatus,
 } from './skill-evolve-runtime.js';
+
+export { EVOLUTION_MIN_INTERVAL_MS } from './skill-evolve-runtime.js';
 
 /**
  * Issue #42 WP5: the background, asynchronous Skill evolution engine.
@@ -485,6 +503,63 @@ export async function executeSkillEvolution(
  * when an applied proposal already answers the same evidence, merged into the newest variant
  * otherwise. A failed drain never changes the caller's own result.
  */
+interface AttemptContext {
+  id: string;
+  startedAt: Date;
+  finished: boolean;
+}
+
+async function beginEvolutionAttempt(
+  deps: Dependencies,
+  request: SkillEvolutionRequest,
+): Promise<AttemptContext | null> {
+  const runRows = await deps.db
+    .select({ workspaceId: runs.workspaceId, graphId: runs.graphId })
+    .from(runs)
+    .where(eq(runs.id, request.runId))
+    .limit(1);
+  const run = runRows[0];
+  if (run === undefined) return null;
+  const fingerprint = await fingerprintForRequest(deps, request).catch(() => null);
+  const started = await startSkillEvolutionAttempt(deps.db, {
+    workspaceId: run.workspaceId,
+    graphId: run.graphId,
+    nodeId: request.nodeId,
+    runId: request.runId,
+    attempt: request.attempt,
+    ...(request.itemKey === undefined ? {} : { itemKey: request.itemKey }),
+    ...(fingerprint === null ? {} : { insightFingerprint: fingerprint }),
+  });
+  return { id: started.id, startedAt: started.startedAt, finished: false };
+}
+
+async function finishAttemptContext(
+  deps: Dependencies,
+  context: AttemptContext,
+  params: {
+    status: 'applied' | 'pending' | 'failed' | 'skipped';
+    reasonCode?: string;
+    reasonMessage?: string;
+    gateStatus?: string;
+    gateSummary?: Record<string, unknown>;
+    rounds?: number;
+    durationMs?: number;
+  },
+): Promise<void> {
+  if (context.finished) return;
+  context.finished = true;
+  await finishSkillEvolutionAttempt(deps.db, {
+    id: context.id,
+    ...params,
+    durationMs: params.durationMs ?? Date.now() - context.startedAt.getTime(),
+    finishedAt: new Date(),
+  }).catch((error: unknown) => {
+    console.error(
+      `[skill-evolve] failed to record attempt ${context.id}: ${errorMessage(error)}`,
+    );
+  });
+}
+
 async function runSerializedEvolution(
   deps: Dependencies,
   request: SkillEvolutionRequest,
@@ -493,7 +568,9 @@ async function runSerializedEvolution(
   const token = randomUUID();
 
   /** The body a claim holder runs: settle-or-evolve this attempt, then drain the queue. */
-  const runAsClaimHolder = async (): Promise<SkillEvolutionRunResult> => {
+  const runAsClaimHolder = async (
+    context: AttemptContext | null,
+  ): Promise<SkillEvolutionRunResult> => {
     // A replayed delivery of an attempt the previous writer's drain already settled must not
     // evolve the same evidence a second time on the newer base: the queue row is the record of
     // that decision, and it is only written by a claim holder.
@@ -504,9 +581,16 @@ async function runSerializedEvolution(
       attempt: request.attempt,
     });
     if (settled !== null && settled !== 'pending' && settled !== 'absorbing') {
+      if (context !== null) {
+        await finishAttemptContext(deps, context, {
+          status: 'skipped',
+          reasonCode: 'already_settled',
+          reasonMessage: `该尝试已由之前的优化处理（${settled}）`,
+        });
+      }
       return { status: 'skipped', reason: `already ${settled} by an earlier evolution` };
     }
-    const result = await runSkillEvolutionOnce(deps, request, options, token);
+    const result = await runSkillEvolutionOnce(deps, request, options, token, context);
     return await drainAbsorbPool(
       deps,
       request,
@@ -526,7 +610,20 @@ async function runSerializedEvolution(
   });
   if (acquired) {
     try {
-      return await runAsClaimHolder();
+      const context = await beginEvolutionAttempt(deps, request);
+      try {
+        return await runAsClaimHolder(context);
+      } catch (error) {
+        if (context !== null && !context.finished) {
+          await finishAttemptContext(deps, context, {
+            status: 'failed',
+            reasonCode: 'exception',
+            reasonMessage: `优化执行异常：${errorMessage(error)}`,
+            durationMs: Date.now() - context.startedAt.getTime(),
+          });
+        }
+        throw error;
+      }
     } finally {
       await releaseEvolutionClaim(deps.db, {
         runId: request.runId,
@@ -695,22 +792,38 @@ async function drainAbsorbPool(
         });
         continue;
       }
-      const absorbed = await runSkillEvolutionOnce(
-        deps,
-        {
-          runId: request.runId,
-          nodeId: request.nodeId,
-          attempt: entry.attempt,
-          ...(entry.itemKey === '' ? {} : { itemKey: entry.itemKey }),
-        },
-        options.mergeWith === undefined && ownResult?.summary === undefined
-          ? options
-          : {
-              ...options,
-              ...(ownResult?.summary === undefined ? {} : { mergeWith: ownResult.summary }),
-            },
-        claimToken,
-      );
+      const entryRequest = {
+        runId: request.runId,
+        nodeId: request.nodeId,
+        attempt: entry.attempt,
+        ...(entry.itemKey === '' ? {} : { itemKey: entry.itemKey }),
+      };
+      const context = await beginEvolutionAttempt(deps, entryRequest);
+      let absorbed: SkillEvolutionRunResult;
+      try {
+        absorbed = await runSkillEvolutionOnce(
+          deps,
+          entryRequest,
+          options.mergeWith === undefined && ownResult?.summary === undefined
+            ? options
+            : {
+                ...options,
+                ...(ownResult?.summary === undefined ? {} : { mergeWith: ownResult.summary }),
+              },
+          claimToken,
+          context,
+        );
+      } catch (error) {
+        if (context !== null && !context.finished) {
+          await finishAttemptContext(deps, context, {
+            status: 'failed',
+            reasonCode: 'exception',
+            reasonMessage: `优化执行异常：${errorMessage(error)}`,
+            durationMs: Date.now() - context.startedAt.getTime(),
+          });
+        }
+        throw error;
+      }
       if (own === undefined) ownResult = absorbed;
       await markAbsorbEntry(deps.db, {
         ...entry,
@@ -764,307 +877,608 @@ async function drainAbsorbPool(
   return ownResult ?? { status: 'skipped', reason: 'absorb pool drained' };
 }
 
+/** Find the newest real-run workdir's `input/` directory for `<runId>-<nodeId>-<attempt>-`. */
+export async function findLatestReplayInputDir(
+  workdirRoot: string,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<string | null> {
+  const prefix = `${runId}-${nodeId}-${attempt}-`;
+  let entries;
+  try {
+    entries = await readdir(workdirRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const candidates: Array<{ dir: string; mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    const dir = join(workdirRoot, entry.name);
+    const info = await stat(dir).catch(() => null);
+    if (info !== null && info.isDirectory()) candidates.push({ dir, mtimeMs: info.mtimeMs });
+  }
+  candidates.sort((left, right) => {
+    if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+    return right.dir.localeCompare(left.dir);
+  });
+  for (const candidate of candidates) {
+    const inputDir = join(candidate.dir, 'input');
+    const info = await stat(inputDir).catch(() => null);
+    if (info !== null && info.isDirectory()) return inputDir;
+  }
+  return null;
+}
+
+/** Resolve Gate 3 replay input; a missing workdir degrades to empty input without failing. */
+export async function resolveSelfTestReplay(
+  deps: Dependencies,
+  params: { runId: string; nodeId: string; attempt: number },
+): Promise<SkillEvolutionSelfTestReplay> {
+  const root = deps.config.workdirRoot;
+  if (typeof root !== 'string' || root === '') return { degraded: true };
+  const inputDir = await findLatestReplayInputDir(
+    root,
+    params.runId,
+    params.nodeId,
+    params.attempt,
+  ).catch(() => null);
+  return inputDir === null ? { degraded: true } : { inputDir };
+}
+
+function buildAttemptGateSummary(params: {
+  gateResult?: SkillEvolutionGateResult;
+  replay?: SkillEvolutionSelfTestReplay;
+  definitionFingerprint: string;
+}): Record<string, unknown> {
+  const gateSummary = params.gateResult?.summary ?? {};
+  const summary: Record<string, unknown> = {
+    ...gateSummary,
+    manifestChecked: gateSummary.manifestChecked ?? false,
+    ...(params.replay?.degraded === true ? { degraded: true } : {}),
+    definitionFingerprint: params.definitionFingerprint,
+  };
+  if (params.gateResult !== undefined && !params.gateResult.ok) {
+    summary.failures = params.gateResult.failures.map((failure) => ({
+      gate: failure.gate,
+      ...(failure.script === undefined ? {} : { script: failure.script }),
+      message: failure.message,
+    }));
+  }
+  return summary;
+}
+
 async function runSkillEvolutionOnce(
   deps: Dependencies,
   request: SkillEvolutionRequest,
   options: SkillEvolutionEngineOptions,
   claimToken?: string,
+  context?: AttemptContext | null,
 ): Promise<SkillEvolutionRunResult> {
   const { runId, nodeId, attempt, itemKey } = request;
-
-  const insightRows = await deps.db
-    .select()
-    .from(skillRunInsights)
-    .where(
-      and(
-        eq(skillRunInsights.runId, runId),
-        eq(skillRunInsights.nodeId, nodeId),
-        eq(skillRunInsights.itemKey, itemKey ?? ''),
-        eq(skillRunInsights.attempt, attempt),
-      ),
-    )
-    .limit(1);
-  const insight = insightRows[0];
-  if (insight === undefined) {
-    return { status: 'skipped', reason: 'no skill_run_insights row for attempt' };
-  }
-
-  const runRows = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
-  const run = runRows[0];
-  if (run === undefined) {
-    return { status: 'skipped', reason: 'run row missing' };
-  }
-
-  const draft = await deps.workbench.load(run.workspaceId, run.graphId);
-  if (draft === null) {
-    return { status: 'skipped', reason: 'workbench draft missing' };
-  }
-  const node = draft.graph.nodes.find((candidate) => candidate.id === nodeId);
-  if (node === undefined || node.nodeType !== 'step') {
-    return { status: 'skipped', reason: 'step node missing from draft' };
-  }
-
-  // Base version selection (Issue #52 stage B). The evolution must start from the variant the
-  // RUN is actually executing — plus anything this run already landed — not from whatever the
-  // draft happens to hold now. Reading the draft made an operator edit made *before* the run
-  // the base of an auto-apply, which then overwrote the version the batch was running on.
-  const snapshotNode = (run.graphSnapshot as GraphIR | null)?.nodes?.find(
-    (candidate) => candidate.id === nodeId,
-  );
-  if (snapshotNode === undefined || snapshotNode.nodeType !== 'step') {
-    return { status: 'skipped', reason: 'step node missing from the run snapshot' };
-  }
-  const snapshotVariant = (snapshotNode as StepNode).skillRef?.variant;
-  const appliedOverride = await loadRunNodeVariantOverride(deps.db, runId, nodeId);
-  // The draft is only a fallback for a run whose snapshot froze the public skill before the
-  // step was given its private variant; whenever the snapshot carries one, that is the base.
-  const baseVariant: SkillVariantOverride | undefined =
-    appliedOverride?.variant ?? snapshotVariant ?? node.skillRef?.variant;
-  if (baseVariant === undefined) {
-    return { status: 'skipped', reason: 'step node has no draft-private variant' };
-  }
-
-  const previousVariant: SkillVariantPackage = {
-    skillMarkdown: baseVariant.skillMarkdown,
-    scripts: { ...(baseVariant.scripts ?? {}) },
-  };
-  const baseVariantHash = appliedOverride?.variantHash ?? skillVariantHash(baseVariant);
-  const draftVariant = node.skillRef?.variant;
-  /**
-   * The draft no longer carries the version this candidate is derived from — a manual edit, a
-   * rollback, or a draft that never matched the frozen snapshot. The candidate is then staged
-   * `pending` instead of applied (Issue #42 hand-edit protection, extended in stage B): the
-   * operator's version always wins, and adopting the suggestion stays an explicit act.
-   */
-  const manualEditDetected =
-    draftVariant === undefined || skillVariantHash(draftVariant) !== baseVariantHash;
-  // The draft revision this `previousVariant` was read at: the model call and the gates run
-  // after this point, so an operator edit landing meanwhile must make apply stage `pending`
-  // instead of overwriting that edit.
-  const expectedBaseRevision = draft.revision;
-  /**
-   * The output data contract the batch is frozen with (red line, Issue #52 stage B): the run
-   * snapshot's ports, compared against what an apply would write (the draft variant's ports).
-   */
-  const runtimeOutputs = (snapshotNode as StepNode).outputs;
-  const proposedOutputs = draftVariant?.outputs ?? node.outputs;
-  const evidenceFingerprint = insightFingerprint({
-    outcome: insight.outcome,
-    triggerReason: insight.triggerReason,
-    signals: insight.signals,
-    summary: insight.summary,
-  });
-  const knownOneTimeValues = await collectKnownOneTimeValues(deps, {
-    runId,
-    workspaceId: run.workspaceId,
-    blackboard: run.blackboardSnapshot,
-    previousSkillMarkdown: previousVariant.skillMarkdown,
-  });
-
-  let feedback: string[] = [];
-  let lastFailure = '未能生成候选变体';
-  let attempts = 0;
-  // No fixed repair-round cap: keep feeding failures back until the model converges or
-  // repeats a failure it already produced (a no-progress loop), which is not an artificial
-  // count limit but a guard against burning calls forever on an identical answer.
-  const seenFailures = new Set<string>();
-  const seenOutputs = new Set<string>();
-  const seenVariantHashes = new Set<string>();
-  const normalizeFailureKey = (failure: string): string =>
-    failure
-      .replace(/sl-skill-syntax-[A-Za-z0-9_-]+/gu, 'sl-skill-syntax-<tmp>')
-      // Gate 3 self-test temp paths carry a random suffix too; normalize the same way.
-      .replace(/selftest-[A-Za-z0-9_-]+/gu, 'selftest-<tmp>');
-  const recordFailure = (failure: string, entries: string[], keyOverride?: string): boolean => {
-    lastFailure = failure;
-    const key = keyOverride ?? normalizeFailureKey(failure);
-    if (seenFailures.has(key)) return false;
-    seenFailures.add(key);
-    feedback = entries;
-    return true;
-  };
-  const ensureClaim = async (phase: string): Promise<void> => {
-    if (claimToken === undefined) return;
-    const renewed = await renewEvolutionClaim(deps.db, { runId, nodeId, token: claimToken });
-    if (!renewed) throw new Error(`evolution claim lost before ${phase}`);
+  const finish = async (
+    status: 'applied' | 'pending' | 'failed' | 'skipped',
+    details: {
+      reasonCode?: string;
+      reasonMessage?: string;
+      gateStatus?: string;
+      gateSummary?: Record<string, unknown>;
+      rounds?: number;
+      durationMs?: number;
+    },
+  ): Promise<void> => {
+    if (context === undefined || context === null) return;
+    await finishAttemptContext(deps, context, { status, ...details });
   };
 
-  for (let round = 0; ; round += 1) {
-    attempts = round + 1;
-    // Renew before each potentially long round so the single-writer lease never expires
-    // under a legitimate multi-round repair loop; a lost claim stops before writing.
-    await ensureClaim(`round ${String(attempts)}`);
-    const prompt = buildSkillEvolvePrompt({
-      previousVariant,
-      insights: {
-        summary: insight.summary,
-        signals: insight.signals,
-        outcome: insight.outcome,
-        triggerReason: insight.triggerReason,
-      },
-      ...(feedback.length === 0 ? {} : { feedback }),
-      ...(options.mergeWith === undefined || options.mergeWith === ''
-        ? {}
-        : { mergeWith: options.mergeWith }),
-    });
-
-    let outputText: string;
-    try {
-      const reply = await deps.llmGateway.invokeFastNode({
-        actorId: deps.config.actorId ?? 'operator',
-        // Issue #62/4B: post-run optimisation is a light step on the main agent's default llm at
-        // its lowest reasoning tier; the separate fast-text slot is gone.
-        modelRef: '',
-        profile: 'light',
-        messages: [{ role: 'user', content: prompt }],
-        // No artificial output cap: the model/harness decides.
-        budget: {},
-        onDelta: async () => {},
+  try {
+    const insightRows = await deps.db
+      .select()
+      .from(skillRunInsights)
+      .where(
+        and(
+          eq(skillRunInsights.runId, runId),
+          eq(skillRunInsights.nodeId, nodeId),
+          eq(skillRunInsights.itemKey, itemKey ?? ''),
+          eq(skillRunInsights.attempt, attempt),
+        ),
+      )
+      .limit(1);
+    const insight = insightRows[0];
+    if (insight === undefined) {
+      await finish('skipped', {
+        reasonCode: 'missing_insight',
+        reasonMessage: '未找到本次运行的技能优化证据记录',
       });
-      outputText = reply.outputText;
-      // Repeating the exact same answer after it failed is no progress; stop instead of
-      // re-running the gates forever.
-      if (seenOutputs.has(outputText)) break;
-      seenOutputs.add(outputText);
-    } catch (error) {
-      const message = errorMessage(error);
-      const failure = `模型调用失败：${message}`;
-      console.error(
-        `[skill-evolve] model call failed for ${runId}/${nodeId}#${attempt}: ${message}`,
-      );
-      if (!recordFailure(failure, [failure], modelCallErrorKey(error, message))) break;
-      continue;
+      return { status: 'skipped', reason: 'no skill_run_insights row for attempt' };
     }
 
-    let parsed;
-    try {
-      parsed = parseSkillEvolveOutput(outputText);
-    } catch (error) {
-      const message =
-        error instanceof SkillEvolveOutputError ? error.message : errorMessage(error);
-      const failure = `结构化输出解析失败：${message}`;
-      console.warn(
-        `[skill-evolve] invalid candidate output for ${runId}/${nodeId}#${attempt}: ${message}`,
-      );
-      if (!recordFailure(failure, [failure])) break;
-      continue;
+    const runRows = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+    const run = runRows[0];
+    if (run === undefined) {
+      await finish('skipped', {
+        reasonCode: 'missing_run',
+        reasonMessage: '未找到对应的运行记录',
+      });
+      return { status: 'skipped', reason: 'run row missing' };
     }
 
-    if (parsed.noChange === true) {
-      console.info(
-        `[skill-evolve] skipped evolution for ${runId}/${nodeId}#${attempt}: noChange${parsed.summary === '' ? '' : ` (${parsed.summary})`}`,
-      );
-      return { status: 'skipped', reason: 'no_change_needed' };
+    const draft = await deps.workbench.load(run.workspaceId, run.graphId);
+    if (draft === null) {
+      await finish('skipped', {
+        reasonCode: 'missing_draft',
+        reasonMessage: '草稿不存在，无法优化技能',
+      });
+      return { status: 'skipped', reason: 'workbench draft missing' };
+    }
+    const node = draft.graph.nodes.find((candidate) => candidate.id === nodeId);
+    if (node === undefined || node.nodeType !== 'step') {
+      await finish('skipped', {
+        reasonCode: 'missing_step_node',
+        reasonMessage: '草稿中未找到对应步骤',
+      });
+      return { status: 'skipped', reason: 'step node missing from draft' };
     }
 
-    const normalized = normalizeProposedSkillVariant({
-      skillMarkdown: parsed.skillMarkdown,
-      scripts: parsed.scripts,
+    // Base version selection (Issue #52 stage B). The evolution must start from the variant the
+    // RUN is actually executing — plus anything this run already landed — not from whatever the
+    // draft happens to hold now. Reading the draft made an operator edit made *before* the run
+    // the base of an auto-apply, which then overwrote the version the batch was running on.
+    const snapshotNode = (run.graphSnapshot as GraphIR | null)?.nodes?.find(
+      (candidate) => candidate.id === nodeId,
+    );
+    if (snapshotNode === undefined || snapshotNode.nodeType !== 'step') {
+      await finish('skipped', {
+        reasonCode: 'missing_snapshot_node',
+        reasonMessage: '运行快照中未找到对应步骤',
+      });
+      return { status: 'skipped', reason: 'step node missing from the run snapshot' };
+    }
+    const snapshotVariant = (snapshotNode as StepNode).skillRef?.variant;
+    const appliedOverride = await loadRunNodeVariantOverride(deps.db, runId, nodeId);
+    // The draft is only a fallback for a run whose snapshot froze the public skill before the
+    // step was given its private variant; whenever the snapshot carries one, that is the base.
+    const baseVariant: SkillVariantOverride | undefined =
+      appliedOverride?.variant ?? snapshotVariant ?? node.skillRef?.variant;
+    if (baseVariant === undefined) {
+      await finish('skipped', {
+        reasonCode: 'no_variant',
+        reasonMessage: '该步骤没有可优化的私有技能变体',
+      });
+      return { status: 'skipped', reason: 'step node has no draft-private variant' };
+    }
+
+    const previousVariant: SkillVariantPackage = {
+      skillMarkdown: baseVariant.skillMarkdown,
+      scripts: { ...(baseVariant.scripts ?? {}) },
+    };
+    const baseVariantHash = appliedOverride?.variantHash ?? skillVariantHash(baseVariant);
+    const draftVariant = node.skillRef?.variant;
+    /**
+     * The draft no longer carries the version this candidate is derived from — a manual edit, a
+     * rollback, or a draft that never matched the frozen snapshot. The candidate is then staged
+     * `pending` instead of applied (Issue #42 hand-edit protection, extended in stage B): the
+     * operator's version always wins, and adopting the suggestion stays an explicit act.
+     */
+    const manualEditDetected =
+      draftVariant === undefined || skillVariantHash(draftVariant) !== baseVariantHash;
+    // The draft revision this `previousVariant` was read at: the model call and the gates run
+    // after this point, so an operator edit landing meanwhile must make apply stage `pending`
+    // instead of overwriting that edit.
+    const expectedBaseRevision = draft.revision;
+    /**
+     * The output data contract the batch is frozen with (red line, Issue #52 stage B): the run
+     * snapshot's ports, compared against what an apply would write (the draft variant's ports).
+     */
+    const runtimeOutputs = (snapshotNode as StepNode).outputs;
+    const proposedOutputs = draftVariant?.outputs ?? node.outputs;
+    const evidenceFingerprint = insightFingerprint({
+      outcome: insight.outcome,
+      triggerReason: insight.triggerReason,
+      signals: insight.signals,
+      summary: insight.summary,
     });
-    if (!normalized.ok) {
-      const failure = `候选包规范化校验失败：${normalized.errors.join('；')}`;
-      console.warn(
-        `[skill-evolve] candidate rejected during normalization for ${runId}/${nodeId}#${attempt}: ${failure}`,
-      );
-      if (!recordFailure(failure, [failure])) break;
-      continue;
-    }
+    const currentFingerprint = computeStepDefinitionFingerprint(node);
 
-    const candidateHash = sha256Hex(canonicalJson(normalized.variant));
-    if (seenVariantHashes.has(candidateHash)) {
-      lastFailure = '候选包与之前尝试的内容相同，无进展';
-      break;
-    }
-    seenVariantHashes.add(candidateHash);
-
-    const diff = diffSkillVariants(previousVariant, normalized.variant);
-    const hasScriptChange =
-      diff.scripts.added.length > 0 ||
-      diff.scripts.updated.length > 0 ||
-      diff.scripts.removed.length > 0;
-    if (!diff.skillMarkdownChanged && !hasScriptChange) {
-      console.info(
-        `[skill-evolve] skipped evolution for ${runId}/${nodeId}#${attempt}: empty diff (${parsed.summary})`,
-      );
-      return { status: 'skipped', reason: 'no_change_needed' };
-    }
-
-    const candidate: SkillEvolutionCandidate = {
+    // Issue #68 entry guards, all before any model call. Stale pending suggestions from an
+    // edited step definition are superseded first; a pending suggestion for the unchanged
+    // definition blocks this attempt without superseding it.
+    await supersedeStalePendingProposals(deps.db, {
+      workspaceId: run.workspaceId,
       graphId: run.graphId,
       nodeId,
-      workspaceId: run.workspaceId,
-      previousVariant,
-      proposedVariant: normalized.variant,
-      summary: parsed.summary,
-      runtimeOutputs,
-      proposedOutputs,
-    };
-    const gateOptions: SkillEvolutionGateOptions = {
-      knownOneTimeValues,
-      deps,
-      ...(options.selfTestRunner === undefined
-        ? {}
-        : { selfTestRunner: options.selfTestRunner }),
-    };
-
-    const gateResult = await evaluateSkillEvolutionGates(candidate, gateOptions);
-    if (!gateResult.ok) {
-      const failures = gateResult.failures.map(formatGateFailure);
-      const failure = failures.join('; ');
-      console.warn(
-        `[skill-evolve] candidate failed gates for ${runId}/${nodeId}#${attempt} (round ${String(round + 1)}): ${failure}`,
-      );
-      if (!recordFailure(failure, failures)) break;
-      continue;
+      currentFingerprint,
+    });
+    const pendingRows = await deps.db
+      .select({ id: skillEvolutionProposals.id })
+      .from(skillEvolutionProposals)
+      .where(
+        and(
+          eq(skillEvolutionProposals.workspaceId, run.workspaceId),
+          eq(skillEvolutionProposals.graphId, run.graphId),
+          eq(skillEvolutionProposals.nodeId, nodeId),
+          eq(skillEvolutionProposals.status, 'pending'),
+        ),
+      )
+      .limit(1);
+    if (pendingRows.length > 0) {
+      await finish('skipped', {
+        reasonCode: 'pending_unreviewed',
+        reasonMessage: '该步骤存在未处理的优化建议，请先确认或忽略',
+      });
+      return { status: 'skipped', reason: 'pending_unreviewed' };
     }
 
-    await ensureClaim('apply');
-    const applied = await applyOrStageSkillEvolution(candidate, {
-      ...gateOptions,
-      gateResult,
-      expectedBaseRevision,
-      insightFingerprint: evidenceFingerprint,
-      manualEditDetected,
+    const latestProposalRows = await deps.db
+      .select()
+      .from(skillEvolutionProposals)
+      .where(
+        and(
+          eq(skillEvolutionProposals.workspaceId, run.workspaceId),
+          eq(skillEvolutionProposals.graphId, run.graphId),
+          eq(skillEvolutionProposals.nodeId, nodeId),
+        ),
+      )
+      .orderBy(desc(skillEvolutionProposals.createdAt), desc(skillEvolutionProposals.id))
+      .limit(1);
+    const latestProposal = latestProposalRows[0];
+    const insightSignals = insight.signals;
+    const successClass =
+      insight.outcome === 'succeeded' &&
+      insightSignals.fatalToolError !== true &&
+      insightSignals.hasScriptErrorOrTimeout !== true &&
+      insightSignals.hadStall !== true &&
+      insightSignals.hadTakeoverOrHint !== true;
+
+    // Unread non-stacking: an unread applied/pending proposal suppresses only the success class,
+    // and only while it belongs to the same step definition (Issue #68 fingerprint guard).
+    if (
+      successClass &&
+      latestProposal !== undefined &&
+      (latestProposal.status === 'applied' || latestProposal.status === 'pending') &&
+      latestProposal.acknowledgedAt == null &&
+      latestProposal.definitionFingerprint === currentFingerprint
+    ) {
+      await finish('skipped', {
+        reasonCode: 'unread_unacknowledged',
+        reasonMessage: '上一条优化结果尚未查看，暂不重复叠加优化',
+      });
+      return { status: 'skipped', reason: 'unread_unacknowledged' };
+    }
+
+    const recentAttempts = await listRecentSkillEvolutionAttempts(deps.db, {
+      workspaceId: run.workspaceId,
+      graphId: run.graphId,
+      nodeId,
+      limit: 20,
     });
-    // The apply landed on the draft; queued items of this run must inherit it from here on.
-    // `run_items.variant_hash` then records exactly this hash, so a cached item and the
-    // variant it ran are traceable to the same bytes.
-    if (applied.status === 'applied' && applied.revision !== undefined) {
-      try {
-        await recordRunNodeVariantOverride(deps.db, {
-          runId,
-          nodeId,
-          workspaceId: run.workspaceId,
-          graphId: run.graphId,
-          proposalId: applied.proposalId,
-          variant: buildSkillVariantOverride(node, candidate.proposedVariant),
-          appliedRevision: applied.revision,
-        });
-      } catch (error) {
-        console.error(
-          `[skill-evolve] failed to record the runtime variant override for ${runId}/${nodeId}#${attempt}: ${errorMessage(error)}`,
-        );
+
+    // Minimum interval: suppress the success class only; failure-class evolution may break it.
+    if (successClass) {
+      const previousAttempt = recentAttempts.find(
+        (row) => row.id !== context?.id && row.status !== 'running',
+      );
+      if (previousAttempt !== undefined) {
+        const previousTime =
+          previousAttempt.createdAt instanceof Date
+            ? previousAttempt.createdAt.getTime()
+            : new Date(previousAttempt.createdAt).getTime();
+        if (Number.isFinite(previousTime) && Date.now() - previousTime < EVOLUTION_MIN_INTERVAL_MS) {
+          await finish('skipped', {
+            reasonCode: 'min_interval',
+            reasonMessage: `距离上次自动优化不足 ${String(EVOLUTION_MIN_INTERVAL_MS / 60_000)} 分钟，已跳过本次优化`,
+          });
+          return { status: 'skipped', reason: 'min_interval' };
+        }
       }
     }
-    console.info(
-      `[skill-evolve] ${applied.status} evolution for ${runId}/${nodeId}#${attempt}: proposal=${applied.proposalId} summary=${parsed.summary}`,
-    );
-    return {
-      status: applied.status,
-      proposalId: applied.proposalId,
-      attempts,
-      summary: parsed.summary,
-    };
-  }
 
-  console.warn(
-    `[skill-evolve] abandoned evolution for ${runId}/${nodeId}#${attempt} after ${String(attempts)} round(s): ${lastFailure}`,
-  );
-  return {
-    status: 'abandoned',
-    reason: lastFailure,
-    attempts,
-  };
+    // Repair brake: two consecutive failed attempts on the same insight fingerprint stop the
+    // loop; a stored definition-fingerprint mismatch resets the count after a step edit.
+    let consecutiveFailed = 0;
+    for (const row of recentAttempts) {
+      if (row.id === context?.id) continue;
+      if (row.insightFingerprint !== evidenceFingerprint) continue;
+      if (row.status === 'failed') {
+        const storedFingerprint = (row.gateSummary as Record<string, unknown> | null)
+          ?.definitionFingerprint;
+        if (typeof storedFingerprint === 'string' && storedFingerprint !== currentFingerprint) {
+          continue;
+        }
+        consecutiveFailed += 1;
+        if (consecutiveFailed >= EVOLUTION_BRAKE_FAILURE_THRESHOLD) break;
+      } else if (row.status === 'applied' || row.status === 'pending') {
+        break;
+      }
+    }
+    if (consecutiveFailed >= EVOLUTION_BRAKE_FAILURE_THRESHOLD) {
+      await finish('failed', {
+        reasonCode: 'repair_brake',
+        reasonMessage: '连续自动修复未解决，请人工介入检查',
+        gateSummary: buildAttemptGateSummary({
+          definitionFingerprint: currentFingerprint,
+        }),
+      });
+      return { status: 'failed', reason: 'repair_brake' };
+    }
+
+    const replay = await resolveSelfTestReplay(deps, { runId, nodeId, attempt });
+    const knownOneTimeValues = await collectKnownOneTimeValues(deps, {
+      runId,
+      workspaceId: run.workspaceId,
+      blackboard: run.blackboardSnapshot,
+      previousSkillMarkdown: previousVariant.skillMarkdown,
+    });
+
+    let feedback: string[] = [];
+    let lastFailure = '未能生成候选变体';
+    let lastFailureCode = 'abandoned';
+    let lastGateResult: SkillEvolutionGateResult | undefined;
+    let attempts = 0;
+    // No fixed repair-round cap: keep feeding failures back until the model converges or
+    // repeats a failure it already produced (a no-progress loop), which is not an artificial
+    // count limit but a guard against burning calls forever on an identical answer.
+    const seenFailures = new Set<string>();
+    const seenOutputs = new Set<string>();
+    const seenVariantHashes = new Set<string>();
+    const normalizeFailureKey = (failure: string): string =>
+      failure
+        .replace(/sl-skill-syntax-[A-Za-z0-9_-]+/gu, 'sl-skill-syntax-<tmp>')
+        // Gate 3 self-test temp paths carry a random suffix too; normalize the same way.
+        .replace(/selftest-[A-Za-z0-9_-]+/gu, 'selftest-<tmp>');
+    const recordFailure = (
+      failure: string,
+      entries: string[],
+      keyOverride?: string,
+      code = 'abandoned',
+    ): boolean => {
+      lastFailure = failure;
+      lastFailureCode = code;
+      const key = keyOverride ?? normalizeFailureKey(failure);
+      if (seenFailures.has(key)) return false;
+      seenFailures.add(key);
+      feedback = entries;
+      return true;
+    };
+    const ensureClaim = async (phase: string): Promise<void> => {
+      if (claimToken === undefined) return;
+      const renewed = await renewEvolutionClaim(deps.db, { runId, nodeId, token: claimToken });
+      if (!renewed) throw new Error(`evolution claim lost before ${phase}`);
+    };
+
+    for (let round = 0; ; round += 1) {
+      attempts = round + 1;
+      // Renew before each potentially long round so the single-writer lease never expires
+      // under a legitimate multi-round repair loop; a lost claim stops before writing.
+      await ensureClaim(`round ${String(attempts)}`);
+      const prompt = buildSkillEvolvePrompt({
+        previousVariant,
+        insights: {
+          summary: insight.summary,
+          signals: insight.signals,
+          outcome: insight.outcome,
+          triggerReason: insight.triggerReason,
+        },
+        ...(feedback.length === 0 ? {} : { feedback }),
+        ...(options.mergeWith === undefined || options.mergeWith === ''
+          ? {}
+          : { mergeWith: options.mergeWith }),
+      });
+
+      let outputText: string;
+      try {
+        const reply = await deps.llmGateway.invokeFastNode({
+          actorId: deps.config.actorId ?? 'operator',
+          // Issue #62/4B: post-run optimisation is a light step on the main agent's default llm at
+          // its lowest reasoning tier; the separate fast-text slot is gone.
+          modelRef: '',
+          profile: 'light',
+          messages: [{ role: 'user', content: prompt }],
+          // No artificial output cap: the model/harness decides.
+          budget: {},
+          onDelta: async () => {},
+        });
+        outputText = reply.outputText;
+        // Repeating the exact same answer after it failed is no progress; stop instead of
+        // re-running the gates forever.
+        if (seenOutputs.has(outputText)) break;
+        seenOutputs.add(outputText);
+      } catch (error) {
+        const message = errorMessage(error);
+        const failure = `模型调用失败：${message}`;
+        console.error(
+          `[skill-evolve] model call failed for ${runId}/${nodeId}#${attempt}: ${message}`,
+        );
+        if (
+          !recordFailure(failure, [failure], modelCallErrorKey(error, message), 'model_call_failed')
+        ) {
+          break;
+        }
+        continue;
+      }
+
+      let parsed;
+      try {
+        parsed = parseSkillEvolveOutput(outputText);
+      } catch (error) {
+        const message =
+          error instanceof SkillEvolveOutputError ? error.message : errorMessage(error);
+        const failure = `结构化输出解析失败：${message}`;
+        console.warn(
+          `[skill-evolve] invalid candidate output for ${runId}/${nodeId}#${attempt}: ${message}`,
+        );
+        if (!recordFailure(failure, [failure], undefined, 'parse_failed')) break;
+        continue;
+      }
+
+      if (parsed.noChange === true) {
+        console.info(
+          `[skill-evolve] skipped evolution for ${runId}/${nodeId}#${attempt}: noChange${parsed.summary === '' ? '' : ` (${parsed.summary})`}`,
+        );
+        await finish('skipped', {
+          reasonCode: 'no_change_needed',
+          reasonMessage: '模型判断当前技能无需修改',
+          rounds: attempts,
+          gateSummary: buildAttemptGateSummary({
+            replay,
+            definitionFingerprint: currentFingerprint,
+          }),
+        });
+        return { status: 'skipped', reason: 'no_change_needed' };
+      }
+
+      const normalized = normalizeProposedSkillVariant({
+        skillMarkdown: parsed.skillMarkdown,
+        scripts: parsed.scripts,
+      });
+      if (!normalized.ok) {
+        const failure = `候选包规范化校验失败：${normalized.errors.join('；')}`;
+        console.warn(
+          `[skill-evolve] candidate rejected during normalization for ${runId}/${nodeId}#${attempt}: ${failure}`,
+        );
+        if (!recordFailure(failure, [failure], undefined, 'normalize_failed')) break;
+        continue;
+      }
+
+      const candidateHash = sha256Hex(canonicalJson(normalized.variant));
+      if (seenVariantHashes.has(candidateHash)) {
+        lastFailure = '候选包与之前尝试的内容相同，无进展';
+        lastFailureCode = 'no_progress';
+        break;
+      }
+      seenVariantHashes.add(candidateHash);
+
+      const diff = diffSkillVariants(previousVariant, normalized.variant);
+      const hasScriptChange =
+        diff.scripts.added.length > 0 ||
+        diff.scripts.updated.length > 0 ||
+        diff.scripts.removed.length > 0;
+      if (!diff.skillMarkdownChanged && !hasScriptChange) {
+        console.info(
+          `[skill-evolve] skipped evolution for ${runId}/${nodeId}#${attempt}: empty diff (${parsed.summary})`,
+        );
+        await finish('skipped', {
+          reasonCode: 'no_change_needed',
+          reasonMessage: '候选与当前版本一致，无需修改',
+          rounds: attempts,
+          gateSummary: buildAttemptGateSummary({
+            replay,
+            definitionFingerprint: currentFingerprint,
+          }),
+        });
+        return { status: 'skipped', reason: 'no_change_needed' };
+      }
+
+      const candidate: SkillEvolutionCandidate = {
+        graphId: run.graphId,
+        nodeId,
+        workspaceId: run.workspaceId,
+        previousVariant,
+        proposedVariant: normalized.variant,
+        summary: parsed.summary,
+        runtimeOutputs,
+        proposedOutputs,
+      };
+      const gateOptions: SkillEvolutionGateOptions = {
+        knownOneTimeValues,
+        deps,
+        replay,
+        ...(options.selfTestRunner === undefined
+          ? {}
+          : { selfTestRunner: options.selfTestRunner }),
+      };
+
+      const gateResult = await evaluateSkillEvolutionGates(candidate, gateOptions);
+      lastGateResult = gateResult;
+      if (!gateResult.ok) {
+        const failures = gateResult.failures.map(formatGateFailure);
+        const failure = failures.join('; ');
+        console.warn(
+          `[skill-evolve] candidate failed gates for ${runId}/${nodeId}#${attempt} (round ${String(round + 1)}): ${failure}`,
+        );
+        if (!recordFailure(failure, failures, undefined, 'gate_failed')) break;
+        continue;
+      }
+
+      await ensureClaim('apply');
+      const applied = await applyOrStageSkillEvolution(candidate, {
+        ...gateOptions,
+        gateResult,
+        expectedBaseRevision,
+        insightFingerprint: evidenceFingerprint,
+        manualEditDetected,
+        ...(context === undefined || context === null ? {} : { sourceAttemptId: context.id }),
+      });
+      // The apply landed on the draft; queued items of this run must inherit it from here on.
+      // `run_items.variant_hash` then records exactly this hash, so a cached item and the
+      // variant it ran are traceable to the same bytes.
+      if (applied.status === 'applied' && applied.revision !== undefined) {
+        try {
+          await recordRunNodeVariantOverride(deps.db, {
+            runId,
+            nodeId,
+            workspaceId: run.workspaceId,
+            graphId: run.graphId,
+            proposalId: applied.proposalId,
+            variant: buildSkillVariantOverride(node, candidate.proposedVariant),
+            appliedRevision: applied.revision,
+          });
+        } catch (error) {
+          console.error(
+            `[skill-evolve] failed to record the runtime variant override for ${runId}/${nodeId}#${attempt}: ${errorMessage(error)}`,
+          );
+        }
+      }
+      await finish(applied.status, {
+        reasonCode: applied.status,
+        reasonMessage: parsed.summary,
+        gateStatus: 'passed',
+        gateSummary: buildAttemptGateSummary({
+          gateResult,
+          replay,
+          definitionFingerprint: currentFingerprint,
+        }),
+        rounds: attempts,
+      });
+      console.info(
+        `[skill-evolve] ${applied.status} evolution for ${runId}/${nodeId}#${attempt}: proposal=${applied.proposalId} summary=${parsed.summary}`,
+      );
+      return {
+        status: applied.status,
+        proposalId: applied.proposalId,
+        attempts,
+        summary: parsed.summary,
+      };
+    }
+
+    console.warn(
+      `[skill-evolve] abandoned evolution for ${runId}/${nodeId}#${attempt} after ${String(attempts)} round(s): ${lastFailure}`,
+    );
+    await finish('failed', {
+      reasonCode: lastFailureCode,
+      reasonMessage: lastFailure,
+      ...(lastGateResult === undefined
+        ? {}
+        : { gateStatus: lastGateResult.ok ? 'passed' : 'failed' }),
+      gateSummary: buildAttemptGateSummary({
+        gateResult: lastGateResult,
+        replay,
+        definitionFingerprint: currentFingerprint,
+      }),
+      rounds: attempts,
+    });
+    return {
+      status: 'abandoned',
+      reason: lastFailure,
+      attempts,
+    };
+  } catch (error) {
+    await finish('failed', {
+      reasonCode: 'exception',
+      reasonMessage: `优化执行异常：${errorMessage(error)}`,
+    });
+    throw error;
+  }
 }
 
 /**

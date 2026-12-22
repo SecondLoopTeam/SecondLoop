@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import {
   SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
   SKILL_SCRIPT_MAX_BYTES,
@@ -14,9 +14,13 @@ import {
 } from '@secondloop/core';
 import type {
   GraphIR,
+  GetSkillEvolutionRecordResponse,
   GetSkillEvolutionStateResponse,
+  ListSkillEvolutionRecordsResponse,
+  MarkSkillEvolutionRecordsReadResponse,
   PortSpec,
   SkillEvolutionAppliedState,
+  SkillEvolutionAttemptView,
   SkillEvolutionNodeState,
   SkillEvolutionProposalStatus,
   SkillEvolutionProposalView,
@@ -30,10 +34,16 @@ import {
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
-import { skillEvolutionProposals } from '@secondloop/db/schema';
+import {
+  runs,
+  skillEvolutionAttempts,
+  skillEvolutionClaims,
+  skillEvolutionProposals,
+} from '@secondloop/db/schema';
 import { parseSkillManifest } from '@secondloop/skill-runner';
 import type { Dependencies } from './deps.js';
 import { supersedePendingProposals } from './skill-evolve-runtime.js';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.js';
 
 /**
@@ -89,9 +99,27 @@ export interface SkillEvolutionGateFailure {
   message: string;
 }
 
+/** Real-run replay input forwarded to the Gate 3 self-test container (Issue #68). */
+export interface SkillEvolutionSelfTestReplay {
+  inputDir?: string;
+  stdin?: string;
+  /** True when the real workdir was unavailable and replay degraded to an empty input. */
+  degraded?: boolean;
+}
+
+/** Structured Gate 3 outcome persisted into `skill_evolution_attempts.gate_summary`. */
+export interface SkillEvolutionGateSummary {
+  degraded?: boolean;
+  manifestChecked?: boolean;
+  manifestError?: string;
+  [key: string]: unknown;
+}
+
 export interface SkillEvolutionGateResult {
   ok: boolean;
   failures: SkillEvolutionGateFailure[];
+  /** Optional Gate 3 outcome detail (absent when nothing to report, keeping old equality). */
+  summary?: SkillEvolutionGateSummary;
 }
 
 export class SkillEvolutionGateError extends Error {
@@ -125,6 +153,17 @@ export class ProposalNotPending extends Error {
   }
 }
 
+/** Accept-time re-check failure (Issue #68): stale fingerprint / syntax / contract drift. */
+export class ProposalReviewError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'ProposalReviewError';
+    this.code = code;
+  }
+}
+
 /** Optional extras accepted alongside `knownOneTimeValues`; the locked two-arg call stays valid. */
 export interface SkillEvolutionGateOptions {
   knownOneTimeValues?: string[];
@@ -134,6 +173,8 @@ export interface SkillEvolutionGateOptions {
   deps?: Dependencies;
   /** Reuse an already-computed passing gate result to avoid a second container boot. */
   gateResult?: SkillEvolutionGateResult;
+  /** Real-run replay input for Gate 3 (Issue #68). */
+  replay?: SkillEvolutionSelfTestReplay;
 }
 
 export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
@@ -159,6 +200,8 @@ export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
    * behaviour) apply baselines on the revision it reads when it starts.
    */
   expectedBaseRevision?: number;
+  /** Attempt that produced this proposal (Issue #68), stored for the records surface. */
+  sourceAttemptId?: string;
 }
 
 /** Test-friendly thresholds for the one-time-data heuristics (exported so tests pin them). */
@@ -253,9 +296,9 @@ function runLocalCommand(command: string, args: string[], timeoutMs: number): Pr
 const SYNTAX_CHECK_TIMEOUT_MS = 10_000;
 
 /** Gate 1: package structure, byte budgets, path safety and per-language syntax checks. */
-async function evaluateSyntaxGate(
+export async function evaluateSyntaxGate(
   proposed: SkillVariantPackage,
-  known: readonly string[] | undefined,
+  known?: readonly string[],
 ): Promise<SkillEvolutionGateFailure[]> {
   const failures: SkillEvolutionGateFailure[] = [];
   const markdownBytes = Buffer.byteLength(proposed.skillMarkdown, 'utf8');
@@ -691,17 +734,37 @@ export async function evaluateSkillEvolutionGates(
   const known = opts.knownOneTimeValues ?? [];
   const proposed = normalizePackage(candidate.proposedVariant);
   const failures: SkillEvolutionGateFailure[] = [];
+  const baseSummary = (): SkillEvolutionGateSummary => ({
+    ...(opts.replay?.degraded === true ? { degraded: true } : {}),
+    manifestChecked: false,
+  });
 
   failures.push(...(await evaluateSyntaxGate(proposed, known)));
   failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
-  if (failures.length > 0) return { ok: false, failures };
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      failures,
+      ...(opts.replay === undefined ? {} : { summary: baseSummary() }),
+    };
+  }
 
   const runner = opts.selfTestRunner ?? defaultSelfTestRunner(opts);
   let result: SkillSelfTestResult;
   try {
+    const replay =
+      opts.replay === undefined
+        ? undefined
+        : {
+            ...(opts.replay.inputDir === undefined || opts.replay.inputDir === ''
+              ? {}
+              : { inputDir: opts.replay.inputDir }),
+            ...(opts.replay.stdin === undefined ? {} : { stdin: opts.replay.stdin }),
+          };
     result = await runner.run({
       skillMarkdown: proposed.skillMarkdown,
       scripts: proposed.scripts,
+      ...(replay === undefined ? {} : { replay }),
     });
   } catch (error) {
     result = {
@@ -716,7 +779,21 @@ export async function evaluateSkillEvolutionGates(
     };
   }
   if (!result.ok) failures.push(...selfTestFailures(result, known));
-  return { ok: failures.length === 0, failures };
+
+  const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
+  const reportSummary = opts.replay !== undefined || manifestCheck !== undefined;
+  const summary: SkillEvolutionGateSummary = {
+    ...baseSummary(),
+    ...(manifestCheck === undefined ? {} : { manifestChecked: true }),
+    ...(manifestCheck !== undefined && !manifestCheck.ok
+      ? { manifestError: manifestCheck.message ?? '输出清单校验未通过' }
+      : {}),
+  };
+  return {
+    ok: failures.length === 0,
+    failures,
+    ...(reportSummary ? { summary } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +980,7 @@ function isoString(value: Date | string): string {
 
 export function toSkillEvolutionProposalView(
   row: SkillEvolutionProposalRow,
+  extra: { sourceRunId?: string } = {},
 ): SkillEvolutionProposalView {
   const previousVariant = normalizePackage(row.previousVariant);
   const proposedVariant = normalizePackage(row.proposedVariant);
@@ -919,6 +997,37 @@ export function toSkillEvolutionProposalView(
     summary: row.summary,
     status: row.status,
     createdAt: isoString(row.createdAt),
+    ...(row.acknowledgedAt == null
+      ? {}
+      : { acknowledgedAt: isoString(row.acknowledgedAt) }),
+    ...(row.sourceAttemptId == null ? {} : { sourceAttemptId: row.sourceAttemptId }),
+    ...(extra.sourceRunId == null ? {} : { sourceRunId: extra.sourceRunId }),
+    ...(row.definitionFingerprint == null
+      ? {}
+      : { definitionFingerprint: row.definitionFingerprint }),
+    ...(row.baseVariant == null ? {} : { baseVariant: normalizePackage(row.baseVariant) }),
+  };
+}
+
+/** Map one attempts row to the locked view (used by the records surface / tests). */
+export function toSkillEvolutionAttemptView(
+  row: typeof skillEvolutionAttempts.$inferSelect,
+): SkillEvolutionAttemptView {
+  return {
+    id: row.id,
+    nodeId: row.nodeId,
+    runId: row.runId,
+    attempt: row.attempt,
+    ...(row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+    status: row.status,
+    ...(row.reasonCode == null ? {} : { reasonCode: row.reasonCode }),
+    ...(row.reasonMessage == null ? {} : { reasonMessage: row.reasonMessage }),
+    ...(row.gateStatus == null ? {} : { gateStatus: row.gateStatus }),
+    ...(row.gateSummary == null ? {} : { gateSummary: row.gateSummary }),
+    ...(row.rounds == null ? {} : { rounds: row.rounds }),
+    ...(row.durationMs == null ? {} : { durationMs: row.durationMs }),
+    createdAt: isoString(row.createdAt),
+    ...(row.finishedAt == null ? {} : { finishedAt: isoString(row.finishedAt) }),
   };
 }
 
@@ -938,6 +1047,14 @@ export interface InsertProposalInput {
    * from "a genuinely new boundary the newest version has not covered yet".
    */
   insightFingerprint?: string;
+  /** Step-definition fingerprint at staging / after apply (Issue #68). */
+  definitionFingerprint?: string;
+  /** Run-snapshot baseline package (Issue #68); `previousVariant` is the real pre-apply draft. */
+  baseVariant?: SkillVariantPackage;
+  /** Attempt that produced this proposal (Issue #68). */
+  sourceAttemptId?: string;
+  /** Read marker; omitted for a fresh unread proposal. */
+  acknowledgedAt?: Date;
 }
 
 export async function insertSkillEvolutionProposal(
@@ -974,6 +1091,16 @@ export async function insertSkillEvolutionProposal(
       ...(input.insightFingerprint === undefined
         ? {}
         : { insightFingerprint: input.insightFingerprint }),
+      ...(input.definitionFingerprint === undefined
+        ? {}
+        : { definitionFingerprint: input.definitionFingerprint }),
+      ...(input.baseVariant === undefined
+        ? {}
+        : { baseVariant: normalizePackage(input.baseVariant) }),
+      ...(input.sourceAttemptId === undefined
+        ? {}
+        : { sourceAttemptId: input.sourceAttemptId }),
+      ...(input.acknowledgedAt === undefined ? {} : { acknowledgedAt: input.acknowledgedAt }),
     })
     .returning();
   const row = inserted[0];
@@ -1024,6 +1151,8 @@ export interface SkillEvolutionProposalStatusUpdate {
   previousVariant?: SkillVariantPackage;
   /** Replace the stored pre-change revision. */
   preChangeRevision?: number;
+  /** Replace the stored step-definition fingerprint (after an applied accept). */
+  definitionFingerprint?: string;
 }
 
 export async function setSkillEvolutionProposalStatus(
@@ -1043,6 +1172,9 @@ export async function setSkillEvolutionProposalStatus(
       ...(update.preChangeRevision === undefined
         ? {}
         : { preChangeRevision: update.preChangeRevision }),
+      ...(update.definitionFingerprint === undefined
+        ? {}
+        : { definitionFingerprint: update.definitionFingerprint }),
     })
     .where(
       and(
@@ -1057,6 +1189,36 @@ export async function setSkillEvolutionProposalStatus(
   return updated[0] ?? null;
 }
 
+async function loadSourceRunIdMap(
+  deps: Dependencies,
+  rows: readonly SkillEvolutionProposalRow[],
+): Promise<Map<string, string>> {
+  const attemptIds = [
+    ...new Set(
+      rows
+        .map((row) => row.sourceAttemptId)
+        .filter((id): id is string => typeof id === 'string' && id !== ''),
+    ),
+  ];
+  if (attemptIds.length === 0) return new Map();
+  const attempts = await deps.db
+    .select({ id: skillEvolutionAttempts.id, runId: skillEvolutionAttempts.runId })
+    .from(skillEvolutionAttempts)
+    .where(inArray(skillEvolutionAttempts.id, attemptIds));
+  return new Map(attempts.map((attempt) => [attempt.id, attempt.runId]));
+}
+
+async function viewForRow(
+  deps: Dependencies,
+  row: SkillEvolutionProposalRow,
+  sourceRunIdByAttemptId?: Map<string, string>,
+): Promise<SkillEvolutionProposalView> {
+  const map = sourceRunIdByAttemptId ?? (await loadSourceRunIdMap(deps, [row]));
+  const sourceRunId =
+    row.sourceAttemptId == null ? undefined : map.get(row.sourceAttemptId);
+  return toSkillEvolutionProposalView(row, sourceRunId === undefined ? {} : { sourceRunId });
+}
+
 function sortNewestFirst(rows: readonly SkillEvolutionProposalRow[]): SkillEvolutionProposalRow[] {
   return [...rows].sort((a, b) => {
     const time = isoString(b.createdAt).localeCompare(isoString(a.createdAt));
@@ -1068,11 +1230,16 @@ function sortNewestFirst(rows: readonly SkillEvolutionProposalRow[]): SkillEvolu
 export function nodeStateFromProposalRows(
   nodeId: string,
   rows: readonly SkillEvolutionProposalRow[],
+  sourceRunIdByAttemptId?: Map<string, string>,
 ): SkillEvolutionNodeState {
   const sorted = sortNewestFirst(rows.filter((row) => row.nodeId === nodeId));
   const appliedRow = sorted.find((row) => row.status === 'applied');
   const pendingRow = sorted.find((row) => row.status === 'pending');
-  const state: SkillEvolutionNodeState = {};
+  const unreadCount = sorted.filter(
+    (row) =>
+      (row.status === 'applied' || row.status === 'pending') && row.acknowledgedAt == null,
+  ).length;
+  const state: SkillEvolutionNodeState = { unreadCount };
   if (appliedRow !== undefined) {
     const applied: SkillEvolutionAppliedState = {
       proposalId: appliedRow.id,
@@ -1084,7 +1251,14 @@ export function nodeStateFromProposalRows(
     state.applied = applied;
   }
   if (pendingRow !== undefined) {
-    state.pending = toSkillEvolutionProposalView(pendingRow);
+    const sourceRunId =
+      pendingRow.sourceAttemptId == null
+        ? undefined
+        : sourceRunIdByAttemptId?.get(pendingRow.sourceAttemptId);
+    state.pending = toSkillEvolutionProposalView(
+      pendingRow,
+      sourceRunId === undefined ? {} : { sourceRunId },
+    );
   }
   return state;
 }
@@ -1092,6 +1266,7 @@ export function nodeStateFromProposalRows(
 export function buildSkillEvolutionNodeStates(
   graph: GraphIR,
   rows: readonly SkillEvolutionProposalRow[],
+  sourceRunIdByAttemptId?: Map<string, string>,
 ): GetSkillEvolutionStateResponse {
   const stepIds = new Set(
     graph.nodes.filter((node) => node.nodeType === 'step').map((node) => node.id),
@@ -1106,10 +1281,139 @@ export function buildSkillEvolutionNodeStates(
   }
   const nodes: Record<string, SkillEvolutionNodeState> = {};
   for (const [nodeId, nodeRows] of byNode) {
-    const state = nodeStateFromProposalRows(nodeId, nodeRows);
+    const state = nodeStateFromProposalRows(nodeId, nodeRows, sourceRunIdByAttemptId);
     if (state.applied !== undefined || state.pending !== undefined) nodes[nodeId] = state;
   }
   return { nodes };
+}
+
+interface GraphClaimRow {
+  runId: string;
+  nodeId: string;
+  holder: string | null;
+  acquiredAt: Date | null;
+  expiresAt: Date | null;
+}
+
+async function loadGraphClaims(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId?: string,
+): Promise<GraphClaimRow[]> {
+  let runIds: string[] | undefined;
+  try {
+    const rows = await deps.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(and(eq(runs.workspaceId, workspaceId), eq(runs.graphId, graphId)));
+    runIds = rows.map((row) => row.id);
+  } catch {
+    // Hand-built route test schemas may not create `runs`; fall back to node-scoped claims.
+    runIds = undefined;
+  }
+  if (runIds !== undefined && runIds.length === 0) return [];
+  const scope = [
+    ...(nodeId === undefined ? [] : [eq(skillEvolutionClaims.nodeId, nodeId)]),
+    ...(runIds === undefined ? [] : [inArray(skillEvolutionClaims.runId, runIds)]),
+  ];
+  if (scope.length === 0 && runIds !== undefined) return [];
+  const base = deps.db
+    .select({
+      runId: skillEvolutionClaims.runId,
+      nodeId: skillEvolutionClaims.nodeId,
+      holder: skillEvolutionClaims.holder,
+      acquiredAt: skillEvolutionClaims.acquiredAt,
+      expiresAt: skillEvolutionClaims.expiresAt,
+    })
+    .from(skillEvolutionClaims);
+  const rows = scope.length === 0 ? await base : await base.where(and(...scope));
+  return rows as GraphClaimRow[];
+}
+
+async function loadRunningAttemptsForGraph(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId?: string,
+): Promise<Map<string, typeof skillEvolutionAttempts.$inferSelect>> {
+  const scope = [
+    eq(skillEvolutionAttempts.workspaceId, workspaceId),
+    eq(skillEvolutionAttempts.graphId, graphId),
+    eq(skillEvolutionAttempts.status, 'running'),
+    ...(nodeId === undefined ? [] : [eq(skillEvolutionAttempts.nodeId, nodeId)]),
+  ];
+  const rows = await deps.db
+    .select()
+    .from(skillEvolutionAttempts)
+    .where(and(...scope))
+    .orderBy(desc(skillEvolutionAttempts.createdAt), desc(skillEvolutionAttempts.id));
+  const map = new Map<string, typeof skillEvolutionAttempts.$inferSelect>();
+  for (const row of rows) {
+    if (!map.has(row.nodeId)) map.set(row.nodeId, row);
+  }
+  return map;
+}
+
+function decorateSkillEvolutionState(
+  nodes: Record<string, SkillEvolutionNodeState>,
+  claims: readonly GraphClaimRow[],
+  runningAttempts: ReadonlyMap<string, typeof skillEvolutionAttempts.$inferSelect>,
+): void {
+  const now = Date.now();
+  const claimsByNode = new Map<string, GraphClaimRow[]>();
+  for (const claim of claims) {
+    const list = claimsByNode.get(claim.nodeId) ?? [];
+    list.push(claim);
+    claimsByNode.set(claim.nodeId, list);
+  }
+  const nodeIds = new Set<string>([...Object.keys(nodes), ...claimsByNode.keys()]);
+  for (const nodeId of nodeIds) {
+    const state = nodes[nodeId] ?? { unreadCount: 0 };
+    const nodeClaims = (claimsByNode.get(nodeId) ?? []).slice().sort((left, right) => {
+      const lt = left.acquiredAt == null ? 0 : left.acquiredAt.getTime();
+      const rt = right.acquiredAt == null ? 0 : right.acquiredAt.getTime();
+      return rt - lt;
+    });
+    const active = nodeClaims.find(
+      (claim) =>
+        claim.holder !== null &&
+        claim.expiresAt !== null &&
+        claim.expiresAt.getTime() > now,
+    );
+    const expired = nodeClaims.find(
+      (claim) =>
+        claim.holder !== null &&
+        claim.expiresAt !== null &&
+        claim.expiresAt.getTime() <= now,
+    );
+    const attempt = runningAttempts.get(nodeId);
+    if (active !== undefined) {
+      state.running = {
+        attemptId: attempt?.id ?? '',
+        startedAt: isoString(attempt?.createdAt ?? active.acquiredAt ?? new Date()),
+      };
+    } else if (expired !== undefined) {
+      const acquiredAt = expired.acquiredAt ?? new Date();
+      const expiredAt = expired.expiresAt ?? new Date();
+      state.running = {
+        attemptId: attempt?.id ?? '',
+        startedAt: isoString(attempt?.createdAt ?? acquiredAt),
+        lastInterrupted: {
+          acquiredAt: isoString(acquiredAt),
+          expiredAt: isoString(expiredAt),
+        },
+      };
+    }
+    if (
+      state.applied !== undefined ||
+      state.pending !== undefined ||
+      state.running !== undefined ||
+      (state.unreadCount ?? 0) > 0
+    ) {
+      nodes[nodeId] = state;
+    }
+  }
 }
 
 export async function computeSkillEvolutionState(
@@ -1119,7 +1423,14 @@ export async function computeSkillEvolutionState(
   graph: GraphIR,
 ): Promise<GetSkillEvolutionStateResponse> {
   const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId);
-  return buildSkillEvolutionNodeStates(graph, rows);
+  const [sourceRunIdByAttemptId, claims, runningAttempts] = await Promise.all([
+    loadSourceRunIdMap(deps, rows),
+    loadGraphClaims(deps, workspaceId, graphId),
+    loadRunningAttemptsForGraph(deps, workspaceId, graphId),
+  ]);
+  const response = buildSkillEvolutionNodeStates(graph, rows, sourceRunIdByAttemptId);
+  decorateSkillEvolutionState(response.nodes, claims, runningAttempts);
+  return response;
 }
 
 export async function loadSkillEvolutionNodeState(
@@ -1129,7 +1440,95 @@ export async function loadSkillEvolutionNodeState(
   nodeId: string,
 ): Promise<SkillEvolutionNodeState> {
   const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId);
-  return nodeStateFromProposalRows(nodeId, rows);
+  const [sourceRunIdByAttemptId, claims, runningAttempts] = await Promise.all([
+    loadSourceRunIdMap(deps, rows),
+    loadGraphClaims(deps, workspaceId, graphId, nodeId),
+    loadRunningAttemptsForGraph(deps, workspaceId, graphId, nodeId),
+  ]);
+  const state = nodeStateFromProposalRows(nodeId, rows, sourceRunIdByAttemptId);
+  decorateSkillEvolutionState({ [nodeId]: state }, claims, runningAttempts);
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Records list / detail / mark-read (Issue #68)
+// ---------------------------------------------------------------------------
+
+export interface ListSkillEvolutionRecordsParams {
+  graphId: string;
+  cursor?: string;
+  unreadOnly?: boolean;
+  /** Optional per-page size (not part of the locked request contract; defaults to 20). */
+  limit?: number;
+}
+
+export async function listSkillEvolutionRecords(
+  deps: Dependencies,
+  workspaceId: string,
+  params: ListSkillEvolutionRecordsParams,
+): Promise<ListSkillEvolutionRecordsResponse> {
+  const all = await listSkillEvolutionProposals(deps, workspaceId, params.graphId);
+  const filtered = params.unreadOnly === true
+    ? all.filter((row) => row.acknowledgedAt == null)
+    : all;
+  const parsedCursor = Number(params.cursor ?? '0');
+  const offset = Number.isInteger(parsedCursor) && parsedCursor > 0 ? parsedCursor : 0;
+  const requestedLimit = params.limit ?? 20;
+  const limit =
+    Number.isInteger(requestedLimit) && requestedLimit > 0
+      ? Math.min(requestedLimit, 100)
+      : 20;
+  const page = filtered.slice(offset, offset + limit);
+  const hasMore = filtered.length > offset + limit;
+  const sourceRunIdByAttemptId = await loadSourceRunIdMap(deps, page);
+  const records = page.map((row) => {
+    const sourceRunId =
+      row.sourceAttemptId == null
+        ? undefined
+        : sourceRunIdByAttemptId.get(row.sourceAttemptId);
+    return toSkillEvolutionProposalView(
+      row,
+      sourceRunId === undefined ? {} : { sourceRunId },
+    );
+  });
+  return {
+    records,
+    ...(hasMore ? { nextCursor: String(offset + limit) } : {}),
+  };
+}
+
+export async function getSkillEvolutionRecord(
+  deps: Dependencies,
+  workspaceId: string,
+  proposalId: string,
+): Promise<GetSkillEvolutionRecordResponse | null> {
+  const row = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
+  if (row === null) return null;
+  return { record: await viewForRow(deps, row) };
+}
+
+export async function markSkillEvolutionProposalsRead(
+  deps: Dependencies,
+  params: { workspaceId: string; ids?: string[]; graphId?: string },
+): Promise<MarkSkillEvolutionRecordsReadResponse> {
+  const filters = [
+    eq(skillEvolutionProposals.workspaceId, params.workspaceId),
+    isNull(skillEvolutionProposals.acknowledgedAt),
+  ];
+  if (params.ids !== undefined) {
+    if (params.ids.length === 0) return { updated: 0 };
+    filters.push(inArray(skillEvolutionProposals.id, params.ids));
+  } else if (params.graphId !== undefined && params.graphId !== '') {
+    filters.push(eq(skillEvolutionProposals.graphId, params.graphId));
+  } else {
+    return { updated: 0 };
+  }
+  const updated = await deps.db
+    .update(skillEvolutionProposals)
+    .set({ acknowledgedAt: new Date() })
+    .where(and(...filters))
+    .returning({ id: skillEvolutionProposals.id });
+  return { updated: updated.length };
 }
 
 export async function latestAppliedSkillEvolutionProposal(
@@ -1167,8 +1566,20 @@ export async function applyOrStageSkillEvolution(
   const baseRevision = opts.expectedBaseRevision ?? draftBefore.revision;
   // Fail fast before spending a container boot on a node that cannot carry a variant.
   const nodeBefore = requireStepNode(draftBefore.graph, candidate.nodeId);
-  const previousVariant = normalizePackage(candidate.previousVariant);
+  // Issue #68: `previous_variant` is now the real pre-apply draft package, while the run's
+  // frozen snapshot baseline is stored separately in `base_variant`.
+  const snapshotBaseline = normalizePackage(candidate.previousVariant);
+  const draftNodeVariant = nodeBefore.skillRef?.variant;
+  const preApplyDraftPackage = normalizePackage(
+    draftNodeVariant === undefined
+      ? undefined
+      : {
+          skillMarkdown: draftNodeVariant.skillMarkdown,
+          scripts: { ...(draftNodeVariant.scripts ?? {}) },
+        },
+  );
   const proposedVariant = normalizePackage(candidate.proposedVariant);
+  const preApplyFingerprint = computeStepDefinitionFingerprint(nodeBefore);
 
   /**
    * Stage the candidate without touching the draft.
@@ -1190,13 +1601,16 @@ export async function applyOrStageSkillEvolution(
       nodeId: candidate.nodeId,
       baseRevision: baseRevisionOverride,
       preChangeRevision,
-      previousVariant,
+      previousVariant: preApplyDraftPackage,
       proposedVariant,
       summary,
       status: 'pending',
       ...(opts.insightFingerprint === undefined
         ? {}
         : { insightFingerprint: opts.insightFingerprint }),
+      definitionFingerprint: preApplyFingerprint,
+      baseVariant: snapshotBaseline,
+      ...(opts.sourceAttemptId === undefined ? {} : { sourceAttemptId: opts.sourceAttemptId }),
     });
     return {
       status: 'pending' as const,
@@ -1224,7 +1638,7 @@ export async function applyOrStageSkillEvolution(
       candidate.proposedOutputs,
     ),
     ...detectOutputContractChanges(
-      outputsDeclaredBySkillMarkdown(previousVariant.skillMarkdown) ?? declarationFallback,
+      outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown) ?? declarationFallback,
       outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown) ?? declarationFallback,
     ),
   ];
@@ -1261,6 +1675,7 @@ export async function applyOrStageSkillEvolution(
   };
 
   let appliedRevision: number | undefined;
+  let appliedFingerprint = preApplyFingerprint;
   try {
     const applied = await mutateDraft(deps, {
       graphId: candidate.graphId,
@@ -1269,6 +1684,12 @@ export async function applyOrStageSkillEvolution(
       label: 'skill evolution apply',
     });
     appliedRevision = applied.revision;
+    const appliedNode = applied.graph.nodes.find(
+      (node): node is StepNode => node.id === candidate.nodeId && node.nodeType === 'step',
+    );
+    if (appliedNode !== undefined) {
+      appliedFingerprint = computeStepDefinitionFingerprint(appliedNode);
+    }
   } catch (error) {
     if (error instanceof RevisionConflict) {
       // The operator's manual edit wins. Stage the proposal against the current revision so
@@ -1284,13 +1705,16 @@ export async function applyOrStageSkillEvolution(
     nodeId: candidate.nodeId,
     baseRevision,
     preChangeRevision: baseRevision,
-    previousVariant,
+    previousVariant: preApplyDraftPackage,
     proposedVariant,
     summary: candidate.summary,
     status: 'applied',
     ...(opts.insightFingerprint === undefined
       ? {}
       : { insightFingerprint: opts.insightFingerprint }),
+    definitionFingerprint: appliedFingerprint,
+    baseVariant: snapshotBaseline,
+    ...(opts.sourceAttemptId === undefined ? {} : { sourceAttemptId: opts.sourceAttemptId }),
   });
   return {
     status: 'applied',

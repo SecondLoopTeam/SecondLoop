@@ -202,8 +202,28 @@ export interface SkillRunSignals {
   externalNoise: boolean;
   /** The summary carried `repeatedMechanicalOpsHint`. */
   repeatedMechanicalOps: boolean;
-  /** How many scripts the variant already had when the run started (0 = none to reuse). */
+  /**
+   * How many scripts the latest draft variant already has (0 = none to reuse).
+   * `snapshotScriptCount` keeps the frozen run snapshot's count for diagnosis.
+   */
   existingScriptCount: number;
+  /**
+   * A tool error that actually hurt this attempt (Issue #68): the node's final outcome was not
+   * `succeeded`, no successful tool call followed the error on the same node (not self-healed),
+   * or the error belongs to a script/stall/takeover. Recovers-only probe errors such as a
+   * bypassed `read_file ENOENT` in a succeeded run stay `false`; `hasToolError` still records
+   * that some tool call failed for display.
+   */
+  fatalToolError?: boolean;
+  /** Count of failed tool calls that were later recovered by a successful tool call in a succeeded run. */
+  recoverableProbeErrors?: number;
+  /** Script count in the frozen run snapshot (diagnostic companion to `existingScriptCount`). */
+  snapshotScriptCount?: number;
+  /**
+   * True when the step definition changed after the last applied evolution, allowing Case B to
+   * fire once even when `existingScriptCount > 0` (Issue #68 definition fingerprint unlock).
+   */
+  unlockedByDefinitionChange?: boolean;
 }
 
 /**

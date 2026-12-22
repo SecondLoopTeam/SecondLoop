@@ -142,10 +142,37 @@ const DDL = [
     "proposed_variant" jsonb NOT NULL,
     "summary" text NOT NULL,
     "insight_fingerprint" text,
+    "acknowledged_at" timestamp with time zone,
+    "definition_fingerprint" text,
+    "base_variant" jsonb,
+    "source_attempt_id" text,
     "status" text DEFAULT 'pending' NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE INDEX "skill_evolution_proposals_node_status_idx" ON "skill_evolution_proposals" USING btree ("graph_id","node_id","status")`,
+  // Issue #68 (0022): execution attempts table with the same columns/indexes as the migration.
+  `CREATE TABLE "skill_evolution_attempts" (
+    "id" text PRIMARY KEY NOT NULL,
+    "workspace_id" text NOT NULL,
+    "graph_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "run_id" text NOT NULL,
+    "attempt" integer NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
+    "status" text NOT NULL,
+    "reason_code" text,
+    "reason_message" text,
+    "gate_status" text,
+    "gate_summary" jsonb,
+    "insight_fingerprint" text,
+    "rounds" integer,
+    "duration_ms" integer,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "finished_at" timestamp with time zone
+  )`,
+  `CREATE INDEX "skill_evolution_attempts_graph_node_created_idx" ON "skill_evolution_attempts" USING btree ("graph_id","node_id","created_at" DESC)`,
+  `CREATE INDEX "skill_evolution_attempts_run_idx" ON "skill_evolution_attempts" USING btree ("run_id")`,
+  `CREATE INDEX "skill_evolution_attempts_workspace_status_idx" ON "skill_evolution_attempts" USING btree ("workspace_id","status")`,
   // Issue #52 stage B (WP-B4): runtime variant overrides, the per-node single-writer lease and
   // the absorb queue. Mirrors 0018 so the evolution engine's real SQL runs against real tables.
   `CREATE TABLE "run_node_variant_overrides" (

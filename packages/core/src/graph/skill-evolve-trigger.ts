@@ -40,7 +40,10 @@ export function shouldEvolve(
     return false;
   }
 
-  const hasInternalError = signals.hasToolError || signals.hasScriptErrorOrTimeout;
+  // Issue #68: only a fatal tool error counts as an internal defect; recoverable probe
+  // errors (e.g. a bypassed `read_file ENOENT` in a succeeded run) stay in `hasToolError`
+  // for diagnostics but no longer trigger Case A.
+  const hasInternalError = signals.fatalToolError === true || signals.hasScriptErrorOrTimeout;
 
   // 2. External noise with no internal error is silent: the skill itself did nothing wrong.
   if (signals.externalNoise && !hasInternalError) {
@@ -49,7 +52,7 @@ export function shouldEvolve(
 
   // 3. Case A: an internal defect, interruption or unfinished outcome.
   if (
-    signals.hasToolError ||
+    signals.fatalToolError === true ||
     signals.hasScriptErrorOrTimeout ||
     signals.hadStall ||
     signals.hadTakeoverOrHint ||
@@ -59,10 +62,12 @@ export function shouldEvolve(
     return true;
   }
 
-  // 4. Case B: first-time script consolidation for repeated mechanical work.
+  // 4. Case B: first-time script consolidation for repeated mechanical work. A step whose
+  // definition changed after the last applied evolution unlocks one more pass even when the
+  // draft already carries scripts (Issue #68).
   if (
     outcome === 'succeeded' &&
-    signals.existingScriptCount === 0 &&
+    (signals.existingScriptCount === 0 || signals.unlockedByDefinitionChange === true) &&
     signals.repeatedMechanicalOps &&
     !signals.externalNoise
   ) {

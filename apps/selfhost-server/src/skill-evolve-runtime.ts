@@ -1,8 +1,9 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, ne, or, sql } from 'drizzle-orm';
 import type { RepositoryDb, WorkbenchStore } from '@secondloop/db';
 import {
   runNodeVariantOverrides,
   skillEvolutionAbsorbPool,
+  skillEvolutionAttempts,
   skillEvolutionClaims,
   skillEvolutionProposals,
 } from '@secondloop/db/schema';
@@ -11,6 +12,8 @@ import {
   sha256Hex,
   skillVariantHash,
   type RuntimeVariantOverride,
+  type SkillEvolutionAttemptStatus,
+  type SkillEvolutionAttemptView,
   type SkillRunSignals,
   type SkillVariantOverride,
 } from '@secondloop/core';
@@ -158,6 +161,12 @@ export function createRunNodeVariantResolver(deps: {
 
 /** Ten minutes; one evolution run is a model call plus at most one container self-test. */
 export const EVOLUTION_CLAIM_LEASE_MS = 10 * 60 * 1_000;
+
+/** Minimum gap between two attempts of the same node (Case B success-class suppression). */
+export const EVOLUTION_MIN_INTERVAL_MS = 5 * 60_000;
+
+/** Consecutive failed attempts on the same insight fingerprint that trip the repair brake. */
+export const EVOLUTION_BRAKE_FAILURE_THRESHOLD = 2;
 
 /**
  * Try to become the one writer for this `(run, node)`.
@@ -508,13 +517,39 @@ export async function supersedePendingProposals(
 ): Promise<void> {
   await db
     .update(skillEvolutionProposals)
-    .set({ status: 'rejected' })
+    .set({ status: 'superseded' })
     .where(
       and(
         eq(skillEvolutionProposals.workspaceId, params.workspaceId),
         eq(skillEvolutionProposals.graphId, params.graphId),
         eq(skillEvolutionProposals.nodeId, params.nodeId),
         eq(skillEvolutionProposals.status, 'pending'),
+      ),
+    );
+}
+
+/**
+ * Supersede only pending proposals that were produced for a different step definition
+ * (Issue #68). A pending suggestion whose fingerprint still equals the current node stays
+ * pending and blocks the entry guard; one from an edited definition is stale.
+ */
+export async function supersedeStalePendingProposals(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string; currentFingerprint: string },
+): Promise<void> {
+  await db
+    .update(skillEvolutionProposals)
+    .set({ status: 'superseded' })
+    .where(
+      and(
+        eq(skillEvolutionProposals.workspaceId, params.workspaceId),
+        eq(skillEvolutionProposals.graphId, params.graphId),
+        eq(skillEvolutionProposals.nodeId, params.nodeId),
+        eq(skillEvolutionProposals.status, 'pending'),
+        or(
+          isNull(skillEvolutionProposals.definitionFingerprint),
+          ne(skillEvolutionProposals.definitionFingerprint, params.currentFingerprint),
+        ),
       ),
     );
 }
@@ -538,4 +573,164 @@ export async function appliedProposalForFingerprint(
     )
     .limit(1);
   return rows.length > 0;
+}
+// ---------------------------------------------------------------------------
+// Execution attempts (Issue #68)
+// ---------------------------------------------------------------------------
+
+export type SkillEvolutionAttemptRow = typeof skillEvolutionAttempts.$inferSelect;
+
+/** Deterministic attempt id for one `(run, node, item, attempt)` execution. */
+export function skillEvolutionAttemptId(
+  runId: string,
+  nodeId: string,
+  attempt: number,
+  itemKey?: string,
+): string {
+  return `sea:${runId}:${nodeId}:${itemKey ?? ''}:${String(attempt)}`;
+}
+
+export interface StartSkillEvolutionAttemptInput {
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  runId: string;
+  attempt: number;
+  itemKey?: string;
+  insightFingerprint?: string;
+  startedAt?: Date;
+}
+
+export interface StartedSkillEvolutionAttempt {
+  id: string;
+  startedAt: Date;
+}
+
+/**
+ * Insert the `running` attempt row as soon as the single-writer claim is held.
+ *
+ * The id is deterministic per `(run, node, item, attempt)`, so a replayed delivery resets
+ * the same row to `running` instead of stacking duplicate attempts.
+ */
+export async function startSkillEvolutionAttempt(
+  db: RepositoryDb,
+  input: StartSkillEvolutionAttemptInput,
+): Promise<StartedSkillEvolutionAttempt> {
+  const startedAt = input.startedAt ?? new Date();
+  const id = skillEvolutionAttemptId(input.runId, input.nodeId, input.attempt, input.itemKey);
+  await db
+    .insert(skillEvolutionAttempts)
+    .values({
+      id,
+      workspaceId: input.workspaceId,
+      graphId: input.graphId,
+      nodeId: input.nodeId,
+      runId: input.runId,
+      attempt: input.attempt,
+      itemKey: input.itemKey ?? '',
+      status: 'running',
+      insightFingerprint: input.insightFingerprint ?? null,
+      createdAt: startedAt,
+    })
+    .onConflictDoUpdate({
+      target: skillEvolutionAttempts.id,
+      set: {
+        workspaceId: input.workspaceId,
+        graphId: input.graphId,
+        nodeId: input.nodeId,
+        runId: input.runId,
+        attempt: input.attempt,
+        itemKey: input.itemKey ?? '',
+        status: 'running',
+        reasonCode: null,
+        reasonMessage: null,
+        gateStatus: null,
+        gateSummary: null,
+        insightFingerprint: input.insightFingerprint ?? null,
+        rounds: null,
+        durationMs: null,
+        createdAt: startedAt,
+        finishedAt: null,
+      },
+    });
+  return { id, startedAt };
+}
+
+export interface FinishSkillEvolutionAttemptInput {
+  id: string;
+  status: Exclude<SkillEvolutionAttemptStatus, 'running'>;
+  reasonCode?: string;
+  reasonMessage?: string;
+  gateStatus?: string;
+  gateSummary?: Record<string, unknown>;
+  rounds?: number;
+  durationMs?: number;
+  finishedAt?: Date;
+}
+
+export async function finishSkillEvolutionAttempt(
+  db: RepositoryDb,
+  input: FinishSkillEvolutionAttemptInput,
+): Promise<void> {
+  await db
+    .update(skillEvolutionAttempts)
+    .set({
+      status: input.status,
+      reasonCode: input.reasonCode ?? null,
+      reasonMessage: input.reasonMessage ?? null,
+      gateStatus: input.gateStatus ?? null,
+      gateSummary: input.gateSummary ?? null,
+      rounds: input.rounds ?? null,
+      durationMs: input.durationMs ?? null,
+      finishedAt: input.finishedAt ?? new Date(),
+    })
+    .where(eq(skillEvolutionAttempts.id, input.id));
+}
+
+/** Map one attempts row to the locked HTTP view (absent optional fields omitted). */
+export function toSkillEvolutionAttemptView(
+  row: SkillEvolutionAttemptRow,
+): SkillEvolutionAttemptView {
+  return {
+    id: row.id,
+    nodeId: row.nodeId,
+    runId: row.runId,
+    attempt: row.attempt,
+    ...(row.itemKey === '' ? {} : { itemKey: row.itemKey }),
+    status: row.status,
+    ...(row.reasonCode == null ? {} : { reasonCode: row.reasonCode }),
+    ...(row.reasonMessage == null ? {} : { reasonMessage: row.reasonMessage }),
+    ...(row.gateStatus == null ? {} : { gateStatus: row.gateStatus }),
+    ...(row.gateSummary == null ? {} : { gateSummary: row.gateSummary }),
+    ...(row.rounds == null ? {} : { rounds: row.rounds }),
+    ...(row.durationMs == null ? {} : { durationMs: row.durationMs }),
+    createdAt: (row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt)).toISOString(),
+    ...(row.finishedAt == null
+      ? {}
+      : {
+          finishedAt: (row.finishedAt instanceof Date
+            ? row.finishedAt
+            : new Date(row.finishedAt)
+          ).toISOString(),
+        }),
+  };
+}
+
+/** Latest attempts for one node, newest first (used by the repair brake and records). */
+export async function listRecentSkillEvolutionAttempts(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string; limit?: number },
+): Promise<SkillEvolutionAttemptRow[]> {
+  return await db
+    .select()
+    .from(skillEvolutionAttempts)
+    .where(
+      and(
+        eq(skillEvolutionAttempts.workspaceId, params.workspaceId),
+        eq(skillEvolutionAttempts.graphId, params.graphId),
+        eq(skillEvolutionAttempts.nodeId, params.nodeId),
+      ),
+    )
+    .orderBy(desc(skillEvolutionAttempts.createdAt), desc(skillEvolutionAttempts.id))
+    .limit(params.limit ?? 20);
 }

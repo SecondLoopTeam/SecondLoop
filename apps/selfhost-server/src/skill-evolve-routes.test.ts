@@ -15,7 +15,7 @@ import type {
 import { diffSkillVariants } from '@secondloop/core';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
-import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { skillEvolutionAttempts, skillEvolutionProposals } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import type { Dependencies } from './deps.js';
@@ -24,6 +24,10 @@ import {
   insertSkillEvolutionProposal,
   loadSkillEvolutionProposal,
 } from './skill-evolve-guard.js';
+import {
+  startSkillEvolutionAttempt,
+  tryAcquireEvolutionClaim,
+} from './skill-evolve-runtime.js';
 import {
   acceptSkillEvolutionProposal,
   mutateDraft,
@@ -385,7 +389,7 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
       expect(restoredNode.skillRef?.variant?.skillMarkdown).toBe(manualPackage.skillMarkdown);
       expect(restoredNode.skillRef?.variant?.scripts).toEqual(manualPackage.scripts);
       const rowAfterRestore = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
-      expect(rowAfterRestore?.status).toBe('rejected');
+      expect(rowAfterRestore?.status).toBe('rolled_back');
     });
   });
 
@@ -645,7 +649,7 @@ describe('POST /workbench/evolution/restore', () => {
       expect(s2.skillRef?.variant?.skillMarkdown).toBe(pkg('old2').skillMarkdown);
 
       const row = await loadSkillEvolutionProposal(deps, 'ws-1', applied.proposalId);
-      expect(row?.status).toBe('rejected');
+      expect(row?.status).toBe('rolled_back');
 
       // Restore pushed its own undo entry: undoing it reverts only s-1 back to the evolved
       // variant while s-2's later edit stays put (it never invokes the global draft undo).
@@ -670,6 +674,303 @@ describe('POST /workbench/evolution/restore', () => {
       await expect(restoreSkillEvolution(deps, { graphId: 'g-1', nodeId: 's-1' })).rejects.toThrow(
         /proposal not found/u,
       );
+    });
+  });
+});
+
+describe('accept re-check (Issue #68)', () => {
+  it('400s a pending proposal whose step fingerprint drifted (proposal_stale)', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '基于旧版步骤',
+        status: 'pending',
+      });
+      // Move the node definition after the proposal was staged.
+      await deps.db
+        .update(skillEvolutionProposals)
+        .set({ definitionFingerprint: 'stale-fingerprint' })
+        .where(eq(skillEvolutionProposals.id, pending.id));
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'proposal_stale',
+        message: '该建议基于旧版步骤，请先重新优化',
+      });
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+      expect((await loadSkillEvolutionProposal(deps, 'ws-1', pending.id))?.status).toBe('pending');
+    });
+  });
+
+  it('400s a pending proposal with a syntax-broken package', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: {
+          skillMarkdown: '# Writer new\n\nBroken script.',
+          scripts: { 'broken.js': 'function (' },
+        },
+        summary: '语法错误',
+        status: 'pending',
+      });
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; message: string };
+      expect(body.error).toBe('proposal_syntax_invalid');
+      expect(body.message).toContain('语法');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+      expect((await loadSkillEvolutionProposal(deps, 'ws-1', pending.id))?.status).toBe('pending');
+    });
+  });
+
+  it('400s a pending proposal that would change the output contract', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const contractMarkdown = [
+        '---',
+        'name: writer-one',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: result',
+        '    label: result',
+        '    required: true',
+        '    dataType:',
+        '      media: markdown',
+        '      cardinality: list',
+        '---',
+        '',
+        '# Writer new',
+      ].join('\n');
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: { skillMarkdown: contractMarkdown, scripts: {} },
+        summary: '改输出契约',
+        status: 'pending',
+      });
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; message: string };
+      expect(body.error).toBe('proposal_contract_changed');
+      expect(body.message).toContain('输出契约');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+      expect((await loadSkillEvolutionProposal(deps, 'ws-1', pending.id))?.status).toBe('pending');
+    });
+  });
+});
+
+describe('records routes (Issue #68)', () => {
+  async function seedRecords(db: Dependencies['db']) {
+    const attempt = await startSkillEvolutionAttempt(db, {
+      workspaceId: 'ws-1',
+      graphId: 'g-1',
+      nodeId: 's-1',
+      runId: 'run-42',
+      attempt: 1,
+    });
+    const base = {
+      workspaceId: 'ws-1',
+      graphId: 'g-1',
+      baseRevision: 1,
+      preChangeRevision: 1,
+      previousVariant: pkg('old1'),
+      proposedVariant: pkg('new1'),
+      summary: 'x',
+    };
+    await db.insert(skillEvolutionProposals).values([
+      {
+        ...base,
+        id: 'sep-newest',
+        nodeId: 's-1',
+        status: 'applied',
+        sourceAttemptId: attempt.id,
+        definitionFingerprint: 'fp-new',
+        baseVariant: pkg('old1'),
+        createdAt: new Date('2026-12-22T12:00:03Z'),
+      },
+      {
+        ...base,
+        id: 'sep-middle',
+        nodeId: 's-2',
+        status: 'pending',
+        createdAt: new Date('2026-12-22T12:00:02Z'),
+      },
+      {
+        ...base,
+        id: 'sep-oldest',
+        nodeId: 's-2',
+        status: 'rejected',
+        acknowledgedAt: new Date('2026-12-22T12:01:00Z'),
+        createdAt: new Date('2026-12-22T12:00:01Z'),
+      },
+    ]);
+    return { attempt };
+  }
+
+  it('lists newest first with sourceRunId, cursor pagination and unreadOnly', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedRecords(deps.db);
+      const first = await app.request(
+        request('GET', '/workbench/evolution/records?graphId=g-1&unreadOnly=true&limit=1'),
+      );
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as {
+        records: Array<{ id: string; sourceRunId?: string; acknowledgedAt?: string; baseVariant?: unknown; definitionFingerprint?: string }>;
+        nextCursor?: string;
+      };
+      expect(firstBody.records.map((record) => record.id)).toEqual(['sep-newest']);
+      expect(firstBody.records[0]?.sourceRunId).toBe('run-42');
+      expect(firstBody.records[0]?.baseVariant).toEqual(pkg('old1'));
+      expect(firstBody.records[0]?.definitionFingerprint).toBe('fp-new');
+      expect(firstBody.records[0]?.acknowledgedAt).toBeUndefined();
+      expect(firstBody.nextCursor).toBe('1');
+
+      const second = await app.request(
+        request(
+          'GET',
+          `/workbench/evolution/records?graphId=g-1&unreadOnly=true&limit=1&cursor=${firstBody.nextCursor ?? ''}`,
+        ),
+      );
+      const secondBody = (await second.json()) as { records: Array<{ id: string }>; nextCursor?: string };
+      expect(secondBody.records.map((record) => record.id)).toEqual(['sep-middle']);
+      expect(secondBody.nextCursor).toBeUndefined();
+
+      const all = await app.request(request('GET', '/workbench/evolution/records?graphId=g-1'));
+      const allBody = (await all.json()) as { records: Array<{ id: string; acknowledgedAt?: string }> };
+      expect(allBody.records.map((record) => record.id)).toEqual([
+        'sep-newest',
+        'sep-middle',
+        'sep-oldest',
+      ]);
+      expect(allBody.records[2]?.acknowledgedAt).toBe('2026-12-22T12:01:00.000Z');
+    });
+  });
+
+  it('returns one record detail and 404s an unknown id', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedRecords(deps.db);
+      const found = await app.request(
+        request('GET', '/workbench/evolution/records/proposal?id=sep-newest'),
+      );
+      expect(found.status).toBe(200);
+      const body = (await found.json()) as { record: { id: string; sourceRunId?: string } };
+      expect(body.record.id).toBe('sep-newest');
+      expect(body.record.sourceRunId).toBe('run-42');
+
+      const missing = await app.request(
+        request('GET', '/workbench/evolution/records/proposal?id=missing'),
+      );
+      expect(missing.status).toBe(404);
+      const noId = await app.request(request('GET', '/workbench/evolution/records/proposal'));
+      expect(noId.status).toBe(400);
+    });
+  });
+
+  it('marks selected records read and marks all unread in a graph read', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedRecords(deps.db);
+      const stateBefore = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const beforeBody = (await stateBefore.json()) as GetSkillEvolutionStateResponse;
+      expect(beforeBody.nodes['s-1']?.unreadCount).toBe(1);
+      expect(beforeBody.nodes['s-2']?.unreadCount).toBe(1);
+
+      const markOne = await app.request(
+        request('POST', '/workbench/evolution/records/read', { ids: ['sep-newest'] }),
+      );
+      expect(markOne.status).toBe(200);
+      expect(await markOne.json()).toEqual({ updated: 1 });
+
+      const remaining = await app.request(
+        request('GET', '/workbench/evolution/records?graphId=g-1&unreadOnly=true'),
+      );
+      const remainingBody = (await remaining.json()) as { records: Array<{ id: string }> };
+      expect(remainingBody.records.map((record) => record.id)).toEqual(['sep-middle']);
+
+      const markAll = await app.request(
+        request('POST', '/workbench/evolution/records/read', { graphId: 'g-1' }),
+      );
+      expect(await markAll.json()).toEqual({ updated: 1 });
+      const again = await app.request(
+        request('POST', '/workbench/evolution/records/read', { graphId: 'g-1' }),
+      );
+      expect(await again.json()).toEqual({ updated: 0 });
+
+      const stateAfter = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const afterBody = (await stateAfter.json()) as GetSkillEvolutionStateResponse;
+      expect(afterBody.nodes['s-1']?.unreadCount).toBe(0);
+      expect(afterBody.nodes['s-2']?.unreadCount).toBe(0);
+    });
+  });
+});
+
+describe('evolution state running and interrupted claims (Issue #68)', () => {
+  it('reports an active claim with its running attempt', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const attempt = await startSkillEvolutionAttempt(deps.db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-running',
+        attempt: 1,
+      });
+      expect(
+        await tryAcquireEvolutionClaim(deps.db, {
+          runId: 'run-running',
+          nodeId: 's-1',
+          token: 'holder',
+        }),
+      ).toBe(true);
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      expect(body.nodes['s-1']?.running?.attemptId).toBe(attempt.id);
+      expect(typeof body.nodes['s-1']?.running?.startedAt).toBe('string');
+      expect(body.nodes['s-1']?.running?.lastInterrupted).toBeUndefined();
+    });
+  });
+
+  it('reports an expired claim as lastInterrupted with acquired_at/expires_at', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const attempt = await startSkillEvolutionAttempt(deps.db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-interrupted',
+        attempt: 1,
+      });
+      expect(
+        await tryAcquireEvolutionClaim(deps.db, {
+          runId: 'run-interrupted',
+          nodeId: 's-1',
+          token: 'dead',
+          leaseMs: -1_000,
+        }),
+      ).toBe(true);
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      const running = body.nodes['s-1']?.running;
+      expect(running?.attemptId).toBe(attempt.id);
+      expect(typeof running?.lastInterrupted?.acquiredAt).toBe('string');
+      expect(typeof running?.lastInterrupted?.expiredAt).toBe('string');
     });
   });
 });

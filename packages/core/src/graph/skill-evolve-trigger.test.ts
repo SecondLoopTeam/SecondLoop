@@ -6,6 +6,8 @@ function signals(overrides: Partial<SkillRunSignals> = {}): SkillRunSignals {
   return {
     outcome: 'succeeded',
     hasToolError: false,
+    fatalToolError: false,
+    recoverableProbeErrors: 0,
     hasScriptErrorOrTimeout: false,
     hadStall: false,
     hadTakeoverOrHint: false,
@@ -13,6 +15,8 @@ function signals(overrides: Partial<SkillRunSignals> = {}): SkillRunSignals {
     externalNoise: false,
     repeatedMechanicalOps: false,
     existingScriptCount: 0,
+    snapshotScriptCount: 0,
+    unlockedByDefinitionChange: false,
     ...overrides,
   };
 }
@@ -64,7 +68,7 @@ describe('shouldEvolve', () => {
     {
       name: 'external noise plus tool error still evolves',
       outcome: 'failed',
-      overrides: { externalNoise: true, hasToolError: true },
+      overrides: { externalNoise: true, hasToolError: true, fatalToolError: true },
       expected: true,
     },
     {
@@ -75,7 +79,12 @@ describe('shouldEvolve', () => {
     },
 
     // Case A: internal defect or interruption.
-    { name: 'Case A: tool error', outcome: 'succeeded', overrides: { hasToolError: true }, expected: true },
+    {
+      name: 'Case A: fatal tool error',
+      outcome: 'succeeded',
+      overrides: { hasToolError: true, fatalToolError: true },
+      expected: true,
+    },
     {
       name: 'Case A: script error or timeout',
       outcome: 'succeeded',
@@ -127,6 +136,28 @@ describe('shouldEvolve', () => {
       name: 'Case B is off when noise is present',
       outcome: 'succeeded',
       overrides: { repeatedMechanicalOps: true, existingScriptCount: 0, externalNoise: true },
+      expected: false,
+    },
+    {
+      name: 'recoverable hasToolError no longer triggers Case A (Issue #68)',
+      outcome: 'succeeded',
+      overrides: { hasToolError: true, fatalToolError: false },
+      expected: false,
+    },
+    {
+      name: 'Case B unlocks once after a step-definition change even with scripts',
+      outcome: 'succeeded',
+      overrides: {
+        repeatedMechanicalOps: true,
+        existingScriptCount: 2,
+        unlockedByDefinitionChange: true,
+      },
+      expected: true,
+    },
+    {
+      name: 'external noise plus recoverable probe error stays silent',
+      outcome: 'succeeded',
+      overrides: { externalNoise: true, hasToolError: true, fatalToolError: false },
       expected: false,
     },
 

@@ -313,6 +313,137 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
   });
 });
 
+describe('createSelfhostSkillSelfTest replay and manifest (Issue #68)', () => {
+  it('copies replay inputDir into input/ and embeds replay.stdin in the smoke entrypoint', async () => {
+    const root = await workdir();
+    const replayInput = await workdir();
+    await mkdir(join(replayInput, 'upstream'), { recursive: true });
+    await writeFile(join(replayInput, 'index.json'), '{"topic":"demo"}', 'utf8');
+    await writeFile(join(replayInput, 'upstream', 'source.txt'), 'real upstream data', 'utf8');
+    let copiedIndex = '';
+    let copiedUpstream = '';
+    let entrySource = '';
+    const docker = fakeDocker({
+      exitCode: 0,
+      logs: JSON.stringify({ ok: true, checks: [] }),
+    });
+    const runner = createSelfhostSkillSelfTest({
+      docker,
+      image: 'secondloop-sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      createContainerWithEntrypoint: async (_name, spec, entrypoint) => {
+        const workspaceDir = spec.mounts[0]?.source ?? '';
+        copiedIndex = await readFile(join(workspaceDir, 'input', 'index.json'), 'utf8');
+        copiedUpstream = await readFile(
+          join(workspaceDir, 'input', 'upstream', 'source.txt'),
+          'utf8',
+        );
+        entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
+        return 'container-replay';
+      },
+    });
+
+    const result = await runner.run({
+      skillMarkdown: '# Candidate',
+      scripts: {},
+      replay: { inputDir: replayInput, stdin: 'line1\nline2' },
+    });
+    expect(result.ok).toBe(true);
+    expect(copiedIndex).toBe('{"topic":"demo"}');
+    expect(copiedUpstream).toBe('real upstream data');
+    expect(entrySource).toContain(JSON.stringify('line1\nline2'));
+  });
+
+  it('degrades a missing replay inputDir to an empty input instead of failing', async () => {
+    const root = await workdir();
+    const docker = fakeDocker({
+      exitCode: 0,
+      logs: JSON.stringify({ ok: true, checks: [] }),
+    });
+    const runner = createSelfhostSkillSelfTest({
+      docker,
+      image: 'secondloop-sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      createContainerWithEntrypoint: async () => 'container-missing-replay',
+    });
+    const result = await runner.run({
+      skillMarkdown: '# Candidate',
+      scripts: {},
+      replay: { inputDir: join(root, 'does-not-exist') },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('validates output/manifest.json inside the self-test and reports its check', async () => {
+    const root = await workdir();
+    let entrySource = '';
+    const docker = fakeDocker({
+      exitCode: 0,
+      logs: JSON.stringify({ ok: true, checks: [] }),
+    });
+    const runner = createSelfhostSkillSelfTest({
+      docker,
+      image: 'secondloop-sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      createContainerWithEntrypoint: async (_name, _spec, entrypoint) => {
+        entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
+        return 'container-manifest';
+      },
+    });
+    await runner.run({ skillMarkdown: '# C', scripts: {} });
+
+    const ws = await workdir();
+    await mkdir(join(ws, 'skill'), { recursive: true });
+    await mkdir(join(ws, 'output'), { recursive: true });
+    await writeFile(join(ws, 'skill', 'SKILL.md'), '# C', 'utf8');
+    await writeFile(join(ws, 'output', 'report.md'), '# report', 'utf8');
+    const entryFile = join(ws, 'run.mjs');
+    await writeFile(entryFile, entrySource, 'utf8');
+
+    const runEntry = (): { ok: boolean; checks: Array<{ script: string; phase: string; ok: boolean; message?: string }> } => {
+      const execution = spawnSync(process.execPath, [entryFile, ws], { encoding: 'utf8' });
+      const line = (execution.stdout || '')
+        .split('\n')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.startsWith('{'))
+        .pop();
+      return JSON.parse(line ?? '{}') as { ok: boolean; checks: Array<{ script: string; phase: string; ok: boolean; message?: string }> };
+    };
+
+    await writeFile(
+      join(ws, 'output', 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        summary: 'ok',
+        artifacts: [
+          { relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' },
+        ],
+      }),
+      'utf8',
+    );
+    const valid = runEntry();
+    const validCheck = valid.checks.find((check) => check.phase === 'manifest');
+    expect(validCheck?.ok).toBe(true);
+
+    await writeFile(
+      join(ws, 'output', 'manifest.json'),
+      JSON.stringify({ schemaVersion: 1, summary: { nested: true }, artifacts: [] }),
+      'utf8',
+    );
+    const invalid = runEntry();
+    const invalidCheck = invalid.checks.find((check) => check.phase === 'manifest');
+    expect(invalidCheck?.ok).toBe(false);
+    expect(invalidCheck?.message ?? '').toContain('输出清单校验未通过');
+    expect(invalid.ok).toBe(false);
+  });
+});
+
 const probe = await probeDocker();
 const socketPath = process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
 const realReady =
