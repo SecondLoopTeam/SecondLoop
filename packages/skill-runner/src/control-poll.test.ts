@@ -75,6 +75,25 @@ describe('control poller — commands', () => {
     });
     await expect(poller.pollCommands()).resolves.toEqual([]);
   });
+
+  it('aborts a hung poll request after the configured timeout instead of stalling forever', async () => {
+    let signal: AbortSignal | undefined;
+    const poller = createControlPoller({
+      controlUrl: 'http://control.test/api/internal/control',
+      token: 'job-token',
+      pollTimeoutMs: 20,
+      fetchImpl: (_url, init) => {
+        signal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+        });
+      },
+    });
+    await expect(poller.pollCommands()).resolves.toEqual([]);
+    expect(signal?.aborted).toBe(true);
+  });
 });
 
 describe('control poller — stall report', () => {

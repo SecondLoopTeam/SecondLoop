@@ -1950,6 +1950,197 @@ describe('same-page sliding-window stall (harness side)', () => {
     });
     await expect(harness.run('loop without a human resume')).rejects.toThrow(/停留在同一页面/u);
   });
+
+  function parallelToolCallMessage(
+    name: string,
+    count: number,
+    idPrefix: string,
+  ) {
+    return {
+      role: 'assistant' as const,
+      content: Array.from({ length: count }, (_v, i) => ({
+        type: 'toolCall' as const,
+        id: `${idPrefix}-${String(i)}`,
+        name,
+        arguments: {},
+      })),
+      api: 'faux',
+      provider: 'faux',
+      model: 'faux-1',
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'toolUse' as const,
+      timestamp: Date.now(),
+    };
+  }
+
+  const extractCard = (card: number) => ({
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify({
+          url: 'https://www.douyin.com/user/abc',
+          title: 'user',
+          content: JSON.stringify([
+            {
+              title: `card-${String(card)}`,
+              href: `https://www.douyin.com/video/${String(card)}`,
+              metrics: [{ label: 'likes', value: String(card) }],
+            },
+          ]),
+        }),
+      },
+    ],
+    details: undefined,
+  });
+
+  it('single turn parallel N>10 same-result calls trip stalled once and share one continue decision', async () => {
+    const dir = await writeBrowserSkill('parallel-single-flight', ['browser_extract']);
+    const N = 13;
+    let calls = 0;
+    const streamFn = (() => {
+      calls += 1;
+      if (calls === 1) {
+        return fakeStream(parallelToolCallMessage('browser_extract', N, 'par') as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const reports: StallReport[] = [];
+    let reported = false;
+    let served = false;
+    let executed = 0;
+    const control: ControlPoller = {
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+      },
+      async pollCommands() {
+        if (!reported || served) return [];
+        served = true;
+        return [{ id: 'resume-once', kind: 'resume' }];
+      },
+    };
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      control,
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+      extraTools: [
+        {
+          name: 'browser_extract',
+          label: 'Extract',
+          description: 'extract',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            executed += 1;
+            // Same url, same entry count and same content fingerprint every call.
+            return extractCard(1);
+          },
+        },
+      ] as never,
+    });
+
+    const result = await harness.run('extract in parallel');
+    expect(result.outputText).toBe('done');
+    expect(executed).toBe(N);
+    // Two hooks tripped (calls 6 and 12), but single-flight reports and waits exactly once.
+    expect(reports).toHaveLength(1);
+    expect(served).toBe(true);
+  });
+
+  it('single turn parallel extracts with different content count as progress and do not false-trip', async () => {
+    const dir = await writeBrowserSkill('parallel-different-content', ['browser_extract']);
+    const N = 12;
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn === 1) {
+        return fakeStream(parallelToolCallMessage('browser_extract', N, 'diff') as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let seq = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      extraTools: [
+        {
+          name: 'browser_extract',
+          label: 'Extract',
+          description: 'extract',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            seq += 1;
+            // Same entry count (one card) but every card has different content.
+            return extractCard(seq);
+          },
+        },
+      ] as never,
+    });
+
+    const result = await harness.run('extract cards in parallel');
+    expect(result.outputText).toBe('done');
+    expect(seq).toBe(N);
+  });
+
+  it('same-page repeated identical content across turns still trips the stalled guard', async () => {
+    const dir = await writeBrowserSkill('same-content-turns', ['browser_extract']);
+    const turns = 8;
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= turns) {
+        return fakeStream(toolCallMessage('browser_extract', {}, `same-${String(turn)}`) as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    const reports: StallReport[] = [];
+    let reported = false;
+    let served = false;
+    const control: ControlPoller = {
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+      },
+      async pollCommands() {
+        if (!reported || served) return [];
+        served = true;
+        return [{ id: 'resume-identical', kind: 'resume' }];
+      },
+    };
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      control,
+      sleep: async () => {},
+      controlPollIntervalMs: 1,
+      extraTools: [
+        {
+          name: 'browser_extract',
+          label: 'Extract',
+          description: 'extract',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => extractCard(1),
+        },
+      ] as never,
+    });
+
+    const result = await harness.run('repeat identical extracts');
+    expect(result.outputText).toBe('done');
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.stallReason).toMatch(/没有变化/u);
+  });
 });
 
 /**

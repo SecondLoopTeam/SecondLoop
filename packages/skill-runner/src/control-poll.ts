@@ -31,7 +31,12 @@ export interface ControlPollerOptions {
   pausedUrl?: string;
   token: string;
   fetchImpl?: typeof fetch;
+  /** Per-request timeout for a poll, so one hung connection cannot stall the loop. */
+  pollTimeoutMs?: number;
 }
+
+/** Default per-request timeout for a control poll (a hung fetch must not park forever). */
+export const DEFAULT_CONTROL_POLL_TIMEOUT_MS = 10_000;
 
 /**
  * What the harness holds to talk to the control plane. `createControlPoller` returns this;
@@ -108,6 +113,7 @@ export function createControlPoller(options: ControlPollerOptions): ControlPolle
   const fetchImpl = options.fetchImpl ?? fetch;
   const stallUrl = options.stallUrl ?? deriveStallUrl(options.controlUrl);
   const pausedUrl = options.pausedUrl ?? derivePausedUrl(options.controlUrl);
+  const pollTimeoutMs = options.pollTimeoutMs ?? DEFAULT_CONTROL_POLL_TIMEOUT_MS;
   const delivered = new Set<string>();
 
   return {
@@ -117,6 +123,7 @@ export function createControlPoller(options: ControlPollerOptions): ControlPolle
         response = await fetchImpl(options.controlUrl, {
           method: 'GET',
           headers: { authorization: `Bearer ${options.token}` },
+          signal: AbortSignal.timeout(pollTimeoutMs),
         });
       } catch {
         return [];

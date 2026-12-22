@@ -304,11 +304,11 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: tool,
         isError,
-        // Distinct fingerprints every step: the streak guards can never accumulate here, so
-        // only the sliding window can catch the loop.
+        // The result never changes (same per-tool fingerprint, distinct across tools so the
+        // streak guards cannot accumulate): only the sliding window can catch the loop.
         ...(isError
           ? { errorText: `等待 10 秒未找到元素 [data-sl-ref="e${String(i)}"]` }
-          : { fingerprint: `${tool}#${String(i)}` }),
+          : { fingerprint: `${tool}#same` }),
         observation: {
           url,
           // The blocked page always shows the same handful of elements/entries.
@@ -341,9 +341,9 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: isSnapshot ? 'browser_snapshot' : 'browser_scroll',
         isError: false,
-        // Distinct fingerprints every step: the streak guards can never accumulate here, so
-        // only the sliding window can catch the loop.
-        fingerprint: `${isSnapshot ? 'snap' : 'scroll'}#${String(i)}`,
+        // Same per-tool fingerprint (the blocked page never changes), distinct across the
+        // two alternating tools so the streak guards cannot accumulate.
+        fingerprint: `${isSnapshot ? 'snap' : 'scroll'}#same`,
         observation: isSnapshot
           ? { url, snapshotElementCount: 3, nowMs: now }
           : { url, scrollY: 0, scrollHeight: 800, contentChanged: false, visibleSummary: 'blocked', nowMs: now },
@@ -403,7 +403,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: 'browser_fill',
         isError: false,
-        fingerprint: `fill#${String(i)}`,
+        fingerprint: 'fill#same',
         observation: { url, nowMs: now }, // fill reports the URL only, no content/scroll signal
       });
       if (outcome.tripped) tripped = true;
@@ -422,7 +422,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       tracker.record({
         toolName: 'browser_snapshot',
         isError: false,
-        fingerprint: 'open',
+        fingerprint: 'same',
         observation: { url, snapshotElementCount: 10, nowMs: now },
       });
       // Four fruitless re-snapshots accumulate steps up to the time floor.
@@ -431,7 +431,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
         tracker.record({
           toolName: 'browser_snapshot',
           isError: false,
-          fingerprint: `pre#${String(i)}`,
+          fingerprint: 'same',
           observation: { url, snapshotElementCount: 10, nowMs: now },
         });
       }
@@ -443,7 +443,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       return tracker.record({
         toolName: 'browser_snapshot',
         isError: false,
-        fingerprint: 'post',
+        fingerprint: 'same',
         observation: { url, snapshotElementCount: 10, nowMs: now },
       });
     };
@@ -510,7 +510,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
     tracker.record({
       toolName: 'browser_wait',
       isError: false,
-      fingerprint: 'open',
+      fingerprint: 'same',
       observation: { url, nowMs: now },
     });
     let tripped = false;
@@ -519,7 +519,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `slow#${String(i)}`,
+        fingerprint: 'same',
         observation: { url, nowMs: now },
       });
       if (outcome.tripped) {
@@ -539,7 +539,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `a${String(i)}`,
+        fingerprint: 'a-same',
         observation: { url: 'https://a.example.com/x', nowMs: now },
       });
     }
@@ -556,7 +556,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `b${String(i)}`,
+        fingerprint: 'b-same',
         observation: { url: 'https://b.example.com/y', nowMs: now },
       });
       expect(outcome.tripped).toBe(false);
@@ -571,7 +571,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `a${String(i)}`,
+        fingerprint: 'a-same',
         observation: { url: 'https://a.example.com/x', nowMs: now },
       });
     }
@@ -588,7 +588,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `b${String(i)}`,
+        fingerprint: 'b-same',
         observation: { url: 'https://a.example.com/x', nowMs: now },
       });
       expect(outcome.tripped).toBe(false);
@@ -603,7 +603,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `a${String(i)}`,
+        fingerprint: 'same',
         observation: { url: 'https://a.example.com/x', nowMs: now },
       });
     }
@@ -613,7 +613,7 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
       const outcome = tracker.record({
         toolName: 'browser_wait',
         isError: false,
-        fingerprint: `b${String(i)}`,
+        fingerprint: 'same',
         observation: { url: 'https://a.example.com/x', nowMs: now },
       });
       expect(outcome.tripped).toBe(false);
@@ -636,6 +636,73 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
     expect(second.tripped).toBe(true);
     expect(second.kind).toBe('error');
     expect(second.streak).toBe(2);
+  });
+
+  it('merges parallel calls from the same stepKey into one window step', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    const url = 'https://example.com/user/abc';
+    let now = 1_000_000;
+    let tripped = false;
+    // One parallel batch of 20 no-progress calls: it must count as a single step, not trip.
+    for (let i = 0; i < 20; i += 1) {
+      now += 50;
+      const outcome = tracker.record({
+        toolName: 'browser_extract',
+        isError: false,
+        observation: { url, extractEntryCount: 5, nowMs: now },
+        stepKey: 'batch-1',
+      });
+      if (outcome.tripped) tripped = true;
+    }
+    expect(tripped).toBe(false);
+    // Four separate later turns of no progress reach the window of 4 and still trip.
+    for (let turn = 0; turn < 4; turn += 1) {
+      now += 1000;
+      const outcome = tracker.record({
+        toolName: 'browser_extract',
+        isError: false,
+        observation: { url, extractEntryCount: 5, nowMs: now },
+        stepKey: `batch-${String(turn + 2)}`,
+      });
+      if (outcome.tripped) {
+        expect(outcome.kind).toBe('same_page_stall');
+        tripped = true;
+      }
+    }
+    expect(tripped).toBe(true);
+  });
+
+  it('treats a changed per-tool result fingerprint as progress while identical results still trip', () => {
+    const tracker = new ProgressTracker({ ...WINDOW, stallWindowSteps: 4 });
+    const url = 'https://example.com/user/abc';
+    let now = 1_000_000;
+    // Same entry count every time, but each extract returns different content.
+    for (let i = 0; i < 30; i += 1) {
+      now += 100;
+      const outcome = tracker.record({
+        toolName: 'browser_extract',
+        isError: false,
+        fingerprint: `extract#${String(i)}`,
+        observation: { url, extractEntryCount: 1, nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+    // Once the fingerprint stops changing, the same-page guard trips as before.
+    let tripped = false;
+    for (let i = 0; i < 6; i += 1) {
+      now += 100;
+      const outcome = tracker.record({
+        toolName: 'browser_extract',
+        isError: false,
+        fingerprint: 'extract#frozen',
+        observation: { url, extractEntryCount: 1, nowMs: now },
+      });
+      if (outcome.tripped) {
+        expect(outcome.kind).toBe('same_page_stall');
+        tripped = true;
+      }
+    }
+    expect(tripped).toBe(true);
   });
 
   // Compile-time touch so the exported observation type is exercised by a value.

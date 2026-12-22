@@ -783,6 +783,11 @@ export class SkillHarness {
   private readonly agentEvents?: AgentEventReporter;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly pollIntervalMs: number;
+  /**
+   * The in-flight stall wait shared by every concurrently tripped `afterToolCall` hook.
+   * Single-flight so one operator decision releases the whole parallel batch.
+   */
+  private stallWait?: Promise<{ stop: boolean; reason?: string }>;
 
   private constructor(params: {
     workspaceDir: string;
@@ -902,6 +907,26 @@ export class SkillHarness {
     // `beforeToolCall`/`afterToolCall` run during `run()`, after the instance exists, so a
     // captured reference is enough to reach the instance helpers from the closures.
     let self: SkillHarness | undefined;
+
+    // All parallel tool calls in one assistant turn share the same `assistantMessage`
+    // instance (pi-agent-core hands the same object to every `afterToolCall`). Keying by
+    // that identity lets the sliding window merge them into a single step instead of
+    // counting a burst of parallel calls as a burst of turns.
+    const batchKeys = new WeakMap<object, string>();
+    let nextBatchKey = 0;
+    const batchKeyFor = (assistantMessage: unknown): string => {
+      if (assistantMessage !== null && typeof assistantMessage === 'object') {
+        let key = batchKeys.get(assistantMessage);
+        if (key === undefined) {
+          nextBatchKey += 1;
+          key = `batch-${String(nextBatchKey)}`;
+          batchKeys.set(assistantMessage, key);
+        }
+        return key;
+      }
+      nextBatchKey += 1;
+      return `batch-${String(nextBatchKey)}`;
+    };
 
     // Context folding (Issue #30 §1.1.4): a request-time projection that shrinks old tool
     // outputs without touching `agent.state.messages`, so metrics/diagnosis/guard keep the
@@ -1038,19 +1063,29 @@ export class SkillHarness {
           ...(context.isError ? { errorText: resultTextOf(context.result) } : {}),
           ...(fingerprint === undefined ? {} : { fingerprint }),
           observation,
+          stepKey: batchKeyFor(context.assistantMessage),
         });
         if (!outcome.tripped) return undefined;
 
+        // Clear the streaks/window the moment the trip is observed, before any await: the
+        // other parallel calls in this same batch then start from zero instead of each
+        // re-tripping, and a `continue` cannot immediately re-hit the same count.
+        self!.progress.reset();
+
         // A suspected stall: soft-pause for a human decision when a control channel exists,
         // otherwise stop locally (the old behaviour, used by unit tests and a bare harness).
-        const decision = await self!.onStall(outcome.reason ?? '疑似卡死');
+        // Single-flight: however many parallel hooks trip at once, only one reportStall and
+        // one awaitDecision run; every tripped hook shares that same decision.
+        const pending = (self!.stallWait ??= self!.onStall(outcome.reason ?? '疑似卡死').finally(() => {
+          self!.stallWait = undefined;
+        }));
+        const decision = await pending;
         if (decision.stop) {
           guard.stalled = true;
           guard.stallReason = decision.reason ?? outcome.reason ?? '疑似卡死，已自动停止';
           return { terminate: true };
         }
-        // A hint resumed the step: clear the streak and keep going in place.
-        self!.progress.reset();
+        // A hint resumed the step: the counters were already cleared above.
         return undefined;
       },
     });
