@@ -10,13 +10,24 @@ import type {
   EnvironmentVariableMeta,
   BuildPhase,
   DataTypeSpec,
+  DescribeDefaults,
   GraphIR,
   GraphMutation,
   LightTransformOp,
   MediaKind,
+  ModelDescriptor,
+  ModelKind,
+  ModelView,
   SkillSummary,
+  StepModelBinding,
+  StepModelIndex,
+  StepModelIndexEntry,
+  StepModelPatchErrorCode,
+  StepModelSlot,
+  StepModelSource,
   StepNode,
   UsageReport,
+  VisionState,
 } from '@secondloop/core';
 import {
   allowsMetaSkill,
@@ -25,6 +36,7 @@ import {
   artifactNodes,
   buildSharedContextForAgent,
   consumersOf,
+  describeModelCatalog,
   enforceStepProvenance,
   isArtifactNode,
   isStepNode,
@@ -36,11 +48,14 @@ import {
   skillDeclaresBrowserTools,
   skillRole,
   stepNodes,
+  STEP_MODEL_SLOTS,
+  STEP_MODEL_SLOT_KIND,
+  STEP_MODEL_SLOT_LABEL,
   validateGraph,
   validateTypes,
   MutationError,
 } from '@secondloop/core';
-import type { ProvenanceSkill } from '@secondloop/core';
+import type { ApplyMutationsOptions, ProvenanceSkill } from '@secondloop/core';
 import type { ServerConfig } from './config.js';
 import { listProvenanceSkills, provenanceSkillsFromSummaries } from './skills.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
@@ -92,6 +107,11 @@ export interface ProposeParams {
   environment?: readonly EnvironmentVariableSummary[];
   /** Redacted named browser-account metadata (Issue #47 3A); never carries login state. */
   accounts?: readonly BrowserAccountSummary[];
+  /**
+   * The model centre view (Issue #63): the allow-list the prompt renders and the index the
+   * mutation layer validates `models` patches against. Absent on hand-built test deps.
+   */
+  modelContext?: AgentModelContext;
   /** Request cancellation boundary (client disconnect / operator stop), threaded upstream. */
   signal?: AbortSignal;
 }
@@ -118,6 +138,8 @@ export interface PromptInput {
   browserProfiles?: readonly BrowserProfileSummary[];
   environment?: readonly EnvironmentVariableSummary[];
   accounts?: readonly BrowserAccountSummary[];
+  /** The model centre view (Issue #63): the prompt list and the mutation-layer index. */
+  models?: readonly ModelDescriptor[];
   /** A scrubbed summary of the last valid draft, so a `continue` can repair the actual graph. */
   previousDraftSummary?: string;
 }
@@ -150,6 +172,11 @@ export interface RunBuildAgentParams {
   browserProfiles?: readonly BrowserProfileSummary[];
   environment?: readonly EnvironmentVariableSummary[];
   accounts?: readonly BrowserAccountSummary[];
+  /**
+   * The model centre view (Issue #63): the allow-list the prompt renders and the index the
+   * mutation layer validates `models` patches against. Absent on hand-built test deps.
+   */
+  modelContext?: AgentModelContext;
   /** Caller-owned cancellation threaded all the way to the upstream fetch. */
   signal?: AbortSignal;
   /** Continue: keep round numbering (1-based) and seed the first repair hint from the last pause. */
@@ -180,6 +207,11 @@ export interface RunBuildAgentParams {
   ) => Promise<void> | void;
   /** A failed round's human-readable repair reason (emitted for every failed round, Protocol #2). */
   onRepairRound?: (round: number, reason: string) => Promise<void> | void;
+  /**
+   * A model slot write the agent may not make was dropped (Issue #63). Each notice is already
+   * operator-facing Chinese, so the caller only has to put it on its own visible channel.
+   */
+  onModelNotice?: (notice: string, round: number) => Promise<void> | void;
   /** End-of-round summary for persistence (draft snapshot + audit log). */
   onRoundResult?: (outcome: BuildRoundOutcome) => Promise<void> | void;
 }
@@ -226,10 +258,12 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
     ...(params.environment === undefined ? {} : { environment: params.environment }),
     ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
+    ...(params.modelContext === undefined ? {} : { models: params.modelContext.descriptors }),
     ...(params.previousDraftSummary === undefined
       ? {}
       : { previousDraftSummary: params.previousDraftSummary }),
   };
+  const modelIndex = params.modelContext?.index;
   const context = describeScope({ graph: params.graph, scope });
   const secretKeys = secretParamKeys(normalizeBlackboard(params.blackboard));
 
@@ -352,7 +386,14 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     // Tester P2-1: a provenance-rejected round must not publish `draft_ready` or persist a
     // `last_valid_draft` — the un-gated mutations (unknown/meta skill, mismatched variant)
     // would otherwise reach the canvas as if they were a usable draft.
+    //
+    // Issue #63: the model-slot pass runs *before* the draft is published, so the preview the
+    // canvas draws is exactly the batch that can persist — a `user_selected` slot the agent tried
+    // to rewrite is gone from the preview too, and the operator gets a notice saying so.
     if (provenanceError === null) {
+      const resolved = resolveAgentModelMutations(params.graph, mutations, modelIndex);
+      mutations = resolved.mutations;
+      for (const notice of resolved.notices) await params.onModelNotice?.(notice, round);
       await params.onDraft?.(mutations, round);
     }
 
@@ -361,7 +402,11 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     let draftGraph: GraphIR | null = null;
     if (provenanceError === null) {
       try {
-        draftGraph = applyMutationsLenient(params.graph, mutations, { validate: false }).graph;
+        draftGraph = applyMutationsLenient(params.graph, mutations, {
+          validate: false,
+          origin: 'agent',
+          ...(modelIndex === undefined ? {} : { modelIndex }),
+        }).graph;
       } catch {
         draftGraph = null;
       }
@@ -377,7 +422,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     } else {
       // P0-1 #3: reject a step binding whose declared kind disagrees with the real variable type.
       const envKindError = validateEnvBindingKinds(mutations, params.environment);
-      const baseCheck = checkProposal(params.graph, scope, mutations);
+      const baseCheck = checkProposal(params.graph, scope, mutations, modelIndex);
       check = envKindError !== null ? { ok: false, reason: envKindError, conflicts: [envKindError] } : baseCheck;
       if (check.ok) {
         // 3A: a browser step left unbound on a multi-account site must be an explicit choice, not
@@ -496,6 +541,9 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
   }
 
   const provenanceSkills = await resolveProvenanceSkills(params);
+  // Issue #63: a dropped model-slot write has no place in the mutation list, so it is reported
+  // on the response's existing visible `conflicts` channel instead of disappearing silently.
+  const modelNotices: string[] = [];
   const result = await runBuildAgent({
     llmGateway: params.llmGateway,
     config: params.config,
@@ -508,6 +556,10 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
     ...(params.environment === undefined ? {} : { environment: params.environment }),
     ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
+    ...(params.modelContext === undefined ? {} : { modelContext: params.modelContext }),
+    onModelNotice: (notice) => {
+      if (!modelNotices.includes(notice)) modelNotices.push(notice);
+    },
     ...(params.signal === undefined ? {} : { signal: params.signal }),
   });
 
@@ -544,7 +596,7 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
   return {
     mutations,
     summary: result.summary ?? 'Proposed change',
-    conflicts: collectConflicts(params.graph, mutations, params.scope),
+    conflicts: [...collectConflicts(params.graph, mutations, params.scope), ...modelNotices],
   };
 }
 
@@ -571,10 +623,21 @@ interface ProblemDetail {
  * for incompatible ports inside the editable scope. A failure carries the concrete conflicts so
  * the canvas can highlight the offending nodes/edges (P0-1).
  */
-function checkProposal(graph: GraphIR, scope: AgentScope, mutations: readonly GraphMutation[]): ProposalCheck {
+function checkProposal(
+  graph: GraphIR,
+  scope: AgentScope,
+  mutations: readonly GraphMutation[],
+  modelIndex?: StepModelIndex,
+): ProposalCheck {
   let next: GraphIR;
   try {
-    next = applyMutationsLenient(graph, mutations, { validate: false }).graph;
+    // Issue #63: the preview must apply under the agent's origin, exactly like the final apply,
+    // or a `models` write that the real apply will reject would preview as a clean change.
+    next = applyMutationsLenient(graph, mutations, {
+      validate: false,
+      origin: 'agent',
+      ...(modelIndex === undefined ? {} : { modelIndex }),
+    }).graph;
   } catch (error) {
     if (error instanceof MutationError) {
       return { ok: false, reason: error.message, conflicts: [error.message] };
@@ -924,6 +987,477 @@ export function describeBrowserAccountEnvironments(
   return [header, ...lines, ...BROWSER_ACCOUNT_RULES].join('\n');
 }
 
+/* ------------------------------------------------------------------------------------------
+ * Issue #63 — model catalogue projection, the model index, and agent-originated model edits.
+ *
+ * Three things live here because all three agent entry points need them and each must answer the
+ * same way: what models exist (a credential-free allow-list), how a `models.<slot>.modelId` maps
+ * to a real model (the pure mutation layer's index), and which slot writes an agent may make at
+ * all (`user_selected` belongs to the operator).
+ * ---------------------------------------------------------------------------------------- */
+
+/** The `Dependencies['catalog']` members this file reads, structural so no deps import is needed. */
+export interface AgentModelCatalogPort {
+  listForAgent(): Promise<ModelDescriptor[]>;
+  /** Optional so a hand-built test catalogue that only answers `listForAgent` still works. */
+  listModels?(): Promise<ModelView[]>;
+}
+
+/** Everything the agents need to know about the model centre, loaded once per entry point. */
+export interface AgentModelContext {
+  /** The allow-list projection rendered into every prompt and returned by `list_models`. */
+  descriptors: readonly ModelDescriptor[];
+  /** Existence/kind index for the mutation layer; absent when the catalogue cannot answer. */
+  index?: StepModelIndex;
+}
+
+/**
+ * Build the mutation layer's two-way lookup from the management projection.
+ *
+ * Every model is indexed, disabled ones included: "exists but is switched off" is the resolution
+ * layer's issue to report, not a rejection of the binding the operator already made.
+ */
+export function buildStepModelIndex(views: readonly ModelView[]): StepModelIndex {
+  const byId = new Map<string, StepModelIndexEntry>();
+  const byKey = new Map<string, StepModelIndexEntry>();
+  for (const view of views) {
+    const entry: StepModelIndexEntry = {
+      modelId: view.id,
+      modelKey: view.modelKey,
+      kind: view.kind,
+      enabled: view.enabled,
+      capabilities: view.capabilities,
+    };
+    byId.set(entry.modelId, entry);
+    // First writer wins: two channels may carry the same wire name, and a legacy `config.model`
+    // match should stay pointed at whichever one the operator sees first.
+    if (!byKey.has(entry.modelKey)) byKey.set(entry.modelKey, entry);
+  }
+  return { byId, byKey };
+}
+
+/**
+ * Load the model centre's agent view, never failing a prompt on a catalogue read.
+ *
+ * A missing or broken catalogue degrades to "no models" rather than to "no agent": the prompt
+ * simply carries no model list, which the selection rules turn into "write no model slots".
+ */
+export async function loadAgentModelContext(
+  catalog: AgentModelCatalogPort | undefined,
+): Promise<AgentModelContext> {
+  if (catalog === undefined) return { descriptors: [] };
+  let descriptors: readonly ModelDescriptor[] = [];
+  try {
+    descriptors = await catalog.listForAgent();
+  } catch {
+    descriptors = [];
+  }
+  if (typeof catalog.listModels !== 'function') return { descriptors };
+  let views: readonly ModelView[] = [];
+  try {
+    views = await catalog.listModels();
+  } catch {
+    views = [];
+  }
+  return { descriptors, index: buildStepModelIndex(views) };
+}
+
+const MODEL_SELECTION_RULES: readonly string[] = [
+  '模型选型规则（代码层已强制）：',
+  '- 只有清单里的模型可用：写 modelId 时必须取上面清单的 modelId，绝不编造 id 或写 wire 名。',
+  '- 按任务复杂度选语言模型：简单抽取/改写/格式转换用轻量模型，复杂规划、多轮工具调用、长链路推理用强模型。',
+  '- 步骤要看图（上游产物是图片或用户上传了参考图）时，只能选「看图 支持」的语言模型；「看图 未知」按不支持处理。',
+  '- 输入规模必须小于所选模型的「上下文」：清单给了上下文 token 数的模型按该值估算，没给上下文的按小上下文对待。',
+  '- 只有该步骤确实启用了生图工具（技能 allowedTools 含 generate_image 一类工具）时才能写 models.image；否则不要写生图模型槽位。',
+  '- 确定性变换步骤（lightSpec.mode = "builtin_transform"，如拼接、切分、格式化）不调用模型，禁止为它写任何模型槽位。',
+  '- 写模型槽位只用 { "llm": { "modelId": "..." } } / { "image": { "modelId": "..." } }，不要写 source（保存时服务端自动标记为「主 Agent 推荐」）。',
+  '- 操作者已在步骤抽屉里手动指定的模型槽位（source=操作者手动指定，见 inspect_workflow 的 nodes[].models 与下方「当前各步骤已绑定的模型槽位」）不可修改：不要在 updateStep 的 models 里提到这些槽位（连原样回传也不行），需要时只改该步骤的其它字段；可以整槽写 null 让它回到默认。',
+  '- 没有明确理由就让步骤跟随默认模型（不写 models），只有选型确有差别时才写槽位。',
+];
+
+/** The default markers `describeModelCatalog` needs, read off the descriptors' own verdicts. */
+function agentModelDefaults(models: readonly ModelDescriptor[]): DescribeDefaults {
+  const llm = models.find((model) => model.isDefaultLlm === true);
+  const image = models.find((model) => model.isDefaultImage === true);
+  return {
+    ...(llm === undefined ? {} : { llmModelId: llm.modelId }),
+    ...(image === undefined ? {} : { imageModelId: image.modelId }),
+  };
+}
+
+/**
+ * Render the allow-listed model catalogue plus the selection rules, for every agent prompt.
+ *
+ * The list itself comes from {@link describeModelCatalog}, the frozen #62 projector: it renders
+ * display name, wire name, kind, channel display name, vision, tool calling, thinking tiers,
+ * context window, purpose note and the default marker — and structurally cannot render a base
+ * URL or a key because neither is on `ModelDescriptor`.
+ */
+export function describeModelsForAgent(models: readonly ModelDescriptor[]): string {
+  return [describeModelCatalog([...models], agentModelDefaults(models)), ...MODEL_SELECTION_RULES].join(
+    '\n',
+  );
+}
+
+/** One model as the `list_models` tool returns it: the same allow-list, as structured data. */
+export interface AgentModelSummary {
+  modelId: string;
+  displayName: string;
+  modelKey: string;
+  kind: ModelKind;
+  /** The channel's display name; never its endpoint. */
+  providerName: string;
+  vision: VisionState;
+  contextWindow?: number;
+  purposeNote?: string;
+  isDefault: boolean;
+}
+
+/** Project one descriptor onto the allow-list, built field by field so nothing rides along. */
+export function summarizeModelForAgent(model: ModelDescriptor): AgentModelSummary {
+  return {
+    modelId: model.modelId,
+    displayName: model.displayName,
+    modelKey: model.modelKey,
+    kind: model.kind,
+    providerName: model.providerName,
+    vision: model.capabilities.vision,
+    ...(model.capabilities.contextWindow === undefined
+      ? {}
+      : { contextWindow: model.capabilities.contextWindow }),
+    ...(model.purposeNote === undefined || model.purposeNote === ''
+      ? {}
+      : { purposeNote: model.purposeNote }),
+    isDefault:
+      (model.kind === 'llm' && model.isDefaultLlm === true) ||
+      (model.kind === 'image' && model.isDefaultImage === true),
+  };
+}
+
+/**
+ * A step's pinned slots as `inspect_workflow` shows them: which model, and who chose it.
+ *
+ * The agent needs `source` to know that a `user_selected` slot is off limits (a rule this same
+ * module enforces server-side) and it carries no credential — a model id and a source label only.
+ */
+export function describeStepModelsForAgent(
+  models: StepModelBinding,
+): Record<string, { modelId?: string; source: string }> {
+  const out: Record<string, { modelId?: string; source: string }> = {};
+  for (const slot of STEP_MODEL_SLOTS) {
+    const binding = models[slot];
+    if (binding === undefined) continue;
+    const modelId = typeof binding.modelId === 'string' ? binding.modelId.trim() : '';
+    out[slot] = {
+      ...(modelId === '' ? {} : { modelId }),
+      source: binding.source,
+    };
+  }
+  return out;
+}
+
+const MODEL_SOURCE_LABEL: Record<string, string> = {
+  default: '跟随默认',
+  agent_recommended: '主 Agent 推荐',
+  user_selected: '操作者手动指定',
+};
+
+/**
+ * Render the step-level bindings already in the graph, so the agent can see what it must not touch.
+ *
+ * The `user_selected` marker is the whole point: the mutation layer rejects an agent write to such
+ * a slot, and a prompt that hides the existing bindings would only guarantee rejected rounds.
+ */
+export function describeStepModelBindings(graph: GraphIR): string {
+  const lines: string[] = [
+    '当前各步骤已绑定的模型槽位（source=操作者手动指定 的槽位主 Agent 不得改动）：',
+  ];
+  let any = false;
+  for (const node of graph.nodes) {
+    if (!isStepNode(node) || node.models === undefined) continue;
+    const slots = describeStepModelsForAgent(node.models);
+    const parts = Object.entries(slots).map(
+      ([slot, binding]) =>
+        `${slot}=${binding.modelId ?? '（跟随默认）'}（${MODEL_SOURCE_LABEL[binding.source] ?? binding.source}）`,
+    );
+    if (parts.length === 0) continue;
+    any = true;
+    lines.push(`- 步骤「${node.id}」（${node.label}）：${parts.join('；')}`);
+  }
+  if (!any) lines.push('- （暂无步骤单独绑定模型）');
+  return lines.join('\n');
+}
+
+/** The `list_models` tool body: the allow-list, optionally filtered to one kind. */
+export function listModelsForAgent(
+  models: readonly ModelDescriptor[],
+  kind?: ModelKind,
+): { models: AgentModelSummary[] } {
+  return {
+    models: models
+      .filter((model) => kind === undefined || model.kind === kind)
+      .map((model) => summarizeModelForAgent(model)),
+  };
+}
+
+/**
+ * The only rejections {@link resolveAgentModelMutations} recovers from.
+ *
+ * All four come from `applyStepModelPatch`: the two protection codes and the two "that model is
+ * not bindable here" codes. Everything else is a real proposal error and must still fail.
+ */
+const MODEL_PATCH_REJECTION_CODES: ReadonlySet<StepModelPatchErrorCode> = new Set<StepModelPatchErrorCode>([
+  'user_selected_protected',
+  'invalid_source_for_agent',
+  'model_not_found',
+  'model_kind_mismatch',
+]);
+
+/** One agent-authored slot after normalization: what may persist, and why it was dropped. */
+interface AgentSlotDecision {
+  /** `false` means the slot is dropped from the patch entirely. */
+  keep: boolean;
+  /** The value to store under the slot key (`null`/`undefined` mean "return to default"). */
+  value?: unknown;
+  notice?: string;
+}
+
+/**
+ * Normalize one slot an agent wrote.
+ *
+ * The model is checked against the index, a `user_selected` claim is discarded (the agent cannot
+ * speak for the operator), and the source is written **explicitly** as `agent_recommended`.
+ *
+ * That last point is not cosmetic: the operator's client applies a proposal through
+ * `POST /workbench/mutations`, where the mutation layer's `origin` defaults to `'user'` and an
+ * omitted `source` is stamped `user_selected`. Leaving the source implicit therefore turned every
+ * agent recommendation into "the operator picked this" the moment it was persisted — and locked
+ * the slot against all later agent edits.
+ */
+function normalizeAgentSlot(params: {
+  nodeId: string;
+  slot: StepModelSlot;
+  incoming: unknown;
+  existingSource: StepModelSource | undefined;
+  index: StepModelIndex | undefined;
+}): AgentSlotDecision {
+  const { nodeId, slot, incoming, existingSource, index } = params;
+  const label = STEP_MODEL_SLOT_LABEL[slot];
+  if (incoming === null || incoming === undefined) {
+    // "Return to default" is always allowed: it can only move the step toward the default.
+    return { keep: true, value: incoming };
+  }
+  if (typeof incoming !== 'object' || Array.isArray(incoming)) return { keep: false };
+  if (existingSource === 'user_selected') {
+    return {
+      keep: false,
+      notice: `步骤「${nodeId}」的${label}由操作者手动指定，本次未改动它的模型`,
+    };
+  }
+
+  const binding = { ...(incoming as Record<string, unknown>) };
+  const rawModelId = binding['modelId'];
+  const modelId = typeof rawModelId === 'string' ? rawModelId.trim() : '';
+  if (modelId !== '' && index !== undefined) {
+    const entry = index.byId.get(modelId);
+    if (entry === undefined) {
+      return {
+        keep: false,
+        notice: `步骤「${nodeId}」引用的${label}模型（${modelId}）不存在，本次未绑定该模型`,
+      };
+    }
+    if (entry.kind !== STEP_MODEL_SLOT_KIND[slot]) {
+      return {
+        keep: false,
+        notice: `步骤「${nodeId}」的${label}槽位不能绑定「${entry.modelKey}」（它是${STEP_MODEL_SLOT_LABEL[entry.kind]}），本次未绑定该模型`,
+      };
+    }
+  }
+  // Explicit, never implicit: see the doc comment above.
+  binding['source'] = 'agent_recommended';
+  return { keep: true, value: binding };
+}
+
+/** Normalize every slot of one `models` object; `undefined` when nothing survives. */
+function normalizeAgentSlots(params: {
+  nodeId: string;
+  models: Record<string, unknown>;
+  existing?: StepModelBinding;
+  index: StepModelIndex | undefined;
+  notices: string[];
+}): Record<string, unknown> | undefined {
+  const { nodeId, models, existing, index, notices } = params;
+  const kept: Record<string, unknown> = {};
+  for (const slot of STEP_MODEL_SLOTS) {
+    if (!Object.prototype.hasOwnProperty.call(models, slot)) continue;
+    const decision = normalizeAgentSlot({
+      nodeId,
+      slot,
+      incoming: models[slot],
+      existingSource: existing?.[slot]?.source,
+      index,
+    });
+    if (decision.notice !== undefined) notices.push(decision.notice);
+    if (decision.keep) kept[slot] = decision.value;
+  }
+  return Object.keys(kept).length === 0 ? undefined : kept;
+}
+
+/**
+ * Remove every model slot write the agent may not make, before anything is applied.
+ *
+ * The agent is told not to touch a `user_selected` slot at all, but it is a model: the server
+ * enforces the rule instead of trusting the instruction. Slot by slot:
+ *
+ * - a slot the step currently owns as `user_selected` is dropped whole (model, source and the
+ *   thinking override) with a visible Chinese notice — the rest of the same `updateStep` still
+ *   lands, so "change this step's prompt" keeps working;
+ * - a kept slot is stamped `source: 'agent_recommended'` explicitly. An omitted source would be
+ *   read as the operator's own choice by the client-side `/workbench/mutations` apply, whose
+ *   origin defaults to `'user'` — the recommendation would be persisted as `user_selected` and
+ *   locked against every later agent edit;
+ * - a `modelId` that does not exist in the index, or whose kind does not match the slot, is
+ *   dropped with a notice instead of failing the whole batch on an English stack;
+ * - `null`/`undefined` (return to default) is always kept: it only moves the step toward default.
+ *
+ * Both places an agent can write bindings are covered: `updateStep.patch.models` (validated by
+ * `applyStepModelPatch` at apply time) and `addStep.node.models`, which `applyMutations` copies
+ * verbatim and therefore never validates or stamps — a sourceless slot there would persist as an
+ * invalid binding forever.
+ *
+ * A patch left with no slots loses its `models` key entirely, so `updateStep` never carries an
+ * empty binding object into the graph's jsonb.
+ */
+export function stripAgentModelSlots(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  index: StepModelIndex | undefined,
+): { mutations: GraphMutation[]; notices: string[] } {
+  const notices: string[] = [];
+  const resolved = mutations.map((mutation) => {
+    if (mutation.kind === 'addStep') {
+      const models = (mutation.node as { models?: unknown }).models;
+      if (typeof models !== 'object' || models === null || Array.isArray(models)) return mutation;
+      const kept = normalizeAgentSlots({
+        nodeId: mutation.node.id,
+        models: models as Record<string, unknown>,
+        index,
+        notices,
+      });
+      if (kept === undefined) {
+        const { models: _dropped, ...node } = mutation.node as StepNode;
+        return { kind: 'addStep', node } as GraphMutation;
+      }
+      return {
+        kind: 'addStep',
+        node: { ...mutation.node, models: kept as StepModelBinding },
+      } as GraphMutation;
+    }
+    if (mutation.kind !== 'updateStep') return mutation;
+    const patched = mutation.patch.models;
+    if (patched === undefined || patched === null) return mutation;
+
+    const step = graph.nodes.find((node) => node.id === mutation.nodeId);
+    const existing = step !== undefined && isStepNode(step) ? step.models : undefined;
+    const kept = normalizeAgentSlots({
+      nodeId: mutation.nodeId,
+      models: patched as Record<string, unknown>,
+      ...(existing === undefined ? {} : { existing }),
+      index,
+      notices,
+    });
+
+    if (kept === undefined) {
+      const { models: _dropped, ...patch } = mutation.patch;
+      return { kind: 'updateStep', nodeId: mutation.nodeId, patch } as GraphMutation;
+    }
+    return {
+      kind: 'updateStep',
+      nodeId: mutation.nodeId,
+      patch: { ...mutation.patch, models: kept as StepModelBinding },
+    } as GraphMutation;
+  });
+
+  return { mutations: resolved, notices };
+}
+
+/** Drop a mutation's `models` patch; `null` when it carries none to drop. */
+function withoutModelsPatch(mutation: GraphMutation): GraphMutation | null {
+  if (mutation.kind !== 'updateStep') return null;
+  if (mutation.patch.models === undefined) return null;
+  const { models: _dropped, ...patch } = mutation.patch;
+  return { kind: 'updateStep', nodeId: mutation.nodeId, patch };
+}
+
+/**
+ * The one-shot remedy for a model rejection that escaped the pre-pass: drop that *single*
+ * mutation's `models` patch and keep the rest of the batch.
+ *
+ * `null` means the rejection is not one this can fix (a non-model code, or a mutation that carries
+ * no `models` patch to drop), which the caller turns into the original error.
+ */
+export function dropRejectedModelPatch(
+  mutations: readonly GraphMutation[],
+  error: MutationError,
+): { mutations: GraphMutation[]; notice: string } | null {
+  if (error.code === undefined || !MODEL_PATCH_REJECTION_CODES.has(error.code)) return null;
+  const replacement = withoutModelsPatch(error.mutation);
+  const at = mutations.indexOf(error.mutation);
+  if (replacement === null || at < 0) return null;
+  return {
+    mutations: [...mutations.slice(0, at), replacement, ...mutations.slice(at + 1)],
+    notice: `${error.message}（本次未改动它的模型）`,
+  };
+}
+
+/**
+ * Resolve a batch into the mutations that may actually land, as `origin: 'agent'`.
+ *
+ * Two passes, because the pre-pass above can only reason about one step at a time:
+ *
+ * 1. {@link stripAgentModelSlots} removes everything recognisably unwritable up front, so the
+ *    draft the canvas previews is already the graph that will persist;
+ * 2. the batch is applied once with the agent origin and the model index, and if a model
+ *    rejection still escapes it, that *one* mutation loses its `models` patch and the batch is
+ *    retried — the rest of the proposal still lands instead of the whole edit being thrown away.
+ *
+ * Every dropped write yields a Chinese notice the caller publishes (build event / tool result),
+ * so the operator is told the model was not changed rather than discovering it silently later.
+ *
+ * The retry (2) starts from the list (1) already normalized, so a slot that survives a fallback
+ * still declares `source: 'agent_recommended'`; the fallback only ever *removes* a `models` patch,
+ * it never introduces a sourceless slot.
+ */
+export function resolveAgentModelMutations(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  index: StepModelIndex | undefined,
+): { mutations: GraphMutation[]; notices: string[] } {
+  const stripped = stripAgentModelSlots(graph, mutations, index);
+  const notices = [...stripped.notices];
+  const options: ApplyMutationsOptions = {
+    validate: false,
+    origin: 'agent',
+    ...(index === undefined ? {} : { modelIndex: index }),
+  };
+
+  let current = stripped.mutations;
+  // Each iteration drops one mutation's models patch, and a mutation that already carries none
+  // rethrows below, so this terminates even for a pathological batch.
+  for (;;) {
+    try {
+      applyMutationsLenient(graph, current, options);
+      return { mutations: current, notices };
+    } catch (error) {
+      if (!(error instanceof MutationError)) throw error;
+      const remedy = dropRejectedModelPatch(current, error);
+      if (remedy === null) throw error;
+      current = remedy.mutations;
+      notices.push(remedy.notice);
+    }
+  }
+}
+
 /** One config field as the prompt shows it: key, type, required/default and description. */
 export function describeConfigField(field: SkillSummary['configSchema'][number]): string {
   const parts = [`${field.key}:${field.type}`];
@@ -1025,6 +1559,15 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     describeEnvironmentVariables(params.environment ?? []),
     '',
     describeBrowserAccountEnvironments(params.accounts ?? []),
+    ...(params.models === undefined
+      ? []
+      : [
+          '',
+          '模型选择（清单仅元数据；渠道地址与密钥在此不可见）：',
+          describeModelsForAgent(params.models),
+          '',
+          describeStepModelBindings(params.graph),
+        ]),
     neighbours,
     '',
     palette,

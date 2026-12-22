@@ -340,6 +340,21 @@ describe('configFields', () => {
     expect(fields.find((field) => field.key === 'browserProfileKey')).toBeUndefined();
   });
 
+  it('reads a missing or non-object config as empty instead of throwing', () => {
+    // Issue #63 R2 P0: a node whose jsonb `config` never arrived used to crash the drawer.
+    const noConfig = { ...step() } as Record<string, unknown>;
+    delete noConfig['config'];
+    const declared = configFields(noConfig as unknown as ReturnType<typeof step>, [
+      { key: 'tone', label: 'Tone', type: 'string', required: false },
+    ]);
+    // The schema still renders its declared field, with no value to prefill…
+    expect(declared.map((field) => field.key)).toEqual(['tone']);
+    expect(declared[0]?.value).toBeUndefined();
+    // …and there are no undeclared leftovers to iterate.
+    expect(configFields(step({ config: null } as never), [])).toEqual([]);
+    expect(configFields(step({ config: 'oops' } as never), [])).toEqual([]);
+  });
+
   it('hides a reserved key even when a skill schema declares it', () => {
     const fields = configFields(step({ config: { browserProfileKey: 'xhs-account' } }), [
       { key: 'browserProfileKey', label: '账号', type: 'string', required: false },

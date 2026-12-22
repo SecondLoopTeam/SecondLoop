@@ -38,6 +38,9 @@ import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@s
 import { getNodeTrace, getSkill } from '../api.js';
 import type { ItemApprovalBody, NodeItemsResponse, SampleTrialResponse } from '../api.js';
 import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
+import { StepModelSection } from './model-badge/StepModelSection.js';
+import { stepConfig } from './model-badge/catalog.js';
+import type { ModelCatalog } from './model-badge/types.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
 import { openSafeUrl } from './safe-url.js';
@@ -179,6 +182,15 @@ export interface NodeDetailDrawerProps {
   onReloadItems?: (nodeId: string) => void;
   /** Drops back to the editable draft from the read-only historical snapshot banner. */
   onExitSnapshot?: () => void;
+  /**
+   * The model catalogue the 「使用模型」 section reads (Issue #63, T2-C).
+   *
+   * `null` with no error means "still loading"; `null` with an error degrades this section to
+   * a retry line and leaves every other edit in the drawer working.
+   */
+  modelCatalog?: ModelCatalog | null;
+  modelCatalogError?: string | null;
+  onReloadModelCatalog?(): void;
 }
 
 export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
@@ -391,7 +403,9 @@ function stepIcon(node: StepNode) {
  * immediately runnable and passes `validateGraph`.
  */
 function lightPromptForUnavailable(node: StepNode): string {
-  const objective = typeof node.config['objective'] === 'string' ? node.config['objective'].trim() : '';
+  // `stepConfig` reads a missing jsonb `config` as an empty record (Issue #63 R2 P0).
+  const objectiveValue = stepConfig(node)['objective'];
+  const objective = typeof objectiveValue === 'string' ? objectiveValue.trim() : '';
   if (objective !== '') return objective;
   const label = node.label.trim();
   if (label !== '') return `请完成「${label}」，按上游输入产出结果。`;
@@ -956,7 +970,32 @@ function StepOverview(
 
 function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
   const { node } = props;
-  return node.kind === 'light' ? <LightSettings {...props} node={node} /> : <SkillSettings {...props} node={node} />;
+  // A builtin transform runs deterministically, so it has no model block at all
+  // (Issue #63, T2-C): the section is absent rather than disabled.
+  const builtinTransform = node.kind === 'light' && node.lightSpec?.mode === 'builtin_transform';
+  const settings = node.kind === 'light'
+    ? <LightSettings {...props} node={node} />
+    : <SkillSettings {...props} node={node} />;
+  if (builtinTransform) return settings;
+  return (
+    <div className="space-y-space-lg">
+      <StepModelSection
+        node={node}
+        skill={props.skill}
+        catalog={props.modelCatalog ?? null}
+        error={props.modelCatalogError ?? null}
+        skillListLoaded={props.skillAvailability?.loaded === true}
+        readOnly={props.readOnly === true}
+        onReload={() => props.onReloadModelCatalog?.()}
+        onApply={(mutations, label) => {
+          if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
+          else props.onPropose(mutations, label);
+        }}
+      />
+      <div className="h-px bg-border/60" aria-hidden="true" />
+      {settings}
+    </div>
+  );
 }
 
 function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
@@ -1250,11 +1289,12 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
     setFieldError(null);
     // Commit against the *latest* `node.config`, merging only this one key. Writing the whole
     // draft map back would let a stale field clobber a value another surface just changed.
-    if (configValueEquals(parsed.value, node.config[key])) {
+    const config = stepConfig(node);
+    if (configValueEquals(parsed.value, config[key])) {
       dirtyFieldsRef.current.delete(key);
       return;
     }
-    const nextConfig = { ...node.config, [key]: parsed.value };
+    const nextConfig = { ...config, [key]: parsed.value };
     dirtyFieldsRef.current.delete(key);
     // A manually typed 技能参数 is a direct write: it goes straight into the undo stack, not
     // through the AI-proposal preview sheet.
@@ -1262,9 +1302,10 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   };
 
   const browserCapable = skillDeclaresBrowserTools(props.skill?.allowedTools ?? []);
+  const nodeConfig = stepConfig(node);
   const selectedProfile =
-    typeof node.config['browserProfileKey'] === 'string'
-      ? (node.config['browserProfileKey'] as string)
+    typeof nodeConfig['browserProfileKey'] === 'string'
+      ? (nodeConfig['browserProfileKey'] as string)
       : '';
   // A profile the operator saved and later deleted must not leave a blank select: fall back
   // to the anonymous option rather than showing an empty, unselectable value.
@@ -1526,7 +1567,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             className={INPUT_CLASS}
             value={profileMissing ? '' : selectedProfile}
             onChange={(event) => {
-              const nextConfig = { ...node.config };
+              const nextConfig = { ...stepConfig(node) };
               if (event.target.value === '') delete nextConfig['browserProfileKey'];
               else nextConfig['browserProfileKey'] = event.target.value;
               // Switching the session is a manual setting: write it directly (undoable),

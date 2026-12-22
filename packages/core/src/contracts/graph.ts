@@ -11,6 +11,8 @@
  * agree on it byte for byte: the browser bundle, the control plane, and the cloud build.
  */
 
+import type { ReasoningEffort } from '../models/types.js';
+
 /** The carrier of an artifact. Layer 1 of the two-layer type contract. */
 export type MediaKind = 'markdown' | 'text' | 'json' | 'image' | 'audio' | 'video' | 'bundle';
 
@@ -210,6 +212,71 @@ export interface RuntimeVariantOverride {
 }
 
 /**
+ * Where one step-level model binding came from.
+ *
+ * - `default`: no explicit model; the step follows the workspace default for that kind. The
+ *   runtime applies ticket 1's 4B rule here (a light step runs the main agent's default llm at
+ *   its lowest reasoning tier).
+ * - `agent_recommended`: the main agent picked it while creating or editing the graph. A later
+ *   agent edit may replace it.
+ * - `user_selected`: the operator chose it in the node drawer. A later *agent* edit may not
+ *   overwrite it (rejected at the mutation layer, see `applyStepModelPatch`); only an explicit
+ *   request from the operator can change it.
+ */
+export type StepModelSource = 'default' | 'agent_recommended' | 'user_selected';
+
+/**
+ * The language-model slot of a step (Issue #63, 3A).
+ *
+ * `modelId` absent means "follow the default": the step then has no pinned model and the runtime
+ * resolves the workspace default (light steps at the lowest reasoning tier, 4B).
+ * `reasoningEffort`/`temperature` are single-step overrides that never leak into the global
+ * settings.
+ */
+export interface StepLlmSlotBinding {
+  /** `models.id`; absent = follow the default language model. */
+  modelId?: string;
+  reasoningEffort?: ReasoningEffort;
+  temperature?: number;
+  source: StepModelSource;
+}
+
+/**
+ * A non-language model slot of a step: `image` today, `tts`/`asr`/`video` reserved (2A).
+ *
+ * Same shape as the language slot minus the per-step reasoning/temperature overrides, which have
+ * no meaning for a media model.
+ */
+export interface StepMediaSlotBinding {
+  /** `models.id`; absent = follow the default model of this kind. */
+  modelId?: string;
+  source: StepModelSource;
+}
+
+/**
+ * A step's per-slot model bindings (Issue #63).
+ *
+ * Slots are additive: a pure language step binds only `llm`, a step that calls a `generate_image`
+ * tool additionally binds `image`, and a deterministic `builtin_transform` step binds nothing.
+ * `tts` / `asr` / `video` are declared now so the shape never needs a migration when those tools
+ * land (2A); nothing reads them this cycle.
+ *
+ * The whole object is optional: a graph authored before the model centre carried no bindings at
+ * all and must keep reading back unchanged. Legacy `config.model` is deliberately kept untouched
+ * beside this field — see `resolveStepModels` for how the two are reconciled.
+ */
+export interface StepModelBinding {
+  llm?: StepLlmSlotBinding;
+  image?: StepMediaSlotBinding;
+  /** Reserved for 2A: no UI, no runtime yet. */
+  tts?: StepMediaSlotBinding;
+  /** Reserved for 2A: no UI, no runtime yet. */
+  asr?: StepMediaSlotBinding;
+  /** Reserved for 2A: no UI, no runtime yet. */
+  video?: StepMediaSlotBinding;
+}
+
+/**
  * A step: the only executable node kind.
  *
  * `kind: 'skill'` binds a public skill or a draft-private variant of one.
@@ -243,6 +310,12 @@ export interface StepNode {
   config: Record<string, unknown>;
   /** How this step reacts when some of its per-element inputs fail (Issue #52 stage B). */
   partialFailurePolicy?: PartialFailurePolicy;
+  /**
+   * Per-slot model bindings (Issue #63). Absent = every slot follows the workspace default.
+   *
+   * Only `llm`/`image` are honoured this cycle; the remaining keys are reserved for 2A.
+   */
+  models?: StepModelBinding;
   /** Optional; legacy graphs may omit it and the runtime falls back to defaults. */
   budget?: NodeBudget;
 }

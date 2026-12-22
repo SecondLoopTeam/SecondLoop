@@ -731,6 +731,13 @@ export function createSelfhostModelCatalog(
         );
       }
       try {
+        // A fresh row stores one verdict in both places: an explicit `visionState` wins, otherwise
+        // the capability the caller sent decides (a manual selection must not be dropped into
+        // `unknown`), and `unknown` is only the fallback for "nothing said".
+        const visionState = nextVisionState('unknown', {
+          ...(m.visionState === undefined ? {} : { visionState: m.visionState }),
+          capabilitiesVision: m.capabilities.vision,
+        }) ?? 'unknown';
         const inserted = (await db
           .insert(models)
           .values({
@@ -742,11 +749,11 @@ export function createSelfhostModelCatalog(
             protocolOverride: m.protocolOverride ?? null,
             capabilitiesJson: withVision(
               withDerivedReasoning(protocol, m.modelKey.trim(), m.capabilities),
-              m.visionState ?? m.capabilities.vision,
+              visionState,
             ),
             defaultsJson: m.defaults ?? {},
             purposeNote: m.purposeNote ?? null,
-            visionState: m.visionState ?? 'unknown',
+            visionState,
             enabled: m.enabled ?? true,
             sortOrder: m.sortOrder ?? 0,
           })
@@ -798,30 +805,48 @@ export function createSelfhostModelCatalog(
       }
       if (patch.kind !== undefined) values.kind = patch.kind;
       if (patch.protocolOverride !== undefined) values.protocolOverride = patch.protocolOverride;
+
+      // The verdict belongs to the exact (channel, protocol, model, key) combination it was measured
+      // on; any of those moving makes it a statement about something else. It also outranks a
+      // `capabilities.vision` carried in the same patch: that value described the old identity.
+      const identityChanged =
+        (patch.providerId !== undefined && patch.providerId !== row.providerId) ||
+        (patch.modelKey !== undefined && patch.modelKey.trim() !== row.modelKey) ||
+        (patch.protocolOverride !== undefined && patch.protocolOverride !== row.protocolOverride);
+      const visionState =
+        identityChanged && patch.visionState === undefined
+          ? 'unknown'
+          : nextVisionState(row.visionState, {
+              ...(patch.visionState === undefined ? {} : { visionState: patch.visionState }),
+              ...(patch.capabilities === undefined
+                ? {}
+                : { capabilitiesVision: patch.capabilities.vision }),
+            });
+      if (visionState !== undefined) values.visionState = visionState;
+
       if (patch.capabilities !== undefined) {
         const nextModelKey =
           patch.modelKey !== undefined && patch.modelKey.trim() !== ''
             ? patch.modelKey.trim()
             : row.modelKey;
-        values.capabilitiesJson = withDerivedReasoning(
-          nextOverride ?? provider.protocol,
-          nextModelKey,
-          patch.capabilities,
+        values.capabilitiesJson = withVision(
+          withDerivedReasoning(
+            nextOverride ?? provider.protocol,
+            nextModelKey,
+            patch.capabilities,
+          ),
+          // The blob mirrors the column, so the two can never disagree on read.
+          visionState ?? row.visionState,
         );
+      } else if (visionState !== undefined) {
+        // Only the verdict moved this time: keep every other capability as stored, but make the
+        // mirror agree with the column instead of leaving the previous value behind.
+        values.capabilitiesJson = withVision(capabilitiesOf(row), visionState);
       }
       if (patch.defaults !== undefined) values.defaultsJson = patch.defaults;
       if (patch.purposeNote !== undefined) values.purposeNote = patch.purposeNote;
-      if (patch.visionState !== undefined) values.visionState = patch.visionState;
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
       if (patch.sortOrder !== undefined) values.sortOrder = patch.sortOrder;
-
-      // The verdict belongs to the exact (channel, protocol, model, key) combination it was measured
-      // on; any of those moving makes it a statement about something else.
-      const identityChanged =
-        (patch.providerId !== undefined && patch.providerId !== row.providerId) ||
-        (patch.modelKey !== undefined && patch.modelKey.trim() !== row.modelKey) ||
-        (patch.protocolOverride !== undefined && patch.protocolOverride !== row.protocolOverride);
-      if (identityChanged && patch.visionState === undefined) values.visionState = 'unknown';
 
       try {
         const updated = (await db
@@ -1177,6 +1202,36 @@ function withVision(
   vision: VisionState,
 ): ModelCapabilities {
   return { ...capabilities, vision };
+}
+
+/**
+ * The vision verdict a write must store, given the verdict already stored.
+ *
+ * The verdict lives in two places: the `vision_state` **column** (which {@link capabilitiesOf} reads
+ * and a probe writes back) and the `capabilities.vision` mirror inside the jsonb blob. They used to
+ * be written independently, so a caller that only set `capabilities.vision` — a manual selection
+ * arriving on its own, or an older UI path — left the previous column in charge. That column can be
+ * a stale probe verdict, and the model then kept showing (and running) as multimodal after the
+ * operator had switched vision off.
+ *
+ * Precedence, in order:
+ *
+ * - an explicit `visionState` wins — the drawer sends it beside `capabilities.vision`, and it is the
+ *   field a probe writes;
+ * - otherwise a `capabilities.vision` that **differs** from the stored verdict and is not `unknown`
+ *   is a manual change and becomes the column. `unknown` means "not decided", so it must never
+ *   overwrite a real verdict;
+ * - otherwise `undefined`: the stored verdict stays, which is what keeps a probe verdict alive
+ *   across an unrelated edit of the same model.
+ */
+function nextVisionState(
+  stored: VisionState,
+  params: { visionState?: VisionState; capabilitiesVision?: VisionState },
+): VisionState | undefined {
+  if (params.visionState !== undefined) return params.visionState;
+  const vision = params.capabilitiesVision;
+  if (vision !== undefined && vision !== 'unknown' && vision !== stored) return vision;
+  return undefined;
 }
 
 function statusToErrorCode(status: number | undefined): ProbeResult['errorCode'] {

@@ -30,6 +30,7 @@ export type {
   GraphToFlowOptions,
   StepFlowData,
   StepFlowNode,
+  StepModelBadge,
 } from './graph-to-flow.js';
 
 export { checkConnection, connectionMutation, describeConnectionCheck, portDataType } from './edge-check.js';

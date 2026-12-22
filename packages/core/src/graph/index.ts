@@ -151,7 +151,7 @@ export type {
 } from './interpreter.js';
 export { GraphInterpreter, onceOnlyEventKey } from './interpreter.js';
 
-export type { ApplyResult, LenientApplyResult, SkippedMutation } from './mutations.js';
+export type { ApplyResult, ApplyMutationsOptions, GraphMutationOrigin, LenientApplyResult, SkippedMutation } from './mutations.js';
 export {
   MutationError,
   applyMutations,
@@ -178,6 +178,41 @@ export {
 export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
+
+// The step-level binding shape lives on `StepNode` in `contracts/graph.ts`; it is re-exported
+// here so `@secondloop/core` hands the runtime, the agent and the drawer one import path for it
+// together with the resolver that reads it.
+export type {
+  StepLlmSlotBinding,
+  StepMediaSlotBinding,
+  StepModelBinding,
+  StepModelSource,
+} from '../contracts/graph.js';
+
+export type {
+  ApplyStepModelPatchParams,
+  ApplyStepModelPatchResult,
+  ResolveStepModelsResult,
+  ResolvedLlmSlot,
+  ResolvedMediaSlot,
+  ResolvedStepModels,
+  StepModelIndex,
+  StepModelIndexEntry,
+  StepModelIssue,
+  StepModelIssueCode,
+  StepModelIssueSlot,
+  StepModelMutationOrigin,
+  StepModelPatchError,
+  StepModelPatchErrorCode,
+  StepModelSlot,
+} from './step-models.js';
+export {
+  STEP_MODEL_SLOTS,
+  STEP_MODEL_SLOT_KIND,
+  STEP_MODEL_SLOT_LABEL,
+  applyStepModelPatch,
+  resolveStepModels,
+} from './step-models.js';
 
 export { resolveEnvironmentRef } from './env-resolution.js';
 export type {

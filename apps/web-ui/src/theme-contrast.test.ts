@@ -644,3 +644,113 @@ describe('skill unavailable danger contrast', () => {
     ).toBeGreaterThanOrEqual(MIN_RATIO);
   });
 });
+
+/**
+ * Issue #63 · T2-C: the drawer's 「使用模型」 section and the canvas micro-badge.
+ *
+ * Three S2 pairings are new and each one is small text, so each must clear 4.5:1 in both
+ * themes: the amber 看图 warning (`warning-ink` on `warning-soft`), the pinned-source badge
+ * (`accent-ink` on `accent-soft`), and the neutral 跟随默认 badge (`text-secondary` on
+ * `surface-sunken`). The canvas chip prints 11px mono on the card ground, so it is pinned on
+ * `card-artifact` too.
+ */
+describe('step model section contrast', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const section = readFileSync(new URL('./shell/model-badge/StepModelSection.tsx', import.meta.url), 'utf8');
+  const card = readFileSync(new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the amber need-vision hint at or above 4.5:1 (%s)', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-warning-ink'), token(block, '--sl-warning-soft')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps both model-source badges at or above 4.5:1 (%s)', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    // Pin = accent ink on the accent tint; follow-the-default = secondary text on the sunken
+    // ground. The 暗色 column's #93c5fd on #172554 measures 8.15:1, well clear of the floor.
+    expect(
+      contrast(token(block, '--sl-accent-ink'), token(block, '--sl-accent-soft')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    expect(
+      contrast(token(block, '--sl-text-secondary'), token(block, '--sl-surface-sunken')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it('keeps the canvas model chip legible on the step card', () => {
+    expect(
+      contrast(token(tokenBlock(css, ':root'), '--sl-text-secondary'), token(tokenBlock(css, ':root'), '--sl-card-artifact')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    expect(
+      contrast(token(tokenBlock(css, '.dark'), '--sl-text-secondary'), token(tokenBlock(css, '.dark'), '--sl-card-artifact')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+  });
+
+  it('paints the amber hint on the warning ink token, never on the raw warning', () => {
+    const hint = /data-vision-warning="true"[\s\S]*?<\/div>/u.exec(section)?.[0] ?? '';
+    expect(hint).toContain('bg-warning-soft');
+    expect(hint).toContain('text-warning-ink');
+    expect(hint).not.toMatch(/text-warning(?!-ink)/u);
+  });
+
+  it('paints the source badge on the accessible ink tokens', () => {
+    const badge = /export function ModelSourceBadge[\s\S]*?\n\}/u.exec(section)?.[0] ?? '';
+    expect(badge).toContain('bg-accent-soft');
+    expect(badge).toContain('text-accent-ink');
+    expect(badge).not.toMatch(/text-accent(?!-ink)/u);
+    expect(badge).toContain('bg-surface-sunken');
+    expect(badge).toContain('text-text-secondary');
+  });
+
+  /**
+   * R1 P2-3: the degraded picker's retry link printed `text-accent` on the amber `warning-soft`
+   * ground, which measured 4.01:1 (light) / 4.39:1 (dark) — under the 4.5:1 floor for 11px text.
+   * It now sits on the neutral sunken ground in `accent-ink`; those two pairings are pinned here,
+   * and the old pairing is spelled out so a future edit cannot quietly restore it.
+   */
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the degraded picker readable (%s)', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    // The retry link.
+    expect(
+      contrast(token(block, '--sl-accent-ink'), token(block, '--sl-surface-sunken')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    // The failure copy beside it.
+    expect(
+      contrast(token(block, '--sl-text-secondary'), token(block, '--sl-surface-sunken')),
+    ).toBeGreaterThanOrEqual(MIN_CARD_RATIO);
+    // The pairing that failed, kept as a regression note: it must stay below the floor, so a
+    // re-introduction of it (accent on the amber ground) is caught by the source guard below.
+    expect(
+      contrast(token(block, '--sl-accent'), token(block, '--sl-warning-soft')),
+    ).toBeLessThan(MIN_CARD_RATIO);
+  });
+
+  it('paints the retry link and its placeholder on the accessible tokens', () => {
+    const from = section.indexOf('function ModelPickerPlaceholder');
+    const to = section.indexOf('export function ModelSourceBadge');
+    const placeholder = from < 0 || to < from ? '' : section.slice(from, to);
+    expect(placeholder).toContain('bg-surface-sunken');
+    expect(placeholder).toContain('text-text-secondary');
+    expect(placeholder).toContain('text-accent-ink');
+    expect(placeholder).not.toMatch(/text-accent(?!-ink)/u);
+    // The degraded row must not fall back to the amber ground the failing version used.
+    expect(placeholder).not.toContain('bg-warning-soft');
+  });
+
+  it('keeps the step card chip on the secondary ink', () => {
+    const chip = /function ModelBadgeChip[\s\S]*?\n\}/u.exec(card)?.[0] ?? '';
+    expect(chip).toContain('bg-card-artifact');
+    expect(chip).toContain('text-text-secondary');
+    expect(chip).not.toMatch(/text-accent(?!-ink)/u);
+  });
+});

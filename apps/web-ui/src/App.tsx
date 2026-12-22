@@ -199,6 +199,9 @@ import { ZoomCluster } from './shell/CanvasFloating.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
+import { buildStepModelBadges } from './shell/model-badge/catalog.js';
+import { loadModelCatalog } from './shell/model-badge/loader.js';
+import type { ModelCatalog } from './shell/model-badge/types.js';
 import { SettingsCenter } from './shell/SettingsCenter.js';
 import type { SettingsSection } from './shell/SettingsCenter.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
@@ -1126,6 +1129,37 @@ export function App() {
   const resolvedCheckpointsRef = useRef<Set<string>>(new Set());
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  /**
+   * The model catalogue the node drawer's 「使用模型」 section and the canvas badge read
+   * (Issue #63, T2-C).
+   *
+   * Read once when the workbench boots and again when the settings centre closes: a channel or
+   * model saved there has to reach the next drawer without a page reload, and a poll would
+   * spend a request a second keeping a list only the operator changes.
+   */
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
+  const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
+  const modelCatalogRequestRef = useRef(0);
+  const reloadModelCatalog = useCallback((): void => {
+    const request = modelCatalogRequestRef.current + 1;
+    modelCatalogRequestRef.current = request;
+    loadModelCatalog()
+      .then((catalog) => {
+        // A slower, older read must not overwrite the list a newer one already handed back.
+        if (modelCatalogRequestRef.current !== request) return;
+        setModelCatalog(catalog);
+        setModelCatalogError(null);
+      })
+      .catch(() => {
+        if (modelCatalogRequestRef.current !== request) return;
+        // Keep whatever was already loaded: a transient failure must not blank the list the
+        // drawer is rendering. The message drives the section's retry line.
+        setModelCatalogError('模型列表加载失败，可重试');
+      });
+  }, []);
+  useEffect(() => {
+    reloadModelCatalog();
+  }, [reloadModelCatalog]);
   /** Which top-level surface is showing. The workbench stays mounted behind `settings`. */
   const [view, setView] = useState<'workbench' | 'settings'>('workbench');
   /** Which section of the settings centre is open. */
@@ -1713,6 +1747,16 @@ export function App() {
 
   /* ---- Issue #52 stage B: per-item concurrency data ---- */
   const concurrencyGraph = displayGraph ?? graph;
+  /**
+   * The canvas badges: one truncated model name per *pinned* step, keyed by node id.
+   *
+   * Derived here rather than inside the card so `packages/ui-canvas` stays free of both the
+   * model catalogue and the API layer.
+   */
+  const stepModelBadges = useMemo(
+    () => buildStepModelBadges(concurrencyGraph, modelCatalog),
+    [concurrencyGraph, modelCatalog],
+  );
   const concurrencyLanes = useMemo(
     () => (concurrencyGraph === null ? [] : deriveConcurrencyLanes(concurrencyGraph)),
     [concurrencyGraph],
@@ -4946,10 +4990,13 @@ export function App() {
       .then((next) => setSettings(next))
       .catch(() => undefined);
     void reloadBrowserProfiles();
+    // Same contract for the model catalogue: a channel or model saved in the centre must be
+    // what the next drawer open offers, not the list the workbench read at boot.
+    reloadModelCatalog();
     // Same best-effort contract for the egress snapshot: a proxy node or rule saved in the
     // settings centre has to reach the next click on 运行.
     void refreshProxyFacts();
-  }, [reloadBrowserProfiles, refreshProxyFacts]);
+  }, [reloadBrowserProfiles, refreshProxyFacts, reloadModelCatalog]);
 
   const closeLoginDrawer = useCallback(() => {
     setLoginDrawer((current) => {
@@ -6443,6 +6490,7 @@ export function App() {
                 onCreateNode={handleCreateNodeFromDrop}
                 skills={skillOptions(skills)}
                 skillAvailability={skillAvailability}
+                stepModelBadges={stepModelBadges}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
                   // Selecting a node clears any connection selection: one gesture, one target.
@@ -6668,6 +6716,9 @@ export function App() {
             skillOptions={skillOptions(skills)}
             skillAvailability={skillAvailability}
             browserProfiles={browserProfiles}
+            modelCatalog={modelCatalog}
+            modelCatalogError={modelCatalogError}
+            onReloadModelCatalog={reloadModelCatalog}
             previews={previews}
             previewErrors={previewErrors}
             initialTab={drawerTab ?? undefined}

@@ -412,6 +412,12 @@ export interface InvokeFastNodeParams {
    */
   reasoningEffort?: ReasoningEffort;
   /**
+   * A per-call temperature override (Issue #63 single-step binding). When present it wins over
+   * the model's own default; the `light` profile still omits temperature entirely, because a
+   * thinking request and a temperature are mutually exclusive on some protocols.
+   */
+  temperature?: number;
+  /**
    * Which configured role this call spends.
    *
    * @deprecated Ticket 1 transition. Use `profile` instead: `role: 'fast_text'` is exactly
@@ -461,6 +467,24 @@ export interface IssueSandboxProxyTokenParams {
   itemKey?: string;
   attempt: number;
   budget: NodeBudget;
+  /**
+   * Issue #63 single-step bindings, carried **inside the signed claims** so the sandbox can never
+   * choose or forge them, and the gateway applies them per request.
+   *
+   * Every field is optional: absent means "the step follows the default", which is the pre-#63
+   * behaviour and keeps an unbound dispatch byte-for-byte identical. No environment variable is
+   * involved and none of the legacy circuit-breaker fields change: this is not a new channel, only
+   * the identity of the model a step already runs on.
+   *
+   * - `modelId` — the catalogue `models.id` the step bound; it wins over the global default.
+   * - `reasoningEffort` — the step's own thinking tier; absent uses that model's default.
+   * - `temperature` — the step's own temperature; absent uses the model's default.
+   * - `imageModelId` — the catalogue id of the step's image slot, used by `generate_image`.
+   */
+  modelId?: string;
+  reasoningEffort?: ReasoningEffort;
+  temperature?: number;
+  imageModelId?: string;
 }
 
 export interface LlmGatewayPort {

@@ -5,6 +5,7 @@ import {
   type LlmGatewayPort,
   type ModelResolutionPort,
   type ModelTarget,
+  type ModelKind,
   type NodeBudget,
   type ReasoningEffort,
   type UsageReport,
@@ -96,6 +97,16 @@ export interface SandboxProxyTokenClaims {
   itemKey?: string;
   attempt: number;
   budget: NodeBudget;
+  /**
+   * Issue #63 single-step bindings, signed here so the sandbox cannot forge them.
+   *
+   * Absent means "follow the default", which is exactly the pre-#63 behaviour: a step with no
+   * binding produces the same claims (and the same upstream request) it always did.
+   */
+  modelId?: string;
+  reasoningEffort?: ReasoningEffort;
+  temperature?: number;
+  imageModelId?: string;
   /** Unix seconds. */
   expiresAtSec: number;
 }
@@ -172,6 +183,36 @@ export interface SelfhostLlmGateway extends LlmGatewayPort {
 
 const TOKEN_PREFIX = 'slpx';
 
+/**
+ * The optional "list the catalogue" capability the image path needs.
+ *
+ * Declared structurally (not on a frozen port) because only the self-host catalogues implement it,
+ * and `ModelResolutionPort` deliberately resolves ids alone. See `resolveImageRef`.
+ */
+interface ModelListLookup {
+  listModels(filter?: { kind?: ModelKind }): Promise<
+    Array<{ id: string; modelKey: string; kind: ModelKind; enabled: boolean }>
+  >;
+}
+
+/** A claimed string, trimmed; `''` and a non-string both read as "absent". */
+function claimString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/** A claimed tier, ignored unless it is one of the frozen vocabulary's values. */
+function claimedReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return value === 'off' ||
+    value === 'low' ||
+    value === 'medium' ||
+    value === 'high' ||
+    value === 'default'
+    ? value
+    : undefined;
+}
+
 export function createSelfhostLlmGateway(
   options: SelfhostLlmGatewayOptions,
 ): SelfhostLlmGateway {
@@ -202,6 +243,26 @@ export function createSelfhostLlmGateway(
       ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
       ...(options.retryDelayMs === undefined ? {} : { retryDelayMs: options.retryDelayMs }),
     });
+
+  /**
+   * Resolve an image reference: a catalogue id first, then the wire name the image tool sends.
+   *
+   * `ModelResolutionPort` resolves catalogue ids only, while `generate_image` carries the model it
+   * was configured with as a **wire** name (`model_key`) — which is why the pre-#63 gateway
+   * silently ignored that field. Both self-host catalogues implement `listModels`, so the reverse
+   * lookup is read structurally off the injected resolution instead of widening a frozen port for
+   * one caller; a resolution object without it simply reports "not found" as before.
+   */
+  async function resolveImageRef(ref: string): Promise<ModelTarget | null> {
+    const direct = await resolution.resolve(ref).catch(() => null);
+    if (direct !== null || ref === 'default:image') return direct;
+    const lookup = (resolution as Partial<ModelListLookup>).listModels;
+    if (typeof lookup !== 'function') return null;
+    const models = await lookup.call(resolution, { kind: 'image' }).catch(() => null);
+    const named = models?.find((model) => model.kind === 'image' && model.modelKey === ref);
+    if (named === undefined) return null;
+    return resolution.resolve(named.id).catch(() => null);
+  }
 
   /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
   function isTransientStatus(status: number | undefined): boolean {
@@ -426,6 +487,7 @@ export function createSelfhostLlmGateway(
         ...(params.reasoningEffort === undefined
           ? {}
           : { reasoningEffort: params.reasoningEffort }),
+        ...(params.temperature === undefined ? {} : { temperature: params.temperature }),
       });
       if (call === null) {
         throw new Error('还没有可用的模型凭据，请先在设置中心配置主 Agent 默认模型。');
@@ -489,6 +551,20 @@ export function createSelfhostLlmGateway(
         attempt: params.attempt,
         // Legacy `params.budget.maxTokens` is not persisted: old and new tokens carry no cap.
         budget: {},
+        // Issue #63 single-step bindings. Nothing is added for a step that binds no model, so an
+        // unbound dispatch keeps the exact claims (and byte layout) it had before.
+        ...(params.modelId === undefined || params.modelId.trim() === ''
+          ? {}
+          : { modelId: params.modelId.trim() }),
+        ...(params.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: params.reasoningEffort }),
+        ...(params.temperature === undefined || !Number.isFinite(params.temperature)
+          ? {}
+          : { temperature: params.temperature }),
+        ...(params.imageModelId === undefined || params.imageModelId.trim() === ''
+          ? {}
+          : { imageModelId: params.imageModelId.trim() }),
         expiresAtSec: Math.floor(Date.now() / 1000) + options.proxyTokenTtlSec,
       };
       const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
@@ -518,13 +594,33 @@ export function createSelfhostLlmGateway(
       if (body === null || !Array.isArray(body.messages)) {
         return new Response('bad request', { status: 400 });
       }
-      const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
       const tools =
         Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : undefined;
 
-      // A sandbox step is always the agent channel (#63 adds per-step claims). Credential lookup
-      // happens per request so a key saved in the dialog applies without a restart.
-      const call = await resolveCall({ modelRef, light: false }).catch(() => null);
+      // A sandbox step is always the agent channel. Credential lookup happens per request so a key
+      // saved in the dialog applies without a restart. Issue #63: the signed claims supply the
+      // step's own model, thinking tier and temperature; claims win over the body's `modelRef`
+      // because only the control plane can say which model the step was configured with, and each
+      // field being absent means "use that model's own default".
+      const claimedTemperature =
+        typeof claims.temperature === 'number' && Number.isFinite(claims.temperature)
+          ? claims.temperature
+          : undefined;
+      const claimedReasoning = claimedReasoningEffort(claims.reasoningEffort);
+      // A claim carrying a strength/temperature but **no** `modelId` means the step follows the
+      // default model and only overrides how hard it thinks. The target is then `default:llm`
+      // (empty ref), never the body's hint: applying the step's strength to a model it never chose
+      // would be a different model than the drawer promised.
+      const followsDefault = claimedReasoning !== undefined || claimedTemperature !== undefined;
+      const modelRef =
+        claimString(claims.modelId) ??
+        (followsDefault || typeof body.modelRef !== 'string' ? '' : body.modelRef);
+      const call = await resolveCall({
+        modelRef,
+        light: false,
+        ...(claimedReasoning === undefined ? {} : { reasoningEffort: claimedReasoning }),
+        ...(claimedTemperature === undefined ? {} : { temperature: claimedTemperature }),
+      }).catch(() => null);
       if (call === null) {
         return sseResponse(async function* noModel() {
           yield {
@@ -611,6 +707,12 @@ export function createSelfhostLlmGateway(
         size?: unknown;
         referencePaths?: unknown;
         imageModelRef?: unknown;
+        /**
+         * The `generate_image` tool's own field: the wire model name (or a catalogue id) the step
+         * was configured with. Before #63 the gateway read only `imageModelRef`, so this field —
+         * the one the tool actually sends — was silently dropped.
+         */
+        model?: unknown;
       } | null;
       if (body === null || typeof body.prompt !== 'string' || body.prompt.trim() === '') {
         return new Response('bad request', { status: 400 });
@@ -637,11 +739,20 @@ export function createSelfhostLlmGateway(
       // support is a hard 400, while omitting it lets the provider use its own default.
       const size = typeof body.size === 'string' && body.size !== '' ? body.size : undefined;
 
-      const imageRef =
-        typeof body.imageModelRef === 'string' && body.imageModelRef.trim() !== ''
-          ? body.imageModelRef.trim()
-          : 'default:image';
-      const resolved = await resolution.resolve(imageRef).catch(() => null);
+      // Issue #63: the step's own image slot wins, then the sandbox's own hint (the `generate_image`
+      // tool sends the wire model name as `model`), then the workspace default. A name that no
+      // longer resolves falls through to the default rather than failing a step whose channel was
+      // renamed — the step already reported the dead binding at dispatch time.
+      const imageRefs = [
+        claimString(claims.imageModelId),
+        claimString(body.imageModelRef),
+        claimString(body.model),
+      ].filter((ref): ref is string => ref !== undefined);
+      let resolved: ModelTarget | null = null;
+      for (const ref of [...imageRefs, 'default:image']) {
+        resolved = await resolveImageRef(ref);
+        if (resolved !== null) break;
+      }
       const secret =
         resolved === null ? null : await resolveSecret(resolved.modelId).catch(() => null);
       if (resolved === null || secret === null) {

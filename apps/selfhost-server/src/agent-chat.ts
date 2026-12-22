@@ -19,9 +19,11 @@ import type {
   EnvStatus,
   GraphIR,
   GraphMutation,
+  ModelDescriptor,
   ProvenanceSkill,
   SkillRole,
   SkillSummary,
+  StepModelIndex,
   StepNode,
 } from '@secondloop/core';
 import {
@@ -56,7 +58,12 @@ import {
   describeAccountConnections,
   describeBrowserAccountEnvironments,
   describeEnvironmentVariables,
+  describeModelsForAgent,
+  describeStepModelsForAgent,
+  listModelsForAgent,
+  loadAgentModelContext,
   PRIVATE_STEP_TUNING_RULES,
+  resolveAgentModelMutations,
   summarizeBrowserAccounts,
   summarizeBrowserProfiles,
   summarizeEnvironmentVariables,
@@ -112,6 +119,13 @@ export interface ChatSnapshot {
   accounts?: BrowserAccountSummary[];
   /** Global environment-variable metadata (Issue #47), never a secret value. */
   environment?: EnvironmentVariableSummary[];
+  /**
+   * The model centre's allow-list (Issue #63): what `list_models` returns and what the prompt's
+   * model section renders. Absent on a caller that never wired the catalogue.
+   */
+  models?: readonly ModelDescriptor[];
+  /** The mutation layer's model index, so a `models` patch is checked against real models. */
+  modelIndex?: StepModelIndex;
 }
 
 /** The `inspect_workflow` tool body, also used directly by tests. */
@@ -136,6 +150,12 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
       id: node.id,
       kind: node.nodeType,
       summary: describeNode(node),
+      // Issue #63: which model slots this step already pins, and who chose them. Without
+      // `source` the agent cannot know a `user_selected` slot is off limits; a model id and a
+      // source label are the whole payload, never a credential.
+      ...(node.nodeType === 'step' && node.models !== undefined
+        ? { models: describeStepModelsForAgent(node.models) }
+        : {}),
     })),
     edges: snapshot.graph.edges.map((edge) => ({
       id: edge.id,
@@ -241,6 +261,8 @@ export interface ProposeToolResult {
   addedEdges?: string[];
   removedEdges?: string[];
   conflicts?: string[];
+  /** Model-slot writes dropped because the agent may not make them (Issue #63). */
+  notices?: string[];
   diagnostics?: unknown[];
   issues?: string[];
   baseRevision?: number;
@@ -503,6 +525,11 @@ export function proposeWorkflowChanges(
     throw error;
   }
 
+  // Issue #63: settle the model slots before anything is applied. A slot the operator owns, or a
+  // model that does not exist / has the wrong kind, is dropped from that one `updateStep` (and
+  // reported below) instead of failing the whole proposal or silently overwriting the operator.
+  let modelNotices: string[] = [];
+
   try {
     // Structural validation is postponed so its issues can be returned to the model rather
     // than thrown away as a 500. Everything downstream of `applyMutations` — including the
@@ -510,7 +537,18 @@ export function proposeWorkflowChanges(
     // past the shape check with a missing `budget` or `outputs` would otherwise throw a raw
     // `TypeError` ("Cannot read properties of undefined …") out of `validateGraph` and
     // become an English 500. Here it becomes a clear Chinese correction instead.
-    const applied = applyMutations(snapshot.graph, enforced, { validate: false });
+    const resolvedModels = resolveAgentModelMutations(
+      snapshot.graph,
+      enforced,
+      snapshot.modelIndex,
+    );
+    enforced = resolvedModels.mutations;
+    modelNotices = resolvedModels.notices;
+    const applied = applyMutations(snapshot.graph, enforced, {
+      validate: false,
+      origin: 'agent',
+      ...(snapshot.modelIndex === undefined ? {} : { modelIndex: snapshot.modelIndex }),
+    });
 
     const issues = validateGraph(applied.graph).map((issue) => issue.message);
     const diagnostics = validateTypes(applied.graph);
@@ -569,7 +607,10 @@ export function proposeWorkflowChanges(
       updatedNodes: diff.modifiedNodes.map((node) => node.nodeId),
       addedEdges: diff.addedEdges.map((edge) => edge.id),
       removedEdges: [...diff.removedEdgeIds],
-      conflicts,
+      // The dropped model writes ride the existing `conflicts` channel — it is what the panel
+      // renders — so the operator reads 「本次未改动它的模型」 instead of finding out later.
+      conflicts: modelNotices.length === 0 ? conflicts : [...conflicts, ...modelNotices],
+      ...(modelNotices.length === 0 ? {} : { notices: modelNotices }),
       diagnostics: diagnostics.map((diagnostic) => ({
         state: diagnostic.state,
         layer: diagnostic.layer,
@@ -1431,6 +1472,27 @@ export function createWorkflowAgentTools(
         });
       },
     }),
+    list_models: tool({
+      description:
+        '查看可用模型清单（只读，仅元数据：显示名、wire 名、类型、渠道显示名、看图能力、上下文长度、用途、是否为默认模型；不含渠道地址或密钥）。写步骤的 models 槽位前先用它确认 modelId 与类型。',
+      inputSchema: z.object({
+        kind: z
+          .enum(['llm', 'image'])
+          .optional()
+          .describe('可选按模型类型过滤：llm 语言模型 / image 生图模型。'),
+      }),
+      execute: async (input: unknown) => {
+        const raw =
+          typeof input === 'object' && input !== null ? (input as { kind?: unknown }) : {};
+        const kind = raw.kind === 'llm' || raw.kind === 'image' ? raw.kind : undefined;
+        const result = listModelsForAgent(snapshot.models ?? [], kind);
+        // The rules live in the system prompt already; repeating them here would only spend
+        // the model's context twice. Say instead when the list could not be loaded.
+        return (snapshot.models ?? []).length === 0
+          ? { ...result, hint: '模型中心没有可用的已启用模型，本次不要写任何模型槽位，让步骤跟随默认。' }
+          : result;
+      },
+    }),
     propose_workflow_changes: tool({
       description: proposeDescription,
       inputSchema: z.object({
@@ -1595,6 +1657,7 @@ export function buildSystemPrompt(
   sharedContext?: ReturnType<typeof buildSharedContextForAgent>,
   environment: readonly EnvironmentVariableSummary[] = [],
   accounts: readonly BrowserAccountSummary[] = [],
+  models?: readonly ModelDescriptor[],
 ): string {
   const scopeLine =
     scope.kind === 'node'
@@ -1603,10 +1666,11 @@ export function buildSystemPrompt(
   return [
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
-    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、propose_workflow_changes（提交修改方案）。',
+    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、list_models（查可用模型清单，可选 kind 过滤）、propose_workflow_changes（提交修改方案）。',
     '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
     '修改流程：先 inspect_workflow 了解现状；规划步骤前必须先调用 list_skills 检索当前可用的公共步骤（可用 query/role 过滤，系统元技能默认不返回，仅当用户明确要求创建/编辑技能包时放行），再按下方「步骤来源三态分流」规则确定每个步骤是直接复用公共步骤、微调为定制还是新建轻量步骤；最后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
+    '若 propose_workflow_changes 返回 notices（哪些模型槽位因已手动指定或模型不可用而未被改动），必须用中文如实告知操作者，不要静默忽略。',
     '',
     '## 网站账号连接（浏览器步骤专用）',
     describeAccountConnections(connections),
@@ -1617,6 +1681,13 @@ export function buildSystemPrompt(
     '## 网站账号环境（具名多账号，仅元数据；登录态 / Cookie / Token 不可见）',
     describeBrowserAccountEnvironments(accounts),
     '',
+    ...(models === undefined
+      ? []
+      : [
+          '## 可用模型清单（仅元数据；渠道地址与密钥不可见）',
+          describeModelsForAgent(models),
+          '',
+        ]),
     '## 共享设定感知与主动规划（setBlackboard）',
     ...(sharedContext === undefined
       ? []
@@ -1811,9 +1882,12 @@ export async function streamAgentChat(
   const { skills, provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
   const connections = summarizeBrowserProfiles(await readBrowserProfiles(deps));
   const environmentPorts = resolveEnvironmentAgentPorts(deps);
-  const [environmentSummaries, accountSummaries] = await Promise.all([
+  const [environmentSummaries, accountSummaries, agentModels] = await Promise.all([
     loadEnvironmentVariableSummaries(environmentPorts),
     loadBrowserAccountSummaries(environmentPorts),
+    // Issue #63: the model list rides the same one-round-trip gather as the other metadata, so
+    // the prompt, the `list_models` tool and the mutation index all see the same snapshot.
+    loadAgentModelContext(deps.catalog),
   ]);
   const snapshot: ChatSnapshot = {
     graph: draft.graph,
@@ -1826,6 +1900,8 @@ export async function streamAgentChat(
     connections,
     ...(environmentSummaries === undefined ? {} : { environment: environmentSummaries }),
     ...(accountSummaries === undefined ? {} : { accounts: accountSummaries }),
+    models: agentModels.descriptors,
+    ...(agentModels.index === undefined ? {} : { modelIndex: agentModels.index }),
   };
   const toolMode: WorkflowAgentMode =
     snapshot.scope.kind === 'node' && snapshot.scope.mode === 'runtime' ? 'runtime' : 'builder';
@@ -1847,6 +1923,7 @@ export async function streamAgentChat(
     buildSharedContextForAgent(snapshot.blackboard),
     environmentSummaries ?? [],
     accountSummaries ?? [],
+    agentModels.descriptors,
   );
   // Every protocol now goes through the same transport: reasoning maps to its own wire field (or
   // is omitted), and Anthropic always gets a `max_tokens` above its thinking budget.

@@ -40,7 +40,7 @@ import {
   flowNodesToPositions,
   graphToFlow,
 } from './graph-to-flow.js';
-import type { FlowEdge, FlowHighlight, FlowNode } from './graph-to-flow.js';
+import type { FlowEdge, FlowHighlight, FlowNode, StepModelBadge } from './graph-to-flow.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasActions } from './canvas-context.js';
 import { ArtifactCard } from './ArtifactCard.js';
@@ -192,6 +192,14 @@ export interface CanvasProps extends CanvasActions {
   onFreezeList?(nodeId: string): void;
   /** Frozen list ids by artifact node id, so a card can mark itself as reusable test data. */
   frozenListIds?: Readonly<Record<string, string>>;
+  /**
+   * Per-step model badges, keyed by step node id (Issue #63, T2-C).
+   *
+   * The card only draws the one-line badge; which model a step is pinned to — and whether it
+   * is pinned at all — is the shell's answer, derived from the model catalogue. Omitted keeps
+   * every card badge-free, which is the state before the model centre existed.
+   */
+  stepModelBadges?: Readonly<Record<string, StepModelBadge>>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -302,6 +310,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onOpenConcurrency,
     onFreezeList,
     frozenListIds,
+    stepModelBadges,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -326,6 +335,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         run,
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
         ...(skillAvailability === undefined ? {} : { skillAvailability }),
+        ...(stepModelBadges === undefined ? {} : { stepModelBadges }),
         ...(dragSourceId === null
           ? {}
           : { portHints: deriveDragPortHints(graph, dragSourceId) }),
@@ -339,6 +349,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       run,
       dragSourceId,
       skillAvailability,
+      stepModelBadges,
     ],
   );
   // The rendered edge list: the derived lines plus the one selection, recomputed from the id

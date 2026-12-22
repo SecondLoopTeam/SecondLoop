@@ -10,6 +10,7 @@ import type {
   SharedParamMeta,
   SkillVariantOverride,
   SourceAttachment,
+  StepModelBinding,
 } from './graph.js';
 import type { SkillPackageDiff } from './skill-evolution.js';
 
@@ -74,6 +75,20 @@ export interface UpdateStepPatch {
   outputs?: PortSpec[];
   config?: Record<string, unknown>;
   executionTier?: ExecutionTier;
+  /**
+   * Per-slot model bindings (Issue #63), patched slot by slot.
+   *
+   * - omitted: bindings unchanged;
+   * - `null`: every slot returns to "follow the default" (always allowed, whoever asks);
+   * - an object: only the slot keys it actually carries are edited. A slot whose value is
+   *   `null`/`undefined` returns to "follow the default"; a slot object replaces that slot.
+   *
+   * The patch is validated at apply time against the model index and the requesting origin
+   * (see `applyStepModelPatch`): a model id that does not exist or whose kind does not match
+   * the slot is rejected, and an agent-originated patch may not overwrite a `user_selected`
+   * slot.
+   */
+  models?: StepModelBinding | null;
 }
 
 export type GraphMutationKind =
