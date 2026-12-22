@@ -568,7 +568,7 @@ export interface RestoreSkillEvolutionRequest {
 
 /**
  * Restoring applies `applied.previousVariant` to that one node atomically and pushes its own
- * undo entry; the applied proposal row is marked `rejected` because it is no longer in
+ * undo entry; the applied proposal row is marked `rolled_back` because it is no longer in
  * effect. It never touches another node and never invokes the global draft undo.
  */
 export interface RestoreSkillEvolutionResponse {

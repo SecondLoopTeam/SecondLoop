@@ -3,15 +3,17 @@ import { randomUUID } from 'node:crypto';
 import {
   chmod,
   chown,
-  cp,
+  copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS } from '@secondloop/core';
 import type { ContainerSpec, DockerEngine } from './docker.js';
 
@@ -468,33 +470,84 @@ function parseSelfTestOutput(logs: string): {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
-/** Open one copied replay directory so the container uid can traverse and read it. */
+/** Replay input directories/files that must never be copied into a candidate run. */
+const REPLAY_SKIPPED_DIR_NAMES = new Set(['secrets']);
+const REPLAY_SKIPPED_FILE_NAMES = new Set(['blacklist']);
+
+/** True when `candidate` resolves strictly inside `root` (never the root itself). */
+function isStrictlyWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Open one copied replay directory so the container uid can traverse and read it.
+ *
+ * Uses `lstat` and skips symlinks/non-regular entries: a link created inside the container-
+ * writable `input/` must never make the host process `chmod`/`chown` its target (P0-1).
+ */
 async function relaxReplayPermissions(dir: string): Promise<void> {
-  await chmod(dir, 0o755).catch(() => {});
-  await chown(dir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    const target = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await relaxReplayPermissions(target);
-    } else {
-      await chmod(target, 0o644).catch(() => {});
-      await chown(target, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+  const stat = await lstat(dir).catch(() => null);
+  if (stat === null || stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    await chmod(dir, 0o755).catch(() => {});
+    await chown(dir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const target = join(dir, entry.name);
+      const targetStat = await lstat(target).catch(() => null);
+      if (targetStat === null || targetStat.isSymbolicLink()) continue;
+      if (targetStat.isDirectory()) {
+        await relaxReplayPermissions(target);
+      } else if (targetStat.isFile()) {
+        await chmod(target, 0o644).catch(() => {});
+        await chown(target, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+      }
     }
+    return;
+  }
+  if (stat.isFile()) {
+    await chmod(dir, 0o644).catch(() => {});
+    await chown(dir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
   }
 }
 
-/** Copy a real run's `input/` directory into the self-test workspace. */
+/**
+ * Copy a real run's `input/` directory into the self-test workspace.
+ *
+ * The live run mounts `input/` writable inside the container, so a Skill (or prompt injection)
+ * can leave symlinks pointing at host files there. Copying with `dereference: true` turned
+ * those into host-file reads; this walker instead skips every symlink, the `secrets/` channel
+ * and `blacklist` files, and verifies each copied item's `realpath` stays strictly below the
+ * input root (P0-1). Only regular files and directories are copied.
+ */
 async function copyReplayInput(inputDir: string, targetDir: string): Promise<void> {
   try {
-    const entries = await readdir(inputDir, { withFileTypes: true });
-    for (const entry of entries) {
-      await cp(join(inputDir, entry.name), join(targetDir, entry.name), {
-        recursive: true,
-        force: true,
-        dereference: true,
-      });
-    }
+    const inputRoot = await realpath(inputDir);
+    const copyDir = async (sourceDir: string, destinationDir: string): Promise<void> => {
+      await mkdir(destinationDir, { recursive: true });
+      const entries = await readdir(sourceDir, { withFileTypes: true });
+      for (const entry of entries) {
+        const source = join(sourceDir, entry.name);
+        const destination = join(destinationDir, entry.name);
+        const info = await lstat(source).catch(() => null);
+        if (info === null || info.isSymbolicLink()) continue;
+        if (info.isDirectory()) {
+          if (REPLAY_SKIPPED_DIR_NAMES.has(entry.name)) continue;
+          const realSource = await realpath(source).catch(() => null);
+          if (realSource === null || !isStrictlyWithin(inputRoot, realSource)) continue;
+          await copyDir(source, destination);
+          await chmod(destination, 0o755).catch(() => {});
+        } else if (info.isFile()) {
+          if (REPLAY_SKIPPED_FILE_NAMES.has(entry.name)) continue;
+          const realSource = await realpath(source).catch(() => null);
+          if (realSource === null || !isStrictlyWithin(inputRoot, realSource)) continue;
+          await copyFile(realSource, destination);
+          await chmod(destination, 0o644).catch(() => {});
+        }
+      }
+    };
+    await copyDir(inputDir, targetDir);
     await relaxReplayPermissions(targetDir);
   } catch (error) {
     // The host workdir may have been cleaned between resolution and the container boot;

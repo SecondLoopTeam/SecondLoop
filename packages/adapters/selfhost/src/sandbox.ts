@@ -28,6 +28,32 @@ import { hmacSha256Hex } from './signing.js';
 import { scrubProcessSummary } from './process-summary-scrub.js';
 
 /**
+ * Host-path scrubbing for logs that leave the container (mirrors
+ * `packages/skill-runner/src/main.ts`'s `scrubHostPaths`; copied rather than imported so the
+ * adapter does not gain a dependency on the runner entrypoint). Maps the real workspace dir
+ * to the container's `/workspace` and any other host absolute path to `<本机路径>`, leaving
+ * `/workspace/...`, relative paths and `https://` URLs readable.
+ */
+const HOST_ABSOLUTE_PATH =
+  /(?<![\w./:-])\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
+const FILE_URL_HOST_PATH =
+  /file:\/\/\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
+const HOST_PATH_PLACEHOLDER = '<本机路径>';
+
+function scrubHostPaths(text: string, workspaceDir?: string): string {
+  if (text === '') return text;
+  let out = text;
+  if (workspaceDir !== undefined && workspaceDir !== '' && workspaceDir !== '/workspace') {
+    const normalized = workspaceDir.replace(/\/+$/u, '');
+    if (normalized !== '' && normalized !== '/workspace') {
+      out = out.split(normalized).join('/workspace');
+    }
+  }
+  out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
+  return out.replace(HOST_ABSOLUTE_PATH, HOST_PATH_PLACEHOLDER);
+}
+
+/**
  * OrbStack Docker sandbox.
  *
  * Path consistency is the whole trick. The control plane writes a job's files into a host
@@ -583,7 +609,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     const artifacts =
       status === 'succeeded' ? await collectArtifacts(record, parsed, scrub) : [];
     const scrubbedError = failureMessage === undefined ? undefined : scrub(failureMessage);
-    const scrubbedLogs = scrub(logs);
+    const scrubbedLogs = scrubHostPaths(scrub(logs), record.workspaceDir);
     // Issue #42 P0-2: the process summary is a durable surface too; scrub it recursively
     // against the run's known secrets (plus this job's decrypted secretParams) before it
     // enters the callback body and `sandbox_results.process_summary`.
@@ -914,7 +940,10 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
           // Issue #47: a controlled secret's plaintext must never persist in the log file
           // either, even when the job is aborted rather than finished normally.
           const secretValues = Object.values(secretParamsOf(job.params));
-          const scrubbedLogs = scrubPatterns(scrubKnownSecrets(logs, secretValues));
+          const scrubbedLogs = scrubHostPaths(
+            scrubPatterns(scrubKnownSecrets(logs, secretValues)),
+            job.workspaceDir,
+          );
           await writeFile(join(job.workspaceDir, 'container.log'), scrubbedLogs, 'utf8').catch(
             () => {},
           );

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -496,4 +496,68 @@ describe.skipIf(!realReady)('createSelfhostSkillSelfTest (real offline container
     },
     90_000,
   );
+});
+
+
+describe('createSelfhostSkillSelfTest replay input hardening (F1c P0-1)', () => {
+  it('skips symlinks, secrets/ and blacklist files while replaying normal files', async () => {
+    const root = await workdir();
+    const replayInput = await workdir();
+    const outside = await workdir();
+    const hostSecret = join(outside, 'host-secret.env');
+    await writeFile(hostSecret, 'TOP_SECRET_API_KEY=host-only', 'utf8');
+    await chmod(hostSecret, 0o600);
+    await mkdir(join(outside, 'outside-dir'), { recursive: true });
+    await writeFile(join(outside, 'outside-dir', 'leak.txt'), 'outside dir secret', 'utf8');
+
+    await mkdir(join(replayInput, 'upstream'), { recursive: true });
+    await writeFile(join(replayInput, 'index.json'), '{"topic":"demo"}', 'utf8');
+    await writeFile(join(replayInput, 'upstream', 'source.txt'), 'real upstream data', 'utf8');
+    await mkdir(join(replayInput, 'secrets'), { recursive: true });
+    await writeFile(join(replayInput, 'secrets', 'token.txt'), 'SECRET_TOKEN', 'utf8');
+    await writeFile(join(replayInput, 'blacklist'), 'should-not-copy', 'utf8');
+    await symlink(hostSecret, join(replayInput, 'leak.txt'));
+    await symlink(join(outside, 'outside-dir'), join(replayInput, 'leak-dir'));
+
+    let captured: { hasLeak: boolean; hasLeakDir: boolean; hasSecrets: boolean; hasBlacklist: boolean; index: string; upstream: string; hostMode?: number } | undefined;
+    const docker = fakeDocker({ exitCode: 0, logs: JSON.stringify({ ok: true, checks: [] }) });
+    const runner = createSelfhostSkillSelfTest({
+      docker,
+      image: 'sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      createContainerWithEntrypoint: async (_name, spec) => {
+        const input = join(spec.mounts[0]?.source ?? '', 'input');
+        const hostStat = await stat(hostSecret);
+        captured = {
+          hasLeak: existsSync(join(input, 'leak.txt')),
+          hasLeakDir: existsSync(join(input, 'leak-dir')),
+          hasSecrets: existsSync(join(input, 'secrets')),
+          hasBlacklist: existsSync(join(input, 'blacklist')),
+          index: await readFile(join(input, 'index.json'), 'utf8'),
+          upstream: await readFile(join(input, 'upstream', 'source.txt'), 'utf8'),
+          hostMode: hostStat.mode & 0o777,
+        };
+        return 'container-replay-hardened';
+      },
+    });
+
+    const result = await runner.run({
+      skillMarkdown: '# Candidate',
+      scripts: {},
+      replay: { inputDir: replayInput },
+    });
+    expect(result.ok).toBe(true);
+    expect(captured).toMatchObject({
+      hasLeak: false,
+      hasLeakDir: false,
+      hasSecrets: false,
+      hasBlacklist: false,
+      index: '{"topic":"demo"}',
+      upstream: 'real upstream data',
+    });
+    // The host target was never chmod'ed through the link.
+    expect(captured?.hostMode).toBe(0o600);
+  });
 });

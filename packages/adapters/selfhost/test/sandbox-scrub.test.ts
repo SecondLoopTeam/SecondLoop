@@ -162,6 +162,43 @@ describe('sandbox secret persistence guards (Issue #33 P0/P1)', () => {
     await expect(stat(join(workspaceDir, 'input', 'secrets'))).rejects.toThrow();
   });
 
+  it('scrubs host paths from persisted container logs while keeping /workspace readable', async () => {
+    const docker = fakeDocker({
+      exitCode: 0,
+      logs:
+        '{"ok":false,"error":"boom"}\n' +
+        'at /Volumes/Host/project/workdirs/run-1/output/manifest.json: bad\n' +
+        'at file:///tmp/host-run/output/manifest.json\n' +
+        'kept /workspace/output/manifest.json and https://example.com/x.json\n',
+    });
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'sandbox:test',
+      limits: { memoryMb: 128, cpus: 0.5, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      pollIntervalMs: 10,
+    });
+
+    await sandbox.dispatchSkillJob(dispatchParams({}) as never);
+    const workspaceDir = docker.specs[0]!.workspaceDir;
+    await waitFor(async () => {
+      try {
+        await stat(join(workspaceDir, 'container.log'));
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    const containerLog = await readFile(join(workspaceDir, 'container.log'), 'utf8');
+    expect(containerLog).not.toMatch(/\/Volumes|\/tmp\/host-run/);
+    expect(containerLog).toContain('<本机路径>');
+    expect(containerLog).toContain('file:///<本机路径>');
+    expect(containerLog).toContain('/workspace/output/manifest.json');
+    expect(containerLog).toContain('https://example.com/x.json');
+  });
+
   it('gives two equal-length Chinese secret keys distinct files and env vars', async () => {
     const docker = fakeDocker({ running: true, logs: '{"ok":false}' });
     sandbox = createSelfhostSandbox({

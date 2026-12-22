@@ -387,7 +387,9 @@ describe('collectOutputWithManifestRetry — retry-round diagnosis', () => {
       expect(payload.details).toContain('ENOENT');
       expect(payload.details).toContain('summary must be a string');
       expect(payload.details).toContain('/workspace/output/manifest.json');
-      expect(payload.cause).toContain('ENOENT');
+      // The retry round had no new tool error, so the recovered round-1 ENOENT stays in
+      // `details` only and is not reported as the final `cause` (F1c P2-3).
+      expect(payload.cause).toBeUndefined();
       expect(payload.diagnosis?.toolError).toBeUndefined();
 
       expect(payload.details).not.toContain(workspaceDir);

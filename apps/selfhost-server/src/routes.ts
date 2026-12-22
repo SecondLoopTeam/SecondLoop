@@ -3418,12 +3418,19 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // A cache hit still ends `succeeded`, so "缓存命中" cannot be inferred from state. The
     // `artifact_ready` event carries `fromCache: true`; a step node borrows the flag from the
     // artifacts it produced because its terminal event lands under the artifact's id.
-    const fromCache =
+    const fromCacheEvent =
       cachedArtifactIdFromEvents(events, node.id) !== undefined ||
       producedIds.some((id) => cachedArtifactIdFromEvents(events, id) !== undefined);
-    const cacheSourceRunId = fromCache
+    let fromCache = fromCacheEvent;
+    let cacheSourceRunId = fromCache
       ? await resolveCacheSourceRunId(deps, events, node.id, producedIds)
       : undefined;
+    // A durable replay of this same run looks its own earlier row up; that is not a cache hit
+    // from an earlier run and must not render the "reused previous result" pill (P0-4).
+    if (cacheSourceRunId === runId) {
+      fromCache = false;
+      cacheSourceRunId = undefined;
+    }
 
     // The node's own `node_succeeded` event is where the executor's usage report landed.
     // Read from the log rather than from a live stream so a refresh keeps showing what the
@@ -4622,7 +4629,10 @@ export async function resolveRerunGraph(
     (edge) => edge.target === input.nodeId && edge.direction === 'step_to_artifact',
   )?.source;
   const seedId = producer ?? input.nodeId;
-  const forceExecuteNodeIds = [seedId];
+  // An entry artifact (artifact id, not a step) has no step to force: keep the set empty so
+  // the artifact id is never mistaken for a step id (P2-4).
+  const seedNode = snapshot.nodes.find((node) => node.id === seedId);
+  const forceExecuteNodeIds = seedNode?.nodeType === 'step' ? [seedId] : [];
 
   const draft =
     deps.workbench === undefined

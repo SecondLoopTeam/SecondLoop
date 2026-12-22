@@ -721,3 +721,130 @@ describe('evolution event id', () => {
     expect(skillEvolveEventId('run-1', 'node-1', 2)).toBe('skill-evolve:run-1:node-1:2');
   });
 });
+
+describe('resolveLatestVariantScriptCount outdated override (F1c P1-2)', () => {
+  const PORT = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+  const variant = (scripts: Record<string, string>) => ({
+    baseSkillId: 'writer',
+    baseSkillVersion: '1.0.0',
+    variantId: 's-1-variant',
+    skillMarkdown: '# Writer',
+    scripts,
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+  });
+  const graphWithScripts = (scripts: Record<string, string> | null): GraphIR => {
+    const step: StepNode = {
+      id: 's-1',
+      nodeType: 'step',
+      label: 'Write',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: {
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        ...(scripts === null ? {} : { variant: variant(scripts) }),
+      },
+      inputs: [PORT('topic')],
+      outputs: [PORT('result')],
+      config: {},
+    };
+    return { graphId: 'g-1', version: 1, blackboardSchemaVersion: 1, nodes: [step], edges: [] };
+  };
+  const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} } as const;
+
+  it('ignores an override whose appliedRevision is behind the draft revision', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({ 'a.mjs': 'a', 'b.mjs': 'b' }),
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      await db.insert(runNodeVariantOverrides).values({
+        runId: 'run-override',
+        nodeId: 's-1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        variantHash: 'hash',
+        variant: variant({ 'a.mjs': 'a', 'b.mjs': 'b', 'c.mjs': 'c' }),
+        appliedRevision: 1,
+        appliedAt: new Date(),
+      });
+      // Apply→restore: the draft moves to revision 2 with zero scripts, while the historical
+      // override row still claims appliedRevision 1 with three.
+      const saved = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({}),
+        blackboard,
+        positions: {},
+        baseRevision: 1,
+        pushUndo: true,
+        undoLabel: 'restore',
+      });
+      expect(saved.ok).toBe(true);
+      const restored = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        { workspaceId: 'ws-1', graphId: 'g-1', nodeId: 's-1', snapshotVariant: variant({}) },
+      );
+      expect(restored).toEqual({ existingScriptCount: 0, snapshotScriptCount: 0 });
+
+      // Manual script deletion keeps the override stale and reports 0 too.
+      const current = await workbench.load('ws-1', 'g-1');
+      const deleted = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({}),
+        blackboard,
+        positions: {},
+        baseRevision: current?.revision ?? 2,
+        pushUndo: true,
+        undoLabel: 'delete scripts',
+      });
+      expect(deleted.ok).toBe(true);
+      const afterDelete = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          snapshotVariant: variant({ 'only.mjs': 'x' }),
+        },
+      );
+      expect(afterDelete).toEqual({ existingScriptCount: 0, snapshotScriptCount: 1 });
+    });
+  });
+
+  it('returns 0 instead of the snapshot when the draft node has no variant', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts(null),
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      const counts = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          snapshotVariant: variant({ 'only.mjs': 'x' }),
+        },
+      );
+      expect(counts).toEqual({ existingScriptCount: 0, snapshotScriptCount: 1 });
+    });
+  });
+});

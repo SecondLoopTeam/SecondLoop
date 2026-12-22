@@ -23,6 +23,7 @@ import {
   runNodeVariantOverrides,
   runs,
   sandboxResults,
+  skillEvolutionAttempts,
   skillEvolutionProposals,
   skillRunInsights,
 } from '@secondloop/db/schema';
@@ -783,7 +784,10 @@ export async function resolveLatestVariantScriptCount(
   const snapshotScriptCount = Object.keys(input.snapshotVariant?.scripts ?? {}).length;
   try {
     const draft = await deps.workbench.load(input.workspaceId, input.graphId);
-    const node = draft?.graph.nodes.find(
+    if (draft === null) {
+      return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
+    }
+    const node = draft.graph.nodes.find(
       (candidate): candidate is StepNode =>
         candidate.id === input.nodeId && candidate.nodeType === 'step',
     );
@@ -791,7 +795,10 @@ export async function resolveLatestVariantScriptCount(
       return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
     }
     const overrideRows = await deps.db
-      .select({ variant: runNodeVariantOverrides.variant })
+      .select({
+        variant: runNodeVariantOverrides.variant,
+        appliedRevision: runNodeVariantOverrides.appliedRevision,
+      })
       .from(runNodeVariantOverrides)
       .where(
         and(
@@ -806,7 +813,10 @@ export async function resolveLatestVariantScriptCount(
       )
       .limit(1);
     const override = overrideRows[0];
-    if (override !== undefined) {
+    // An override only describes the latest draft while it was applied at the current draft
+    // revision. A restore (revision moves past it, scripts reset) or a manual script delete
+    // must not keep the old override's count alive (P1-2).
+    if (override !== undefined && override.appliedRevision === draft.revision) {
       return {
         existingScriptCount: Object.keys(override.variant.scripts ?? {}).length,
         snapshotScriptCount,
@@ -814,7 +824,7 @@ export async function resolveLatestVariantScriptCount(
     }
     const draftVariant = node.skillRef?.variant;
     if (draftVariant === undefined) {
-      return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
+      return { existingScriptCount: 0, snapshotScriptCount };
     }
     return {
       existingScriptCount: Object.keys(draftVariant.scripts ?? {}).length,
@@ -904,9 +914,28 @@ async function resolveDefinitionChangeForRun(
     .orderBy(desc(skillEvolutionProposals.createdAt), desc(skillEvolutionProposals.id))
     .limit(1);
   const lastAppliedFingerprint = appliedRows[0]?.definitionFingerprint ?? null;
+  if (lastAppliedFingerprint === null || lastAppliedFingerprint === currentFingerprint) {
+    return { unlockedByDefinitionChange: false };
+  }
+  // A `no_change_needed` attempt means this definition fingerprint was already evaluated and
+  // the model chose not to change it. Treat it as evaluated so the unlock is one-shot and
+  // does not call the model on every later successful run (P1-1).
+  const noChangeRows = await db
+    .select({ gateSummary: skillEvolutionAttempts.gateSummary })
+    .from(skillEvolutionAttempts)
+    .where(
+      and(
+        eq(skillEvolutionAttempts.workspaceId, input.workspaceId),
+        eq(skillEvolutionAttempts.graphId, run.graphId),
+        eq(skillEvolutionAttempts.nodeId, input.nodeId),
+        eq(skillEvolutionAttempts.reasonCode, 'no_change_needed'),
+      ),
+    );
+  const alreadyEvaluated = noChangeRows.some(
+    (row) => row.gateSummary?.definitionFingerprint === currentFingerprint,
+  );
   return {
-    unlockedByDefinitionChange:
-      lastAppliedFingerprint !== null && lastAppliedFingerprint !== currentFingerprint,
+    unlockedByDefinitionChange: !alreadyEvaluated,
   };
 }
 

@@ -1428,3 +1428,181 @@ describe('GraphInterpreter human relay', () => {
     expect(result.status).toBe('succeeded');
   });
 });
+
+/**
+ * Issue #68 F1c rework (R1 P0-3 / P0-4): missing-upstream preflight must not kill a step a
+ * human relay already substituted, and a forced run's durable replay must hit its own row
+ * instead of re-executing the step and emitting a second/dangling artifact id.
+ */
+describe('relay preflight and forced-run durable replay (F1c)', () => {
+  function relayGraph(): GraphIR {
+    return graphOf(
+      [
+        artifactNode('a-1'),
+        stepNode('s-2', { inputs: [port('in')], outputs: [port('out')] }),
+        artifactNode('a-2'),
+        stepNode('s-3', { inputs: [port('in')], outputs: [port('out')] }),
+        artifactNode('a-3'),
+      ],
+      [
+        into('e1', 'a-1', 's-2', 'in'),
+        produced('e2', 's-2', 'a-2', 'out'),
+        into('e3', 'a-2', 's-3', 'in'),
+        produced('e4', 's-3', 'a-3', 'out'),
+      ],
+      'graph-relay-missing-upstream',
+    );
+  }
+
+  it('lets a same-run human_relay substitute a step whose upstream is missing, and runs downstream', async () => {
+    const { interpreter, eventBus } = harness();
+    const graph = relayGraph();
+
+    // First pass: no upstream, no relay — the seed fails as designed.
+    const failed = await interpreter.run({
+      runId: 'run-relay-missing',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-2'],
+      scope: 'downstream',
+      executeNode: succeed(),
+    });
+    expect(failed.status).toBe('failed');
+
+    // Relay injects an output for s-2 in the replacement run; the preflight must defer to
+    // the relay guard instead of failing s-2 before `runOne` can see it.
+    eventBus.events.length = 0;
+    const relay: ArtifactEnvelope = {
+      ...envelope('a-2', 'relay:run-relay:1'),
+      artifactId: 'art-relay',
+      runId: 'run-relay',
+      nodeId: 'a-2',
+      origin: 'human_relay',
+    };
+    const executed: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-relay',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-tests',
+      startNodeIds: ['s-2'],
+      scope: 'downstream',
+      seedArtifacts: new Map([['a-2', relay]]),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: { ...envelope(context.planned.node.id, context.planned.inputHash), runId: 'run-relay' },
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(executed).toEqual(['s-3']);
+    const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
+    expect(kinds).toContain('s-2:node_skipped');
+    expect(kinds).not.toContain('s-2:node_failed');
+  });
+
+  it('hits the same run row on durable replay instead of executing twice or emitting dangling artifact ids', async () => {
+    const { interpreter, repository, eventBus } = harness();
+    const graph = linearGraph();
+    const executed: string[] = [];
+    let executions = 0;
+    const runOnce = () =>
+      interpreter.run({
+        runId: 'run-forced-replay',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws-tests',
+        startNodeIds: ['s-draft'],
+        scope: 'downstream',
+        forceExecuteNodeIds: new Set(['s-draft']),
+        seedArtifacts: new Map([['a-topic', envelope('a-topic', 'topic-hash')]]),
+        executeNode: async (context) => {
+          executed.push(context.planned.node.id);
+          if (context.planned.node.id === 's-draft') {
+            executions += 1;
+            const artifact: ArtifactEnvelope = {
+              ...envelope('a-draft', context.planned.inputHash),
+              artifactId: `art-exec-${String(executions)}`,
+              runId: 'run-forced-replay',
+            };
+            return { status: 'succeeded', artifact };
+          }
+          return {
+            status: 'succeeded',
+            artifact: {
+              ...envelope(context.outputArtifact.id, context.planned.inputHash),
+              runId: 'run-forced-replay',
+            },
+          };
+        },
+      });
+
+    const first = await runOnce();
+    // Persist this run's own rows, like the durable executor's record step does.
+    for (const artifact of first.artifactsByNode.values()) {
+      if (artifact.runId === 'run-forced-replay') {
+        repository.cache.set(artifact.inputHash, artifact);
+      }
+    }
+    const second = await runOnce();
+
+    expect(executions).toBe(1);
+    expect(executed.filter((id) => id === 's-draft')).toHaveLength(1);
+    const ready = eventBus.events.filter(
+      (event) => event.nodeId === 'a-draft' && event.kind === 'artifact_ready',
+    );
+    expect(new Set(ready.map((event) => event.payload['artifactId']))).toEqual(new Set(['art-exec-1']));
+    expect(ready.every((event) => event.payload['fromCache'] !== true)).toBe(true);
+    expect(second.cacheHits).not.toContain('a-draft');
+  });
+
+  it('does not report fromCache for a non-forced same-run durable replay hit', async () => {
+    const { interpreter, repository, eventBus } = harness();
+    const graph = linearGraph();
+    let executions = 0;
+    const runOnce = () =>
+      interpreter.run({
+        runId: 'run-plain-replay',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws-tests',
+        seedArtifacts: new Map([['a-topic', envelope('a-topic', 'topic-hash')]]),
+        executeNode: async (context) => {
+          if (context.planned.node.id === 's-draft') {
+            executions += 1;
+            return {
+              status: 'succeeded',
+              artifact: {
+                ...envelope('a-draft', context.planned.inputHash),
+                artifactId: 'art-draft-1',
+                runId: 'run-plain-replay',
+              },
+            };
+          }
+          return {
+            status: 'succeeded',
+            artifact: {
+              ...envelope(context.outputArtifact.id, context.planned.inputHash),
+              runId: 'run-plain-replay',
+            },
+          };
+        },
+      });
+
+    const first = await runOnce();
+    for (const artifact of first.artifactsByNode.values()) {
+      if (artifact.runId === 'run-plain-replay') repository.cache.set(artifact.inputHash, artifact);
+    }
+    await runOnce();
+
+    expect(executions).toBe(1);
+    const draftReady = eventBus.events.filter(
+      (event) => event.nodeId === 'a-draft' && event.kind === 'artifact_ready',
+    );
+    expect(draftReady.every((event) => event.payload['fromCache'] !== true)).toBe(true);
+  });
+});

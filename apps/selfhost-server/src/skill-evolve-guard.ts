@@ -1276,6 +1276,59 @@ interface GraphClaimRow {
   expiresAt: Date | null;
 }
 
+const INTERRUPTED_ATTEMPT_REASON_CODE = 'interrupted';
+const INTERRUPTED_ATTEMPT_REASON_MESSAGE = '优化已中断（后台进程未完成）';
+
+function claimKey(runId: string, nodeId: string): string {
+  return `${runId}\u0000${nodeId}`;
+}
+
+/** Keys of `(runId, nodeId)` claims that still have a live holder (holder set, not expired). */
+function activeClaimKeySet(claims: readonly GraphClaimRow[], now: number): Set<string> {
+  const keys = new Set<string>();
+  for (const claim of claims) {
+    if (
+      claim.holder !== null &&
+      claim.expiresAt !== null &&
+      claim.expiresAt.getTime() > now
+    ) {
+      keys.add(claimKey(claim.runId, claim.nodeId));
+    }
+  }
+  return keys;
+}
+
+/**
+ * Normalise a `running` attempt whose claim no longer has a live holder into the terminal
+ * `interrupted` failed view (P1-3). A crashed background process must not stay "优化中"
+ * forever in the state/records read models.
+ */
+function toAttemptViewWithClaims(
+  row: typeof skillEvolutionAttempts.$inferSelect,
+  activeClaimKeys: ReadonlySet<string>,
+): SkillEvolutionAttemptView {
+  const view = toSkillEvolutionAttemptView(row);
+  if (row.status !== 'running' || activeClaimKeys.has(claimKey(row.runId, row.nodeId))) {
+    return view;
+  }
+  return {
+    ...view,
+    status: 'failed',
+    reasonCode: INTERRUPTED_ATTEMPT_REASON_CODE,
+    reasonMessage: INTERRUPTED_ATTEMPT_REASON_MESSAGE,
+  };
+}
+
+function attemptStatusWithClaims(
+  row: typeof skillEvolutionAttempts.$inferSelect,
+  activeClaimKeys: ReadonlySet<string>,
+): typeof skillEvolutionAttempts.$inferSelect['status'] {
+  if (row.status === 'running' && !activeClaimKeys.has(claimKey(row.runId, row.nodeId))) {
+    return 'failed';
+  }
+  return row.status;
+}
+
 async function loadGraphClaims(
   deps: Dependencies,
   workspaceId: string,
@@ -1340,6 +1393,8 @@ async function loadRunningAttemptsForGraph(
 interface NodeAttemptViews {
   attempts: SkillEvolutionAttemptView[];
   unreadFailed: number;
+  /** Newest non-`skipped` view across ALL rows, even beyond the 20-row window. */
+  latestNonSkipped?: SkillEvolutionAttemptView;
 }
 
 const SKILL_EVOLUTION_ATTEMPT_VIEW_LIMIT = 20;
@@ -1355,8 +1410,11 @@ async function loadAttemptViewsByNode(
   workspaceId: string,
   graphId: string,
   nodeIds: readonly string[],
+  claims: readonly GraphClaimRow[] = [],
 ): Promise<Map<string, NodeAttemptViews>> {
   if (nodeIds.length === 0) return new Map();
+  const now = Date.now();
+  const activeClaimKeys = activeClaimKeySet(claims, now);
   const scope = [
     eq(skillEvolutionAttempts.workspaceId, workspaceId),
     eq(skillEvolutionAttempts.graphId, graphId),
@@ -1370,10 +1428,18 @@ async function loadAttemptViewsByNode(
   const byNode = new Map<string, NodeAttemptViews>();
   for (const row of rows) {
     const entry = byNode.get(row.nodeId) ?? { attempts: [], unreadFailed: 0 };
+    const view = toAttemptViewWithClaims(row, activeClaimKeys);
     if (entry.attempts.length < SKILL_EVOLUTION_ATTEMPT_VIEW_LIMIT) {
-      entry.attempts.push(toSkillEvolutionAttemptView(row));
+      entry.attempts.push(view);
     }
-    if (row.status === 'failed' && row.acknowledgedAt == null) entry.unreadFailed += 1;
+    // Find the newest non-skipped row before truncating to 20 (P2-1): 20 skipped rows after a
+    // failure must not hide the failure from `latestAttempt`.
+    if (entry.latestNonSkipped === undefined && view.status !== 'skipped') {
+      entry.latestNonSkipped = view;
+    }
+    if (attemptStatusWithClaims(row, activeClaimKeys) === 'failed' && row.acknowledgedAt == null) {
+      entry.unreadFailed += 1;
+    }
     byNode.set(row.nodeId, entry);
   }
   return byNode;
@@ -1410,37 +1476,66 @@ function decorateSkillEvolutionState(
         claim.expiresAt !== null &&
         claim.expiresAt.getTime() > now,
     );
-    const expired = nodeClaims.find(
-      (claim) =>
-        claim.holder !== null &&
-        claim.expiresAt !== null &&
-        claim.expiresAt.getTime() <= now,
-    );
+    // Only the newest claim (acquired_at desc) may report `lastInterrupted`, and only when it
+    // expired with no later finalised activity for the node (P1-3).
+    const latestClaim = nodeClaims[0];
+    const expired =
+      active === undefined &&
+      latestClaim !== undefined &&
+      latestClaim.holder !== null &&
+      latestClaim.expiresAt !== null &&
+      latestClaim.expiresAt.getTime() <= now
+        ? latestClaim
+        : undefined;
     const attempt = runningAttempts.get(nodeId);
+    const attemptViews = attemptsByNode.get(nodeId);
     if (active !== undefined) {
       state.running = {
         attemptId: attempt?.id ?? '',
         startedAt: isoString(attempt?.createdAt ?? active.acquiredAt ?? new Date()),
       };
     } else if (expired !== undefined) {
-      const acquiredAt = expired.acquiredAt ?? new Date();
-      const expiredAt = expired.expiresAt ?? new Date();
-      state.running = {
-        attemptId: attempt?.id ?? '',
-        startedAt: isoString(attempt?.createdAt ?? acquiredAt),
-        lastInterrupted: {
-          acquiredAt: isoString(acquiredAt),
-          expiredAt: isoString(expiredAt),
-        },
-      };
+      const expiredAcquiredMs = expired.acquiredAt?.getTime() ?? 0;
+      const hasLaterFinalizedEvent =
+        (state.applied !== undefined && Date.parse(state.applied.createdAt) > expiredAcquiredMs) ||
+        (state.pending !== undefined && Date.parse(state.pending.createdAt) > expiredAcquiredMs) ||
+        (attemptViews?.attempts ?? []).some(
+          (view) =>
+            view.status !== 'skipped' &&
+            // The crashed attempt itself is the interrupted outcome, not a later event.
+            !(
+              view.status === 'failed' &&
+              view.reasonCode === INTERRUPTED_ATTEMPT_REASON_CODE &&
+              view.runId === expired.runId
+            ) &&
+            Date.parse(view.createdAt) > expiredAcquiredMs,
+        ) ||
+        nodeClaims.some(
+          (claim) =>
+            claim !== expired &&
+            claim.holder === null &&
+            (claim.acquiredAt?.getTime() ?? 0) > expiredAcquiredMs,
+        );
+      if (!hasLaterFinalizedEvent) {
+        const acquiredAt = expired.acquiredAt ?? new Date();
+        const expiredAt = expired.expiresAt ?? new Date();
+        state.running = {
+          attemptId: attempt?.id ?? '',
+          startedAt: isoString(attempt?.createdAt ?? acquiredAt),
+          lastInterrupted: {
+            acquiredAt: isoString(acquiredAt),
+            expiredAt: isoString(expiredAt),
+          },
+        };
+      }
     }
-    const attemptViews = attemptsByNode.get(nodeId);
     if (attemptViews !== undefined && attemptViews.attempts.length > 0) {
       // `latestAttempt` drives the canvas card's four states. A `skipped` row is a guard
       // footprint (e.g. `min_interval` right after a failed attempt), not an execution
       // outcome; letting it win would hide the failure the operator still has to read.
-      const latest = attemptViews.attempts.find((view) => view.status !== 'skipped');
-      if (latest !== undefined) state.latestAttempt = latest;
+      if (attemptViews.latestNonSkipped !== undefined) {
+        state.latestAttempt = attemptViews.latestNonSkipped;
+      }
       state.attempts = attemptViews.attempts;
       // The proposal rows contributed their own applied/pending unread count above; a failed
       // attempt has no proposal row, so it is added here (never double counted).
@@ -1469,11 +1564,11 @@ export async function computeSkillEvolutionState(
   const stepIds = graph.nodes
     .filter((node) => node.nodeType === 'step')
     .map((node) => node.id);
-  const [sourceRunIdByAttemptId, claims, runningAttempts, attemptsByNode] = await Promise.all([
+  const claims = await loadGraphClaims(deps, workspaceId, graphId);
+  const [sourceRunIdByAttemptId, runningAttempts, attemptsByNode] = await Promise.all([
     loadSourceRunIdMap(deps, rows),
-    loadGraphClaims(deps, workspaceId, graphId),
     loadRunningAttemptsForGraph(deps, workspaceId, graphId),
-    loadAttemptViewsByNode(deps, workspaceId, graphId, stepIds),
+    loadAttemptViewsByNode(deps, workspaceId, graphId, stepIds, claims),
   ]);
   const response = buildSkillEvolutionNodeStates(graph, rows, sourceRunIdByAttemptId);
   decorateSkillEvolutionState(response.nodes, claims, runningAttempts, attemptsByNode);
@@ -1487,11 +1582,11 @@ export async function loadSkillEvolutionNodeState(
   nodeId: string,
 ): Promise<SkillEvolutionNodeState> {
   const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId);
-  const [sourceRunIdByAttemptId, claims, runningAttempts, attemptsByNode] = await Promise.all([
+  const claims = await loadGraphClaims(deps, workspaceId, graphId, nodeId);
+  const [sourceRunIdByAttemptId, runningAttempts, attemptsByNode] = await Promise.all([
     loadSourceRunIdMap(deps, rows),
-    loadGraphClaims(deps, workspaceId, graphId, nodeId),
     loadRunningAttemptsForGraph(deps, workspaceId, graphId, nodeId),
-    loadAttemptViewsByNode(deps, workspaceId, graphId, [nodeId]),
+    loadAttemptViewsByNode(deps, workspaceId, graphId, [nodeId], claims),
   ]);
   const state = nodeStateFromProposalRows(nodeId, rows, sourceRunIdByAttemptId);
   decorateSkillEvolutionState({ [nodeId]: state }, claims, runningAttempts, attemptsByNode);
@@ -1560,10 +1655,12 @@ export async function listSkillEvolutionRecords(
   workspaceId: string,
   params: ListSkillEvolutionRecordsParams,
 ): Promise<ListSkillEvolutionRecordsResponse> {
-  const [proposalRows, attemptRows] = await Promise.all([
+  const [proposalRows, attemptRows, claims] = await Promise.all([
     listSkillEvolutionProposals(deps, workspaceId, params.graphId),
     loadRecordAttemptRows(deps, workspaceId, params.graphId),
+    loadGraphClaims(deps, workspaceId, params.graphId),
   ]);
+  const activeClaimKeys = activeClaimKeySet(claims, Date.now());
   const sourceRunIdByAttemptId = await loadSourceRunIdMap(deps, proposalRows);
   const records: SkillEvolutionRecord[] = proposalRows.map((row) => {
     const sourceRunId =
@@ -1579,7 +1676,7 @@ export async function listSkillEvolutionRecords(
     };
   });
   for (const row of attemptRows) {
-    records.push({ kind: 'attempt', ...toSkillEvolutionAttemptView(row) });
+    records.push({ kind: 'attempt', ...toAttemptViewWithClaims(row, activeClaimKeys) });
   }
   records.sort(compareRecordNewestFirst);
   const filtered = params.unreadOnly === true ? records.filter(isUnreadRecord) : records;
@@ -1617,7 +1714,9 @@ export async function getSkillEvolutionRecord(
       .limit(1);
     const row = rows[0];
     if (row === undefined) return null;
-    return { record: { kind: 'attempt', ...toSkillEvolutionAttemptView(row) } };
+    const claims = await loadGraphClaims(deps, workspaceId, row.graphId, row.nodeId);
+    const activeClaimKeys = activeClaimKeySet(claims, Date.now());
+    return { record: { kind: 'attempt', ...toAttemptViewWithClaims(row, activeClaimKeys) } };
   }
   const row = await loadSkillEvolutionProposal(deps, workspaceId, id);
   if (row === null) return null;
@@ -1643,7 +1742,9 @@ export async function markSkillEvolutionProposalsRead(
   const attemptFilters = [
     eq(skillEvolutionAttempts.workspaceId, params.workspaceId),
     isNull(skillEvolutionAttempts.acknowledgedAt),
-    eq(skillEvolutionAttempts.status, 'failed'),
+    // Failed attempts are unread records; a stale `running` attempt normalises to an
+    // interrupted failed record too, so it must be markable as read (P1-3).
+    inArray(skillEvolutionAttempts.status, ['failed', 'running']),
   ];
   if (params.ids !== undefined) {
     // Explicit ids may name either a `sep-` proposal or a `sea:` attempt; each table marks
@@ -1660,18 +1761,58 @@ export async function markSkillEvolutionProposalsRead(
     );
     attemptFilters.push(eq(skillEvolutionAttempts.graphId, graphId));
   }
-  const [proposalsUpdated, attemptsUpdated] = await Promise.all([
+  const [proposalsUpdated, candidateAttempts] = await Promise.all([
     deps.db
       .update(skillEvolutionProposals)
       .set({ acknowledgedAt: now })
       .where(and(...proposalFilters))
       .returning({ id: skillEvolutionProposals.id }),
     deps.db
-      .update(skillEvolutionAttempts)
-      .set({ acknowledgedAt: now })
-      .where(and(...attemptFilters))
-      .returning({ id: skillEvolutionAttempts.id }),
+      .select({
+        id: skillEvolutionAttempts.id,
+        runId: skillEvolutionAttempts.runId,
+        nodeId: skillEvolutionAttempts.nodeId,
+        graphId: skillEvolutionAttempts.graphId,
+        status: skillEvolutionAttempts.status,
+      })
+      .from(skillEvolutionAttempts)
+      .where(and(...attemptFilters)),
   ]);
+  const runningGraphIds = [
+    ...new Set(
+      candidateAttempts
+        .filter((row) => row.status === 'running')
+        .map((row) => row.graphId),
+    ),
+  ];
+  const activeKeysByGraph = new Map<string, Set<string>>();
+  await Promise.all(
+    runningGraphIds.map(async (graphId) => {
+      const claims = await loadGraphClaims(deps, params.workspaceId, graphId);
+      activeKeysByGraph.set(graphId, activeClaimKeySet(claims, Date.now()));
+    }),
+  );
+  const targetAttemptIds = candidateAttempts
+    .filter((row) => {
+      if (row.status === 'failed') return true;
+      const activeKeys = activeKeysByGraph.get(row.graphId);
+      return activeKeys === undefined || !activeKeys.has(claimKey(row.runId, row.nodeId));
+    })
+    .map((row) => row.id);
+  const attemptsUpdated =
+    targetAttemptIds.length === 0
+      ? []
+      : await deps.db
+          .update(skillEvolutionAttempts)
+          .set({ acknowledgedAt: now })
+          .where(
+            and(
+              eq(skillEvolutionAttempts.workspaceId, params.workspaceId),
+              isNull(skillEvolutionAttempts.acknowledgedAt),
+              inArray(skillEvolutionAttempts.id, targetAttemptIds),
+            ),
+          )
+          .returning({ id: skillEvolutionAttempts.id });
   return { updated: proposalsUpdated.length + attemptsUpdated.length };
 }
 

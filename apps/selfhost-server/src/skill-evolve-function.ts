@@ -507,6 +507,8 @@ interface AttemptContext {
   id: string;
   startedAt: Date;
   finished: boolean;
+  /** Step-definition fingerprint the attempt ran against (cached for exception summaries). */
+  definitionFingerprint?: string;
 }
 
 async function beginEvolutionAttempt(
@@ -619,6 +621,9 @@ async function runSerializedEvolution(
             status: 'failed',
             reasonCode: 'exception',
             reasonMessage: `优化执行异常：${errorMessage(error)}`,
+            ...(context.definitionFingerprint === undefined
+              ? {}
+              : { gateSummary: { definitionFingerprint: context.definitionFingerprint } }),
             durationMs: Date.now() - context.startedAt.getTime(),
           });
         }
@@ -819,6 +824,9 @@ async function drainAbsorbPool(
             status: 'failed',
             reasonCode: 'exception',
             reasonMessage: `优化执行异常：${errorMessage(error)}`,
+            ...(context.definitionFingerprint === undefined
+              ? {}
+              : { gateSummary: { definitionFingerprint: context.definitionFingerprint } }),
             durationMs: Date.now() - context.startedAt.getTime(),
           });
         }
@@ -956,6 +964,7 @@ async function runSkillEvolutionOnce(
   context?: AttemptContext | null,
 ): Promise<SkillEvolutionRunResult> {
   const { runId, nodeId, attempt, itemKey } = request;
+  let currentFingerprint: string | undefined;
   const finish = async (
     status: 'applied' | 'pending' | 'failed' | 'skipped',
     details: {
@@ -1078,7 +1087,10 @@ async function runSkillEvolutionOnce(
       signals: insight.signals,
       summary: insight.summary,
     });
-    const currentFingerprint = computeStepDefinitionFingerprint(node);
+    currentFingerprint = computeStepDefinitionFingerprint(node);
+    if (context !== undefined && context !== null) {
+      context.definitionFingerprint = currentFingerprint;
+    }
 
     // Issue #68 entry guards, all before any model call. Stale pending suggestions from an
     // edited step definition are superseded first; a pending suggestion for the unchanged
@@ -1159,14 +1171,24 @@ async function runSkillEvolutionOnce(
     // interval could never evaluate again (Issue #68 P1-1). Only real attempts count, and a
     // step-definition unlock is treated like a failure: it may break the cooldown.
     const unlockedByDefinitionChange = insightSignals.unlockedByDefinitionChange === true;
-    if (successClass && !unlockedByDefinitionChange) {
+    if (successClass) {
+      // A step-definition unlock lets the first evaluation of the new fingerprint past the
+      // cooldown, but it is not a blanket bypass: attempts already recorded for the *current*
+      // fingerprint (e.g. a `no_change_needed` evaluation) still enforce the interval (P1-1).
+      const attemptFingerprint = (row: (typeof recentAttempts)[number]): string | undefined => {
+        const value = (row.gateSummary as Record<string, unknown> | null | undefined)
+          ?.definitionFingerprint;
+        return typeof value === 'string' ? value : undefined;
+      };
       const previousAttempt = recentAttempts.find(
         (row) =>
           row.id !== context?.id &&
           (row.status === 'running' ||
             row.status === 'applied' ||
             row.status === 'pending' ||
-            row.status === 'failed'),
+            row.status === 'failed' ||
+            (row.status === 'skipped' && row.reasonCode === 'no_change_needed')) &&
+          (!unlockedByDefinitionChange || attemptFingerprint(row) === currentFingerprint),
       );
       if (previousAttempt !== undefined) {
         const previousTime =
@@ -1192,9 +1214,9 @@ async function runSkillEvolutionOnce(
       if (row.status === 'failed') {
         const storedFingerprint = (row.gateSummary as Record<string, unknown> | null)
           ?.definitionFingerprint;
-        if (typeof storedFingerprint === 'string' && storedFingerprint !== currentFingerprint) {
-          continue;
-        }
+        // A fingerprint change starts a fresh history: `break`, not `continue`, so reverting
+        // fp2 back to fp1 cannot resurrect fp1's older failures across the fp2 segment (P1-6).
+        if (storedFingerprint !== currentFingerprint) break;
         consecutiveFailed += 1;
         if (consecutiveFailed >= EVOLUTION_BRAKE_FAILURE_THRESHOLD) break;
       } else if (row.status === 'applied' || row.status === 'pending') {
@@ -1486,6 +1508,9 @@ async function runSkillEvolutionOnce(
     await finish('failed', {
       reasonCode: 'exception',
       reasonMessage: `优化执行异常：${errorMessage(error)}`,
+      ...(currentFingerprint === undefined
+        ? {}
+        : { gateSummary: { definitionFingerprint: currentFingerprint } }),
     });
     throw error;
   }

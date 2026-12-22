@@ -479,6 +479,18 @@ export class GraphInterpreter {
         .map((edge) => graph.nodes.find((candidate) => candidate.id === edge.target))
         .filter((node): node is ArtifactNode => node !== undefined && isArtifactNode(node));
 
+    /**
+     * True when this run already carries a human relay substitute for one of the step's
+     * outputs. Such a step is skipped by the relay guard even if its upstream is missing
+     * (P0-3), so the missing-upstream preflight must not fail it first.
+     */
+    const relayedInThisRun = (stepId: string): boolean =>
+      graph.edges.some((edge) => {
+        if (edge.source !== stepId || edge.direction !== 'step_to_artifact') return false;
+        const seeded = artifactsByNode.get(edge.target);
+        return seeded?.origin === 'human_relay' && seeded.runId === runId;
+      });
+
     const runOne = async (
       planned: PlannedStep,
       attempt: number,
@@ -525,12 +537,18 @@ export class GraphInterpreter {
       // The cache check is async, so it cannot happen during planning. A hit still
       // registers its artifact for downstream fan-in but must not re-run — this is the
       // "unchanged input, 100% cache hit" rule from the acceptance criteria.
-      const cached = forcedStep(step.id)
-        ? null
-        : await this.deps.repository.findCachedArtifactByInputHash(
-            params.workspaceId,
-            planned.inputHash,
-          );
+      //
+      // The lookup always uses the planned input hash (which already carries the forced
+      // token for a forced step). Only a cross-run row is rejected for a forced step: a row
+      // from THIS run is a durable-replay hit and must not re-execute the step (P0-4).
+      const cachedRow = await this.deps.repository.findCachedArtifactByInputHash(
+        params.workspaceId,
+        planned.inputHash,
+      );
+      const cached =
+        cachedRow !== null && forcedStep(step.id) && cachedRow.runId !== runId
+          ? null
+          : cachedRow;
       if (cached !== null) {
         // A manual row outranks the cache hit. The cache key describes what the *AI* step
         // produced, so a hit here means "the model's draft is unchanged" — it says nothing
@@ -550,11 +568,14 @@ export class GraphInterpreter {
           return null;
         }
         artifactsByNode.set(outputArtifact.id, cached);
-        cacheHits.push(outputArtifact.id);
+        // A row written by this same run is a durable-replay hit, not a cache hit from an
+        // earlier run: it must not be reported as `fromCache` (P0-4).
+        const sameRunReplay = cached.runId === runId;
+        if (!sameRunReplay) cacheHits.push(outputArtifact.id);
         await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
           artifactId: cached.artifactId,
-          fromCache: true,
-          sourceRunId: cached.runId,
+          fromCache: !sameRunReplay,
+          ...(sameRunReplay ? {} : { sourceRunId: cached.runId }),
         });
         return null;
       }
@@ -687,6 +708,9 @@ export class GraphInterpreter {
       for (const missing of plan.missingUpstream) {
         if (missing.slot === undefined) continue;
         if (!startSeeds.has(missing.nodeId) || reported.has(missing.nodeId)) continue;
+        // A relay row written by this run substitutes the step's output; let `runOne`'s
+        // relay guard skip it instead of failing on the missing upstream (P0-3).
+        if (relayedInThisRun(missing.nodeId)) continue;
         reported.add(missing.nodeId);
         const sourceLabel =
           graph.nodes.find((node) => node.id === missing.sourceNodeId)?.label ??
@@ -956,6 +980,14 @@ export class GraphInterpreter {
       return node !== undefined && isArtifactNode(node) ? node : undefined;
     };
 
+    /** True when this run already carries a human relay substitute for a step output (P0-3). */
+    const relayedInThisRun = (stepId: string): boolean =>
+      graph.edges.some((edge) => {
+        if (edge.source !== stepId || edge.direction !== 'step_to_artifact') return false;
+        const seeded = artifactsByNode.get(edge.target);
+        return seeded?.origin === 'human_relay' && seeded.runId === runId;
+      });
+
     const producerStepOfArtifactNode = (artifactId: string): string | undefined =>
       graph.edges.find(
         (edge) =>
@@ -985,6 +1017,9 @@ export class GraphInterpreter {
         reported.add(nodeId);
         errors.push({ nodeId, error: message });
         failedSteps.add(nodeId);
+        // Mirror `runWaveBased`: the main loop must not schedule a step whose seed failed,
+        // otherwise it emits `node_failed` and then runs it with a missing input (P0-2).
+        blockedWhole.add(nodeId);
         const itemKey = params.itemSeedKeys?.[0] ?? '';
         if (itemKey !== '') {
           const lineageId = deriveLineageId(graph, sourceNodeId);
@@ -1002,6 +1037,9 @@ export class GraphInterpreter {
       };
       for (const missing of preflight.missingUpstream) {
         if (!startSeeds.has(missing.nodeId)) continue;
+        // A relay row written by this run substitutes the step's output; let the
+        // `runWholeTask` relay guard skip it instead of failing (P0-3).
+        if (relayedInThisRun(missing.nodeId)) continue;
         const sourceLabel =
           graph.nodes.find((node) => node.id === missing.sourceNodeId)?.label ??
           missing.sourceNodeId;
@@ -1277,12 +1315,16 @@ export class GraphInterpreter {
         planned = { ...planned, inputHash };
       }
 
-      const cached = forcedStep(step.id)
-        ? null
-        : await repository.findCachedArtifactByInputHash(
-            workspaceId,
-            planned.inputHash,
-          );
+      // Always query with the planned hash (forced token included); only a cross-run row is a
+      // miss for a forced step, while this run's own row is a replay hit (P0-4).
+      const cachedRow = await repository.findCachedArtifactByInputHash(
+        workspaceId,
+        planned.inputHash,
+      );
+      const cached =
+        cachedRow !== null && forcedStep(step.id) && cachedRow.runId !== runId
+          ? null
+          : cachedRow;
       // Strict node identity check: an item cache hit for another artifact node is cross-talk.
       if (
         cached !== null &&
@@ -1295,6 +1337,8 @@ export class GraphInterpreter {
         // silently resume downstream on the unedited original.
         const existing = itemArtifacts.get(cacheKey);
         const chosen = existing?.origin === 'manual' ? existing : cached;
+        // Same-run replay of the AI row is not a cache hit from an earlier run.
+        const sameRunReplay = chosen.origin !== 'manual' && chosen.runId === runId;
         itemArtifacts.set(cacheKey, { ...chosen, nodeId: outputArtifact.id, itemKey });
         attemptsByNode.set(cacheKey, chosen.attempt);
         await recordItem({
@@ -1307,12 +1351,16 @@ export class GraphInterpreter {
           variantHash,
           inputHash: planned.inputHash,
         });
-        cacheHits.push(cacheKey);
+        if (!sameRunReplay) cacheHits.push(cacheKey);
         await emit(
           outputArtifact.id,
           chosen.attempt,
           'artifact_ready',
-          { artifactId: chosen.artifactId, fromCache: true, sourceRunId: chosen.runId },
+          {
+            artifactId: chosen.artifactId,
+            fromCache: !sameRunReplay,
+            ...(sameRunReplay ? {} : { sourceRunId: chosen.runId }),
+          },
           itemKey,
         );
         return;
@@ -1637,12 +1685,14 @@ export class GraphInterpreter {
         return;
       }
 
-      const cached = forcedStep(step.id)
-        ? null
-        : await this.deps.repository.findCachedArtifactByInputHash(
-            workspaceId,
-            planned.inputHash,
-          );
+      const cachedRow = await this.deps.repository.findCachedArtifactByInputHash(
+        workspaceId,
+        planned.inputHash,
+      );
+      const cached =
+        cachedRow !== null && forcedStep(step.id) && cachedRow.runId !== runId
+          ? null
+          : cachedRow;
       if (cached !== null && cached.nodeId === outputArtifact.id) {
         const existing = artifactsByNode.get(outputArtifact.id);
         if (existing?.origin === 'manual') {
@@ -1655,11 +1705,12 @@ export class GraphInterpreter {
           return;
         }
         artifactsByNode.set(outputArtifact.id, cached);
-        cacheHits.push(outputArtifact.id);
+        const sameRunReplay = cached.runId === runId;
+        if (!sameRunReplay) cacheHits.push(outputArtifact.id);
         await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
           artifactId: cached.artifactId,
-          fromCache: true,
-          sourceRunId: cached.runId,
+          fromCache: !sameRunReplay,
+          ...(sameRunReplay ? {} : { sourceRunId: cached.runId }),
         });
         return;
       }
@@ -1923,16 +1974,20 @@ export class GraphInterpreter {
         actualVariantHash: actualVariantHash(step),
         forcedRerunToken: forcedStep(step.id) ? forcedRerunToken : undefined,
       });
-      const cachedAggregate = forcedStep(step.id)
-        ? null
-        : await this.deps.repository.findCachedArtifactByInputHash(
-            workspaceId,
-            aggregateHash,
-          );
+      const cachedAggregateRow = await this.deps.repository.findCachedArtifactByInputHash(
+        workspaceId,
+        aggregateHash,
+      );
+      const cachedAggregate =
+        cachedAggregateRow !== null &&
+        forcedStep(step.id) &&
+        cachedAggregateRow.runId !== runId
+          ? null
+          : cachedAggregateRow;
       let aggregate: ArtifactEnvelope;
       if (cachedAggregate !== null && cachedAggregate.nodeId === outputArtifact.id) {
         aggregate = cachedAggregate;
-        cacheHits.push(outputArtifact.id);
+        if (cachedAggregate.runId !== runId) cacheHits.push(outputArtifact.id);
       } else {
         const itemArtifactList = retainedKeys
           .map((elementId) =>
@@ -1965,10 +2020,15 @@ export class GraphInterpreter {
       }
       artifactsByNode.set(outputArtifact.id, aggregate);
       attemptsByNode.set(outputArtifact.id, aggregate.attempt);
+      const aggregateSameRunReplay =
+        cachedAggregate !== null && cachedAggregate.runId === runId;
+      const aggregateFromCache = cachedAggregate !== null && !aggregateSameRunReplay;
       await emit(outputArtifact.id, aggregate.attempt, 'artifact_ready', {
         artifactId: aggregate.artifactId,
-        fromCache: cachedAggregate !== null,
-        ...(cachedAggregate === null ? {} : { sourceRunId: cachedAggregate.runId }),
+        fromCache: aggregateFromCache,
+        ...(aggregateFromCache && cachedAggregate !== null
+          ? { sourceRunId: cachedAggregate.runId }
+          : {}),
         ...(aggregate.items === undefined ? {} : { itemCount: aggregate.items.length }),
         ...(aggregate.partial ? { partial: true } : {}),
       });

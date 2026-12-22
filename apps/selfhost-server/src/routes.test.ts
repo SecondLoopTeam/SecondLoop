@@ -993,6 +993,44 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(artifact?.['cacheSourceRunId']).toBe('run-origin');
   });
 
+  it('does not mark a same-run replay event as fromCache (P0-4)', async () => {
+    const nodes = await fetchNodes(
+      [
+        event(1, 'art-1', 'artifact_ready', 2000, {
+          artifactId: 'own-art-1',
+          fromCache: true,
+          sourceRunId: 'run-1',
+        }),
+      ],
+      {
+        artifacts: [
+          {
+            id: 'own-art-1',
+            workspaceId: 'ws-test',
+            runId: 'run-1',
+            nodeId: 'art-1',
+            attempt: 1,
+            inputHash: 'hash-own',
+            type: 'markdown',
+            summary: 'own',
+            storageUri: 'sl://local/own.md',
+            sizeBytes: 12,
+            manifestUri: null,
+            previewMeta: null,
+            origin: 'run',
+            itemKey: '',
+            items: null,
+            partial: false,
+            createdAt: new Date('2026-01-01T00:00:00Z'),
+          },
+        ],
+      },
+    );
+    const artifact = nodes.get('art-1');
+    expect(artifact?.['fromCache']).toBeUndefined();
+    expect(artifact?.['cacheSourceRunId']).toBeUndefined();
+  });
+
   it('keeps a retried node’s timing inside the attempt it shows', async () => {
     // Attempt 1 failed; attempt 2 started and has not finished. The last start and the last
     // terminal belong to different attempts, so pairing them blindly produced a `finishedAt`
@@ -2383,6 +2421,21 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     await app.request(rerunRequest({}));
     const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
     expect(call['forceExecuteNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('does not force an entry artifact id as a step on rerun (P2-4)', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/a-topic/rerun', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(response.status).toBe(201);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    expect(call['startNodeIds']).toEqual(['a-topic']);
+    expect(call['forceExecuteNodeIds']).toEqual([]);
   });
 
   it('rejects a draft whose step ports no longer match the snapshot edges with 400', async () => {

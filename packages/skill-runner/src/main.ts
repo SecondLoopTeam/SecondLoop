@@ -133,15 +133,22 @@ function scrubFailureText(text: string, workspaceDir: string): string {
 export class RunFailureError extends Error {
   readonly rawReason: string;
   readonly toolErrors: readonly string[];
+  /** This round's tool error only; `details` keeps earlier rounds' history. */
+  readonly causeToolError: string | undefined;
 
   constructor(
     message: string,
-    options: { rawReason: string; toolErrors?: readonly string[] },
+    options: {
+      rawReason: string;
+      toolErrors?: readonly string[];
+      causeToolError?: string;
+    },
   ) {
     super(message);
     this.name = 'RunFailureError';
     this.rawReason = options.rawReason;
     this.toolErrors = options.toolErrors ?? [];
+    this.causeToolError = options.causeToolError;
   }
 }
 
@@ -149,10 +156,14 @@ function manifestRunFailure(
   rawReason: string,
   toolErrors: readonly string[],
   workspaceDir: string,
+  causeToolError: string | undefined,
 ): RunFailureError {
   return new RunFailureError(scrubHostPaths(humanizeManifestError(rawReason), workspaceDir), {
     rawReason: scrubHostPaths(rawReason, workspaceDir),
     toolErrors: toolErrors.map((item) => scrubHostPaths(item, workspaceDir)),
+    ...(causeToolError === undefined || causeToolError === ''
+      ? {}
+      : { causeToolError: scrubHostPaths(causeToolError, workspaceDir) }),
   });
 }
 
@@ -175,7 +186,12 @@ export async function collectOutputWithManifestRetry(
       initialDiagnosis.toolError !== undefined &&
       error.message.includes('cannot read output manifest')
     ) {
-      throw manifestRunFailure(error.message, [initialDiagnosis.toolError], harness.workspaceDir);
+      throw manifestRunFailure(
+        error.message,
+        [initialDiagnosis.toolError],
+        harness.workspaceDir,
+        initialDiagnosis.toolError,
+      );
     }
     const retryStartIndex = initialRun.messages.length;
     const retryRun = await harness.run(
@@ -189,10 +205,17 @@ export async function collectOutputWithManifestRetry(
       return await harness.collectOutput();
     } catch (finalError: unknown) {
       const rawReason = finalError instanceof Error ? finalError.message : String(finalError);
+      // `details` keeps both rounds' tool errors, but `cause` names only this retry round's
+      // tool error: a recovered first-round failure must not be presented as the final cause.
       const toolErrors = [retryDiagnosis.toolError, initialDiagnosis.toolError].filter(
         (item): item is string => item !== undefined && item !== '',
       );
-      throw manifestRunFailure(rawReason, toolErrors, harness.workspaceDir);
+      throw manifestRunFailure(
+        rawReason,
+        toolErrors,
+        harness.workspaceDir,
+        retryDiagnosis.toolError,
+      );
     }
   }
 }
@@ -400,7 +423,7 @@ export function buildFailurePayload(
     failure?.message ??
     (error instanceof OutputManifestError ? humanizeManifestError(rawReason) : rawReason);
   const toolErrors = (failure?.toolErrors ?? []).filter((item) => item !== '');
-  const cause = toolErrors[0];
+  const cause = failure?.causeToolError;
   const details = [rawReason, ...toolErrors].filter((line) => line !== '').join('\n');
   // Diagnose only the latest turn, so a retry-round payload never mistakes a recovered
   // earlier tool error for this turn's cause. The full transcript's raw error stays in

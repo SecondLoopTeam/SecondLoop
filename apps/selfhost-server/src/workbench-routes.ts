@@ -41,8 +41,6 @@ import {
   bindSkillEvolutionDeps,
   buildSkillVariantOverride,
   computeSkillEvolutionState,
-  describeOutputContractChanges,
-  detectOutputContractChanges,
   evaluateSyntaxGate,
   getSkillEvolutionRecord,
   latestAppliedSkillEvolutionProposal,
@@ -50,7 +48,6 @@ import {
   loadSkillEvolutionNodeState,
   loadSkillEvolutionProposal,
   markSkillEvolutionProposalsRead,
-  outputsDeclaredBySkillMarkdown,
   setSkillEvolutionProposalStatus,
   toSkillEvolutionProposalView,
 } from './skill-evolve-guard.js';
@@ -783,15 +780,9 @@ export async function acceptSkillEvolutionProposal(
         .join('；')}`,
     );
   }
-  const afterDeclared =
-    outputsDeclaredBySkillMarkdown(row.proposedVariant.skillMarkdown) ?? node.outputs;
-  const contractChanges = detectOutputContractChanges(node.outputs, afterDeclared);
-  if (contractChanges.length > 0) {
-    throw new ProposalReviewError(
-      'proposal_contract_changed',
-      `该建议会改变输出契约，请先重新优化：${describeOutputContractChanges(contractChanges)}`,
-    );
-  }
+  // Contract changes are the very reason the engine stages a proposal as `pending` for the
+  // operator to adopt, so accept must allow them. A port edit that landed in the draft after
+  // generation is already rejected by the definition-fingerprint drift check above.
 
   // Capture the node's actual package *before* overwriting it: when a pending proposal is
   // accepted after the operator hand-edited the node, "恢复上一版" must return to that hand
@@ -809,28 +800,54 @@ export async function acceptSkillEvolutionProposal(
       variant: buildSkillVariantOverride(node, row.proposedVariant),
     },
   };
-  const applied = await mutateDraft(deps, {
-    graphId: row.graphId,
-    baseRevision: draft.revision,
-    mutations: [mutation],
-    label: 'skill evolution accept',
+  // Claim the proposal atomically BEFORE touching the draft (P1-5): a concurrent reject or
+  // supersede between the status read above and this CAS makes the guarded update return null,
+  // which must answer 409 without any draft mutation. Only after the claim succeeds do we save
+  // the variant; if that save fails (e.g. a concurrent edit moved the revision) the claim is
+  // rolled back with its own CAS so neither a silent draft overwrite nor a wrong status remains.
+  const claimedRow = await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'applied', {
+    expectedStatus: 'pending',
+    previousVariant: currentPackage,
+    preChangeRevision,
   });
-  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  if (claimedRow === null) {
+    const latest = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
+    throw new ProposalNotPending(latest?.status ?? 'applied');
+  }
+  let applied: MutateWorkbenchResponse;
+  try {
+    applied = await mutateDraft(deps, {
+      graphId: row.graphId,
+      baseRevision: draft.revision,
+      mutations: [mutation],
+      label: 'skill evolution accept',
+    });
+    if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  } catch (error) {
+    await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'pending', {
+      expectedStatus: 'applied',
+      previousVariant: row.previousVariant,
+      preChangeRevision: row.preChangeRevision,
+    }).catch(() => null);
+    throw error;
+  }
   const appliedNode = applied.graph.nodes.find(
     (candidate): candidate is StepNode =>
       candidate.id === row.nodeId && candidate.nodeType === 'step',
   );
-  const updatedRow = await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'applied', {
-    expectedStatus: 'pending',
-    previousVariant: currentPackage,
-    preChangeRevision,
-    ...(appliedNode === undefined
-      ? {}
-      : { definitionFingerprint: computeStepDefinitionFingerprint(appliedNode) }),
-  });
-  if (updatedRow === null) {
-    const latest = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
-    throw new ProposalNotPending(latest?.status ?? 'applied');
+  let updatedRow = claimedRow;
+  if (appliedNode !== undefined) {
+    const fingerprinted = await setSkillEvolutionProposalStatus(
+      deps,
+      workspaceId,
+      proposalId,
+      'applied',
+      {
+        expectedStatus: 'applied',
+        definitionFingerprint: computeStepDefinitionFingerprint(appliedNode),
+      },
+    );
+    if (fingerprinted !== null) updatedRow = fingerprinted;
   }
   const nodeState = await loadSkillEvolutionNodeState(
     deps,

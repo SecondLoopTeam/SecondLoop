@@ -15,7 +15,11 @@ import type {
 import { diffSkillVariants } from '@secondloop/core';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
-import { skillEvolutionAttempts, skillEvolutionProposals } from '@secondloop/db/schema';
+import {
+  skillEvolutionAttempts,
+  skillEvolutionClaims,
+  skillEvolutionProposals,
+} from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import type { Dependencies } from './deps.js';
@@ -393,7 +397,7 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
     });
   });
 
-  it('applies a pending proposal at most once (status pending guard)', async () => {
+  it('claims the proposal before touching the draft (concurrent reject wins → 409, draft unchanged)', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
       const pending = await insertSkillEvolutionProposal(deps, {
         workspaceId: 'ws-1',
@@ -406,31 +410,69 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
         summary: '只应用一次',
         status: 'pending',
       });
-      const originalSave = workbench.save.bind(workbench);
-      let injected = false;
-      workbench.save = async (params) => {
-        if (!injected) {
-          injected = true;
-          // Simulate another accept landing between this request's load and its save:
-          // mark the proposal applied so the guarded update must reject a second write.
+      const originalLoad = workbench.load.bind(workbench);
+      let raced = false;
+      workbench.load = async (workspaceId, graphId) => {
+        if (!raced) {
+          raced = true;
+          // A concurrent reject lands between accept's proposal read and its CAS claim.
           await deps.db
             .update(skillEvolutionProposals)
-            .set({ status: 'applied' })
+            .set({ status: 'rejected' })
             .where(eq(skillEvolutionProposals.id, pending.id));
         }
-        return await originalSave(params);
+        return await originalLoad(workspaceId, graphId);
       };
       const res = await app.request(
         request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
       );
       expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ error: 'proposal_not_pending' });
-      const draft = await workbench.load('ws-1', 'g-1');
-      // The draft mutation that raced the other accept is still only one revision (the
-      // competing status update did not write the graph), and the proposal stays applied.
-      expect(draft?.revision).toBe(2);
+      expect(await res.json()).toMatchObject({ error: 'proposal_not_pending', status: 'rejected' });
+      // The proposal claim failed first, so the draft was never mutated.
+      const draft = await originalLoad('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(pkg('old1').skillMarkdown);
       const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
-      expect(row?.status).toBe('applied');
+      expect(row?.status).toBe('rejected');
+    });
+  });
+
+  it('rolls the proposal applied→pending when the draft save fails after the claim', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '保存冲突回滚',
+        status: 'pending',
+      });
+      const originalLoad = workbench.load.bind(workbench);
+      let loads = 0;
+      workbench.load = async (workspaceId, graphId) => {
+        loads += 1;
+        const draft = await originalLoad(workspaceId, graphId);
+        // The second load is mutateDraft's; simulate a concurrent edit raising the revision.
+        if (loads === 2 && draft !== null) return { ...draft, revision: draft.revision + 1 };
+        return draft;
+      };
+      const res = await app.request(
+        request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: 'revision_conflict', revision: 2 });
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
+      expect(row?.status).toBe('pending');
+      expect(row?.previousVariant).toEqual(pkg('old1'));
+      expect(row?.preChangeRevision).toBe(1);
+      const draft = await originalLoad('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(pkg('old1').skillMarkdown);
     });
   });
 
@@ -738,7 +780,7 @@ describe('accept re-check (Issue #68)', () => {
     });
   });
 
-  it('400s a pending proposal that would change the output contract', async () => {
+  it('accepts a pending proposal staged because it changes the output contract', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
       const contractMarkdown = [
         '---',
@@ -769,12 +811,13 @@ describe('accept re-check (Issue #68)', () => {
       const res = await app.request(
         request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 1 }),
       );
-      expect(res.status).toBe(400);
-      const body = (await res.json()) as { error: string; message: string };
-      expect(body.error).toBe('proposal_contract_changed');
-      expect(body.message).toContain('输出契约');
-      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
-      expect((await loadSkillEvolutionProposal(deps, 'ws-1', pending.id))?.status).toBe('pending');
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      expect(body.proposal.status).toBe('applied');
+      expect(body.revision).toBe(2);
+      const draft = await workbench.load('ws-1', 'g-1');
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(contractMarkdown);
     });
   });
 });
@@ -788,6 +831,9 @@ describe('records routes (Issue #68)', () => {
       runId: 'run-42',
       attempt: 1,
     });
+    // A live claim keeps this seeded attempt genuinely `running`; without one the read model
+    // now normalises it to `interrupted` failed (F1c P1-3).
+    await tryAcquireEvolutionClaim(db, { runId: 'run-42', nodeId: 's-1', token: 'active' });
     const base = {
       workspaceId: 'ws-1',
       graphId: 'g-1',
@@ -1123,7 +1169,7 @@ describe('evolution state running and interrupted claims (Issue #68)', () => {
     });
   });
 
-  it('reports an expired claim as lastInterrupted with acquired_at/expires_at', async () => {
+  it('reports an expired claim as lastInterrupted and normalises its running attempt as interrupted', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
       const attempt = await startSkillEvolutionAttempt(deps.db, {
         workspaceId: 'ws-1',
@@ -1146,6 +1192,120 @@ describe('evolution state running and interrupted claims (Issue #68)', () => {
       expect(running?.attemptId).toBe(attempt.id);
       expect(typeof running?.lastInterrupted?.acquiredAt).toBe('string');
       expect(typeof running?.lastInterrupted?.expiredAt).toBe('string');
+      expect(body.nodes['s-1']?.latestAttempt).toMatchObject({
+        id: attempt.id,
+        status: 'failed',
+        reasonCode: 'interrupted',
+        reasonMessage: '优化已中断（后台进程未完成）',
+      });
+    });
+  });
+
+  it('drops running/lastInterrupted after a later applied proposal while keeping the old attempt interrupted', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const acquiredAt = new Date(Date.now() - 60_000);
+      const expiredAt = new Date(Date.now() - 30_000);
+      const attempt = await startSkillEvolutionAttempt(deps.db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-crashed',
+        attempt: 1,
+        startedAt: new Date(Date.now() - 55_000),
+      });
+      await deps.db.insert(skillEvolutionClaims).values({
+        runId: 'run-crashed',
+        nodeId: 's-1',
+        holder: 'dead',
+        acquiredAt,
+        expiresAt: expiredAt,
+      });
+      await deps.db.insert(skillEvolutionProposals).values({
+        id: 'sep-applied-after',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '之后的成功优化',
+        status: 'applied',
+        createdAt: new Date(Date.now() - 1_000),
+      });
+
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      const node = body.nodes['s-1'];
+      expect(node?.running).toBeUndefined();
+      expect(node?.latestAttempt).toMatchObject({
+        id: attempt.id,
+        status: 'failed',
+        reasonCode: 'interrupted',
+        reasonMessage: '优化已中断（后台进程未完成）',
+      });
+      expect(node?.attempts?.[0]).toMatchObject({
+        id: attempt.id,
+        status: 'failed',
+        reasonCode: 'interrupted',
+      });
+
+      const recordsRes = await app.request(
+        request('GET', '/workbench/evolution/records?graphId=g-1'),
+      );
+      const recordsBody = (await recordsRes.json()) as {
+        records: Array<{ kind: string; id: string; status?: string; reasonCode?: string }>;
+      };
+      const attemptRecord = recordsBody.records.find(
+        (record) => record.kind === 'attempt' && record.id === attempt.id,
+      );
+      expect(attemptRecord).toMatchObject({ status: 'failed', reasonCode: 'interrupted' });
+
+      // The interrupted row is markable as read even though the DB row still says running.
+      const markRes = await app.request(
+        request('POST', '/workbench/evolution/records/read', { ids: [attempt.id] }),
+      );
+      expect(await markRes.json()).toEqual({ updated: 1 });
+    });
+  });
+
+  it('keeps latestAttempt on the failed attempt when twenty skipped rows follow it', async () => {
+    await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      const base = Date.now() - 60_000;
+      await deps.db.insert(skillEvolutionAttempts).values({
+        id: 'sea:run-failure:s-1::1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-failure',
+        attempt: 1,
+        status: 'failed',
+        reasonCode: 'repair_brake',
+        reasonMessage: '失败',
+        createdAt: new Date(base),
+      });
+      for (let index = 0; index < 20; index += 1) {
+        await deps.db.insert(skillEvolutionAttempts).values({
+          id: `sea:run-skip-${String(index)}:s-1::1`,
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: `run-skip-${String(index)}`,
+          attempt: 1,
+          status: 'skipped',
+          reasonCode: 'min_interval',
+          reasonMessage: '跳过',
+          createdAt: new Date(base + 1000 + index),
+        });
+      }
+      const res = await app.request(request('GET', '/workbench/evolution?graphId=g-1'));
+      const body = (await res.json()) as GetSkillEvolutionStateResponse;
+      const node = body.nodes['s-1'];
+      expect(node?.latestAttempt?.id).toBe('sea:run-failure:s-1::1');
+      expect(node?.latestAttempt?.status).toBe('failed');
+      expect(node?.attempts).toHaveLength(20);
+      expect(node?.attempts?.every((attempt) => attempt.status === 'skipped')).toBe(true);
+      expect(node?.unreadCount).toBe(1);
     });
   });
 });
