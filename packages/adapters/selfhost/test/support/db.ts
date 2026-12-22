@@ -49,6 +49,9 @@ const MIGRATIONS = [
   // lease/absorb queue and the proposal evidence fingerprint. Independent of 0017, which only
   // adds the auto-release toggle those suites create on demand.
   '0018_skill_evolve_hot_inherit.sql',
+  // Issue #57 M1: seven proxy / anti-bot tables (nodes, pools, members, rules, bindings, probes,
+  // plus the workspace-level browser_antibot_settings singleton).
+  '0020_proxy_and_antibot.sql',
 ];
 
 export interface TestDatabase {
@@ -156,6 +159,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
     table: 'skill_evolution_proposals',
     column: 'insight_fingerprint',
   },
+  // 0020 creates the seven proxy/anti-bot tables; guard on the LAST one (browser_antibot_settings)
+  // so a database that already built the first six still gets the seventh on a re-run.
+  '0020_proxy_and_antibot.sql': 'browser_antibot_settings',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

@@ -123,6 +123,34 @@ export interface BrowserLiveViewTicket {
 export type AuthWallKind = 'login_wall' | 'login_modal' | 'captcha' | 'qr' | 'slider';
 
 /**
+ * Detector confidence for an auth-wall verdict (Issue #57 M5).
+ *
+ * `high` = explicit challenge widget/frame or in-frame verification copy; `medium` =
+ * body-text only on a short page; `low` = the geometric main-frame heuristic.
+ */
+export type AuthWallConfidence = 'high' | 'medium' | 'low';
+
+/**
+ * One deterministic auth-wall verdict carried by a browser snapshot {@link BrowserPageSnapshot.authWall}.
+ *
+ * Present only when a wall was detected from URL/DOM signals (not from the model). `signals`
+ * names the concrete cues, `closable` is true only when a strong in-container close control
+ * exists, and the Issue #57 M5 fields add how confidently / which vendor / which frame it came
+ * from. Additive only: existing `kind`/`signals`/`closable` semantics are unchanged.
+ */
+export interface AuthWallInfo {
+  kind: AuthWallKind;
+  signals: string[];
+  closable: boolean;
+  /** Detector confidence (Issue #57 M5). Absent on older providers; treat as `high`. */
+  confidence?: AuthWallConfidence;
+  /** Recognised challenge vendor family, when the detector identified one. */
+  vendor?: string;
+  /** Cross-origin challenge frame URL the verdict came from, when applicable. */
+  frameUrl?: string;
+}
+
+/**
  * Where an element's accessible name came from (Issue #30), following the accname order.
  *
  * `text` means the name is just the element's own text — an unlabeled icon keeps its raw
@@ -228,7 +256,7 @@ export interface BrowserPageSnapshot {
    * concrete cues that fired; `closable` is true only when a strong in-container close
    * control exists, so the gateway may try to dismiss it once before pausing for a human.
    */
-  authWall?: { kind: AuthWallKind; signals: string[]; closable: boolean };
+  authWall?: AuthWallInfo;
 }
 
 /**
@@ -261,12 +289,15 @@ export interface LiveLogEntry {
  * and needs an explicit allow/deny decision. `sensitive_action`: an irreversible write is
  * about to run and needs confirmation. `account_selection`: an unbound browser step targets a
  * site with two or more account environments and needs the operator to pick one (Issue #47 3A).
+ * `challenge`: a deterministic slider/captcha "安全验证" handoff (Issue #57 M5), surfaced as an
+ * amber takeover bar distinct from the blue login flow.
  */
 export type BrowserCheckpointKind =
   | 'browser_login'
   | 'local_network_access'
   | 'sensitive_action'
-  | 'account_selection';
+  | 'account_selection'
+  | 'challenge';
 
 /**
  * Fields every browser checkpoint carries, regardless of why it paused.
@@ -372,6 +403,48 @@ export interface AccountSelectionCheckpoint extends BrowserCheckpointBase {
 }
 
 /**
+ * A deterministic slider/captcha "安全验证" challenge detected mid-step (Issue #57 M5).
+ *
+ * Deliberately a sibling of `browser_login`, not a replacement: it drives the amber takeover bar
+ * (no auto-solve, no auto-retry) and resolves with `challenge_solved_trust` /
+ * `challenge_solved_once` / `stopped`. Shares all identity/timing fields from
+ * {@link BrowserCheckpointBase} (`currentUrl` is the page URL, `siteDomain` the registrable
+ * domain).
+ */
+export interface ChallengeCheckpoint extends BrowserCheckpointBase {
+  checkpointKind: 'challenge';
+  /** Operator-facing guidance shown in the takeover dialog. */
+  hint?: string;
+  /** Which deterministic wall kind triggered the challenge (slider / captcha / …). */
+  challengeKind: AuthWallKind;
+  /** Recognised challenge vendor family, when the detector identified one. */
+  vendor?: string;
+  /** Detector confidence. */
+  confidence?: AuthWallConfidence;
+  /** Cross-origin challenge frame URL, when the verdict came from a child frame. */
+  frameUrl?: string;
+}
+
+/**
+ * The decision recorded on a `checkpoint_resolved` event / returned by the interruption routes
+ * (Issue #57 M5 closes the union with the challenge outcomes).
+ */
+export type BrowserCheckpointDecision =
+  | 'login_completed'
+  | 'resumed'
+  | 'stopped'
+  | 'suspended_for_later'
+  | 'aborted'
+  | 'allow_once'
+  | 'allow_remember'
+  | 'deny'
+  | 'approve'
+  | 'cancel'
+  | 'select'
+  | 'challenge_solved_trust'
+  | 'challenge_solved_once';
+
+/**
  * Unified in-run human pause protocol for every browser intervention.
  *
  * Discriminated on `checkpointKind`; each variant adds only the fields its UI needs while
@@ -381,7 +454,8 @@ export type BrowserCheckpoint =
   | BrowserLoginCheckpointVariant
   | LocalNetworkAccessCheckpoint
   | SensitiveActionCheckpoint
-  | AccountSelectionCheckpoint;
+  | AccountSelectionCheckpoint
+  | ChallengeCheckpoint;
 
 /** Backwards-compatible alias for the login variant of the unified checkpoint union. */
 export type BrowserLoginCheckpoint = Extract<
@@ -538,6 +612,8 @@ function ipv4InBlockedRange(octets: readonly number[]): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
   if (a === 192 && b === 168) return true; // 192.168/16
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64/10 CGNAT
+  if (a >= 224 && a <= 239) return true; // 224.0.0.0/4 multicast
+  if (a >= 240) return true; // 240.0.0.0/4 reserved (incl. 255.255.255.255 broadcast)
   return false;
 }
 
@@ -626,20 +702,37 @@ function isBlockedIpv6Literal(host: string): boolean {
   }
   if ((at(0) & 0xfe) === 0xfc) return true; // fc00::/7 unique-local
   if (at(0) === 0xfe && (at(1) & 0xc0) === 0x80) return true; // fe80::/10 link-local
+  // NAT64 well-known prefix `64:ff9b::/96` (and the local-use `64:ff9b:1::/48` prefix): a
+  // translated address can reach an IPv4 host through a NAT64 gateway, so block the prefix.
+  if (at(0) === 0x00 && at(1) === 0x64 && at(2) === 0xff && at(3) === 0x9b) {
+    if (bytes.slice(4, 12).every((byte) => byte === 0)) return true;
+    if (at(4) === 0x00 && at(5) === 0x01) return true;
+  }
+  if (at(0) === 0xff) return true; // ff00::/8 multicast
   return false;
 }
 
 const BLOCKED_INTERNAL_HOSTNAMES = new Set([
   'localhost',
+  'localhost.localdomain',
   'host.docker.internal',
   'gateway.docker.internal',
   'app',
   'postgres',
   'inngest',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
 ]);
 
 /** Suffixes that only ever name something inside a private network or a dev machine. */
-const BLOCKED_INTERNAL_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa'];
+const BLOCKED_INTERNAL_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.home.arpa',
+  '.metadata.goog',
+];
 
 /**
  * Lexical SSRF pre-check for a hostname.

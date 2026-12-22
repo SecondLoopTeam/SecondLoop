@@ -35,6 +35,10 @@ ux_close()
 | `flows/p1-run-data-panel.json` | P1 运行数据面板：底部胶囊、顶栏「整理画布」中文化、展开后输入/产出/「用这次的输入再跑一遍」/总耗时/缓存命中与左栏节点、入口内容与产出归属预览；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不点重放 |
 | `flows/p1-topbar-history.json` | P1 顶栏运行历史：「第 N 次 · 今天/昨天」序号、中文状态徽标与待拍板计数、切换历史 Run 后面板/画布同步；明暗双主题 + overlap | 需先 `p1-fixtures.mjs seed`；不触发真实运行 |
 | `flows/legacy-config-compat.json` | Issue #30 旧版浏览器参数兼容：旧工作流（含 `targetUrl`/`maxPages`/自然语言 `scope`）打开与运行不报错，抽屉只显示单一 objective（含说明）；明暗双主题 + overlap | 需先 `legacy-config-fixtures.mjs seed`；不触发真实运行 |
+| `flows/proxy-settings-crud.json` | Issue #57 M6 设置中心「网络代理与反爬」增删改查：五项导航、空态、粘贴解析、保存/测速失败/编辑不回显/停用/删除；明暗双主题 + overlap | 绿（70/70），见 Issue #57 一节；每条前清 7 张代理表 |
+| `flows/proxy-pool-site-rule.json` | Issue #57 M6 代理池与站点规则：静态池成员/权重、dynamic_template 的 `{session}` 提示、douyin.com 规则绑定池、轻度拟人；明暗双主题 + overlap | 绿（65/65）；会留下 1 节点 + 1 池 + 1 规则（无自清），重跑前清表 |
+| `flows/preflight-proxy-unavailable.json` | Issue #57 M6 预检衔接：站点规则绑不可用代理时点运行 → 「站点代理不可用」阻断项 + 「去配代理」落到第 5 分区 | 绿（59/59）；需先 `legacy-config-fixtures.mjs seed` |
+| `flows/liveview-challenge-handoff.json` | Issue #57 M5 Live Watch 安全验证接管：琥珀条、两个继续按钮、页脚隐私说明与「放弃等待」、完整 URL；明暗 × 1280/1440 + overlap | 绿（31/31）；需先 `p57-fixtures.mjs seed`，局限见 Issue #57 一节 |
 
 `overflow` 没有放进回归剧本：画布是可拖拽的无限平面，探针会把它的内部滚动宽度当成「内容被裁切且无法滚动」，属于稳定误报。
 
@@ -204,6 +208,34 @@ node .ux-audit/legacy-config-fixtures.mjs clean   # 删除 legacy-config 夹具�
 说明：Issue #30 把浏览器技能参数收敛为单一 `objective`（运行时由 `packages/core/src/graph/config-compat.ts` 将旧键投影进 `objective`，`maxPages` 丢弃，`scope` 不转域名白名单）。UI 过滤由 `packages/ui-canvas/src/skill-variant.ts` 的 `LEGACY_CONFIG_KEYS` 负责，字段计数与「旧键不出现」由 `packages/ui-canvas/src/skill-variant.test.ts` 与 `apps/web-ui/src/shell/node-drawer.test.tsx` 单测锁定（DSL 只能断言出现文本）；`flows/legacy-config-compat.json` 在真实栈上断言 objective 说明可见与无布局重叠。
 
 前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。剧本只读断言，不点运行/重试，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
+
+## Issue #57 验收夹具与剧本（网络代理与反爬 / Live Watch 安全验证接管）
+
+```
+node .ux-audit/p57-fixtures.mjs seed    # p57-challenge-handoff 图 + 运行中 Run + challenge 遥测事件
+node .ux-audit/p57-fixtures.mjs clean   # 删除 p57 夹具行（图/草稿/撤销/Run/事件）
+```
+
+数据库路径约定同前（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`）。`seed` 只写固定 `p57-*` graph/run/`canvas_events`，不触碰 `provider_credentials`、代理 7 张表与浏览器档案；重复 `seed` 幂等，`clean` 后夹具行归零。它把该图 `workflows.updated_at` 钉在 2026-01-01，避免成为 `GET /workbench` 的兜底工作流（`packages/db/src/workflows.ts` 的 `latest()`），否则从 `{{baseUrl}}/` 进入的代理剧本会被带到本场景、面板浮在设置中心上。Run 与事件保持新时间（Run 按 `created_at` 被保留策略清理），故 `?graph=p57-challenge-handoff&run=p57-challenge-handoff-run` 才进得来。
+
+局限（先读再信这 31 步）：种子 session 背后没有真实浏览器容器——视频帧为空（`session not found`）、三个继续按钮点了只会 404。所以剧本只断言接管条/两个按钮/页脚隐私说明/「放弃等待」/完整 URL 与布局，**不点**这三个按钮；「记住信任态并继续」落库与续跑由 `apps/web-ui/src/shell/live-watch-challenge.test.tsx` 覆盖。真实挑战需要真实容器与真实外部站点，不适合做回归剧本。
+
+代理三条剧本的前置：库里至少有一张工作流且它是「最近更新」的那张（否则工作台进「还没有任何工作流」，顶栏没有「设置」入口）。先 `node .ux-audit/legacy-config-fixtures.mjs seed`。每条代理剧本重跑前清空代理 7 张表（在你的库里执行一次）：
+
+```sql
+TRUNCATE proxy_rules, proxy_bindings, proxy_pool_nodes, proxy_pools, proxy_nodes,
+         proxy_test_results, browser_antibot_settings RESTART IDENTITY CASCADE;
+```
+
+**引擎适配（ux-audit 0.2.1 实测）**，四条剧本都只用了 0.2.1 真正支持的集合：
+
+- `FLOW_ACTIONS`：`goto/viewport/colorScheme/click/fill/select/press/scroll/hover/hotkey/swipe/rotate/wait/assert`；`Expectation` 只有 `visible/text/url/noError`，**没有否定式**，所以「无倒计时」不能用 `notText`。
+- `PROBE_NAMES`：`overflow/truncation/overlap/contrast/focus/console/touch-target/safe-area`，**没有** `title-attr`/`no-overlap`；用 `overlap`（零 findings = 无重叠），「title 悬停回显」改为断言整条 URL 出现在 `body.innerText`（组件把同一个 `props.currentUrl` 既写文本又写 `title`；Chromium 的 title 气泡不进截图）。
+- probe findings **不会**让步骤失败，只会进报告的 findings：地址栏与页脚隐私说明的省略号截断是设计本意，所以不挂 `truncation` 探针，免得把预期行为报成 P1。
+- 截图按插件 `targetLongEdge`（默认 1280）归一化长边：1440×900 档的 JPEG 也是 1280×800，但页面 viewport 确已切到 1440（布局随之变化）。
+- 「测速中…」是瞬时态，回环 `127.0.0.1:8080` 的 ECONNREFUSED 在几毫秒内返回，短于引擎单步耗时（点击 + 截图 + 取元素表），flow 断不到；只断稳定终态「最近探测失败：」，loading 文案由 `apps/web-ui/src/shell/proxy-settings.test.tsx` 单测覆盖。
+
+本项目四条剧本在隔离栈（Web 5290 / API 3200 / PG 55434 / Inngest 8399）的实测：`proxy-settings-crud` 70/70、`proxy-pool-site-rule` 65/65、`preflight-proxy-unavailable` 59/59、`liveview-challenge-handoff` 31/31，`overlap` 探针零 findings、`truncatedByTimeBudget=false`。
 
 ## 不花真实额度地跑 Run
 

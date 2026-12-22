@@ -1,0 +1,44 @@
+{
+  "targetType": "web",
+  "name": "liveview-challenge-handoff",
+  "description": "Issue #57 M5 · Live Watch 安全验证接管（明暗双主题 × 1280/1440）：滑块命中后 Live Watch 顶部出现琥珀色「安全验证接管」条（无倒计时），文案「请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行」（紧凑窗口把两个按钮堆在文案下方；展开为空屏横排时同一句改说「右侧按钮」，本剧本只跑紧凑态故只断「下方」）；主按钮「已完成验证，记住信任态并继续」写 device.<domain> 信任态并续跑，次按钮「仅本次继续」不写信任态仅放行本次；地址栏完整 URL 超长截断且 title 悬停回显；与红色系统报错、蓝色普通登录视觉区分；断连保留「重新连接 / 放弃等待」。前置：node .ux-audit/p57-fixtures.mjs seed（graph p57-challenge-handoff + running run + challenge 遥测；见该文件头部的局限说明）。引擎适配（ux-audit 0.2.1）：① 0.2.1 的 Expectation 只有 visible/text/url/noError，没有否定式断言，故「无倒计时」不再用 notText，改由 apps/web-ui/src/shell/live-watch-challenge.test.tsx 的单元断言锁定；② probe 集合只有 overflow/truncation/overlap/contrast/focus/console/touch-target/safe-area，没有 title-attr / no-overlap，故「URL title 悬停回显」改为断言整条 URL 出现在 body.innerText（组件把同一个 props.currentUrl 既写文本又写 title，Chromium 的 title 气泡不会进入截图），「无重叠」用 overlap 探针（零 findings = 无重叠）；不在本流程挂 truncation 探针——地址栏与页脚隐私说明的省略号截断是设计本意（DOM 仍保留全文，上面已断言全文可见），挂探针只会把预期行为报成 P1；③ 三个继续按钮不点击：种子 session 背后没有真实容器，点击只能证明 404 路径，按钮文案与页脚隐私说明/「放弃等待」仍逐条断言；信任态落库与续跑由单元测试覆盖。另：截图按插件 targetLongEdge（默认 1280）归一化长边，故 1440 档的 JPEG 也是 1280×800，但页面 viewport 确已切到 1440×900（布局随之变化，见截图）。本剧本只读，不改任何数据。",
+  "url": "{{baseUrl}}/?graph=p57-challenge-handoff&run=p57-challenge-handoff-run",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "viewport-1280", "action": "viewport", "viewport": { "width": 1280, "height": 800 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=p57-challenge-handoff&run=p57-challenge-handoff-run" },
+    { "name": "settle", "action": "wait", "ms": 3500 },
+
+    { "name": "challenge-badge", "action": "assert", "expect": { "text": "需要人工安全验证" } },
+    { "name": "amber-bar", "action": "assert", "expect": { "text": "请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行" } },
+    { "name": "primary-button", "action": "assert", "expect": { "text": "已完成验证，记住信任态并继续" } },
+    { "name": "secondary-button", "action": "assert", "expect": { "text": "仅本次继续" } },
+    { "name": "footer-privacy-note", "action": "assert", "expect": { "text": "选择记住信任态时，验证通过后的设备信任态仅加密保存在本机服务，后续访问同站点自动复用" } },
+    { "name": "abandon-button", "action": "assert", "expect": { "text": "放弃等待" } },
+    { "name": "address-full-url", "action": "assert", "expect": { "text": "previous_page=homepage&enter_from=search_result" } },
+    { "name": "probe-light-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "shot-light-1280", "action": "assert", "expect": { "visible": "需要人工安全验证" }, "screenshot": "viewport" },
+
+    { "name": "to-dark", "action": "click", "target": "切换到暗色" },
+    { "name": "dark-settle", "action": "wait", "ms": 700 },
+    { "name": "amber-bar-dark", "action": "assert", "expect": { "text": "请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行" } },
+    { "name": "primary-button-dark", "action": "assert", "expect": { "text": "已完成验证，记住信任态并继续" } },
+    { "name": "address-full-url-dark", "action": "assert", "expect": { "text": "previous_page=homepage&enter_from=search_result" } },
+    { "name": "probe-dark-1280", "action": "assert", "probe": ["overlap"] },
+    { "name": "shot-dark-1280", "action": "assert", "expect": { "visible": "仅本次继续" }, "screenshot": "viewport" },
+
+    { "name": "wide", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "wide-settle", "action": "wait", "ms": 700 },
+    { "name": "amber-bar-dark-1440", "action": "assert", "expect": { "text": "请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行" } },
+    { "name": "address-full-url-dark-1440", "action": "assert", "expect": { "text": "previous_page=homepage&enter_from=search_result" } },
+    { "name": "probe-dark-1440", "action": "assert", "probe": ["overlap"] },
+    { "name": "shot-dark-1440", "action": "assert", "expect": { "visible": "已完成验证，记住信任态并继续" }, "screenshot": "viewport" },
+
+    { "name": "to-light", "action": "click", "target": "切换到明色" },
+    { "name": "light-settle", "action": "wait", "ms": 700 },
+    { "name": "amber-bar-light-1440", "action": "assert", "expect": { "text": "请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行" } },
+    { "name": "secondary-button-light-1440", "action": "assert", "expect": { "text": "仅本次继续" } },
+    { "name": "probe-light-1440", "action": "assert", "probe": ["overlap"] },
+    { "name": "shot-light-1440", "action": "assert", "expect": { "visible": "仅本次继续" }, "screenshot": "viewport" }
+  ]
+}

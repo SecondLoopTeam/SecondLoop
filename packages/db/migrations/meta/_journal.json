@@ -141,6 +141,13 @@
 			"when": 1796271200000,
 			"tag": "0019_skill_evolve_item_key",
 			"breakpoints": true
+		},
+		{
+			"idx": 20,
+			"version": "7",
+			"when": 1796274800000,
+			"tag": "0020_proxy_and_antibot",
+			"breakpoints": true
 		}
 	]
 }

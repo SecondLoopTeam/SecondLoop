@@ -176,6 +176,7 @@ describe('startSandboxStep — browser session matching and allowedDomains', () 
 
   function browserHarness(
     store: Partial<NonNullable<Dependencies['browserProfileStore']>> | undefined,
+    proxy?: unknown,
   ) {
     const dispatchSkillJob = vi.fn(async (_params: unknown) => ({ jobId: 'job-b' }));
     const issueToken = vi.fn((_params: unknown) => ({
@@ -194,6 +195,7 @@ describe('startSandboxStep — browser session matching and allowedDomains', () 
       llmGateway: { issueSandboxProxyToken: async () => 'token' },
       browserGateway: { issueToken },
       ...(store === undefined ? {} : { browserProfileStore: store }),
+      ...(proxy === undefined ? {} : { proxy }),
     } as unknown as Dependencies;
     return { deps, dispatchSkillJob, issueToken };
   }
@@ -371,6 +373,61 @@ describe('startSandboxStep — browser session matching and allowedDomains', () 
     expect(issueToken).toHaveBeenCalledTimes(1);
     expect(issuedClaims(issueToken).profileKey).toBeUndefined();
     expect(getProfile).toHaveBeenCalledWith('ws-1', 'operator', 'ghost-account');
+  });
+
+  it('passes the workspace humanizeDefault as the global humanizePacing switch (R3 P1-7)', async () => {
+    const getGlobalSettings = vi.fn(async () => ({
+      workspaceId: 'ws-1',
+      defaultEgress: { kind: 'direct' as const },
+      humanizeDefault: true,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }));
+    const { deps, issueToken } = browserHarness({ getProfile: async () => null }, {
+      getGlobalSettings,
+      listRules: async () => [],
+    });
+
+    await startSandboxStep(deps, browserContext({ targetUrl: 'https://www.douyin.com/' }));
+
+    const params = issueToken.mock.calls[0]?.[0] as unknown as {
+      humanizePacing?: boolean;
+    };
+    expect(params.humanizePacing).toBe(true);
+    expect(getGlobalSettings).toHaveBeenCalledWith('ws-1');
+  });
+
+  it('defaults humanizePacing to false and keeps site pacingDomains independent (R3 P1-7)', async () => {
+    const { deps, issueToken } = browserHarness({ getProfile: async () => null }, {
+      getGlobalSettings: async () => ({
+        workspaceId: 'ws-1',
+        defaultEgress: { kind: 'direct' as const },
+        humanizeDefault: false,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+      listRules: async () => [
+        {
+          id: 'rule-1',
+          workspaceId: 'ws-1',
+          scope: 'domain' as const,
+          pattern: 'douyin.com',
+          targetKind: 'direct' as const,
+          targetId: null,
+          humanizePacing: true,
+          trustCookieDomains: [],
+          enabled: true,
+          position: 0,
+        },
+      ],
+    });
+
+    await startSandboxStep(deps, browserContext({ targetUrl: 'https://www.douyin.com/' }));
+
+    const params = issueToken.mock.calls[0]?.[0] as unknown as {
+      humanizePacing?: boolean;
+      pacingDomains?: string[];
+    };
+    expect(params.humanizePacing).toBe(false);
+    expect(params.pacingDomains).toEqual(['douyin.com']);
   });
 
   it('passes the planned effectiveConfig to the sandbox dispatch payload', async () => {

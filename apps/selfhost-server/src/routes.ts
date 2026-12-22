@@ -101,6 +101,7 @@ import {
 } from './graph-mutation-contract.js';
 import { registerSecretRoutes } from './secret-routes.js';
 import { registerEnvironmentRoutes } from './environment-routes.js';
+import { registerProxyRoutes } from './proxy-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerArtifactRoutes } from './artifact-routes.js';
 import { listRunHistory, runNumberFor } from './run-history.js';
@@ -568,8 +569,24 @@ export function createApiRoutes(deps: Dependencies): Hono {
       if (forbidden !== null) return c.json({ error: forbidden.reason }, 403);
       const stepNodes = body.graph.nodes.filter((node) => node.nodeType === 'step');
       for (const node of stepNodes) {
-        const configError = validateStepConfigForAgent((node as { config?: unknown }).config);
+        const nodeConfig = (node as { config?: unknown }).config;
+        const configError = validateStepConfigForAgent(nodeConfig);
         if (configError !== null) return c.json({ error: configError }, 400);
+        // Issue #57 R9 P2: device-trust profiles (`device.<domain>`) belong to the proxy/anti-bot
+        // partition, never a workflow account. This is unconditional — NOT gated on
+        // `accounts.length > 0` — so a hand-written or old draft cannot store the binding while
+        // an empty account list makes the 3A selection check below a no-op.
+        if (nodeConfig !== null && typeof nodeConfig === 'object' && !Array.isArray(nodeConfig)) {
+          const boundKey = (nodeConfig as Record<string, unknown>)['browserProfileKey'];
+          if (typeof boundKey === 'string' && boundKey.trim().startsWith('device.')) {
+            return c.json(
+              {
+                error: `设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤（节点 ${String((node as { id?: unknown }).id ?? '?')} 绑定 ${boundKey.trim()}）`,
+              },
+              400,
+            );
+          }
+        }
       }
       const stepMutations = stepNodes.map((node) => ({
         kind: 'updateStep' as const,
@@ -3059,6 +3076,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
   registerSettingsRoutes(api, deps);
   registerSecretRoutes(api, deps);
   registerEnvironmentRoutes(api, deps);
+  registerProxyRoutes(api, deps);
   registerApprovalRoutes(api, deps);
   registerArtifactRoutes(api, deps);
   registerRedoRoutes(api, deps);

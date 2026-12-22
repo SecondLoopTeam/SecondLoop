@@ -7,7 +7,11 @@ import type {
   BrowserSessionStatus,
   SerializedBrowserState,
 } from '@secondloop/core';
-import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
+import {
+  createBrowserMcpGateway,
+  explicitProfileKey,
+  type BrowserMcpTokenClaims,
+} from '../src/browser-mcp-gateway.js';
 import type { LocalAccessDecision, LocalAccessRequest } from '../src/browser-local-access.js';
 import { classifyBrowserTarget } from '../src/browser-local-access.js';
 import { filterBrowserStateForScope } from '../src/browser-provider.js';
@@ -2481,5 +2485,294 @@ describe('browser MCP gateway local-access lookup during session creation (revie
     await Promise.all([first, second]);
     expect(checkpoints).toHaveLength(0);
     expect(decisions).toEqual(['deny', 'deny']);
+  });
+});
+
+describe('light human pacing for ref targets (Issue #57 M5 / R3 P1-7)', () => {
+  function pacingHarness() {
+    const calls = newCalls();
+    const clicks: Array<{ target: unknown; options: unknown }> = [];
+    const fills: Array<{ target: unknown; value: string; options: unknown }> = [];
+    const base = fakeProvider(calls);
+    const provider = {
+      ...base,
+      currentUrl: async () => 'https://paced.example.com/page',
+      async click(
+        _sessionId: string,
+        target: { ref?: string; selector?: string },
+        options?: { humanize?: boolean },
+      ) {
+        clicks.push({ target, options });
+        return { url: 'https://paced.example.com/page', title: 'Paced' };
+      },
+      async fill(
+        _sessionId: string,
+        target: { ref?: string; selector?: string },
+        value: string,
+        options?: { clear?: boolean; pressEnter?: boolean; humanize?: boolean },
+      ) {
+        fills.push({ target, value, options });
+        return { url: 'https://paced.example.com/page', title: 'Paced' };
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const tokenFor = (humanizePacing: boolean): string =>
+      gateway.issueToken({
+        actorId: 'actor-1',
+        workspaceId: 'ws-1',
+        runId: 'run-pace',
+        nodeId: 'node-pace',
+        attempt: 1,
+        allowedDomains: ['example.com'],
+        humanizePacing,
+      }).token;
+    return { gateway, clicks, fills, tokenOn: tokenFor(true), tokenOff: tokenFor(false) };
+  }
+
+  it('passes {humanize:true} into provider.click for a REF target when pacing is ON', async () => {
+    const { gateway, clicks, tokenOn } = pacingHarness();
+    await toolText(await callTool(gateway, tokenOn, 'browser_click', { ref: 'e1' }));
+    expect(clicks[0]?.target).toEqual({ ref: 'e1' });
+    expect(clicks[0]?.options).toEqual({ humanize: true });
+  });
+
+  it('passes NO humanize option for a REF target when pacing is OFF (zero regression)', async () => {
+    const { gateway, clicks, tokenOff } = pacingHarness();
+    await toolText(await callTool(gateway, tokenOff, 'browser_click', { ref: 'e1' }));
+    expect(clicks[0]?.options).toBeUndefined();
+  });
+
+  it('passes {humanize:true} into provider.fill for a REF target when pacing is ON', async () => {
+    const { gateway, fills, tokenOn } = pacingHarness();
+    await toolText(await callTool(gateway, tokenOn, 'browser_fill', { ref: 'e1', value: '短输入' }));
+    expect(fills[0]?.target).toEqual({ ref: 'e1' });
+    expect(fills[0]?.value).toBe('短输入');
+    expect(fills[0]?.options).toMatchObject({ humanize: true });
+  });
+
+  it('omits humanize from provider.fill when pacing is OFF', async () => {
+    const { gateway, fills, tokenOff } = pacingHarness();
+    await toolText(await callTool(gateway, tokenOff, 'browser_fill', { ref: 'e1', value: '短输入' }));
+    const options = fills[0]?.options as Record<string, unknown> | undefined;
+    expect(options?.['humanize']).toBeUndefined();
+  });
+});
+
+describe('device-trust export on release (Issue #57 M5 / R3 P0-5)', () => {
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const CHALLENGE_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
+    kind: 'captcha',
+    signals: ['captcha:iframe'],
+    closable: false,
+    confidence: 'high',
+  };
+
+  function releaseHarness(
+    options: {
+      authWall?: BrowserPageSnapshot['authWall'];
+      /** Simulated pre-existing `device.douyin.com` row (e.g. written by trust-now). */
+      existingDeviceTrustLastVerifiedAt?: string;
+    } = {},
+  ) {
+    const calls = newCalls();
+    const upserts: Array<Record<string, unknown>> = [];
+    const saves: Array<Record<string, unknown>> = [];
+    const checkpoints: BrowserCheckpoint[] = [];
+    const base = fakeProvider(calls);
+    const snapshotWithWall: BrowserPageSnapshot =
+      options.authWall === undefined
+        ? SNAPSHOT
+        : { ...SNAPSHOT, url: 'https://www.douyin.com/user/1', authWall: options.authWall };
+    const provider = {
+      ...base,
+      currentUrl: async () => 'https://www.douyin.com/user/1',
+      snapshot: async () => snapshotWithWall,
+    } as unknown as BrowserProviderPort;
+    const profileStore = {
+      listProfiles: async () => [],
+      getProfile: async (
+        _workspaceId: string,
+        _ownerActorId: string,
+        profileKey: string,
+      ) => {
+        if (
+          options.existingDeviceTrustLastVerifiedAt !== undefined &&
+          profileKey.startsWith('device.')
+        ) {
+          return {
+            id: 'p-device',
+            workspaceId: 'ws-1',
+            ownerActorId: 'actor-1',
+            profileKey,
+            displayName: 'douyin.com',
+            startUrl: 'https://www.douyin.com/user/1',
+            allowedDomains: ['douyin.com'],
+            status: 'active' as const,
+            stateVersion: 1,
+            lastVerifiedAt: options.existingDeviceTrustLastVerifiedAt,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        return null;
+      },
+      upsertProfile: async (params: Record<string, unknown>) => {
+        upserts.push(params);
+        return {
+          id: 'p-device',
+          workspaceId: params['workspaceId'],
+          ownerActorId: params['ownerActorId'],
+          profileKey: params['profileKey'],
+          displayName: params['displayName'],
+          startUrl: params['startUrl'],
+          allowedDomains: params['allowedDomains'],
+          status: 'active' as const,
+          stateVersion: 0,
+          updatedAt: new Date().toISOString(),
+        };
+      },
+      loadDecryptedState: async () => null,
+      saveEncryptedState: async (params: Record<string, unknown>) => {
+        saves.push(params);
+        return {
+          profileKey: params['profileKey'],
+          stateVersion: 1,
+          lastVerifiedAt: new Date().toISOString(),
+        };
+      },
+      markStatus: async () => undefined,
+      deleteProfile: async () => undefined,
+    };
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      profileStore: profileStore as unknown as NonNullable<
+        Parameters<typeof createBrowserMcpGateway>[0]['profileStore']
+      >,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-p05',
+      nodeId: 'node-p05',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    }).token;
+    return { gateway, token, calls, upserts, saves, checkpoints, profileStore };
+  }
+
+  async function waitForCheckpoint(checkpoints: BrowserCheckpoint[]): Promise<string> {
+    const deadline = Date.now() + 2_000;
+    while (checkpoints.length < 1 && Date.now() < deadline) await sleep(10);
+    return checkpoints[0]?.checkpointId ?? '';
+  }
+
+  it('a normal release exports device.<domain> once (no challenge required)', async () => {
+    const h = releaseHarness();
+    await toolText(await callTool(h.gateway, h.token, 'browser_snapshot'));
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0]).toMatchObject({ profileKey: 'device.douyin.com' });
+    expect(h.upserts[0]).toMatchObject({ profileKey: 'device.douyin.com' });
+  });
+
+  it('challenge_solved_once: a later release does NOT export device trust', async () => {
+    const h = releaseHarness({ authWall: CHALLENGE_WALL });
+    const pending = callTool(h.gateway, h.token, 'browser_snapshot');
+    const checkpointId = await waitForCheckpoint(h.checkpoints);
+    expect(h.gateway.resolveInterruption('sess-unit', checkpointId, 'challenge_solved_once')).toBe(
+      true,
+    );
+    await toolText(await pending);
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    expect(h.saves).toHaveLength(0);
+  });
+
+  it('stopped: a later release does NOT export device trust', async () => {
+    const h = releaseHarness({ authWall: CHALLENGE_WALL });
+    const pending = callTool(h.gateway, h.token, 'browser_snapshot');
+    const checkpointId = await waitForCheckpoint(h.checkpoints);
+    expect(h.gateway.resolveInterruption('sess-unit', checkpointId, 'stopped')).toBe(true);
+    await toolText(await pending);
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    expect(h.saves).toHaveLength(0);
+  });
+
+  it('challenge_solved_trust: release does not duplicate the row the trust-now path wrote', async () => {
+    const h = releaseHarness({ authWall: CHALLENGE_WALL });
+    const pending = callTool(h.gateway, h.token, 'browser_snapshot');
+    const checkpointId = await waitForCheckpoint(h.checkpoints);
+    // Simulate the /trust-now route writing the device row while the challenge is parked.
+    await h.profileStore.saveEncryptedState({
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      profileKey: 'device.douyin.com',
+    });
+    expect(h.gateway.resolveInterruption('sess-unit', checkpointId, 'challenge_solved_trust')).toBe(
+      true,
+    );
+    await toolText(await pending);
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    // The operator path already wrote `device.douyin.com`: still exactly one row.
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0]).toMatchObject({ profileKey: 'device.douyin.com' });
+  });
+
+  it('skips a duplicate when trust-now just wrote the same domain (fresh row)', async () => {
+    const h = releaseHarness({
+      existingDeviceTrustLastVerifiedAt: new Date().toISOString(),
+    });
+    await toolText(await callTool(h.gateway, h.token, 'browser_snapshot'));
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    expect(h.saves).toHaveLength(0);
+  });
+
+  it('refreshes the row on a normal release when the existing one is stale', async () => {
+    const h = releaseHarness({
+      existingDeviceTrustLastVerifiedAt: new Date(Date.now() - 10 * 24 * 3600_000).toISOString(),
+    });
+    await toolText(await callTool(h.gateway, h.token, 'browser_snapshot'));
+    await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, 'step_finished');
+    expect(h.saves).toHaveLength(1);
+    expect(h.saves[0]).toMatchObject({ profileKey: 'device.douyin.com' });
+  });
+
+  it('does NOT export on abnormal / abort teardown reasons', async () => {
+    for (const reason of [
+      'run_aborted',
+      'node_aborted',
+      'stalled_timeout',
+      'stalled_stop',
+      'login_aborted_by_operator',
+      'operator_takeover_stopped',
+      'gateway_cleanup',
+    ]) {
+      const h = releaseHarness();
+      await toolText(await callTool(h.gateway, h.token, 'browser_snapshot'));
+      await h.gateway.releaseJobSession('ws-1', 'run-p05', 'node-p05', 1, reason);
+      expect(h.saves, reason).toHaveLength(0);
+    }
+  });
+});
+
+
+describe('explicitProfileKey device-trust guard (Issue #57 R9 P2)', () => {
+  const claims = (profileKey: string, profileBinding?: 'explicit' | 'implicit') =>
+    ({ profileKey, ...(profileBinding === undefined ? {} : { profileBinding }) }) as BrowserMcpTokenClaims;
+
+  it('refuses a device.* binding with a Chinese error instead of loading trust state', () => {
+    expect(() => explicitProfileKey(claims('device.douyin.com'))).toThrow(
+      /设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤/u,
+    );
+  });
+
+  it('leaves auto.* and explicit profile.* bindings unchanged', () => {
+    expect(explicitProfileKey(claims('auto.douyin.com'))).toBeUndefined();
+    expect(explicitProfileKey(claims('auto.douyin.com', 'implicit'))).toBeUndefined();
+    expect(explicitProfileKey(claims('profile.acc-1'))).toBe('profile.acc-1');
+    expect(explicitProfileKey(claims('profile.acc-1', 'implicit'))).toBeUndefined();
+    expect(explicitProfileKey(claims(''))).toBeUndefined();
   });
 });

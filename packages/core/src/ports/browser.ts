@@ -15,11 +15,141 @@ import type {
   BrowserPageSnapshot,
   BrowserProfileStatus,
   BrowserProfileSummary,
+  BrowserProviderKind,
   BrowserSessionHandle,
   BrowserSessionMode,
   BrowserSessionStatus,
   SerializedBrowserState,
 } from '../contracts/browser.js';
+
+/**
+ * The egress a browser session should use (Issue #57).
+ *
+ * `direct` is the host network; `node` / `pool` name a configured proxy node / pool. A pool
+ * selection carries a `subjectKey` from which the control-plane relay derives the sticky key;
+ * this shape never carries credentials — they stay in the relay's vault.
+ */
+export interface BrowserEgressSpec {
+  kind: 'direct' | 'node' | 'pool';
+  /** Node / pool id when `kind` is `node` / `pool`. */
+  targetId?: string;
+  /** Sticky subject for a pool selection, e.g. `device.douyin.com`. */
+  subjectKey?: string;
+  /** True when a remote third-party proxy resolves DNS (transparency flag). */
+  remoteDns?: boolean;
+}
+
+/**
+ * Consistent device environment params injected into the browser context (Issue #57 M2).
+ * All optional so a session without a profile keeps the provider default.
+ */
+export interface DeviceProfileParams {
+  locale?: string;
+  timezoneId?: string;
+  screen?: { width: number; height: number };
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark' | 'no-preference';
+  /** Extra `Accept-Language` value, e.g. `zh-CN,zh;q=0.9`. */
+  acceptLanguage?: string;
+}
+
+/**
+ * The capabilities a browser provider advertises (Issue #57, cloud-compatible freeze).
+ *
+ * The settings UI and the run planner read this instead of downcasting to a concrete backend,
+ * so a future cloud adapter (#56) can declare what it supports without upper-layer rework.
+ */
+export interface BrowserProviderCapabilities {
+  screencast: boolean;
+  liveView: boolean;
+  /**
+   * How the provider persists a profile across sessions (Spec §4 frozen union):
+   * `encryptedState` (self-hosted today — encrypted state blob), `volume` / `managedRef`
+   * (cloud adapters), `none` (no profile concept).
+   */
+  persistentProfile: 'none' | 'encryptedState' | 'volume' | 'managedRef';
+  /** Can route through an egress proxy at all. */
+  proxy: boolean;
+  /** Can resolve DNS at the remote proxy side (`remoteDns`). */
+  proxyRemoteDns: boolean;
+  /** Emits structured challenge-detected / challenge-resolution events. */
+  captchaEvents: boolean;
+  /** Supports human-in-the-loop hand-off of an interactive challenge. */
+  hitlHandoff: boolean;
+  /** Exposes a raw CDP surface. */
+  cdp: boolean;
+  maxConcurrency: number;
+}
+
+/** The kinds of challenge a provider can report through the event stream. */
+export type ChallengeKind = 'slider' | 'captcha' | 'login' | 'unknown';
+
+/**
+ * A short-lived operator hand-off ticket for an interactive challenge (Issue #57).
+ * The frozen fields the UI needs to open the Live View and count down. `deadline` is ISO.
+ */
+export interface HandoffTicket {
+  ticketId: string;
+  /** True when the operator may interact directly in the Live View. */
+  interactive: boolean;
+  /** ISO deadline after which the hand-off auto-abandons. */
+  deadline: string;
+  ticketKind: 'challenge_resolution';
+  /** URL of the challenge / Live View surface. */
+  url: string;
+}
+
+/** Payload of the `challenge_detected` event. */
+export interface ChallengeDetectedPayload {
+  sessionId: string;
+  kind: ChallengeKind;
+  /** Registrable site domain the challenge fired on, when known. */
+  siteDomain?: string;
+  url?: string;
+  /** URL of the frame that hosts the challenge (a cross-origin child frame), when known. */
+  frameUrl?: string;
+  /** The challenge component/vendor family when the detector can identify it (e.g. `geetest`). */
+  vendor?: string;
+  /** Detector confidence in [0, 1]; absent when the detector does not score. */
+  confidence?: number;
+  detectedAt: string;
+  handoffTicket: HandoffTicket;
+}
+
+/** Payload of the `challenge_resolution` event. */
+export interface ChallengeResolutionPayload {
+  sessionId: string;
+  /** The `ticketId` from the originating {@link HandoffTicket}. */
+  ticketId: string;
+  /** `completed_trust` remembers device trust; `completed_once` skips it; `abandoned` gives up. */
+  resolution: 'completed_trust' | 'completed_once' | 'abandoned';
+  /** The challenge vendor carried over from the originating detection, when known. */
+  vendor?: string;
+  resolvedAt: string;
+}
+
+/**
+ * Picks the browser provider backend for a session (Issue #57).
+ *
+ * 1B (self-hosted) always returns `selfhost_playwright`; the frozen seam lets a future cloud
+ * adapter route by workspace/egress without changing callers.
+ */
+export interface BrowserRouteRequest {
+  workspaceId: string;
+  egressKind?: 'direct' | 'node' | 'pool';
+}
+
+export interface BrowserRoutePort {
+  route(request: BrowserRouteRequest): BrowserProviderKind;
+}
+
+/**
+ * The 1B default route: always self-hosted Playwright. Exported so a deployment that has no
+ * cloud router can wire `PlatformAdapters.browserRoute` with a real object instead of a stub.
+ */
+export const DEFAULT_SELFHOST_BROWSER_ROUTE: BrowserRoutePort = {
+  route: () => 'selfhost_playwright',
+};
 
 export interface BrowserActionResult {
   url: string;
@@ -65,6 +195,17 @@ export interface CreateBrowserSessionParams {
   maxDurationSec: number;
   /** Idle auto-release cap in seconds. */
   idleTimeoutSec: number;
+  /** Egress route for this session (Issue #57). Omitted = legacy direct behaviour. */
+  egress?: BrowserEgressSpec;
+  /** Consistent device environment to inject (Issue #57 M2). Omitted = provider default. */
+  deviceProfile?: DeviceProfileParams;
+  /**
+   * Extra registrable cookie domains to allow when exporting login state (Issue #57). Sourced
+   * from the matching site rule's `ProxyRuleView.trustCookieDomains`; when a run's egress
+   * switches pools the export must retain these associated-domain device-trust cookies instead
+   * of dropping them. Omitted = export only the primary site's cookies (legacy behaviour).
+   */
+  trustCookieDomains?: readonly string[];
 }
 
 export interface IssueLiveViewTicketParams {
@@ -77,6 +218,8 @@ export interface IssueLiveViewTicketParams {
 }
 
 export interface BrowserProviderPort {
+  /** Optional capability advertisement (Issue #57); a provider may omit it until it supports the flags. */
+  capabilities?: BrowserProviderCapabilities;
   createSession(params: CreateBrowserSessionParams): Promise<BrowserSessionHandle>;
   getSession(sessionId: string): Promise<BrowserSessionHandle | null>;
   releaseSession(sessionId: string, reason: string): Promise<void>;

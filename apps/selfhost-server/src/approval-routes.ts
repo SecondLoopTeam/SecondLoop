@@ -45,6 +45,8 @@ const BROWSER_CHECKPOINT_KINDS: ReadonlySet<string> = new Set([
   'local_network_access',
   'sensitive_action',
   'account_selection',
+  // Issue #57 M5: slider/captcha "安全验证" handoff.
+  'challenge',
 ]);
 
 /** Fields shared by every browser checkpoint, plus the per-kind whitelist. */
@@ -66,6 +68,9 @@ const BROWSER_KIND_FIELDS: Record<BrowserCheckpointKind, readonly string[]> = {
   sensitive_action: ['action', 'targetSite', 'intent', 'elementSummary'],
   // `candidates` is an array, projected separately below (not a string/number field).
   account_selection: [],
+  // Issue #57 M5: the slider/captcha `challenge` handoff carries its detected cue so the
+  // pending drawer can name it.
+  challenge: ['hint', 'challengeKind', 'vendor', 'confidence', 'frameUrl'],
 };
 
 /**

@@ -26,10 +26,12 @@ import { isAbsolute, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { promisify } from 'node:util';
 import {
+  BROWSER_IMAGE_INPUTS,
   browserImageTag,
   hashInputs,
   imageBuildArgs,
   imageProbeArgs,
+  inputDigest,
   sandboxImageTag,
   serverImageEnv,
 } from './dev-local-lib.mjs';
@@ -225,15 +227,13 @@ async function ensureSandboxImage() {
 async function ensureBrowserImage() {
   const stampDir = join(await sharedStateDir(), 'browser-image');
   await mkdir(stampDir, { recursive: true });
-  const inputs = [
-    'apps/browser-image/Dockerfile',
-    'apps/browser-image/package.json',
-    'apps/browser-image/entrypoint.mjs',
-  ];
+  const inputs = BROWSER_IMAGE_INPUTS;
   const parts = [];
   for (const input of inputs) {
-    const text = await readFile(join(ROOT, input), 'utf8').catch(() => null);
-    parts.push(`${input}:${text === null ? 'missing' : createHash('sha256').update(text).digest('hex')}`);
+    // Buffer, not `utf8`: the inputs are not all text, and a lossy decode would let an edit to
+    // a binary/font input keep the same content hash and never rebuild the image.
+    const bytes = await readFile(join(ROOT, input)).catch(() => null);
+    parts.push(inputDigest(input, bytes));
   }
   const wanted = hashInputs(parts);
   const stampPath = join(stampDir, `${wanted}.ok`);

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { BrowserProfileSummary, ProviderRole, SettingsResponse } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import type { ThemePreference } from '../theme.js';
+import { AntiBotSettings } from './AntiBotSettings.js';
 import { BrowserProfilesTab } from './BrowserProfilesTab.js';
 import { EnvVariablesTab } from './EnvVariablesTab.js';
 import { SettingsDialog, type SettingsDraft } from './SettingsDialog.js';
@@ -9,7 +10,7 @@ import { StorageSettings } from './StorageSettings.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
-export type SettingsSection = 'env' | 'accounts' | 'models' | 'storage';
+export type SettingsSection = 'env' | 'accounts' | 'proxy' | 'models' | 'storage';
 
 export interface SettingsCenterProps {
   section: SettingsSection;
@@ -61,9 +62,33 @@ function GlobeIcon({ size = 18, className }: { size?: number; className?: string
 const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: 'env', label: '环境变量' },
   { id: 'accounts', label: '网站账号' },
+  { id: 'proxy', label: '网络代理与反爬' },
   { id: 'models', label: '模型与外观' },
   { id: 'storage', label: '存储与清理' },
 ];
+
+/**
+ * The `lan` glyph the 网络代理与反爬 section needs.
+ *
+ * Copied verbatim from Material Symbols Outlined `lan.svg`, the glyph the Stitch design uses for
+ * this nav item; the shared icon set has no network mark.
+ */
+function LanIcon({ size = 18, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width={size}
+      height={size}
+      viewBox="0 -960 960 960"
+      fill="currentColor"
+      className={className}
+      style={{ flexShrink: 0, display: 'inline-block', verticalAlign: 'middle' }}
+    >
+      <path d="M120-80v-270h120v-160h210v-100H330v-270h300v270H510v100h210v160h120v270H540v-270h120v-100H300v100h120v270H120Zm270-590h180v-150H390v150ZM180-140h180v-150H180v150Zm420 0h180v-150H600v150ZM480-670ZM360-290Zm240 0Z" />
+    </svg>
+  );
+}
 
 /** The `hard_drive` glyph the storage section needs; the shared icon set has no storage mark. */
 function HardDriveIcon({ size = 18, className }: { size?: number; className?: string }) {
@@ -86,6 +111,7 @@ function HardDriveIcon({ size = 18, className }: { size?: number; className?: st
 function sectionIcon(id: SettingsSection) {
   if (id === 'env') return <Icon name="data_object" size={18} />;
   if (id === 'accounts') return <GlobeIcon size={18} />;
+  if (id === 'proxy') return <LanIcon size={18} />;
   if (id === 'storage') return <HardDriveIcon size={18} />;
   return <Icon name="tune" size={18} />;
 }
@@ -191,6 +217,7 @@ export function SettingsCenter(props: SettingsCenterProps) {
                     : { focusProfileKey: props.focusProfileKey })}
                 />
               ) : null}
+              {props.section === 'proxy' ? <AntiBotSettings /> : null}
               {props.section === 'models' ? (
                 props.settings === null ? (
                   <p className="font-body-sm text-body-sm text-text-secondary">正在加载模型凭据…</p>

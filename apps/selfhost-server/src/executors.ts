@@ -18,12 +18,15 @@ import type {
   InterpolateWarning,
   MediaKind,
   NodeBudget,
+  ProxyEgressRef,
+  ProxyRuleView,
   SecretVaultPort,
   SharedAssetMeta,
   StepNode,
 } from '@secondloop/core';
 import type { NodeExecutionContext, NodeOutcome } from '@secondloop/core';
 import { registerRunSecret } from '@secondloop/adapters-selfhost';
+import type { EgressPolicySnapshot } from '@secondloop/adapters-selfhost';
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
@@ -1259,12 +1262,16 @@ export async function startSandboxStep(
   for (const value of Object.values(secretParams)) registerRunSecret(context.runId, value);
 
   // Resolve the browser capability after environment resolution so a browser step's MCP
-  // context carries the same plain variable manifest (Issue #47 2A).
+  // context carries the same plain variable manifest (Issue #47 2A). Issue #57 M3a: the egress
+  // policy is frozen first and handed to the token, so the container a browser step gets is
+  // the one its proxy rules describe.
+  const proxyPolicy = await resolveProxyPolicy(deps, context);
   const browserMcp = await maybeIssueBrowserMcp(
     deps,
     context,
     supportsVision,
     environment.plain,
+    proxyPolicy,
   );
 
   // Claim the active-job row before the container can issue its first model/browser call
@@ -1389,7 +1396,7 @@ function profileIsExpired(expiresAt: string | undefined, now: number): boolean {
  * and has not expired; otherwise it is ignored (preflight only warns) so the run still starts
  * and the gateway can lazily inject the right site session at navigation time.
  */
-async function resolveExplicitBrowserProfileKey(
+export async function resolveExplicitBrowserProfileKey(
   deps: Dependencies,
   config: Record<string, unknown>,
 ): Promise<string | undefined> {
@@ -1399,6 +1406,12 @@ async function resolveExplicitBrowserProfileKey(
       ? rawProfileKey.trim()
       : undefined;
   if (explicit === undefined) return undefined;
+  // Issue #57 R9 P2: `device.*` is not a workflow account. The graph-save gate rejects it, but
+  // an already-stored hand-written/old draft can still reach here; abort loudly rather than
+  // loading a proxy-managed device-trust state into an automation session.
+  if (explicit.startsWith('device.')) {
+    throw new Error(`设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤（${explicit}）`);
+  }
   const store = deps.browserProfileStore;
   if (store === undefined) return undefined;
   const profile = await store
@@ -1430,14 +1443,18 @@ function browserMcpTokenTtlSec(): number {
  * an optional explicitly-bound profileKey. There is no step-level domain allowlist
  * (Issue #30): `allowedDomains` is always `[]` (public-open, profile whitelist still applies).
  */
-async function maybeIssueBrowserMcp(
+/**
+ * The browser tools a step's skill declares, or `undefined` when the step cannot use the
+ * browser at all (no skill, unreadable manifest).
+ *
+ * Shared by {@link resolveProxyPolicy} and {@link maybeIssueBrowserMcp} so "is this a browser
+ * step?" has exactly one answer: the egress policy must not be resolved for a text-only step
+ * (Issue #57 M3a), and the token must be issued on the same condition.
+ */
+async function stepBrowserTools(
   deps: Dependencies,
   context: NodeExecutionContext,
-  supportsVision: 'true' | 'false' | 'unknown',
-  plainEnv: Readonly<Record<string, string>> = {},
-): Promise<{ browserMcpUrl: string; browserMcpToken: string } | undefined> {
-  const gateway = deps.browserGateway;
-  if (gateway === undefined) return undefined;
+): Promise<readonly string[] | undefined> {
   const step = context.planned.node;
   const skillId = step.skillRef?.skillId;
   if (skillId === undefined) return undefined;
@@ -1461,12 +1478,219 @@ async function maybeIssueBrowserMcp(
     allowedTools = manifest.frontmatter.allowedTools;
   }
   if (variantHasScripts(variant) && !allowedTools.includes(SKILL_EVOLVE_TOOL_NAME)) {
-    allowedTools = [...allowedTools, SKILL_EVOLVE_TOOL_NAME];
+    return [...allowedTools, SKILL_EVOLVE_TOOL_NAME];
   }
+  return allowedTools;
+}
+
+/**
+ * Resolve the egress policy for one browser step (Issue #57 M3a, Spec §6).
+ *
+ * Runs between environment resolution and browser-token issuance, so the frozen route travels
+ * with the token into `ensureSession` / `createSession`. Three properties matter:
+ *
+ * - a non-browser step returns `undefined` without touching the proxy store, mirroring
+ *   `maybeIssueBrowserMcp`'s early return, so a text-only step's dispatch is unchanged;
+ * - a snapshot exists as soon as *anything* can route through a proxy (a non-direct global
+ *   default, or an enabled site rule that names a node/pool) — a single proxied site is enough,
+ *   because Chromium's proxy is per session and the relay decides per hostname; with no proxy
+ *   configured there is no snapshot at all, which is what keeps the container byte-identical;
+ * - the two version stamps are what the audit / event payloads quote, so a run can be traced
+ *   back to the settings snapshot it was planned against.
+ */
+export async function resolveProxyPolicy(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+): Promise<EgressPolicySnapshot | undefined> {
+  const store = deps.proxy;
+  if (store === undefined) return undefined;
+  if (deps.browserGateway === undefined) return undefined;
+  if (!skillDeclaresBrowserTools((await stepBrowserTools(deps, context)) ?? [])) return undefined;
+
+  const workspaceId = deps.config.workspaceId;
+  // Issue #57 R4 P1-8 (fail-closed): a failed settings/rules read must abort the step rather
+  // than silently degrade to a direct route — that would leak the host's real egress IP for a
+  // step the operator configured to leave through a proxy.
+  let settings: Awaited<ReturnType<typeof store.getGlobalSettings>>;
+  let rules: Awaited<ReturnType<typeof store.listRules>>;
+  try {
+    [settings, rules] = await Promise.all([
+      store.getGlobalSettings(workspaceId),
+      store.listRules(workspaceId),
+    ]);
+  } catch (error) {
+    throw new Error(
+      `读取代理与反爬配置失败，已按 fail-closed 中止本次运行：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const defaultEgress = settings?.defaultEgress ?? { kind: 'direct' as const };
+  const enabledRules = rules.filter((rule) => rule.enabled !== false);
+  const relayed =
+    defaultEgress.kind !== 'direct' ||
+    enabledRules.some((rule) => rule.targetKind !== 'direct');
+  // No proxy anywhere: no snapshot, so the token carries no egress and the container is exactly
+  // the pre-Issue-57 container (zero regression, not "direct mode".)
+  if (!relayed) return undefined;
+  // Issue #57 R4 P0-5: an explicit account binding names the sticky subject, so a pool keeps
+  // one exit node per account instead of collapsing every site in the workspace onto
+  // `workspace:<id>`.
+  const subjectKey = await resolveExplicitBrowserProfileKey(deps, context.planned.effectiveConfig);
+  const relayPort = deps.config.egressRelayPort;
+  const ruleSetVersion = createHash('sha256')
+    .update(JSON.stringify(enabledRules))
+    .digest('hex')
+    .slice(0, 16);
+  // Issue #57 R4 P1-8: `remoteDns` describes every routed target (workspace default plus the
+  // enabled site rules, including pool members), not just the global default. Only when every
+  // routed node resolves DNS remotely is the session labelled class R; any local-DNS or pool
+  // member keeps the stricter class L tier.
+  const remoteDns = await routedTargetsUseRemoteDns(
+    store,
+    workspaceId,
+    defaultEgress,
+    enabledRules,
+  );
+
+  return {
+    mode: 'relay',
+    relayPort,
+    ruleSetVersion,
+    settingsVersion: settings?.updatedAt ?? 'unset',
+    kind: defaultEgress.kind,
+    ...(defaultEgress.kind === 'direct' || defaultEgress.targetId === undefined
+      ? {}
+      : { targetId: defaultEgress.targetId }),
+    ...(subjectKey === undefined ? {} : { subjectKey }),
+    ...(remoteDns ? { remoteDns: true } : {}),
+  };
+}
+
+/**
+ * Whether every routed proxy target (global default + enabled site rules, expanding pools to
+ * their member nodes / template gateway) is a remote-DNS node (`remote_dns = true`).
+ *
+ * Any DB read error propagates so the caller fails closed instead of downgrading the session
+ * tier silently. A missing/disabled target, an empty pool or an empty routed set answers
+ * `false` — the conservative class L classification.
+ */
+export async function routedTargetsUseRemoteDns(
+  store: NonNullable<Dependencies['proxy']>,
+  workspaceId: string,
+  defaultEgress: ProxyEgressRef,
+  enabledRules: readonly ProxyRuleView[],
+): Promise<boolean> {
+  const targets: Array<{ kind: string; targetId: string }> = [];
+  const addTarget = (kind: string, targetId: string | null | undefined): void => {
+    if (targetId === null || targetId === undefined || targetId === '') return;
+    if (kind === 'node' || kind === 'pool') targets.push({ kind, targetId });
+  };
+  addTarget(defaultEgress.kind, defaultEgress.targetId);
+  for (const rule of enabledRules) addTarget(rule.targetKind, rule.targetId);
+  if (targets.length === 0) return false;
+
+  for (const target of targets) {
+    if (!(await resolveTargetRemoteDns(store, workspaceId, target.kind, target.targetId))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether *this one* routed target (node / pool / direct) is a remote-DNS route.
+ *
+ * Shared by the session-wide all-AND check above and the per-rule annotation `deps.ts` puts on
+ * the relay rules, so the relay can stamp `remoteDns`/`tier` from the route a CONNECT actually
+ * hit instead of from the session-level summary (Issue #57 R6 follow-up).
+ */
+export async function resolveTargetRemoteDns(
+  store: NonNullable<Dependencies['proxy']>,
+  workspaceId: string,
+  targetKind: string,
+  targetId: string | null | undefined,
+): Promise<boolean> {
+  if (targetId === null || targetId === undefined || targetId === '') return false;
+  if (targetKind === 'node') {
+    const node = await store.getNode(workspaceId, targetId);
+    return node !== null && node.enabled && node.remoteDns === true;
+  }
+  if (targetKind === 'pool') {
+    const pool = await store.getPool(workspaceId, targetId);
+    if (pool === null || !pool.enabled) return false;
+    if (pool.mode === 'dynamic_template') {
+      if (pool.templateNodeId === undefined || pool.templateNodeId === '') return false;
+      const node = await store.getNode(workspaceId, pool.templateNodeId);
+      return node !== null && node.enabled && node.remoteDns === true;
+    }
+    const enabledMembers: string[] = [];
+    for (const member of pool.nodes) {
+      const node = await store.getNode(workspaceId, member.nodeId);
+      if (node !== null && node.enabled) enabledMembers.push(member.nodeId);
+    }
+    if (enabledMembers.length === 0) return false;
+    for (const memberId of enabledMembers) {
+      const node = await store.getNode(workspaceId, memberId);
+      if (node === null || !node.remoteDns) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+async function maybeIssueBrowserMcp(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+  supportsVision: 'true' | 'false' | 'unknown',
+  plainEnv: Readonly<Record<string, string>> = {},
+  egress?: EgressPolicySnapshot,
+): Promise<{ browserMcpUrl: string; browserMcpToken: string } | undefined> {
+  const gateway = deps.browserGateway;
+  if (gateway === undefined) return undefined;
+  const step = context.planned.node;
+  if (step.skillRef?.skillId === undefined) return undefined;
+
+  const allowedTools = await stepBrowserTools(deps, context);
+  if (allowedTools === undefined) return undefined;
   if (!skillDeclaresBrowserTools(allowedTools)) return undefined;
 
   const config = context.planned.effectiveConfig;
   const profileKey = await resolveExplicitBrowserProfileKey(deps, config);
+  // Issue #57 M5 / M3 final wiring: the enabled site rules ride the token to the gateway.
+  // `humanizePacing` is the workspace-wide global default (`settings.humanizeDefault`), while
+  // `pacingDomains` turns pacing on for specific sites; the gateway ORs the two. `trustCookieDomainsByPattern`
+  // is the rule pattern → associated-domain cookie allowlist, so the gateway can pick the list
+  // matching the session's actual target domain. All three come from the server-side snapshot
+  // only — a tool argument can never widen any of them.
+  // Issue #57 R4 P1-8: a failed settings/rules read fails closed rather than silently running
+  // the step without its site-scoped protections.
+  let siteRules: ProxyRuleView[];
+  let humanizeDefault = false;
+  if (deps.proxy === undefined) {
+    siteRules = [];
+  } else {
+    try {
+      const settings = await deps.proxy.getGlobalSettings(deps.config.workspaceId);
+      humanizeDefault = settings?.humanizeDefault === true;
+      siteRules = (await deps.proxy.listRules(deps.config.workspaceId)).filter(
+        (rule) => rule.enabled !== false,
+      );
+    } catch (error) {
+      throw new Error(
+        `读取站点代理规则或全局拟人化设置失败，已按 fail-closed 中止浏览器会话创建：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+  const pacingDomains = siteRules
+    .filter((rule) => rule.humanizePacing === true)
+    .map((rule) => rule.pattern);
+  const trustCookieDomainsByPattern: Record<string, string[]> = {};
+  for (const rule of siteRules) {
+    if (!Array.isArray(rule.trustCookieDomains) || rule.trustCookieDomains.length === 0) continue;
+    trustCookieDomainsByPattern[rule.pattern] = [...rule.trustCookieDomains];
+  }
+  const hasTrustCookieDomains = Object.keys(trustCookieDomainsByPattern).length > 0;
 
   const issued = gateway.issueToken({
     actorId: deps.config.actorId,
@@ -1484,6 +1708,13 @@ async function maybeIssueBrowserMcp(
     allowedDomains: [],
     // Issue #26: the gateway gates SoM annotation / coordinate click on this per-step value.
     supportsVision,
+    // Issue #57 M3a: the frozen egress policy rides the token so `ensureSession` creates the
+    // session with the route this step was planned for.
+    ...(egress === undefined ? {} : { egress }),
+    // R3 P1-7: the workspace global default; site `pacingDomains` below are OR'd with it.
+    humanizePacing: humanizeDefault,
+    ...(pacingDomains.length === 0 ? {} : { pacingDomains }),
+    ...(hasTrustCookieDomains ? { trustCookieDomainsByPattern } : {}),
     ttlSec: browserMcpTokenTtlSec(),
     // Issue #47 2A: the Browser Agent sees the same resolved plain variable list as the step.
     ...(Object.keys(plainEnv).length === 0 ? {} : { plainEnv }),

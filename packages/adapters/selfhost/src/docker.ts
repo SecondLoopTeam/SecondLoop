@@ -75,6 +75,16 @@ export interface ContainerSpec {
   portBindings?: Record<string, { hostIp: string; hostPort?: number }>;
   /** Discovery/cleanup labels, e.g. `{ 'secondloop.role': 'browser-session' }`. */
   labels?: Record<string, string>;
+  /**
+   * Extra `/etc/hosts` entries (`HostConfig.ExtraHosts`), e.g.
+   * `['host.docker.internal:host-gateway']` (Issue #57 M3a).
+   *
+   * Docker Desktop and OrbStack already resolve `host.docker.internal`, but native Linux Docker
+   * does not: `host-gateway` is the special value that maps it to the daemon's bridge gateway,
+   * which is how the browser container reaches the control-plane egress relay there. Absent
+   * leaves the container's hosts file untouched, so a direct-mode container is unchanged.
+   */
+  extraHosts?: string[];
 }
 
 export interface ContainerState {
@@ -136,6 +146,14 @@ const FIXED_CONTAINER_RUNTIME_ENV_KEYS: ReadonlySet<string> = new Set([
   'SECONDLOOP_BROWSER_MCP_TIMEOUT_MS',
   // Browser-session containers only: per-session CDP forwarder bearer token.
   'BROWSER_CDP_TOKEN',
+  // Browser-session containers only: presentation mode (`headless` | `headful`, Issue #57 M2).
+  'BROWSER_MODE',
+  // Issue #57 M3a egress relay coordinates. Deliberately only coordinates: the in-container
+  // SOCKS5 entry, the host it dials and the relay port. A proxy credential must never appear
+  // in this allowlist, which is why the relay (not the container) holds the vault.
+  'BROWSER_EGRESS_PORT',
+  'BROWSER_EGRESS_HOST',
+  'BROWSER_EGRESS_RELAY_PORT',
 ]);
 
 /** Dynamic env namespaces the control plane is allowed to project into a container. */
@@ -154,10 +172,17 @@ export function isAllowedContainerEnvKey(key: string): boolean {
  * Build the exact `Env` entries sent to Docker: fixed runtime variables plus the two explicit
  * variable whitelists. Everything else — including any host `process.env` key a caller might
  * accidentally spread into `spec.env` — is dropped rather than forwarded.
+ *
+ * `BROWSER_MODE` is additionally value-restricted to the closed `headless` | `headful` set, so
+ * the allowlist can never be turned into a carrier for arbitrary entrypoint values.
  */
 export function containerEnvEntries(env: Record<string, string>): Array<[string, string]> {
   return Object.entries(env)
-    .filter(([key]) => isAllowedContainerEnvKey(key))
+    .filter(([key, value]) => {
+      if (!isAllowedContainerEnvKey(key)) return false;
+      if (key === 'BROWSER_MODE') return value === 'headless' || value === 'headful';
+      return true;
+    })
     .map(([key, value]) => [key, value] as [string, string]);
 }
 
@@ -280,6 +305,9 @@ export function createDockerEngine(options: DockerEngineOptions): DockerEngine {
           // Chromium needs a large /dev/shm; the skill sandbox must keep the daemon default.
           ...(spec.shmSizeMb === undefined ? {} : { ShmSize: spec.shmSizeMb * 1024 * 1024 }),
           ...(Object.keys(portBindings).length === 0 ? {} : { PortBindings: portBindings }),
+          ...(spec.extraHosts === undefined || spec.extraHosts.length === 0
+            ? {}
+            : { ExtraHosts: [...spec.extraHosts] }),
           CapDrop: ['ALL'],
           SecurityOpt: ['no-new-privileges:true'],
           NetworkMode: spec.network ?? 'bridge',

@@ -227,9 +227,18 @@ connect();window.addEventListener('resize',layout);
 // Issue #26: accept a click-location highlight from the same-origin parent only. A foreign
 // origin, or any other message shape, is ignored so a third-party page can never paint here.
 window.addEventListener('message',function(e){if(e.origin!==location.origin)return;const d=e.data;if(d===null||typeof d!=='object'||d.type!=='secondloop-live-view-highlight')return;const nx=Number(d.nx),ny=Number(d.ny);if(!isFinite(nx)||!isFinite(ny))return;startHighlight(nx,ny);});
-cv.addEventListener('mousedown',e=>{const c=coords(e);send({type:'mouse',event:{type:'mousePressed',x:c.x,y:c.y,button:'left',clickCount:e.detail||1,modifiers:e.ctrlKey?2:0}});});
-cv.addEventListener('mouseup',e=>{const c=coords(e);send({type:'mouse',event:{type:'mouseReleased',x:c.x,y:c.y,button:'left',clickCount:e.detail||1}});});
-cv.addEventListener('mousemove',e=>{const c=coords(e);send({type:'mouse',event:{type:'mouseMoved',x:c.x,y:c.y,button:'none'}});});
+// Issue #57 M5 P0-1: a drag only tracks when the buttons bitmask is forwarded. The pressed
+// flag remembers the held state so mouseMoved keeps buttons=1 even if the browser reports
+// e.buttons=0 mid-drag, and so a mouseleave/blur can release a stuck press.
+let pressed=false,lastX=0,lastY=0;
+function mouseButtonState(e){const bits=e.buttons||0;return {button:(bits&1)?'left':'none',buttons:bits};}
+cv.addEventListener('mousedown',e=>{const c=coords(e);lastX=c.x;lastY=c.y;pressed=true;send({type:'mouse',event:{type:'mousePressed',x:c.x,y:c.y,button:'left',buttons:1,clickCount:e.detail||1,modifiers:e.ctrlKey?2:0}});});
+cv.addEventListener('mouseup',e=>{const c=coords(e);lastX=c.x;lastY=c.y;pressed=false;send({type:'mouse',event:{type:'mouseReleased',x:c.x,y:c.y,button:'left',buttons:0,clickCount:e.detail||1}});});
+cv.addEventListener('mousemove',e=>{const c=coords(e);lastX=c.x;lastY=c.y;const b=mouseButtonState(e);send({type:'mouse',event:{type:'mouseMoved',x:c.x,y:c.y,button:b.button,buttons:pressed?1:b.buttons}});});
+// A drag that leaves the canvas or loses window focus must not stay stuck down: release it.
+function releaseIfPressed(){if(!pressed)return;pressed=false;send({type:'mouse',event:{type:'mouseReleased',x:lastX,y:lastY,button:'left',buttons:0,clickCount:1}});}
+cv.addEventListener('mouseleave',releaseIfPressed);
+window.addEventListener('blur',releaseIfPressed);
 cv.addEventListener('wheel',e=>{e.preventDefault();const c=coords(e);send({type:'wheel',x:c.x,y:c.y,deltaX:e.deltaX,deltaY:e.deltaY});},{passive:false});
 function mods(e){return (e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0);}
 document.addEventListener('keydown',e=>{const c=coords({clientX:0,clientY:0});send({type:'key',event:{type:'keyDown',key:e.key,code:e.code,keyCode:e.keyCode,text:(e.key.length===1?e.key:undefined),modifiers:mods(e)}});if(e.key.length===1){e.preventDefault();}});
@@ -522,8 +531,16 @@ async function dispatchCdpInput(session: CDPSession, message: unknown): Promise<
         x: numberOr(event.x, 0),
         y: numberOr(event.y, 0),
         button: (typeof event.button === 'string' ? event.button : 'left') as 'left' | 'right' | 'middle',
+        // Issue #57 M5: a drag only tracks when mouseMoved carries the held-button bitmask.
+        // mousePressed forces the left button down (1), mouseReleased clears it (0); a moved
+        // event forwards whatever `e.buttons` the browser UI reported so a slider drag stays
+        // pressed from mousedown to mouseup.
         buttons:
-          mapped === 'mousePressed' ? 1 : mapped === 'mouseReleased' ? 0 : 0,
+          mapped === 'mousePressed'
+            ? 1
+            : mapped === 'mouseReleased'
+              ? 0
+              : numberOr(event.buttons, 0),
         clickCount: numberOr(event.clickCount, 1),
         modifiers: numberOr(event.modifiers, 0),
       });

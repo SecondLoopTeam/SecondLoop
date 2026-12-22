@@ -179,6 +179,12 @@ function harness(options: {
   liveViewBridge?: { page: unknown; context: unknown };
   /** Ticket interactivity, so the close-code test can exercise the read-only hub branch too. */
   interactive?: boolean;
+  /**
+   * Site-rule rows returned by the fake proxy. Undefined keeps `deps.proxy` absent (so every
+   * existing route keeps its "proxy not configured" behaviour); a value adds a fake
+   * `listRules` for the `trustCookieDomains` allowlist tests (Issue #57 M5 P2-4).
+   */
+  proxyRules?: Array<{ pattern: string; enabled?: boolean; trustCookieDomains?: string[] }>;
 }): RouteHarness {
   const triggered: string[] = [];
   const released: string[] = [];
@@ -514,6 +520,9 @@ function harness(options: {
         );
       },
     },
+    ...(options.proxyRules === undefined
+      ? {}
+      : { proxy: { listRules: async () => options.proxyRules ?? [] } }),
   } as unknown as Dependencies;
 
   return {
@@ -665,6 +674,25 @@ describe('POST /sessions/:id/complete-login', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ code: 'profile_mismatch' });
   });
+
+  it('rejects a device.* profileKey with 400 and persists nothing', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'device.douyin.com',
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: 'device_trust_key_forbidden',
+      error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+    });
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.resumedLogins).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+  });
 });
 
 describe('GET /sessions/suspended — suspended-takeover queue (Issue #52 B-2)', () => {
@@ -740,6 +768,122 @@ describe('POST /profiles validation', () => {
       }),
     );
     expect(response.status).toBe(400);
+  });
+});
+
+describe('device.* keys are rejected by the website-account profile routes', () => {
+  it('rejects GET/PUT/PATCH/DELETE on device.<domain> without touching the profile store', async () => {
+    const state = harness({});
+    const profileStore = state.deps.browserProfileStore as unknown as Record<
+      string,
+      (...args: unknown[]) => unknown
+    >;
+    const storeCalls: string[] = [];
+    for (const method of [
+      'getProfile',
+      'upsertProfile',
+      'saveEncryptedState',
+      'markStatus',
+      'deleteProfile',
+    ]) {
+      const original = profileStore[method]!;
+      profileStore[method] = (...args: unknown[]) => {
+        storeCalls.push(method);
+        return original(...args);
+      };
+    }
+    const routes = createBrowserRoutes(state.deps);
+    const deviceKey = 'device.douyin.com';
+
+    // A normal profile key still reads fine (the guard is device-prefix specific).
+    const normal = await routes.api.request(
+      new Request('http://127.0.0.1/profiles/github', { method: 'GET' }),
+    );
+    expect(normal.status).toBe(200);
+    storeCalls.length = 0;
+
+    const getRes = await routes.api.request(
+      new Request(`http://127.0.0.1/profiles/${deviceKey}`, { method: 'GET' }),
+    );
+    expect(getRes.status).toBe(400);
+    expect(await getRes.json()).toMatchObject({
+      code: 'device_trust_key_forbidden',
+      error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+    });
+    expect(storeCalls).toEqual([]);
+
+    const putRes = await routes.api.request(
+      new Request(`http://127.0.0.1/profiles/${deviceKey}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          displayName: 'x',
+          startUrl: 'https://douyin.com',
+          allowedDomains: ['douyin.com'],
+        }),
+      }),
+    );
+    expect(putRes.status).toBe(400);
+    expect(await putRes.json()).toMatchObject({
+      code: 'device_trust_key_forbidden',
+      error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+    });
+    expect(storeCalls).toEqual([]);
+
+    let patched = false;
+    (state.deps as unknown as Record<string, unknown>).browserAccount = {
+      updateMetadata: async () => {
+        patched = true;
+        throw new Error('should not be called');
+      },
+    };
+    const patchRes = await routes.api.request(
+      new Request(`http://127.0.0.1/profiles/${deviceKey}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ alias: 'x' }),
+      }),
+    );
+    expect(patchRes.status).toBe(400);
+    expect(await patchRes.json()).toMatchObject({ code: 'device_trust_key_forbidden' });
+    expect(patched).toBe(false);
+    expect(storeCalls).toEqual([]);
+
+    const deleteRes = await routes.api.request(
+      new Request(`http://127.0.0.1/profiles/${deviceKey}`, { method: 'DELETE' }),
+    );
+    expect(deleteRes.status).toBe(400);
+    expect(await deleteRes.json()).toMatchObject({ code: 'device_trust_key_forbidden' });
+    expect(storeCalls).toEqual([]);
+
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.markedStatuses).toHaveLength(0);
+  });
+
+  it('rejects POST /profiles with a device.<domain> key without persisting', async () => {
+    const state = harness({});
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      new Request('http://127.0.0.1/profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          profileKey: 'device.douyin.com',
+          displayName: 'x',
+          startUrl: 'https://www.douyin.com',
+          allowedDomains: ['douyin.com', '*.douyin.com'],
+        }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: 'device_trust_key_forbidden',
+      error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+    });
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.markedStatuses).toHaveLength(0);
   });
 });
 
@@ -1138,6 +1282,31 @@ describe('POST /sessions/:id/complete-login — implicit site session', () => {
 });
 
 describe('POST /sessions/:id/interruption-decision', () => {
+  it('browser_login rejects a device.* profileKey with 400 and persists nothing', async () => {
+    const state = harness({
+      sessionHandle: anonymousSession(),
+      currentUrl: 'https://www.douyin.com/user/abc',
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-1',
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+        profileKey: 'device.douyin.com',
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: 'device_trust_key_forbidden',
+      error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+    });
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.resolvedInterruptions).toHaveLength(0);
+    expect(state.resumedClocks).toHaveLength(0);
+  });
+
   it('browser_login + login_completed saves the implicit site session and resolves the waiting login', async () => {
     const state = harness({
       sessionHandle: anonymousSession(),
@@ -1335,6 +1504,209 @@ describe('POST /sessions/:id/interruption-decision', () => {
       }),
     );
     expect(response.status).toBe(400);
+  });
+});
+
+describe('POST /sessions/:id/trust-now — device trust persistence (Issue #57 M5 / R3 P1-9)', () => {
+  async function trustNow(
+    routes: ReturnType<typeof createBrowserRoutes>,
+    body: Record<string, unknown> = {},
+  ): Promise<Response> {
+    return routes.api.request(jsonRequest('/sessions/sess-1/trust-now', 'POST', body));
+  }
+
+  it('writes device.<domain> and reports trustSaved:true, then resumes the parked challenge', async () => {
+    const state = harness({
+      currentUrl: 'https://www.douyin.com/user/1',
+      proxyRules: [
+        { pattern: 'douyin.com', trustCookieDomains: ['bytedance.com', '*.bytedance.com'] },
+      ],
+    });
+    const response = await trustNow(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      resolved: true,
+      decision: 'challenge_solved_trust',
+      trustSaved: true,
+      profileKey: 'device.douyin.com',
+    });
+    expect(state.savedStates).toHaveLength(1);
+    expect(state.savedStates[0]).toMatchObject({
+      profileKey: 'device.douyin.com',
+      expectedVersion: 0,
+    });
+    expect(state.upsertedProfiles[0]).toMatchObject({
+      profileKey: 'device.douyin.com',
+      displayName: 'douyin.com',
+      allowedDomains: ['douyin.com', '*.douyin.com'],
+    });
+    // P2-4: the associated-domain allowlist comes from the same matchesProxyDomainPattern engine.
+    expect(state.exportStateCalls[0]?.options).toMatchObject({
+      allowedDomains: ['douyin.com', '*.douyin.com'],
+      trustCookieDomains: ['bytedance.com', '*.bytedance.com'],
+    });
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'challenge', outcome: 'challenge_solved_trust' },
+    ]);
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
+  });
+
+  it('matches a wildcard rule with the core matcher (bare apex host is not a *. match)', async () => {
+    // P2-4: guards against a second hand-rolled matcher drifting from selectEgress/preflight.
+    const sub = harness({
+      currentUrl: 'https://www.douyin.com/user/1',
+      proxyRules: [{ pattern: '*.douyin.com', trustCookieDomains: ['sub.test'] }],
+    });
+    await trustNow(createBrowserRoutes(sub.deps));
+    expect(sub.exportStateCalls[0]?.options?.['trustCookieDomains']).toEqual(['sub.test']);
+
+    const apex = harness({
+      currentUrl: 'https://douyin.com/user/1',
+      proxyRules: [{ pattern: '*.douyin.com', trustCookieDomains: ['sub.test'] }],
+    });
+    await trustNow(createBrowserRoutes(apex.deps));
+    expect(apex.exportStateCalls[0]?.options?.['trustCookieDomains']).toBeUndefined();
+  });
+
+  it('rejects a non-web, empty or local page with 400 and leaves the challenge parked', async () => {
+    for (const currentUrl of [null, '', 'ftp://example.com/x', 'http://localhost:3000/x']) {
+      const state = harness({ currentUrl });
+      const response = await trustNow(createBrowserRoutes(state.deps));
+      expect(response.status, `currentUrl=${String(currentUrl)}`).toBe(400);
+      expect(state.savedStates).toHaveLength(0);
+      expect(state.resolvedInterruptions).toHaveLength(0);
+    }
+  });
+
+  it('never overwrites an account profile or a site session with the device key', async () => {
+    const state = harness({
+      currentUrl: 'https://www.github.com/settings',
+      profiles: { 'profile.github': { profileKey: 'profile.github', stateVersion: 9 } },
+    });
+    const response = await trustNow(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.savedStates.every((row) => String(row.profileKey).startsWith('device.'))).toBe(
+      true,
+    );
+    expect(state.savedStates[0]).toMatchObject({ profileKey: 'device.github.com' });
+    expect(
+      state.upsertedProfiles.every((row) => String(row.profileKey).startsWith('device.')),
+    ).toBe(true);
+    // The account row itself is never touched by a device-trust save.
+    expect(state.savedStates.some((row) => row.profileKey === 'profile.github')).toBe(false);
+  });
+});
+
+describe('POST /sessions/:id/interruption-decision — challenge decisions (Issue #57 M5 / R3 P1-9)', () => {
+  async function decide(
+    routes: ReturnType<typeof createBrowserRoutes>,
+    body: Record<string, unknown>,
+  ): Promise<Response> {
+    return routes.api.request(jsonRequest('/sessions/sess-1/interruption-decision', 'POST', body));
+  }
+
+  it('challenge_solved_once resumes without persisting device trust', async () => {
+    const state = harness({});
+    const response = await decide(createBrowserRoutes(state.deps), {
+      checkpointId: 'cp-1',
+      checkpointKind: 'challenge',
+      decision: 'challenge_solved_once',
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      resolved: true,
+      decision: 'challenge_solved_once',
+      trustSaved: false,
+    });
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.upsertedProfiles).toHaveLength(0);
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-1', outcome: 'challenge_solved_once' },
+    ]);
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
+  });
+
+  it('challenge_solved_trust persists device.<domain> first and reports trustSaved:true', async () => {
+    const state = harness({ currentUrl: 'https://www.douyin.com/user/1' });
+    const response = await decide(createBrowserRoutes(state.deps), {
+      checkpointId: 'cp-1',
+      checkpointKind: 'challenge',
+      decision: 'challenge_solved_trust',
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      resolved: true,
+      decision: 'challenge_solved_trust',
+      trustSaved: true,
+      profileKey: 'device.douyin.com',
+    });
+    expect(state.savedStates[0]).toMatchObject({ profileKey: 'device.douyin.com' });
+    expect(state.resolvedInterruptions[0]?.outcome).toBe('challenge_solved_trust');
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
+  });
+
+  it('challenge_solved_trust still resumes but reports trustSaved:false when the page is unusable', async () => {
+    const state = harness({ currentUrl: null });
+    const response = await decide(createBrowserRoutes(state.deps), {
+      checkpointKind: 'challenge',
+      decision: 'challenge_solved_trust',
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ resolved: true, trustSaved: false });
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
+  });
+
+  it('stopped resumes the step clock too (P1-9 regression)', async () => {
+    const state = harness({});
+    const response = await decide(createBrowserRoutes(state.deps), {
+      checkpointId: 'cp-1',
+      checkpointKind: 'challenge',
+      decision: 'stopped',
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ decision: 'stopped' });
+    expect(state.resolvedInterruptions).toEqual([
+      { sessionId: 'sess-1', selector: 'cp-1', outcome: 'stopped' },
+    ]);
+    expect(state.savedStates).toHaveLength(0);
+    // Before the fix this branch returned without resuming, leaving the run's clock paused.
+    expect(state.resumedClocks).toContainEqual({ runId: 'run-1', nodeId: 'step-1', attempt: 1 });
+  });
+
+  it('rejects an unknown challenge decision with a Chinese 400', async () => {
+    const state = harness({});
+    const response = await decide(createBrowserRoutes(state.deps), {
+      checkpointKind: 'challenge',
+      decision: 'accept',
+    });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toContain(
+      'challenge_solved_once',
+    );
+    expect(state.resolvedInterruptions).toHaveLength(0);
+  });
+});
+
+describe('abort — device-trust export boundary (Issue #57 M5 / R3 P0-5 skeleton)', () => {
+  it('delegates the abort release to releaseJobSession and writes no device-trust row itself', async () => {
+    // Skeleton only: the device-trust export on release lives in the gateway's
+    // exportDeviceTrustOnRelease (suppress rules pending M5-B-2). The route-side contract
+    // asserted here is that the abort delegates to releaseJobSession and never persists a
+    // `device.*` profile on its own.
+    const state = harness({
+      events: [checkpoint('run-1', 'step-1', false)],
+      currentUrl: 'https://www.douyin.com/user/1',
+    });
+    const response = await abortCheckpoint(createBrowserRoutes(state.deps));
+    expect(response.status).toBe(200);
+    expect(state.browserReleased).toEqual(['login_aborted_by_operator']);
+    expect(
+      state.savedStates.filter((row) => String(row.profileKey).startsWith('device.')),
+    ).toHaveLength(0);
   });
 });
 

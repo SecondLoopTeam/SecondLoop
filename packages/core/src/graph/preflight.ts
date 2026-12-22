@@ -4,17 +4,19 @@ import type {
   SkillSummary,
 } from '../api/contract.js';
 import type { BrowserProfileSummary } from '../contracts/browser.js';
-import { skillDeclaresBrowserTools } from '../contracts/browser.js';
+import { normalizeHostname, skillDeclaresBrowserTools } from '../contracts/browser.js';
 import type { GraphIR, StepNode } from '../contracts/graph.js';
 import type {
   PreflightAction,
   PreflightBrowserAccount,
   PreflightInput,
   PreflightItem,
+  PreflightProxyInput,
   PreflightReport,
 } from '../contracts/preflight.js';
 import type { TypeDiagnostic } from '../contracts/mutation.js';
 import { registrableDomain } from '../contracts/site-domain.js';
+import { matchesProxyDomainPattern } from '../ports/proxy-rules.js';
 import { normalizeBlackboard, secretParamKeys } from './blackboard.js';
 import { describeGraphIssue, describeTypeDiagnostic, graphIssueCategoryLabel } from './humanize.js';
 import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topology.js';
@@ -224,6 +226,11 @@ function toRegistrableDomains(hosts: readonly string[]): string[] {
 
 /** The registrable domains a browser step declares it is targeting, from its config. */
 function nodeTargetDomains(node: StepNode): string[] {
+  return toRegistrableDomains(rawNodeTargetValues(node));
+}
+
+/** Every raw target string a browser step declares (URLs or bare hosts), before folding. */
+function rawNodeTargetValues(node: StepNode): string[] {
   const config = node.config;
   const hosts: string[] = [];
   for (const key of ['targetUrl', 'url'] as const) {
@@ -233,10 +240,39 @@ function nodeTargetDomains(node: StepNode): string[] {
   for (const key of ['domainBindings', 'allowedDomains'] as const) {
     const raw = config[key];
     if (Array.isArray(raw)) {
-      for (const entry of raw) if (typeof entry === 'string') hosts.push(entry);
+      for (const entry of raw) if (typeof entry === 'string' && entry.trim() !== '') hosts.push(entry.trim());
     }
   }
-  return toRegistrableDomains(hosts);
+  return hosts;
+}
+
+/**
+ * The raw host names a browser step targets, canonicalized to a bare lowercase host.
+ *
+ * Kept alongside {@link nodeTargetDomains} so the proxy rule matcher can see both the full
+ * host (`www.douyin.com`) and the registrable domain (`douyin.com`): a `*.douyin.com` rule
+ * matches the host, a `douyin.com` rule matches the folded domain.
+ */
+function nodeTargetHosts(node: StepNode): string[] {
+  const out: string[] = [];
+  for (const value of rawNodeTargetValues(node)) {
+    const host = hostFromValue(value);
+    if (host !== null && !out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
+function hostFromValue(value: string): string | null {
+  const raw = value.trim();
+  if (raw === '') return null;
+  try {
+    const url = new URL(raw.includes('://') ? raw : `http://${raw}`);
+    const host = normalizeHostname(url.hostname);
+    return host === '' ? null : host;
+  } catch {
+    const host = normalizeHostname(raw);
+    return host === '' ? null : host;
+  }
 }
 
 /** The registrable domains an account environment is logged into (incl. legacy `auto.` rows). */
@@ -315,8 +351,84 @@ function unboundAccountFindings(
   return blocks;
 }
 
+/**
+ * The Issue #57 proxy findings for one browser step.
+ *
+ * A site that explicitly binds an unavailable proxy/pool is a hard `block`: running anyway
+ * would silently fall back and leak the real egress IP, which the security red line forbids.
+ * An unavailable *global default* is only a `suggest`: a site may bind its own working egress
+ * or go direct. In both cases the action opens the settings centre's proxy section.
+ */
+function proxyFindings(
+  node: StepNode,
+  proxy: PreflightProxyInput,
+): { blocks: PreflightItem[]; suggestions: PreflightItem[] } {
+  const blocks: PreflightItem[] = [];
+  const suggestions: PreflightItem[] = [];
+  const hosts = nodeTargetHosts(node);
+  const domains = nodeTargetDomains(node);
+  const candidates = [...new Set([...hosts, ...domains])];
+
+  const ruleMatches = (rule: { domain: string }): boolean =>
+    candidates.some((candidate) => matchesProxyDomainPattern(rule.domain, candidate));
+
+  // Mirror `selectEgress`: take the single highest-priority matching rule (siteRules are
+  // supplied in position order). A narrower direct rule (e.g. `www.douyin.com` -> direct) must
+  // be able to override a broader unavailable rule (`douyin.com` -> pool) without a false block.
+  const firstMatch = proxy.siteRules.find(ruleMatches);
+
+  if (firstMatch !== undefined && firstMatch.egressKind !== 'direct' && firstMatch.available === false) {
+    const refDomain = normalizeHostname(firstMatch.domain).replace(/^\*\./u, '');
+    if (refDomain !== '') {
+      blocks.push({
+        id: `block:browser:${node.id}:proxy-required:${refDomain}`,
+        severity: 'block',
+        category: 'proxy',
+        title: '站点代理不可用',
+        message: `步骤「${node.label}」访问的站点 ${refDomain} 绑定了代理出口，但当前代理/代理池不可用，请在「网络代理与反爬」中修复后再运行`,
+        action: { kind: 'open-proxy' },
+      });
+    }
+  }
+
+  // The global default only governs sites without their own rule. Base this on the actual
+  // target hosts (falling back to folded domains when only domain bindings are present).
+  const fallbackBasis = hosts.length > 0 ? hosts : domains;
+  const covered =
+    fallbackBasis.length > 0 &&
+    fallbackBasis.every((host) => proxy.siteRules.some((rule) => matchesProxyDomainPattern(rule.domain, host)));
+  const defaultIsProxy = proxy.defaultEgress.kind !== 'direct';
+
+  if (!covered && defaultIsProxy && proxy.defaultEgress.available === false) {
+    suggestions.push({
+      id: `suggest:browser:${node.id}:proxy-unavailable`,
+      severity: 'suggest',
+      category: 'proxy',
+      title: '默认代理出口不可用',
+      message: `步骤「${node.label}」将使用全局默认代理出口，但当前默认出口不可用，仍可直接运行，建议先到「网络代理与反爬」检查`,
+      action: { kind: 'open-proxy' },
+    });
+  }
+
+  // Remote-DNS transparency (Suggest): only when this step actually egresses through a proxy.
+  const usesProxy =
+    firstMatch !== undefined ? firstMatch.egressKind !== 'direct' : !covered && defaultIsProxy;
+  if (proxy.remoteDns === true && usesProxy) {
+    suggestions.push({
+      id: `suggest:browser:${node.id}:proxy-remote-dns`,
+      severity: 'suggest',
+      category: 'proxy',
+      title: '远端 DNS 代理',
+      message: `步骤「${node.label}」使用远端 DNS 代理，内网 IP 校验由代理侧承担`,
+      action: { kind: 'open-proxy' },
+    });
+  }
+
+  return { blocks, suggestions };
+}
+
 export function evaluatePreflight(input: PreflightInput): PreflightReport {
-  const { graph, settings, skills, skillsUnavailable, browserProfiles, accounts } = input;
+  const { graph, settings, skills, skillsUnavailable, browserProfiles, accounts, proxy } = input;
 
   const structureBlocks: PreflightItem[] = [];
   const typeBlocks: PreflightItem[] = [];
@@ -326,6 +438,8 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
   const browserSuggestions: PreflightItem[] = [];
   const accountBlocks: PreflightItem[] = [];
   const accountSuggestions: PreflightItem[] = [];
+  const proxyBlocks: PreflightItem[] = [];
+  const proxySuggestions: PreflightItem[] = [];
 
   if (graph.nodes.length === 0) {
     structureBlocks.push({
@@ -524,12 +638,25 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
     }
   }
 
+  if (proxy !== undefined) {
+    for (const node of graph.nodes) {
+      if (!isStepNode(node) || node.kind !== 'skill') continue;
+      const skill = skillForStep(node, skills);
+      if (skill === undefined) continue;
+      if (!skillDeclaresBrowserTools(skill.allowedTools)) continue;
+      const findings = proxyFindings(node, proxy);
+      proxyBlocks.push(...findings.blocks);
+      proxySuggestions.push(...findings.suggestions);
+    }
+  }
+
   const blocks = [
     ...structureBlocks,
     ...typeBlocks,
     ...skillBlocks,
     ...modelBlocks,
     ...accountBlocks,
+    ...proxyBlocks,
   ];
   const sharedSuggestions =
     input.blackboard === undefined ? [] : sharedSettingsSuggestions(input.blackboard);
@@ -538,6 +665,7 @@ export function evaluatePreflight(input: PreflightInput): PreflightReport {
     ...sharedSuggestions,
     ...browserSuggestions,
     ...accountSuggestions,
+    ...proxySuggestions,
   ];
 
   const blockedEdgeIds: string[] = [];

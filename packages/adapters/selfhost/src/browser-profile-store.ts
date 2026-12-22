@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, notLike, sql } from 'drizzle-orm';
 import type {
   BrowserProfileStatus,
   BrowserProfileStorePort,
@@ -153,6 +153,9 @@ export function createSelfhostBrowserProfileStore(
           and(
             eq(browserProfiles.workspaceId, workspaceId),
             eq(browserProfiles.ownerActorId, ownerActorId),
+            // P0-3: device-trust rows (`device.<domain>`) are not login profiles; keep them out
+            // of the profile listing so they never surface as user accounts.
+            notLike(browserProfiles.profileKey, 'device.%'),
           ),
         );
       return rows.map(toSummary);
@@ -172,7 +175,12 @@ export function createSelfhostBrowserProfileStore(
       // P0-2: keep the named-account columns in lockstep with the legacy profile columns so a
       // `persistLoginState` write of `auto.<domain>` is still visible to the 3A gate.
       const domainBindings = [...params.allowedDomains];
-      const accountKind = params.profileKey.startsWith('auto.') ? 'auto' : 'named';
+      // P0-3: `device.<domain>` rows are device-trust state, not a named login account.
+      const accountKind = params.profileKey.startsWith('device.')
+        ? 'device'
+        : params.profileKey.startsWith('auto.')
+          ? 'auto'
+          : 'named';
       const rows = await db
         .insert(browserProfiles)
         .values({
@@ -329,6 +337,9 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async deleteProfile(workspaceId, ownerActorId, profileKey) {
+      // P2-1: device-trust rows are cleared only through the proxy trust-clear path; the
+      // browser-profile delete facade must never remove them.
+      if (profileKey.startsWith('device.')) return;
       await db.delete(browserProfiles).where(keyWhere(workspaceId, ownerActorId, profileKey));
     },
 
@@ -370,13 +381,22 @@ export function createSelfhostBrowserProfileStore(
         .filter((row) => usable(row))
         .map(toSummary)
         .filter((profile) => matchesSiteDomain(profile, domain));
-      matching.sort((a, b) => {
+      const byFreshness = (a: BrowserProfileSummary, b: BrowserProfileSummary): number => {
         const freshA = a.lastVerifiedAt === undefined ? 0 : Date.parse(a.lastVerifiedAt);
         const freshB = b.lastVerifiedAt === undefined ? 0 : Date.parse(b.lastVerifiedAt);
         if (freshA !== freshB) return freshB - freshA;
         return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-      });
-      return matching[0] ?? null;
+      };
+      // P0-3: a `device.<domain>` trust row is a last-resort fallback only — it must never
+      // outrank a logged-in named account (or the implicit auto session handled above).
+      const accountMatches = matching
+        .filter((profile) => !profile.profileKey.startsWith('device.'))
+        .sort(byFreshness);
+      if (accountMatches[0] !== undefined) return accountMatches[0];
+      const deviceMatches = matching
+        .filter((profile) => profile.profileKey.startsWith('device.'))
+        .sort(byFreshness);
+      return deviceMatches[0] ?? null;
     },
   };
 }

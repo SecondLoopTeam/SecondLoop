@@ -64,6 +64,19 @@ import type {
   CreatePendingBrowserAccountParams,
   UpdateBrowserAccountMetadataParams,
   BrowserLiveViewTicket,
+  ProxyGlobalSettingsInput,
+  ProxyGlobalSettingsView,
+  ProxyNodeInput,
+  ProxyNodeView,
+  ProxyPoolMode,
+  ProxyPoolStrategy,
+  ProxyPoolView,
+  ProxyProtocol,
+  ProxyRuleView,
+  ProxyOnNodeFailure,
+  ProxyRuleScope,
+  ProxyEgressKind,
+  ProxyProbeStage,
 } from '@secondloop/core';
 import { SKILL_EVOLUTION_ROUTES } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
@@ -1076,7 +1089,10 @@ export type BrowserInterruptionDecision =
   | 'allow_remember'
   | 'deny'
   | 'approve'
-  | 'cancel';
+  | 'cancel'
+  // Issue #57 M5: slider/captcha challenge handoff.
+  | 'challenge_solved_trust'
+  | 'challenge_solved_once';
 
 export interface BrowserInterruptionDecisionRequest {
   checkpointId?: string;
@@ -1108,6 +1124,24 @@ export function submitInterruptionDecision(
     `/browser/sessions/${encodeURIComponent(sessionId)}/interruption-decision`,
     'POST',
     request,
+  );
+}
+
+/**
+ * Live View primary button for a `challenge` checkpoint (Issue #57 M5): "已完成验证，记住信任态并继续".
+ * Encrypts the site's device trust under `device.<domain>` and resumes the parked challenge.
+ */
+export function trustBrowserDeviceNow(
+  sessionId: string,
+  request: { saveTrust?: boolean; checkpointId?: string } = {},
+): Promise<{ ok?: boolean; resolved?: boolean; decision?: string; trustSaved?: boolean; profileKey?: string }> {
+  return sendJson(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/trust-now`,
+    'POST',
+    {
+      saveTrust: request.saveTrust !== false,
+      ...(request.checkpointId === undefined ? {} : { checkpointId: request.checkpointId }),
+    },
   );
 }
 
@@ -1402,4 +1436,253 @@ export function revokeBrowserAccount(
 /** Delete the account environment and, immediately, its underlying encrypted login state. */
 export function deleteBrowserAccount(profileKey: string): Promise<void> {
   return send(`/browser/accounts/${encodeURIComponent(profileKey)}`, 'DELETE');
+}
+
+/* ------------------------------------------------------------------ *
+ * Proxy / anti-bot (Issue #57 settings centre 「网络代理与反爬」)
+ * ------------------------------------------------------------------ */
+
+/**
+ * One site's remembered device-trust state, as the settings centre lists it.
+ *
+ * The trust blob itself is encrypted on the server under the `device.<domain>` profile key and
+ * is never readable here — only when it was last written and when it expires, which is what the
+ * rule row shows next to 「清除信任态」.
+ */
+export interface ProxyTrustView {
+  domain: string;
+  /** ISO timestamp of the last encrypted save. A site never recorded has no row at all. */
+  updatedAt: string;
+  expiresAt: string | null;
+}
+
+/** `GET /api/proxy/overview` — everything the section draws, in one read. */
+export interface ProxyOverviewResponse {
+  settings: ProxyGlobalSettingsView;
+  nodes: ProxyNodeView[];
+  pools: ProxyPoolView[];
+  rules: ProxyRuleView[];
+  trust: ProxyTrustView[];
+}
+
+/**
+ * A pool as the form writes it.
+ *
+ * The read side is frozen in `@secondloop/core` (`ProxyPoolView`), whose `nodes` carry the
+ * server-assigned `position`; the write side has no such field, so the form sends `weight` only
+ * and the server owns the order.
+ */
+export interface ProxyPoolInput {
+  name: string;
+  mode: ProxyPoolMode;
+  templateNodeId?: string;
+  sessionUsernameTemplate?: string;
+  strategy: ProxyPoolStrategy;
+  stickyWindowSec: number;
+  onNodeFailure: ProxyOnNodeFailure;
+  enabled?: boolean;
+  nodes?: Array<{ nodeId: string; weight: number }>;
+}
+
+/**
+ * A rule as the form writes it (`PUT /api/proxy/rules` replaces the whole set).
+ *
+ * `id` is the **existing row's** id, echoed back for one purpose: the route recognises an
+ * unchanged rule by it, so a rule whose proxy node/pool was deleted stays savable instead of
+ * being re-validated as a new (dangling) target. The server never stores the incoming id — it
+ * allocates a fresh row id for every batch — so this is a correlation key, not a primary key.
+ * A newly added rule omits it.
+ */
+export interface ProxyRuleInput {
+  /** Present when the payload describes a rule that already exists. */
+  id?: string;
+  scope: ProxyRuleScope;
+  pattern: string;
+  targetKind: ProxyEgressKind;
+  targetId: string | null;
+  humanizePacing: boolean;
+  trustCookieDomains?: string[];
+  enabled?: boolean;
+}
+
+/**
+ * One probe answer, node or pool.
+ *
+ * The single-node route strips its `nodeId` bookkeeping before answering (`probeResponse` in
+ * `proxy-routes.ts`), so this is the shape both test calls return; the pool sweep's extra
+ * per-member detail rides in {@link ProxyPoolTestResult}.
+ */
+export interface ProxyProbeResponse {
+  ok: boolean;
+  latencyMs: number | null;
+  stage: ProxyProbeStage;
+  message?: string;
+  /** The exit IP the probe observed, when the operator opted into looking it up. */
+  exitIp?: string;
+  checkedAt?: string;
+}
+
+/** One member's answer inside a pool sweep. */
+export interface ProxyPoolNodeProbe {
+  ok: boolean;
+  latencyMs: number | null;
+  stage: ProxyProbeStage;
+  message?: string;
+}
+
+/** A pool sweep: whether anything answered, how many did, and each member's answer. */
+export interface ProxyPoolTestResult {
+  ok: boolean;
+  onlineNodes: number;
+  totalNodes: number;
+  results: ProxyPoolNodeProbe[];
+}
+
+/**
+ * Read the list out of either envelope.
+ *
+ * The self-host routes are written by a parallel lane, so a list may arrive bare (`[...]`) or
+ * wrapped (`{ rules: [...] }`); both are accepted here rather than forcing one spelling on a
+ * route this bundle does not own.
+ */
+function unwrapList<T>(payload: T[] | Record<string, T[] | undefined>, key: string): T[] {
+  if (Array.isArray(payload)) return payload;
+  return payload[key] ?? [];
+}
+
+function unwrapItem<T>(payload: T | Record<string, T | undefined>, key: string): T {
+  if (payload === null || typeof payload !== 'object') return payload;
+  const wrapped = payload as Record<string, T | undefined>;
+  const value = wrapped[key];
+  return value === undefined ? (payload as T) : value;
+}
+
+/** The workspace egress policy plus every node/pool/rule, in one request (no read races). */
+export function getProxyOverview(): Promise<ProxyOverviewResponse> {
+  return sendJson<ProxyOverviewResponse>('/proxy/overview', 'GET');
+}
+
+export function createProxyNode(request: ProxyNodeInput): Promise<ProxyNodeView> {
+  return sendJson<ProxyNodeView | Record<string, ProxyNodeView | undefined>>(
+    '/proxy/nodes',
+    'POST',
+    request,
+  ).then((payload) => unwrapItem(payload, 'node'));
+}
+
+export function updateProxyNode(
+  nodeId: string,
+  request: ProxyNodeInput,
+): Promise<ProxyNodeView> {
+  return sendJson<ProxyNodeView | Record<string, ProxyNodeView | undefined>>(
+    `/proxy/nodes/${encodeURIComponent(nodeId)}`,
+    'PATCH',
+    request,
+  ).then((payload) => unwrapItem(payload, 'node'));
+}
+
+export function deleteProxyNode(nodeId: string): Promise<void> {
+  return send(`/proxy/nodes/${encodeURIComponent(nodeId)}`, 'DELETE');
+}
+
+/** Probe one node through the control plane's dial path; a failed probe is a 200 answer. */
+export function testProxyNode(nodeId: string): Promise<ProxyProbeResponse> {
+  return sendJson<ProxyProbeResponse | Record<string, ProxyProbeResponse | undefined>>(
+    `/proxy/nodes/${encodeURIComponent(nodeId)}/test`,
+    'POST',
+    {},
+  ).then((payload) => unwrapItem(payload, 'result'));
+}
+
+export function getProxyPools(): Promise<ProxyPoolView[]> {
+  return sendJson<ProxyPoolView[] | Record<string, ProxyPoolView[] | undefined>>(
+    '/proxy/pools',
+    'GET',
+  ).then((payload) => unwrapList(payload, 'pools'));
+}
+
+export function createProxyPool(request: ProxyPoolInput): Promise<ProxyPoolView> {
+  return sendJson<ProxyPoolView | Record<string, ProxyPoolView | undefined>>(
+    '/proxy/pools',
+    'POST',
+    request,
+  ).then((payload) => unwrapItem(payload, 'pool'));
+}
+
+export function updateProxyPool(
+  poolId: string,
+  request: ProxyPoolInput,
+): Promise<ProxyPoolView> {
+  return sendJson<ProxyPoolView | Record<string, ProxyPoolView | undefined>>(
+    `/proxy/pools/${encodeURIComponent(poolId)}`,
+    'PATCH',
+    request,
+  ).then((payload) => unwrapItem(payload, 'pool'));
+}
+
+export function deleteProxyPool(poolId: string): Promise<void> {
+  return send(`/proxy/pools/${encodeURIComponent(poolId)}`, 'DELETE');
+}
+
+export function testProxyPool(poolId: string): Promise<ProxyPoolTestResult> {
+  return sendJson<ProxyPoolTestResult | Record<string, ProxyPoolTestResult | undefined>>(
+    `/proxy/pools/${encodeURIComponent(poolId)}/test`,
+    'POST',
+    {},
+  ).then((payload) => unwrapItem(payload, 'result'));
+}
+
+export function getProxyRules(): Promise<ProxyRuleView[]> {
+  return sendJson<ProxyRuleView[] | Record<string, ProxyRuleView[] | undefined>>(
+    '/proxy/rules',
+    'GET',
+  ).then((payload) => unwrapList(payload, 'rules'));
+}
+
+/** Replace the whole rule set (the route has no per-rule path). */
+export function putProxyRules(rules: ProxyRuleInput[]): Promise<ProxyRuleView[]> {
+  return sendJson<ProxyRuleView[] | Record<string, ProxyRuleView[] | undefined>>(
+    '/proxy/rules',
+    'PUT',
+    { rules },
+  ).then((payload) => unwrapList(payload, 'rules'));
+}
+
+export function getProxySettings(): Promise<ProxyGlobalSettingsView> {
+  return sendJson<ProxyGlobalSettingsView | Record<string, ProxyGlobalSettingsView | undefined>>(
+    '/proxy/settings',
+    'GET',
+  ).then((payload) => unwrapItem(payload, 'settings'));
+}
+
+/**
+ * Write the workspace proxy policy.
+ *
+ * This is the **only** place the default egress is written; `PUT /proxy/rules` carries site
+ * rules alone. The request is flattened (`defaultEgressKind` / `defaultEgressTargetId`) because
+ * that is the route's request shape, while the answer is the frozen nested `ProxyGlobalSettingsView`
+ * — the port type stays the shared vocabulary and the wire shape stays the route's.
+ */
+export function putProxySettings(
+  request: ProxyGlobalSettingsInput,
+): Promise<ProxyGlobalSettingsView> {
+  const body: Record<string, unknown> = {};
+  if (request.defaultEgress !== undefined) {
+    body['defaultEgressKind'] = request.defaultEgress.kind;
+    if (request.defaultEgress.kind !== 'direct' && request.defaultEgress.targetId !== undefined) {
+      body['defaultEgressTargetId'] = request.defaultEgress.targetId;
+    }
+  }
+  if (request.headfulModeAck !== undefined) body['headfulModeAck'] = request.headfulModeAck;
+  if (request.humanizeDefault !== undefined) body['humanizeDefault'] = request.humanizeDefault;
+  return sendJson<ProxyGlobalSettingsView | Record<string, ProxyGlobalSettingsView | undefined>>(
+    '/proxy/settings',
+    'PUT',
+    body,
+  ).then((payload) => unwrapItem(payload, 'settings'));
+}
+
+/** Forget one site's device-trust state (the encrypted blob, never the site rule). */
+export function clearProxyTrust(domain: string): Promise<void> {
+  return send(`/proxy/trust/${encodeURIComponent(domain)}/clear`, 'POST', {});
 }

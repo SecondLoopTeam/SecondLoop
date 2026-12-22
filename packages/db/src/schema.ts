@@ -12,6 +12,15 @@ import {
 } from 'drizzle-orm/pg-core';
 import type {
   ArtifactItem,
+  ProxyBindingState,
+  ProxyEgressKind,
+  ProxyHealth,
+  ProxyOnNodeFailure,
+  ProxyPoolMode,
+  ProxyPoolStrategy,
+  ProxyProbeStage,
+  ProxyProtocol,
+  ProxyRuleScope,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
   SkillRunOutcome,
@@ -503,7 +512,7 @@ export const browserProfiles = pgTable(
     domainBindings: jsonb('domain_bindings').$type<string[]>().notNull().default([]),
     /** interactive_local (selfhost) | cloud_handoff (M2 reserved). */
     loginMethod: text('login_method').notNull().default('interactive_local'),
-    /** named | auto (a row migrated from a legacy `auto.<domain>` session). */
+    /** named | auto (legacy `auto.<domain>` session) | device (`device.<domain>` trust row). */
     accountKind: text('account_kind').notNull().default('named'),
     /** pending_login | active | expired | revoked */
     status: text('status').notNull().default('pending_login'),
@@ -992,9 +1001,9 @@ export const accessAuditEvents = pgTable(
     /** user | agent */
     actorType: text('actor_type').notNull(),
     actorId: text('actor_id').notNull(),
-    /** env.list | env.read | env.create | ... | account.delete */
+    /** env.list | env.read | env.create | ... | account.delete | proxy.list | ... | proxy.trust.invalidate */
     action: text('action').notNull(),
-    /** env_var | browser_account */
+    /** env_var | browser_account | proxy */
     targetKind: text('target_kind').notNull(),
     /** The variable key or account profileKey. Never a value. */
     targetKey: text('target_key').notNull(),
@@ -1051,3 +1060,205 @@ export const runRetentionSettings = pgTable(
   },
   (table) => [primaryKey({ columns: [table.workspaceId, table.graphId] })],
 );
+
+/**
+ * One configured proxy node (Issue #57 M1).
+ *
+ * `protocol` is a closed set of transport protocols (see `ProxyProtocol` in `@secondloop/core`),
+ * stored as text like every other status field in this schema (no pg enum). Credentials are
+ * **never** stored here: `vault_id` points into `shared_secret_vault`, encrypted under AAD
+ * `(workspaceId, vaultId)`. `remote_dns` is the transparency flag for a remote third-party
+ * proxy that resolves DNS at its side. The unique `(workspace_id, name)` index rejects a
+ * duplicate node name within a workspace.
+ */
+export const proxyNodes = pgTable(
+  'proxy_nodes',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    name: text('name').notNull(),
+    protocol: text('protocol').$type<ProxyProtocol>().notNull(),
+    host: text('host').notNull(),
+    port: integer('port').notNull(),
+    /** Pointer into `shared_secret_vault` (AAD `(workspace_id, vault_id)`); null when no auth. */
+    vaultId: text('vault_id'),
+    /** True when DNS is resolved by a remote third-party proxy. */
+    remoteDns: boolean('remote_dns').notNull().default(false),
+    tags: jsonb('tags').$type<string[]>().notNull().default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    /** unknown | healthy | unhealthy */
+    health: text('health').$type<ProxyHealth>().notNull().default('unknown'),
+    lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('proxy_nodes_workspace_name_idx').on(table.workspaceId, table.name),
+    index('proxy_nodes_workspace_enabled_idx').on(table.workspaceId, table.enabled),
+  ],
+);
+
+/**
+ * One proxy pool (Issue #57 M1).
+ *
+ * `mode` selects a static multi-node pool (`static_nodes`) or a dynamic sticky gateway template
+ * (`dynamic_template`, which binds a single `template_node_id` and derives the session username
+ * from `session_username_template`). `sticky_window_sec` is the sticky-session window; the
+ * `on_node_failure` policy decides whether an eviction invalidates device trust or fails the
+ * run outright (never a silent direct fallback).
+ */
+export const proxyPools = pgTable(
+  'proxy_pools',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    name: text('name').notNull(),
+    mode: text('mode').$type<ProxyPoolMode>().notNull().default('static_nodes'),
+    templateNodeId: text('template_node_id'),
+    sessionUsernameTemplate: text('session_username_template'),
+    strategy: text('strategy').$type<ProxyPoolStrategy>().notNull().default('rendezvous'),
+    stickyWindowSec: integer('sticky_window_sec').notNull().default(86_400),
+    onNodeFailure: text('on_node_failure')
+      .$type<ProxyOnNodeFailure>()
+      .notNull()
+      .default('switch_with_trust_invalidation'),
+    enabled: boolean('enabled').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('proxy_pools_workspace_enabled_idx').on(table.workspaceId, table.enabled)],
+);
+
+/**
+ * A static pool's membership (Issue #57 M1).
+ *
+ * Explicitly-named composite primary key `(pool_id, node_id)` so a single `INSERT ... ON
+ * CONFLICT` upsert can carry a member's weight/position. `workspace_id` is carried on every
+ * table for tenant scoping.
+ */
+export const proxyPoolNodes = pgTable(
+  'proxy_pool_nodes',
+  {
+    poolId: text('pool_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    workspaceId: text('workspace_id').notNull(),
+    weight: integer('weight').notNull().default(1),
+    position: integer('position').notNull().default(0),
+  },
+  (table) => [
+    primaryKey({
+      name: 'proxy_pool_nodes_pool_id_node_id_pk',
+      columns: [table.poolId, table.nodeId],
+    }),
+    index('proxy_pool_nodes_pool_idx').on(table.workspaceId, table.poolId),
+  ],
+);
+
+/**
+ * A per-site or global egress rule (Issue #57 M1).
+ *
+ * `scope = 'domain'` matches `pattern` (a registrable domain or `*.domain`); `scope = 'global'`
+ * is the workspace default. `target_kind` is `direct | node | pool` and `target_id` names the
+ * node/pool when applicable. `humanize_pacing` turns on light human-paced interaction for the
+ * site; `trust_cookie_domains` lists extra domains whose device-trust cookies are retained.
+ * Lower `position` wins when several rules match.
+ */
+export const proxyRules = pgTable(
+  'proxy_rules',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    scope: text('scope').$type<ProxyRuleScope>().notNull().default('domain'),
+    pattern: text('pattern').notNull().default(''),
+    targetKind: text('target_kind').$type<ProxyEgressKind>().notNull().default('direct'),
+    targetId: text('target_id'),
+    humanizePacing: boolean('humanize_pacing').notNull().default(false),
+    trustCookieDomains: jsonb('trust_cookie_domains').$type<string[]>().notNull().default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    position: integer('position').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('proxy_rules_workspace_scope_idx').on(table.workspaceId, table.scope, table.position),
+  ],
+);
+
+/**
+ * A resolved sticky binding for one subject within a pool's window (Issue #57 M1).
+ *
+ * `subject_key` is the device-trust / account key, `sticky_key` the derived HMAC, `window_id` the
+ * `floor(now / windowMs)` bucket. `state = 'stale'` marks a binding whose device-trust key was
+ * invalidated by a node switch. The unique index is the sticky-session identity; `pool_id` is
+ * part of it, so it is NOT NULL. `node_id` records the currently selected node (nullable while
+ * a dynamic-template pool derives one per session).
+ */
+export const proxyBindings = pgTable(
+  'proxy_bindings',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    subjectKey: text('subject_key').notNull(),
+    poolId: text('pool_id').notNull(),
+    nodeId: text('node_id'),
+    stickyKey: text('sticky_key').notNull(),
+    windowId: bigint('window_id', { mode: 'number' }).notNull(),
+    state: text('state').$type<ProxyBindingState>().notNull().default('active'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('proxy_bindings_scope_idx').on(
+      table.workspaceId,
+      table.subjectKey,
+      table.poolId,
+      table.windowId,
+    ),
+  ],
+);
+
+/**
+ * One connectivity probe result for a proxy node (Issue #57 M1).
+ *
+ * Append-only evidence behind the card's health light and latency; `stage` names the dial step
+ * that settled the probe and `message` is the operator-facing Chinese reason on failure. Never
+ * carries a credential.
+ */
+export const proxyTestResults = pgTable(
+  'proxy_test_results',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    ok: boolean('ok').notNull(),
+    latencyMs: integer('latency_ms'),
+    stage: text('stage').$type<ProxyProbeStage>().notNull(),
+    message: text('message'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('proxy_test_results_node_idx').on(table.workspaceId, table.nodeId, table.createdAt),
+  ],
+);
+
+/**
+ * Workspace-level proxy / anti-bot policy (Issue #57 M1 increment).
+ *
+ * The settings-centre section's top bar needs a workspace singleton: the global default egress,
+ * the operator's desktop/headful *intent* (headful_mode_ack — the effective mode is still the
+ * deployment's `BROWSER_MODE` env) and the workspace-wide light human-paced interaction default.
+ * One row per workspace, so `workspace_id` is the primary key.
+ */
+export const browserAntibotSettings = pgTable('browser_antibot_settings', {
+  workspaceId: text('workspace_id').primaryKey(),
+  defaultEgressKind: text('default_egress_kind')
+    .$type<ProxyEgressKind>()
+    .notNull()
+    .default('direct'),
+  defaultEgressTargetId: text('default_egress_target_id'),
+  /** Operator intent only; the effective desktop mode is still decided by `BROWSER_MODE`. */
+  headfulModeAck: boolean('headful_mode_ack').notNull().default(false),
+  humanizeDefault: boolean('humanize_default').notNull().default(false),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});

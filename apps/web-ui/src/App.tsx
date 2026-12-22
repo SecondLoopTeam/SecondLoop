@@ -112,6 +112,7 @@ import {
   getArtifactPreview,
   getNodeEvolutionStatus,
   getNodeItems,
+  getProxyOverview,
   getSettings,
   getSkillEvolutionState,
   getRun,
@@ -214,6 +215,7 @@ import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
 import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
 import { PreflightAccountDialog } from './shell/PreflightAccountDialog.js';
+import { toPreflightProxyInput } from './shell/antibot-utils.js';
 import type { AccountSelection, PreflightSettingsTarget } from './shell/PreflightAccountDialog.js';
 import {
   buildAccountPreflight,
@@ -890,6 +892,26 @@ export function App() {
   const [settingsFocusProfileKey, setSettingsFocusProfileKey] = useState<string | undefined>(
     undefined,
   );
+  /**
+   * The last egress snapshot the pre-run check reasoned about (Issue #57).
+   *
+   * Read on mount and re-read when the settings centre closes, rather than fetched inside the
+   * click on 运行: a network round trip there would delay every run, and a failed read would have
+   * to be reconciled in the middle of the check. Absent means "no proxy state known", which is
+   * exactly the pre-Issue-#57 behaviour — no proxy findings, no blocking.
+   */
+  const proxyFactsRef = useRef<ReturnType<typeof toPreflightProxyInput> | undefined>(undefined);
+  const refreshProxyFacts = useCallback(async () => {
+    try {
+      proxyFactsRef.current = toPreflightProxyInput(await getProxyOverview());
+    } catch {
+      // Keep the previous snapshot: a stale one can only mis-rank an advisory finding, and the
+      // preflight action still leads to the settings section that shows the live state.
+    }
+  }, []);
+  useEffect(() => {
+    void refreshProxyFacts();
+  }, [refreshProxyFacts]);
 
   /** The settings surface is open — kept as a name for the modal-open guards and source locks. */
   const settingsOpen = view === 'settings';
@@ -2585,6 +2607,9 @@ export function App() {
           accounts = [];
           variables = [];
         }
+        // Issue #57: the egress snapshot feeds the pre-run check's proxy findings; absent means
+        // the check adds no proxy items at all.
+        const proxy = proxyFactsRef.current;
         const report = evaluatePreflight({
           graph,
           settings,
@@ -2593,6 +2618,7 @@ export function App() {
           browserProfiles,
           ...(blackboard === null ? {} : { blackboard }),
           ...(accounts.length === 0 ? {} : { accounts: accounts.map(toPreflightAccount) }),
+          ...(proxy === undefined ? {} : { proxy }),
         });
         const envModel = buildAccountPreflight({ report, graph, accounts, variables });
         const hasAccountFindings =
@@ -2817,6 +2843,11 @@ export function App() {
         openSettings('accounts', action.profileKey);
         return;
       }
+      if (action.kind === 'open-proxy') {
+        setPreflight(null);
+        openSettings('proxy');
+        return;
+      }
       // `retry-skills`: re-read the list and judge the draft again. A clean report closes
       // the dialog; anything still outstanding stays on screen.
       void (async () => {
@@ -2828,6 +2859,7 @@ export function App() {
           if (refreshed.skillsUnavailable) skillsUnavailable = true;
           else latestSkills = refreshed.skills;
         }
+        const proxy = proxyFactsRef.current;
         const next = evaluatePreflight({
           graph,
           settings,
@@ -2835,6 +2867,7 @@ export function App() {
           skillsUnavailable,
           browserProfiles,
           ...(blackboard === null ? {} : { blackboard }),
+          ...(proxy === undefined ? {} : { proxy }),
         });
         setPreflight(next.blocks.length === 0 && next.suggestions.length === 0 ? null : next);
       })();
@@ -4407,7 +4440,10 @@ export function App() {
       .then((next) => setSettings(next))
       .catch(() => undefined);
     void reloadBrowserProfiles();
-  }, [reloadBrowserProfiles]);
+    // Same best-effort contract for the egress snapshot: a proxy node or rule saved in the
+    // settings centre has to reach the next click on 运行.
+    void refreshProxyFacts();
+  }, [reloadBrowserProfiles, refreshProxyFacts]);
 
   const closeLoginDrawer = useCallback(() => {
     setLoginDrawer((current) => {
@@ -4673,6 +4709,81 @@ export function App() {
     else if (candidate.checkpointKind === 'sensitive_action') setSensitiveActionDialog(candidate);
   }, [
     pendingApprovals,
+    settingsOpen,
+    preflight,
+    reviewNodeId,
+    branchCompare,
+    deliverablesOpen,
+    loginDrawer,
+    localAccessDialog,
+    sensitiveActionDialog,
+  ]);
+
+  /**
+   * Issue #57 M5: auto-open the Live Watch takeover when a slider/captcha `challenge`
+   * checkpoint (or a fresh `challenge_detected` event) lands while the operator is on the
+   * workbench. Driven by the live stream (the challenge checkpoint is parked on the step).
+   *
+   * Each challenge it auto-opens is recorded so closing the panel is respected (it never
+   * fights the operator by re-opening the same challenge), and it never force-closes a panel
+   * the operator opened manually once the challenge resolves.
+   */
+  const autoOpenedChallengeRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const active = new Map<string, { nodeId: string; sessionId: string }>();
+    for (const [nodeId, nodeStream] of Object.entries(streams)) {
+      const checkpoint = nodeStream.checkpoint;
+      if (checkpoint?.checkpointKind !== 'challenge') continue;
+      const sessionId = checkpoint.browserSessionId ?? nodeStream.browserSessionId;
+      if (sessionId === undefined) continue;
+      active.set(`${nodeId}:${sessionId}:${checkpoint.checkpointId ?? ''}`, {
+        nodeId,
+        sessionId,
+      });
+    }
+    // Fallback: the `challenge_detected` event can arrive before the wait is published.
+    if (active.size === 0) {
+      const resolvedSessions = new Set<string>();
+      for (const event of displayEvents) {
+        if (event.kind !== 'challenge_resolution') continue;
+        const sid = event.payload['sessionId'];
+        if (typeof sid === 'string') resolvedSessions.add(sid);
+      }
+      for (let index = displayEvents.length - 1; index >= 0; index -= 1) {
+        const event = displayEvents[index];
+        if (event === undefined || event.kind !== 'challenge_detected') continue;
+        const sid = event.payload['sessionId'];
+        if (typeof sid !== 'string' || sid === '' || resolvedSessions.has(sid)) continue;
+        active.set(`${event.nodeId}:${sid}:detected`, { nodeId: event.nodeId, sessionId: sid });
+        break;
+      }
+    }
+    // Forget resolved challenges so a later one on the same node can auto-open again.
+    for (const key of [...autoOpenedChallengeRef.current]) {
+      if (!active.has(key)) autoOpenedChallengeRef.current.delete(key);
+    }
+    if (active.size === 0) return;
+    if (liveWatch !== null) return;
+    const modalBusy =
+      settingsOpen ||
+      preflight !== null ||
+      reviewNodeId !== null ||
+      branchCompare !== null ||
+      deliverablesOpen;
+    if (modalBusy) return;
+    if (loginDrawer !== null || localAccessDialog !== null || sensitiveActionDialog !== null) {
+      return;
+    }
+    for (const [key, target] of active) {
+      if (autoOpenedChallengeRef.current.has(key)) continue;
+      autoOpenedChallengeRef.current.add(key);
+      setLiveWatch({ nodeId: target.nodeId, sessionId: target.sessionId });
+      return;
+    }
+  }, [
+    streams,
+    displayEvents,
+    liveWatch,
     settingsOpen,
     preflight,
     reviewNodeId,

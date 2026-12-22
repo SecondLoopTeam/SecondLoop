@@ -140,7 +140,7 @@ beforeAll(async () => {
     image: IMAGE,
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
-    extraAllowedInternalHosts: [testHost],
+    extraAllowedInternalHosts: [{ host: testHost, port }],
     db: database.db,
   });
   await provider.reapOrphans();
@@ -265,6 +265,71 @@ describe.skipIf(!available)(
       cleanup: async () => {
         await provider?.cleanup();
       },
+    });
+
+    it('applies the provider default device profile: 1920x1080 screen over a 1280x800 viewport, zh-CN and Asia/Shanghai', async () => {
+      if (engine === undefined || database === undefined) throw new Error('docker fixture missing');
+      const defaultProfileProvider = createSelfhostBrowserProvider({
+        docker: engine,
+        image: IMAGE,
+        signingSecret: 'test-signing-secret-device-profile',
+        maxConcurrency: 1,
+        extraAllowedInternalHosts: [{ host: testHost, port: Number(new URL(loginUrl).port) }],
+        db: database.db,
+        // Exactly what deps.ts now passes from the M6B config.
+        deviceProfile: {
+          screen: { width: 1920, height: 1080 },
+          locale: 'zh-CN',
+          timezoneId: 'Asia/Shanghai',
+          acceptLanguage: 'zh-CN,zh;q=0.9,en;q=0.8',
+        },
+      });
+      const handle = await defaultProfileProvider.createSession({
+        workspaceId: 'ws-device-profile',
+        ownerActorId: 'actor-device-profile',
+        mode: 'human_login',
+        allowedDomains: [testHost],
+        initialUrl: loginUrl,
+        maxDurationSec: 90,
+        idleTimeoutSec: 90,
+      });
+      try {
+        await defaultProfileProvider.goto(handle.sessionId, loginUrl);
+        const page = await defaultProfileProvider.pageFor(handle.sessionId);
+        if (page === null) throw new Error('no live page');
+        const env = await page.evaluate(() => {
+          const g = globalThis as unknown as {
+            screen: { width: number; height: number };
+            innerWidth: number;
+            innerHeight: number;
+            outerWidth: number;
+            devicePixelRatio: number;
+            navigator: { language: string };
+          };
+          return {
+            screenWidth: g.screen.width,
+            screenHeight: g.screen.height,
+            innerWidth: g.innerWidth,
+            innerHeight: g.innerHeight,
+            outerWidth: g.outerWidth,
+            devicePixelRatio: g.devicePixelRatio,
+            language: g.navigator.language,
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          };
+        });
+        // Screen comes from the device profile; the viewport stays the SoM contract size.
+        expect(env.screenWidth).toBe(1920);
+        expect(env.screenHeight).toBe(1080);
+        expect(env.innerWidth).toBe(1280);
+        expect(env.innerHeight).toBe(800);
+        expect(env.outerWidth).toBeLessThan(env.screenWidth);
+        expect(env.devicePixelRatio).toBe(1);
+        expect(env.language).toBe('zh-CN');
+        expect(env.timeZone).toBe('Asia/Shanghai');
+      } finally {
+        await defaultProfileProvider.releaseSession(handle.sessionId, 'test_done');
+        await defaultProfileProvider.dispose();
+      }
     });
 
     it('live view streams frames and forwards a real click and IME input', async () => {

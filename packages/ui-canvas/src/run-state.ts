@@ -388,6 +388,14 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'node_failed':
     case 'node_skipped':
       return { ...stream, lastSeq: event.seq, waiting: false, checkpoint: undefined };
+
+    // Issue #57 M5 / M3a: challenge + proxy-identity telemetry events do not change the
+    // stream's rendered state; keep the exhaustive switch total so a new kind can never
+    // silently break the reducer's typecheck.
+    case 'challenge_detected':
+    case 'challenge_resolution':
+    case 'proxy_identity_changed':
+      return { ...stream, lastSeq: event.seq };
   }
 }
 

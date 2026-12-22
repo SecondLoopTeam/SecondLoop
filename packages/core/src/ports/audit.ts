@@ -23,10 +23,17 @@ export type AccessAuditAction =
   | 'account.read'
   | 'account.verify'
   | 'account.login'
-  | 'account.delete';
+  | 'account.delete'
+  | 'browser.trust.save'
+  | 'proxy.list'
+  | 'proxy.create'
+  | 'proxy.update'
+  | 'proxy.delete'
+  | 'proxy.test'
+  | 'proxy.trust.invalidate';
 
 /** Which kind of target an event is about. */
-export type AccessAuditTargetKind = 'env_var' | 'browser_account';
+export type AccessAuditTargetKind = 'env_var' | 'browser_account' | 'proxy';
 
 /** A recorded audit event. Deliberately has no value-bearing field. */
 export interface AccessAuditEvent {

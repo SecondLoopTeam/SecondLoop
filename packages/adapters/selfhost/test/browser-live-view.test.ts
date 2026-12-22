@@ -145,6 +145,84 @@ describe('live view embed client', () => {
   });
 });
 
+describe('live view embed → CDP mouse buttons (Issue #57 M5 P0-1)', () => {
+  const html = renderLiveViewHtml({
+    sessionId: 's1',
+    castPath: '/api/browser/sessions/s1/cast',
+    ticket: 'tkt',
+  });
+
+  it('forwards the buttons bitmask so a drag stays pressed', () => {
+    expect(html).toContain('let pressed=false');
+    // mousePressed forces buttons:1, mouseReleased/release force buttons:0, mouseMoved carries
+    // the held state (pressed?1:e.buttons). The old no-buttons mousemove is gone.
+    expect(html).toContain('buttons:1');
+    expect(html).toContain('buttons:0');
+    expect(html).toContain('buttons:pressed?1:b.buttons');
+    expect(html).toContain("(bits&1)?'left':'none'");
+    expect(html).not.toContain("type:'mouseMoved',x:c.x,y:c.y,button:'none'}}");
+  });
+
+  it('releases a stuck press on mouseleave and window blur', () => {
+    expect(html).toContain('function releaseIfPressed()');
+    expect(html).toContain("cv.addEventListener('mouseleave',releaseIfPressed)");
+    expect(html).toContain("window.addEventListener('blur',releaseIfPressed)");
+    // The release is a mouseReleased with buttons:0.
+    expect(html).toContain("type:'mouseReleased',x:lastX,y:lastY,button:'left',buttons:0");
+  });
+
+  it('maps the buttons bitmask through to CDP Input.dispatchMouseEvent', async () => {
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const session = {
+      async send(method: string, params: Record<string, unknown>) {
+        sent.push({ method, params });
+      },
+      on() {
+        /* no frames in this fake */
+      },
+      async detach() {
+        /* no-op */
+      },
+    };
+    const context = {
+      async newCDPSession() {
+        return session;
+      },
+      on() {
+        /* no-op */
+      },
+      off() {
+        /* no-op */
+      },
+      close() {
+        /* no-op */
+      },
+    };
+    const bridge = await createLiveViewBridge({
+      context: context as never,
+      page: {} as never,
+      sink: { onFrame: () => undefined },
+    });
+
+    await bridge.dispatchInput({ type: 'mouse', event: { type: 'mouseMoved', x: 3, y: 4, buttons: 1, button: 'left' } });
+    const moved = sent.find(
+      (entry) => entry.method === 'Input.dispatchMouseEvent' && entry.params['type'] === 'mouseMoved',
+    );
+    expect(moved?.params['buttons']).toBe(1);
+    expect(moved?.params['button']).toBe('left');
+
+    await bridge.dispatchInput({ type: 'mouse', event: { type: 'mousePressed', x: 3, y: 4, button: 'left' } });
+    const pressed = sent.filter((entry) => entry.method === 'Input.dispatchMouseEvent').at(-1);
+    expect(pressed?.params['buttons']).toBe(1);
+
+    await bridge.dispatchInput({ type: 'mouse', event: { type: 'mouseReleased', x: 3, y: 4, button: 'left' } });
+    const released = sent.filter((entry) => entry.method === 'Input.dispatchMouseEvent').at(-1);
+    expect(released?.params['buttons']).toBe(0);
+
+    await bridge.stop();
+  });
+});
+
 describe('live view embed response', () => {
   it('sets frame-ancestors, SAMEORIGIN and no-store', () => {
     const headers = liveViewHeaders();

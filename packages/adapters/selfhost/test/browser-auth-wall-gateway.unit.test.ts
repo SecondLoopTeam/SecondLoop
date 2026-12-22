@@ -268,7 +268,7 @@ describe('gateway auth-wall flow — forced wall', () => {
     await waitForCheckpoints(checkpoints, 1);
     expect(state.dismissCalls).toBe(0);
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
-    expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
+    expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('challenge');
     const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
     expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
     const { text } = await toolText(await pending);
@@ -293,10 +293,97 @@ describe('gateway auth-wall flow — forced wall', () => {
     const pending = callTool(gateway, token(gateway), 'browser_goto', { url: 'https://example.com/feed' });
     await waitForCheckpoints(checkpoints, 1);
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
-    expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
+    expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('challenge');
     const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
     expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
     const { text } = await toolText(await pending);
     expect(text).toContain('resumed');
+  });
+});
+
+describe('gateway auth-wall flow — low-confidence geometry never parks (R3 P0-4)', () => {
+  it('emits challenge_detected once but lets the tool proceed (no checkpoint)', async () => {
+    const LOW_SLIDER: NonNullable<BrowserPageSnapshot['authWall']> = {
+      kind: 'slider',
+      signals: ['slider:geometry'],
+      closable: false,
+      confidence: 'low',
+    };
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: LOW_SLIDER } as SelfhostBrowserSnapshot],
+    });
+    const detected: Array<Record<string, unknown>> = [];
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onChallengeDetected: async (payload) => {
+        detected.push(payload as Record<string, unknown>);
+      },
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+
+    const first = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('Feed');
+    expect(checkpoints).toHaveLength(0);
+    expect(detected).toHaveLength(1);
+    expect(detected[0]).toMatchObject({ kind: 'slider', confidence: 'low' });
+
+    // Second observation of the same URL does not spam the hint again.
+    await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
+    expect(checkpoints).toHaveLength(0);
+    expect(detected).toHaveLength(1);
+  });
+});
+
+describe('gateway auth-wall recheck throttle is cleared after a challenge resolves (R3 P2-1)', () => {
+  it('rechecks immediately on the next same-URL action instead of being blind for 3s', async () => {
+    const HIGH_CAPTCHA: NonNullable<BrowserPageSnapshot['authWall']> = {
+      kind: 'captcha',
+      signals: ['captcha:iframe'],
+      closable: false,
+      confidence: 'high',
+    };
+    let snapshotCalls = 0;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const baseProvider = fakeProvider(newState({}));
+    const provider = {
+      ...baseProvider,
+      currentUrl: async () => BASE_SNAPSHOT.url,
+      async snapshot() {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          return { ...BASE_SNAPSHOT, authWall: HIGH_CAPTCHA } as SelfhostBrowserSnapshot;
+        }
+        return BASE_SNAPSHOT as SelfhostBrowserSnapshot;
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const sharedToken = token(gateway);
+
+    // First click: the post-action recheck sees a challenge and parks on it.
+    const first = callTool(gateway, sharedToken, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]?.checkpointKind).toBe('challenge');
+    const checkpointId = checkpoints[0]?.checkpointId ?? '';
+    expect(gateway.resolveInterruption('sess-auth', checkpointId, 'challenge_solved_once')).toBe(
+      true,
+    );
+    await toolText(await first);
+    expect(snapshotCalls).toBe(1);
+
+    // Second click at the SAME URL within 3s must still recheck (throttle was cleared).
+    await toolText(await callTool(gateway, sharedToken, 'browser_click', { selector: '#go' }));
+    expect(snapshotCalls).toBe(2);
   });
 });
