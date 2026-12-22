@@ -301,6 +301,33 @@ describe('runtimesFromRunView', () => {
     expect(runtimes['varA']?.branchOutcome).toBe('selected');
     expect(runtimes['varB']?.branchOutcome).toBe('rejected');
   });
+
+  it('carries fromCache and cacheSourceRunId so a refreshed page shows the reuse pill', () => {
+    const runtimes = runtimesFromRunView({
+      nodes: [
+        {
+          nodeId: 'step-cached',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          fromCache: true,
+          cacheSourceRunId: 'run-source-7',
+        },
+        {
+          nodeId: 'step-fresh',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          fromCache: false,
+        },
+      ],
+    } as never);
+
+    expect(runtimes['step-cached']?.fromCache).toBe(true);
+    expect(runtimes['step-cached']?.cacheSourceRunId).toBe('run-source-7');
+    expect(runtimes['step-fresh']?.fromCache).toBe(false);
+    expect(runtimes['step-fresh']?.cacheSourceRunId).toBeUndefined();
+  });
 });
 
 describe('toolActionSummary', () => {

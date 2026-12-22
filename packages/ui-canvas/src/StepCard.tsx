@@ -115,12 +115,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const evolutionUnread =
     (evolutionState?.unreadCount ?? 0) > 0 ||
     (evolutionState?.pending !== undefined && evolutionState.pending.acknowledgedAt === undefined);
-  const nodeWithCache = node as
-    | (typeof node & { fromCache?: boolean; cacheSourceRunId?: string })
-    | undefined;
+  // Cache cue precedence: the live stream wins when present, then the run view passthrough
+  // (so a refreshed page with no events still shows the reuse pill).
   const streamWithCache = stream as (typeof stream & { cacheSourceRunId?: string }) | undefined;
-  const fromCache = stream?.fromCache === true || nodeWithCache?.fromCache === true;
-  const cacheSourceRunId = streamWithCache?.cacheSourceRunId ?? nodeWithCache?.cacheSourceRunId;
+  const fromCache = stream?.fromCache === true || node?.fromCache === true;
+  const cacheSourceRunId = streamWithCache?.cacheSourceRunId ?? node?.cacheSourceRunId;
   const fieldGap = data.typeState === 'warning';
   const missingField = (data.inputPorts ?? [])
     .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))

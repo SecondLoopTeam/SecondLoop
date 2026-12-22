@@ -127,6 +127,10 @@ export interface NodeRuntime {
   aiOriginalArtifactUrl?: string;
   /** Cost read back from the run view, so a refreshed page still shows it. */
   usage?: NodeUsage;
+  /** Whether this step reused a cached result (read back from `RunNodeView.fromCache`). */
+  fromCache?: boolean;
+  /** Source run id of the reused cached result, when traceable. */
+  cacheSourceRunId?: string;
   awaitingApproval: boolean;
   /** Candidate node ids for a `branch_select` checkpoint, in server order. */
   branchCandidates: string[];
@@ -178,6 +182,10 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
         ? {}
         : { aiOriginalArtifactUrl: node.aiOriginalArtifactUrl }),
       ...(node.usage === undefined ? {} : { usage: usageFromReport(node.usage) }),
+      ...(node.fromCache === undefined ? {} : { fromCache: node.fromCache }),
+      ...(node.cacheSourceRunId === undefined
+        ? {}
+        : { cacheSourceRunId: node.cacheSourceRunId }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
       ...(node.branchOutcome === undefined ? {} : { branchOutcome: node.branchOutcome }),

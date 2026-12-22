@@ -6,7 +6,7 @@ import type { SkillEvolutionNodeState } from '@secondloop/core';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
-import type { NodeStream } from './run-state.js';
+import type { NodeRuntime, NodeStream } from './run-state.js';
 import type { StepFlowData } from './graph-to-flow.js';
 
 const noop = (): void => undefined;
@@ -14,6 +14,7 @@ const noop = (): void => undefined;
 interface RenderOptions {
   evolution?: Record<string, SkillEvolutionNodeState>;
   streams?: Record<string, NodeStream>;
+  runtimes?: Record<string, NodeRuntime>;
 }
 
 function runtime(options: RenderOptions = {}): CanvasRuntimeValue {
@@ -33,7 +34,7 @@ function runtime(options: RenderOptions = {}): CanvasRuntimeValue {
     onLoadPreview: noop,
     runId: null,
     lod: 'detail',
-    runtimes: {},
+    runtimes: options.runtimes ?? {},
     streams: options.streams ?? {},
     ...(options.evolution === undefined ? {} : { evolution: options.evolution }),
     previews: {},
@@ -221,6 +222,24 @@ describe('StepCard cache reuse pill (Issue #68 D1)', () => {
     const html = render();
     expect(html).not.toContain('data-cache-pill');
     expect(html).not.toContain('已复用缓存结果');
+  });
+
+  it('shows the cache pill from the run view alone (refresh without events)', () => {
+    const html = render({
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          awaitingApproval: false,
+          branchCandidates: [],
+          fromCache: true,
+          cacheSourceRunId: 'run-source-7',
+        },
+      },
+    });
+    expect(html).toContain('data-cache-pill="true"');
+    expect(html).toContain('已复用缓存结果（未重跑）');
+    expect(html).toContain('title="来源运行：run-source-7"');
   });
 });
 
